@@ -585,11 +585,34 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 if state.material_preview.is_some() { "Material preview · Apply material changes to refresh" }
                 else if input.playing && state.camera_view != CameraView::Editor { "Orbit controller: left-drag rotate / right-drag pan / scroll zoom" }
                 else if state.camera_view != CameraView::Editor { state.camera_status.as_deref().unwrap_or("Scene camera · Add Orbit controller for navigation during Play") }
-                else { "Alt + left-drag: orbit  |  Middle / right-drag: pan  |  Scroll: zoom  |  F: frame" },
+                else { "Click: select  |  Left-drag: orbit  |  Middle / right-drag: pan  |  Scroll: zoom  |  F: frame" },
                 egui::FontId::proportional(11.0),
                 Color32::from_gray(178),
             );
             let blocked = crate::viewport::controls::draw(ui, rect, state, &input, &mut actions);
+            if !input.playing && state.material_preview.is_none()
+                && state.camera_view == CameraView::Editor
+                && state.viewport_preferences.show_camera_paths
+                && state.camera_path.camera.as_deref() == input.selection
+            {
+                let legend = if let Some(path) = &state.camera_path.path {
+                    Some(format!("Camera path · {} · {:.2} s · {} / {} keys · start green / end orange",
+                        crate::ui::display_name::compact_name(&path.actions[0].action, 22), path.duration,
+                        path.keys.len(), path.source_key_count))
+                } else if state.camera_path.actions.len() > 1 {
+                    Some("Camera path · choose an animation in the viewport camera menu".into())
+                } else { None };
+                if let Some(legend) = legend {
+                    let position = rect.left_top() + egui::vec2(15.0, 58.0);
+                    let color = Color32::from_rgb(143, 216, 242);
+                    let galley = painter.layout(legend, egui::FontId::proportional(11.0),
+                        color, (rect.width() - 30.0).max(1.0));
+                    painter.rect_filled(egui::Rect::from_min_size(position, galley.size()).expand(4.0),
+                        3.0, Color32::from_rgba_unmultiplied(23, 27, 32, 230));
+                    painter.galley(position, galley, color);
+                }
+            }
+            let blocked = crate::viewport::monitor::draw(ui, rect, state, &input) || blocked;
             (response, blocked)
         });
     actions.extend(

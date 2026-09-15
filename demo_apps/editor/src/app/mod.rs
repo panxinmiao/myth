@@ -3,11 +3,12 @@
 mod agent;
 mod agent_connections;
 mod background;
+mod camera_monitor;
 mod editing;
 mod files;
 mod lifecycle;
-mod project;
 mod previs;
+mod project;
 pub mod smoke;
 
 #[cfg(test)]
@@ -177,6 +178,7 @@ pub struct EditorApp {
     ui_pass: UiPass,
     ui_state: UiState,
     viewport: Viewport,
+    camera_monitor: camera_monitor::CameraMonitorWorkspace,
     task: Option<JoinHandle<IoResult<TaskResult>>>,
     project_task: Option<JoinHandle<IoResult<ProjectScan>>>,
     project_needs_refresh: bool,

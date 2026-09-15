@@ -53,8 +53,17 @@ struct Drag {
 
 #[derive(Clone, Copy)]
 enum Navigation {
+    /// A primary press is selection until egui decides it is a drag. Deferring
+    /// picking also prevents orbiting over a mesh from changing the selection.
+    PendingOrbit,
     Orbit,
     Pan(PointerButton),
+}
+
+#[derive(Default)]
+struct NavigationOutput {
+    click: bool,
+    moved: bool,
 }
 
 #[derive(PartialEq)]
@@ -74,6 +83,10 @@ struct SceneCameraPreview {
     camera: Camera,
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent helper visibility toggles"
+)]
 pub struct Viewport {
     camera: Camera,
     pose: Transform,
@@ -97,6 +110,9 @@ pub struct Viewport {
     helpers_visible: bool,
     show_grid: bool,
     show_bounds: bool,
+    show_cameras: bool,
+    show_lights: bool,
+    camera_path: Option<std::sync::Arc<super::camera_path::CameraMotionPath>>,
 }
 
 impl Default for Viewport {
@@ -127,6 +143,9 @@ impl Default for Viewport {
             helpers_visible: true,
             show_grid: true,
             show_bounds: true,
+            show_cameras: true,
+            show_lights: true,
+            camera_path: None,
         }
     }
 }
@@ -138,6 +157,18 @@ impl Viewport {
         self.helpers_visible = visible;
         self.show_grid = grid;
         self.show_bounds = bounds;
+    }
+
+    pub fn set_scene_helper_visibility(&mut self, cameras: bool, lights: bool) {
+        self.show_cameras = cameras;
+        self.show_lights = lights;
+    }
+
+    pub fn set_camera_path(
+        &mut self,
+        path: Option<std::sync::Arc<super::camera_path::CameraMotionPath>>,
+    ) {
+        self.camera_path = path;
     }
 
     pub fn set_camera_view(&mut self, view: CameraView) {
@@ -291,9 +322,25 @@ impl Viewport {
                 input.smooth_scroll_delta.y,
                 input.focused,
                 input.key_pressed(egui::Key::Escape),
+                [
+                    PointerButton::Primary,
+                    PointerButton::Middle,
+                    PointerButton::Secondary,
+                ]
+                .map(|requested| {
+                    input.events.iter().find_map(|event| match event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed: true,
+                            ..
+                        } if *button == requested => Some(*pos),
+                        _ => None,
+                    })
+                }),
             )
         });
-        let (pointer, modifiers, scroll, focused, escape) = input;
+        let (pointer, modifiers, scroll, focused, escape, presses) = input;
         let position = pointer.latest_pos();
         let inside = position.is_some_and(|point| rect.contains(point));
         let pixel = position.map(|point| Vec2::new(point.x, point.y) * pixels_per_point);
@@ -322,7 +369,7 @@ impl Viewport {
             || !focused
             || escape
             || invalid_drag
-            || (self.drag.is_some() && position.is_none())
+            || ((self.drag.is_some() || self.navigation.is_some()) && position.is_none())
         {
             output.transform = self.cancel(loaded);
             self.draw_helpers(loaded, selected, pixel, pixels_per_point, mode, space);
@@ -369,25 +416,23 @@ impl Viewport {
                 .render_snapshot
                 .as_ref()
                 .map_or(0, |camera| camera.camera_cut);
-            self.navigate(&pointer, modifiers.alt, scroll, inside, rect.height());
-            if self.navigation.is_some() || (inside && scroll.is_finite() && scroll != 0.0) {
-                self.camera.mark_next_view_update_continuous();
-            }
-            self.refresh_camera(rect, physical_size, pixels_per_point);
-            if let Some(camera) = &mut self.render_snapshot {
-                camera.camera_cut |= camera_cut;
-            }
+            // The transform handle owns a plain primary press before camera
+            // navigation gets a chance to capture it. Alt remains an explicit
+            // orbit override, including when the pointer is over a handle.
             self.configure_gizmo(loaded, selected, pixels_per_point, mode, space);
-            if inside
-                && primary_pressed
-                && !modifiers.alt
+            if primary_pressed
                 && self.navigation.is_none()
-                && let (Some(point), Some(view)) = (pixel, self.view)
+                && let (Some(press), Some(view)) = (presses[0], self.view)
+                && rect.contains(press)
             {
-                let began = self
-                    .gizmo
-                    .as_mut()
-                    .and_then(|gizmo| gizmo.begin(view, point));
+                let point = Vec2::new(press.x, press.y) * pixels_per_point;
+                let began = if modifiers.alt {
+                    None
+                } else {
+                    self.gizmo
+                        .as_mut()
+                        .and_then(|gizmo| gizmo.begin(view, point))
+                };
                 if began.is_some() {
                     if let Some(drag) = Self::begin_drag(loaded, selected, document, view) {
                         output.transform = Some(drag.edit(GizmoPhase::Begin));
@@ -398,23 +443,34 @@ impl Viewport {
                         }
                         output.status = Some("The selected transform cannot be manipulated without losing its authored TRS.".into());
                     }
-                } else if let Some(ray) = view
-                    .ray(point)
-                    .and_then(|ray| Ray3::new(ray.origin, ray.direction))
+                } else {
+                    self.navigation = Some(if modifiers.alt {
+                        Navigation::Orbit
+                    } else {
+                        Navigation::PendingOrbit
+                    });
+                }
+            }
+            if self.drag.is_none() {
+                let navigation = self.navigate(
+                    &pointer,
+                    scroll,
+                    inside,
+                    [presses[1], presses[2]]
+                        .map(|press| press.is_some_and(|point| rect.contains(point))),
+                    rect.height(),
+                );
+                if navigation.moved {
+                    self.camera.mark_next_view_update_continuous();
+                }
+                self.refresh_camera(rect, physical_size, pixels_per_point);
+                if let Some(camera) = &mut self.render_snapshot {
+                    camera.camera_cut |= camera_cut;
+                }
+                if navigation.click
+                    && let (Some(point), Some(view)) = (pixel, self.view)
                 {
-                    let mut options = SceneRaycastOptions::default();
-                    options.allow_bounds = true;
-                    let hit = loaded.scene.raycast(ray, &loaded.assets, options);
-                    output.selection = Some(hit.hit.and_then(|hit| {
-                        loaded
-                            .bindings
-                            .nodes
-                            .iter()
-                            .find_map(|(id, &handle)| (handle == hit.node).then(|| id.clone()))
-                    }));
-                    if !hit.limitations.is_empty() {
-                        output.status = Some("Selection used CPU geometry; deformed meshes may use approximate bounds.".into());
-                    }
+                    self.pick_selection(loaded, view, point, pixels_per_point, &mut output);
                 }
             }
         }
@@ -560,36 +616,117 @@ impl Viewport {
     fn navigate(
         &mut self,
         pointer: &egui::PointerState,
-        alt: bool,
         scroll: f32,
         inside: bool,
+        pan_pressed_inside: [bool; 2],
         height: f32,
-    ) {
-        if inside && self.navigation.is_none() {
-            if alt && pointer.button_pressed(PointerButton::Primary) {
-                self.navigation = Some(Navigation::Orbit);
-            } else if pointer.button_pressed(PointerButton::Middle) {
+    ) -> NavigationOutput {
+        let mut output = NavigationOutput::default();
+        if self.navigation.is_none() {
+            if pan_pressed_inside[0] && pointer.button_pressed(PointerButton::Middle) {
                 self.navigation = Some(Navigation::Pan(PointerButton::Middle));
-            } else if pointer.button_pressed(PointerButton::Secondary) {
+            } else if pan_pressed_inside[1] && pointer.button_pressed(PointerButton::Secondary) {
                 self.navigation = Some(Navigation::Pan(PointerButton::Secondary));
+            }
+        }
+        if matches!(self.navigation, Some(Navigation::PendingOrbit)) {
+            if pointer.is_decidedly_dragging() {
+                self.navigation = Some(Navigation::Orbit);
+            } else if pointer.button_released(PointerButton::Primary) {
+                output.click = inside && pointer.button_clicked(PointerButton::Primary);
+                self.navigation = None;
+            } else if !pointer.button_down(PointerButton::Primary) {
+                self.navigation = None;
             }
         }
         let delta = pointer.delta();
         match self.navigation {
-            Some(Navigation::Orbit) if pointer.button_down(PointerButton::Primary) => {
-                self.yaw -= delta.x * 0.008;
-                self.pitch = (self.pitch + delta.y * 0.008).clamp(-1.54, 1.54);
+            Some(Navigation::Orbit)
+                if pointer.button_down(PointerButton::Primary)
+                    || pointer.button_released(PointerButton::Primary) =>
+            {
+                // Pointer movement before the press belongs to the preceding
+                // hover, not this gesture. Never jump on the first Alt-press.
+                if !pointer.button_pressed(PointerButton::Primary) {
+                    self.yaw -= delta.x * 0.008;
+                    self.pitch = (self.pitch + delta.y * 0.008).clamp(-1.54, 1.54);
+                    output.moved |= delta != egui::Vec2::ZERO;
+                }
+                if pointer.button_released(PointerButton::Primary) {
+                    self.navigation = None;
+                }
             }
-            Some(Navigation::Pan(button)) if pointer.button_down(button) => {
-                let units = 2.0 * self.distance * (self.camera.fov() * 0.5).tan() / height.max(1.0);
-                self.target += self.pose.rotation * Vec3::new(-delta.x, delta.y, 0.0) * units;
+            Some(Navigation::Pan(button))
+                if pointer.button_down(button) || pointer.button_released(button) =>
+            {
+                if !pointer.button_pressed(button) {
+                    let units =
+                        2.0 * self.distance * (self.camera.fov() * 0.5).tan() / height.max(1.0);
+                    self.target += self.pose.rotation * Vec3::new(-delta.x, delta.y, 0.0) * units;
+                    output.moved |= delta != egui::Vec2::ZERO;
+                }
+                if pointer.button_released(button) {
+                    self.navigation = None;
+                }
             }
+            Some(Navigation::PendingOrbit) | None => {}
             Some(_) => self.navigation = None,
-            None => {}
         }
         if inside && scroll.is_finite() {
             self.distance =
                 (self.distance * (-scroll * 0.003).clamp(-2.0, 2.0).exp()).clamp(0.05, 1.0e7);
+            output.moved |= scroll != 0.0;
+        }
+        output
+    }
+
+    fn pick_selection(
+        &self,
+        loaded: &LoadedScene,
+        view: HelperView,
+        point: Vec2,
+        ppp: f32,
+        output: &mut ViewportOutput,
+    ) {
+        let Some(ray) = view
+            .ray(point)
+            .and_then(|ray| Ray3::new(ray.origin, ray.direction))
+        else {
+            return;
+        };
+        let mut options = SceneRaycastOptions::default();
+        options.allow_bounds = true;
+        let hit = loaded.scene.raycast(ray, &loaded.assets, options);
+        if self.helpers_visible {
+            let helpers = super::scene_helpers::build_scene_helpers(
+                loaded,
+                view,
+                None,
+                self.show_cameras,
+                self.show_lights,
+                ppp,
+            );
+            if let Some(helper) = helpers.hit_test(view, point)
+                && hit
+                    .hit
+                    .as_ref()
+                    .is_none_or(|mesh| helper.ray_distance <= mesh.distance + 0.001)
+            {
+                output.selection = Some(Some(helper.node));
+                return;
+            }
+        }
+        output.selection = Some(hit.hit.and_then(|hit| {
+            loaded
+                .bindings
+                .nodes
+                .iter()
+                .find_map(|(id, &handle)| (handle == hit.node).then(|| id.clone()))
+        }));
+        if !hit.limitations.is_empty() {
+            output.status = Some(
+                "Selection used CPU geometry; deformed meshes may use approximate bounds.".into(),
+            );
         }
     }
 
@@ -705,6 +842,24 @@ impl Viewport {
             );
         }
         let mut batches = vec![grid, reference];
+        if let Some(path) = &self.camera_path
+            && selected == Some(path.camera.as_str())
+        {
+            batches.push(path.draw(Vec4::new(0.45, 0.85, 1.0, 0.9), ppp));
+        }
+        if let Some(view) = self.view {
+            batches.push(
+                super::scene_helpers::build_scene_helpers(
+                    loaded,
+                    view,
+                    selected,
+                    self.show_cameras,
+                    self.show_lights,
+                    ppp,
+                )
+                .batch,
+            );
+        }
         if let (Some(gizmo), Some(view)) = (&self.gizmo, self.view) {
             let hover = pixel.and_then(|point| gizmo.hit_test(&view, point));
             batches.push(gizmo.draw(&view, hover));
@@ -800,9 +955,371 @@ pub(crate) fn local_from_world(
 mod tests {
     use super::*;
 
+    struct NavigationHarness {
+        viewport: Viewport,
+        loaded: LoadedScene,
+        document: SceneDocument,
+        context: Context,
+        selected: Option<String>,
+        frame: u32,
+        rect: Rect,
+    }
+
+    impl NavigationHarness {
+        async fn new() -> Self {
+            let document = crate::scene::session::EditorSession::new(std::path::PathBuf::from("."))
+                .unwrap()
+                .document;
+            let loaded =
+                crate::scene::workflow::instantiate_document(&document, std::path::Path::new("."))
+                    .await
+                    .unwrap();
+            let mut harness = Self {
+                viewport: Viewport::default(),
+                loaded,
+                document,
+                context: Context::default(),
+                selected: None,
+                frame: 0,
+                rect: Rect::from_min_size(egui::pos2(100.0, 80.0), egui::vec2(800.0, 600.0)),
+            };
+            harness.step(Vec::new());
+            harness
+        }
+
+        fn step(&mut self, events: Vec<egui::Event>) -> ViewportOutput {
+            self.step_with(events, true, true, egui::Modifiers::NONE)
+        }
+
+        fn step_with(
+            &mut self,
+            events: Vec<egui::Event>,
+            interactive: bool,
+            focused: bool,
+            modifiers: egui::Modifiers,
+        ) -> ViewportOutput {
+            self.frame += 1;
+            let _ = self.context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 900.0),
+                    )),
+                    focused,
+                    time: Some(f64::from(self.frame) / 60.0),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            self.viewport.update(
+                &mut self.loaded,
+                self.selected.as_deref(),
+                &self.document,
+                &self.context,
+                self.rect,
+                [1200, 900],
+                1.0,
+                GizmoMode::Translate,
+                GizmoSpace::World,
+                interactive,
+            )
+        }
+
+        fn box_id(&self) -> String {
+            self.document
+                .nodes
+                .iter()
+                .find(|node| node.name.as_deref() == Some("Box"))
+                .unwrap()
+                .id
+                .clone()
+        }
+
+        fn box_point(&self) -> egui::Pos2 {
+            let handle = self.loaded.node(&self.box_id()).unwrap();
+            let bounds = self
+                .loaded
+                .scene
+                .subtree_world_bounds(handle, &self.loaded.assets)
+                .unwrap();
+            let pixel = self
+                .viewport
+                .view
+                .unwrap()
+                .project(bounds.center())
+                .unwrap();
+            egui::pos2(pixel.x, pixel.y)
+        }
+    }
+
+    fn button_at(pos: egui::Pos2, button: PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[tokio::test]
+    async fn primary_click_picks_on_release_and_small_motion_does_not_orbit() {
+        let mut harness = NavigationHarness::new().await;
+        let point = harness.box_point();
+        let camera = harness.viewport.editor_world_transform();
+        harness.step(vec![egui::Event::PointerMoved(point)]);
+        let press = harness.step(vec![button_at(point, PointerButton::Primary, true)]);
+        assert!(press.selection.is_none() && press.transform.is_none());
+        assert!(matches!(
+            harness.viewport.navigation,
+            Some(Navigation::PendingOrbit)
+        ));
+        let slight = point + egui::vec2(2.0, 1.0);
+        let movement = harness.step(vec![egui::Event::PointerMoved(slight)]);
+        assert!(movement.selection.is_none() && movement.transform.is_none());
+        assert_eq!(harness.viewport.editor_world_transform(), camera);
+        let release = harness.step(vec![button_at(slight, PointerButton::Primary, false)]);
+        assert_eq!(release.selection, Some(Some(harness.box_id())));
+        assert!(harness.viewport.navigation.is_none());
+        assert_eq!(harness.viewport.editor_world_transform(), camera);
+        assert_eq!(harness.loaded.snapshot().unwrap(), harness.document);
+
+        // Input backends may coalesce a quick click into a single frame.
+        let click = harness.step(vec![
+            button_at(point, PointerButton::Primary, true),
+            button_at(point, PointerButton::Primary, false),
+        ]);
+        assert_eq!(click.selection, Some(Some(harness.box_id())));
+    }
+
+    #[tokio::test]
+    async fn primary_drag_orbits_without_alt_and_never_selects_on_release() {
+        let mut harness = NavigationHarness::new().await;
+        let point = harness.box_point();
+        let camera = harness.viewport.editor_world_transform();
+        harness.step(vec![egui::Event::PointerMoved(point)]);
+        harness.step(vec![button_at(point, PointerButton::Primary, true)]);
+        let moved = point + egui::vec2(30.0, 15.0);
+        let movement = harness.step(vec![egui::Event::PointerMoved(moved)]);
+        assert!(movement.selection.is_none() && movement.transform.is_none());
+        assert!(matches!(
+            harness.viewport.navigation,
+            Some(Navigation::Orbit)
+        ));
+        assert_ne!(harness.viewport.editor_world_transform(), camera);
+        // Returning to the click origin is still an orbit, never a selection.
+        harness.step(vec![egui::Event::PointerMoved(point)]);
+        let release = harness.step(vec![button_at(point, PointerButton::Primary, false)]);
+        assert!(release.selection.is_none() && release.transform.is_none());
+        assert!(harness.viewport.navigation.is_none());
+        let settled = harness.viewport.editor_world_transform();
+        harness.step(vec![egui::Event::PointerMoved(moved)]);
+        assert_eq!(harness.viewport.editor_world_transform(), settled);
+        assert_eq!(harness.loaded.snapshot().unwrap(), harness.document);
+    }
+
+    #[tokio::test]
+    async fn viewport_gestures_ignore_outside_and_panel_captured_presses() {
+        for button in [
+            PointerButton::Primary,
+            PointerButton::Middle,
+            PointerButton::Secondary,
+        ] {
+            for coalesced in [false, true] {
+                let mut harness = NavigationHarness::new().await;
+                let point = harness.box_point();
+                let outside = egui::pos2(20.0, point.y);
+                let camera = harness.viewport.editor_world_transform();
+                if coalesced {
+                    harness.step(vec![
+                        button_at(outside, button, true),
+                        egui::Event::PointerMoved(point),
+                    ]);
+                } else {
+                    harness.step(vec![button_at(outside, button, true)]);
+                    harness.step(vec![egui::Event::PointerMoved(point)]);
+                }
+                let release = harness.step(vec![button_at(point, button, false)]);
+                assert!(release.selection.is_none() && release.transform.is_none());
+                assert!(harness.viewport.navigation.is_none());
+                assert_eq!(harness.viewport.editor_world_transform(), camera);
+
+                // An overlapping panel reports interactive=false even though
+                // its screen coordinates are within the viewport rectangle.
+                harness.step_with(
+                    vec![button_at(point, button, true)],
+                    false,
+                    true,
+                    egui::Modifiers::NONE,
+                );
+                let moved = point + egui::vec2(40.0, 10.0);
+                harness.step(vec![egui::Event::PointerMoved(moved)]);
+                let release = harness.step(vec![button_at(moved, button, false)]);
+                assert!(release.selection.is_none() && release.transform.is_none());
+                assert_eq!(harness.viewport.editor_world_transform(), camera);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn navigation_cancels_for_escape_focus_capture_and_pointer_loss() {
+        for orbit in [false, true] {
+            for cancellation in 0..4 {
+                let mut harness = NavigationHarness::new().await;
+                let point = harness.box_point();
+                harness.step(vec![egui::Event::PointerMoved(point)]);
+                harness.step(vec![button_at(point, PointerButton::Primary, true)]);
+                let point = if orbit {
+                    let moved = point + egui::vec2(40.0, 10.0);
+                    harness.step(vec![egui::Event::PointerMoved(moved)]);
+                    moved
+                } else {
+                    point
+                };
+                let camera = harness.viewport.editor_world_transform();
+                let events = match cancellation {
+                    0 => vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    3 => vec![egui::Event::PointerGone],
+                    _ => Vec::new(),
+                };
+                let cancel = harness.step_with(
+                    events,
+                    cancellation != 2,
+                    cancellation != 1,
+                    egui::Modifiers::NONE,
+                );
+                assert!(cancel.selection.is_none() && cancel.transform.is_none());
+                assert!(harness.viewport.navigation.is_none());
+                let moved = point + egui::vec2(30.0, 0.0);
+                harness.step(vec![egui::Event::PointerMoved(moved)]);
+                let release = harness.step(vec![button_at(moved, PointerButton::Primary, false)]);
+                assert!(release.selection.is_none() && release.transform.is_none());
+                assert_eq!(harness.viewport.editor_world_transform(), camera);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gizmo_owns_plain_primary_press_and_alt_explicitly_orbits_over_it() {
+        for alt in [false, true] {
+            let mut harness = NavigationHarness::new().await;
+            harness.selected = Some(harness.box_id());
+            harness.step(Vec::new());
+            let center = harness.box_point();
+            let view = harness.viewport.view.unwrap();
+            let gizmo = harness.viewport.gizmo.as_ref().unwrap();
+            let point = (-100..100)
+                .step_by(4)
+                .flat_map(|x| (-100..100).step_by(4).map(move |y| (x, y)))
+                .find_map(|(x, y)| {
+                    let point = Vec2::new(center.x + x as f32, center.y + y as f32);
+                    gizmo
+                        .hit_test(&view, point)
+                        .is_some()
+                        .then(|| egui::pos2(point.x, point.y))
+                })
+                .expect("selected box has a hittable transform handle");
+            let camera = harness.viewport.editor_world_transform();
+            let modifiers = egui::Modifiers {
+                alt,
+                ..egui::Modifiers::NONE
+            };
+            // A large hover jump on the press frame must never turn into a
+            // large camera jump, including for the explicit Alt gesture.
+            harness.step(vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))]);
+            let mut press = button_at(point, PointerButton::Primary, true);
+            if let egui::Event::PointerButton {
+                modifiers: value, ..
+            } = &mut press
+            {
+                *value = modifiers;
+            }
+            let begin = harness.step_with(vec![press], true, true, modifiers);
+            assert_eq!(harness.viewport.editor_world_transform(), camera);
+            assert!(begin.selection.is_none());
+            if alt {
+                assert!(begin.transform.is_none());
+                assert!(matches!(
+                    harness.viewport.navigation,
+                    Some(Navigation::Orbit)
+                ));
+            } else {
+                assert!(matches!(begin.transform.unwrap().phase, GizmoPhase::Begin));
+                assert!(harness.viewport.drag.is_some());
+                assert!(harness.viewport.navigation.is_none());
+            }
+            let moved = point + egui::vec2(30.0, 20.0);
+            harness.step_with(
+                vec![egui::Event::PointerMoved(moved)],
+                true,
+                true,
+                modifiers,
+            );
+            let release = harness.step_with(
+                vec![button_at(moved, PointerButton::Primary, false)],
+                true,
+                true,
+                modifiers,
+            );
+            assert!(release.selection.is_none());
+            assert!(harness.viewport.drag.is_none() && harness.viewport.navigation.is_none());
+            if alt {
+                assert_ne!(harness.viewport.editor_world_transform(), camera);
+                assert_eq!(harness.loaded.snapshot().unwrap(), harness.document);
+            } else {
+                assert!(matches!(
+                    release.transform.unwrap().phase,
+                    GizmoPhase::Commit
+                ));
+                assert_eq!(harness.viewport.editor_world_transform(), camera);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn middle_and_secondary_pan_and_scene_camera_view_remains_read_only() {
+        for button in [PointerButton::Middle, PointerButton::Secondary] {
+            let mut harness = NavigationHarness::new().await;
+            let point = harness.box_point();
+            let target = harness.viewport.target;
+            let orientation = (harness.viewport.yaw, harness.viewport.pitch);
+            harness.step(vec![egui::Event::PointerMoved(point)]);
+            harness.step(vec![button_at(point, button, true)]);
+            let moved = point + egui::vec2(25.0, 10.0);
+            harness.step(vec![egui::Event::PointerMoved(moved)]);
+            let release = harness.step(vec![button_at(moved, button, false)]);
+            assert!(release.selection.is_none() && release.transform.is_none());
+            assert_ne!(harness.viewport.target, target);
+            assert_eq!((harness.viewport.yaw, harness.viewport.pitch), orientation);
+            assert!(harness.viewport.navigation.is_none());
+        }
+        let mut harness = NavigationHarness::new().await;
+        harness.viewport.set_camera_view(CameraView::ActiveScene);
+        let camera = harness.viewport.editor_world_transform();
+        let point = harness.rect.center();
+        harness.step(vec![egui::Event::PointerMoved(point)]);
+        let press = harness.step(vec![button_at(point, PointerButton::Primary, true)]);
+        let moved = point + egui::vec2(35.0, 25.0);
+        harness.step(vec![egui::Event::PointerMoved(moved)]);
+        let release = harness.step(vec![button_at(moved, PointerButton::Primary, false)]);
+        assert!(press.selection.is_none() && press.transform.is_none());
+        assert!(release.selection.is_none() && release.transform.is_none());
+        assert_eq!(harness.viewport.editor_world_transform(), camera);
+        assert_eq!(harness.loaded.snapshot().unwrap(), harness.document);
+        assert!(harness.loaded.scene.helper_batches().is_empty());
+    }
+
     #[tokio::test]
     async fn helper_visibility_is_reversible_and_does_not_edit_the_scene() {
-        let session = crate::scene::session::EditorSession::new(std::path::PathBuf::from(".")).unwrap();
+        let session =
+            crate::scene::session::EditorSession::new(std::path::PathBuf::from(".")).unwrap();
         let document = session.document;
         let mut loaded =
             crate::scene::workflow::instantiate_document(&document, std::path::Path::new("."))

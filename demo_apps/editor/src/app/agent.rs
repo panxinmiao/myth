@@ -592,7 +592,7 @@ impl EditorApp {
         self.agent_preview = None;
         self.ui_state.agent.proposal = None;
         self.agent.selection = None;
-        self.viewport.invalidate_scene_history();
+        self.invalidate_view_history();
     }
 
     fn apply_agent_proposal(&mut self) -> Result<(), String> {
@@ -706,7 +706,7 @@ impl EditorApp {
                         }
                         self.agent.proposal = Some(pending.proposal);
                         self.agent_preview = Some(loaded);
-                        self.viewport.invalidate_scene_history();
+                        self.invalidate_view_history();
                         let _ = pending.reply.send(ToolReply::json(report));
                     }
                     Ok(Ok(_)) => {

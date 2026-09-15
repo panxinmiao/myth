@@ -370,7 +370,7 @@ impl EditorApp {
                     if let Err(error) = pose.session.sample(&mut pose.loaded) {
                         self.error = Some(error);
                     } else {
-                        self.viewport.invalidate_scene_history();
+                        self.invalidate_view_history();
                     }
                 }
             }
@@ -547,7 +547,7 @@ impl EditorApp {
                     .expect("prepared pose scene unchanged");
             }
             self.session = candidate;
-            self.viewport.invalidate_scene_history();
+            self.invalidate_view_history();
             self.ui_state.pose_document = None;
             match (resume, &mut self.pose) {
                 (Some(mut session), Some(pose)) => {
@@ -666,7 +666,7 @@ impl EditorApp {
         ) {
             AuthoringRuntimeInstall::Animation => {
                 self.session = candidate;
-                self.viewport.invalidate_scene_history();
+                self.invalidate_view_history();
                 self.ui_state.reconcile(&self.session.document);
                 self.project_needs_refresh = true;
                 self.ui_state
@@ -674,7 +674,7 @@ impl EditorApp {
             }
             AuthoringRuntimeInstall::Properties => {
                 self.session = candidate;
-                self.viewport.invalidate_scene_history();
+                self.invalidate_view_history();
             }
             AuthoringRuntimeInstall::Rebuild => self.rebuild(candidate),
         }

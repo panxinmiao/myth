@@ -62,6 +62,8 @@ pub struct UiState {
     pub viewport_preferences: crate::viewport::controls::ViewportPreferences,
     pub camera_status: Option<String>,
     pub runtime_cameras: Option<crate::viewport::camera::CameraUiSnapshot>,
+    pub camera_monitor: crate::viewport::monitor::MonitorUiState,
+    pub camera_path: crate::viewport::camera_path_ui::CameraPathState,
     pub material_preview: Option<String>,
     pub material_preview_aspect: f32,
     pub animation_authoring: bool,

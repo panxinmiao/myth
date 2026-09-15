@@ -330,6 +330,10 @@ fn project_preferences_replace_atomically_and_remain_project_local() {
         viewport: myth_editor::viewport::controls::ViewportPreferences {
             show_grid: false,
             show_bounds: false,
+            show_cameras: false,
+            show_lights: false,
+            show_camera_monitor: false,
+            show_camera_paths: false,
         },
         ..ProjectConfig::default()
     };

@@ -13,9 +13,9 @@ use myth::renderer::graph::core::types::{RenderTargetOps, TextureNodeId};
 use myth::renderer::graph::core::{GraphBlackboard, HookStage};
 use myth_egui::{Renderer, RendererOptions, ScreenDescriptor};
 use myth_scene_io::{
-    AssetDocument, BehaviorDocument, DayNightCycleParams, DayNightCycleState, LightKindDocument,
-    LoadedScene, NodeId, SceneDocument, TextureColorSpace, TextureDocument, TransformDocument,
-    behavior_json_value,
+    AssetDocument, BehaviorDocument, CameraDocument, DayNightCycleParams, DayNightCycleState,
+    LightKindDocument, LoadedScene, NodeId, SceneDocument, TextureColorSpace, TextureDocument,
+    TransformDocument, behavior_json_value,
 };
 
 use crate::animation::authoring as animation_authoring;
@@ -159,7 +159,12 @@ pub fn run() -> myth::Result<()> {
     let mut animation_selections = Vec::new();
     let mut animation_images: Vec<Vec<u8>> = Vec::new();
     let mut screenshot_count = 0;
-    for frame_index in 0..332 {
+    let mut monitor_renderer = crate::viewport::monitor_render::CameraMonitorRenderer::default();
+    let mut monitor_texture = None;
+    let mut monitor_generation = 0;
+    let mut monitor_frames = 0;
+
+    for frame_index in 0..340 {
         let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
@@ -478,6 +483,15 @@ pub fn run() -> myth::Result<()> {
                 .unwrap()
                 .transform
                 .translation;
+            let midpoint = [endpoint[0] + 1.0, endpoint[1] + 1.5, endpoint[2] + 1.5];
+            session.document = animation_authoring::upsert_key(
+                &session.document,
+                &clip,
+                track,
+                90.0,
+                KeyValue::Vector3(midpoint),
+            )
+            .unwrap();
             endpoint[0] += 2.0;
             session.document = animation_authoring::upsert_key(
                 &session.document,
@@ -606,11 +620,47 @@ pub fn run() -> myth::Result<()> {
             state.previs.library.open = true;
             state.dock = DockTab::Assets;
         }
+        if frame_index == 332 {
+            state = UiState::default();
+            state.dock = DockTab::Animation;
+            session.selected.clone_from(&session.document.active_camera);
+            viewport.set_camera_view(crate::viewport::camera::CameraView::Editor);
+            state.camera_path.refresh(
+                &session.document,
+                session.selected.as_deref(),
+                session.revision(),
+                loaded.scene.id(),
+            );
+            let path = state
+                .camera_path
+                .path
+                .as_ref()
+                .expect("animated camera path");
+            let mut bounds = myth::resources::geometry::BoundingBox {
+                min: glam::Vec3::splat(-1.0),
+                max: glam::Vec3::splat(1.0),
+            };
+            for point in &path.points {
+                bounds.min = bounds.min.min(point.position);
+                bounds.max = bounds.max.max(point.position);
+            }
+            viewport.frame_bounds(&bounds);
+        }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
         loaded.assets.process_loading_events();
         loaded.scene.update_matrix_world();
+        state.runtime_cameras = Some(crate::viewport::camera::camera_ui_snapshot(&loaded));
+        state.camera_path.refresh(
+            &session.document,
+            session.selected.as_deref(),
+            session.revision(),
+            loaded.scene.id(),
+        );
+        if state.camera_monitor.rendered_scene != Some(loaded.scene.id()) {
+            state.camera_monitor.clear_image();
+        }
         let state_before = state.clone();
         let mut first_pass = None;
         let output = context.run_ui(
@@ -714,6 +764,17 @@ pub fn run() -> myth::Result<()> {
             state.viewport_preferences.show_grid,
             state.viewport_preferences.show_bounds,
         );
+        viewport.set_scene_helper_visibility(
+            state.viewport_preferences.show_cameras,
+            state.viewport_preferences.show_lights,
+        );
+        viewport.set_camera_path(
+            state
+                .viewport_preferences
+                .show_camera_paths
+                .then(|| state.camera_path.path.clone())
+                .flatten(),
+        );
         viewport.update(
             &mut loaded,
             if playing {
@@ -748,6 +809,65 @@ pub fn run() -> myth::Result<()> {
         ui_renderer.update_buffers(device, queue, &primitives, &screen);
 
         let time = engine.frame_time();
+        loaded.scene.prepare_render();
+        if let Some(size) = state.camera_monitor.requested_size {
+            let source_camera = loaded
+                .scene
+                .active_camera
+                .and_then(|handle| loaded.scene.cameras.get(handle))
+                .cloned();
+            let id = monitor_renderer
+                .render(
+                    &engine.renderer,
+                    &mut loaded,
+                    &state.camera_monitor.camera,
+                    size,
+                    time,
+                )
+                .expect("live monitor render before primary view");
+            let generation = monitor_renderer.generation();
+            if monitor_texture.is_none() || monitor_generation != generation {
+                let view =
+                    monitor_renderer
+                        .texture()
+                        .unwrap()
+                        .create_view(&wgpu::TextureViewDescriptor {
+                            format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                            ..Default::default()
+                        });
+                if let Some(texture) = monitor_texture {
+                    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                        mag_filter: wgpu::FilterMode::Linear,
+                        min_filter: wgpu::FilterMode::Linear,
+                        ..Default::default()
+                    });
+                    ui_renderer.update_external_texture(device, texture, &view, &sampler);
+                } else {
+                    monitor_texture = Some(ui_renderer.register_native_texture(
+                        device,
+                        &view,
+                        wgpu::FilterMode::Linear,
+                    ));
+                }
+                monitor_generation = generation;
+            }
+            state.camera_monitor.texture = monitor_texture;
+            state.camera_monitor.rendered_camera = Some(id);
+            state.camera_monitor.rendered_scene = Some(loaded.scene.id());
+            state.camera_monitor.status = None;
+            monitor_frames += 1;
+            if let Some(mut before) = source_camera {
+                let mut after = loaded.scene.cameras[loaded.scene.active_camera.unwrap()].clone();
+                assert_eq!(
+                    CameraDocument::from_runtime(&before).unwrap(),
+                    CameraDocument::from_runtime(&after).unwrap()
+                );
+                assert_eq!(
+                    before.extract_render_camera().camera_cut,
+                    after.extract_render_camera().camera_cut
+                );
+            }
+        }
         let composer = engine
             .renderer
             .begin_frame(&mut loaded.scene, camera, &loaded.assets, time)
@@ -816,7 +936,7 @@ pub fn run() -> myth::Result<()> {
         }
         if [
             3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223, 231, 247,
-            255, 267, 279, 283, 307, 331,
+            255, 267, 279, 283, 307, 331, 339,
         ]
         .contains(&frame_index)
         {
@@ -844,6 +964,7 @@ pub fn run() -> myth::Result<()> {
                 283 => "editor-previs.png",
                 307 => "editor-previs-preview.png",
                 331 => "editor-greybox-library.png",
+                339 => "editor-camera-tools.png",
                 _ => "editor-agent-proposal.png",
             };
             if (199..=223).contains(&frame_index) {
@@ -896,9 +1017,13 @@ pub fn run() -> myth::Result<()> {
         animation_images[0], animation_images[1],
         "different animation poses must produce different viewport observations"
     );
+    assert!(
+        monitor_frames > 20,
+        "camera monitor must render live scene views across editor frames"
+    );
     assert_eq!(
-        screenshot_count, 24,
-        "all existing UI cases and the greybox library must render"
+        screenshot_count, 25,
+        "all existing UI cases and the camera tools must render"
     );
     Ok(())
 }

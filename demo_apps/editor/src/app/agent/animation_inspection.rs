@@ -202,7 +202,7 @@ impl EditorApp {
                     observation.request = request;
                     observation.sample = sample;
                     self.agent.inspection.epoch = self.agent.inspection.epoch.wrapping_add(1);
-                    self.viewport.invalidate_scene_history();
+                    self.invalidate_view_history();
                     self.refresh_agent_animation_ui();
                     let _ = reply.send(ToolReply::json(json!({"ok":true,
                         "animation_inspection":self.agent.inspection.metadata()})));
@@ -284,7 +284,7 @@ impl EditorApp {
             self.agent.selection = None;
         }
         self.ui_state.agent.animation_inspection = None;
-        self.viewport.invalidate_scene_history();
+        self.invalidate_view_history();
     }
 
     pub(super) fn poll_agent_animation_inspection(&mut self) {
@@ -349,7 +349,7 @@ impl EditorApp {
                         display_document,
                         sampler,
                     });
-                    self.viewport.invalidate_scene_history();
+                    self.invalidate_view_history();
                     let _ = pending.reply.send(ToolReply::json(json!({
                         "ok":true, "animation_inspection":self.agent.inspection.metadata(),
                         "note":"The isolated pose is now visible; use get_animation_pose for transforms and capture_viewport for the next rendered frame. This does not validate runtime behavior or startup blending."

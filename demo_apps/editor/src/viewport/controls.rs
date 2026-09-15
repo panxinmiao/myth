@@ -3,19 +3,27 @@
 use egui::{Color32, Pos2, Rect, Response, Stroke, Ui, Vec2};
 use serde::{Deserialize, Serialize};
 
+use crate::ui::UiAction;
+use crate::ui::UiInput;
+use crate::ui::UiState;
 use crate::viewport::camera::CameraAspect;
 use crate::viewport::camera::CameraView;
 use crate::viewport::interaction::TransformMode;
 use crate::viewport::interaction::TransformSpace;
-use crate::ui::UiAction;
-use crate::ui::UiInput;
-use crate::ui::UiState;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent persisted visibility preferences"
+)]
 pub struct ViewportPreferences {
     pub show_grid: bool,
     pub show_bounds: bool,
+    pub show_cameras: bool,
+    pub show_lights: bool,
+    pub show_camera_monitor: bool,
+    pub show_camera_paths: bool,
 }
 
 impl Default for ViewportPreferences {
@@ -23,6 +31,10 @@ impl Default for ViewportPreferences {
         Self {
             show_grid: true,
             show_bounds: true,
+            show_cameras: true,
+            show_lights: true,
+            show_camera_monitor: true,
+            show_camera_paths: true,
         }
     }
 }
@@ -128,7 +140,8 @@ pub fn draw(
                     egui::Popup::menu(&response)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
-                            ui.set_min_width(240.0);
+                            ui.set_width(300.0);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                             view_menu(ui, state, input, actions);
                         });
                 })
@@ -150,7 +163,10 @@ fn pointer_inside(ui: &Ui, rect: Rect) -> bool {
 
 fn view_menu(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
     if let Some(id) = &state.material_preview {
-        ui.label(format!("Material: {}", crate::ui::display_name::short_name(id)));
+        ui.label(format!(
+            "Material: {}",
+            crate::ui::display_name::short_name(id)
+        ));
         if ui
             .add_enabled(!input.busy, egui::Button::new("Back to scene"))
             .clicked()
@@ -203,6 +219,19 @@ fn view_menu(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mu
         &mut state.viewport_preferences.show_bounds,
         "Selection bounds",
     );
+    ui.checkbox(&mut state.viewport_preferences.show_cameras, "Cameras");
+    ui.checkbox(&mut state.viewport_preferences.show_lights, "Lights");
+    ui.checkbox(
+        &mut state.viewport_preferences.show_camera_paths,
+        "Camera motion path",
+    );
+    crate::viewport::camera_path_ui::draw_controls(ui, &mut state.camera_path);
+    ui.separator();
+    ui.checkbox(
+        &mut state.viewport_preferences.show_camera_monitor,
+        "Camera monitor",
+    );
+    ui.weak("The camera monitor is shown over the editor view while editing.");
     if input.playing {
         ui.weak("Helpers are hidden during scene playback.");
     }

@@ -80,6 +80,7 @@ impl AppHandler for EditorApp {
             ui_pass,
             ui_state: UiState::default(),
             viewport: Viewport::default(),
+            camera_monitor: super::camera_monitor::CameraMonitorWorkspace::default(),
             task: None,
             project_task: None,
             project_needs_refresh: true,
@@ -198,6 +199,15 @@ impl AppHandler for EditorApp {
             .or(self.pose.as_ref().map(|pose| &pose.loaded))
             .unwrap_or(&self.loaded);
         self.ui_state.runtime_cameras = Some(camera_editor::camera_ui_snapshot(visible));
+        if self.ui_state.camera_monitor.rendered_scene != Some(visible.scene.id()) {
+            self.ui_state.camera_monitor.clear_image();
+        }
+        self.ui_state.camera_path.refresh(
+            self.agent.document().unwrap_or(&self.session.document),
+            self.session.selected.as_deref(),
+            self.session.revision(),
+            visible.scene.id(),
+        );
         let preview_status = self
             .preview
             .as_ref()
@@ -350,6 +360,7 @@ impl AppHandler for EditorApp {
                     self.error = Some(error);
                 } else if discontinuity {
                     self.viewport.invalidate_scene_history();
+                    self.camera_monitor.invalidate_history();
                 }
             }
             if matches!(self.ui_state.camera_view, CameraView::Camera(_))
@@ -404,6 +415,17 @@ impl AppHandler for EditorApp {
             !playing && !material_preview_open && !agent_reviewing,
             self.ui_state.viewport_preferences.show_grid,
             self.ui_state.viewport_preferences.show_bounds,
+        );
+        self.viewport.set_scene_helper_visibility(
+            self.ui_state.viewport_preferences.show_cameras,
+            self.ui_state.viewport_preferences.show_lights,
+        );
+        self.viewport.set_camera_path(
+            self.ui_state
+                .viewport_preferences
+                .show_camera_paths
+                .then(|| self.ui_state.camera_path.path.clone())
+                .flatten(),
         );
         let view = self.viewport.update(
             visible,
@@ -511,6 +533,20 @@ impl AppHandler for EditorApp {
             return;
         };
         self.begin_agent_capture(engine, &camera);
+        // Prepare the displayed scene once. The monitor observes this exact
+        // pose before the main view consumes shared submission history.
+        {
+            let loaded = self
+                .agent_animation_preview
+                .as_mut()
+                .or(self.agent_preview.as_mut())
+                .or(self.material_preview.as_mut())
+                .or(self.preview.as_mut())
+                .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
+                .unwrap_or(&mut self.loaded);
+            loaded.scene.prepare_render();
+        }
+        self.render_camera_monitor(engine);
         let loaded = self
             .agent_animation_preview
             .as_mut()
@@ -519,7 +555,6 @@ impl AppHandler for EditorApp {
             .or(self.preview.as_mut())
             .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
             .unwrap_or(&mut self.loaded);
-        loaded.scene.prepare_render();
         let result =
             self.render_extension
                 .prepare(&mut engine.renderer, &loaded.scene, &loaded.assets);

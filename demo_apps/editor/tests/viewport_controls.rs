@@ -1,7 +1,6 @@
 //! Real egui pointer input checks for controls layered over the scene viewport.
 
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
-use myth_editor::viewport::camera::CameraView;
 use myth_editor::ui;
 use myth_editor::ui::DockTab;
 use myth_editor::ui::TransformMode;
@@ -10,6 +9,7 @@ use myth_editor::ui::UiAction;
 use myth_editor::ui::UiInput;
 use myth_editor::ui::UiOutput;
 use myth_editor::ui::UiState;
+use myth_editor::viewport::camera::CameraView;
 use myth_editor::viewport::controls::ViewportPreferences;
 use myth_scene_io::{NodeDocument, SceneDocument};
 
@@ -93,6 +93,9 @@ impl Harness {
     fn text_position(&self, text: &str) -> Pos2 {
         self.shapes
             .iter()
+            // The camera monitor can repeat a camera-menu label. Egui paints
+            // foreground popups last, so target the visible popup entry first.
+            .rev()
             .find_map(|shape| {
                 text_rect(&shape.shape, text)
                     .filter(|rect| shape.clip_rect.contains(rect.center()))
@@ -122,7 +125,10 @@ fn text_rect(shape: &egui::Shape, needle: &str) -> Option<Rect> {
         egui::Shape::Text(text) if text.galley.text() == needle => {
             Some(Rect::from_min_size(text.pos, text.galley.size()))
         }
-        egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_rect(shape, needle)),
+        egui::Shape::Vec(shapes) => shapes
+            .iter()
+            .rev()
+            .find_map(|shape| text_rect(shape, needle)),
         _ => None,
     }
 }
@@ -213,6 +219,7 @@ fn viewport_menu_updates_preferences_and_blocks_popup_and_dismissal_clicks() {
     assert!(!harness.state.viewport_preferences.show_grid);
     assert!(harness.state.viewport_preferences.show_bounds);
     assert!(egui::Popup::is_any_open(&harness.context));
+    harness.warm();
     let camera = harness.text_position("Active scene camera");
     assert_blocked(&harness.click(camera));
     assert_eq!(harness.state.camera_view, CameraView::ActiveScene);
