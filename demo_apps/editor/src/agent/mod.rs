@@ -14,8 +14,8 @@ mod runner;
 pub use credentials::SessionApiKey;
 pub use discovery::{AvailableModel, ModelDiscovery};
 pub use protocol::{
-    AgentConfig, AgentEvent, AgentRunInput, ConversationMessage, ConversationRole, ServicePreset,
-    ToolReply, ToolRequest,
+    AgentConfig, AgentEvent, AgentRunBudget, AgentRunInput, ConversationMessage, ConversationRole,
+    ServicePreset, ToolReply, ToolRequest,
 };
 pub use runner::AgentRunner;
 

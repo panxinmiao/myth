@@ -139,6 +139,7 @@ fn agent_preferences_load_legacy_defaults_and_roundtrip_without_touching_scene_f
         base_url: "http://127.0.0.1:43123/custom/v1".into(),
         model: "local-scene-authoring-model".into(),
         api_key_env: "MYTH_TEST_AGENT_TOKEN".into(),
+        ..myth_editor::agent::AgentConfig::default()
     };
     let expected = ProjectConfig {
         agent: expected_agent.clone(),
@@ -157,8 +158,9 @@ fn agent_preferences_load_legacy_defaults_and_roundtrip_without_touching_scene_f
             "base_url": expected_agent.base_url,
             "model": expected_agent.model,
             "api_key_env": expected_agent.api_key_env,
+            "run_budget": expected_agent.run_budget,
         }),
-        "agent preferences store connection settings and the environment variable name only"
+        "agent preferences store connection settings, run budgets and the environment variable name only"
     );
     assert!(stored.get("api_key").is_none());
     assert!(stored.get("secret").is_none());

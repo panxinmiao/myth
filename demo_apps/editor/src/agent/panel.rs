@@ -1,8 +1,8 @@
 //! Scene assistant UI. Drawing never performs network or scene operations.
 
 use super::{
-    AgentConfig, AvailableModel, ConversationMessage, ConversationRole, ServicePreset,
-    SessionApiKey,
+    AgentConfig, AgentRunBudget, AvailableModel, ConversationMessage, ConversationRole,
+    ServicePreset, SessionApiKey,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -25,6 +25,10 @@ pub struct AgentUiState {
     pub events: Vec<String>,
     pub status: String,
     pub running: bool,
+    /// A completed run reached one of its configured limits.
+    pub budget_stop: Option<String>,
+    /// Original user request for an explicit continuation from current context.
+    pub continuation_task: Option<String>,
     pub allow_images: bool,
     pub proposal: Option<ProposalUi>,
     pub animation_inspection: Option<AnimationInspectionUi>,
@@ -49,6 +53,7 @@ pub struct ProposalUi {
 #[derive(Clone, Debug)]
 pub enum AgentCommand {
     Send,
+    Continue,
     Cancel,
     Apply,
     Discard,
@@ -157,6 +162,20 @@ fn draw_contents(ui: &mut egui::Ui, state: &mut AgentUiState) -> Vec<AgentComman
             ui.weak("Save connection remembers this service and model on this computer. On Windows, its key is stored in Credential Manager. Model lookup sends no scene data.");
         });
     poll_model_refresh(ui, state, key_lost_focus, &mut commands);
+    run_limits_controls(ui, state, &mut commands);
+    if let Some(reason) = &state.budget_stop {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.colored_label(egui::Color32::YELLOW, reason);
+            if ui
+                .add_enabled(can_continue(state), egui::Button::new("Continue task"))
+                .on_hover_text("Start a new run with fresh limits, the current scene or candidate, the conversation and the original task. The assistant reinspects current state; this does not resume the previous hidden tool transcript.")
+                .clicked()
+            {
+                commands.push(AgentCommand::Continue);
+            }
+            ui.weak("The current candidate remains available for review. Adjust Run limits before continuing if needed.");
+        });
+    }
     if let Some(inspection) = &state.animation_inspection {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -285,6 +304,77 @@ fn can_send(state: &AgentUiState) -> bool {
         && !state.prompt.trim().is_empty()
         && state.config.validate_for_run().is_ok()
         && state.model_blocker().is_none()
+}
+
+fn can_continue(state: &AgentUiState) -> bool {
+    !state.running
+        && !state.connection_busy
+        && state.continuation_task.is_some()
+        && state.config.validate_for_run().is_ok()
+        && state.model_blocker().is_none()
+}
+
+fn run_limits_controls(
+    ui: &mut egui::Ui,
+    state: &mut AgentUiState,
+    commands: &mut Vec<AgentCommand>,
+) {
+    let budget = &state.config.run_budget;
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(format!(
+            "Run limits: {} rounds · {} tools · {} min",
+            budget.max_rounds, budget.max_tool_calls, budget.max_minutes
+        ));
+    });
+    egui::CollapsingHeader::new("Run limits")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add_enabled_ui(!state.running && !state.connection_busy, |ui| {
+                egui::Grid::new("assistant_run_limits")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Model rounds");
+                        ui.add(
+                            egui::DragValue::new(&mut state.config.run_budget.max_rounds)
+                                .range(1..=AgentRunBudget::MAX_ROUNDS)
+                                .speed(1),
+                        )
+                        .on_hover_text("Maximum model requests in one run (1–256). A round is not a reasoning-token limit.");
+                        ui.end_row();
+                        ui.label("Tool calls");
+                        ui.add(
+                            egui::DragValue::new(&mut state.config.run_budget.max_tool_calls)
+                                .range(1..=AgentRunBudget::MAX_TOOL_CALLS)
+                                .speed(1),
+                        )
+                        .on_hover_text("Maximum total tool calls in one run (1–4096).");
+                        ui.end_row();
+                        ui.label("Minutes");
+                        ui.add(
+                            egui::DragValue::new(&mut state.config.run_budget.max_minutes)
+                                .range(1..=AgentRunBudget::MAX_MINUTES)
+                                .speed(1),
+                        )
+                        .on_hover_text("Maximum elapsed run time in minutes (1–240).");
+                        ui.end_row();
+                    });
+                if ui
+                    .add_enabled(
+                        state.config.validate().is_ok(),
+                        egui::Button::new("Save run limits"),
+                    )
+                    .on_hover_text("Save these limits with this connection on this computer. This also saves the current service, model and API key using Save connection.")
+                    .clicked()
+                {
+                    commands.push(AgentCommand::SaveConnection);
+                }
+            });
+            ui.weak("Changes apply to the next Send or Continue. Limits are saved per connection; Save run limits also saves the current connection settings.");
+            ui.weak("Rounds count model requests, not thinking tokens. Individual request and tool timeouts still apply.");
+            if !state.connection_status.is_empty() {
+                ui.label(&state.connection_status);
+            }
+        });
 }
 
 fn connection_controls(
@@ -631,8 +721,7 @@ fn session_key_editor(
 mod tests {
     use super::{
         AgentCommand, AgentConfig, AgentUiState, AnimationInspectionUi, AvailableModel, ProposalUi,
-        ServicePreset, SessionApiKey,
-        can_send, draw, session_key_editor,
+        ServicePreset, SessionApiKey, can_send, draw, session_key_editor,
     };
 
     const SERVICE: &str = "https://model-service.test/v1";
@@ -816,6 +905,7 @@ mod tests {
                         base_url: SERVICE.into(),
                         model: String::new(),
                         api_key_env: String::new(),
+                        ..AgentConfig::default()
                     },
                     ..AgentUiState::default()
                 },
@@ -965,7 +1055,9 @@ mod tests {
             });
             let proposal_before = format!("{:?}", harness.state.proposal);
             let labels: Vec<_> = (0..6)
-                .map(|index| format!("Action {index}: imported camera animation with a long source name"))
+                .map(|index| {
+                    format!("Action {index}: imported camera animation with a long source name")
+                })
                 .collect();
             harness.state.animation_inspection = Some(AnimationInspectionUi {
                 time_seconds: 1.25,
@@ -979,12 +1071,20 @@ mod tests {
                 "+2 more",
                 "Read-only animation sample. SceneLogic is not executed.",
             ] {
-                assert!(harness.shapes.iter().any(|shape| contains_text(&shape.shape, text)));
+                assert!(
+                    harness
+                        .shapes
+                        .iter()
+                        .any(|shape| contains_text(&shape.shape, text))
+                );
             }
             for (index, label) in labels.iter().enumerate() {
                 let compact = crate::ui::display_name::compact_name(label, 28);
                 assert_eq!(
-                    harness.shapes.iter().any(|shape| contains_text(&shape.shape, &compact)),
+                    harness
+                        .shapes
+                        .iter()
+                        .any(|shape| contains_text(&shape.shape, &compact)),
                     index < 4,
                 );
             }
@@ -996,10 +1096,19 @@ mod tests {
             // The status block emits an intent; it neither discards the proposal
             // nor clears inspection before the application handles restoration.
             assert!(harness.state.animation_inspection.is_some());
-            assert!(matches!(harness.click("Discard proposal").as_slice(), [AgentCommand::Discard]));
+            assert!(matches!(
+                harness.click("Discard proposal").as_slice(),
+                [AgentCommand::Discard]
+            ));
             if !running {
-                assert!(matches!(harness.click("Apply proposal").as_slice(), [AgentCommand::Apply]));
-                assert!(matches!(harness.click("Send").as_slice(), [AgentCommand::Send]));
+                assert!(matches!(
+                    harness.click("Apply proposal").as_slice(),
+                    [AgentCommand::Apply]
+                ));
+                assert!(matches!(
+                    harness.click("Send").as_slice(),
+                    [AgentCommand::Send]
+                ));
             }
             assert_eq!(format!("{:?}", harness.state.proposal), proposal_before);
         }
@@ -1208,6 +1317,120 @@ mod tests {
         assert!(harness.click("Clear").is_empty());
         assert!(harness.state.session_key.resolve_for(SERVICE).is_none());
         assert!(harness.frame(10.0, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn run_limits_edit_configuration_and_save_only_on_explicit_click() {
+        let mut harness = ConnectionHarness::default();
+        harness.state.config.model = "test-model".into();
+        harness.settle();
+        assert!(harness.shapes.iter().any(|shape| contains_text(
+            &shape.shape,
+            "Run limits: 40 rounds · 256 tools · 30 min"
+        )));
+        assert!(harness.click("Run limits").is_empty());
+        assert!(harness.frame(1.0, Vec::new()).is_empty());
+        assert!(harness.click("40").is_empty());
+        assert!(
+            harness
+                .frame(0.01, vec![egui::Event::Paste("64".into())])
+                .is_empty()
+        );
+        assert!(
+            harness
+                .frame(
+                    0.01,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: Some(egui::Key::Enter),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                )
+                .is_empty()
+        );
+        assert_eq!(harness.state.config.run_budget.max_rounds, 64);
+        assert!(harness.frame(1.0, Vec::new()).is_empty());
+        assert!(matches!(
+            harness.click("Save run limits").as_slice(),
+            [AgentCommand::SaveConnection]
+        ));
+    }
+
+    #[test]
+    fn run_limits_edit_and_save_are_disabled_during_running_or_connection_work() {
+        for (running, connection_busy) in [(true, false), (false, true)] {
+            let mut harness = ConnectionHarness::default();
+            harness.state.config.model = "test-model".into();
+            harness.settle();
+            assert!(harness.click("Run limits").is_empty());
+            assert!(harness.frame(1.0, Vec::new()).is_empty());
+            harness.state.running = running;
+            harness.state.connection_busy = connection_busy;
+            harness.settle();
+            let before = harness.state.config.run_budget;
+            assert!(harness.click("40").is_empty());
+            assert!(
+                harness
+                    .frame(0.01, vec![egui::Event::Paste("64".into())])
+                    .is_empty()
+            );
+            assert_eq!(harness.state.config.run_budget, before);
+            assert!(harness.click("Save run limits").is_empty());
+        }
+    }
+
+    #[test]
+    fn continue_requires_retained_task_valid_connection_and_model_capabilities() {
+        for case in 0..8 {
+            let mut harness = ConnectionHarness::default();
+            harness.state.config.model = "test-model".into();
+            harness.state.budget_stop = Some("Model round limit reached (40).".into());
+            harness.state.continuation_task = Some("Build an office scene".into());
+            harness.state.proposal = Some(ProposalUi {
+                label: "Office candidate".into(),
+                summary: "The current candidate stays available".into(),
+                ready: true,
+                objects: Vec::new(),
+            });
+            match case {
+                0 => {}
+                1 => harness.state.running = true,
+                2 => harness.state.connection_busy = true,
+                3 => harness.state.continuation_task = None,
+                4 => harness.state.config.model.clear(),
+                5 => harness.state.models.push(available_model(
+                    "test-model",
+                    "Test",
+                    Some(false),
+                    Some(true),
+                )),
+                6 => {
+                    harness.state.allow_images = true;
+                    harness.state.models.push(available_model(
+                        "test-model",
+                        "Test",
+                        Some(true),
+                        Some(false),
+                    ));
+                }
+                7 => harness.state.config.run_budget.max_rounds = 0,
+                _ => unreachable!(),
+            }
+            let task_before = harness.state.continuation_task.clone();
+            let proposal_before = format!("{:?}", harness.state.proposal);
+            harness.settle();
+            let commands = harness.click("Continue task");
+            assert_eq!(
+                matches!(commands.as_slice(), [AgentCommand::Continue]),
+                case == 0,
+                "continuation availability for case {case}"
+            );
+            assert_eq!(harness.state.continuation_task, task_before);
+            assert_eq!(format!("{:?}", harness.state.proposal), proposal_before);
+            assert!(harness.state.prompt.is_empty());
+        }
     }
 
     #[test]

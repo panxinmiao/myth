@@ -155,6 +155,7 @@ impl Server {
             base_url: self.url.clone(),
             model: "mock-model".into(),
             api_key_env: String::new(),
+            ..AgentConfig::default()
         }
     }
 
@@ -250,16 +251,26 @@ fn final_turn(text: &str) -> Response {
 
 fn run_to_end(
     runner: &AgentRunner,
-    mut tool: impl FnMut(ToolRequest),
+    tool: impl FnMut(ToolRequest),
 ) -> (Result<(), String>, Vec<String>) {
+    let (result, messages, _) = run_to_end_with_budgets(runner, tool);
+    (result, messages)
+}
+
+fn run_to_end_with_budgets(
+    runner: &AgentRunner,
+    mut tool: impl FnMut(ToolRequest),
+) -> (Result<(), String>, Vec<String>, Vec<String>) {
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut messages = Vec::new();
+    let mut budgets = Vec::new();
     loop {
         assert!(Instant::now() < deadline, "Agent did not finish");
         match runner.try_recv() {
             Some(AgentEvent::Tool(request)) => tool(request),
             Some(AgentEvent::Assistant(text)) => messages.push(text),
-            Some(AgentEvent::Finished(result)) => return (result, messages),
+            Some(AgentEvent::Finished(result)) => return (result, messages, budgets),
+            Some(AgentEvent::BudgetReached(reason)) => budgets.push(reason),
             Some(AgentEvent::Status(_)) | None => std::thread::sleep(Duration::from_millis(2)),
         }
     }
@@ -1076,6 +1087,7 @@ fn config_and_context_validation_precede_network_activity() {
             base_url: url.into(),
             model: "test".into(),
             api_key_env: String::new(),
+            ..AgentConfig::default()
         };
         assert!(config.validate().is_err());
     }
@@ -1083,6 +1095,7 @@ fn config_and_context_validation_precede_network_activity() {
         base_url: "http://localhost:8080/v1/chat/completions/".into(),
         model: "test".into(),
         api_key_env: String::new(),
+        ..AgentConfig::default()
     };
     assert_eq!(config.endpoint().unwrap().path(), "/v1/chat/completions/");
     let mut oversized = input();
@@ -1091,4 +1104,125 @@ fn config_and_context_validation_precede_network_activity() {
     let mut repeated = input();
     repeated.tools.push(definition("query_scene"));
     assert!(AgentRunner::start(config, repeated).is_err());
+}
+
+#[test]
+fn configured_limits_allow_more_than_ten_rounds_and_thirty_two_tools() {
+    let mut responses = Vec::new();
+    for round in 0..12 {
+        responses.push(tool_turn(
+            (0..3)
+                .map(|tool| call(&format!("r{round}_t{tool}"), "query_scene", "{}"))
+                .collect(),
+        ));
+    }
+    responses.push(final_turn("Completed after 36 tools."));
+    let server = Server::new(responses);
+    let mut config = server.config();
+    config.run_budget.max_rounds = 13;
+    config.run_budget.max_tool_calls = 36;
+    let runner = AgentRunner::start(config, input()).unwrap();
+    let mut tools = 0;
+    let (result, messages, budgets) = run_to_end_with_budgets(&runner, |request| {
+        tools += 1;
+        request
+            .reply
+            .send(ToolReply::json(json!({"ok":true})))
+            .unwrap();
+    });
+    result.unwrap();
+    assert_eq!(tools, 36);
+    assert_eq!(messages, ["Completed after 36 tools."]);
+    assert!(budgets.is_empty());
+    for _ in 0..13 {
+        let request = server.request();
+        assert!(request.body.get("run_budget").is_none());
+    }
+}
+
+#[test]
+fn configured_round_and_tool_stops_are_distinct_from_provider_failures() {
+    for rounds in [true, false] {
+        let response = if rounds {
+            tool_turn(vec![call("one", "query_scene", "{}")])
+        } else {
+            tool_turn(vec![
+                call("one", "query_scene", "{}"),
+                call("two", "query_scene", "{}"),
+            ])
+        };
+        let server = Server::new(vec![response]);
+        let mut config = server.config();
+        config.run_budget.max_rounds = 1;
+        config.run_budget.max_tool_calls = 1;
+        let runner = AgentRunner::start(config, input()).unwrap();
+        let mut executed = 0;
+        let (result, _, budgets) = run_to_end_with_budgets(&runner, |request| {
+            executed += 1;
+            request
+                .reply
+                .send(ToolReply::json(json!({"ok":true})))
+                .unwrap();
+        });
+        assert_eq!(executed, usize::from(rounds));
+        assert_eq!(budgets.len(), 1);
+        assert_eq!(result.unwrap_err(), budgets[0]);
+        assert!(budgets[0].contains(if rounds {
+            "model-round limit (1)"
+        } else {
+            "tool-call limit (1)"
+        }));
+        assert!(budgets[0].contains("Continue task"));
+    }
+    let server = Server::new(vec![Response::raw(400, "{}".into())]);
+    let runner = AgentRunner::start(server.config(), input()).unwrap();
+    let (result, _, budgets) = run_to_end_with_budgets(&runner, no_tools);
+    assert!(result.unwrap_err().contains("HTTP 400"));
+    assert!(budgets.is_empty());
+}
+
+#[test]
+fn total_budget_expiry_cancels_a_pending_tool_and_emits_one_budget_stop() {
+    let server = Server::new(vec![tool_turn(vec![call(
+        "pending",
+        "prepare_scene_edit",
+        "{}",
+    )])]);
+    let runner = AgentRunner::start_resolved(
+        server.config(),
+        input(),
+        RunLimits {
+            total: Duration::from_millis(250),
+            ..RunLimits::default()
+        },
+        None,
+    )
+    .unwrap();
+    let mut held = None;
+    let (result, _, budgets) = run_to_end_with_budgets(&runner, |request| held = Some(request));
+    assert_eq!(budgets.len(), 1);
+    assert_eq!(result.unwrap_err(), budgets[0]);
+    assert!(budgets[0].contains("time limit"));
+    let request = held.unwrap();
+    assert!(request.is_cancelled());
+    assert!(
+        request
+            .reply
+            .send(ToolReply::json(json!({"ok":true})))
+            .is_err()
+    );
+}
+
+#[test]
+fn user_budget_maps_all_three_limits_without_changing_tool_wait() {
+    let budget = super::protocol::AgentRunBudget {
+        max_rounds: 75,
+        max_tool_calls: 500,
+        max_minutes: 45,
+    };
+    let limits = RunLimits::from(budget);
+    assert_eq!(limits.rounds, 75);
+    assert_eq!(limits.tool_calls, 500);
+    assert_eq!(limits.total, Duration::from_mins(45));
+    assert_eq!(limits.tool_wait, Duration::from_mins(2));
 }

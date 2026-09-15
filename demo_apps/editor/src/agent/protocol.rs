@@ -82,6 +82,54 @@ impl ServicePreset {
     }
 }
 
+/// Per-run limits, persisted with a model connection and captured when it starts.
+/// A round is one model response, which may contain multiple tool calls.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentRunBudget {
+    pub max_rounds: usize,
+    pub max_tool_calls: usize,
+    pub max_minutes: u64,
+}
+
+impl Default for AgentRunBudget {
+    fn default() -> Self {
+        Self {
+            max_rounds: 40,
+            max_tool_calls: 256,
+            max_minutes: 30,
+        }
+    }
+}
+
+impl AgentRunBudget {
+    pub const MAX_ROUNDS: usize = 256;
+    pub const MAX_TOOL_CALLS: usize = 4096;
+    pub const MAX_MINUTES: u64 = 240;
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=Self::MAX_ROUNDS).contains(&self.max_rounds) {
+            return Err(format!(
+                "Agent round limit must be between 1 and {}.",
+                Self::MAX_ROUNDS
+            ));
+        }
+        if !(1..=Self::MAX_TOOL_CALLS).contains(&self.max_tool_calls) {
+            return Err(format!(
+                "Agent tool call limit must be between 1 and {}.",
+                Self::MAX_TOOL_CALLS
+            ));
+        }
+        if !(1..=Self::MAX_MINUTES).contains(&self.max_minutes) {
+            return Err(format!(
+                "Agent time limit must be between 1 and {} minutes.",
+                Self::MAX_MINUTES
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Local editor preferences only. The environment variable name is persisted;
 /// its value is resolved when the user explicitly starts a run.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -92,6 +140,7 @@ pub struct AgentConfig {
     pub model: String,
     /// Empty for a local service that does not require authentication.
     pub api_key_env: String,
+    pub run_budget: AgentRunBudget,
 }
 
 impl Default for AgentConfig {
@@ -100,6 +149,7 @@ impl Default for AgentConfig {
             base_url: "https://api.openai.com/v1".into(),
             model: String::new(),
             api_key_env: "OPENAI_API_KEY".into(),
+            run_budget: AgentRunBudget::default(),
         }
     }
 }
@@ -107,6 +157,7 @@ impl Default for AgentConfig {
 impl AgentConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.validate_connection()?;
+        self.run_budget.validate()?;
         if self.model.len() > 256 || self.model.chars().any(char::is_control) {
             return Err("Enter a model name of at most 256 bytes.".into());
         }
@@ -172,7 +223,78 @@ impl AgentConfig {
 
 #[cfg(test)]
 mod connection_tests {
-    use super::{AgentConfig, ServicePreset};
+    use super::{AgentConfig, AgentRunBudget, ServicePreset};
+
+    #[test]
+    fn run_budget_defaults_preserve_legacy_and_partial_preferences() {
+        let config: AgentConfig = serde_json::from_value(serde_json::json!({
+            "base_url": "https://example.com/v1",
+            "model": "test",
+            "api_key_env": "MODEL_KEY"
+        }))
+        .unwrap();
+        assert_eq!(config.run_budget, AgentRunBudget::default());
+        config.validate_for_run().unwrap();
+        let partial: AgentRunBudget =
+            serde_json::from_value(serde_json::json!({"max_rounds": 80})).unwrap();
+        assert_eq!(
+            partial,
+            AgentRunBudget {
+                max_rounds: 80,
+                ..AgentRunBudget::default()
+            }
+        );
+        assert!(
+            serde_json::from_value::<AgentRunBudget>(
+                serde_json::json!({"max_rounds": 80, "rounds": 80})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn run_budget_bounds_are_validated_before_starting_or_persisting() {
+        for budget in [
+            AgentRunBudget {
+                max_rounds: 1,
+                max_tool_calls: 1,
+                max_minutes: 1,
+            },
+            AgentRunBudget {
+                max_rounds: AgentRunBudget::MAX_ROUNDS,
+                max_tool_calls: AgentRunBudget::MAX_TOOL_CALLS,
+                max_minutes: AgentRunBudget::MAX_MINUTES,
+            },
+        ] {
+            AgentConfig {
+                model: "test".into(),
+                run_budget: budget,
+                ..AgentConfig::default()
+            }
+            .validate_for_run()
+            .unwrap();
+        }
+        for (field, values) in [
+            ("max_rounds", [0, AgentRunBudget::MAX_ROUNDS as u64 + 1]),
+            (
+                "max_tool_calls",
+                [0, AgentRunBudget::MAX_TOOL_CALLS as u64 + 1],
+            ),
+            ("max_minutes", [0, AgentRunBudget::MAX_MINUTES + 1]),
+        ] {
+            for value in values {
+                let mut budget = serde_json::to_value(AgentRunBudget::default()).unwrap();
+                budget[field] = value.into();
+                let config = AgentConfig {
+                    model: "test".into(),
+                    run_budget: serde_json::from_value(budget).unwrap(),
+                    ..AgentConfig::default()
+                };
+                assert!(config.validate().is_err(), "{field}={value}");
+                assert!(config.validate_for_run().is_err(), "{field}={value}");
+            }
+        }
+    }
 
     #[test]
     fn presets_and_legacy_chat_urls_share_the_same_models_endpoint() {
@@ -325,6 +447,7 @@ pub enum AgentEvent {
     Status(String),
     Assistant(String),
     Tool(ToolRequest),
+    BudgetReached(String),
     Finished(Result<(), String>),
 }
 

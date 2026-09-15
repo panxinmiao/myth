@@ -452,61 +452,8 @@ impl EditorApp {
                     self.ui_state.inspect_node();
                 }
             }
-            AgentCommand::Send => {
-                if self.agent.runner.is_some()
-                    || self.ui_state.agent.connection_busy
-                    || self.ui_state.agent.prompt.trim().is_empty()
-                {
-                    return;
-                }
-                if let Some(reason) = self.ui_state.agent.model_blocker() {
-                    self.ui_state.agent.status = reason.into();
-                    return;
-                }
-                if let Err(error) = self.agent_edit_guard() {
-                    self.ui_state.agent.status = error;
-                    return;
-                }
-                if self.agent.preparing.is_some() {
-                    return;
-                }
-                self.agent.images_allowed = self.ui_state.agent.allow_images;
-                let mut conversation = self.ui_state.agent.messages.clone();
-                let prompt = self.ui_state.agent.prompt.trim().to_owned();
-                if conversation.len() >= 32 {
-                    conversation.remove(0);
-                }
-                conversation.push(crate::agent::ConversationMessage {
-                    role: ConversationRole::User,
-                    text: prompt.clone(),
-                });
-                let input = AgentRunInput {
-                    system_prompt: SYSTEM_PROMPT.into(),
-                    context: self.agent_context(),
-                    conversation,
-                    tools: tool_definitions(),
-                };
-                let api_key = self
-                    .ui_state
-                    .agent
-                    .session_key
-                    .resolve_for(&self.ui_state.agent.config.base_url);
-                match AgentRunner::start_with_api_key(
-                    self.ui_state.agent.config.clone(),
-                    input,
-                    api_key,
-                ) {
-                    Ok(runner) => {
-                        self.agent.origin = Some(self.agent_stamp());
-                        self.agent.runner = Some(runner);
-                        self.ui_state.agent.running = true;
-                        self.ui_state.agent.message(ConversationRole::User, prompt);
-                        self.ui_state.agent.prompt.clear();
-                        self.ui_state.agent.status = "Thinking…".into();
-                    }
-                    Err(error) => self.ui_state.agent.status = error,
-                }
-            }
+            AgentCommand::Send => self.start_agent_run(false),
+            AgentCommand::Continue => self.start_agent_run(true),
             AgentCommand::Cancel => self.cancel_agent(),
             AgentCommand::Discard => {
                 self.cancel_agent();
@@ -547,7 +494,82 @@ impl EditorApp {
         }
     }
 
+    fn start_agent_run(&mut self, continuing: bool) {
+        if self.agent.runner.is_some()
+            || self.ui_state.agent.connection_busy
+            || self.agent.preparing.is_some()
+        {
+            return;
+        }
+        let ui = &self.ui_state.agent;
+        let prompt = if continuing {
+            if ui.budget_stop.is_none() {
+                return;
+            }
+            let Some(task) = &ui.continuation_task else {
+                return;
+            };
+            task.clone()
+        } else {
+            ui.prompt.trim().to_owned()
+        };
+        if prompt.is_empty() {
+            return;
+        }
+        if let Some(reason) = ui.model_blocker() {
+            self.ui_state.agent.status = reason.into();
+            return;
+        }
+        if let Err(error) = self.agent_edit_guard() {
+            self.ui_state.agent.status = error;
+            return;
+        }
+        self.agent.images_allowed = self.ui_state.agent.allow_images;
+        let input = AgentRunInput {
+            system_prompt: if continuing {
+                format!(
+                    "{SYSTEM_PROMPT}\nThis is a user-requested continuation after a run budget was exhausted. The final user message repeats that task. The model/tool loop has restarted; previous tool receipts are unavailable. Inspect the current scene and proposal again before continuing, preserve completed work and refine the current proposal_id when present. Do not recreate completed objects or claim the interrupted work finished."
+                )
+            } else {
+                SYSTEM_PROMPT.into()
+            },
+            context: self.agent_context(),
+            conversation: run_conversation(&self.ui_state.agent.messages, &prompt),
+            tools: tool_definitions(),
+        };
+        let api_key = self
+            .ui_state
+            .agent
+            .session_key
+            .resolve_for(&self.ui_state.agent.config.base_url);
+        match AgentRunner::start_with_api_key(self.ui_state.agent.config.clone(), input, api_key) {
+            Ok(runner) => {
+                self.agent.origin = Some(self.agent_stamp());
+                self.agent.runner = Some(runner);
+                let ui = &mut self.ui_state.agent;
+                ui.running = true;
+                ui.budget_stop = None;
+                ui.continuation_task = Some(prompt.clone());
+                ui.message(
+                    ConversationRole::User,
+                    if continuing {
+                        "Continue task from the current scene and proposal.".into()
+                    } else {
+                        prompt
+                    },
+                );
+                if !continuing {
+                    ui.prompt.clear();
+                }
+                ui.status = "Thinking…".into();
+            }
+            Err(error) => self.ui_state.agent.status = error,
+        }
+    }
+
     fn cancel_agent(&mut self) {
+        self.ui_state.agent.budget_stop = None;
+        self.ui_state.agent.continuation_task = None;
         if let Some(runner) = self.agent.runner.take() {
             runner.cancel();
         }
@@ -588,6 +610,8 @@ impl EditorApp {
         let mut session = commit_candidate(&self.session, proposal, &self.agent_stamp())?;
         session.selected = self.agent.selection().map(str::to_owned);
         let label = proposal.edit.label.clone();
+        self.ui_state.agent.budget_stop = None;
+        self.ui_state.agent.continuation_task = None;
         self.restore_agent_animation_view();
         let loaded = self.agent_preview.take().expect("checked ready runtime");
         self.agent.proposal = None;
@@ -732,11 +756,18 @@ impl EditorApp {
                         self.agent_tool(request);
                     }
                 }
+                AgentEvent::BudgetReached(reason) => {
+                    self.ui_state.agent.event(reason.clone());
+                    self.ui_state.agent.budget_stop = Some(reason);
+                }
                 AgentEvent::Finished(result) => {
                     self.agent.runner = None;
                     self.ui_state.agent.running = false;
                     self.ui_state.agent.status = match result {
                         Ok(()) => "Ready".into(),
+                        Err(_) if self.ui_state.agent.budget_stop.is_some() => {
+                            "Run limit reached".into()
+                        }
                         Err(error) => error,
                     };
                 }
@@ -1465,9 +1496,62 @@ pub(super) fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// Keep the repeated task intact even after a verbose run filled the visible
+/// conversation. Tool history is deliberately re-read from the fresh context.
+fn run_conversation(
+    messages: &[crate::agent::ConversationMessage],
+    task: &str,
+) -> Vec<crate::agent::ConversationMessage> {
+    let mut history = messages.to_vec();
+    history.push(crate::agent::ConversationMessage {
+        role: ConversationRole::User,
+        text: task.into(),
+    });
+    let mut bytes: usize = history.iter().map(|message| message.text.len()).sum();
+    let mut start = 0;
+    while history.len() - start > 32 || (bytes > 256 * 1024 && start + 1 < history.len()) {
+        bytes -= history[start].text.len();
+        start += 1;
+    }
+    history.drain(..start);
+    history
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continued_task_survives_full_and_verbose_conversation_history() {
+        let task = "场景".repeat(10_922); // 65,532 bytes: valid near-limit UTF-8 prompt.
+        let messages = (0..32)
+            .map(|index| crate::agent::ConversationMessage {
+                role: ConversationRole::Assistant,
+                text: format!("{index}:{}", "x".repeat(60_000)),
+            })
+            .collect::<Vec<_>>();
+        let conversation = run_conversation(&messages, &task);
+        assert_eq!(conversation.last().unwrap().text, task);
+        assert_eq!(conversation.last().unwrap().role, ConversationRole::User);
+        assert!(conversation.len() <= 32);
+        assert!(
+            conversation
+                .iter()
+                .map(|message| message.text.len())
+                .sum::<usize>()
+                <= 256 * 1024
+        );
+        assert!(conversation[conversation.len() - 2].text.starts_with("31:"));
+        AgentRunInput {
+            system_prompt: SYSTEM_PROMPT.into(),
+            context: json!({"proposal_id":"kept-candidate", "base_revision":7}),
+            conversation,
+            tools: tool_definitions(),
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(messages.len(), 32);
+    }
+
     #[test]
     fn model_list_scope_retains_selection_but_rejects_changed_credentials_or_project() {
         let mut ui = AgentUiState::default();

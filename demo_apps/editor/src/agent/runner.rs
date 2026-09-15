@@ -38,10 +38,16 @@ pub(crate) struct RunLimits {
 
 impl Default for RunLimits {
     fn default() -> Self {
+        Self::from(super::protocol::AgentRunBudget::default())
+    }
+}
+
+impl From<super::protocol::AgentRunBudget> for RunLimits {
+    fn from(budget: super::protocol::AgentRunBudget) -> Self {
         Self {
-            rounds: 10,
-            tool_calls: 32,
-            total: Duration::from_mins(5),
+            rounds: budget.max_rounds,
+            tool_calls: budget.max_tool_calls,
+            total: Duration::from_mins(budget.max_minutes),
             tool_wait: Duration::from_mins(2),
         }
     }
@@ -70,7 +76,8 @@ impl AgentRunner {
         config.validate_for_run()?;
         input.validate()?;
         let secret = super::credentials::resolve_api_key(&config, api_key)?;
-        Self::start_resolved(config, input, RunLimits::default(), secret)
+        let limits = RunLimits::from(config.run_budget);
+        Self::start_resolved(config, input, limits, secret)
     }
 
     pub(crate) fn start_resolved(
@@ -96,7 +103,7 @@ impl AgentRunner {
                         biased;
                         () = wait_cancelled(&cancellation) => Err("Cancelled.".into()),
                         result = tokio::time::timeout(limits.total, run_loop(&client, &config, &input, &names, &sender, &cancellation, limits)) => {
-                            result.unwrap_or_else(|_| Err("Agent run reached its time limit.".into()))
+                            result.unwrap_or_else(|_| budget_exhausted(&sender, format!("Agent reached its time limit ({} seconds).", limits.total.as_secs())))
                         }
                     }
                 });
@@ -164,9 +171,11 @@ async fn run_loop(
         emit(
             sender,
             AgentEvent::Status(format!(
-                "Thinking · round {} / {}",
+                "Thinking · round {} / {} · tools {} / {}",
                 round + 1,
-                limits.rounds
+                limits.rounds,
+                count,
+                limits.tool_calls
             )),
         )?;
         let mut request = json!({
@@ -192,9 +201,13 @@ async fn run_loop(
             return Ok(());
         }
         if count + turn.calls.len() > limits.tool_calls {
-            return Err(
-                "Agent reached its tool-call limit. Review the current proposal before continuing."
-                    .into(),
+            return budget_exhausted(
+                sender,
+                format!(
+                    "Agent reached its tool-call limit ({}); the next batch of {} calls was not executed.",
+                    limits.tool_calls,
+                    turn.calls.len()
+                ),
             );
         }
         count += turn.calls.len();
@@ -251,10 +264,17 @@ async fn run_loop(
         // server ignored parallel_tool_calls=false and returned multiple calls.
         messages.extend(images);
     }
-    Err(
-        "Agent reached its model-round limit. Review the current proposal before continuing."
-            .into(),
+    budget_exhausted(
+        sender,
+        format!("Agent reached its model-round limit ({}).", limits.rounds),
     )
+}
+
+fn budget_exhausted(sender: &SyncSender<AgentEvent>, reason: String) -> Result<(), String> {
+    let mut message = reason;
+    message.push_str(" Any ready proposal is kept. Adjust Run limits or choose Continue task to start another run from the current scene and proposal.");
+    emit(sender, AgentEvent::BudgetReached(message.clone()))?;
+    Err(message)
 }
 
 fn initial_messages(input: &AgentRunInput) -> Vec<Value> {
