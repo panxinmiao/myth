@@ -1,19 +1,28 @@
 //! Scene and project file operations, asset imports and unsaved-change prompts.
 
-use std::path::PathBuf;
-use egui::Key;
+use super::{EditorApp, Intent, TaskResult, UnsavedChoice, project_error};
 use crate::project::config as project_config;
 use crate::project::workspace as project_workspace;
 use crate::scene::recovery;
 use crate::scene::session::EditorSession;
-use crate::ui;
 use crate::scene::workflow;
+use crate::ui;
+use egui::Key;
 use myth_project::ProjectSession;
 use myth_project::SceneId;
-use super::{EditorApp, Intent, TaskResult, UnsavedChoice, project_error};
+use std::path::PathBuf;
 
 impl EditorApp {
     pub(super) fn request(&mut self, intent: Intent) {
+        if self.agent_reviewing() {
+            if matches!(intent, Intent::Exit) {
+                self.agent_action(crate::agent::panel::AgentCommand::Discard);
+            } else {
+                self.error =
+                    Some("Apply or discard the assistant proposal before changing scenes.".into());
+                return;
+            }
+        }
         if self.review.is_some() {
             self.error = Some("Apply or cancel the open review before continuing.".into());
             return;
@@ -41,7 +50,11 @@ impl EditorApp {
         self.end_pose();
         if matches!(
             &intent,
-            Intent::New | Intent::NewEmpty | Intent::Showcase(_) | Intent::Open(_) | Intent::Restore(_)
+            Intent::New
+                | Intent::NewEmpty
+                | Intent::Showcase(_)
+                | Intent::Open(_)
+                | Intent::Restore(_)
         ) {
             self.close_material_preview();
         }
@@ -54,7 +67,15 @@ impl EditorApp {
                 };
                 self.spawn(async move {
                     let Some(folder) = rfd::AsyncFileDialog::new()
-                        .set_title(template.map_or_else(|| "Create Myth project — choose or create an empty folder".into(), |template| format!("Create {} demo project — choose or create an empty folder", template.label())))
+                        .set_title(template.map_or_else(
+                            || "Create Myth project — choose or create an empty folder".into(),
+                            |template| {
+                                format!(
+                                    "Create {} demo project — choose or create an empty folder",
+                                    template.label()
+                                )
+                            },
+                        ))
                         .set_directory(root)
                         .pick_folder()
                         .await
@@ -146,8 +167,11 @@ impl EditorApp {
                         return Ok(TaskResult::Cancelled);
                     };
                     let name = scene_display_name(&path);
-                    let install = if empty { project_workspace::create_empty_scene(project, name, path).await? }
-                        else { project_workspace::create_scene(project, name, path).await? };
+                    let install = if empty {
+                        project_workspace::create_empty_scene(project, name, path).await?
+                    } else {
+                        project_workspace::create_scene(project, name, path).await?
+                    };
                     Ok(TaskResult::Workspace {
                         install: Box::new(install),
                         saved: false,
@@ -236,8 +260,15 @@ impl EditorApp {
                 let empty = matches!(intent, Intent::NewEmpty);
                 let base = self.ui_state.project.root.clone();
                 self.spawn(async move {
-                    let session = if empty { EditorSession::from_document(myth_scene_io::SceneDocument::new(), base, None)? }
-                        else { EditorSession::new(base)? };
+                    let session = if empty {
+                        EditorSession::from_document(
+                            myth_scene_io::SceneDocument::new(),
+                            base,
+                            None,
+                        )?
+                    } else {
+                        EditorSession::new(base)?
+                    };
                     let loaded =
                         workflow::instantiate_document(&session.document, &session.asset_base)
                             .await?;
@@ -364,56 +395,113 @@ impl EditorApp {
         match command {
             Command::Project(command) => self.project_action(command),
             Command::ImportModel => self.import(None),
-            Command::ImportGaussian => self.import_gaussian(None, crate::assets::gaussian::import::GaussianImportFormat::Auto),
-            Command::SelectNode(node) => { self.session.selected = Some(node); self.ui_state.inspect_node(); }
+            Command::ImportGaussian => self.import_gaussian(
+                None,
+                crate::assets::gaussian::import::GaussianImportFormat::Auto,
+            ),
+            Command::SelectNode(node) => {
+                self.session.selected = Some(node);
+                self.ui_state.inspect_node();
+            }
             Command::Inspect(id) => {
-                if self.block_unapplied() { return; }
-                if let Some(node) = self.session.document.nodes.iter().find(|node| node.gaussian.as_ref().is_some_and(|g| g.asset == id)) {
-                    self.session.selected = Some(node.id.clone()); self.ui_state.inspect_node();
+                if self.block_unapplied() {
+                    return;
+                }
+                if let Some(node) = self
+                    .session
+                    .document
+                    .nodes
+                    .iter()
+                    .find(|node| node.gaussian.as_ref().is_some_and(|g| g.asset == id))
+                {
+                    self.session.selected = Some(node.id.clone());
+                    self.ui_state.inspect_node();
                 } else {
-                    self.ui_state.selected_asset = Some(id); self.ui_state.inspector = ui::InspectorTab::Material;
+                    self.ui_state.selected_asset = Some(id);
+                    self.ui_state.inspector = ui::InspectorTab::Material;
                 }
             }
             Command::MoveToFolder { key, folder } => {
-                if self.preview.is_some() || self.block_unapplied() { return; }
-                match crate::assets::browser::move_to_folder(&self.session.document, &key, &folder) {
-                    Ok(document) => self.edit(|session| session.apply_document("Move asset to collection", document).map(|_| ())),
+                if self.preview.is_some() || self.block_unapplied() {
+                    return;
+                }
+                match crate::assets::browser::move_to_folder(&self.session.document, &key, &folder)
+                {
+                    Ok(document) => self.edit(|session| {
+                        session
+                            .apply_document("Move asset to collection", document)
+                            .map(|_| ())
+                    }),
                     Err(error) => self.error = Some(error.to_string()),
                 }
             }
             Command::PlaceModel(_) | Command::PlaceGaussian(_) => {
-                if self.preview.is_some() || self.block_unapplied() { return; }
+                if self.preview.is_some() || self.block_unapplied() {
+                    return;
+                }
                 self.finish_inspector();
                 self.viewport.cancel(&mut self.loaded);
                 let session = self.session.clone();
                 self.spawn(async move {
                     let (session, loaded) = match command {
-                        Command::PlaceModel(key) => crate::assets::browser::place_model(session, &key).await?,
-                        Command::PlaceGaussian(id) => crate::assets::gaussian::import::instantiate_asset(session, &id).await?,
+                        Command::PlaceModel(key) => {
+                            crate::assets::browser::place_model(session, &key).await?
+                        }
+                        Command::PlaceGaussian(id) => {
+                            crate::assets::gaussian::import::instantiate_asset(session, &id).await?
+                        }
                         _ => unreachable!(),
                     };
-                    Ok(TaskResult::Install { session: Box::new(session), loaded: Box::new(loaded), saved: false })
+                    Ok(TaskResult::Install {
+                        session: Box::new(session),
+                        loaded: Box::new(loaded),
+                        saved: false,
+                    })
                 });
             }
         }
     }
 
-    pub(super) fn import_gaussian(&mut self, path: Option<PathBuf>, format: crate::assets::gaussian::import::GaussianImportFormat) {
-        if self.block_unapplied() || self.task.is_some() || self.preview.is_some() || self.modal.is_some() || self.review.is_some() { return; }
+    pub(super) fn import_gaussian(
+        &mut self,
+        path: Option<PathBuf>,
+        format: crate::assets::gaussian::import::GaussianImportFormat,
+    ) {
+        if self.block_unapplied()
+            || self.task.is_some()
+            || self.preview.is_some()
+            || self.modal.is_some()
+            || self.review.is_some()
+        {
+            return;
+        }
         self.viewport.cancel(&mut self.loaded);
         self.finish_inspector();
         let session = self.session.clone();
         self.spawn(async move {
-            let path = if let Some(path) = path { path } else {
+            let path = if let Some(path) = path {
+                path
+            } else {
                 let dialog = rfd::AsyncFileDialog::new().set_title("Import 3D Gaussian asset");
-                let dialog = if format == crate::assets::gaussian::import::GaussianImportFormat::MemoryGroveSurfels {
+                let dialog = if format
+                    == crate::assets::gaussian::import::GaussianImportFormat::MemoryGroveSurfels
+                {
                     dialog.add_filter("Memory Grove surfels", &["surfels", "bin"])
-                } else { dialog.add_filter("3D Gaussian", &["ply", "mgs", "myth-gaussian", "surfels"]) };
-                let Some(file) = dialog.pick_file().await else { return Ok(TaskResult::Cancelled); };
+                } else {
+                    dialog.add_filter("3D Gaussian", &["ply", "mgs", "myth-gaussian", "surfels"])
+                };
+                let Some(file) = dialog.pick_file().await else {
+                    return Ok(TaskResult::Cancelled);
+                };
                 file.path().to_path_buf()
             };
-            let (session, loaded) = crate::assets::gaussian::import::import(session, path, format).await?;
-            Ok(TaskResult::Install { session: Box::new(session), loaded: Box::new(loaded), saved: false })
+            let (session, loaded) =
+                crate::assets::gaussian::import::import(session, path, format).await?;
+            Ok(TaskResult::Install {
+                session: Box::new(session),
+                loaded: Box::new(loaded),
+                saved: false,
+            })
         });
     }
 
@@ -518,6 +606,11 @@ impl EditorApp {
     }
 
     pub(super) fn block_unapplied(&mut self) -> bool {
+        if self.agent_reviewing() {
+            self.error =
+                Some("Apply or discard the assistant proposal before editing the scene.".into());
+            return true;
+        }
         let pending = self.ui_state.pending_panels();
         if pending.is_empty() {
             return false;
@@ -563,19 +656,25 @@ pub(super) fn open_intent(path: PathBuf) -> Intent {
 }
 
 pub(super) fn is_project_path(path: &std::path::Path) -> bool {
-    path.is_dir() || path.file_name().is_some_and(|name| {
-        name.to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(".myth-project.json")
-    })
+    path.is_dir()
+        || path.file_name().is_some_and(|name| {
+            name.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".myth-project.json")
+        })
 }
 
 pub(super) fn project_display_name(path: &std::path::Path) -> String {
-    path.file_name()
-        .map_or_else(|| "Myth project".into(), |name| name.to_string_lossy().into_owned())
+    path.file_name().map_or_else(
+        || "Myth project".into(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
-pub(super) fn catalog_scene_for_path(project: &ProjectSession, path: &std::path::Path) -> Option<SceneId> {
+pub(super) fn catalog_scene_for_path(
+    project: &ProjectSession,
+    path: &std::path::Path,
+) -> Option<SceneId> {
     project_workspace::find_scene(project, path)
 }
 

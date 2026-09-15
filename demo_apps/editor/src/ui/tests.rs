@@ -220,3 +220,143 @@ fn busy_old_document_does_not_reset_candidate_panel_selection_or_drafts() {
     assert_eq!(panel_state(&state), selected_candidate);
     assert!(state.pending_panels().is_empty());
 }
+
+#[test]
+fn ready_candidate_allows_behavior_selection_across_busy_frames_without_writes() {
+    use crate::agent::panel::{AgentUiState, ProposalUi};
+    use myth_scene_io::{BehaviorDocument, BehaviorOwner, BehaviorPhase};
+
+    fn text_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            egui::Shape::Vec(shapes) => {
+                shapes.iter().find_map(|shape| text_position(shape, label))
+            }
+            _ => None,
+        }
+    }
+
+    let mut document = SceneDocument::new();
+    document.nodes.push(NodeDocument::new("subject"));
+    document.roots.push("subject".into());
+    for id in ["first-rotator", "second-rotator"] {
+        document.behaviors.push(BehaviorDocument {
+            id: id.into(),
+            owner: BehaviorOwner::Node("subject".into()),
+            enabled: true,
+            phase: BehaviorPhase::BeforeAnimation,
+            type_id: "myth.rotator".into(),
+            version: 1,
+            params: serde_json::json!({"axis": [0.0, 1.0, 0.0], "degrees_per_second": 30.0}),
+            state: None,
+            node_refs: BTreeMap::new(),
+            asset_refs: BTreeMap::new(),
+        });
+    }
+    document.validate().unwrap();
+    let original = document.clone();
+    let mut state = UiState {
+        inspector: InspectorTab::Logic,
+        agent: AgentUiState {
+            proposal: Some(ProposalUi {
+                label: "Review two behaviors".into(),
+                summary: "Two registered behaviors in the loaded candidate".into(),
+                ready: true,
+                objects: Vec::new(),
+            }),
+            ..AgentUiState::default()
+        },
+        ..UiState::default()
+    };
+    state.inspect_behavior("first-rotator");
+    let context = egui::Context::default();
+    let frame = |state: &mut UiState, events| {
+        // Egui may repeat a layout pass. Keep application state from one pass,
+        // matching a single editor frame instead of applying a click twice.
+        let before = state.clone();
+        let mut next = None;
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1800.0),
+                )),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |root| {
+                let mut drawn = before.clone();
+                let output = draw(
+                    root,
+                    &mut drawn,
+                    UiInput {
+                        document: &document,
+                        selection: Some("subject"),
+                        path: None,
+                        dirty: true,
+                        busy: true,
+                        playing: false,
+                        can_undo: false,
+                        can_redo: false,
+                        error: None,
+                        preview: None,
+                    },
+                );
+                assert!(
+                    output.actions.is_empty(),
+                    "candidate inspection must not emit document or runtime commands"
+                );
+                if next.is_none() {
+                    next = Some(drawn);
+                }
+            },
+        );
+        *state = next.unwrap();
+        output
+    };
+    for _ in 0..3 {
+        frame(&mut state, Vec::new());
+    }
+    assert_eq!(state.logic.selected_behavior(), Some("first-rotator"));
+
+    for (label, expected) in [
+        ("2. Rotator", "second-rotator"),
+        ("1. Rotator", "first-rotator"),
+        ("2. Rotator", "second-rotator"),
+        ("Remove behavior", "second-rotator"),
+    ] {
+        let output = frame(&mut state, Vec::new());
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                text_position(&shape.shape, label)
+                    .filter(|point| shape.clip_rect.contains(*point))
+            })
+            .unwrap_or_else(|| panic!("visible behavior widget: {label}"));
+        for pressed in [true, false] {
+            frame(
+                &mut state,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(state.logic.selected_behavior(), Some(expected), "{label}");
+        for _ in 0..3 {
+            frame(&mut state, Vec::new());
+            assert_eq!(state.logic.selected_behavior(), Some(expected), "{label}");
+            assert!(state.pending_panels().is_empty());
+        }
+    }
+    assert_eq!(document, original);
+}

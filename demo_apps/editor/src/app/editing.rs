@@ -1,23 +1,23 @@
 //! Atomic authoring edits and isolated animation, pose and material previews.
 
-use std::time::Instant;
-use myth::resources::Input;
-use myth::scene_io::LoadedScene;
-use myth::scene_io::Result as IoResult;
+use super::{DeferredPreview, EditorApp, Intent, PoseEditing, Review, TaskResult};
 use crate::animation::pose as animation_pose;
 use crate::animation::pose::PoseSession;
 use crate::animation::preview::PreviewCommand;
 use crate::animation::preview::PreviewController;
 use crate::animation::workbench::WorkbenchCommand;
-use crate::viewport::camera as camera_editor;
-use crate::viewport::camera::CameraView;
 use crate::scene::recovery;
-use crate::ui::review::ReviewChoice;
 use crate::scene::runtime_sync;
 use crate::scene::session::EditorSession;
-use crate::ui::UiAction;
 use crate::scene::workflow;
-use super::{EditorApp, Intent, TaskResult, PoseEditing, DeferredPreview, Review};
+use crate::ui::UiAction;
+use crate::ui::review::ReviewChoice;
+use crate::viewport::camera as camera_editor;
+use crate::viewport::camera::CameraView;
+use myth::resources::Input;
+use myth::scene_io::LoadedScene;
+use myth::scene_io::Result as IoResult;
+use std::time::Instant;
 
 impl EditorApp {
     pub(super) fn stop_viewport_preview(&mut self) {
@@ -28,7 +28,12 @@ impl EditorApp {
         self.pending_preview.clear();
     }
 
-    pub(super) fn install_scene(&mut self, session: EditorSession, loaded: LoadedScene, saved: bool) {
+    pub(super) fn install_scene(
+        &mut self,
+        session: EditorSession,
+        loaded: LoadedScene,
+        saved: bool,
+    ) {
         if !saved
             && !session.can_undo()
             && session
@@ -114,6 +119,14 @@ impl EditorApp {
     }
 
     pub(super) fn action(&mut self, action: UiAction, editing: bool) {
+        if let UiAction::Agent(command) = action {
+            self.agent_action(command);
+            return;
+        }
+        if self.agent_reviewing() {
+            self.inspect_agent_action(action);
+            return;
+        }
         let editing = editing && !matches!(action, UiAction::ApplyDocument { .. });
         if let UiAction::Runtime(command) = action {
             self.runtime_action(command);
@@ -125,7 +138,8 @@ impl EditorApp {
         }
         if matches!(action, UiAction::PlayStop) && self.preview.is_some() {
             self.stop_viewport_preview();
-            self.ui_state.record_event("Viewport preview stopped; authoring state restored.");
+            self.ui_state
+                .record_event("Viewport preview stopped; authoring state restored.");
             return;
         }
         if matches!(action, UiAction::ClearError) {
@@ -166,7 +180,9 @@ impl EditorApp {
             return;
         }
         if let UiAction::InspectBehavior(id) = action {
-            if !self.block_unapplied() { self.ui_state.inspect_behavior(&id); }
+            if !self.block_unapplied() {
+                self.ui_state.inspect_behavior(&id);
+            }
             return;
         }
         if matches!(
@@ -209,7 +225,10 @@ impl EditorApp {
             return;
         }
         match action {
-            UiAction::Content(_) | UiAction::InspectBehavior(_) => unreachable!("handled content command"),
+            UiAction::Agent(_) => unreachable!("handled assistant command"),
+            UiAction::Content(_) | UiAction::InspectBehavior(_) => {
+                unreachable!("handled content command")
+            }
             UiAction::ImportGaussian(format) => self.import_gaussian(None, format),
             UiAction::AddOrbit(camera) => {
                 let mut document = self.session.document.clone();
@@ -217,7 +236,11 @@ impl EditorApp {
                     Ok(behavior) => {
                         let id = behavior.id.clone();
                         document.behaviors.push(behavior);
-                        self.edit(|session| session.apply_document("Add Orbit controller", document).map(|_| ()));
+                        self.edit(|session| {
+                            session
+                                .apply_document("Add Orbit controller", document)
+                                .map(|_| ())
+                        });
                         self.ui_state.inspect_behavior(&id);
                     }
                     Err(error) => self.error = Some(error.to_string()),
@@ -234,7 +257,11 @@ impl EditorApp {
             } else {
                 Intent::New
             }),
-            UiAction::NewEmpty => self.request(if self.project.is_some() { Intent::NewEmptyProjectScene } else { Intent::NewEmpty }),
+            UiAction::NewEmpty => self.request(if self.project.is_some() {
+                Intent::NewEmptyProjectScene
+            } else {
+                Intent::NewEmpty
+            }),
             UiAction::NewShowcase(preset) => self.request(Intent::Showcase(preset)),
             UiAction::ImportLut => self.import_lut(),
             UiAction::Open => self.request(Intent::Open(None)),
@@ -322,7 +349,7 @@ impl EditorApp {
 
     pub(super) fn workbench_action(&mut self, command: WorkbenchCommand) {
         match command {
-            WorkbenchCommand::Inspect(_) => {}, // Consumed by the UI selection coordinator.
+            WorkbenchCommand::Inspect(_) => {} // Consumed by the UI selection coordinator.
             WorkbenchCommand::Begin {
                 player,
                 action,
@@ -371,7 +398,10 @@ impl EditorApp {
     pub(super) fn start_pose(&mut self, mut session: PoseSession) {
         if self.project_runtime.active() {
             self.project_runtime.stop(&mut self.ui_state.runtime);
-            self.deferred_viewport = Some((DeferredPreview::Pose(Box::new(session)), self.session.revision()));
+            self.deferred_viewport = Some((
+                DeferredPreview::Pose(Box::new(session)),
+                self.session.revision(),
+            ));
             return;
         }
         self.close_material_preview();
@@ -556,7 +586,10 @@ impl EditorApp {
     pub(super) fn start_preview(&mut self, initial_command: Option<PreviewCommand>) {
         if self.project_runtime.active() {
             self.project_runtime.stop(&mut self.ui_state.runtime);
-            self.deferred_viewport = Some((DeferredPreview::Scene(initial_command), self.session.revision()));
+            self.deferred_viewport = Some((
+                DeferredPreview::Scene(initial_command),
+                self.session.revision(),
+            ));
             return;
         }
         self.end_pose();
@@ -577,7 +610,9 @@ impl EditorApp {
         let document = self.session.document.clone();
         let base = self.session.asset_base.clone();
         self.spawn(async move {
-            let loaded = crate::assets::materials::library::instantiate_preview(&document, &id, &base).await?;
+            let loaded =
+                crate::assets::materials::library::instantiate_preview(&document, &id, &base)
+                    .await?;
             Ok(TaskResult::MaterialPreview {
                 id,
                 loaded: Box::new(loaded),

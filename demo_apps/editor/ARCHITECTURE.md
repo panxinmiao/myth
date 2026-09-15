@@ -2,19 +2,21 @@
 
 编辑器是 `demo_apps/editor` 中的应用层。引擎负责场景、资源、动画、渲染和持久化；编辑器负责制作状态、操作事务、工作区和预览会话。当前按职责整理目录，便于继续扩展，也为以后单独迁移编辑器项目保留依赖边界。操作说明见 [README](README.md)，阶段规划见 [ROADMAP](ROADMAP.md)。
 
-## 九个顶层职责
+## 十一个顶层职责
 
 [`src/lib.rs`](src/lib.rs) 公开以下模块。领域内部既可以有数据操作，也可以有对应面板；`ui` 负责组合工作区，不集中承载所有领域逻辑。
 
 | 模块 | 主要职责与内部落点 |
 | --- | --- |
+| [`authoring`](src/authoring/mod.rs) | 可序列化的创作操作、能力 Schema、稳定 ID 查询和纯数据候选准备；复用各领域的校验与编辑函数 |
+| [`agent`](src/agent/mod.rs) | 模型连接、可取消的工具循环、对话面板和视口图像编码；不直接拥有或写入场景文档 |
 | [`app`](src/app/mod.rs) | `EditorApp` 状态与应用生命周期；执行 UI 请求、协调后台任务、安装场景候选结果、管理各类预览 |
 | [`ui`](src/ui/mod.rs) | 菜单、层级树、通用属性检查器、工作区布局；持有面板状态，输出 `UiAction` |
 | [`scene`](src/scene/mod.rs) | `session` 持有作者文档、选择和 Undo；`workflow` 执行 IO 与构造运行时；`runtime_sync` 同步属性；`recovery` 管理恢复快照 |
 | [`project`](src/project/mod.rs) | `catalog` / `workspace` 管理项目与多场景；`assets` 诊断项目资源；`runtime` 管理 Rust 构建与宿主；`config` / `renderer_preferences` / `source_watch` 管理偏好和来源变化 |
 | [`assets`](src/assets/mod.rs) | `browser` 管理内容库和放置；`reimport` 合并来源更新；`gaussian` 负责导入与检查；`materials` 负责材质库、编辑与 SSS profile |
 | [`animation`](src/animation/mod.rs) | `authoring` / `curves` 与 `keyframes` 处理制作数据；`editor` / `workbench` 提供面板；`pose` / `preview` 隔离采样状态；`selection` / `runtime_sync` 协调选择和安装 |
-| [`behavior`](src/behavior/mod.rs) | `editor` 管理行为实例和草稿；`inspector` 根据 schema 生成表单；`sources` 生成、登记与定位 Rust 类型；`code_editor` 管理源文件编辑 |
+| [`behavior`](src/behavior/mod.rs) | `editor` 管理行为实例和草稿；`inspector` 根据 schema 生成表单；`sources` 生成、登记与定位 Rust 类型；`code_editor` 提供源码只读查看和外部编辑入口 |
 | [`viewport`](src/viewport/mod.rs) | `controller` 实现编辑导航、拾取和 Gizmo；`camera` 编辑场景镜头；`settings` 管理编辑相机偏好；`controls` 绘制视口工具；`input` 路由播放输入；`interaction` 定义共享变换模式 |
 | [`demo_support`](src/demo_support/mod.rs) | `scenes` 组装参考工程；`templates` 提供演示宿主；`showcase_authoring` / `gpu_fields` 保留代码工厂；显式注册示例 codec 并适配渲染 |
 
@@ -26,6 +28,7 @@
 | --- | --- |
 | [`app/mod.rs`](src/app/mod.rs) | 应用状态、操作意图、后台结果和待处理会话类型；公开应用类型与 smoke 入口 |
 | [`app/lifecycle.rs`](src/app/lifecycle.rs) | `AppHandler` 初始化、窗口事件、逐帧更新、渲染与退出；收集输入和快捷键 |
+| [`app/agent.rs`](src/app/agent.rs) | 主线程工具调度、项目/场景/版本保护、异步候选加载与一次 Undo 提交、带来源信息的视口观察 |
 | [`app/editing.rs`](src/app/editing.rs) | UI 编辑请求、Inspector 事务、场景候选安装、动画与姿态制作、场景和材质预览 |
 | [`app/files.rs`](src/app/files.rs) | 新建、打开、导入、保存、内容放置，以及未保存或未应用修改的处理 |
 | [`app/project.rs`](src/app/project.rs) | 项目命令、多场景清单操作、构建与独立宿主控制、行为源码命令 |
@@ -154,6 +157,12 @@ Grid/Volume 代码示例位于 [`demo_apps/editor/crates/gpu_lights`](crates/gpu
 
 ## 新能力放在哪里
 
+新增创作能力遵循“可发现、可理解、可执行、可检查、可撤销”的约定：参数与引用规则有描述；操作有明确类型和失败结果；先验证候选，再通过文档事务安装；查询能够观察实际结果。面板与工具复用领域函数，模型供应商协议留在编辑器 Agent 层。第一版只对已实现的工具范围提供这些保证，不把现有全部 UI 功能声明为已经工具化。详见[场景助手与创作 API](../../docs/editor-agent.md)。
+
+模型请求和候选准备在后台执行。候选的基础项目、场景路径、资源根和文档 revision 在加载完成与最终 Apply 时复核；未 Apply 面板、拖动、播放和文件任务阻止提交。原始场景在候选审查期间保留，Apply 创建一条 Undo。工具无法自行 Apply、保存、执行 shell 或生成源码。停止模型会使排队中的旧工具失效；源码和磁盘写入不属于场景 Undo。
+
+视口观察使用渲染器 final-LDR 单帧回读，仅编码场景图像范围。请求与帧绑定 revision、proposal ID、相机与帧时间；错误渲染、过期候选与超时不会返回冒充有效场景的图片。图像编码在后台完成，最长边 1280，完整 data URL 至多 4 MiB。模型连接配置属于 `.myth-editor` 本地偏好，API key 仅在显式 Send 时从环境读取。
+
 | 需求 | 首选落点 |
 | --- | --- |
 | 新持久化字段或运行时行为 | 先在引擎 / `myth_scene_io` 定义数据和加载契约，再在对应编辑器领域接入事务与表单 |
@@ -184,3 +193,13 @@ Grid/Volume 代码示例位于 [`demo_apps/editor/crates/gpu_lights`](crates/gpu
 - 用新目录生成普通 Rust 行为项目，以独立 Cargo workspace 离线构建 Release 宿主；成功导出 `project.spinner` 目录并模拟 60 帧，节点旋转符合预期，作者场景文件保持不变。
 
 目录新建在独立暂存目录中准备内容，完成后发布并从最终路径重开；显式旧清单创建 API 保持原行为。项目与场景 schema 不变，Rust 预览 SDK 的包名和协议不变，旧本地 SDK path 依赖需要按迁移说明调整。
+
+## 场景助手 AI1 验证（2026-09-15）
+
+- 265 项测试通过：199 项 Editor 单元测试、66 项创作、配置、项目工作区、宿主 UI、动画工作区和视口集成测试。单元测试使用默认并行模式，包含本机 HTTP 工具调用、取消、超时、响应限制及可选图片传输。
+- 从空场景创建展示对象、材质、镜头和 5 秒 TRS 动画，实际加载、推进动画、保存重开并一次 Undo；从已有 GLB 来源放置、再编辑时源文件保持原样。验证失败和过期候选不改变作者文档。
+- 实际 egui 鼠标交互验证候选审核时可切换行为选择，跨帧保留且禁用删除；连接偏好兼容旧配置，仅保存服务地址、模型和密钥环境变量名称，不改写场景或项目清单。
+- Release 编辑器完成 18 个 GPU/UI smoke 状态；视口回读经过实际 GPU 帧、裁切与图片编码，只包含场景图像。界面截图另用于检查 Assistant 配置、候选和中文显示。
+- Editor 所有 targets/features 通过严格 Clippy（`--no-deps`）。完整依赖链的 Clippy 仍受到 `myth_gaussian` 既有警告影响，本次未修改该 crate。
+
+模型协议使用本机 HTTP 测试服务验证；未使用用户密钥调用真实云端服务。模型生成效果与各兼容服务的实际支持情况，需要使用配置好的 endpoint/model 另行验收。GPU smoke 的助手候选来自确定性工具请求，不冒充真实模型生成结果。

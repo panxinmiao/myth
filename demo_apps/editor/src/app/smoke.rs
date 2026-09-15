@@ -1,5 +1,6 @@
 //! Render the actual editor UI and starter scene without creating a window.
 
+use base64::Engine as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -29,13 +30,13 @@ use crate::project::panel::ProjectUiState;
 use crate::project::panel::ProjectView;
 use crate::scene::recovery;
 use crate::scene::session::EditorSession;
+use crate::scene::workflow;
 use crate::ui;
 use crate::ui::DockTab;
 use crate::ui::InspectorTab;
 use crate::ui::UiInput;
 use crate::ui::UiState;
 use crate::viewport::controller::Viewport;
-use crate::scene::workflow;
 
 const WIDTH: u32 = 1440;
 const HEIGHT: u32 = 900;
@@ -149,7 +150,9 @@ pub fn run() -> myth::Result<()> {
     let mut reimport_review = None;
     let mut cleanup_review = None;
     let mut source_authoring_document = None;
-    for frame_index in 0..224 {
+    let mut assistant_capture = None;
+    let mut assistant_observed = false;
+    for frame_index in 0..248 {
         let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
@@ -325,6 +328,62 @@ pub fn run() -> myth::Result<()> {
                 ),
             });
         }
+        if frame_index == 224 {
+            source_authoring_document = None;
+            state = UiState::default();
+            state.dock = DockTab::Agent;
+        }
+        if frame_index == 232 {
+            state.agent.config.model = "your-configured-model".into();
+            // An explicit Send collapses setup; the fixture uses the same UI
+            // transition without connecting to a real model service.
+            state.agent.running = true;
+            let prepared = crate::authoring::prepare_builtin(
+                &session,
+                crate::authoring::EditRequest {
+                    base_revision: session.revision(),
+                    label: "Add a display sphere".into(),
+                    operations: vec![crate::authoring::EditOperation::CreateNode {
+                        alias: "display".into(),
+                        kind: crate::authoring::NodeKind::Sphere,
+                        name: "Display sphere".into(),
+                        parent: None,
+                    }],
+                },
+            )
+            .expect("prepare a real typed assistant candidate");
+            loaded = pollster::block_on(workflow::instantiate_document(
+                &prepared.document,
+                &session.asset_base,
+            ))
+            .expect("load assistant candidate");
+            session =
+                EditorSession::from_document(prepared.document, session.asset_base.clone(), None)
+                    .unwrap();
+            state.agent.proposal = Some(crate::agent::panel::ProposalUi {
+                label: prepared.label,
+                summary: prepared
+                    .summary
+                    .iter()
+                    .map(|s| s.description.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                ready: true,
+                objects: vec![],
+            });
+            state.agent.status = "Candidate ready for review".into();
+            state.agent.message(
+                crate::agent::ConversationRole::User,
+                "请给场景添加一个展示球。".into(),
+            );
+            state.agent.message(
+                crate::agent::ConversationRole::Assistant,
+                "展示球已出现在候选预览中。点击 Apply proposal 后保留修改，并可一次撤销。".into(),
+            );
+        }
+        if frame_index == 233 {
+            state.agent.running = false;
+        }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
@@ -350,7 +409,9 @@ pub fn run() -> myth::Result<()> {
                         selection: session.selected.as_deref(),
                         path: session.path.as_deref(),
                         dirty: session.is_dirty(),
-                        busy: reimport_review.is_some() || cleanup_review.is_some(),
+                        busy: reimport_review.is_some()
+                            || cleanup_review.is_some()
+                            || state_before.agent.proposal.is_some(),
                         playing,
                         can_undo: session.can_undo(),
                         can_redo: session.can_redo(),
@@ -447,6 +508,14 @@ pub fn run() -> myth::Result<()> {
             false,
         );
         let camera = viewport.render_camera().expect("editor navigation camera");
+        if frame_index == 240 {
+            assistant_capture = Some(
+                engine
+                    .renderer
+                    .request_frame_readback()
+                    .expect("request actual scene frame"),
+            );
+        }
         let primitives = context.tessellate(output.shapes, output.pixels_per_point);
         let device = engine.renderer.device().expect("headless device");
         let queue = engine.renderer.queue().expect("headless queue");
@@ -481,13 +550,41 @@ pub fn run() -> myth::Result<()> {
                 }
             })
             .render();
+        if let Some(id) = assistant_capture
+            && let Some(frame) = engine
+                .renderer
+                .try_take_frame_readback(id)
+                .expect("poll assistant viewport capture")
+        {
+            let rect = viewport.content_rect().expect("scene image rect");
+            let crop = [
+                rect.left().ceil() as u32,
+                rect.top().ceil() as u32,
+                (rect.right().floor() - rect.left().ceil()) as u32,
+                (rect.bottom().floor() - rect.top().ceil()) as u32,
+            ];
+            let (uri, dimensions) = crate::agent::observation::encode_viewport(frame, crop)
+                .expect("encode actual GPU observation");
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(uri.split_once(',').unwrap().1)
+                .unwrap();
+            let captured = image::load_from_memory(&bytes).unwrap();
+            assert_eq!([captured.width(), captured.height()], dimensions);
+            assert!(dimensions[0] <= 1280 && dimensions[1] <= 1280 && dimensions[0] < WIDTH);
+            captured
+                .save(base.join("target/editor-agent-viewport.png"))
+                .unwrap();
+            assistant_capture = None;
+            assistant_observed = true;
+            println!("Assistant final-LDR viewport capture passed: {dimensions:?}");
+        }
         // Retain uploads across warm-up frames, and retire fonts only after
         // their final draw has reached queue submission.
         for id in &output.textures_delta.free {
             ui_renderer.free_texture(id);
         }
         if [
-            3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223,
+            3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223, 231, 247,
         ]
         .contains(&frame_index)
         {
@@ -507,9 +604,11 @@ pub fn run() -> myth::Result<()> {
                 171 => "editor-animation-authoring.png",
                 175 => "editor-animation-scrolled.png",
                 199 => "editor-new-behavior.png",
-                _ => "editor-behavior-source.png",
+                223 => "editor-behavior-source.png",
+                231 => "editor-agent-settings.png",
+                _ => "editor-agent-proposal.png",
             };
-            if frame_index >= 199 {
+            if (199..=223).contains(&frame_index) {
                 let title = if frame_index == 199 {
                     "New Rust behavior"
                 } else {
@@ -527,6 +626,10 @@ pub fn run() -> myth::Result<()> {
             save_frame(&mut engine, &base, final_viewport, name)?;
         }
     }
+    assert!(
+        assistant_observed,
+        "Assistant GPU capture must complete without consuming the render camera twice"
+    );
     Ok(())
 }
 

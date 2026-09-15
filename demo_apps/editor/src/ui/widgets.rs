@@ -12,6 +12,7 @@ pub(super) const ACCENT: Color32 = Color32::from_rgb(113, 189, 175);
 pub(super) const MUTED: Color32 = Color32::from_rgb(143, 151, 160);
 
 pub fn configure_style(ctx: &egui::Context) {
+    super::fonts::configure(ctx);
     let mut style = (*ctx.global_style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = Color32::from_rgb(27, 30, 34);

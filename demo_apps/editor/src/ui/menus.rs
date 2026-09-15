@@ -1,19 +1,19 @@
 //! Application menus and preview transport controls.
 
-use std::path::Path;
-use egui::RichText;
-use egui::Ui;
-use crate::animation::preview::PreviewCommand;
-use crate::ui::display_name;
-use crate::project::panel::ProjectCommand;
-use crate::scene::session::AddKind;
 use super::state::DockTab;
 use super::state::InspectorTab;
-use super::state::UiState;
-use super::state::UiInput;
 use super::state::UiAction;
+use super::state::UiInput;
+use super::state::UiState;
 use super::widgets::ACCENT;
 use super::widgets::MUTED;
+use crate::animation::preview::PreviewCommand;
+use crate::project::panel::ProjectCommand;
+use crate::scene::session::AddKind;
+use crate::ui::display_name;
+use egui::RichText;
+use egui::Ui;
+use std::path::Path;
 
 pub(super) fn menu_item(
     ui: &mut Ui,
@@ -31,25 +31,54 @@ pub(super) fn menu_item(
     }
 }
 
-pub(super) fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
+pub(super) fn menu_bar(
+    ui: &mut Ui,
+    state: &mut UiState,
+    input: &UiInput<'_>,
+    actions: &mut Vec<UiAction>,
+) {
     egui::MenuBar::new().ui(ui, |ui| {
         ui.label(RichText::new("MYTH").strong().size(16.0).color(ACCENT));
         ui.add_space(8.0);
         ui.add_enabled_ui(!input.busy && !input.playing, |ui| {
             ui.menu_button("File", |ui| {
                 for (label, command) in [
-                    ("New project...", crate::project::catalog::CatalogCommand::NewProject),
-                    ("Open project folder...", crate::project::catalog::CatalogCommand::OpenProject),
-                    ("Save project", crate::project::catalog::CatalogCommand::SaveProject),
-                    ("Close project", crate::project::catalog::CatalogCommand::CloseProject),
+                    (
+                        "New project...",
+                        crate::project::catalog::CatalogCommand::NewProject,
+                    ),
+                    (
+                        "Open project folder...",
+                        crate::project::catalog::CatalogCommand::OpenProject,
+                    ),
+                    (
+                        "Save project",
+                        crate::project::catalog::CatalogCommand::SaveProject,
+                    ),
+                    (
+                        "Close project",
+                        crate::project::catalog::CatalogCommand::CloseProject,
+                    ),
                 ] {
-                    menu_item(ui, label, "", UiAction::Project(ProjectCommand::Catalog(command)), actions);
+                    menu_item(
+                        ui,
+                        label,
+                        "",
+                        UiAction::Project(ProjectCommand::Catalog(command)),
+                        actions,
+                    );
                 }
                 ui.menu_button("Create demo project", |ui| {
                     for template in crate::demo_support::scenes::ShowcaseProject::ALL {
-                        menu_item(ui, template.label(), "", UiAction::Project(ProjectCommand::Catalog(
-                            crate::project::catalog::CatalogCommand::CreateShowcase(template)
-                        )), actions);
+                        menu_item(
+                            ui,
+                            template.label(),
+                            "",
+                            UiAction::Project(ProjectCommand::Catalog(
+                                crate::project::catalog::CatalogCommand::CreateShowcase(template),
+                            )),
+                            actions,
+                        );
                     }
                 });
                 ui.separator();
@@ -59,7 +88,16 @@ pub(super) fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, ac
                     for template in crate::demo_support::scenes::ShowcaseProject::ALL {
                         ui.menu_button(template.label(), |ui| {
                             for &preset in template.presets() {
-                                menu_item(ui, preset.label().split_once(" / ").map_or(preset.label(), |(_, name)| name), "", UiAction::NewShowcase(preset), actions);
+                                menu_item(
+                                    ui,
+                                    preset
+                                        .label()
+                                        .split_once(" / ")
+                                        .map_or(preset.label(), |(_, name)| name),
+                                    "",
+                                    UiAction::NewShowcase(preset),
+                                    actions,
+                                );
                             }
                         });
                     }
@@ -81,8 +119,20 @@ pub(super) fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, ac
                 );
                 ui.separator();
                 menu_item(ui, "Save", "Ctrl+S", UiAction::Save, actions);
-                menu_item(ui, "Save scene to new location...", "Ctrl+Shift+S", UiAction::SaveAs, actions);
-                menu_item(ui, "Import and apply color LUT...", "", UiAction::ImportLut, actions);
+                menu_item(
+                    ui,
+                    "Save scene to new location...",
+                    "Ctrl+Shift+S",
+                    UiAction::SaveAs,
+                    actions,
+                );
+                menu_item(
+                    ui,
+                    "Import and apply color LUT...",
+                    "",
+                    UiAction::ImportLut,
+                    actions,
+                );
                 ui.separator();
                 menu_item(
                     ui,
@@ -91,8 +141,24 @@ pub(super) fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, ac
                     UiAction::ImportGltf,
                     actions,
                 );
-                menu_item(ui, "Import 3D Gaussian...", "", UiAction::ImportGaussian(crate::assets::gaussian::import::GaussianImportFormat::Auto), actions);
-                menu_item(ui, "Import Memory Grove surfels...", "", UiAction::ImportGaussian(crate::assets::gaussian::import::GaussianImportFormat::MemoryGroveSurfels), actions);
+                menu_item(
+                    ui,
+                    "Import 3D Gaussian...",
+                    "",
+                    UiAction::ImportGaussian(
+                        crate::assets::gaussian::import::GaussianImportFormat::Auto,
+                    ),
+                    actions,
+                );
+                menu_item(
+                    ui,
+                    "Import Memory Grove surfels...",
+                    "",
+                    UiAction::ImportGaussian(
+                        crate::assets::gaussian::import::GaussianImportFormat::MemoryGroveSurfels,
+                    ),
+                    actions,
+                );
                 menu_item(
                     ui,
                     "Import texture...",
@@ -130,15 +196,32 @@ pub(super) fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, ac
             ui.menu_button("Add", |ui| add_menu(ui, actions));
         });
         ui.menu_button("Window", |ui| {
-            for (label, tab) in [("Content Browser", DockTab::Assets), ("Project", DockTab::Project),
-                ("Materials", DockTab::Materials), ("Animation", DockTab::Animation), ("Log", DockTab::Log)] {
-                if ui.selectable_label(state.dock == tab, label).clicked() { state.dock = tab; ui.close(); }
+            for (label, tab) in [
+                ("Content Browser", DockTab::Assets),
+                ("Project", DockTab::Project),
+                ("Materials", DockTab::Materials),
+                ("Animation", DockTab::Animation),
+                ("Log", DockTab::Log),
+                ("Scene assistant", DockTab::Agent),
+            ] {
+                if ui.selectable_label(state.dock == tab, label).clicked() {
+                    state.dock = tab;
+                    ui.close();
+                }
             }
             ui.separator();
-            for (label, tab) in [("Object Inspector", InspectorTab::Object), ("Material Inspector", InspectorTab::Material),
-                ("SceneLogic", InspectorTab::Logic), ("Keyframes", InspectorTab::Keyframes),
-                ("Environment", InspectorTab::Environment), ("Scene rendering", InspectorTab::Rendering)] {
-                if ui.selectable_label(state.inspector == tab, label).clicked() { state.inspector = tab; ui.close(); }
+            for (label, tab) in [
+                ("Object Inspector", InspectorTab::Object),
+                ("Material Inspector", InspectorTab::Material),
+                ("SceneLogic", InspectorTab::Logic),
+                ("Keyframes", InspectorTab::Keyframes),
+                ("Environment", InspectorTab::Environment),
+                ("Scene rendering", InspectorTab::Rendering),
+            ] {
+                if ui.selectable_label(state.inspector == tab, label).clicked() {
+                    state.inspector = tab;
+                    ui.close();
+                }
             }
         });
         ui.separator();
@@ -150,12 +233,22 @@ pub(super) fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, ac
                 .and_then(|name| name.to_str())
                 .unwrap_or("Untitled scene");
             ui.label(
-                RichText::new(format!("{}{}", display_name::short_name(title), if input.dirty { " *" } else { "" }))
-                    .color(MUTED),
-            ).on_hover_text(input.path.map_or_else(|| title.to_owned(), |path| path.display().to_string()));
+                RichText::new(format!(
+                    "{}{}",
+                    display_name::short_name(title),
+                    if input.dirty { " *" } else { "" }
+                ))
+                .color(MUTED),
+            )
+            .on_hover_text(
+                input
+                    .path
+                    .map_or_else(|| title.to_owned(), |path| path.display().to_string()),
+            );
             if let Some(project) = &state.project.catalog.project {
                 ui.weak("/");
-                ui.label(display_name::short_name(&project.document().name)).on_hover_text(&project.document().name);
+                ui.label(display_name::short_name(&project.document().name))
+                    .on_hover_text(&project.document().name);
             }
         });
     });
@@ -177,7 +270,12 @@ pub(super) fn add_menu(ui: &mut Ui, actions: &mut Vec<UiAction>) {
     }
 }
 
-pub(super) fn scene_transport(ui: &mut Ui, state: &UiState, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
+pub(super) fn scene_transport(
+    ui: &mut Ui,
+    state: &UiState,
+    input: &UiInput<'_>,
+    actions: &mut Vec<UiAction>,
+) {
     use crate::project::runtime::RuntimeCommand;
     let external = state.runtime.running || state.runtime.building;
     if (state.runtime.configured || external)
@@ -189,25 +287,75 @@ pub(super) fn scene_transport(ui: &mut Ui, state: &UiState, input: &UiInput<'_>,
         .on_hover_text("Quick preview of animation and editor-registered behaviors. Project Rust behaviors require Play project.").clicked() {
         actions.push(UiAction::PlayStop);
     }
-    if ui.small_button("Run settings").clicked() { actions.push(UiAction::Runtime(RuntimeCommand::Configure)); }
+    if ui.small_button("Run settings").clicked() {
+        actions.push(UiAction::Runtime(RuntimeCommand::Configure));
+    }
     if state.runtime.running {
-        if ui.button(if state.runtime.paused { "Resume project" } else { "Pause project" }).clicked() {
-            actions.push(UiAction::Runtime(if state.runtime.paused { RuntimeCommand::Resume } else { RuntimeCommand::Pause }));
+        if ui
+            .button(if state.runtime.paused {
+                "Resume project"
+            } else {
+                "Pause project"
+            })
+            .clicked()
+        {
+            actions.push(UiAction::Runtime(if state.runtime.paused {
+                RuntimeCommand::Resume
+            } else {
+                RuntimeCommand::Pause
+            }));
         }
-        if ui.add_enabled(state.runtime.paused, egui::Button::new("Step project")).clicked() { actions.push(UiAction::Runtime(RuntimeCommand::Step)); }
+        if ui
+            .add_enabled(state.runtime.paused, egui::Button::new("Step project"))
+            .clicked()
+        {
+            actions.push(UiAction::Runtime(RuntimeCommand::Step));
+        }
     }
     if let Some(preview) = input.preview {
-        if ui.add_enabled(!input.busy, egui::Button::new(if preview.paused { "Resume" } else { "Pause" })).clicked() {
-            actions.push(UiAction::Preview(if preview.paused { PreviewCommand::Resume } else { PreviewCommand::Pause }));
+        if ui
+            .add_enabled(
+                !input.busy,
+                egui::Button::new(if preview.paused { "Resume" } else { "Pause" }),
+            )
+            .clicked()
+        {
+            actions.push(UiAction::Preview(if preview.paused {
+                PreviewCommand::Resume
+            } else {
+                PreviewCommand::Pause
+            }));
         }
-        if ui.add_enabled(!input.busy && preview.paused, egui::Button::new("Step")).clicked() {
+        if ui
+            .add_enabled(!input.busy && preview.paused, egui::Button::new("Step"))
+            .clicked()
+        {
             actions.push(UiAction::Preview(PreviewCommand::Step));
         }
     }
-    ui.colored_label(ACCENT, if external { &state.runtime.status } else if state.material_preview.is_some() { "Material preview" }
-        else if input.playing { if input.preview.is_some_and(|preview| preview.paused) { "Paused" } else { "Playing" } }
-        else if state.pose.is_some() { "Animation pose" } else { "Editing" });
-    if state.material_preview.is_some() && ui.add_enabled(!input.busy, egui::Button::new("Back to scene")).clicked() {
+    ui.colored_label(
+        ACCENT,
+        if external {
+            &state.runtime.status
+        } else if state.material_preview.is_some() {
+            "Material preview"
+        } else if input.playing {
+            if input.preview.is_some_and(|preview| preview.paused) {
+                "Paused"
+            } else {
+                "Playing"
+            }
+        } else if state.pose.is_some() {
+            "Animation pose"
+        } else {
+            "Editing"
+        },
+    );
+    if state.material_preview.is_some()
+        && ui
+            .add_enabled(!input.busy, egui::Button::new("Back to scene"))
+            .clicked()
+    {
         actions.push(UiAction::CloseMaterialPreview);
     }
 }

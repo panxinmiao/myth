@@ -1,29 +1,31 @@
 //! Background scans, recovery, preferences and asynchronous task completion.
 
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
-use myth::scene_io::Result as IoResult;
-use tokio::task::JoinHandle;
-use crate::viewport::camera::CameraView;
+use super::files::catalog_scene_for_path;
+use super::{EditorApp, ProjectScan, Review, TaskResult};
+use crate::assets::reimport;
 use crate::project::assets as project_assets;
 use crate::project::assets::ScanLimits;
 use crate::project::config as project_config;
 use crate::project::config::ProjectConfig;
 use crate::project::panel::ProjectView;
+use crate::project::source_watch;
 use crate::project::workspace::WorkspaceInstall;
 use crate::scene::recovery;
-use crate::assets::reimport;
-use crate::project::source_watch;
 use crate::ui;
-use super::{EditorApp, TaskResult, ProjectScan, Review};
-use super::files::{catalog_scene_for_path};
+use crate::viewport::camera::CameraView;
+use myth::scene_io::Result as IoResult;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+use tokio::task::JoinHandle;
 
 impl EditorApp {
     /// Finish the previous workspace write before changing its root. Failures
     /// leave the current editing session installed and remain actionable.
-    pub(super) fn flush_preferences(&mut self) -> impl Future<Output = IoResult<()>> + Send + 'static {
+    pub(super) fn flush_preferences(
+        &mut self,
+    ) -> impl Future<Output = IoResult<()>> + Send + 'static {
         let root = self.ui_state.project.root.clone();
         let config = self.current_settings();
         let prior = self.settings_task.take();
@@ -41,6 +43,7 @@ impl EditorApp {
             recent_scenes.insert(project.document().project_id, scene);
         }
         ProjectConfig {
+            agent: self.ui_state.agent.config.clone(),
             auto_recovery: self.ui_state.project.auto_recovery,
             recovery_keep: self.ui_state.project.recovery_keep,
             editor_camera: self.ui_state.editor_camera.clone(),
@@ -324,7 +327,10 @@ impl EditorApp {
         }));
     }
 
-    pub(super) fn spawn(&mut self, future: impl Future<Output = IoResult<TaskResult>> + Send + 'static) {
+    pub(super) fn spawn(
+        &mut self,
+        future: impl Future<Output = IoResult<TaskResult>> + Send + 'static,
+    ) {
         if self.task.is_none() {
             self.error = None;
             self.task = Some(tokio::spawn(future));
@@ -359,6 +365,7 @@ impl EditorApp {
                     self.ui_state.project.auto_recovery = config.config.auto_recovery;
                     self.ui_state.project.recovery_keep = config.config.recovery_keep;
                     self.ui_state.editor_camera = config.config.editor_camera.clone();
+                    self.ui_state.agent.config = config.config.agent.clone();
                     self.ui_state.viewport_preferences = config.config.viewport.clone();
                     self.saved_settings = config.config;
                     if let Some(warning) = config.warning {
@@ -477,6 +484,7 @@ impl EditorApp {
                 self.ui_state.project.auto_recovery = config.auto_recovery;
                 self.ui_state.project.recovery_keep = config.recovery_keep;
                 self.ui_state.editor_camera = config.editor_camera.clone();
+                self.ui_state.agent.config = config.agent.clone();
                 self.ui_state.renderer = config.renderer.clone();
                 self.ui_state.viewport_preferences = config.viewport.clone();
                 self.saved_settings = config;
@@ -516,8 +524,15 @@ impl EditorApp {
             }
             Ok(Ok(TaskResult::Preview { loaded, controller })) => {
                 if !loaded.behavior_diagnostics.is_empty() {
-                    let missing = loaded.behavior_diagnostics.iter().map(|diagnostic| diagnostic.type_id.as_str()).collect::<Vec<_>>().join(", ");
-                    self.error = Some(format!("Viewport preview skips unavailable project behaviors: {missing}. Use Play project for complete behavior execution."));
+                    let missing = loaded
+                        .behavior_diagnostics
+                        .iter()
+                        .map(|diagnostic| diagnostic.type_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.error = Some(format!(
+                        "Viewport preview skips unavailable project behaviors: {missing}. Use Play project for complete behavior execution."
+                    ));
                 }
                 self.ui_state.camera_view = CameraView::ActiveScene;
                 self.preview_controller = controller;

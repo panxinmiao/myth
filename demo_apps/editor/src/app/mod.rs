@@ -1,5 +1,6 @@
 //! Native frontend state shared by lifecycle, editing, project and file operations.
 
+mod agent;
 mod background;
 mod editing;
 mod files;
@@ -10,31 +11,31 @@ pub mod smoke;
 #[cfg(test)]
 mod tests;
 
+use crate::animation::pose::PoseSession;
+use crate::animation::preview::PreviewCommand;
+use crate::animation::preview::PreviewController;
+use crate::assets::reimport;
+use crate::project::assets::ProjectIndex;
+use crate::project::assets::SceneDependency;
+use crate::project::config::ProjectConfig;
+use crate::project::source_watch::MetadataSnapshot;
+use crate::project::source_watch::SourceChange;
+use crate::project::workspace::WorkspaceInstall;
+use crate::scene::recovery;
+use crate::scene::recovery::RecoverySnapshot;
+use crate::scene::session::EditorSession;
+use crate::ui::UiState;
+use crate::viewport::controller::Viewport;
 use myth::prelude::Scene;
-use std::path::PathBuf;
-use std::time::Instant;
 use myth::resources::Input;
 use myth::scene_io::LoadedScene;
 use myth::scene_io::Result as IoResult;
 use myth_egui::UiPass;
-use tokio::task::JoinHandle;
-use crate::animation::pose::PoseSession;
-use crate::animation::preview::PreviewCommand;
-use crate::animation::preview::PreviewController;
-use crate::project::assets::ProjectIndex;
-use crate::project::assets::SceneDependency;
-use crate::project::config::ProjectConfig;
-use crate::project::workspace::WorkspaceInstall;
-use crate::scene::recovery;
-use crate::scene::recovery::RecoverySnapshot;
-use crate::assets::reimport;
-use crate::scene::session::EditorSession;
-use crate::project::source_watch::MetadataSnapshot;
-use crate::project::source_watch::SourceChange;
-use crate::ui::UiState;
-use crate::viewport::controller::Viewport;
 use myth_project::ProjectSession;
 use myth_project::SceneId;
+use std::path::PathBuf;
+use std::time::Instant;
+use tokio::task::JoinHandle;
 
 #[derive(Clone)]
 enum Intent {
@@ -150,6 +151,8 @@ enum UnsavedChoice {
     reason = "Refresh flags, editing and exit are independent states"
 )]
 pub struct EditorApp {
+    agent: agent::AgentWorkspace,
+    agent_preview: Option<LoadedScene>,
     render_extension: Box<dyn myth_preview::PreviewRenderExtension>,
     render_error_scene: Scene,
     project_runtime: crate::project::runtime::ProjectRuntime,

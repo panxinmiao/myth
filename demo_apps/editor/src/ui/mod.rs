@@ -1,6 +1,7 @@
 //! UI composition. Panels return document commands for the application to execute.
 
 pub mod display_name;
+mod fonts;
 mod hierarchy;
 mod inspector;
 mod menus;
@@ -12,38 +13,38 @@ mod widgets;
 #[cfg(test)]
 mod tests;
 
-pub use state::{DockTab, InspectorTab, UiState, UiInput, UiAction, UiOutput};
 pub use crate::viewport::interaction::{TransformMode, TransformSpace};
+pub use state::{DockTab, InspectorTab, UiAction, UiInput, UiOutput, UiState};
 pub use widgets::configure_style;
 
+use self::hierarchy::hierarchy_panel;
+use self::inspector::SceneSettingsSection;
+use self::inspector::inspector;
+use self::inspector::pose_inspector;
+use self::inspector::scene_inspector;
+use self::menus::menu_bar;
+use self::widgets::ACCENT;
+use self::widgets::asset_description;
+use self::widgets::panel_heading;
+use crate::animation::editor as animation_editor;
+use crate::animation::editor::AnimationCommand;
+use crate::animation::keyframes::editor as keyframe_editor;
+use crate::animation::keyframes::editor::KeyframeCommand;
+use crate::animation::workbench as animation_workbench;
+use crate::animation::workbench::WorkbenchCommand;
+use crate::assets::materials::editor as material_editor;
+use crate::assets::materials::editor::MaterialCommand;
+use crate::assets::materials::library as material_assets;
+use crate::behavior::editor as logic_editor;
+use crate::behavior::editor::LogicCommand;
+use crate::project::panel as project_panel;
+use crate::project::panel::ProjectView;
+use crate::viewport::camera::CameraAspect;
+use crate::viewport::camera::CameraView;
 use egui::Color32;
 use egui::Ui;
 use myth_scene_io::AssetDocument;
 use myth_scene_io::SceneDocument;
-use crate::animation::editor as animation_editor;
-use crate::animation::editor::AnimationCommand;
-use crate::animation::workbench as animation_workbench;
-use crate::animation::workbench::WorkbenchCommand;
-use crate::viewport::camera::CameraAspect;
-use crate::viewport::camera::CameraView;
-use crate::animation::keyframes::editor as keyframe_editor;
-use crate::animation::keyframes::editor::KeyframeCommand;
-use crate::behavior::editor as logic_editor;
-use crate::behavior::editor::LogicCommand;
-use crate::assets::materials::library as material_assets;
-use crate::assets::materials::editor as material_editor;
-use crate::assets::materials::editor::MaterialCommand;
-use crate::project::panel as project_panel;
-use crate::project::panel::ProjectView;
-use self::menus::menu_bar;
-use self::hierarchy::hierarchy_panel;
-use self::inspector::pose_inspector;
-use self::inspector::inspector;
-use self::inspector::scene_inspector;
-use self::widgets::panel_heading;
-use self::widgets::asset_description;
-use self::widgets::ACCENT;
-use self::inspector::SceneSettingsSection;
 
 pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutput {
     let mut actions = Vec::new();
@@ -55,15 +56,24 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
     if !state.animation.has_pending_changes() && !state.keyframes.has_pending_changes() {
         state.workbench.clear_selection_warning();
     }
-    if !input.busy && let Some(selection) = state.pending_animation_selection.take()
-        && selection.clip(input.document).is_some() {
+    let freeze_panels = input.busy
+        && !state
+            .agent
+            .proposal
+            .as_ref()
+            .is_some_and(|proposal| proposal.ready);
+    if !freeze_panels
+        && let Some(selection) = state.pending_animation_selection.take()
+        && selection.clip(input.document).is_some()
+    {
         synchronize_animation(state, Some(selection), input.document);
     }
     let popup_was_open = egui::Popup::is_any_open(root_ui.ctx());
     // A structural command may already have selected an item in the candidate
-    // document. Busy frames still display the old document; don't reconcile
-    // that pending selection or its drafts until the transaction completes.
-    let pending_panels = input.busy.then(|| {
+    // document. Loading frames still display the old document; don't reconcile
+    // pending selections or drafts until completion. A ready Agent candidate
+    // already displays its new document: lock writes but retain inspection.
+    let pending_panels = freeze_panels.then(|| {
         (
             state.animation.clone(),
             state.material.clone(),
@@ -73,7 +83,8 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         )
     });
 
-    egui::Panel::top("editor_menu").show_inside(root_ui, |ui| menu_bar(ui, state, &input, &mut actions));
+    egui::Panel::top("editor_menu")
+        .show_inside(root_ui, |ui| menu_bar(ui, state, &input, &mut actions));
     egui::Panel::bottom("editor_status").show_inside(root_ui, |ui| {
         let pending = state.pending_panels();
         if !pending.is_empty() {
@@ -105,6 +116,13 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             }
             if state.project.reviewing {
                 ui.colored_label(ACCENT, "Review changes");
+            } else if state
+                .agent
+                .proposal
+                .as_ref()
+                .is_some_and(|proposal| proposal.ready)
+            {
+                ui.colored_label(ACCENT, "Candidate preview");
             } else if input.busy {
                 ui.spinner();
                 ui.label("Working...");
@@ -240,80 +258,150 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 });
         });
 
-    let authoring_dock = state.dock == DockTab::Animation && state.animation_authoring && !input.playing;
+    let authoring_dock =
+        state.dock == DockTab::Animation && state.animation_authoring && !input.playing;
     let maximized = state.dock == DockTab::Animation && state.animation_maximized;
     let available_height = root_ui.available_height();
     let maximum_height = (available_height - 150.0).max(120.0);
     let animation_dock = state.dock == DockTab::Animation;
-    let panel_id = egui::Id::new((if authoring_dock { "editor_animation_authoring" }
-        else if animation_dock { "editor_animation_playback" } else { "editor_assets" }, state.animation_layout_generation, maximized));
+    let assistant_dock = state.dock == DockTab::Agent;
+    let panel_id = egui::Id::new((
+        if authoring_dock {
+            "editor_animation_authoring"
+        } else if animation_dock {
+            "editor_animation_playback"
+        } else if assistant_dock {
+            "editor_assistant"
+        } else {
+            "editor_assets"
+        },
+        state.animation_layout_generation,
+        maximized,
+    ));
     let mut dock_panel = egui::Panel::bottom(panel_id)
         .resizable(!maximized)
-        .default_size(if animation_dock { 330.0 } else { 230.0 })
+        .default_size(if assistant_dock {
+            380.0
+        } else if animation_dock {
+            330.0
+        } else {
+            230.0
+        })
         .size_range(120.0..=maximum_height);
     // Keep a compact viewport strip so its tools and editing/pose status remain visible.
-    if maximized { dock_panel = dock_panel.exact_size((available_height - 88.0).max(120.0)); }
-    dock_panel
-        .show_inside(root_ui, |ui| {
-            // Retain the chosen dock height when a short asset list is shown;
-            // switching to Animation must leave room for its transport row.
-            ui.set_min_height(ui.available_height());
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut state.dock, DockTab::Assets, "Content Browser");
-                ui.selectable_value(&mut state.dock, DockTab::Project, "Project");
-                ui.selectable_value(&mut state.dock, DockTab::Materials, "Materials");
-                ui.selectable_value(&mut state.dock, DockTab::Animation, "Animation");
-                ui.selectable_value(&mut state.dock, DockTab::Log, "Log");
-                if state.dock == DockTab::Animation {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Reset layout").on_hover_text("Restore the default animation panel height.").clicked() {
-                            state.animation_maximized = false;
-                            state.animation_layout_generation = state.animation_layout_generation.wrapping_add(1);
+    if maximized {
+        dock_panel = dock_panel.exact_size((available_height - 88.0).max(120.0));
+    }
+    dock_panel.show_inside(root_ui, |ui| {
+        // Retain the chosen dock height when a short asset list is shown;
+        // switching to Animation must leave room for its transport row.
+        ui.set_min_height(ui.available_height());
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut state.dock, DockTab::Assets, "Content Browser");
+            ui.selectable_value(&mut state.dock, DockTab::Project, "Project");
+            ui.selectable_value(&mut state.dock, DockTab::Materials, "Materials");
+            ui.selectable_value(&mut state.dock, DockTab::Animation, "Animation");
+            ui.selectable_value(&mut state.dock, DockTab::Log, "Log");
+            ui.selectable_value(&mut state.dock, DockTab::Agent, "Assistant");
+            if state.dock == DockTab::Animation {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Reset layout")
+                        .on_hover_text("Restore the default animation panel height.")
+                        .clicked()
+                    {
+                        state.animation_maximized = false;
+                        state.animation_layout_generation =
+                            state.animation_layout_generation.wrapping_add(1);
+                    }
+                    if ui
+                        .small_button(if state.animation_maximized {
+                            "Restore"
+                        } else {
+                            "Maximize"
+                        })
+                        .clicked()
+                    {
+                        state.animation_maximized = !state.animation_maximized;
+                    }
+                });
+            }
+        });
+        ui.separator();
+        match state.dock {
+            DockTab::Agent => actions.extend(
+                crate::agent::panel::draw(ui, &mut state.agent)
+                    .into_iter()
+                    .map(UiAction::Agent),
+            ),
+            DockTab::Project => {
+                ui.add_enabled_ui(!input.busy, |ui| {
+                    actions.extend(
+                        project_panel::draw(ui, &mut state.project, quick_editable)
+                            .into_iter()
+                            .map(UiAction::Project),
+                    );
+                });
+            }
+            DockTab::Assets => actions.extend(
+                crate::assets::browser::draw(
+                    ui,
+                    &mut state.content,
+                    input.document,
+                    &state.project,
+                    editable,
+                )
+                .into_iter()
+                .map(UiAction::Content),
+            ),
+            DockTab::Animation => {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled_ui(!input.playing, |ui| {
+                            ui.selectable_label(
+                                state.animation_authoring && !input.playing,
+                                "Authoring",
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        state.animation_authoring = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            !state.animation_authoring || input.playing,
+                            "Playback / startup",
+                        )
+                        .clicked()
+                    {
+                        state.animation_authoring = false;
+                    }
+                });
+                if state.animation_authoring && !input.playing {
+                    let before = state.workbench.selection();
+                    let commands = animation_workbench::draw(
+                        ui,
+                        &mut state.workbench,
+                        input.document,
+                        input.selection,
+                        state.pose.as_ref(),
+                        quick_editable,
+                    );
+                    if state.workbench.selection() != before {
+                        let selection = state.workbench.selection();
+                        synchronize_animation(state, selection, input.document);
+                    }
+                    for command in commands {
+                        if let WorkbenchCommand::Inspect(selection) = command {
+                            if synchronize_animation(state, Some(selection), input.document) {
+                                state.inspector = InspectorTab::Keyframes;
+                            }
+                        } else {
+                            actions.push(UiAction::Workbench(command));
                         }
-                        if ui.small_button(if state.animation_maximized { "Restore" } else { "Maximize" }).clicked() {
-                            state.animation_maximized = !state.animation_maximized;
-                        }
-                    });
-                }
-            });
-            ui.separator();
-            match state.dock {
-                DockTab::Project => {
-                    ui.add_enabled_ui(!input.busy, |ui| {
-                        actions.extend(
-                            project_panel::draw(ui, &mut state.project, quick_editable)
-                                .into_iter()
-                                .map(UiAction::Project),
-                        );
-                    });
-                }
-                DockTab::Assets => actions.extend(crate::assets::browser::draw(ui, &mut state.content,
-                    input.document, &state.project, editable).into_iter().map(UiAction::Content)),
-                DockTab::Animation => {
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled_ui(!input.playing, |ui| ui.selectable_label(state.animation_authoring && !input.playing, "Authoring")).inner.clicked() {
-                            state.animation_authoring = true;
-                        }
-                        if ui.selectable_label(!state.animation_authoring || input.playing, "Playback / startup").clicked() {
-                            state.animation_authoring = false;
-                        }
-                    });
-                    if state.animation_authoring && !input.playing {
-                        let before = state.workbench.selection();
-                        let commands = animation_workbench::draw(
-                            ui, &mut state.workbench, input.document, input.selection,
-                            state.pose.as_ref(), quick_editable,
-                        );
-                        if state.workbench.selection() != before {
-                            let selection = state.workbench.selection();
-                            synchronize_animation(state, selection, input.document);
-                        }
-                        for command in commands {
-                            if let WorkbenchCommand::Inspect(selection) = command {
-                                if synchronize_animation(state, Some(selection), input.document) { state.inspector = InspectorTab::Keyframes; }
-                            } else { actions.push(UiAction::Workbench(command)); }
-                        }
-                    } else {
+                    }
+                } else {
                     let before = state.animation.selection();
                     let commands = animation_editor::draw(
                         ui,
@@ -329,7 +417,9 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                     }
                     for command in commands {
                         if let AnimationCommand::Inspect(selection) = command {
-                            if synchronize_animation(state, Some(selection), input.document) { state.inspector = InspectorTab::Keyframes; }
+                            if synchronize_animation(state, Some(selection), input.document) {
+                                state.inspector = InspectorTab::Keyframes;
+                            }
                             continue;
                         }
                         actions.push(match command {
@@ -344,57 +434,57 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                             AnimationCommand::Inspect(_) => unreachable!("handled above"),
                         });
                     }
-                    }
-                }
-                DockTab::Materials => {
-                    for command in material_assets::draw(
-                        ui,
-                        &mut state.material_assets,
-                        input.document,
-                        state.selected_asset.as_deref(),
-                        input.selection,
-                        quick_editable,
-                    ) {
-                        match command {
-                            MaterialCommand::ReplaceDocument { label, document } => {
-                                actions.push(UiAction::ApplyDocument { label, document });
-                            }
-                            MaterialCommand::SelectAsset(id) => {
-                                state.selected_asset = Some(id);
-                                state.inspector = InspectorTab::Material;
-                            }
-                            MaterialCommand::ImportTexture { hdr } => {
-                                actions.push(UiAction::ImportTexture {
-                                    hdr,
-                                    environment: false,
-                                });
-                            }
-                            MaterialCommand::PreviewMaterial(id) => {
-                                actions.push(UiAction::PreviewMaterial(id));
-                            }
-                        }
-                    }
-                }
-                DockTab::Log => {
-                    ui.horizontal(|ui| {
-                        ui.weak("Editor operations and errors");
-                        if ui.small_button("Clear").clicked() {
-                            state.events.clear();
-                        }
-                    });
-                    egui::ScrollArea::vertical()
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for event in &state.events {
-                                ui.monospace(event);
-                            }
-                            if state.events.is_empty() {
-                                ui.weak("No events recorded.");
-                            }
-                        });
                 }
             }
-        });
+            DockTab::Materials => {
+                for command in material_assets::draw(
+                    ui,
+                    &mut state.material_assets,
+                    input.document,
+                    state.selected_asset.as_deref(),
+                    input.selection,
+                    quick_editable,
+                ) {
+                    match command {
+                        MaterialCommand::ReplaceDocument { label, document } => {
+                            actions.push(UiAction::ApplyDocument { label, document });
+                        }
+                        MaterialCommand::SelectAsset(id) => {
+                            state.selected_asset = Some(id);
+                            state.inspector = InspectorTab::Material;
+                        }
+                        MaterialCommand::ImportTexture { hdr } => {
+                            actions.push(UiAction::ImportTexture {
+                                hdr,
+                                environment: false,
+                            });
+                        }
+                        MaterialCommand::PreviewMaterial(id) => {
+                            actions.push(UiAction::PreviewMaterial(id));
+                        }
+                    }
+                }
+            }
+            DockTab::Log => {
+                ui.horizontal(|ui| {
+                    ui.weak("Editor operations and errors");
+                    if ui.small_button("Clear").clicked() {
+                        state.events.clear();
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for event in &state.events {
+                            ui.monospace(event);
+                        }
+                        if state.events.is_empty() {
+                            ui.weak("No events recorded.");
+                        }
+                    });
+            }
+        }
+    });
     egui::Panel::left("editor_hierarchy")
         .resizable(true)
         .default_size(245.0)
@@ -460,11 +550,26 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             let blocked = crate::viewport::controls::draw(ui, rect, state, &input, &mut actions);
             (response, blocked)
         });
-    actions.extend(crate::project::runtime::draw_settings(root_ui.ctx(), &mut state.runtime, state.project.catalog.project.is_some()).into_iter().map(UiAction::Runtime));
-    actions.extend(crate::behavior::code_editor::draw(root_ui.ctx(), &mut state.behavior_code,
-        state.project.catalog.project.is_some(), state.runtime.configured,
-        input.busy || state.runtime.building || state.runtime.running || input.playing)
-        .into_iter().map(UiAction::BehaviorCode));
+    actions.extend(
+        crate::project::runtime::draw_settings(
+            root_ui.ctx(),
+            &mut state.runtime,
+            state.project.catalog.project.is_some(),
+        )
+        .into_iter()
+        .map(UiAction::Runtime),
+    );
+    actions.extend(
+        crate::behavior::code_editor::draw(
+            root_ui.ctx(),
+            &mut state.behavior_code,
+            state.project.catalog.project.is_some(),
+            state.runtime.configured,
+            input.busy || state.runtime.building || state.runtime.running || input.playing,
+        )
+        .into_iter()
+        .map(UiAction::BehaviorCode),
+    );
     let (response, overlay_blocked) = central.inner;
     let viewport_blocked = popup_was_open || overlay_blocked;
     if let Some((animation, material, logic, keyframes, workbench)) = pending_panels {
@@ -477,7 +582,10 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
     // Scene lighting must be previewed in the scene, not the independent
     // material studio. A user tab switch closes only that temporary preview.
     if state.inspector != previous_inspector
-        && matches!(state.inspector, InspectorTab::Environment | InspectorTab::Rendering)
+        && matches!(
+            state.inspector,
+            InspectorTab::Environment | InspectorTab::Rendering
+        )
         && state.material_preview.is_some()
         && !input.busy
     {
@@ -495,7 +603,11 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
     }
 }
 
-fn synchronize_animation(state: &mut UiState, selection: Option<crate::animation::selection::AnimationSelection>, document: &SceneDocument) -> bool {
+fn synchronize_animation(
+    state: &mut UiState,
+    selection: Option<crate::animation::selection::AnimationSelection>,
+    document: &SceneDocument,
+) -> bool {
     selection.is_some_and(|selection| {
         // Structural commands select a candidate action before installation.
         // Publish that selection once the new document becomes visible.
@@ -504,7 +616,11 @@ fn synchronize_animation(state: &mut UiState, selection: Option<crate::animation
             return false;
         }
         crate::animation::selection::synchronize(
-            &selection, &mut state.workbench, &mut state.animation, &mut state.keyframes, document,
+            &selection,
+            &mut state.workbench,
+            &mut state.animation,
+            &mut state.keyframes,
+            document,
         )
     })
 }

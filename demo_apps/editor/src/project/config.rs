@@ -19,6 +19,8 @@ const WORKSPACE_FILE: &str = "workspace.json";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
+    #[serde(default)]
+    pub agent: crate::agent::AgentConfig,
     pub schema_version: u32,
     pub auto_recovery: bool,
     pub recovery_keep: usize,
@@ -35,6 +37,7 @@ pub struct ProjectConfig {
 impl Default for ProjectConfig {
     fn default() -> Self {
         Self {
+            agent: crate::agent::AgentConfig::default(),
             schema_version: CONFIG_SCHEMA_VERSION,
             auto_recovery: true,
             recovery_keep: 20,
@@ -49,6 +52,7 @@ impl Default for ProjectConfig {
 impl ProjectConfig {
     pub fn validate(&self) -> Result<()> {
         check_version(self.schema_version)?;
+        self.agent.validate().map_err(invalid)?;
         self.editor_camera.validate()?;
         self.renderer.validate()?;
         if !(MIN_RECOVERY_KEEP..=MAX_RECOVERY_KEEP).contains(&self.recovery_keep) {
@@ -90,12 +94,19 @@ impl WorkspaceConfig {
     /// projects shared a folder. New standard projects are opened by directory.
     #[must_use]
     pub fn project_to_reopen(&self) -> Option<&Path> {
-        self.last_manifest.as_deref().or(self.last_open_project.as_deref())
+        self.last_manifest
+            .as_deref()
+            .or(self.last_open_project.as_deref())
     }
 
     pub fn validate(&self) -> Result<()> {
         check_version(self.schema_version)?;
-        for path in self.last_project.iter().chain(self.last_open_project.iter()).chain(self.last_manifest.iter()) {
+        for path in self
+            .last_project
+            .iter()
+            .chain(self.last_open_project.iter())
+            .chain(self.last_manifest.iter())
+        {
             let text = path
                 .to_str()
                 .ok_or_else(|| invalid("remembered project path must be valid Unicode"))?;
@@ -344,14 +355,21 @@ pub fn remember_project(startup_dir: &Path, project_root: Option<&Path>) -> Resu
 
 /// Remember a formal project directory separately from the asset-browser root.
 /// Nonstandard manifest names are retained only as a legacy selection hint.
-pub fn remember_project_selection(startup_dir: &Path, manifest: Option<&Path>, root: &Path) -> Result<()> {
+pub fn remember_project_selection(
+    startup_dir: &Path,
+    manifest: Option<&Path>,
+    root: &Path,
+) -> Result<()> {
     save_workspace(
         startup_dir,
         &WorkspaceConfig {
             last_project: Some(root.to_path_buf()),
             last_open_project: manifest.map(|_| root.to_path_buf()),
             last_manifest: manifest
-                .filter(|path| path.file_name().is_none_or(|name| name != myth_project::PROJECT_MANIFEST_FILE))
+                .filter(|path| {
+                    path.file_name()
+                        .is_none_or(|name| name != myth_project::PROJECT_MANIFEST_FILE)
+                })
                 .map(Path::to_path_buf),
             ..WorkspaceConfig::default()
         },

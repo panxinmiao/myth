@@ -1,25 +1,25 @@
 //! UI state and document commands; no filesystem or runtime execution.
 
-use std::path::Path;
-use myth_scene_io::NodeId;
-use myth_scene_io::SceneDocument;
 use crate::animation::editor::AnimationUiState;
+use crate::animation::keyframes::editor::KeyframeUiState;
+use crate::animation::pose::PoseSession;
 use crate::animation::preview::PreviewCommand;
 use crate::animation::preview::PreviewStatus;
-use crate::animation::pose::PoseSession;
 use crate::animation::workbench::WorkbenchCommand;
 use crate::animation::workbench::WorkbenchState;
-use crate::viewport::camera::CameraAspect;
-use crate::viewport::camera::CameraView;
-use crate::animation::keyframes::editor::KeyframeUiState;
-use crate::behavior::editor::LogicUiState;
-use crate::assets::materials::library::MaterialAssetsUiState;
 use crate::assets::materials::editor::MaterialUiState;
+use crate::assets::materials::library::MaterialAssetsUiState;
+use crate::behavior::editor::LogicUiState;
 use crate::project::panel::ProjectCommand;
 use crate::project::panel::ProjectUiState;
 use crate::scene::session::AddKind;
+use crate::viewport::camera::CameraAspect;
+use crate::viewport::camera::CameraView;
 use crate::viewport::interaction::TransformMode;
 use crate::viewport::interaction::TransformSpace;
+use myth_scene_io::NodeId;
+use myth_scene_io::SceneDocument;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DockTab {
@@ -29,6 +29,7 @@ pub enum DockTab {
     Materials,
     Animation,
     Log,
+    Agent,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,6 +45,7 @@ pub enum InspectorTab {
 
 #[derive(Clone, Debug, Default)]
 pub struct UiState {
+    pub agent: crate::agent::panel::AgentUiState,
     pub mode: TransformMode,
     pub space: TransformSpace,
     pub(super) hierarchy_search: String,
@@ -80,16 +82,23 @@ pub struct UiState {
 }
 
 impl UiState {
-    pub fn set_behavior_catalog(&mut self, catalog: myth_scene_io::BehaviorCatalog) -> myth_scene_io::Result<()> {
+    pub fn set_behavior_catalog(
+        &mut self,
+        catalog: myth_scene_io::BehaviorCatalog,
+    ) -> myth_scene_io::Result<()> {
         self.logic.set_catalog(catalog)
     }
-    pub fn reset_behavior_catalog(&mut self) { self.logic.reset_catalog(); }
+    pub fn reset_behavior_catalog(&mut self) {
+        self.logic.reset_catalog();
+    }
     pub fn inspect_behavior(&mut self, id: &str) {
         self.logic.select_behavior(id);
         self.inspector = InspectorTab::Logic;
     }
     #[must_use]
-    pub fn behavior_catalog(&self) -> &myth_scene_io::BehaviorCatalog { self.logic.catalog() }
+    pub fn behavior_catalog(&self) -> &myth_scene_io::BehaviorCatalog {
+        self.logic.catalog()
+    }
     #[must_use]
     pub fn pending_panels(&self) -> Vec<&'static str> {
         let mut panels = Vec::new();
@@ -161,6 +170,7 @@ pub struct UiInput<'a> {
 
 #[derive(Debug)]
 pub enum UiAction {
+    Agent(crate::agent::panel::AgentCommand),
     Content(crate::assets::browser::Command),
     ImportGaussian(crate::assets::gaussian::import::GaussianImportFormat),
     AddOrbit(String),
@@ -171,7 +181,10 @@ pub enum UiAction {
     ImportLut,
     ImportEnvironment(crate::ui::render_settings::EnvironmentImportTarget),
     Workbench(WorkbenchCommand),
-    EditPose { node: String, transform: myth_scene_io::TransformDocument },
+    EditPose {
+        node: String,
+        transform: myth_scene_io::TransformDocument,
+    },
     Project(ProjectCommand),
     New,
     NewEmpty,

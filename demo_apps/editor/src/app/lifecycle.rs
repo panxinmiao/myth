@@ -1,38 +1,38 @@
 //! Window lifecycle, viewport input routing and frame rendering.
 
-use myth::prelude::*;
-use std::any::Any;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
-use egui::Key;
-use egui::Modifiers;
-use myth::gizmos::GizmoMode;
-use myth::gizmos::GizmoPhase;
-use myth::gizmos::GizmoSpace;
-use myth::resources::Input;
-use myth_egui::UiPass;
-use myth_egui::UiPassNode;
-use winit::event::WindowEvent;
+use super::files::{open_intent, unsaved_dialog};
+use super::{EditorApp, Intent, Review};
 use crate::animation::pose as animation_pose;
 use crate::animation::preview::PreviewCommand;
 use crate::animation::preview::PreviewController;
-use crate::viewport::camera as camera_editor;
-use crate::viewport::camera::CameraView;
 use crate::project::config as project_config;
-use crate::ui::review as review_panel;
 use crate::scene::session::EditorSession;
+use crate::scene::workflow;
 use crate::ui;
 use crate::ui::TransformMode;
 use crate::ui::TransformSpace;
 use crate::ui::UiAction;
 use crate::ui::UiInput;
 use crate::ui::UiState;
+use crate::ui::review as review_panel;
+use crate::viewport::camera as camera_editor;
+use crate::viewport::camera::CameraView;
 use crate::viewport::controller::Viewport;
-use crate::scene::workflow;
+use egui::Key;
+use egui::Modifiers;
+use myth::gizmos::GizmoMode;
+use myth::gizmos::GizmoPhase;
+use myth::gizmos::GizmoSpace;
+use myth::prelude::*;
+use myth::resources::Input;
+use myth_egui::UiPass;
+use myth_egui::UiPassNode;
 use myth_project::ProjectSession;
-use super::{EditorApp, Intent, Review};
-use super::files::{open_intent, unsaved_dialog};
+use std::any::Any;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use winit::event::WindowEvent;
 
 impl AppHandler for EditorApp {
     fn init(engine: &mut Engine, window: &dyn Window) -> Self {
@@ -56,6 +56,8 @@ impl AppHandler for EditorApp {
         ))
         .expect("instantiate built-in editor scene");
         let mut app = Self {
+            agent: super::agent::AgentWorkspace::default(),
+            agent_preview: None,
             render_extension: Box::<crate::demo_support::PreviewAdapter>::default(),
             render_error_scene: Scene::new(),
             project_runtime: crate::project::runtime::ProjectRuntime::default(),
@@ -101,6 +103,7 @@ impl AppHandler for EditorApp {
         app.ui_state.project.auto_recovery = config.config.auto_recovery;
         app.ui_state.project.recovery_keep = config.config.recovery_keep;
         app.ui_state.editor_camera = config.config.editor_camera.clone();
+        app.ui_state.agent.config = config.config.agent.clone();
         app.ui_state.renderer = config.config.renderer.clone();
         app.ui_state.viewport_preferences = config.config.viewport.clone();
         if let Some(warning) = warning {
@@ -134,8 +137,12 @@ impl AppHandler for EditorApp {
                 ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
             }) {
                 self.import(Some(path.clone()));
-            } else if crate::assets::gaussian::import::GaussianImportFormat::detect(path).is_some() {
-                self.import_gaussian(Some(path.clone()), crate::assets::gaussian::import::GaussianImportFormat::Auto);
+            } else if crate::assets::gaussian::import::GaussianImportFormat::detect(path).is_some()
+            {
+                self.import_gaussian(
+                    Some(path.clone()),
+                    crate::assets::gaussian::import::GaussianImportFormat::Auto,
+                );
             } else {
                 self.request(open_intent(path.clone()));
             }
@@ -150,10 +157,12 @@ impl AppHandler for EditorApp {
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         self.poll_task();
         self.poll_project_runtime();
+        self.poll_agent(engine);
         self.background_work();
         self.ui_state.observe_error(self.error.as_deref());
         if self.task.is_none() {
-            self.ui_state.reconcile(&self.session.document);
+            self.ui_state
+                .reconcile(self.agent.document().unwrap_or(&self.session.document));
         }
         if let Some(pose) = &mut self.pose {
             pose.loaded.assets.process_loading_events();
@@ -177,8 +186,9 @@ impl AppHandler for EditorApp {
             self.ui_state.pose_document = None;
         }
         let visible = self
-            .material_preview
+            .agent_preview
             .as_ref()
+            .or(self.material_preview.as_ref())
             .or(self.preview.as_ref())
             .or(self.pose.as_ref().map(|pose| &pose.loaded))
             .unwrap_or(&self.loaded);
@@ -187,7 +197,10 @@ impl AppHandler for EditorApp {
             .preview
             .as_ref()
             .map(|loaded| self.preview_controller.status(loaded));
-        let busy = self.task.is_some() || self.viewport.is_dragging() || self.review.is_some();
+        let busy = self.task.is_some()
+            || self.viewport.is_dragging()
+            || self.review.is_some()
+            || self.agent_reviewing();
         self.ui_state.project.reviewing = self.review.is_some();
         self.ui_state.project.catalog.project = self.project.clone();
         self.ui_state.project.catalog.active_scene = self.active_project_scene;
@@ -201,8 +214,8 @@ impl AppHandler for EditorApp {
                 root,
                 &mut state,
                 UiInput {
-                    document: &self.session.document,
-                    selection: self.session.selected.as_deref(),
+                    document: self.agent_document(),
+                    selection: self.agent_selection(),
                     path: self.session.path.as_deref(),
                     dirty: self.session.is_dirty(),
                     busy,
@@ -229,6 +242,7 @@ impl AppHandler for EditorApp {
         });
         self.ui_pass.end_frame(native_window(window), rendered);
         if state.project.auto_recovery != self.ui_state.project.auto_recovery
+            || state.agent.config != self.ui_state.agent.config
             || state.project.recovery_keep != self.ui_state.project.recovery_keep
             || state.editor_camera != self.ui_state.editor_camera
             || state.renderer != self.ui_state.renderer
@@ -253,15 +267,22 @@ impl AppHandler for EditorApp {
         let ctx = self.ui_pass.context().clone();
         let mut authoring_actions = Vec::new();
         for action in output.actions {
-            if let UiAction::Runtime(command) = action {
+            if let UiAction::Agent(command) = action {
+                self.agent_action(command);
+            } else if let UiAction::Runtime(command) = action {
                 self.runtime_action(command);
             } else if let UiAction::BehaviorCode(command) = action {
                 self.behavior_code_action(command);
-            } else { authoring_actions.push(action); }
+            } else if self.agent_reviewing() {
+                self.inspect_agent_action(action);
+            } else {
+                authoring_actions.push(action);
+            }
         }
         if self.modal.is_none()
             && self.review.is_none()
             && self.task.is_none()
+            && !self.agent_reviewing()
             && !self.viewport.is_dragging()
         {
             if self.inspector_edit && !output.inspector_editing {
@@ -270,24 +291,44 @@ impl AppHandler for EditorApp {
             for action in authoring_actions {
                 self.action(action, output.inspector_editing);
             }
-            let viewport_shortcuts = output.viewport_hovered
-                && self.material_preview.is_none();
-            for action in shortcuts(&ctx, self.preview.is_some(), viewport_shortcuts, &mut self.ui_state) {
+            let viewport_shortcuts = output.viewport_hovered && self.material_preview.is_none();
+            for action in shortcuts(
+                &ctx,
+                self.preview.is_some(),
+                viewport_shortcuts,
+                &mut self.ui_state,
+            ) {
                 self.action(action, false);
             }
         }
         self.loaded.assets.process_loading_events();
+        if let Some(candidate) = &mut self.agent_preview {
+            candidate.assets.process_loading_events();
+        }
         if let Some(material) = &mut self.material_preview {
             material.assets.process_loading_events();
         }
         if let Some(preview) = &mut self.preview {
             preview.assets.process_loading_events();
-            let routed = self.preview_input_router.route(&self.raw_preview_input, &ctx, output.viewport,
-                output.viewport_interacting, &self.ui_state.camera_view, self.ui_state.camera_aspect, preview,
-                self.task.is_some() || self.modal.is_some() || self.review.is_some() || self.material_preview.is_some());
+            let routed = self.preview_input_router.route(
+                &self.raw_preview_input,
+                &ctx,
+                output.viewport,
+                output.viewport_interacting,
+                &self.ui_state.camera_view,
+                self.ui_state.camera_aspect,
+                preview,
+                self.task.is_some()
+                    || self.modal.is_some()
+                    || self.review.is_some()
+                    || self.material_preview.is_some(),
+            );
             let active_camera = preview.scene.active_camera;
-            if let Some(camera) = routed.camera { preview.scene.active_camera = Some(camera); }
-            self.preview_controller.advance(preview, &routed.input, frame.dt);
+            if let Some(camera) = routed.camera {
+                preview.scene.active_camera = Some(camera);
+            }
+            self.preview_controller
+                .advance(preview, &routed.input, frame.dt);
             for command in self.pending_preview.drain(..) {
                 let discontinuity = matches!(
                     command,
@@ -302,11 +343,16 @@ impl AppHandler for EditorApp {
                     self.viewport.invalidate_scene_history();
                 }
             }
-            if matches!(self.ui_state.camera_view, CameraView::Camera(_)) && preview.scene.active_camera == routed.camera {
+            if matches!(self.ui_state.camera_view, CameraView::Camera(_))
+                && preview.scene.active_camera == routed.camera
+            {
                 preview.scene.active_camera = active_camera;
             }
             for diagnostic in preview.scene.drain_behavior_diagnostics() {
-                self.ui_state.record_event(format!("Behavior {}: {}", diagnostic.id, diagnostic.message));
+                self.ui_state.record_event(format!(
+                    "Behavior {}: {}",
+                    diagnostic.id, diagnostic.message
+                ));
             }
         } else {
             self.preview_input_router.reset();
@@ -314,7 +360,9 @@ impl AppHandler for EditorApp {
         self.raw_preview_input.start_frame();
         let playing = self.preview.is_some();
         let material_preview_open = self.material_preview.is_some();
-        let selected = (!playing && !material_preview_open)
+        let agent_reviewing = self.agent_reviewing();
+        let agent_loading = self.agent.loading();
+        let selected = (!playing && !material_preview_open && !agent_reviewing)
             .then_some(self.session.selected.as_deref())
             .flatten();
         self.viewport
@@ -331,8 +379,9 @@ impl AppHandler for EditorApp {
             });
         let pose_interactive = self.pose.as_ref().is_none_or(|pose| !pose.session.playing);
         let visible = self
-            .material_preview
+            .agent_preview
             .as_mut()
+            .or(self.material_preview.as_mut())
             .or(self.preview.as_mut())
             .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
             .unwrap_or(&mut self.loaded);
@@ -342,14 +391,17 @@ impl AppHandler for EditorApp {
             .set_editor_camera_settings(self.ui_state.editor_camera.clone());
         self.ui_state.renderer.apply(&mut engine.renderer);
         self.viewport.set_helper_visibility(
-            !playing && !material_preview_open,
+            !playing && !material_preview_open && !agent_reviewing,
             self.ui_state.viewport_preferences.show_grid,
             self.ui_state.viewport_preferences.show_bounds,
         );
         let view = self.viewport.update(
             visible,
             selected,
-            posed_document.as_deref().unwrap_or(&self.session.document),
+            posed_document
+                .as_deref()
+                .or(self.agent.document())
+                .unwrap_or(&self.session.document),
             &ctx,
             output.viewport,
             [width, height],
@@ -364,6 +416,7 @@ impl AppHandler for EditorApp {
                 TransformSpace::World => GizmoSpace::World,
             },
             !material_preview_open
+                && !agent_loading
                 && self.task.is_none()
                 && self.modal.is_none()
                 && self.review.is_none()
@@ -377,6 +430,7 @@ impl AppHandler for EditorApp {
         );
         self.ui_state.camera_status = self.viewport.camera_status().map(str::to_owned);
         if !playing
+            && !agent_reviewing
             && self.material_preview.is_none()
             && self.task.is_none()
             && self.modal.is_none()
@@ -446,30 +500,42 @@ impl AppHandler for EditorApp {
         let Some(camera) = self.viewport.render_camera() else {
             return;
         };
+        self.begin_agent_capture(engine, &camera);
         let loaded = self
-            .material_preview
+            .agent_preview
             .as_mut()
+            .or(self.material_preview.as_mut())
             .or(self.preview.as_mut())
             .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
             .unwrap_or(&mut self.loaded);
         loaded.scene.prepare_render();
-        let result = self.render_extension.prepare(&mut engine.renderer, &loaded.scene, &loaded.assets);
+        let result =
+            self.render_extension
+                .prepare(&mut engine.renderer, &loaded.scene, &loaded.assets);
         let render_failed = result.is_err();
         if let Err(error) = result {
             self.error = Some(format!("Scene render extension: {error}"));
+            self.agent.fail_capture(engine);
         }
         // Keep the error UI and Undo usable even if a runtime behavior corrupts
         // its renderer bindings. No failed or stale producer is injected.
-        let scene = if render_failed { &mut self.render_error_scene } else { &mut loaded.scene };
+        let scene = if render_failed {
+            &mut self.render_error_scene
+        } else {
+            &mut loaded.scene
+        };
         let time = engine.frame_time();
-        let Some(composer) =
-            engine
-                .renderer
-                .begin_frame(scene, camera, &loaded.assets, time)
+        let Some(composer) = engine
+            .renderer
+            .begin_frame(scene, camera, &loaded.assets, time)
         else {
             return;
         };
-        let composer = if render_failed { composer } else { self.render_extension.inject(composer) };
+        let composer = if render_failed {
+            composer
+        } else {
+            self.render_extension.inject(composer)
+        };
         self.ui_pass
             .resolve_textures(composer.device(), composer.resource_manager());
         let ui_pass = &mut self.ui_pass;
@@ -507,7 +573,12 @@ fn native_window(window: &dyn Window) -> &winit::window::Window {
         .expect("editor requires native winit backend")
 }
 
-pub(super) fn shortcuts(ctx: &egui::Context, playing: bool, viewport_active: bool, state: &mut UiState) -> Vec<UiAction> {
+pub(super) fn shortcuts(
+    ctx: &egui::Context,
+    playing: bool,
+    viewport_active: bool,
+    state: &mut UiState,
+) -> Vec<UiAction> {
     if ctx.text_edit_focused() {
         return Vec::new();
     }

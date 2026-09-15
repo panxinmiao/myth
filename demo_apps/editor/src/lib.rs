@@ -1,5 +1,6 @@
 //! Myth Editor: an application layer organized by authoring responsibility.
 
+pub mod agent;
 pub mod animation;
 pub mod app;
 pub mod assets;

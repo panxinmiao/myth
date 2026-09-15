@@ -118,6 +118,56 @@ fn legacy_preferences_default_manifest_and_recent_scene_fields_without_rewriting
 }
 
 #[test]
+fn agent_preferences_load_legacy_defaults_and_roundtrip_without_touching_scene_files() {
+    let directory = Directory::new();
+    let legacy_bytes = br#"{"schema_version":1,"auto_recovery":false,"recovery_keep":7}"#;
+    let preferences_path = directory.file(".myth-editor/project.json", legacy_bytes);
+    let scene_path = directory.0.join("main.mythscene");
+    myth_scene_io::SceneDocument::new()
+        .save_to_file(&scene_path)
+        .unwrap();
+    let scene_bytes = fs::read(&scene_path).unwrap();
+    let manifest_bytes = b"project manifest remains separate from editor preferences";
+    let manifest_path = directory.file(myth_project::PROJECT_MANIFEST_FILE, manifest_bytes);
+
+    let legacy = load_project(&directory.0);
+    assert!(legacy.warning.is_none());
+    assert_eq!(legacy.config.agent, myth_editor::agent::AgentConfig::default());
+    assert_eq!(fs::read(&preferences_path).unwrap(), legacy_bytes);
+
+    let expected_agent = myth_editor::agent::AgentConfig {
+        base_url: "http://127.0.0.1:43123/custom/v1".into(),
+        model: "local-scene-authoring-model".into(),
+        api_key_env: "MYTH_TEST_AGENT_TOKEN".into(),
+    };
+    let expected = ProjectConfig {
+        agent: expected_agent.clone(),
+        ..legacy.config
+    };
+    save_project(&directory.0, &expected).unwrap();
+    let reopened = load_project(&directory.0);
+    assert!(reopened.warning.is_none());
+    assert_eq!(reopened.config, expected);
+
+    let stored: serde_json::Value =
+        serde_json::from_slice(&fs::read(&preferences_path).unwrap()).unwrap();
+    assert_eq!(
+        stored["agent"],
+        serde_json::json!({
+            "base_url": expected_agent.base_url,
+            "model": expected_agent.model,
+            "api_key_env": expected_agent.api_key_env,
+        }),
+        "agent preferences store connection settings and the environment variable name only"
+    );
+    assert!(stored.get("api_key").is_none());
+    assert!(stored.get("secret").is_none());
+    assert_eq!(fs::read(&scene_path).unwrap(), scene_bytes);
+    assert_eq!(fs::read(manifest_path).unwrap(), manifest_bytes);
+    assert_no_temporary_files(&directory.0);
+}
+
+#[test]
 fn remembering_a_manifest_keeps_its_legacy_root_and_can_return_to_folder_mode() {
     let directory = Directory::new();
     let startup = directory.folder("workspace");
