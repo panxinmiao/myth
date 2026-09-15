@@ -159,7 +159,7 @@ pub fn run() -> myth::Result<()> {
     let mut animation_selections = Vec::new();
     let mut animation_images: Vec<Vec<u8>> = Vec::new();
     let mut screenshot_count = 0;
-    for frame_index in 0..308 {
+    for frame_index in 0..332 {
         let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
@@ -368,6 +368,7 @@ pub fn run() -> myth::Result<()> {
                 &session,
                 crate::authoring::EditRequest {
                     base_revision: session.revision(),
+                    scope: None,
                     label: "Add a display sphere and grade the scene".into(),
                     operations: vec![
                         crate::authoring::EditOperation::CreateNode {
@@ -570,7 +571,9 @@ pub fn run() -> myth::Result<()> {
                 },
             )
             .unwrap();
-            session.apply_document("Create smoke Shot", document).unwrap();
+            session
+                .apply_document("Create smoke Shot", document)
+                .unwrap();
             assert_eq!(
                 super::editing::install_authoring_runtime(&before, &session.document, &mut loaded),
                 super::editing::AuthoringRuntimeInstall::Properties,
@@ -597,6 +600,11 @@ pub fn run() -> myth::Result<()> {
             state.previs.preview_caption =
                 "Preview layout fixture · captured animation viewport".into();
             state.previs.preview_active = true;
+        }
+        if frame_index == 308 {
+            state.previs.preview_active = false;
+            state.previs.library.open = true;
+            state.dock = DockTab::Assets;
         }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
@@ -808,7 +816,7 @@ pub fn run() -> myth::Result<()> {
         }
         if [
             3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223, 231, 247,
-            255, 267, 279, 283, 307,
+            255, 267, 279, 283, 307, 331,
         ]
         .contains(&frame_index)
         {
@@ -835,6 +843,7 @@ pub fn run() -> myth::Result<()> {
                 279 => "editor-agent-animation-restored.png",
                 283 => "editor-previs.png",
                 307 => "editor-previs-preview.png",
+                331 => "editor-greybox-library.png",
                 _ => "editor-agent-proposal.png",
             };
             if (199..=223).contains(&frame_index) {
@@ -861,6 +870,15 @@ pub fn run() -> myth::Result<()> {
                     "settled Shot preview must stay inside the screen: {window:?}"
                 );
             }
+            if frame_index == 331 {
+                let window = context
+                    .memory(|memory| memory.area_rect(egui::Id::new("greybox_library_window")))
+                    .expect("Greybox library has a settled area");
+                assert!(
+                    screen_rect.expand(1.0).contains_rect(window),
+                    "Greybox library must fit the screen: {window:?}"
+                );
+            }
             save_frame(&mut engine, &base, final_viewport, name)?;
             screenshot_count += 1;
         }
@@ -878,7 +896,10 @@ pub fn run() -> myth::Result<()> {
         animation_images[0], animation_images[1],
         "different animation poses must produce different viewport observations"
     );
-    assert_eq!(screenshot_count, 23, "all 21 existing and 2 Previs UI cases must render");
+    assert_eq!(
+        screenshot_count, 24,
+        "all existing UI cases and the greybox library must render"
+    );
     Ok(())
 }
 

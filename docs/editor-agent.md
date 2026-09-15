@@ -4,7 +4,7 @@ Scene assistant 根据自然语言使用编辑器的结构化工具查询场景�
 
 当前版本适合搭建展示场景、调整对象布局和标准材质、布置灯光与镜头、制作对象或相机的 TRS 动画，以及设置环境照明、背景和基本后处理。它是一个有明确能力范围的创作助手，暂不覆盖编辑器的全部功能。
 
-镜头预演本轮增加基础白模与 Shot 作者操作：`prepare_scene_edit` 批次可使用 `create_proxy`（person/door/desk/chair）、`create_shot`、`update_shot` 和 `delete_shot`；`query_scene(kind="shots")` 返回有界镜头数据与引用诊断。它们与 GUI 复用同一 Shot/proxy 模型及候选审核流程，Apply 后整批形成一次 Undo。`update_shot` 完整替换参数并保留 ID；删除 Shot 保留相机和动作。自动构图、摄影语义和 Agent 导出仍未开放。本轮新增能力仅作确定性工具回放验收，尚无真实模型服务端到端验收；GUI 单镜头预览、导出与限制见[镜头预演路线](editor-previs.md)。
+镜头预演现已接入 24 种分类白模目录：`list_greybox_library` 查询与 GUI 相同的尺寸、标签和创建 ID，`create_proxy` 组装原生可编辑节点。Shot 创建、更新、删除、查询继续复用候选审核；`frame_subject` 计算基础几何构图，`describe_shot` 检查实际包围范围的投影。局部请求可用 `scope` 限定既有节点与 clip，越界整批拒绝。Apply 后仍为一次 Undo，不自动保存或导出。使用与边界见[白模库与摄影构图](editor-greybox-photography.md)；固定工具回放、GPU 验证与真实模型服务端到端验收分开记录。
 
 ## 连接模型服务
 
@@ -162,7 +162,7 @@ Assistant 的 **Animation inspection** 区域显示时间、加载状态和动�
 | 场景查询 | 分页列出节点、资产、动画、行为和 Shot 的稳定 ID；Shot 返回引用诊断；读取节点 TRS、灯光、相机和网格属性；读取标准材质；查看主相机和当前选择。 |
 | 资产查询与放置 | 查询已导入模型/3DGS 的来源、来源键和实例；从已知来源放置新实例。模型放置复用普通导入流程，生成新的节点、骨骼和动画绑定身份。 |
 | 对象创建 | Empty、Box、Sphere、Plane、Camera、Directional/Point/Spot/RectArea Light；新建对象可挂到已有节点或同批次先创建的节点下。 |
-| 预演白模与 Shot | 创建 Person/Door/Desk/Chair 静态白模；创建、完整更新或删除 Shot metadata，复用相机与 action 引用、固定帧范围/FPS/尺寸；不执行渲染或导出。 |
+| 预演白模与 Shot | 查询并创建 24 种分类静态白模；创建、完整更新或删除 Shot metadata，保留稳定引用；`frame_subject` 为基础几何构图，`describe_shot` 检查透视投影；`scope` 校验局部修改。Agent 不直接执行 Shot 渲染或导出。 |
 | 对象编辑 | 重命名、设置本地 TRS、删除子树；显示名变化不会改变稳定 ID。删除保留共享资产，并由引用校验阻止留下悬空动画、蒙皮或外部行为引用。 |
 | 标准材质 | 创建、应用 Physical/Phong/Unlit；将对象的材质独立化；修改颜色及对应的粗糙度、金属度，或镜面颜色、光泽度。独立化和编辑保留纹理绑定、其他高级参数和 glTF 来源。 |
 | 灯光 | 修改同类灯光的线性颜色、强度、距离、聚光锥或矩形面积尺寸，并设置投射阴影开关。 |

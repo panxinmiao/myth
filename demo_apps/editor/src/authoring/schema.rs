@@ -153,7 +153,13 @@ pub fn edit_request_schema() -> Value {
             "create_proxy",
             vec![
                 ("alias", alias()),
-                ("kind", enumeration(&["person", "door", "desk", "chair"])),
+                (
+                    "kind",
+                    enumeration(
+                        &crate::previs::proxies::ProxyKind::ALL
+                            .map(crate::previs::proxies::ProxyKind::id),
+                    ),
+                ),
                 ("name", name()),
                 ("position", vector(3, scalar())),
             ],
@@ -356,6 +362,17 @@ pub fn edit_request_schema() -> Value {
         ),
     ];
     operations.extend(visual_operation_schemas());
+    operations.push(operation("frame_subject", vec![
+        ("camera", reference("entity_ref")),
+        ("subject", reference("entity_ref")),
+        ("settings", object(vec![
+            ("subject_to_camera", vector(3, scalar())),
+            ("up", vector(3, scalar())),
+            ("occupancy", range(0.1, 0.95)),
+            ("width", json!({"type":"integer","minimum":64,"maximum":4096})),
+            ("height", json!({"type":"integer","minimum":64,"maximum":4096})),
+        ], &[])),
+    ], &[], "Fit the entire authored primitive subtree using its actual world bounds and the perspective camera's existing vertical FOV. subject_to_camera and up are world directions; occupancy is the maximum fraction of frame width/height. Only camera translation/rotation change, never lens, subject, assets or animation keys. Width/height must match the intended Shot output. External/deformed geometry and scaled camera ancestry are rejected; use get_node_bounds/manual camera authoring for those. This is a frustum fit, not an occlusion test."));
     let mut schema = object(
         vec![
             (
@@ -378,6 +395,22 @@ pub fn edit_request_schema() -> Value {
     );
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema["title"] = json!("Myth editor authoring edit request v1");
+    schema["properties"]["scope"] = optional(object(
+        vec![
+            (
+                "node_ids",
+                json!({"type":"array","maxItems":128,"uniqueItems":true,"items":text()}),
+            ),
+            (
+                "clip_ids",
+                json!({"type":"array","maxItems":128,"uniqueItems":true,"items":text()}),
+            ),
+        ],
+        &[],
+    ));
+    schema["properties"]["scope"]["description"] = json!(
+        "Optional strict boundary for local edits using existing stable IDs, not aliases. Only the listed node records (except hierarchy) and existing clips bound exclusively to those nodes may change. Listed nodes' rest transforms may follow their authored pose. Assets, animation players/bindings, other clips/nodes, scene settings and Shot metadata must remain identical. No creation/deletion. Supply this for instructions such as 'only change this camera'. Checked against the final normalized candidate; violations reject the whole batch."
+    );
     schema["$defs"] = json!({"entity_ref":entity_ref,"transform":transform,"material":material,"light":light,"camera":camera,"owner":owner,"key":key,"json_value":json_value(),"camera_aa":camera_aa_schema(),"background":background_schema(),"tone_mapping":tone_mapping_schema(),"bloom":bloom_schema()});
     schema["$defs"]["shot_parameters"] = shot_parameters_schema();
     schema

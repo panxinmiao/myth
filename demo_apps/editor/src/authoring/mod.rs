@@ -8,6 +8,7 @@ mod animation_inspection;
 mod operations;
 mod query;
 mod schema;
+mod scope;
 mod types;
 mod visual_settings;
 
@@ -26,6 +27,8 @@ pub use visual_settings::{
     SceneSettingsSummary, ScreenSpaceSettingsSummary, ToneMappingParameters,
 };
 
+#[cfg(test)]
+mod photography_tests;
 #[cfg(test)]
 mod previs_tests;
 #[cfg(test)]

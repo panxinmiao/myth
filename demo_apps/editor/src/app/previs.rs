@@ -78,6 +78,14 @@ impl EditorApp {
         {
             return;
         }
+        if matches!(
+            command,
+            PrevisAction::AddProxy(_) | PrevisAction::FrameSubject { .. }
+        ) && self.ui_state.previs.has_pending_changes()
+        {
+            self.error = Some("Save or revert the Shot draft before editing scene objects.".into());
+            return;
+        }
         // A Shot draft has its own explicit Save/Discard controls. Other panel
         // drafts must be resolved before taking an authored snapshot.
         let pending: Vec<_> = self
@@ -152,7 +160,7 @@ impl EditorApp {
                 match result {
                     Ok((document, root)) => {
                         let mut session = self.session.clone();
-                        match session.apply_document("Add Blockout proxy", document) {
+                        match session.apply_document("Add greybox", document) {
                             Ok(_) => {
                                 session.selected = Some(root);
                                 self.rebuild(session);
@@ -161,6 +169,27 @@ impl EditorApp {
                         }
                     }
                     Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+            PrevisAction::FrameSubject {
+                camera,
+                subject,
+                settings,
+            } => {
+                match crate::previs::framing::frame_subject(
+                    &self.session.document,
+                    &camera,
+                    &subject,
+                    &settings,
+                ) {
+                    Ok((document, _report)) => {
+                        let mut session = self.session.clone();
+                        match session.apply_document("Frame subject", document) {
+                            Ok(_) => self.rebuild(session),
+                            Err(error) => self.error = Some(error.to_string()),
+                        }
+                    }
+                    Err(error) => self.error = Some(error),
                 }
             }
             PrevisAction::Preview { shot, frame } => {

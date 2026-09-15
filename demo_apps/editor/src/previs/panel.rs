@@ -3,6 +3,8 @@
 use myth_scene_io::SceneDocument;
 
 use super::document::{self, MAX_SHOTS, PrevisDocument, Shot};
+use super::framing::FramingParameters;
+use super::library_panel::LibraryUiState;
 use super::proxies::ProxyKind;
 use crate::animation::inspection::{ActionSelection, MAX_INSPECTION_ACTIONS};
 use crate::ui::display_name;
@@ -24,10 +26,22 @@ pub enum PrevisAction {
     },
     CancelExport,
     AddProxy(ProxyKind),
+    FrameSubject {
+        camera: String,
+        subject: String,
+        settings: FramingParameters,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+struct FramingUiState {
+    subject: Option<String>,
+    settings: FramingParameters,
 }
 
 #[derive(Clone, Default)]
 pub struct PrevisUiState {
+    pub library: LibraryUiState,
     pub selected_shot: Option<String>,
     pub frame: u32,
     pub preview_active: bool,
@@ -39,11 +53,13 @@ pub struct PrevisUiState {
     draft: Option<Shot>,
     source: Option<Shot>,
     error: Option<String>,
+    framing: FramingUiState,
 }
 
 impl std::fmt::Debug for PrevisUiState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PrevisUiState")
+            .field("library", &self.library)
             .field("selected_shot", &self.selected_shot)
             .field("frame", &self.frame)
             .field("preview_active", &self.preview_active)
@@ -55,6 +71,7 @@ impl std::fmt::Debug for PrevisUiState {
             .field("draft", &self.draft)
             .field("source", &self.source)
             .field("error", &self.error)
+            .field("framing", &self.framing)
             .finish()
     }
 }
@@ -193,6 +210,7 @@ pub fn draw(
         if let Some(shot) = saved {
             ui.separator();
             draw_transport(ui, state, shot, idle && !pending && reference_error.is_none(), &mut commands);
+            draw_framing(ui, &mut state.framing, document, shot, idle && !pending, &mut commands);
         }
         ui.weak("Save the scene to persist Shots. Sampling is static: no SceneLogic, Behaviors or simulation.");
     });
@@ -295,22 +313,122 @@ fn draw_shot_list(
                 .retain(|shot| Some(&shot.id) != state.selected_shot.as_ref());
             commands.extend(state.command(document, &next, "Delete Shot"));
         }
-        ui.add_enabled_ui(idle && !pending, |ui| {
-            ui.menu_button("Blockout", |ui| {
-                for kind in ProxyKind::ALL {
-                    if ui.button(kind.label()).clicked() {
-                        commands.push(PrevisAction::AddProxy(kind));
-                        ui.close();
+        if ui.button("Greybox library").clicked() {
+            state.library.open = true;
+        }
+    });
+}
+
+fn draw_framing(
+    ui: &mut egui::Ui,
+    state: &mut FramingUiState,
+    document: &SceneDocument,
+    shot: &Shot,
+    editable: bool,
+    commands: &mut Vec<PrevisAction>,
+) {
+    ui.collapsing("Frame subject", |ui| {
+        let subjects = framing_subjects(document);
+        if state
+            .subject
+            .as_ref()
+            .is_none_or(|id| !subjects.contains(id))
+        {
+            state.subject = subjects.first().cloned();
+        }
+        ui.add_enabled_ui(editable, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Subject");
+                let label = state
+                    .subject
+                    .as_deref()
+                    .map_or_else(|| "Choose object".into(), |id| node_name(document, id));
+                display_name::combo_box(ui, "previs_frame_subject", &label, |ui| {
+                    for node in document.nodes.iter().filter(|node| subjects.contains(&node.id)) {
+                        let full = display_name::node_name(node.name.as_deref(), &node.id);
+                        display_name::selectable_value(
+                            ui,
+                            &mut state.subject,
+                            Some(node.id.clone()),
+                            &node.id,
+                            &full,
+                        );
+                    }
+                });
+                ui.label("Fill");
+                ui.add(
+                    egui::Slider::new(&mut state.settings.occupancy, 0.2..=0.95)
+                        .max_decimals(2),
+                )
+                .on_hover_text("Maximum portion of the image occupied by the subject's world bounds.");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("View from");
+                for (label, direction) in [
+                    ("Front", [0.0, 0.0, -1.0]),
+                    ("Back", [0.0, 0.0, 1.0]),
+                    ("Left", [-1.0, 0.0, 0.0]),
+                    ("Right", [1.0, 0.0, 0.0]),
+                    ("Three-quarter", [1.0, 0.45, -1.0]),
+                ] {
+                    if ui.small_button(label).clicked() {
+                        state.settings.subject_to_camera = direction;
                     }
                 }
-                ui.separator();
-                ui.hyperlink_to(
-                    super::proxies::BLOCKOUT_CREDIT,
-                    "https://wassermanproductions.com",
-                );
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Camera direction (world)")
+                    .on_hover_text("Direction from the subject center toward the camera. Front is world -Z.");
+                for (axis, value) in ["X ", "Y ", "Z "]
+                    .into_iter()
+                    .zip(&mut state.settings.subject_to_camera)
+                {
+                    ui.add(egui::DragValue::new(value).speed(0.05).prefix(axis));
+                }
+            });
+            if ui
+                .add_enabled(state.subject.is_some(), egui::Button::new("Frame with Shot camera"))
+                .clicked()
+            {
+                let mut settings = state.settings.clone();
+                settings.width = shot.width;
+                settings.height = shot.height;
+                commands.push(PrevisAction::FrameSubject {
+                    camera: shot.camera.clone(),
+                    subject: state.subject.clone().expect("enabled subject"),
+                    settings,
+                });
+            }
         });
+        ui.weak("Uses the saved Shot's output size and the camera lens. Changes camera position and rotation in one Undo.");
+        ui.weak("Static primitive bounds · animation keys unchanged · occlusion not tested");
+        if !editable {
+            ui.weak("Save or revert the Shot draft and finish pending work before framing.");
+        }
     });
+}
+
+fn framing_subjects(document: &SceneDocument) -> std::collections::BTreeSet<String> {
+    let parents: std::collections::BTreeMap<_, _> = document
+        .nodes
+        .iter()
+        .flat_map(|node| {
+            node.children
+                .iter()
+                .map(move |child| (child.as_str(), node))
+        })
+        .collect();
+    let mut subjects = std::collections::BTreeSet::new();
+    for node in document.nodes.iter().filter(|node| node.mesh.is_some()) {
+        let mut current = Some(node);
+        while let Some(node) = current {
+            if !subjects.insert(node.id.clone()) {
+                break;
+            }
+            current = parents.get(node.id.as_str()).copied();
+        }
+    }
+    subjects
 }
 
 fn draw_draft(ui: &mut egui::Ui, document: &SceneDocument, shot: &mut Shot) {
@@ -565,6 +683,22 @@ pub fn draw_preview_window(ctx: &egui::Context, state: &mut PrevisUiState) -> Ve
         commands.push(PrevisAction::Restore);
     }
     commands
+}
+
+/// Shared entry point for the content browser, Window menu and Shot workspace.
+pub fn draw_library_window(
+    ctx: &egui::Context,
+    state: &mut PrevisUiState,
+    editable: bool,
+) -> Vec<PrevisAction> {
+    let editable = editable
+        && !state.has_pending_changes()
+        && !state.preview_loading
+        && state.export_progress.is_none();
+    super::library_panel::draw(ctx, &mut state.library, editable)
+        .map(PrevisAction::AddProxy)
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]

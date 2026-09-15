@@ -12,8 +12,8 @@ use crate::scene::session::{AddKind, EditorSession};
 
 use super::types::{
     CameraProjection, EditOperation, EditRequest, EditSummary, EntityRef, LightParameters,
-    MAX_OPERATIONS, NodeKind, OwnerRef, PreparedEdit, ProxyType, ShotParameters,
-    StandardMaterialParameters, TrsChannel, TrsKeyValue,
+    MAX_OPERATIONS, NodeKind, OwnerRef, PreparedEdit, ShotParameters, StandardMaterialParameters,
+    TrsChannel, TrsKeyValue,
 };
 use super::visual_settings;
 
@@ -77,6 +77,9 @@ pub fn prepare(
     // clone receives this command; the host performs the actual final commit.
     let mut normalized = session.clone();
     normalized.apply_document(&request.label, document)?;
+    if let Some(scope) = &request.scope {
+        super::scope::validate(&session.document, &normalized.document, scope)?;
+    }
     Ok(PreparedEdit {
         base_revision: request.base_revision,
         label: request.label,
@@ -212,6 +215,23 @@ fn apply_operation(
     catalog: &BehaviorCatalog,
 ) -> Result<EditSummary> {
     match operation {
+        EditOperation::FrameSubject {
+            camera,
+            subject,
+            settings,
+        } => {
+            let camera = node_id(document, &camera, aliases)?;
+            let subject = node_id(document, &subject, aliases)?;
+            let (candidate, _) =
+                crate::previs::framing::frame_subject(document, &camera, &subject, &settings)
+                    .map_err(invalid)?;
+            *document = candidate;
+            Ok(summary(
+                "frame_subject",
+                vec![camera],
+                "Frame the authored subject bounds; only the camera pose changes",
+            ))
+        }
         EditOperation::CreateProxy {
             alias,
             kind,
@@ -220,12 +240,6 @@ fn apply_operation(
         } => {
             check_alias(aliases, &alias)?;
             valid_text(&name, "proxy name", 256)?;
-            let kind = match kind {
-                ProxyType::Person => proxies::ProxyKind::Person,
-                ProxyType::Door => proxies::ProxyKind::Door,
-                ProxyType::Desk => proxies::ProxyKind::Desk,
-                ProxyType::Chair => proxies::ProxyKind::Chair,
-            };
             let (mut candidate, id) = proxies::add_proxy(document, kind, position)?;
             node_mut(&mut candidate, &id)?.name = Some(name.clone());
             *document = candidate;

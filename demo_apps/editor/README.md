@@ -6,7 +6,7 @@ Myth Editor 是位于 `demo_apps/editor` 的独立桌面应用，与引擎共享
 
 底部 **Assistant** 提供[场景创作助手](../../docs/editor-agent.md)：连接 OpenRouter、OpenAI、DeepSeek 预设或自定义兼容服务，通过可查询、可验证的操作创建候选场景，支持实际视口观察、继续调整、整批应用和撤销。粘贴会话 API Key 后自动查询模型，可搜索选择并检查工具调用、图片输入能力；高级设置保留环境变量与手动模型 ID。接入方式、已开放操作及限制均见该指南。
 
-底部 **Previs** 提供[镜头预演工作区](../../docs/editor-previs.md)：Shot 引用场景相机和动画，支持帧范围、FPS、输出尺寸、单帧预览及可取消的 MP4 导出，随场景保存并沿用 Undo。**Blockout** 菜单提供人物、门框、桌子与椅子的可编辑白模构型，改编自 Sam Wasserman 的 Apache-2.0 项目，详见[来源与许可](third_party/blockout/README.md)。Assistant 也可通过同一作者接口创建白模和镜头。视频导出需 PATH 中的 `ffmpeg`（libx264）和 `ffprobe`，只采样选定动画，不执行 SceneLogic/Behavior。
+底部 **Previs** 提供[镜头预演工作区](../../docs/editor-previs.md)：Shot 引用场景相机和动画，支持帧范围、FPS、输出尺寸、单帧预览及可取消的 MP4 导出，随场景保存并沿用 Undo。**Greybox library** 提供 24 种按人物、建筑、家具和道具分类的可编辑白模，可搜索并查询尺寸；Content Browser、Window 与 Previs 共用此入口。Assistant 可使用同一目录组装场景，通过 `frame_subject` 构图、`describe_shot` 检查投影，并以 `scope` 校验局部修改。详见[白模库与摄影构图](../../docs/editor-greybox-photography.md)及[来源与许可](third_party/blockout/README.md)。视频导出需 PATH 中的 `ffmpeg`（libx264）和 `ffprobe`，只采样选定动画，不执行 SceneLogic/Behavior。
 
 ## 启动
 

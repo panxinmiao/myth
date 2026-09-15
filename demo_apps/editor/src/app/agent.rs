@@ -1,6 +1,7 @@
 //! Main-thread scene tools, candidate installation and GPU observation.
 
 mod animation_inspection;
+mod photography;
 
 use super::EditorApp;
 use crate::{
@@ -176,6 +177,10 @@ If images are unavailable say visual verification was unavailable; parameter val
 Tools never approve their own proposals. Do not claim the scene is saved/applied or custom Rust behavior ran. \
 Camera forward is -Z, up is +Y; rotations are normalized XYZW quaternions, angles are radians, colors are linear RGB. \
 Use camera_look_at and bounds to compute sensible framing instead of guessing orientations. \
+For scene assembly query list_greybox_library; create_proxy kinds are catalog IDs with meters and editable parts. Do not invent unavailable assets. \
+Use frame_subject to fit native greybox subjects with the saved Shot width/height, then describe_shot and images to inspect. This changes authored camera pose only; animated cameras require recording the intended keys and restoring their authored pose. \
+For instructions such as 'only change this camera', pass prepare_scene_edit scope with exact existing node_ids and clip_ids; it rejects unrelated authored changes. Do not silently drop a requested scope to bypass an error. \
+For delayed motion use an explicit hold key before movement (e.g. camera keys at 0,6,8 seconds), and inspect actual bindings before changing an endpoint. \
 Prefer existing assets and registered behaviors; arbitrary code, shell, downloads and file writes are unavailable. \
 For lighting and image quality, query scene_settings and textures first. Texture references must use listed texture IDs, never paths. \
 Preserve procedural sky and advanced render settings unless an advertised operation explicitly edits them. \
@@ -1018,6 +1023,8 @@ impl EditorApp {
 
     fn agent_read_tool(&mut self, name: &str, mut args: Value) -> Result<Value, String> {
         match name {
+            "list_greybox_library" => photography::list_library(args),
+            "describe_shot" => self.describe_agent_shot(args),
             "get_editor_context" => Ok(self.agent_context()),
             "inspect_animation" => {
                 self.animation_inspection_scope(&mut args)?;
@@ -1367,6 +1374,16 @@ pub(super) fn tool_definitions() -> Vec<Value> {
     let mut edit = authoring::edit_request_schema();
     edit["properties"]["proposal_id"] = json!({"type":["string","null"],"description":"Existing proposal ID to refine; omit to begin from the authoring document."});
     vec![
+        tool(
+            "list_greybox_library",
+            "Discover built-in greybox recipes by category or search. Returns stable create_proxy kind IDs, meter dimensions, bounds, editable part count and usage tags. No downloads; the same catalog is available in the editor's Greybox library.",
+            photography::library_schema(),
+        ),
+        tool(
+            "describe_shot",
+            "Inspect a saved Shot camera's actual projection of specific subject subtree bounds at its output aspect. Requires current base_revision/proposal_id. An active animation inspection requires its sample_id; otherwise this reads authored pose. Does not sample a shot automatically. Reports static mesh frustum containment/clipping, never occlusion or pixel visibility. Gaussian, skinning, Morph or missing geometry fail per subject rather than return incomplete bounds.",
+            photography::describe_schema(),
+        ),
         tool(
             "get_editor_context",
             "Current scene identity, base revision, selection and proposal status.",

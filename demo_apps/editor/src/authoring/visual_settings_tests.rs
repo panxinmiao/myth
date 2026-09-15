@@ -191,6 +191,7 @@ fn failed_appearance_operation_rolls_back_earlier_changes_and_keeps_history() {
     for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let request = EditRequest {
             base_revision: revision,
+            scope: None,
             label: "Invalid numeric setting".into(),
             operations: vec![EditOperation::SetEnvironmentLighting {
                 ambient: [0.0; 3],

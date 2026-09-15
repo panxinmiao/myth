@@ -7,6 +7,9 @@ fn main() -> myth::Result<()> {
         .build()
         .expect("create editor task runtime");
     let _entered = runtime.enter();
+    if std::env::args().any(|arg| arg == "--office-smoke-test") {
+        return myth_editor::previs::office::run().map_err(myth::Error::General);
+    }
     if std::env::args().any(|arg| arg == "--previs-smoke-test") {
         return myth_editor::previs::smoke::run().map_err(myth::Error::General);
     }

@@ -390,6 +390,7 @@ fn wire_contract_rejects_unknown_fields_and_bounded_work() {
     assert!(prepare_builtin(&session, request(&session, json!([]))).is_err());
     let request = EditRequest {
         base_revision: session.revision(),
+        scope: None,
         label: "Too many".into(),
         operations: (0..=MAX_OPERATIONS)
             .map(|i| EditOperation::CreateNode {
@@ -414,7 +415,7 @@ fn wire_contract_rejects_unknown_fields_and_bounded_work() {
             )
         })
         .collect();
-    assert_eq!(advertised.len(), 26);
+    assert_eq!(advertised.len(), 27);
     assert!(advertised.contains_key("camera_look_at"));
     assert_eq!(
         catalog.query_request_schema["properties"]["limit"]["maximum"],

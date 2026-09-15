@@ -196,6 +196,10 @@ pub(super) fn menu_bar(
             ui.menu_button("Add", |ui| add_menu(ui, actions));
         });
         ui.menu_button("Window", |ui| {
+            if ui.button("Greybox library").clicked() {
+                state.previs.library.open = true;
+                ui.close();
+            }
             for (label, tab) in [
                 ("Content Browser", DockTab::Assets),
                 ("Project", DockTab::Project),

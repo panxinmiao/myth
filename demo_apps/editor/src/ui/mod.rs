@@ -352,9 +352,15 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         ui.separator();
         match state.dock {
             DockTab::Previs => actions.extend(
-                crate::previs::panel::draw(ui, &mut state.previs, input.document, editable, input.busy)
-                    .into_iter()
-                    .map(UiAction::Previs),
+                crate::previs::panel::draw(
+                    ui,
+                    &mut state.previs,
+                    input.document,
+                    editable,
+                    input.busy,
+                )
+                .into_iter()
+                .map(UiAction::Previs),
             ),
             DockTab::Agent => actions.extend(
                 crate::agent::panel::draw(ui, &mut state.agent)
@@ -370,17 +376,26 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                     );
                 });
             }
-            DockTab::Assets => actions.extend(
-                crate::assets::browser::draw(
-                    ui,
-                    &mut state.content,
-                    input.document,
-                    &state.project,
-                    editable,
-                )
-                .into_iter()
-                .map(UiAction::Content),
-            ),
+            DockTab::Assets => {
+                if ui
+                    .button("Greybox library")
+                    .on_hover_text("Browse reusable scene parts by category and size.")
+                    .clicked()
+                {
+                    state.previs.library.open = true;
+                }
+                actions.extend(
+                    crate::assets::browser::draw(
+                        ui,
+                        &mut state.content,
+                        input.document,
+                        &state.project,
+                        editable,
+                    )
+                    .into_iter()
+                    .map(UiAction::Content),
+                );
+            }
             DockTab::Animation => {
                 ui.horizontal(|ui| {
                     if ui
@@ -590,6 +605,15 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         crate::previs::panel::draw_preview_window(root_ui.ctx(), &mut state.previs)
             .into_iter()
             .map(UiAction::Previs),
+    );
+    actions.extend(
+        crate::previs::panel::draw_library_window(
+            root_ui.ctx(),
+            &mut state.previs,
+            editable && !input.busy,
+        )
+        .into_iter()
+        .map(UiAction::Previs),
     );
     actions.extend(
         crate::behavior::code_editor::draw(

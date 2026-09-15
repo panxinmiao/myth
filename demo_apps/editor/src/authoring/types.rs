@@ -107,14 +107,7 @@ pub enum TrsKeyValue {
     Scale { value: [f32; 3] },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProxyType {
-    Person,
-    Door,
-    Desk,
-    Chair,
-}
+pub use crate::previs::proxies::ProxyKind as ProxyType;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,6 +135,12 @@ pub struct ShotParameters {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditOperation {
+    /// Fit an authored primitive subtree, changing only the camera pose.
+    FrameSubject {
+        camera: EntityRef,
+        subject: EntityRef,
+        settings: crate::previs::framing::FramingParameters,
+    },
     /// One named root plus editable primitive parts; aliases bind the root.
     CreateProxy {
         alias: String,
@@ -294,6 +293,17 @@ pub struct EditRequest {
     pub base_revision: u64,
     pub label: String,
     pub operations: Vec<EditOperation>,
+    /// Optional strict existing-entity boundary for a local revision. No scene
+    /// settings, assets, players, hierarchy, metadata or new entities may change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<EditScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditScope {
+    pub node_ids: Vec<String>,
+    pub clip_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
