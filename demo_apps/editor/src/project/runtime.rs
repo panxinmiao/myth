@@ -21,6 +21,7 @@ const CATALOG_LIMIT: u64 = 1024 * 1024;
 const OUTPUT_LINE_LIMIT: u64 = 131_073;
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const BUILD_DROP_TIMEOUT: Duration = Duration::from_millis(500);
+const PREVIEW_SDK_DIRECTORY: &str = "demo_apps/editor/crates/preview";
 
 #[derive(Clone, Copy, Debug)]
 pub enum RuntimeCommand {
@@ -512,6 +513,43 @@ fn reap_host(mut host: RunningHost) {
     let _ = host.child.wait();
 }
 
+/// Diagnose old generated manifests without rewriting project-owned code.
+/// Let Cargo report unrelated manifest errors or custom dependency layouts.
+fn check_preview_sdk_dependency(manifest: &Path) -> Result<()> {
+    let Ok(source) = std::fs::read_to_string(manifest) else {
+        return Ok(());
+    };
+    let Ok(document) = toml::from_str::<toml::Value>(&source) else {
+        return Ok(());
+    };
+    let Some(dependencies) = document.get("dependencies").and_then(toml::Value::as_table)
+    else {
+        return Ok(());
+    };
+    for (name, dependency) in dependencies {
+        if name != "myth_preview"
+            && dependency.get("package").and_then(toml::Value::as_str) != Some("myth_preview")
+        {
+            continue;
+        }
+        let Some(path) = dependency.get("path").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let path = manifest.parent().unwrap_or(Path::new(".")).join(path);
+        if path.join("Cargo.toml").is_file() || !path.ends_with("crates/myth_preview") {
+            continue;
+        }
+        let sdk_root = path.parent().and_then(Path::parent).unwrap_or(Path::new("."));
+        let replacement = sdk_root.join(PREVIEW_SDK_DIRECTORY);
+        return Err(format!(
+            "The myth_preview SDK moved to {PREVIEW_SDK_DIRECTORY}. Update the {name} dependency path in {} to {} and Build again. The crate name and preview protocol are unchanged; keep your existing Rust source files. The editor has not changed your project code.",
+            manifest.display(),
+            replacement.display(),
+        ));
+    }
+    Ok(())
+}
+
 fn build_project(
     root: &Path,
     manifest: &Path,
@@ -521,6 +559,7 @@ fn build_project(
     sender: &SyncSender<BuildEvent>,
 ) -> Result<BuildOutput> {
     check_cancelled(cancelled)?;
+    check_preview_sdk_dependency(manifest)?;
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map_or_else(|| root.join(".myth-editor/build"), PathBuf::from);
     let mut command = Command::new("cargo");
@@ -796,9 +835,9 @@ fn initialize_template(
     showcase: bool,
 ) -> Result<ProjectRustSettings> {
     let sdk_root = ordinary_absolute(sdk_root)?;
-    let sdk = sdk_root.join("crates/myth_preview");
+    let sdk = sdk_root.join(PREVIEW_SDK_DIRECTORY);
     if !sdk.join("Cargo.toml").is_file() {
-        return Err("SDK root must contain crates/myth_preview/Cargo.toml".into());
+        return Err(format!("SDK root must contain {PREVIEW_SDK_DIRECTORY}/Cargo.toml"));
     }
     let showcase_root = sdk_root.join("demo_apps/showcase");
     if showcase && !showcase_root.join("Cargo.toml").is_file() {
@@ -1194,12 +1233,49 @@ mod tests {
     }
 
     #[test]
+    fn moved_preview_sdk_reports_manifest_fix_without_rewriting_user_code() {
+        let root = temporary_directory();
+        let manifest = root.join("Cargo.toml");
+        let behavior = root.join("behaviors.rs");
+        std::fs::write(&behavior, "// Project-owned behavior implementation\n").unwrap();
+        for dependency in [
+            "myth_preview = { path = 'sdk/crates/myth_preview' }",
+            "preview = { package = 'myth_preview', path = 'sdk/crates/myth_preview' }",
+        ] {
+            let source = format!("[dependencies]\n{dependency}\n");
+            std::fs::write(&manifest, &source).unwrap();
+            let message = check_preview_sdk_dependency(&manifest).unwrap_err();
+            assert!(message.contains(PREVIEW_SDK_DIRECTORY));
+            assert!(message.contains(&manifest.display().to_string()));
+            assert!(message.contains("keep your existing Rust source files"));
+            assert_eq!(std::fs::read_to_string(&manifest).unwrap(), source);
+            assert_eq!(
+                std::fs::read_to_string(&behavior).unwrap(),
+                "// Project-owned behavior implementation\n",
+            );
+        }
+        // An intentional dependency on an older SDK checkout still works.
+        let old_sdk = root.join("sdk/crates/myth_preview");
+        std::fs::create_dir_all(&old_sdk).unwrap();
+        std::fs::write(old_sdk.join("Cargo.toml"), "[package]\nname='myth_preview'\n").unwrap();
+        check_preview_sdk_dependency(&manifest).unwrap();
+        std::fs::write(
+            &manifest,
+            format!("[dependencies]\nmyth_preview = {{ path = 'sdk/{PREVIEW_SDK_DIRECTORY}' }}\n"),
+        )
+        .unwrap();
+        // Missing SDKs at other paths remain Cargo's diagnostic responsibility.
+        check_preview_sdk_dependency(&manifest).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn ordinary_project_template_needs_no_showcase_sdk_or_gpu_extension() {
         let root = temporary_directory();
         let sdk = root.join("sdk");
-        std::fs::create_dir_all(sdk.join("crates/myth_preview")).unwrap();
+        std::fs::create_dir_all(sdk.join(PREVIEW_SDK_DIRECTORY)).unwrap();
         std::fs::write(
-            sdk.join("crates/myth_preview/Cargo.toml"),
+            sdk.join(PREVIEW_SDK_DIRECTORY).join("Cargo.toml"),
             "[package]\nname = \"myth_preview\"\n",
         )
         .unwrap();
@@ -1216,6 +1292,10 @@ mod tests {
         let dependencies = manifest["dependencies"].as_table().unwrap();
         assert_eq!(dependencies.len(), 2);
         assert!(dependencies.contains_key("myth_preview"));
+        assert_eq!(
+            Path::new(dependencies["myth_preview"]["path"].as_str().unwrap()),
+            ordinary_absolute(&sdk).unwrap().join(PREVIEW_SDK_DIRECTORY),
+        );
         assert!(dependencies.contains_key("serde_json"));
         let source = std::fs::read_to_string(root.join("code/src/behaviors.rs")).unwrap();
         assert!(!source.contains("showcase::"));

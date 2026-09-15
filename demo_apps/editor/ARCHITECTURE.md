@@ -73,7 +73,9 @@
 
 ## 演示代码与依赖方向
 
-引擎 crate 不依赖 `myth_editor` 或编辑器私有示例。依赖从应用指向引擎：编辑器使用 `myth_scene_io`、`myth_project`、`myth_preview` 等公共能力；演示适配器选择性地使用 Showcase 和私有代码组件。普通用户项目模板不依赖这些演示模块。
+引擎 crate 不依赖 `myth_editor`、预览 SDK 或编辑器私有示例。依赖从应用指向引擎：编辑器使用 `myth_scene_io`、独立的 `myth_project` 项目格式库，以及由编辑器工具链维护的 `myth_preview`；演示适配器选择性地使用 Showcase 和私有代码组件。普通用户项目模板不依赖这些演示模块。
+
+[`myth_preview`](crates/preview/README.md) 位于 `demo_apps/editor/crates/preview`，设置 `publish = false`，供编辑器和项目原生宿主共同依赖，无需引入整个 `myth_editor`。它向用户项目开放 `run`、注册表类型、渲染扩展与版本化进程协议，因此必须维护公共契约，不能按任意私有实现变更。此次只迁移目录，保留 crate 名、源实现、API 和协议版本。旧宿主需将 Cargo 清单中的 SDK 依赖路径更新为 `<sdk-root>/demo_apps/editor/crates/preview`；编辑器不重写用户源码。`myth_project` 继续留在 `crates/myth_project`，保存可由多个工具复用的项目格式边界。
 
 Grid/Volume 代码示例位于 [`demo_apps/editor/crates/gpu_lights`](crates/gpu_lights/README.md)，Rust 包名为 `myth_editor_gpu_lights`，其 [Cargo 清单](crates/gpu_lights/Cargo.toml) 设置 `publish = false`。它从旧引擎目录迁入应用目录，用来演示固定 GPU 灯场的持久化与显式渲染接线，不是引擎 SDK 或通用 GPU 创作模型。私有 crate 可以依赖引擎；引擎和 `myth_preview` 不反向依赖该 crate。
 

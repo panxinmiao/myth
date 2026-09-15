@@ -15,7 +15,7 @@ Play project 运行**当前正在编辑的场景**，包括已 Apply、但还没
 ## 从空工程到可编程行为
 
 1. 新建或打开工程，在场景中准备 Box 和活动场景相机。
-2. 打开顶栏 **Run settings**。创建新代码时核对 **Myth SDK root**，它应包含 `crates/myth_preview/Cargo.toml`。
+2. 打开顶栏 **Run settings**。创建新代码时核对 **Myth SDK root**，它仍是引擎仓库根目录，应包含 `demo_apps/editor/crates/preview/Cargo.toml`。
 3. 点击 **Create Rust project template**。它生成 `code/Cargo.toml`、`code/src/main.rs` 和 `code/src/behaviors.rs`；若 `code/` 已存在则拒绝覆盖。配置加入当前工程后，保存工程清单以保留设置。
 4. 点击 **Build / refresh behaviors**，等待构建成功与目录刷新。在 SceneLogic 的 **Add behavior instance** 中选择 **Project Spinner**，指定 Box 为 owner，然后 **Add instance**。
 5. 编辑 Speed、Enabled、执行阶段等属性，点击 **Apply**。模板的 Speed 使用弧度/秒；内置 Rotator 使用角度/秒，两者标签不同。
@@ -45,6 +45,8 @@ cargo run -j 1 -p myth_editor --example behavior_project
 ```
 
 manifest 相对工程清单目录，必须留在工程内；程序需实现 `myth_preview::run(registries)` 的协议。Package / Binary 是 Cargo 目标名称，不能填整段命令。
+
+`myth_preview` 由 editor 工具链维护，目录位于 `demo_apps/editor/crates/preview`，包名与公共 API 保持不变。它是面向用户 Rust 项目的预览 SDK，不属于引擎核心库，也不依赖整个 editor 应用。若旧项目的 `code/Cargo.toml` 仍指向 `<sdk-root>/crates/myth_preview`，请只将该依赖的 `path` 改为 `<sdk-root>/demo_apps/editor/crates/preview`，然后重新 Build；自定义 Cargo 工作区则修改实际声明该依赖的清单。保留原有 `src` 和注册代码。编辑器会提示直接依赖的旧路径失效，但不会覆盖已有 Cargo 清单或用户源码。目录迁移不改变协议版本与场景格式，详见 [Preview SDK 迁移说明](../demo_apps/editor/crates/preview/README.md)。
 
 模板使用 Myth SDK 的本地 `path` 依赖，并生成独立 Cargo workspace。更换 SDK 或把工程移到另一台机器后，应修改 `code/Cargo.toml` 中的依赖路径。普通场景保存不会复制 SDK、Rust 源码或外部资源。
 

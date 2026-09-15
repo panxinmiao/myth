@@ -1,6 +1,8 @@
 [package]
 name = "myth_preview"
-description = "Project-owned native preview host and editor protocol for Myth."
+description = "Myth Editor preview SDK for project-owned native hosts."
+publish = false
+readme = "README.md"
 version.workspace = true
 rust-version.workspace = true
 edition.workspace = true

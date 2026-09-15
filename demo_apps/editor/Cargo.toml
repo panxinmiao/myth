@@ -12,7 +12,7 @@ publish = false
 myth = { workspace = true, features = ["scene-io", "gltf-meshopt", "3dgs"] }
 myth_scene_io = { workspace = true }
 myth_project = { workspace = true }
-myth_preview = { workspace = true }
+myth_preview = { path = "crates/preview" }
 myth_editor_gpu_lights = { path = "crates/gpu_lights" }
 showcase = { path = "../showcase", features = ["editor-support"] }
 myth_egui = { workspace = true }
