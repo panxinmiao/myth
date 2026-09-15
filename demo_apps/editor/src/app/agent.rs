@@ -3,8 +3,9 @@
 use super::EditorApp;
 use crate::{
     agent::{
-        AgentEvent, AgentRunInput, AgentRunner, ConversationRole, ToolReply, ToolRequest,
-        panel::{AgentCommand, ProposalUi},
+        AgentEvent, AgentRunInput, AgentRunner, ConversationRole, ModelDiscovery, ToolReply,
+        ToolRequest,
+        panel::{AgentCommand, AgentUiState, ProposalUi},
     },
     authoring::{self, PreparedEdit},
     scene::{session::EditorSession, workflow},
@@ -68,8 +69,33 @@ struct PendingEncoding {
     proposal: Option<String>,
 }
 
+/// Discovery belongs to a connection and credential revision, never a model or
+/// scene revision. A late reply cannot populate another service's selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelListScope {
+    revision: u64,
+    base_url: String,
+    api_key_env: String,
+}
+
+impl ModelListScope {
+    fn from_ui(ui: &AgentUiState) -> Self {
+        Self {
+            revision: ui.models_revision,
+            base_url: ui.config.base_url.clone(),
+            api_key_env: ui.config.api_key_env.clone(),
+        }
+    }
+}
+
+struct PendingModelList {
+    query: ModelDiscovery,
+    scope: ModelListScope,
+}
+
 #[derive(Default)]
 pub(super) struct AgentWorkspace {
+    models: Option<PendingModelList>,
     runner: Option<AgentRunner>,
     origin: Option<SceneStamp>,
     preparing: Option<PendingProposal>,
@@ -140,6 +166,65 @@ Prefer existing assets and registered behaviors; arbitrary code, shell, download
 Keep changes within the user's task, preserve unrelated objects, and finish with a concise explanation of the proposal and any limitations.";
 
 impl EditorApp {
+    pub(super) fn reset_agent_models(&mut self) {
+        self.agent.models = None;
+        self.ui_state.agent.reset_models();
+    }
+
+    fn refresh_agent_models(&mut self) {
+        if self.agent.runner.is_some() {
+            return;
+        }
+        self.agent.models = None;
+        let ui = &mut self.ui_state.agent;
+        ui.models_auto_refresh_at = None;
+        let scope = ModelListScope::from_ui(ui);
+        let key = ui.session_key.resolve_for(&ui.config.base_url);
+        match ModelDiscovery::start(ui.config.clone(), key) {
+            Ok(query) => {
+                self.agent.models = Some(PendingModelList { query, scope });
+                ui.models_loading = true;
+                ui.models_status = "Fetching models…".into();
+            }
+            Err(error) => {
+                ui.models_loading = false;
+                ui.models_status = error;
+            }
+        }
+    }
+
+    fn poll_agent_models(&mut self) {
+        let Some(pending) = &self.agent.models else {
+            return;
+        };
+        if pending.scope != ModelListScope::from_ui(&self.ui_state.agent) {
+            self.agent.models = None;
+            self.ui_state.agent.models_loading = false;
+            return;
+        }
+        let Some(result) = pending.query.try_recv() else {
+            return;
+        };
+        self.agent.models = None;
+        let ui = &mut self.ui_state.agent;
+        ui.models_loading = false;
+        match result {
+            Ok(models) => {
+                ui.models_status = if models.is_empty() {
+                    "The service returned no selectable models. You can enter an ID manually."
+                        .into()
+                } else {
+                    format!(
+                        "{} models received. Select a model with tool calling support.",
+                        models.len()
+                    )
+                };
+                ui.models = models;
+            }
+            Err(error) => ui.models_status = error,
+        }
+    }
+
     fn agent_stamp(&self) -> SceneStamp {
         SceneStamp {
             project: self.project.as_ref().map(|p| p.path().to_path_buf()),
@@ -264,6 +349,13 @@ impl EditorApp {
 
     pub(super) fn agent_action(&mut self, command: AgentCommand) {
         match command {
+            AgentCommand::RefreshModels => self.refresh_agent_models(),
+            AgentCommand::CancelModels => {
+                self.agent.models = None;
+                self.ui_state.agent.models_loading = false;
+                self.ui_state.agent.models_auto_refresh_at = None;
+                self.ui_state.agent.models_status = "Model lookup cancelled.".into();
+            }
             AgentCommand::Inspect(id) => {
                 if self
                     .agent
@@ -277,6 +369,10 @@ impl EditorApp {
             }
             AgentCommand::Send => {
                 if self.agent.runner.is_some() || self.ui_state.agent.prompt.trim().is_empty() {
+                    return;
+                }
+                if let Some(reason) = self.ui_state.agent.model_blocker() {
+                    self.ui_state.agent.status = reason.into();
                     return;
                 }
                 if let Err(error) = self.agent_edit_guard() {
@@ -443,6 +539,7 @@ impl EditorApp {
     }
 
     pub(super) fn poll_agent(&mut self, engine: &mut Engine) {
+        self.poll_agent_models();
         let stamp = self.agent_stamp();
         if self
             .agent
@@ -1199,6 +1296,22 @@ pub(super) fn tool_definitions() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_list_scope_retains_selection_but_rejects_changed_credentials_or_project() {
+        let mut ui = AgentUiState::default();
+        let queried = ModelListScope::from_ui(&ui);
+        ui.config.model = "provider/selected-model".into();
+        assert_eq!(queried, ModelListScope::from_ui(&ui));
+        ui.reset_models(); // Used for a key edit, project switch and project close.
+        assert_ne!(queried, ModelListScope::from_ui(&ui));
+        let queried = ModelListScope::from_ui(&ui);
+        ui.config.base_url = "https://another-service.test/v1".into();
+        assert_ne!(queried, ModelListScope::from_ui(&ui));
+        let queried = ModelListScope::from_ui(&ui);
+        ui.config.api_key_env = "OTHER_SERVICE_KEY".into();
+        assert_ne!(queried, ModelListScope::from_ui(&ui));
+    }
+
     #[test]
     fn proposal_identity_includes_project_scene_path_base_and_revision() {
         let a = SceneStamp {

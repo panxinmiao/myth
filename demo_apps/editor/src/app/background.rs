@@ -367,6 +367,7 @@ impl EditorApp {
                     self.ui_state.editor_camera = config.config.editor_camera.clone();
                     self.ui_state.agent.config = config.config.agent.clone();
                     self.ui_state.agent.session_key.clear();
+                    self.reset_agent_models();
                     self.ui_state.viewport_preferences = config.config.viewport.clone();
                     self.saved_settings = config.config;
                     if let Some(warning) = config.warning {
@@ -402,6 +403,7 @@ impl EditorApp {
                 self.project = None;
                 self.active_project_scene = None;
                 self.ui_state.agent.session_key.clear();
+                self.reset_agent_models();
                 self.ui_state.renderer = self.saved_settings.renderer.clone();
                 self.remember_project_selection(None);
                 self.ui_state
@@ -488,6 +490,7 @@ impl EditorApp {
                 self.ui_state.editor_camera = config.editor_camera.clone();
                 self.ui_state.agent.config = config.agent.clone();
                 self.ui_state.agent.session_key.clear();
+                self.reset_agent_models();
                 self.ui_state.renderer = config.renderer.clone();
                 self.ui_state.viewport_preferences = config.viewport.clone();
                 self.saved_settings = config;

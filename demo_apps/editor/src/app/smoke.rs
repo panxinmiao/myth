@@ -332,6 +332,25 @@ pub fn run() -> myth::Result<()> {
             source_authoring_document = None;
             state = UiState::default();
             state.dock = DockTab::Agent;
+            crate::agent::ServicePreset::OpenRouter.apply(&mut state.agent.config);
+            // Deterministic catalog UI fixture; this never contacts a provider.
+            state.agent.models = vec![
+                crate::agent::AvailableModel {
+                    id: "example/scene-tools".into(),
+                    name: "Example scene model".into(),
+                    tools: Some(true),
+                    vision: Some(true),
+                    context_length: Some(65_536),
+                },
+                crate::agent::AvailableModel {
+                    id: "example/text-only".into(),
+                    name: "Example model without tools".into(),
+                    tools: Some(false),
+                    vision: Some(false),
+                    context_length: None,
+                },
+            ];
+            state.agent.models_status = "2 models · UI fixture (no provider request)".into();
         }
         if frame_index == 232 {
             state.agent.config.model = "your-configured-model".into();

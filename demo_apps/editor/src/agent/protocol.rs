@@ -18,6 +18,70 @@ pub(crate) const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_TOOLS: usize = 32;
 
+/// Connection presets only; model IDs always come from the service or the user.
+/// Infer these from existing URLs so older project preferences remain valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServicePreset {
+    OpenRouter,
+    OpenAi,
+    DeepSeek,
+    Custom,
+}
+
+impl ServicePreset {
+    pub const ALL: [Self; 4] = [Self::OpenRouter, Self::OpenAi, Self::DeepSeek, Self::Custom];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "OpenRouter",
+            Self::OpenAi => "OpenAI",
+            Self::DeepSeek => "DeepSeek",
+            Self::Custom => "Custom / local",
+        }
+    }
+
+    fn connection(self) -> (&'static str, &'static str) {
+        match self {
+            Self::OpenRouter => ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+            Self::OpenAi => ("https://api.openai.com/v1", "OPENAI_API_KEY"),
+            Self::DeepSeek => ("https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
+            Self::Custom => ("", ""),
+        }
+    }
+
+    #[must_use]
+    pub fn detect(base_url: &str) -> Self {
+        let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+            return Self::Custom;
+        };
+        if url.scheme() != "https"
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Self::Custom;
+        }
+        let path = url.path().trim_end_matches('/');
+        let root = path.strip_suffix("/chat/completions").unwrap_or(path);
+        match (url.host_str(), root) {
+            (Some("openrouter.ai"), "/api/v1") => Self::OpenRouter,
+            (Some("api.openai.com"), "/v1") => Self::OpenAi,
+            (Some("api.deepseek.com"), "" | "/v1") => Self::DeepSeek,
+            _ => Self::Custom,
+        }
+    }
+
+    pub fn apply(self, config: &mut AgentConfig) {
+        let (url, variable) = self.connection();
+        config.base_url = url.into();
+        config.api_key_env = variable.into();
+        config.model.clear();
+    }
+}
+
 /// Local editor preferences only. The environment variable name is persisted;
 /// its value is resolved when the user explicitly starts a run.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -42,10 +106,15 @@ impl Default for AgentConfig {
 
 impl AgentConfig {
     pub fn validate(&self) -> Result<(), String> {
-        self.endpoint()?;
-        if self.model.len() > 128 || self.model.chars().any(char::is_control) {
-            return Err("Enter a model name of at most 128 bytes.".into());
+        self.validate_connection()?;
+        if self.model.len() > 256 || self.model.chars().any(char::is_control) {
+            return Err("Enter a model name of at most 256 bytes.".into());
         }
+        Ok(())
+    }
+
+    pub fn validate_connection(&self) -> Result<(), String> {
+        self.endpoint()?;
         if !self.api_key_env.is_empty()
             && (self.api_key_env.len() > 128 || !identifier(&self.api_key_env))
         {
@@ -87,6 +156,56 @@ impl AgentConfig {
             url.set_path(&format!("{path}/chat/completions"));
         }
         Ok(url)
+    }
+
+    pub(crate) fn models_endpoint(&self) -> Result<reqwest::Url, String> {
+        let mut url = self.endpoint()?;
+        let root = url
+            .path()
+            .trim_end_matches('/')
+            .strip_suffix("/chat/completions")
+            .expect("validated chat endpoint");
+        url.set_path(&format!("{root}/models"));
+        Ok(url)
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::{AgentConfig, ServicePreset};
+
+    #[test]
+    fn presets_and_legacy_chat_urls_share_the_same_models_endpoint() {
+        for preset in ServicePreset::ALL
+            .into_iter()
+            .filter(|p| *p != ServicePreset::Custom)
+        {
+            let mut config = AgentConfig::default();
+            preset.apply(&mut config);
+            assert!(config.model.is_empty());
+            config.validate_connection().unwrap();
+            assert_eq!(ServicePreset::detect(&config.base_url), preset);
+            let models = config.models_endpoint().unwrap();
+            config.base_url = format!("{}/chat/completions/", config.base_url);
+            assert_eq!(ServicePreset::detect(&config.base_url), preset);
+            assert_eq!(config.models_endpoint().unwrap(), models);
+        }
+        for url in [
+            "https://openrouter.ai.evil.test/api/v1",
+            "https://openrouter.ai/api/v2",
+            "https://openrouter.ai:8443/api/v1",
+            "http://openrouter.ai/api/v1",
+        ] {
+            assert_eq!(ServicePreset::detect(url), ServicePreset::Custom);
+        }
+        let mut config = AgentConfig::default();
+        ServicePreset::Custom.apply(&mut config);
+        assert!(config.base_url.is_empty() && config.api_key_env.is_empty());
+        config.base_url = "http://localhost:1234/proxy/v1/chat/completions/".into();
+        assert_eq!(
+            config.models_endpoint().unwrap().as_str(),
+            "http://localhost:1234/proxy/v1/models"
+        );
     }
 }
 

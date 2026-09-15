@@ -3,15 +3,17 @@
 
 mod client;
 mod credentials;
+mod discovery;
 pub mod observation;
 pub mod panel;
 pub mod protocol;
 mod runner;
 
 pub use credentials::SessionApiKey;
+pub use discovery::{AvailableModel, ModelDiscovery};
 pub use protocol::{
-    AgentConfig, AgentEvent, AgentRunInput, ConversationMessage, ConversationRole, ToolReply,
-    ToolRequest,
+    AgentConfig, AgentEvent, AgentRunInput, ConversationMessage, ConversationRole, ServicePreset,
+    ToolReply, ToolRequest,
 };
 pub use runner::AgentRunner;
 

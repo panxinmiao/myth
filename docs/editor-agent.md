@@ -6,21 +6,33 @@ Scene assistant 根据自然语言使用编辑器的结构化工具查询场景�
 
 ## 连接模型服务
 
-打开底部的 **Assistant** 标签，或使用 **Window → Scene assistant**。展开 **Model connection**，填写：
+打开底部的 **Assistant** 标签，或使用 **Window → Scene assistant**。展开 **Model connection**：
+
+1. 在 **Service** 中选择 **OpenRouter**、**OpenAI** 或 **DeepSeek**，编辑器自动填写接口地址。其他兼容服务和本机服务使用 **Custom / local**。
+2. 将密钥粘贴到 **API key (this session)**。输入稳定约 0.6 秒或离开密码框后，编辑器自动查询模型列表；也可以点击 **Refresh models**。查询过程不阻塞场景编辑，可用 **Cancel model query** 取消。
+3. 打开 **Available models**，按名称或 ID 搜索并选择模型。选择后使用服务返回的完整 ID；编辑器不会自动替您挑选或切换模型。
+4. 输入创作要求并点击 **Send**。需要视口观察时再勾选图片权限。
 
 | 设置 | 含义 |
 | --- | --- |
-| Base URL | 提供 OpenAI 兼容 Chat Completions 接口的服务地址，例如服务的 `/v1` 根地址。也接受完整的 `/chat/completions` 地址。 |
-| Model | 服务提供的模型 ID。编辑器没有预选模型；所选模型需要支持工具调用。 |
+| Service / Base URL | 预设提供固定服务地址；Custom 可填写 OpenAI 兼容 Chat Completions 的 API 根地址，也接受完整的 `/chat/completions` 地址。模型查询使用同一根地址的 `/models`。 |
+| Available models | 服务实时返回的模型，可按名称或 ID 搜索。已明确不支持工具调用的模型不可选择；模型能力未提供时显示未知，不凭名称推断。 |
 | API key (this session) | 可直接粘贴密钥的密码框。优先使用此密钥；仅保留在本次编辑器进程中，切换服务地址或项目时清除。Clear 可立即清除。 |
-| Key environment variable | 未填写会话密钥时，从编辑器进程环境读取的变量名称，例如 `OPENROUTER_API_KEY` 或 `OPENAI_API_KEY`。这里填写变量名，不填写密钥。无需鉴权的本地服务可将两处都留空。 |
+| Advanced connection → Key environment variable | 未填写会话密钥时，从编辑器进程环境读取的变量名称，例如 `OPENROUTER_API_KEY` 或 `OPENAI_API_KEY`。这里填写变量名，不填写密钥。修改后点击 Refresh models。无需鉴权的本地服务可将两处都留空。 |
+| Advanced connection → Manual model ID | 服务未实现模型列表接口、列表缺少别名或希望手动指定模型时使用。保留已有配置的模型 ID；查询失败不会自动替换它。 |
 | Allow this conversation to send viewport images | 允许本次 Send 发起的运行调用视口截图工具；所选模型需要支持图片输入。 |
 
 原生编辑器支持系统剪贴板：文本框获得焦点后可用 **Ctrl+V** 粘贴、**Ctrl+C** 复制、**Ctrl+X** 剪切（macOS 使用 Command）。密码框支持粘贴，但不将密码复制到剪贴板。输入会话密钥后即可 Send，无需重启编辑器。
 
 如果选用环境变量方式，请在启动编辑器的环境中设置密钥变量。在另一个终端或系统设置中修改环境变量，已经运行的编辑器进程不会自动获得这个变化；从配置好环境的终端重新启动编辑器即可。
 
-使用 OpenRouter 时，Base URL 填写 `https://openrouter.ai/api/v1`，Model 填写其模型页面提供的完整模型 ID，并将密钥粘贴到 **API key (this session)**。所选模型需要支持工具调用；若允许视口图片，还需要支持图片输入。接口地址与 Bearer 鉴权遵循 [OpenRouter 官方接入方式](https://openrouter.ai/docs/quickstart)。
+OpenRouter 预设使用 `https://openrouter.ai/api/v1`，按其[模型列表接口](https://openrouter.ai/docs/api/api-reference/models/get-models)读取 ID、显示名称、工具调用与图片输入能力和上下文长度。[OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list) 与 [DeepSeek](https://api-docs.deepseek.com/api/list-models/) 的基本模型目录可能不包含完整能力信息；此时需要自行确认所选模型支持 Chat Completions 和工具调用。
+
+获取模型目录仅发送鉴权信息，不发送场景、对话或视口图片。选择服务或粘贴会话密钥会触发查询；启动编辑器不会自动联系服务。模型目录是会话内缓存，切换服务、密钥或项目后失效。目录中的模型不保证当前账户拥有调用权限、余额或可用额度。
+
+如果服务明确标注所选模型不支持工具调用，编辑器会阻止 Send；如果明确不支持图片输入，则需要取消图片权限或选择其他模型。手动填写或能力未知的模型仍可尝试调用。模型查询失败时，可以重试或展开 Advanced connection 手动填写 ID。
+
+HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密钥脱敏的 `error.message`、`error.code`、`error.param`，并尝试遮除回显的消息原文。例如，400/422 提示检查模型 ID 与参数，401 提示检查密钥，402 提示检查服务账户余额，429 提示额度或频率限制。原始响应、请求头和供应商内部错误元数据不显示。部分服务会以 HTTP 200 返回错误对象，编辑器同样按失败处理。OpenRouter 的错误格式见[官方错误说明](https://openrouter.ai/docs/api_reference/errors-and-debugging)。
 
 连接配置保存在项目的 `.myth-editor/project.json` 中，属于本机编辑器偏好。其 `agent` 字段示意如下，其他偏好字段保持原样：
 
@@ -36,7 +48,7 @@ Scene assistant 根据自然语言使用编辑器的结构化工具查询场景�
 
 密钥值不会写入该配置、项目清单或场景文件；会话密钥也不会包含在模型消息或 UI 调试输出中。未打开正式项目时，配置跟随当前编辑器选定的项目/资产根目录。项目目录和本机偏好的区别见[项目目录与开发指南](editor-projects.md)。
 
-当前使用非流式 Chat Completions 和函数工具调用。OpenAI 兼容服务仍可能在模型 ID、工具 schema、图片输入或请求参数上存在差异。本版本的协议验证采用本机 HTTP 测试服务，尚未完成真实云端模型调用验收；应分别确认自己的服务支持文本工具调用和可选图片输入。
+当前使用非流式 Chat Completions 和函数工具调用。OpenAI 兼容服务仍可能在模型 ID、工具 schema、图片输入或请求参数上存在差异。协议与鉴权回归使用本机 HTTP 测试服务，并使用 OpenRouter 实际返回的公开目录验证模型解析；尚未完成带用户密钥的云端场景创作验收。
 
 ## 从描述到可保存的场景
 

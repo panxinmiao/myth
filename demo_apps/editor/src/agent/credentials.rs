@@ -1,5 +1,19 @@
 //! A password entered for this editor session, separate from saved preferences.
 
+use super::AgentConfig;
+
+pub(crate) fn resolve_api_key(
+    config: &AgentConfig,
+    api_key: Option<String>,
+) -> Result<Option<String>, String> {
+    if api_key.is_some() || config.api_key_env.is_empty() {
+        Ok(api_key)
+    } else {
+        std::env::var(&config.api_key_env).map(Some)
+            .map_err(|_| "Paste an API key for this editor session, or configure the named environment variable. Clear the variable name for a service without authentication.".into())
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct SessionApiKey {
     value: String,

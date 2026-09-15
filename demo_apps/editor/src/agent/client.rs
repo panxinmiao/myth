@@ -9,11 +9,13 @@ use std::time::Duration;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::Value;
 
+use super::discovery::{AvailableModel, MAX_MODELS_BYTES, parse_models};
 use super::protocol::{AgentConfig, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
 
 pub(crate) struct ModelClient {
     client: reqwest::Client,
     endpoint: reqwest::Url,
+    models_endpoint: reqwest::Url,
     // Never derive Debug/Serialize for the resolved client or credentials.
     secret: Option<String>,
 }
@@ -21,6 +23,7 @@ pub(crate) struct ModelClient {
 impl ModelClient {
     pub(crate) fn new(config: &AgentConfig, secret: Option<String>) -> Result<Self, String> {
         let endpoint = config.endpoint()?;
+        let models_endpoint = config.models_endpoint()?;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(secret) = &secret {
@@ -52,6 +55,7 @@ impl ModelClient {
         Ok(Self {
             client,
             endpoint,
+            models_endpoint,
             secret,
         })
     }
@@ -64,51 +68,312 @@ impl ModelClient {
                     .into(),
             );
         }
-        let mut response = self
+        let response = self
             .client
             .post(self.endpoint.clone())
             .body(body)
             .send()
             .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    "Model request timed out."
-                } else {
-                    "Could not contact the model service. Check its address and connection."
-                }
-            })?;
+            .map_err(|error| connection_error(&error))?;
         let status = response.status();
         if !status.is_success() {
-            // Provider error bodies, headers and reqwest errors can echo keys,
-            // request text or credential-bearing URLs. Never surface them.
-            return Err(format!(
-                "Model service returned HTTP {}. Check model, authentication and service configuration.",
-                status.as_u16()
-            ));
+            return Err(self.response_error(response, Some(request)).await);
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err("Model response exceeds 2 MiB.".into());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "Could not read the model response.")?
-        {
-            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err("Model response exceeds 2 MiB.".into());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_bounded(
+            response,
+            MAX_RESPONSE_BYTES,
+            "Model response exceeds 2 MiB.",
+        )
+        .await?;
         let mut value: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Model service returned invalid JSON.")?;
+        if value.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(self.structured_error(status.as_u16(), Some(&value), Some(request)));
+        }
         if let Some(secret) = &self.secret {
             redact_value(&mut value, secret);
         }
         Ok(value)
+    }
+
+    pub(crate) async fn models(&self) -> Result<Vec<AvailableModel>, String> {
+        let response = self
+            .client
+            .get(self.models_endpoint.clone())
+            .send()
+            .await
+            .map_err(|error| connection_error(&error))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.response_error(response, None).await);
+        }
+        let bytes = read_bounded(response, MAX_MODELS_BYTES, "Model list exceeds 8 MiB.").await?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "Model service returned an invalid model list JSON.")?;
+        if value.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(self.structured_error(status.as_u16(), Some(&value), None));
+        }
+        parse_models(&value, self.secret.as_deref())
+    }
+
+    async fn response_error(&self, response: reqwest::Response, request: Option<&Value>) -> String {
+        let status = response.status().as_u16();
+        // Read only a small structured envelope, never raw upstream metadata,
+        // request bodies or headers. An error body must not delay the UI retry.
+        let body = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bounded(response, 16 * 1024, "Error response too large."),
+        )
+        .await;
+        let value = body
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        self.structured_error(status, value.as_ref(), request)
+    }
+
+    fn structured_error(
+        &self,
+        status: u16,
+        value: Option<&Value>,
+        request: Option<&Value>,
+    ) -> String {
+        let error = value
+            .and_then(|value| value.get("error"))
+            .and_then(Value::as_object);
+        let hint_status = if status < 400 {
+            error
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_u64)
+                .and_then(|code| u16::try_from(code).ok())
+                .unwrap_or(status)
+        } else {
+            status
+        };
+        let mut message = format!(
+            "Model service reported an error (HTTP {status}). {}",
+            status_hint(hint_status)
+        );
+        if let Some(error) = error {
+            let mut details = Vec::new();
+            for field in ["message", "code", "param"] {
+                let Some(value) = error.get(field) else {
+                    continue;
+                };
+                let mut raw = match value {
+                    Value::String(text) => text.clone(),
+                    Value::Number(number) if field == "code" => number.to_string(),
+                    _ => continue,
+                };
+                if let Some(messages) = request
+                    .and_then(|request| request.get("messages"))
+                    .and_then(Value::as_array)
+                {
+                    // Preserve useful model IDs and parameter/schema names in
+                    // diagnostics, while suppressing echoed conversation data.
+                    for message in messages {
+                        if let Some(content) = message.get("content") {
+                            redact_request_text(&mut raw, content);
+                        }
+                        if let Some(calls) = message.get("tool_calls") {
+                            redact_request_text(&mut raw, calls);
+                        }
+                    }
+                }
+                let safe = safe_display(
+                    &raw,
+                    self.secret.as_deref(),
+                    if field == "message" { 700 } else { 128 },
+                );
+                if !safe.is_empty() {
+                    details.push(format!("{field}: {safe}"));
+                }
+            }
+            if !details.is_empty() {
+                message.push_str(" Provider: ");
+                message.push_str(&details.join("; "));
+            }
+        }
+        message
+    }
+}
+
+fn connection_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "Model request timed out.".into()
+    } else {
+        "Could not contact the model service. Check its address and connection.".into()
+    }
+}
+
+async fn read_bounded(
+    mut response: reqwest::Response,
+    maximum: usize,
+    limit_error: &str,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > maximum as u64)
+    {
+        return Err(limit_error.into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Could not read the model response.")?
+    {
+        if bytes.len().saturating_add(chunk.len()) > maximum {
+            return Err(limit_error.into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn status_hint(status: u16) -> &'static str {
+    match status {
+        400 | 422 => {
+            "Check the model ID, tool support and request parameters; refresh the model list or try another model."
+        }
+        401 => {
+            "The API key is missing, invalid or expired. Check the session key or environment variable."
+        }
+        402 => {
+            "The provider account has insufficient credits or a billing limit. Check its billing settings."
+        }
+        403 => {
+            "The key or account lacks access, or the provider blocked the request. Check model access and provider policies."
+        }
+        404 => {
+            "Check the service base URL and model ID. This service may not support this endpoint."
+        }
+        408 | 504 => "The provider timed out. Try again later or use another model.",
+        413 => {
+            "The provider rejected the request size. Start a new conversation or disable viewport images."
+        }
+        429 => {
+            "The provider rate limit or quota was reached. Wait before retrying or check account limits."
+        }
+        500..=599 => {
+            "The provider is unavailable or failed upstream. Try again later or use another model."
+        }
+        300..=399 => {
+            "The service redirected this request. Update the base URL; redirects are disabled to protect credentials."
+        }
+        _ => "Check model, authentication and service configuration.",
+    }
+}
+
+/// Sanitize provider-owned UI strings; do not use this to rewrite model IDs.
+pub(crate) fn safe_display(text: &str, secret: Option<&str>, limit: usize) -> String {
+    let text = if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
+        text.replace(secret, "[redacted]")
+    } else {
+        text.to_owned()
+    };
+    let mut safe = String::new();
+    let mut token = String::new();
+    let mut credential_next = false;
+    for character in text.chars().chain(std::iter::once(' ')) {
+        if character.is_alphanumeric() || "-_./+=:@%?&".contains(character) {
+            token.push(character);
+        } else {
+            if !token.is_empty() {
+                let lower = token.trim_matches([':', '=']).to_ascii_lowercase();
+                let label = credential_label(&lower);
+                let separator_only = !token.chars().any(char::is_alphanumeric);
+                let assignment = token.split_once([':', '=']).filter(|(name, rest)| {
+                    credential_label(&name.to_ascii_lowercase()) && !rest.is_empty()
+                });
+                if (credential_next && !label && !separator_only)
+                    || credential_shaped(&token)
+                    || token.contains("://")
+                    || assignment.is_some()
+                {
+                    safe.push_str("[redacted]");
+                } else {
+                    safe.push_str(&token);
+                }
+                if !separator_only {
+                    credential_next = label
+                        || assignment
+                            .is_some_and(|(_, rest)| credential_label(&rest.to_ascii_lowercase()));
+                }
+                token.clear();
+            }
+            safe.push(
+                if character.is_control()
+                    || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                {
+                    ' '
+                } else {
+                    character
+                },
+            );
+        }
+    }
+    safe.trim().chars().take(limit).collect()
+}
+
+fn credential_label(text: &str) -> bool {
+    matches!(
+        text,
+        "bearer"
+            | "basic"
+            | "authorization"
+            | "api_key"
+            | "apikey"
+            | "access_token"
+            | "secret"
+            | "token"
+    )
+}
+
+pub(crate) fn known_credential_prefix(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "sk-",
+        "sess-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "hf_",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+        || (text.starts_with("AIza") && text.len() > 20)
+        || (text.starts_with("eyJ") && text.len() > 20)
+}
+
+fn credential_shaped(text: &str) -> bool {
+    known_credential_prefix(text)
+        || (text.len() >= 40
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-=+".contains(&b))
+            && text.bytes().any(|b| b.is_ascii_digit())
+            && text.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
+fn redact_request_text(text: &mut String, value: &Value) {
+    match value {
+        Value::String(source) if source.len() >= 8 && source.len() <= text.len() => {
+            *text = text.replace(source, "[request text]");
+        }
+        Value::Array(values) => {
+            for value in values {
+                redact_request_text(text, value);
+            }
+        }
+        Value::Object(values) => {
+            for value in values.values() {
+                redact_request_text(text, value);
+            }
+        }
+        _ => {}
     }
 }
 

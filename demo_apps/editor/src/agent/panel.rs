@@ -1,11 +1,22 @@
 //! Scene assistant UI. Drawing never performs network or scene operations.
 
-use super::{AgentConfig, ConversationMessage, ConversationRole, SessionApiKey};
+use super::{
+    AgentConfig, AvailableModel, ConversationMessage, ConversationRole, ServicePreset,
+    SessionApiKey,
+};
 
 #[derive(Clone, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // Discovery, running, image permission and Undo are independent UI flags.
 pub struct AgentUiState {
     pub config: AgentConfig,
     pub session_key: SessionApiKey,
+    pub models: Vec<AvailableModel>,
+    pub models_loading: bool,
+    pub models_status: String,
+    pub model_search: String,
+    pub models_revision: u64,
+    /// Set only by a user credential edit, never by opening the editor.
+    pub models_auto_refresh_at: Option<f64>,
     pub prompt: String,
     pub messages: Vec<ConversationMessage>,
     pub events: Vec<String>,
@@ -33,9 +44,42 @@ pub enum AgentCommand {
     Undo,
     Clear,
     Inspect(String),
+    RefreshModels,
+    CancelModels,
 }
 
 impl AgentUiState {
+    /// Invalidate model discovery after changing service, credentials or project.
+    /// The selected ID stays editable even when a service cannot list models.
+    pub fn reset_models(&mut self) {
+        self.models_revision = self.models_revision.wrapping_add(1);
+        self.models.clear();
+        self.models_loading = false;
+        self.models_status.clear();
+        self.model_search.clear();
+        self.models_auto_refresh_at = None;
+    }
+
+    #[must_use]
+    pub fn model_blocker(&self) -> Option<&'static str> {
+        let model = self.selected_model()?;
+        if model.tools == Some(false) {
+            Some("This model does not support tool calling. Choose another model.")
+        } else if self.allow_images && model.vision == Some(false) {
+            Some(
+                "This model does not accept images. Disable viewport images or choose a vision model.",
+            )
+        } else {
+            None
+        }
+    }
+
+    fn selected_model(&self) -> Option<&AvailableModel> {
+        self.models
+            .iter()
+            .find(|model| model.id == self.config.model.trim())
+    }
+
     pub fn event(&mut self, text: impl Into<String>) {
         if self.events.len() >= 100 {
             self.events.remove(0);
@@ -86,26 +130,17 @@ fn draw_contents(ui: &mut egui::Ui, state: &mut AgentUiState) -> Vec<AgentComman
             commands.push(AgentCommand::Undo);
         }
     });
-    egui::CollapsingHeader::new("Model connection").default_open(state.config.model.is_empty()).open(state.running.then_some(false)).show(ui, |ui| {
-        ui.add_enabled_ui(!state.running, |ui| {
-            egui::Grid::new("agent_model_configuration").num_columns(2).show(ui, |ui| {
-                ui.label("Base URL");
-                ui.add(egui::TextEdit::singleline(&mut state.config.base_url).desired_width(420.0)); ui.end_row();
-                ui.label("Model");
-                ui.add(egui::TextEdit::singleline(&mut state.config.model).hint_text("Model ID from your provider").desired_width(420.0)); ui.end_row();
-                ui.label("API key (this session)");
-                ui.horizontal(|ui| {
-                    session_key_editor(ui, &mut state.session_key, &state.config.base_url);
-                    if ui.small_button("Clear").clicked() { state.session_key.clear(); }
-                }); ui.end_row();
-                ui.label("Key environment variable");
-                ui.add(egui::TextEdit::singleline(&mut state.config.api_key_env).hint_text("Fallback when the session key is empty; optional for no authentication").desired_width(420.0))
-                    .on_hover_text("Enter the environment variable NAME, not the API key. Ignored when a session key is provided."); ui.end_row();
+    let mut key_lost_focus = false;
+    egui::CollapsingHeader::new("Model connection")
+        .default_open(state.config.model.is_empty())
+        .open(state.running.then_some(false))
+        .show(ui, |ui| {
+            ui.add_enabled_ui(!state.running, |ui| {
+                key_lost_focus = connection_controls(ui, state, &mut commands);
             });
-            ui.checkbox(&mut state.allow_images, "Allow this conversation to send viewport images (requires a vision model)");
+            ui.weak("Keys stay in memory. Model lookup sends no scene data; Send shares your prompt and requested scene context.");
         });
-        ui.weak("Session keys stay in memory and clear when changing service or project. Send shares your prompt and requested scene / asset metadata with this endpoint.");
-    });
+    poll_model_refresh(ui, state, key_lost_focus, &mut commands);
     if let Some(proposal) = &state.proposal {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -165,12 +200,9 @@ fn draw_contents(ui: &mut egui::Ui, state: &mut AgentUiState) -> Vec<AgentComman
                 .hint_text("Describe what to build or adjust using the current scene and assets…"),
         );
         let send = ui
-            .add_enabled(
-                !state.running && !state.prompt.trim().is_empty(),
-                egui::Button::new("Send"),
-            )
+            .add_enabled(can_send(state), egui::Button::new("Send"))
             .clicked()
-            || (!state.running
+            || (can_send(state)
                 && prompt.has_focus()
                 && ui
                     .input(|input| input.modifiers.command && input.key_pressed(egui::Key::Enter)));
@@ -178,6 +210,9 @@ fn draw_contents(ui: &mut egui::Ui, state: &mut AgentUiState) -> Vec<AgentComman
             commands.push(AgentCommand::Send);
         }
     });
+    if let Some(reason) = state.model_blocker() {
+        ui.colored_label(egui::Color32::YELLOW, reason);
+    }
     egui::ScrollArea::vertical()
         .id_salt("agent_conversation")
         .max_height(280.0)
@@ -198,6 +233,266 @@ fn draw_contents(ui: &mut egui::Ui, state: &mut AgentUiState) -> Vec<AgentComman
             });
         });
     commands
+}
+
+fn can_send(state: &AgentUiState) -> bool {
+    !state.running
+        && !state.prompt.trim().is_empty()
+        && state.config.validate_for_run().is_ok()
+        && state.model_blocker().is_none()
+}
+
+fn connection_controls(
+    ui: &mut egui::Ui,
+    state: &mut AgentUiState,
+    commands: &mut Vec<AgentCommand>,
+) -> bool {
+    let mut key_lost_focus = false;
+    egui::Grid::new("agent_model_configuration")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Service");
+            let previous = ServicePreset::detect(&state.config.base_url);
+            let mut preset = previous;
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("assistant_service")
+                    .selected_text(preset.label())
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for option in ServicePreset::ALL {
+                            ui.selectable_value(&mut preset, option, option.label());
+                        }
+                    });
+                if preset != previous {
+                    preset.apply(&mut state.config);
+                    state.session_key.clear();
+                    state.reset_models();
+                    if preset != ServicePreset::Custom {
+                        commands.push(AgentCommand::RefreshModels);
+                    }
+                }
+                if preset != ServicePreset::Custom {
+                    ui.add(egui::Label::new(&state.config.base_url).truncate())
+                        .on_hover_text("Choose Custom to enter another service URL.");
+                }
+            });
+            ui.end_row();
+
+            if preset == ServicePreset::Custom {
+                ui.label("Base URL");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.config.base_url)
+                            .desired_width(420.0)
+                            .hint_text("https://your-service.example/v1"),
+                    )
+                    .changed()
+                {
+                    state.session_key.clear();
+                    state.reset_models();
+                }
+                ui.end_row();
+            }
+
+            ui.label("API key (this session)");
+            let (key, cleared) = ui
+                .horizontal(|ui| {
+                    let key =
+                        session_key_editor(ui, &mut state.session_key, &state.config.base_url);
+                    (key, ui.small_button("Clear").clicked())
+                })
+                .inner;
+            key_lost_focus = key.lost_focus();
+            if cleared {
+                state.session_key.clear();
+                state.reset_models();
+            } else if key.changed() {
+                state.reset_models();
+                if state
+                    .session_key
+                    .resolve_for(&state.config.base_url)
+                    .is_some()
+                {
+                    state.models_auto_refresh_at = Some(ui.input(|input| input.time) + 0.6);
+                }
+            }
+            ui.end_row();
+
+            ui.label("Available models");
+            model_picker(ui, state);
+            ui.end_row();
+        });
+
+    ui.horizontal_wrapped(|ui| {
+        if state.models_loading {
+            ui.spinner();
+            ui.label("Loading models…");
+            if ui.button("Cancel model query").clicked() {
+                state.models_auto_refresh_at = None;
+                commands.push(AgentCommand::CancelModels);
+            }
+        } else if ui
+            .add_enabled(
+                state.config.validate_connection().is_ok(),
+                egui::Button::new("Refresh models"),
+            )
+            .clicked()
+        {
+            state.models_auto_refresh_at = None;
+            commands.push(AgentCommand::RefreshModels);
+        }
+        if !state.models_status.is_empty() {
+            ui.label(&state.models_status);
+        }
+    });
+    model_capabilities(ui, state);
+    if state.models.is_empty() {
+        ui.weak("If model discovery is unavailable, use Advanced connection to enter a model ID.");
+    }
+    ui.collapsing("Advanced connection", |ui| {
+        egui::Grid::new("assistant_advanced_connection").num_columns(2).show(ui, |ui| {
+            ui.label("Key environment variable");
+            if ui.add(egui::TextEdit::singleline(&mut state.config.api_key_env)
+                .hint_text("Fallback variable name; optional")
+                .desired_width(420.0))
+                .on_hover_text("Enter the environment variable NAME. Used only when the session key is empty. Click Refresh models after changing it.")
+                .changed() {
+                state.reset_models();
+            }
+            ui.end_row();
+            ui.label("Manual model ID");
+            ui.add(egui::TextEdit::singleline(&mut state.config.model)
+                .desired_width(420.0).hint_text("Use this if listing is unavailable or your model is missing"));
+            ui.end_row();
+        });
+    });
+    ui.checkbox(
+        &mut state.allow_images,
+        "Allow this conversation to send viewport images (requires a vision model)",
+    );
+    key_lost_focus
+}
+
+fn model_picker(ui: &mut egui::Ui, state: &mut AgentUiState) {
+    let label = if state.config.model.trim().is_empty() {
+        "Choose a model"
+    } else {
+        state.config.model.trim()
+    };
+    egui::ComboBox::from_id_salt("assistant_available_models")
+        .selected_text(crate::ui::display_name::compact_name(label, 44))
+        .width(420.0)
+        .truncate()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.model_search)
+                    .hint_text("Search model name or ID")
+                    .desired_width(400.0),
+            );
+            let search = state.model_search.trim().to_lowercase();
+            let mut matches = 0;
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for model in &state.models {
+                        if !model.id.to_lowercase().contains(&search)
+                            && !model.name.to_lowercase().contains(&search)
+                        {
+                            continue;
+                        }
+                        matches += 1;
+                        let full = if model.name.is_empty() || model.name == model.id {
+                            model.id.clone()
+                        } else {
+                            format!("{} · {}", model.name, model.id)
+                        };
+                        let response = ui
+                            .add_enabled(
+                                model.tools != Some(false),
+                                egui::Button::selectable(
+                                    state.config.model == model.id,
+                                    crate::ui::display_name::compact_name(&full, 64),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(format!("{full}\n{}", capability_summary(model)));
+                        if response.clicked() {
+                            state.config.model.clone_from(&model.id);
+                            ui.close();
+                        }
+                    }
+                });
+            if matches == 0 {
+                ui.weak(if state.models.is_empty() {
+                    "Refresh models, or enter a model ID manually."
+                } else {
+                    "No matching models."
+                });
+            }
+            if state.models.iter().any(|model| model.tools == Some(false)) {
+                ui.weak("Models without tool calling are disabled.");
+            }
+        });
+}
+
+fn capability_summary(model: &AvailableModel) -> String {
+    let capability = |value| match value {
+        Some(true) => "supported",
+        Some(false) => "not supported",
+        None => "unknown",
+    };
+    let context = model
+        .context_length
+        .map_or_else(String::new, |length| format!(" · Context: {length} tokens"));
+    format!(
+        "Tool calling: {} · Vision: {}{context}",
+        capability(model.tools),
+        capability(model.vision)
+    )
+}
+
+fn model_capabilities(ui: &mut egui::Ui, state: &AgentUiState) {
+    if let Some(model) = state.selected_model() {
+        ui.small(capability_summary(model));
+        if model.tools.is_none() || (state.allow_images && model.vision.is_none()) {
+            ui.weak("The service did not report all required capabilities. Confirm tool calling and, when enabled, image support with your provider.");
+        }
+    } else if !state.config.model.trim().is_empty() {
+        if state.models.is_empty() {
+            ui.weak("Capabilities unknown for this model ID. Confirm tool calling and optional image support with your provider.");
+        } else {
+            ui.colored_label(egui::Color32::YELLOW, "This model ID was not returned by the service. Choose an available model, or verify the manual ID in Advanced connection. Its capabilities are unknown.");
+        }
+    }
+}
+
+fn poll_model_refresh(
+    ui: &egui::Ui,
+    state: &mut AgentUiState,
+    key_lost_focus: bool,
+    commands: &mut Vec<AgentCommand>,
+) {
+    let Some(deadline) = state.models_auto_refresh_at else {
+        return;
+    };
+    if state.running || state.models_loading {
+        state.models_auto_refresh_at = None;
+        return;
+    }
+    let now = ui.input(|input| input.time);
+    // A pointer press may be on Clear; let the button's release cancel the
+    // scheduled query before treating a mouse focus change as completed input.
+    let focus_finished = key_lost_focus && !ui.input(|input| input.pointer.any_down());
+    if focus_finished || now >= deadline {
+        state.models_auto_refresh_at = None;
+        if state.config.validate_connection().is_ok() {
+            commands.push(AgentCommand::RefreshModels);
+        }
+    } else {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(deadline - now));
+    }
 }
 
 fn session_key_editor(
@@ -225,7 +520,10 @@ fn session_key_editor(
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionApiKey, session_key_editor};
+    use super::{
+        AgentCommand, AgentConfig, AgentUiState, AvailableModel, ServicePreset, SessionApiKey,
+        can_send, draw, session_key_editor,
+    };
 
     const SERVICE: &str = "https://model-service.test/v1";
     const OTHER_SERVICE: &str = "https://other-service.test/v1";
@@ -389,6 +687,324 @@ mod tests {
             harness.frame(service, Vec::new());
             harness.shortcut(service, egui::Key::Z);
             assert!(harness.key.resolve_for(service).is_none());
+        }
+    }
+
+    struct ConnectionHarness {
+        context: egui::Context,
+        state: AgentUiState,
+        time: f64,
+        shapes: Vec<egui::epaint::ClippedShape>,
+    }
+
+    impl Default for ConnectionHarness {
+        fn default() -> Self {
+            Self {
+                context: egui::Context::default(),
+                state: AgentUiState {
+                    config: AgentConfig {
+                        base_url: SERVICE.into(),
+                        model: String::new(),
+                        api_key_env: String::new(),
+                    },
+                    ..AgentUiState::default()
+                },
+                time: 0.0,
+                shapes: Vec::new(),
+            }
+        }
+    }
+
+    impl ConnectionHarness {
+        fn frame(&mut self, elapsed: f64, events: Vec<egui::Event>) -> Vec<AgentCommand> {
+            self.time += elapsed;
+            let modifiers = events
+                .iter()
+                .find_map(|event| {
+                    if let egui::Event::Key { modifiers, .. } = event {
+                        Some(*modifiers)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(egui::Modifiers::NONE);
+            let before = self.state.clone();
+            let mut result = None;
+            let output = self.context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 1200.0),
+                    )),
+                    time: Some(self.time),
+                    modifiers,
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut state = before.clone();
+                    let commands = draw(ui, &mut state);
+                    if result.is_none() {
+                        result = Some((state, commands));
+                    }
+                },
+            );
+            let (state, commands) = result.unwrap();
+            self.state = state;
+            self.shapes = output.shapes;
+            commands
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..3 {
+                assert!(self.frame(0.01, Vec::new()).is_empty());
+            }
+        }
+
+        fn click(&mut self, label: &str) -> Vec<AgentCommand> {
+            fn point(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| point(shape, label)),
+                    _ => None,
+                }
+            }
+            let pos = self
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    point(&shape.shape, label).filter(|point| shape.clip_rect.contains(*point))
+                })
+                .unwrap_or_else(|| panic!("visible connection widget: {label}"));
+            let mut commands = Vec::new();
+            for pressed in [true, false] {
+                commands.extend(self.frame(
+                    0.01,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                ));
+            }
+            commands.extend(self.frame(0.01, Vec::new()));
+            commands
+        }
+
+        fn enter(&mut self) -> Vec<AgentCommand> {
+            self.frame(
+                0.01,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: Some(egui::Key::Enter),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers {
+                        ctrl: true,
+                        command: true,
+                        ..egui::Modifiers::NONE
+                    },
+                }],
+            )
+        }
+    }
+
+    fn available_model(
+        id: &str,
+        name: &str,
+        tools: Option<bool>,
+        vision: Option<bool>,
+    ) -> AvailableModel {
+        AvailableModel {
+            id: id.into(),
+            name: name.into(),
+            tools,
+            vision,
+            context_length: Some(32_768),
+        }
+    }
+
+    #[test]
+    fn provider_selection_queries_explicitly_but_opening_connection_does_not() {
+        let mut harness = ConnectionHarness::default();
+        harness.state.models.push(available_model(
+            "previous-model",
+            "Previous",
+            Some(true),
+            None,
+        ));
+        *harness.state.session_key.edit_for(SERVICE) = TEST_KEY.into();
+        harness.settle();
+        assert!(harness.frame(10.0, Vec::new()).is_empty());
+        assert!(harness.click(ServicePreset::Custom.label()).is_empty());
+        let commands = harness.click(ServicePreset::OpenRouter.label());
+        assert!(matches!(commands.as_slice(), [AgentCommand::RefreshModels]));
+        let mut expected = AgentConfig::default();
+        ServicePreset::OpenRouter.apply(&mut expected);
+        assert_eq!(harness.state.config, expected);
+        assert!(harness.state.models.is_empty());
+        assert!(harness.state.models_revision > 0);
+        assert!(harness.state.session_key.resolve_for(SERVICE).is_none());
+        assert!(
+            harness
+                .state
+                .session_key
+                .resolve_for(&expected.base_url)
+                .is_none()
+        );
+        assert!(harness.frame(10.0, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn pasted_credentials_query_once_after_debounce_and_clear_cancels_pending_query() {
+        let mut harness = ConnectionHarness::default();
+        harness.settle();
+        assert!(harness.click("Paste API key; not saved").is_empty());
+        assert!(
+            harness
+                .frame(0.01, vec![egui::Event::Paste(TEST_KEY.into())])
+                .is_empty()
+        );
+        assert_eq!(
+            harness.state.session_key.resolve_for(SERVICE).as_deref(),
+            Some(TEST_KEY)
+        );
+        assert!(harness.frame(0.3, Vec::new()).is_empty());
+        assert!(
+            harness
+                .frame(0.01, vec![egui::Event::Paste("-suffix".into())])
+                .is_empty()
+        );
+        assert!(harness.frame(0.3, Vec::new()).is_empty());
+        assert!(matches!(
+            harness.frame(0.31, Vec::new()).as_slice(),
+            [AgentCommand::RefreshModels]
+        ));
+        assert!(harness.frame(10.0, Vec::new()).is_empty());
+
+        assert!(
+            harness
+                .frame(0.01, vec![egui::Event::Paste("-changed".into())])
+                .is_empty()
+        );
+        assert!(harness.click("Clear").is_empty());
+        assert!(harness.frame(10.0, Vec::new()).is_empty());
+        assert!(harness.state.models_auto_refresh_at.is_none());
+        assert!(harness.state.session_key.resolve_for(SERVICE).is_none());
+    }
+
+    #[test]
+    fn model_picker_filters_by_name_and_disables_models_without_tools() {
+        let mut harness = ConnectionHarness::default();
+        harness.state.models = vec![
+            available_model("chat-only", "Chat", Some(false), Some(false)),
+            available_model("studio-tools", "Studio", Some(true), Some(true)),
+            available_model("unknown-model", "Other", None, None),
+        ];
+        harness.settle();
+        assert!(harness.click("Choose a model").is_empty());
+        assert!(harness.click("Chat · chat-only").is_empty());
+        assert!(harness.state.config.model.is_empty());
+        assert!(egui::Popup::is_any_open(&harness.context));
+        assert!(harness.click("Search model name or ID").is_empty());
+        assert!(egui::Popup::is_any_open(&harness.context));
+        assert!(
+            harness
+                .frame(0.01, vec![egui::Event::Paste("sTuDiO".into())])
+                .is_empty()
+        );
+        assert_eq!(harness.state.model_search, "sTuDiO");
+        harness.settle();
+        assert!(
+            harness
+                .shapes
+                .iter()
+                .all(|shape| !contains_text(&shape.shape, "Chat · chat-only"))
+        );
+        assert!(harness.click("Studio · studio-tools").is_empty());
+        assert_eq!(harness.state.config.model, "studio-tools");
+        assert!(harness.state.model_blocker().is_none());
+    }
+
+    #[test]
+    fn manual_model_id_remains_usable_when_discovery_is_unavailable() {
+        let mut harness = ConnectionHarness::default();
+        harness.state.models_status = "This service does not provide a model list.".into();
+        harness.state.prompt = "Build a box".into();
+        harness.settle();
+        assert!(harness.click("Advanced connection").is_empty());
+        // The second field is clipped while CollapsingHeader reveals its body.
+        // Wait for the real animation before locating and clicking the field.
+        let animation_time = f64::from(harness.context.global_style().animation_time);
+        assert!(harness.frame(animation_time + 0.01, Vec::new()).is_empty());
+        assert!(
+            harness
+                .click("Use this if listing is unavailable or your model is missing")
+                .is_empty()
+        );
+        assert!(
+            harness
+                .frame(0.01, vec![egui::Event::Paste("private-tools-model".into())])
+                .is_empty()
+        );
+        harness.settle();
+        assert_eq!(harness.state.config.model, "private-tools-model");
+        assert!(can_send(&harness.state));
+        assert!(
+            harness
+                .shapes
+                .iter()
+                .any(|shape| contains_text(&shape.shape, "Capabilities unknown"))
+        );
+        assert!(matches!(
+            harness.click("Send").as_slice(),
+            [AgentCommand::Send]
+        ));
+    }
+
+    #[test]
+    fn invalid_manual_model_id_does_not_disable_model_discovery() {
+        let mut harness = ConnectionHarness::default();
+        harness.state.config.model = "invalid\nmodel".into();
+        harness.state.prompt = "Build a box".into();
+        harness.settle();
+        assert!(harness.click("Model connection").is_empty());
+        assert!(!can_send(&harness.state));
+        assert!(matches!(
+            harness.click("Refresh models").as_slice(),
+            [AgentCommand::RefreshModels]
+        ));
+    }
+
+    #[test]
+    fn send_click_and_shortcut_both_reject_known_missing_model_capabilities() {
+        for (tools, vision, images, allowed) in [
+            (Some(false), Some(true), false, false),
+            (Some(true), Some(false), true, false),
+            (Some(true), Some(false), false, true),
+            (None, None, true, true),
+        ] {
+            let mut harness = ConnectionHarness::default();
+            harness.state.config.model = "test-model".into();
+            harness
+                .state
+                .models
+                .push(available_model("test-model", "Test", tools, vision));
+            harness.state.prompt = "Build a box".into();
+            harness.state.allow_images = images;
+            harness.settle();
+            let commands = harness.click("Send");
+            assert_eq!(matches!(commands.as_slice(), [AgentCommand::Send]), allowed);
+            assert!(harness.click("Build a box").is_empty());
+            let commands = harness.enter();
+            assert_eq!(matches!(commands.as_slice(), [AgentCommand::Send]), allowed);
         }
     }
 }

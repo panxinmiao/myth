@@ -69,14 +69,7 @@ impl AgentRunner {
     ) -> Result<Self, String> {
         config.validate_for_run()?;
         input.validate()?;
-        let secret = if api_key.is_some() {
-            api_key
-        } else if config.api_key_env.is_empty() {
-            None
-        } else {
-            Some(std::env::var(&config.api_key_env)
-                .map_err(|_| "Paste an API key for this editor session, or configure the named environment variable. Clear the variable name for a service without authentication.")?)
-        };
+        let secret = super::credentials::resolve_api_key(&config, api_key)?;
         Self::start_resolved(config, input, RunLimits::default(), secret)
     }
 

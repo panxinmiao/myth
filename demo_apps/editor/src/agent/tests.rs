@@ -56,6 +56,7 @@ impl Response {
 }
 
 struct Captured {
+    method: String,
     path: String,
     authorization: Option<String>,
     body: Value,
@@ -178,6 +179,7 @@ fn read_request(stream: &mut TcpStream) -> Captured {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
+    let method = line.split_whitespace().next().unwrap().to_owned();
     let path = line.split_whitespace().nth(1).unwrap().to_owned();
     let mut length = 0;
     let mut authorization = None;
@@ -199,9 +201,14 @@ fn read_request(stream: &mut TcpStream) -> Captured {
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     Captured {
+        method,
         path,
         authorization,
-        body: serde_json::from_slice(&body).unwrap(),
+        body: if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        },
     }
 }
 
@@ -260,6 +267,249 @@ fn run_to_end(
 
 fn no_tools(_request: ToolRequest) {
     panic!("Invalid model tool call reached the editor")
+}
+
+fn discovered(discovery: &super::ModelDiscovery) -> Result<Vec<super::AvailableModel>, String> {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        assert!(Instant::now() < deadline, "Model discovery did not finish");
+        if let Some(result) = discovery.try_recv() {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn model_parser_preserves_long_deployment_ids_and_rejects_ambiguous_whitespace() {
+    let long = "custom-production-model-deployment-20260917-region-1";
+    let same_name = format!("{long}-with-name");
+    let maximum = "m".repeat(256);
+    let secret = "actual-test-credential";
+    let value = json!({"data":[
+        {"id":long}, {"id":same_name,"name":same_name}, {"id":maximum},
+        {"id":" leading"}, {"id":"trailing "}, {"id":" spaced "},
+        {"id":"x".repeat(257)}, {"id":""}, {"id":"\t"}, {"id":"control\nmodel"},
+        {"id":"https://example.invalid/model"}, {"id":"sk-or-v1-secret-value"},
+        {"id":secret}
+    ]});
+    let models = super::discovery::parse_models(&value, Some(secret)).unwrap();
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[0].id, long);
+    assert_eq!(models[0].name, long);
+    assert_eq!(models[1].id, same_name);
+    assert_eq!(models[1].name, same_name);
+    assert_eq!(models[2].id, maximum);
+    assert_eq!(models[2].name, maximum);
+    // Generic IDs are identifiers, not evidence of a secret. The same value
+    // remains valid when no API key was supplied to the request.
+    let public = super::discovery::parse_models(&json!({"data":[{"id":secret}]}), None).unwrap();
+    assert_eq!(public[0].id, secret);
+}
+
+#[test]
+fn model_discovery_uses_get_without_a_selected_model_and_normalizes_capabilities() {
+    let secret = "test-model-list-credential";
+    let server = Server::new(vec![Response::json(&json!({"data":[
+        {"id":"vendor/vision-tools","name":"Useful model","supported_parameters":["tools","temperature"],"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"context_length":131_072},
+        {"id":"vendor/vision-tools","name":"Duplicate must not override"},
+        {"id":"vendor/text","supported_parameters":[],"architecture":{"input_modalities":["text"],"output_modalities":["text"]}},
+        {"id":"generic","name":format!("Private {secret} sk-or-v1-another-private-key")},
+        {"id":"image-only","architecture":{"output_modalities":["image"]}},
+        {"id":secret}, {"id":"sk-or-v1-not-a-model"}, {"id":"invalid\nname"}, {"name":"missing ID"}
+    ],"links":{"next":"https://example.invalid/do-not-follow"}}))]);
+    let mut config = server.config();
+    config.base_url = format!("{}/chat/completions", server.url);
+    config.model = "\nnot valid for chat".into(); // Discovery validates the connection only.
+    config.api_key_env = "MYTH_DISCOVERY_TEST_UNUSED_ENV".into();
+    let request = super::ModelDiscovery::start(config, Some(secret.into())).unwrap();
+    let models = discovered(&request).unwrap();
+    assert_eq!(
+        models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        ["vendor/vision-tools", "vendor/text", "generic"]
+    );
+    assert_eq!(models[0].name, "Useful model");
+    assert_eq!(models[0].tools, Some(true));
+    assert_eq!(models[0].vision, Some(true));
+    assert_eq!(models[0].context_length, Some(131_072));
+    assert_eq!(models[1].tools, Some(false));
+    assert_eq!(models[1].vision, Some(false));
+    assert_eq!(models[2].tools, None);
+    assert_eq!(models[2].vision, None);
+    assert!(!format!("{models:?}").contains(secret));
+    assert!(!models[2].name.contains("sk-or-v1"));
+    let received = server.request();
+    assert_eq!(received.method, "GET");
+    assert_eq!(received.path, "/v1/models");
+    assert!(received.body.is_null());
+    assert_eq!(
+        received.authorization.as_deref(),
+        Some("Bearer test-model-list-credential")
+    );
+    assert!(server.requests.try_recv().is_err());
+}
+
+#[test]
+fn model_discovery_can_be_cancelled_and_dropped_while_http_is_stalled() {
+    let server = Server::new(vec![Response::stalled()]);
+    let request = super::ModelDiscovery::start(server.config(), None).unwrap();
+    server.request();
+    let started = Instant::now();
+    request.cancel();
+    assert!(discovered(&request).unwrap_err().contains("cancelled"));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let second_server = Server::new(vec![Response::stalled()]);
+    let second = super::ModelDiscovery::start(second_server.config(), None).unwrap();
+    second_server.request();
+    let started = Instant::now();
+    drop(second);
+    assert!(started.elapsed() < Duration::from_millis(200));
+}
+
+#[test]
+fn model_catalog_has_a_separate_byte_budget_and_a_record_limit() {
+    let data: Vec<_> = (0..2500)
+        .map(|index| json!({"id":format!("model-{index}"),"description":"x".repeat(1000)}))
+        .collect();
+    let body = json!({"data":data}).to_string();
+    assert!(body.len() > MAX_RESPONSE_BYTES);
+    let server = Server::new(vec![Response::raw(200, body)]);
+    let request = super::ModelDiscovery::start(server.config(), None).unwrap();
+    assert_eq!(discovered(&request).unwrap().len(), 2500);
+    let too_many: Vec<_> = (0..10_001)
+        .map(|index| json!({"id":format!("model-{index}")}))
+        .collect();
+    let cases = [
+        Response {
+            length: Some(super::discovery::MAX_MODELS_BYTES + 1),
+            ..Response::raw(200, String::new())
+        },
+        Response {
+            chunked: true,
+            ..Response::raw(200, "x".repeat(super::discovery::MAX_MODELS_BYTES + 1))
+        },
+        Response::json(&json!({"data":too_many})),
+    ];
+    for response in cases {
+        let server = Server::new(vec![response]);
+        let request = super::ModelDiscovery::start(server.config(), None).unwrap();
+        let error = discovered(&request).unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
+    }
+}
+
+#[test]
+fn malformed_model_lists_and_redirects_fail_without_following_remote_links() {
+    for body in ["not JSON", r#"{"data":{}}"#, r#"{"data":[1,"invalid"]}"#] {
+        let server = Server::new(vec![Response::raw(200, body.into())]);
+        let request = super::ModelDiscovery::start(server.config(), None).unwrap();
+        assert!(discovered(&request).is_err());
+    }
+    let target = Server::new(vec![Response::json(&json!({"data":[]}))]);
+    let source = Server::new(vec![Response {
+        headers: format!("Location: {}/models\r\n", target.url),
+        ..Response::raw(302, String::new())
+    }]);
+    let request =
+        super::ModelDiscovery::start(source.config(), Some("test-discovery-secret".into()))
+            .unwrap();
+    assert!(discovered(&request).unwrap_err().contains("HTTP 302"));
+    source.request();
+    assert!(
+        target
+            .requests
+            .recv_timeout(Duration::from_millis(80))
+            .is_err()
+    );
+}
+
+#[test]
+fn structured_provider_errors_are_actionable_bounded_and_redacted_even_with_http_200() {
+    let secret = "test-private-resolved-credential";
+    for status in [400, 200] {
+        let request_input = input();
+        let private_text = request_input.conversation[0].text.clone();
+        let body = json!({"error":{"message":format!("Unsupported parameter. {secret} sk-or-v1-other-private-key Authorization:Bearer unrelated-private-token {} https://host.invalid/?token=hidden", private_text),"code":"unsupported_parameter","param":"max_completion_tokens","metadata":{"raw":"private document should not appear"},"request":"private body"},"headers":{"Authorization":"Bearer untouched-private-token"}}).to_string();
+        let server = Server::new(vec![Response::raw(status, body)]);
+        let runner =
+            AgentRunner::start_with_api_key(server.config(), request_input, Some(secret.into()))
+                .unwrap();
+        let error = run_to_end(&runner, no_tools).0.unwrap_err();
+        assert!(error.contains(&format!("HTTP {status}")));
+        assert!(error.contains("Unsupported parameter"));
+        assert!(error.contains("unsupported_parameter"));
+        assert!(error.contains("max_completion_tokens"));
+        for hidden in [
+            secret,
+            "sk-or-v1",
+            "unrelated-private-token",
+            "host.invalid",
+            "hidden",
+            "private document",
+            "private body",
+            "untouched-private-token",
+            private_text.as_str(),
+        ] {
+            assert!(
+                !error.contains(hidden),
+                "provider error leaked protected data"
+            );
+        }
+        assert!(error.len() < 1800);
+    }
+    let server = Server::new(vec![Response::json(
+        &json!({"error":{"code":402,"message":"Insufficient credits"}}),
+    )]);
+    let request = super::ModelDiscovery::start(server.config(), None).unwrap();
+    let error = discovered(&request).unwrap_err();
+    assert!(error.contains("HTTP 200"));
+    assert!(error.contains("billing"));
+}
+
+#[test]
+fn oversized_or_unstructured_error_bodies_are_not_shown() {
+    for response in [
+        Response::raw(400, "private document".repeat(2000)),
+        Response::raw(
+            400,
+            json!({"error":{"message":"private document".repeat(2000)}}).to_string(),
+        ),
+        Response::raw(
+            400,
+            json!({"error":"private document","message":"private document"}).to_string(),
+        ),
+    ] {
+        let server = Server::new(vec![response]);
+        let request = super::ModelDiscovery::start(server.config(), None).unwrap();
+        let error = discovered(&request).unwrap_err();
+        assert!(error.contains("HTTP 400"));
+        assert!(!error.contains("private document"));
+        assert!(error.len() < 400);
+    }
+}
+
+#[test]
+#[ignore = "requires MYTH_AGENT_MODEL_CATALOG_FIXTURE pointing to a public /models JSON response"]
+fn recorded_public_model_catalog_matches_the_live_response_schema() {
+    let path = std::env::var_os("MYTH_AGENT_MODEL_CATALOG_FIXTURE")
+        .expect("Set MYTH_AGENT_MODEL_CATALOG_FIXTURE to a public catalog JSON file.");
+    let metadata = std::fs::metadata(&path).unwrap();
+    assert!(metadata.len() <= super::discovery::MAX_MODELS_BYTES as u64);
+    let bytes = std::fs::read(path).unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let models = super::discovery::parse_models(&value, None).unwrap();
+    assert!(!models.is_empty());
+    assert!(models.iter().any(|model| model.tools == Some(true)));
+    assert!(models.iter().any(|model| model.vision == Some(true)));
+    assert!(
+        models
+            .iter()
+            .all(|model| !model.id.is_empty() && model.id.len() <= 256)
+    );
+    // This checks current public metadata, not a hardcoded catalog size or model ID.
 }
 
 #[test]

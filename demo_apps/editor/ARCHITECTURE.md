@@ -161,7 +161,11 @@ Grid/Volume 代码示例位于 [`demo_apps/editor/crates/gpu_lights`](crates/gpu
 
 模型请求和候选准备在后台执行。候选的基础项目、场景路径、资源根和文档 revision 在加载完成与最终 Apply 时复核；未 Apply 面板、拖动、播放和文件任务阻止提交。原始场景在候选审查期间保留，Apply 创建一条 Undo。工具无法自行 Apply、保存、执行 shell 或生成源码。停止模型会使排队中的旧工具失效；源码和磁盘写入不属于场景 Undo。
 
-视口观察使用渲染器 final-LDR 单帧回读，仅编码场景图像范围。请求与帧绑定 revision、proposal ID、相机与帧时间；错误渲染、过期候选与超时不会返回冒充有效场景的图片。图像编码在后台完成，最长边 1280，完整 data URL 至多 4 MiB。模型连接配置属于 `.myth-editor` 本地偏好；API key 可来自不持久化且 Debug 脱敏的会话密码框，或在显式 Send 时从环境读取。会话密钥绑定服务地址，切换服务或项目时清除。
+视口观察使用渲染器 final-LDR 单帧回读，仅编码场景图像范围。请求与帧绑定 revision、proposal ID、相机与帧时间；错误渲染、过期候选与超时不会返回冒充有效场景的图片。图像编码在后台完成，最长边 1280，完整 data URL 至多 4 MiB。模型连接配置属于 `.myth-editor` 本地偏好；API key 可来自不持久化且 Debug 脱敏的会话密码框，或在用户发起模型查询、Send 时从环境读取。会话密钥绑定服务地址，切换服务或项目时清除。
+
+`ServicePreset` 根据已有 URL 识别 OpenRouter、OpenAI、DeepSeek，保留旧配置格式与自定义地址。`ModelDiscovery` 使用独立可取消的后台任务请求同源 `/models`，不发送场景或消息；输入密钥后短暂防抖触发，启动时不自动联网。响应限制 8 MiB、10,000 条记录，模型 ID 去重，工具/图片能力保留 supported / unsupported / unknown 三态。`AgentWorkspace` 通过连接与凭据修订号丢弃过期列表；切换项目同时取消查询并清理缓存。列表和查询状态不持久化，模型选择不会清除同源能力信息。
+
+HTTP 错误只展示有长度限制、经过密钥和凭据样式文本脱敏的结构化 message/code/param，并尝试遮除回显的消息原文，忽略原始正文、headers 与 metadata。HTTP 200 中的顶层 error 同样视为失败。模型服务报告的能力用于 UI 和 Send 入口检查；未知能力与手动 ID 保留兼容服务回退路径，不把缺少元数据当作确认支持。
 
 | 需求 | 首选落点 |
 | --- | --- |
