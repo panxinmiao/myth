@@ -104,6 +104,41 @@ fn timeline_focus_keeps_global_undo_redo_and_save_shortcuts_available() {
 }
 
 #[tokio::test]
+async fn shot_save_undo_redo_keep_runtime_identity_and_metadata_bindings_in_sync() {
+    use crate::previs::document::{PrevisDocument, Shot, write};
+
+    let mut session = EditorSession::new(PathBuf::from(".")).unwrap();
+    session.document.editor_metadata.insert("another-tool".into(), serde_json::json!({"keep": true}));
+    let before = session.document.clone();
+    let mut loaded = workflow::instantiate_document(&before, &session.asset_base).await.unwrap();
+    let scene_id = loaded.scene.id();
+    let node_handles = loaded.bindings.nodes.clone();
+    let target = session.selected.clone().unwrap();
+    let mesh = loaded.scene.mesh(node_handles[&target]).unwrap();
+    let mesh_handles = (mesh.geometry, mesh.material);
+    let shot = Shot { camera: before.active_camera.clone().unwrap(), ..Default::default() };
+    let after = write(&before, &PrevisDocument { shots: vec![shot], ..Default::default() }).unwrap();
+    session.apply_document("Save Shot", after.clone()).unwrap();
+    let install = |from: &SceneDocument, to: &SceneDocument, loaded: &mut LoadedScene| {
+        assert_eq!(install_authoring_runtime(from, to, loaded), AuthoringRuntimeInstall::Properties);
+        assert_eq!(loaded.scene.id(), scene_id);
+        assert_eq!(loaded.bindings.nodes, node_handles);
+        assert_eq!(loaded.bindings.editor_metadata, to.editor_metadata);
+        assert_eq!(loaded.bindings.editor_metadata["another-tool"], serde_json::json!({"keep": true}));
+        let mesh = loaded.scene.mesh(node_handles[&target]).unwrap();
+        assert_eq!((mesh.geometry, mesh.material), mesh_handles);
+        assert_eq!(loaded.bindings.animation, before.animation);
+    };
+    install(&before, &session.document, &mut loaded);
+    assert!(session.undo());
+    assert_eq!(session.document, before);
+    install(&after, &session.document, &mut loaded);
+    assert!(session.redo());
+    assert_eq!(session.document, after);
+    install(&before, &session.document, &mut loaded);
+}
+
+#[tokio::test]
 async fn authoring_dispatch_keeps_recording_and_deleted_action_undo_in_place_without_pose() {
     use crate::animation::authoring::TrsChannels;
     use crate::animation::authoring::create_transform_clip;

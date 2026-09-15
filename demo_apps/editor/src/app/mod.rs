@@ -7,6 +7,7 @@ mod editing;
 mod files;
 mod lifecycle;
 mod project;
+mod previs;
 pub mod smoke;
 
 #[cfg(test)]
@@ -152,6 +153,7 @@ enum UnsavedChoice {
     reason = "Refresh flags, editing and exit are independent states"
 )]
 pub struct EditorApp {
+    previs: previs::PrevisWorkspace,
     agent: agent::AgentWorkspace,
     agent_preview: Option<LoadedScene>,
     agent_animation_preview: Option<LoadedScene>,

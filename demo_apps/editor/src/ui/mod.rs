@@ -283,6 +283,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
     let maximum_height = (available_height - 150.0).max(120.0);
     let animation_dock = state.dock == DockTab::Animation;
     let assistant_dock = state.dock == DockTab::Agent;
+    let previs_dock = state.dock == DockTab::Previs;
     let panel_id = egui::Id::new((
         if authoring_dock {
             "editor_animation_authoring"
@@ -290,6 +291,8 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             "editor_animation_playback"
         } else if assistant_dock {
             "editor_assistant"
+        } else if previs_dock {
+            "editor_previs"
         } else {
             "editor_assets"
         },
@@ -300,7 +303,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         .resizable(!maximized)
         .default_size(if assistant_dock {
             380.0
-        } else if animation_dock {
+        } else if animation_dock || previs_dock {
             330.0
         } else {
             230.0
@@ -314,11 +317,12 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         // Retain the chosen dock height when a short asset list is shown;
         // switching to Animation must leave room for its transport row.
         ui.set_min_height(ui.available_height());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut state.dock, DockTab::Assets, "Content Browser");
             ui.selectable_value(&mut state.dock, DockTab::Project, "Project");
             ui.selectable_value(&mut state.dock, DockTab::Materials, "Materials");
             ui.selectable_value(&mut state.dock, DockTab::Animation, "Animation");
+            ui.selectable_value(&mut state.dock, DockTab::Previs, "Previs");
             ui.selectable_value(&mut state.dock, DockTab::Log, "Log");
             ui.selectable_value(&mut state.dock, DockTab::Agent, "Assistant");
             if state.dock == DockTab::Animation {
@@ -347,6 +351,11 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         });
         ui.separator();
         match state.dock {
+            DockTab::Previs => actions.extend(
+                crate::previs::panel::draw(ui, &mut state.previs, input.document, editable, input.busy)
+                    .into_iter()
+                    .map(UiAction::Previs),
+            ),
             DockTab::Agent => actions.extend(
                 crate::agent::panel::draw(ui, &mut state.agent)
                     .into_iter()
@@ -576,6 +585,11 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         )
         .into_iter()
         .map(UiAction::Runtime),
+    );
+    actions.extend(
+        crate::previs::panel::draw_preview_window(root_ui.ctx(), &mut state.previs)
+            .into_iter()
+            .map(UiAction::Previs),
     );
     actions.extend(
         crate::behavior::code_editor::draw(

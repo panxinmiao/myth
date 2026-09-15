@@ -28,6 +28,7 @@ pub enum DockTab {
     Project,
     Materials,
     Animation,
+    Previs,
     Log,
     Agent,
 }
@@ -46,6 +47,7 @@ pub enum InspectorTab {
 #[derive(Clone, Debug, Default)]
 pub struct UiState {
     pub agent: crate::agent::panel::AgentUiState,
+    pub previs: crate::previs::panel::PrevisUiState,
     pub mode: TransformMode,
     pub space: TransformSpace,
     pub(super) hierarchy_search: String,
@@ -114,6 +116,9 @@ impl UiState {
         if self.keyframes.has_pending_changes() {
             panels.push("Keyframes");
         }
+        if self.previs.has_pending_changes() {
+            panels.push("Previs");
+        }
         panels
     }
     pub fn record_event(&mut self, message: impl Into<String>) {
@@ -142,6 +147,7 @@ impl UiState {
         self.animation.reconcile(document);
         self.logic.reconcile(document);
         self.keyframes.reconcile(document);
+        self.previs.reconcile(document);
         if self
             .selected_asset
             .as_ref()
@@ -171,6 +177,7 @@ pub struct UiInput<'a> {
 #[derive(Debug)]
 pub enum UiAction {
     Agent(crate::agent::panel::AgentCommand),
+    Previs(crate::previs::panel::PrevisAction),
     Content(crate::assets::browser::Command),
     ImportGaussian(crate::assets::gaussian::import::GaussianImportFormat),
     AddOrbit(String),

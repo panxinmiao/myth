@@ -157,8 +157,9 @@ pub fn run() -> myth::Result<()> {
     let mut animation_candidate = None;
     let mut animation_display = None;
     let mut animation_selections = Vec::new();
-    let mut animation_images = Vec::new();
-    for frame_index in 0..280 {
+    let mut animation_images: Vec<Vec<u8>> = Vec::new();
+    let mut screenshot_count = 0;
+    for frame_index in 0..308 {
         let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
@@ -551,6 +552,52 @@ pub fn run() -> myth::Result<()> {
             state.camera_view = crate::viewport::camera::CameraView::Editor;
             viewport.invalidate_scene_history();
         }
+        if frame_index == 280 {
+            let shot = crate::previs::document::Shot {
+                name: "Camera move · five second take".into(),
+                camera: session.document.active_camera.clone().unwrap(),
+                actions: animation_selections.clone(),
+                ..Default::default()
+            };
+            crate::previs::document::validate_references(&session.document, &shot)
+                .expect("Previs fixture references real scene animation and camera");
+            let before = session.document.clone();
+            let document = crate::previs::document::write(
+                &before,
+                &crate::previs::document::PrevisDocument {
+                    shots: vec![shot],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            session.apply_document("Create smoke Shot", document).unwrap();
+            assert_eq!(
+                super::editing::install_authoring_runtime(&before, &session.document, &mut loaded),
+                super::editing::AuthoringRuntimeInstall::Properties,
+            );
+            state = UiState::default();
+            state.dock = DockTab::Previs;
+            state.inspector = InspectorTab::Object;
+            state.previs.reconcile(&session.document);
+            state.previs.frame = 48;
+        }
+        if frame_index == 284 {
+            // Reuse an actual captured scene image to exercise texture upload,
+            // aspect fitting and the floating window without a second GPU host.
+            // This fixture intentionally does not claim to render the Shot.
+            let pixels = image::load_from_memory(&animation_images[0])
+                .expect("existing animation viewport capture")
+                .to_rgba8();
+            let size = [pixels.width() as usize, pixels.height() as usize];
+            state.previs.preview_image = Some(context.load_texture(
+                "previs-smoke-preview",
+                egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_raw()),
+                egui::TextureOptions::LINEAR,
+            ));
+            state.previs.preview_caption =
+                "Preview layout fixture · captured animation viewport".into();
+            state.previs.preview_active = true;
+        }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
@@ -761,7 +808,7 @@ pub fn run() -> myth::Result<()> {
         }
         if [
             3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223, 231, 247,
-            255, 267, 279,
+            255, 267, 279, 283, 307,
         ]
         .contains(&frame_index)
         {
@@ -786,6 +833,8 @@ pub fn run() -> myth::Result<()> {
                 255 => "editor-agent-animation-mid.png",
                 267 => "editor-agent-animation-end.png",
                 279 => "editor-agent-animation-restored.png",
+                283 => "editor-previs.png",
+                307 => "editor-previs-preview.png",
                 _ => "editor-agent-proposal.png",
             };
             if (199..=223).contains(&frame_index) {
@@ -803,7 +852,17 @@ pub fn run() -> myth::Result<()> {
                     "settled source authoring window must stay inside the screen: {title} {window:?}"
                 );
             }
+            if frame_index == 307 {
+                let window = context
+                    .memory(|memory| memory.area_rect(egui::Id::new("previs_preview_window")))
+                    .expect("Shot preview window has a settled area");
+                assert!(
+                    screen_rect.expand(1.0).contains_rect(window),
+                    "settled Shot preview must stay inside the screen: {window:?}"
+                );
+            }
             save_frame(&mut engine, &base, final_viewport, name)?;
+            screenshot_count += 1;
         }
     }
     assert!(
@@ -819,6 +878,7 @@ pub fn run() -> myth::Result<()> {
         animation_images[0], animation_images[1],
         "different animation poses must produce different viewport observations"
     );
+    assert_eq!(screenshot_count, 23, "all 21 existing and 2 Previs UI cases must render");
     Ok(())
 }
 

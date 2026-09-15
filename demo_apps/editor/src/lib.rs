@@ -7,6 +7,7 @@ pub mod assets;
 pub mod authoring;
 pub mod behavior;
 pub mod demo_support;
+pub mod previs;
 pub mod project;
 pub mod scene;
 pub mod ui;

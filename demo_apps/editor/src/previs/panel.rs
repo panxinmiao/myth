@@ -1,0 +1,614 @@
+//! Shot drafts and commands. The application owns document transactions and jobs.
+
+use myth_scene_io::SceneDocument;
+
+use super::document::{self, MAX_SHOTS, PrevisDocument, Shot};
+use super::proxies::ProxyKind;
+use crate::animation::inspection::{ActionSelection, MAX_INSPECTION_ACTIONS};
+use crate::ui::display_name;
+
+#[derive(Debug)]
+pub enum PrevisAction {
+    Apply {
+        label: String,
+        document: Box<SceneDocument>,
+        expected_metadata: Option<serde_json::Value>,
+    },
+    Preview {
+        shot: Shot,
+        frame: u32,
+    },
+    Restore,
+    Export {
+        shot: Shot,
+    },
+    CancelExport,
+    AddProxy(ProxyKind),
+}
+
+#[derive(Clone, Default)]
+pub struct PrevisUiState {
+    pub selected_shot: Option<String>,
+    pub frame: u32,
+    pub preview_active: bool,
+    pub preview_loading: bool,
+    pub preview_image: Option<egui::TextureHandle>,
+    pub preview_caption: String,
+    pub export_progress: Option<(u32, u32)>,
+    pub status: String,
+    draft: Option<Shot>,
+    source: Option<Shot>,
+    error: Option<String>,
+}
+
+impl std::fmt::Debug for PrevisUiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrevisUiState")
+            .field("selected_shot", &self.selected_shot)
+            .field("frame", &self.frame)
+            .field("preview_active", &self.preview_active)
+            .field("preview_loading", &self.preview_loading)
+            .field("has_preview_image", &self.preview_image.is_some())
+            .field("preview_caption", &self.preview_caption)
+            .field("export_progress", &self.export_progress)
+            .field("status", &self.status)
+            .field("draft", &self.draft)
+            .field("source", &self.source)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+impl PrevisUiState {
+    #[must_use]
+    pub fn has_pending_changes(&self) -> bool {
+        self.draft != self.source
+    }
+
+    /// Accept an installed draft only when it is visible in the authoring
+    /// document. Failed Apply therefore keeps the user's pending work intact.
+    pub fn reconcile(&mut self, document: &SceneDocument) {
+        if let Ok(previs) = document::read(document) {
+            self.reconcile_shots(&previs);
+        }
+    }
+
+    fn reconcile_shots(&mut self, previs: &PrevisDocument) {
+        let saved = self
+            .selected_shot
+            .as_ref()
+            .and_then(|id| previs.shots.iter().find(|shot| shot.id == *id));
+        if self.has_pending_changes() {
+            if saved.is_some() && saved == self.draft.as_ref() {
+                self.source = saved.cloned();
+                self.error = None;
+            }
+            return;
+        }
+        if saved != self.source.as_ref() || self.draft.is_none() {
+            self.select(saved.or_else(|| previs.shots.first()));
+        }
+    }
+
+    fn select(&mut self, shot: Option<&Shot>) {
+        self.selected_shot = shot.map(|shot| shot.id.clone());
+        self.draft = shot.cloned();
+        self.source = shot.cloned();
+        self.frame = shot.map_or(0, |shot| shot.start_frame);
+        self.error = None;
+    }
+
+    fn new_draft(&mut self, shot: Shot) {
+        self.selected_shot = Some(shot.id.clone());
+        self.frame = shot.start_frame;
+        self.draft = Some(shot);
+        self.source = None;
+        self.error = None;
+    }
+
+    fn command(
+        &mut self,
+        document: &SceneDocument,
+        previs: &PrevisDocument,
+        label: &str,
+    ) -> Option<PrevisAction> {
+        match document::write(document, previs) {
+            Ok(candidate) => {
+                self.error = None;
+                Some(PrevisAction::Apply {
+                    label: label.into(),
+                    document: Box::new(candidate),
+                    expected_metadata: document
+                        .editor_metadata
+                        .get(document::METADATA_KEY)
+                        .cloned(),
+                })
+            }
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
+        }
+    }
+}
+
+pub fn draw(
+    ui: &mut egui::Ui,
+    state: &mut PrevisUiState,
+    document: &SceneDocument,
+    editable: bool,
+    busy: bool,
+) -> Vec<PrevisAction> {
+    let mut commands = Vec::new();
+    egui::ScrollArea::vertical().id_salt("previs_panel").show(ui, |ui| {
+        draw_job_status(ui, state, &mut commands);
+        let previs = match document::read(document) {
+            Ok(previs) => previs,
+            Err(error) => {
+                ui.colored_label(egui::Color32::LIGHT_RED, error);
+                return;
+            }
+        };
+        state.reconcile_shots(&previs);
+        let idle = editable && !busy && !state.preview_loading && state.export_progress.is_none();
+        draw_shot_list(ui, state, document, &previs, idle, &mut commands);
+        let Some(draft) = state.draft.as_mut() else {
+            ui.weak("Create a Shot to choose a scene camera, animation actions and output range.");
+            return;
+        };
+        ui.add_enabled_ui(idle, |ui| draw_draft(ui, document, draft));
+        let structural_error = draft.validate().err();
+        let reference_error = document::validate_references(document, draft).err();
+        let pending = state.has_pending_changes();
+        let saved = state.selected_shot.as_ref().and_then(|id| previs.shots.iter().find(|shot| shot.id == *id));
+        let conflict = pending && saved != state.source.as_ref();
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(idle && pending && !conflict && structural_error.is_none(), egui::Button::new("Save Shot")).clicked() {
+                let mut next = previs.clone();
+                let draft = state.draft.as_ref().expect("shown draft").clone();
+                if let Some(shot) = next.shots.iter_mut().find(|shot| shot.id == draft.id) {
+                    *shot = draft;
+                } else {
+                    next.shots.push(draft);
+                }
+                commands.extend(state.command(document, &next, "Save Shot"));
+            }
+            if ui.add_enabled(idle && pending, egui::Button::new("Revert draft")).clicked() {
+                state.select(saved.or_else(|| previs.shots.first()));
+            }
+            ui.weak(if pending { "Unsaved Shot draft" } else { "Shot saved in scene · Undo supported" });
+        });
+        if let Some(error) = structural_error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        } else if let Some(error) = reference_error.as_ref() {
+            ui.colored_label(egui::Color32::YELLOW, error);
+            ui.weak("This Shot can be saved; repair its references before preview or export.");
+        }
+        if conflict {
+            ui.colored_label(egui::Color32::YELLOW, "The saved Shot changed while this draft was open. Revert the draft to load the current Shot.");
+        }
+        if let Some(error) = &state.error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+        if let Some(shot) = saved {
+            ui.separator();
+            draw_transport(ui, state, shot, idle && !pending && reference_error.is_none(), &mut commands);
+        }
+        ui.weak("Save the scene to persist Shots. Sampling is static: no SceneLogic, Behaviors or simulation.");
+    });
+    commands
+}
+
+fn draw_shot_list(
+    ui: &mut egui::Ui,
+    state: &mut PrevisUiState,
+    document: &SceneDocument,
+    previs: &PrevisDocument,
+    idle: bool,
+    commands: &mut Vec<PrevisAction>,
+) {
+    let pending = state.has_pending_changes();
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(
+            !pending && !state.preview_loading && state.export_progress.is_none(),
+            |ui| {
+                let current_name = state
+                    .draft
+                    .as_ref()
+                    .map_or("Select Shot", |shot| shot.name.as_str());
+                egui::ComboBox::from_id_salt("previs_shot")
+                    .selected_text(display_name::short_name(current_name))
+                    .width(185.0)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for shot in &previs.shots {
+                            if ui
+                                .selectable_label(
+                                    state.selected_shot.as_deref() == Some(shot.id.as_str()),
+                                    display_name::short_name(&shot.name),
+                                )
+                                .on_hover_text(&shot.name)
+                                .clicked()
+                            {
+                                state.select(Some(shot));
+                            }
+                        }
+                    });
+            },
+        );
+        if ui
+            .add_enabled(
+                idle && !pending && previs.shots.len() < MAX_SHOTS,
+                egui::Button::new("New Shot"),
+            )
+            .clicked()
+        {
+            let camera = document
+                .active_camera
+                .as_ref()
+                .filter(|id| {
+                    document
+                        .nodes
+                        .iter()
+                        .any(|node| node.id == **id && node.camera.is_some())
+                })
+                .cloned()
+                .or_else(|| {
+                    document
+                        .nodes
+                        .iter()
+                        .find(|node| node.camera.is_some())
+                        .map(|node| node.id.clone())
+                })
+                .unwrap_or_default();
+            state.new_draft(Shot {
+                name: format!("Shot {}", previs.shots.len() + 1),
+                camera,
+                ..Shot::default()
+            });
+        }
+        if ui
+            .add_enabled(
+                idle && !pending && state.draft.is_some() && previs.shots.len() < MAX_SHOTS,
+                egui::Button::new("Duplicate"),
+            )
+            .clicked()
+        {
+            let mut shot = state.draft.as_ref().expect("selected Shot").clone();
+            shot.id = uuid::Uuid::new_v4().to_string();
+            // Leave room for the suffix even for names at the byte limit.
+            while shot.name.len() > 250 {
+                shot.name.pop();
+            }
+            shot.name.push_str(" Copy");
+            state.new_draft(shot);
+        }
+        if ui
+            .add_enabled(
+                idle && !pending && state.source.is_some(),
+                egui::Button::new("Delete Shot"),
+            )
+            .clicked()
+        {
+            let mut next = previs.clone();
+            next.shots
+                .retain(|shot| Some(&shot.id) != state.selected_shot.as_ref());
+            commands.extend(state.command(document, &next, "Delete Shot"));
+        }
+        ui.add_enabled_ui(idle && !pending, |ui| {
+            ui.menu_button("Blockout", |ui| {
+                for kind in ProxyKind::ALL {
+                    if ui.button(kind.label()).clicked() {
+                        commands.push(PrevisAction::AddProxy(kind));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.hyperlink_to(
+                    super::proxies::BLOCKOUT_CREDIT,
+                    "https://wassermanproductions.com",
+                );
+            });
+        });
+    });
+}
+
+fn draw_draft(ui: &mut egui::Ui, document: &SceneDocument, shot: &mut Shot) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Name");
+        ui.add(egui::TextEdit::singleline(&mut shot.name).desired_width(180.0));
+        ui.label("Camera");
+        let current_name = camera_name(document, &shot.camera);
+        display_name::combo_box(ui, "previs_camera", &current_name, |ui| {
+            for node in document.nodes.iter().filter(|node| node.camera.is_some()) {
+                let full = display_name::node_name(node.name.as_deref(), &node.id);
+                display_name::selectable_value(
+                    ui,
+                    &mut shot.camera,
+                    node.id.clone(),
+                    &node.id,
+                    &full,
+                );
+            }
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Frames");
+        ui.add(
+            egui::DragValue::new(&mut shot.start_frame)
+                .range(0..=document::MAX_ABSOLUTE_FRAME - 1)
+                .prefix("Start "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut shot.end_frame)
+                .range(1..=document::MAX_ABSOLUTE_FRAME)
+                .prefix("End "),
+        )
+        .on_hover_text("Exclusive end: 0..120 contains frames 0 through 119.");
+        ui.add(
+            egui::DragValue::new(&mut shot.fps)
+                .range(1..=120)
+                .suffix(" FPS"),
+        );
+        ui.add(
+            egui::DragValue::new(&mut shot.width)
+                .range(64..=4096)
+                .prefix("W "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut shot.height)
+                .range(64..=4096)
+                .prefix("H "),
+        );
+        ui.weak(format!(
+            "{} frames · {:.2} s",
+            shot.frame_count(),
+            shot.duration_seconds()
+        ));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Actions");
+        ui.add_enabled_ui(shot.actions.len() < MAX_INSPECTION_ACTIONS, |ui| {
+            ui.menu_button("Add action", |ui| {
+                if document.animation.players.is_empty() {
+                    ui.weak("No animation players in this scene.");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for (player_id, player) in &document.animation.players {
+                            let label = node_name(document, player_id);
+                            ui.push_id(player_id, |ui| {
+                                ui.menu_button(display_name::short_name(&label), |ui| {
+                                    for action in player.actions.keys() {
+                                        let already_selected =
+                                            shot.actions.iter().any(|selection| {
+                                                selection.player == *player_id
+                                                    && selection.action == *action
+                                            });
+                                        if ui
+                                            .add_enabled(
+                                                !already_selected,
+                                                egui::Button::new(display_name::short_name(action)),
+                                            )
+                                            .on_hover_text(action)
+                                            .clicked()
+                                        {
+                                            shot.actions
+                                                .retain(|selection| selection.player != *player_id);
+                                            shot.actions.push(ActionSelection {
+                                                player: player_id.clone(),
+                                                action: action.clone(),
+                                            });
+                                            ui.close();
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text(&label);
+                            });
+                        }
+                    });
+            });
+        });
+        if shot.actions.is_empty() {
+            ui.weak("Static authored pose");
+        }
+        let mut remove = None;
+        for (index, action) in shot.actions.iter().enumerate() {
+            ui.push_id(index, |ui| {
+                let full = format!(
+                    "{} / {}",
+                    node_name(document, &action.player),
+                    action.action
+                );
+                ui.label(display_name::compact_name(&full, 26))
+                    .on_hover_text(&full);
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Remove action reference")
+                    .clicked()
+                {
+                    remove = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove {
+            shot.actions.remove(index);
+        }
+    });
+}
+
+fn node_name(document: &SceneDocument, id: &str) -> String {
+    document
+        .nodes
+        .iter()
+        .find(|node| node.id == id)
+        .map_or_else(
+            || format!("Missing [{id}]"),
+            |node| display_name::node_name(node.name.as_deref(), id),
+        )
+}
+
+fn camera_name(document: &SceneDocument, id: &str) -> String {
+    if id.is_empty() {
+        "Choose scene camera".into()
+    } else {
+        node_name(document, id)
+    }
+}
+
+fn draw_transport(
+    ui: &mut egui::Ui,
+    state: &mut PrevisUiState,
+    shot: &Shot,
+    ready: bool,
+    commands: &mut Vec<PrevisAction>,
+) {
+    state.frame = state.frame.clamp(shot.start_frame, shot.end_frame - 1);
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(ready, |ui| {
+            ui.add(
+                egui::Slider::new(&mut state.frame, shot.start_frame..=shot.end_frame - 1)
+                    .text("Frame"),
+            );
+            ui.weak(format!("{:.3} s", state.frame as f32 / shot.fps as f32));
+            if ui
+                .button("Preview frame")
+                .on_hover_text(
+                    "Render this saved Shot at one exact frame in an independent preview window.",
+                )
+                .clicked()
+            {
+                commands.push(PrevisAction::Preview {
+                    shot: shot.clone(),
+                    frame: state.frame,
+                });
+            }
+            if ui.button("Export video").clicked() {
+                commands.push(PrevisAction::Export { shot: shot.clone() });
+            }
+        });
+    });
+}
+
+fn draw_job_status(ui: &mut egui::Ui, state: &PrevisUiState, commands: &mut Vec<PrevisAction>) {
+    if let Some((completed, total)) = state.export_progress {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::ProgressBar::new(completed as f32 / total.max(1) as f32)
+                    .text(format!("Export {completed}/{total}")),
+            );
+            if ui.button("Cancel export").clicked() {
+                commands.push(PrevisAction::CancelExport);
+            }
+        });
+    }
+    if state.preview_active || state.preview_loading {
+        ui.horizontal(|ui| {
+            if state.preview_loading {
+                ui.spinner();
+                ui.label("Rendering Shot frame…");
+            } else {
+                ui.weak("Static Shot preview open");
+            }
+            if ui
+                .button("Restore")
+                .on_hover_text("Close the static preview and cancel its pending render.")
+                .clicked()
+            {
+                commands.push(PrevisAction::Restore);
+            }
+        });
+    }
+    if !state.status.is_empty() {
+        ui.label(&state.status);
+    }
+}
+
+/// A static image of the Shot output. Its camera and runtime never replace the
+/// editor viewport; closing this window is also available while a job is pending.
+pub fn draw_preview_window(ctx: &egui::Context, state: &mut PrevisUiState) -> Vec<PrevisAction> {
+    let mut commands = Vec::new();
+    if !state.preview_active && !state.preview_loading {
+        return commands;
+    }
+    let mut open = true;
+    let maximum = ctx.content_rect().size() * 0.8;
+    egui::Window::new("Shot Preview")
+        .id(egui::Id::new("previs_preview_window"))
+        .open(&mut open)
+        .resizable(true)
+        .default_size(egui::vec2(900.0, 560.0))
+        .max_size(maximum)
+        .show(ctx, |ui| {
+            ui.label(&state.preview_caption);
+            if state.preview_loading {
+                ui.spinner();
+                ui.label("Rendering a static frame…");
+            }
+            if let Some(texture) = &state.preview_image {
+                let original = texture.size_vec2();
+                let bounds = egui::vec2(
+                    ui.available_width().min(maximum.x).max(64.0),
+                    (maximum.y - 90.0).max(64.0),
+                );
+                let scale = (bounds.x / original.x).min(bounds.y / original.y).min(1.0);
+                ui.add(egui::Image::new(texture).fit_to_exact_size(original * scale));
+            }
+            ui.weak("Static frame · scene camera · no simulation");
+            if ui.button("Restore").clicked() {
+                commands.push(PrevisAction::Restore);
+            }
+        });
+    if !open {
+        commands.push(PrevisAction::Restore);
+    }
+    commands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_draft_survives_failed_apply_and_clears_only_when_installed() {
+        let document = SceneDocument::new();
+        let mut state = PrevisUiState::default();
+        state.new_draft(Shot::default());
+        let draft = state.draft.clone().unwrap();
+        state.reconcile(&document);
+        assert!(state.has_pending_changes());
+        assert_eq!(state.draft.as_ref(), Some(&draft));
+        let saved = document::write(
+            &document,
+            &PrevisDocument {
+                shots: vec![draft.clone()],
+                ..PrevisDocument::default()
+            },
+        )
+        .unwrap();
+        state.reconcile(&saved);
+        assert!(!state.has_pending_changes());
+        assert_eq!(state.draft.as_ref(), Some(&draft));
+        state.reconcile(&document); // Undo creation.
+        assert!(state.draft.is_none());
+        assert!(!state.has_pending_changes());
+    }
+
+    #[test]
+    fn external_shot_edit_does_not_silently_replace_a_pending_draft() {
+        let mut previs = PrevisDocument {
+            shots: vec![Shot::default()],
+            ..PrevisDocument::default()
+        };
+        let mut state = PrevisUiState::default();
+        state.reconcile_shots(&previs);
+        state.draft.as_mut().unwrap().name = "My pending edit".into();
+        previs.shots[0].name = "Changed externally".into();
+        state.reconcile_shots(&previs);
+        assert_eq!(state.draft.as_ref().unwrap().name, "My pending edit");
+        assert_ne!(state.source.as_ref(), previs.shots.first());
+        assert!(state.has_pending_changes());
+    }
+}

@@ -34,6 +34,7 @@ impl EditorApp {
         loaded: LoadedScene,
         saved: bool,
     ) {
+        self.close_shot_preview();
         if !saved
             && !session.can_undo()
             && session
@@ -119,6 +120,10 @@ impl EditorApp {
     }
 
     pub(super) fn action(&mut self, action: UiAction, editing: bool) {
+        if let UiAction::Previs(command) = action {
+            self.previs_action(command);
+            return;
+        }
         if let UiAction::Agent(command) = action {
             self.agent_action(command);
             return;
@@ -225,6 +230,7 @@ impl EditorApp {
             return;
         }
         match action {
+            UiAction::Previs(_) => unreachable!("handled shot command"),
             UiAction::Agent(_) => unreachable!("handled assistant command"),
             UiAction::Content(_) | UiAction::InspectBehavior(_) => {
                 unreachable!("handled content command")
@@ -635,6 +641,16 @@ impl EditorApp {
     }
 
     pub(super) fn install_candidate(&mut self, candidate: EditorSession) {
+        if only_shots_changed(&self.session.document, &candidate.document) {
+            self.loaded.bindings.editor_metadata.clone_from(&candidate.document.editor_metadata);
+            if let Some(pose) = &mut self.pose {
+                pose.loaded.bindings.editor_metadata.clone_from(&candidate.document.editor_metadata);
+            }
+            self.session = candidate;
+            self.ui_state.reconcile(&self.session.document);
+            self.close_shot_preview();
+            return;
+        }
         if self.pose.is_some() {
             self.install_animation_candidate(candidate);
             return;
@@ -706,6 +722,10 @@ pub(super) fn install_authoring_runtime(
     after: &myth_scene_io::SceneDocument,
     loaded: &mut LoadedScene,
 ) -> AuthoringRuntimeInstall {
+    if only_shots_changed(before, after) {
+        loaded.bindings.editor_metadata.clone_from(&after.editor_metadata);
+        return AuthoringRuntimeInstall::Properties;
+    }
     if before.animation != after.animation
         && let Ok(update) = crate::animation::runtime_sync::prepare(before, after, loaded)
     {
@@ -721,6 +741,16 @@ pub(super) fn install_authoring_runtime(
     } else {
         AuthoringRuntimeInstall::Rebuild
     }
+}
+
+fn only_shots_changed(before: &myth_scene_io::SceneDocument, after: &myth_scene_io::SceneDocument) -> bool {
+    let key = crate::previs::document::METADATA_KEY;
+    if before.editor_metadata.get(key) == after.editor_metadata.get(key) { return false; }
+    let mut normalized = before.clone();
+    if let Some(value) = after.editor_metadata.get(key) {
+        normalized.editor_metadata.insert(key.into(), value.clone());
+    } else { normalized.editor_metadata.remove(key); }
+    normalized == *after
 }
 
 pub(super) fn pose_after_animation_edit(

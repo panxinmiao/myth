@@ -56,6 +56,7 @@ impl AppHandler for EditorApp {
         ))
         .expect("instantiate built-in editor scene");
         let mut app = Self {
+            previs: super::previs::PrevisWorkspace::default(),
             agent: super::agent::AgentWorkspace::default(),
             agent_preview: None,
             agent_animation_preview: None,
@@ -157,6 +158,7 @@ impl AppHandler for EditorApp {
     }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
+        self.poll_previs();
         self.poll_task();
         self.poll_project_runtime();
         self.poll_agent(engine);
@@ -271,6 +273,8 @@ impl AppHandler for EditorApp {
         for action in output.actions {
             if let UiAction::Agent(command) = action {
                 self.agent_action(command);
+            } else if let UiAction::Previs(command) = action {
+                self.previs_action(command);
             } else if let UiAction::Runtime(command) = action {
                 self.runtime_action(command);
             } else if let UiAction::BehaviorCode(command) = action {

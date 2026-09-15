@@ -201,6 +201,7 @@ pub(super) fn menu_bar(
                 ("Project", DockTab::Project),
                 ("Materials", DockTab::Materials),
                 ("Animation", DockTab::Animation),
+                ("Previs", DockTab::Previs),
                 ("Log", DockTab::Log),
                 ("Scene assistant", DockTab::Agent),
             ] {
