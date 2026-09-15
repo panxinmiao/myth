@@ -150,6 +150,41 @@ pub fn edit_request_schema() -> Value {
     ]});
     let mut operations = vec![
         operation(
+            "create_proxy",
+            vec![
+                ("alias", alias()),
+                ("kind", enumeration(&["person", "door", "desk", "chair"])),
+                ("name", name()),
+                ("position", vector(3, scalar())),
+            ],
+            &[],
+            "Create a static, meter-scale proxy with one named root and editable primitive children. The alias identifies the root for later transform/animation operations. No external files or skeletal animation are created.",
+        ),
+        operation(
+            "create_shot",
+            vec![
+                ("alias", alias()),
+                ("parameters", reference("shot_parameters")),
+            ],
+            &[],
+            "Create Shot metadata with existing camera/action references. The alias identifies the Shot, not a scene node. Frames sample clip absolute time frame/fps; end_frame is exclusive. No behaviors, simulation, rendering, export or saving are performed.",
+        ),
+        operation(
+            "update_shot",
+            vec![
+                ("shot", reference("entity_ref")),
+                ("parameters", reference("shot_parameters")),
+            ],
+            &[],
+            "Replace all parameters of an existing Shot while retaining its ID. Submitted camera/action references must resolve. Scene camera lenses and animation curves remain unchanged; broken old references can be repaired by replacement.",
+        ),
+        operation(
+            "delete_shot",
+            vec![("shot", reference("entity_ref"))],
+            &[],
+            "Remove one Shot's metadata, including a Shot with broken references. Scene cameras, actions, curves and proxy assets remain. The complete prepared batch installs as one Undo without writing files.",
+        ),
+        operation(
             "create_node",
             vec![
                 ("alias", alias()),
@@ -344,6 +379,42 @@ pub fn edit_request_schema() -> Value {
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema["title"] = json!("Myth editor authoring edit request v1");
     schema["$defs"] = json!({"entity_ref":entity_ref,"transform":transform,"material":material,"light":light,"camera":camera,"owner":owner,"key":key,"json_value":json_value(),"camera_aa":camera_aa_schema(),"background":background_schema(),"tone_mapping":tone_mapping_schema(),"bloom":bloom_schema()});
+    schema["$defs"]["shot_parameters"] = shot_parameters_schema();
+    schema
+}
+
+fn shot_parameters_schema() -> Value {
+    let mut schema = object(
+        vec![
+            ("name", name()),
+            ("camera", reference("entity_ref")),
+            (
+                "actions",
+                json!({"type":"array","maxItems":crate::animation::inspection::MAX_INSPECTION_ACTIONS,"items":object(vec![("player",reference("entity_ref")),("action",text())],&[])}),
+            ),
+            (
+                "start_frame",
+                json!({"type":"integer","minimum":0,"maximum":crate::previs::document::MAX_ABSOLUTE_FRAME - 1}),
+            ),
+            (
+                "end_frame",
+                json!({"type":"integer","minimum":1,"maximum":crate::previs::document::MAX_ABSOLUTE_FRAME}),
+            ),
+            ("fps", json!({"type":"integer","minimum":1,"maximum":120})),
+            (
+                "width",
+                json!({"type":"integer","minimum":64,"maximum":4096}),
+            ),
+            (
+                "height",
+                json!({"type":"integer","minimum":64,"maximum":4096}),
+            ),
+        ],
+        &[],
+    );
+    schema["description"] = json!(
+        "Shot timing uses absolute clip frames at frame/fps, ignoring action startup offsets/speed/looping. Start is inclusive and end exclusive; 1..36000 frames and at most 4096×2160 total pixels. Actions use exact player/action keys, at most one per player and no overlapping target/property pairs. An empty actions list renders the static authored pose. Camera and player aliases must identify nodes from earlier operations."
+    );
     schema
 }
 
@@ -468,6 +539,7 @@ pub fn query_request_schema() -> Value {
                     "scene_settings",
                     "animations",
                     "behaviors",
+                    "shots",
                 ]),
             ),
             ("after_id", optional(text())),
@@ -486,7 +558,7 @@ pub fn query_request_schema() -> Value {
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema["title"] = json!("Myth editor authoring query request v1");
     schema["description"] = json!(
-        "Stable-ID summaries. scene_settings returns one item, ID scene-settings, with authored environment/background/tone/bloom/AA and read-only screen-space effects. textures lists existing texture IDs, basenames, dimensions and uses supported by these tools, without URIs or pixels."
+        "Stable-ID summaries. shots returns bounded Shot metadata plus reference_diagnostics, empty when the scene camera and actions resolve; broken references are retained for repair. Malformed/unknown-version Shot metadata is reported as an error, never replaced. scene_settings returns one item, ID scene-settings, with authored environment/background/tone/bloom/AA and read-only screen-space effects. textures lists existing texture IDs, basenames, dimensions and supported uses without URIs or pixels."
     );
     schema
 }
@@ -496,13 +568,14 @@ pub fn capabilities() -> CapabilityCatalog {
     CapabilityCatalog {
         api_version: AUTHORING_API_VERSION,
         description: "CPU-only, typed scene editing proposals. Query stable IDs, prepare a complete candidate, then let the editor validate its current revision and install it as one Undo transaction.".into(),
-        limits: BTreeMap::from([("operations_per_request".into(),MAX_OPERATIONS),("query_page_items".into(),usize::from(MAX_QUERY_LIMIT))]),
+        limits: BTreeMap::from([("operations_per_request".into(),MAX_OPERATIONS),("query_page_items".into(),usize::from(MAX_QUERY_LIMIT)),("shots_per_scene".into(),crate::previs::document::MAX_SHOTS),("actions_per_shot".into(),crate::animation::inspection::MAX_INSPECTION_ACTIONS)]),
         conventions: vec![
             "Transforms are local TRS; quaternions are unit XYZW; distances use scene units; angles use radians; animation time uses seconds; colors use linear values.".into(),
             "References use stable document IDs or unique aliases from earlier create operations in the same request; display names are never identifiers.".into(),
             "Names and labels are bounded by UTF-8 byte length; schema structural checks are followed by authoritative scene and semantic validation.".into(),
             "A prepared proposal does not mutate the active scene or save files. Runtime loading, project/scene identity, pending draft checks and final revision checks belong to the application.".into(),
             "Query scene_settings before appearance edits and textures before assigning maps. Background edits synchronize rendered uniforms; basic appearance edits retain advanced fields. Exposure is a multiplier, not EV.".into(),
+            "Shots reference existing scene cameras and exact animation player/action keys. They sample clip absolute time frame/fps with inclusive start and exclusive end. Proxy and Shot edits share the existing one-Undo transaction and never save files.".into(),
         ],
         limitations: vec![
             "No file access, source-code execution, import, GPU-light authoring, arbitrary JSON replacement or reparenting of existing objects. Deletion retains shared assets and rejects dangling references.".into(),
@@ -512,6 +585,7 @@ pub fn capabilities() -> CapabilityCatalog {
             "Scene camera AA is authored scene data; editor camera overrides and renderer/device preferences are separate. Tools allow only guaranteed MSAA counts 1/4. High Fidelity is required for post-processing/FXAA/TAA; MSAA above one sample prevents SSGI/SSR for that view.".into(),
             "TRS key tools reject shared clips, ambiguous tracks and CubicSpline; Morph and skeletal track authoring are not exposed.".into(),
             "Behavior metadata validates configuration; project-specific behavior execution still requires the compiled project preview host.".into(),
+            "Shot authoring is static previs metadata: no SceneLogic/Behaviors/simulation, photographic planning semantics, file access, preview rendering or export tools. Deleting a referenced camera retains its Shot with a diagnostic. Query shots to repair or remove stale references; unknown metadata versions cannot be overwritten.".into(),
         ],
         edit_request_schema: edit_request_schema(), query_request_schema: query_request_schema(),
     }

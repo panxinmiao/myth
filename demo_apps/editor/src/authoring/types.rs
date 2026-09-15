@@ -107,9 +107,59 @@ pub enum TrsKeyValue {
     Scale { value: [f32; 3] },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyType {
+    Person,
+    Door,
+    Desk,
+    Chair,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShotActionReference {
+    pub player: EntityRef,
+    /// Exact action key within this player; never a clip display name.
+    pub action: String,
+}
+
+/// Complete Shot metadata replacement. Camera lenses and animation curves
+/// remain scene data; frame times sample each selected clip at frame / fps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShotParameters {
+    pub name: String,
+    pub camera: EntityRef,
+    pub actions: Vec<ShotActionReference>,
+    pub start_frame: u32,
+    pub end_frame: u32,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditOperation {
+    /// One named root plus editable primitive parts; aliases bind the root.
+    CreateProxy {
+        alias: String,
+        kind: ProxyType,
+        name: String,
+        position: [f32; 3],
+    },
+    CreateShot {
+        alias: String,
+        parameters: ShotParameters,
+    },
+    UpdateShot {
+        shot: EntityRef,
+        parameters: ShotParameters,
+    },
+    DeleteShot {
+        shot: EntityRef,
+    },
     CreateNode {
         alias: String,
         kind: NodeKind,
@@ -269,6 +319,7 @@ pub struct PreparedEdit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryKind {
+    Shots,
     Nodes,
     Assets,
     Textures,
@@ -309,6 +360,11 @@ pub struct QueryPage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QueryItem {
+    Shot {
+        shot: crate::previs::document::Shot,
+        /// Empty when current camera/action references can be sampled.
+        reference_diagnostics: Vec<String>,
+    },
     Node {
         id: String,
         name: Option<String>,
@@ -359,6 +415,7 @@ impl QueryItem {
     #[must_use]
     pub fn id(&self) -> &str {
         match self {
+            Self::Shot { shot, .. } => &shot.id,
             Self::Node { id, .. }
             | Self::Asset { id, .. }
             | Self::Texture { id, .. }

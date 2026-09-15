@@ -7,12 +7,13 @@ use myth_scene_io::{
 
 use crate::animation::authoring as animation;
 use crate::assets::materials::editor as materials;
+use crate::previs::{document as previs, proxies};
 use crate::scene::session::{AddKind, EditorSession};
 
 use super::types::{
     CameraProjection, EditOperation, EditRequest, EditSummary, EntityRef, LightParameters,
-    MAX_OPERATIONS, NodeKind, OwnerRef, PreparedEdit, StandardMaterialParameters, TrsChannel,
-    TrsKeyValue,
+    MAX_OPERATIONS, NodeKind, OwnerRef, PreparedEdit, ProxyType, ShotParameters,
+    StandardMaterialParameters, TrsChannel, TrsKeyValue,
 };
 use super::visual_settings;
 
@@ -99,6 +100,7 @@ pub fn prepare_builtin(session: &EditorSession, request: EditRequest) -> Result<
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntityKind {
     Node,
+    Shot,
     Material,
     Behavior,
     Clip,
@@ -170,6 +172,38 @@ fn summary(operation: &str, targets: Vec<String>, description: impl Into<String>
     }
 }
 
+fn resolve_shot_parameters(
+    document: &SceneDocument,
+    aliases: &Aliases,
+    id: String,
+    parameters: ShotParameters,
+) -> Result<previs::Shot> {
+    let camera = node_id(document, &parameters.camera, aliases)?;
+    let actions = parameters
+        .actions
+        .into_iter()
+        .map(|selection| {
+            Ok(crate::animation::inspection::ActionSelection {
+                player: node_id(document, &selection.player, aliases)?,
+                action: selection.action,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let shot = previs::Shot {
+        id,
+        name: parameters.name,
+        camera,
+        actions,
+        start_frame: parameters.start_frame,
+        end_frame: parameters.end_frame,
+        fps: parameters.fps,
+        width: parameters.width,
+        height: parameters.height,
+    };
+    previs::validate_references(document, &shot).map_err(invalid)?;
+    Ok(shot)
+}
+
 fn apply_operation(
     document: &mut SceneDocument,
     aliases: &mut Aliases,
@@ -178,6 +212,94 @@ fn apply_operation(
     catalog: &BehaviorCatalog,
 ) -> Result<EditSummary> {
     match operation {
+        EditOperation::CreateProxy {
+            alias,
+            kind,
+            name,
+            position,
+        } => {
+            check_alias(aliases, &alias)?;
+            valid_text(&name, "proxy name", 256)?;
+            let kind = match kind {
+                ProxyType::Person => proxies::ProxyKind::Person,
+                ProxyType::Door => proxies::ProxyKind::Door,
+                ProxyType::Desk => proxies::ProxyKind::Desk,
+                ProxyType::Chair => proxies::ProxyKind::Chair,
+            };
+            let (mut candidate, id) = proxies::add_proxy(document, kind, position)?;
+            node_mut(&mut candidate, &id)?.name = Some(name.clone());
+            *document = candidate;
+            aliases.insert(alias, (EntityKind::Node, id.clone()));
+            Ok(summary(
+                "create_proxy",
+                vec![id],
+                format!(
+                    "Create {} '{name}' as editable primitive parts",
+                    kind.label()
+                ),
+            ))
+        }
+        EditOperation::CreateShot { alias, parameters } => {
+            check_alias(aliases, &alias)?;
+            let mut metadata = previs::read(document).map_err(invalid)?;
+            let original = previs::read(&session.document).map_err(invalid)?;
+            let id = loop {
+                let id = format!("authoring-shot-{}", uuid::Uuid::new_v4());
+                if !metadata
+                    .shots
+                    .iter()
+                    .chain(&original.shots)
+                    .any(|shot| shot.id == id)
+                    && !aliases.values().any(|(_, existing)| existing == &id)
+                {
+                    break id;
+                }
+            };
+            let shot = resolve_shot_parameters(document, aliases, id.clone(), parameters)?;
+            let name = shot.name.clone();
+            metadata.shots.push(shot);
+            *document = previs::write(document, &metadata).map_err(invalid)?;
+            aliases.insert(alias, (EntityKind::Shot, id.clone()));
+            Ok(summary(
+                "create_shot",
+                vec![id],
+                format!(
+                    "Create Shot '{name}' with camera/action references and fixed output timing"
+                ),
+            ))
+        }
+        EditOperation::UpdateShot { shot, parameters } => {
+            let id = resolve(&shot, aliases, EntityKind::Shot)?;
+            let mut metadata = previs::read(document).map_err(invalid)?;
+            let existing = metadata
+                .shots
+                .iter_mut()
+                .find(|shot| shot.id == id)
+                .ok_or_else(|| invalid(format!("Shot '{id}' does not exist")))?;
+            *existing = resolve_shot_parameters(document, aliases, id.clone(), parameters)?;
+            *document = previs::write(document, &metadata).map_err(invalid)?;
+            Ok(summary(
+                "update_shot",
+                vec![id],
+                "Replace Shot metadata; retain its identity and scene-owned camera/animation data",
+            ))
+        }
+        EditOperation::DeleteShot { shot } => {
+            let id = resolve(&shot, aliases, EntityKind::Shot)?;
+            let mut metadata = previs::read(document).map_err(invalid)?;
+            let index = metadata
+                .shots
+                .iter()
+                .position(|shot| shot.id == id)
+                .ok_or_else(|| invalid(format!("Shot '{id}' does not exist")))?;
+            metadata.shots.remove(index);
+            *document = previs::write(document, &metadata).map_err(invalid)?;
+            Ok(summary(
+                "delete_shot",
+                vec![id],
+                "Delete Shot metadata; retain scene cameras, animation and proxy assets",
+            ))
+        }
         EditOperation::CreateNode {
             alias,
             kind,

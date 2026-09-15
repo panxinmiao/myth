@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use crate::previs::document as previs;
 use myth_scene_io::{AssetDocument, Result, SceneDocument};
 
 use super::operations::invalid;
@@ -26,7 +27,19 @@ pub fn query(document: &SceneDocument, request: &QueryRequest) -> Result<QueryPa
     }
     let ids: BTreeSet<_> = request.ids.iter().map(String::as_str).collect();
     let search = request.search.as_deref().unwrap_or_default().to_lowercase();
+    let shots = if request.kind == QueryKind::Shots {
+        Some(previs::read(document).map_err(invalid)?)
+    } else {
+        None
+    };
     let mut candidates: Vec<(&str, &str)> = match request.kind {
+        QueryKind::Shots => shots
+            .as_ref()
+            .expect("Shot query was decoded")
+            .shots
+            .iter()
+            .map(|shot| (shot.id.as_str(), shot.name.as_str()))
+            .collect(),
         QueryKind::Nodes => document
             .nodes
             .iter()
@@ -88,7 +101,7 @@ pub fn query(document: &SceneDocument, request: &QueryRequest) -> Result<QueryPa
         has_more.then(|| candidates.last().expect("positive page limit").0.to_owned());
     let items = candidates
         .into_iter()
-        .map(|(id, _)| summarize(document, request.kind, id))
+        .map(|(id, _)| summarize(document, request.kind, id, shots.as_ref()))
         .collect();
     Ok(QueryPage {
         kind: request.kind,
@@ -102,8 +115,28 @@ fn invalid_id(id: &str) -> bool {
     id.trim().is_empty() || id.len() > 1024 || id.chars().any(char::is_control)
 }
 
-fn summarize(document: &SceneDocument, kind: QueryKind, id: &str) -> QueryItem {
+fn summarize(
+    document: &SceneDocument,
+    kind: QueryKind,
+    id: &str,
+    shots: Option<&previs::PrevisDocument>,
+) -> QueryItem {
     match kind {
+        QueryKind::Shots => {
+            let shot = shots
+                .expect("Shot query was decoded")
+                .shots
+                .iter()
+                .find(|shot| shot.id == id)
+                .expect("queried Shot exists");
+            QueryItem::Shot {
+                shot: shot.clone(),
+                reference_diagnostics: previs::validate_references(document, shot)
+                    .err()
+                    .into_iter()
+                    .collect(),
+            }
+        }
         QueryKind::Nodes => {
             let node = document
                 .nodes

@@ -414,7 +414,7 @@ fn wire_contract_rejects_unknown_fields_and_bounded_work() {
             )
         })
         .collect();
-    assert_eq!(advertised.len(), 22);
+    assert_eq!(advertised.len(), 26);
     assert!(advertised.contains_key("camera_look_at"));
     assert_eq!(
         catalog.query_request_schema["properties"]["limit"]["maximum"],

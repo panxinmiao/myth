@@ -27,6 +27,8 @@ pub use visual_settings::{
 };
 
 #[cfg(test)]
+mod previs_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod visual_settings_tests;
