@@ -41,10 +41,35 @@ pub fn prepare(
     let mut document = session.document.clone();
     let mut aliases = BTreeMap::new();
     let mut summary = Vec::new();
+    let mut created_trs_targets = BTreeSet::new();
     for (index, operation) in request.operations.into_iter().enumerate() {
+        let trs_target = match &operation {
+            EditOperation::CreateTrsClip { node, .. } => Some(node.clone()),
+            _ => None,
+        };
         let result = apply_operation(&mut document, &mut aliases, operation, session, catalog)
             .map_err(|error| invalid(format!("operation {index}: {error}")))?;
+        if let Some(target) = trs_target {
+            created_trs_targets.insert(node_id(&document, &target, &aliases)?);
+        }
         summary.push(result);
+    }
+    // A newly created clip initially captures its first key as the rest pose.
+    // Later operations may leave a different authored pose. The generic session
+    // normalizer only synchronizes previously existing rest entries; finalize
+    // the rest entries introduced by explicit TRS creation here. Existing
+    // imported rest data and every recorded key remain unchanged.
+    for node in &document.nodes {
+        if created_trs_targets.contains(&node.id)
+            && !session
+                .document
+                .animation
+                .rest_transforms
+                .contains_key(&node.id)
+            && let Some(rest) = document.animation.rest_transforms.get_mut(&node.id)
+        {
+            rest.clone_from(&node.transform);
+        }
     }
     crate::behavior::editor::validate_logic_edit_with_catalog(&document, catalog)?;
     // Reuse the session's rest-pose normalization and source invariants. Only a

@@ -643,7 +643,7 @@ fn behavior_params_keep_arbitrary_recursive_json_and_optional_defaults() {
 }
 
 #[test]
-fn recording_look_at_captures_rotation_and_keeps_original_rest_pose() {
+fn recording_look_at_keeps_initial_keys_and_saves_the_final_authored_rest_pose() {
     let session = session();
     let prepared = proposal(
         &session,
@@ -657,17 +657,41 @@ fn recording_look_at_captures_rotation_and_keeps_original_rest_pose() {
         ]),
     );
     let camera = &prepared.created_ids["camera"];
+    let authored = &prepared
+        .document
+        .nodes
+        .iter()
+        .find(|node| &node.id == camera)
+        .unwrap()
+        .transform;
     assert_eq!(
-        prepared.document.animation.rest_transforms[camera],
+        &prepared.document.animation.rest_transforms[camera],
+        authored
+    );
+    assert_eq!(
+        authored.translation.map(f32::to_bits),
+        [3.0, 0.0, 6.0].map(f32::to_bits)
+    );
+    let clip = &prepared.document.animation.clips[&prepared.created_ids["shot"]];
+    let myth_scene_io::AnimationValues::Vector3(positions) = &clip.tracks[0].values else {
+        panic!("translation keys");
+    };
+    let myth_scene_io::AnimationValues::Quaternion(rotations) = &clip.tracks[1].values else {
+        panic!("quaternion keys");
+    };
+    assert_eq!(positions.len(), 2);
+    assert_eq!(rotations.len(), 2);
+    assert_eq!(
+        TransformDocument {
+            translation: positions[0],
+            rotation: rotations[0],
+            ..Default::default()
+        },
         TransformDocument {
             translation: [0.0, 0.0, 6.0],
             ..Default::default()
         }
     );
-    let clip = &prepared.document.animation.clips[&prepared.created_ids["shot"]];
-    let myth_scene_io::AnimationValues::Quaternion(rotations) = &clip.tracks[1].values else {
-        panic!("quaternion keys");
-    };
     let forward = glam::Quat::from_array(rotations[1]) * -glam::Vec3::Z;
     assert!(forward.abs_diff_eq(glam::Vec3::new(-3.0, 0.0, -6.0).normalize(), 1e-5));
 }
@@ -861,4 +885,103 @@ fn deletion_does_not_rebind_old_ids_or_aliases_to_new_nodes() {
         ]),
     );
     assert!(prepare_builtin(&session, bad).is_err());
+}
+
+#[test]
+fn first_trs_clip_keeps_final_authored_pose_separate_from_recorded_keys() {
+    for existing_node in [false, true] {
+        let mut source = session();
+        let mut operations = Vec::new();
+        let target = if existing_node {
+            let mut node = myth_scene_io::NodeDocument::new("static-object");
+            node.transform.translation = [1.0, 2.0, 3.0];
+            source.document.nodes.push(node);
+            source.document.roots.push("static-object".into());
+            id("static-object")
+        } else {
+            operations.push(create("object", "box"));
+            alias("object")
+        };
+        let initial = TransformDocument {
+            translation: [1.0, 2.0, 3.0],
+            ..Default::default()
+        };
+        let recorded = TransformDocument {
+            translation: [4.0, 5.0, 6.0],
+            ..Default::default()
+        };
+        let authored = TransformDocument {
+            translation: [8.0, 9.0, 10.0],
+            scale: [0.5; 3],
+            ..Default::default()
+        };
+        operations.extend([
+            json!({"op":"set_transform","node":target,"local":initial}),
+            json!({"op":"create_trs_clip","alias":"motion","node":target,
+                "name":"Object motion","channels":["translation","scale"]}),
+            json!({"op":"set_transform","node":target,"local":recorded}),
+            json!({"op":"record_trs_key","clip":alias("motion"),"node":target,
+                "time":2,"channels":["translation","scale"]}),
+            json!({"op":"set_transform","node":target,"local":authored}),
+        ]);
+        let original = source.document.clone();
+        let prepared = proposal(&source, Value::Array(operations));
+        let node = &prepared.document.nodes[0];
+        assert_eq!(node.transform, authored);
+        assert_eq!(
+            prepared.document.animation.rest_transforms[&node.id],
+            authored
+        );
+        let clip = &prepared.document.animation.clips[&prepared.created_ids["motion"]];
+        assert_eq!(clip.tracks[0].times, [0.0, 2.0]);
+        assert_eq!(
+            clip.tracks[0].values,
+            myth_scene_io::AnimationValues::Vector3(vec![
+                initial.translation,
+                recorded.translation
+            ])
+        );
+        assert_eq!(
+            clip.tracks[1].values,
+            myth_scene_io::AnimationValues::Vector3(vec![initial.scale, recorded.scale])
+        );
+        assert_eq!(source.document, original);
+        assert!(!source.can_undo());
+    }
+}
+
+#[test]
+fn adding_a_trs_clip_preserves_an_existing_distinct_imported_rest_pose() {
+    let mut source = session();
+    let mut node = myth_scene_io::NodeDocument::new("imported-joint");
+    node.transform.translation = [7.0, 8.0, 9.0];
+    let authored = node.transform.clone();
+    let imported_rest = TransformDocument {
+        translation: [-1.0, 0.0, 0.0],
+        ..Default::default()
+    };
+    source.document.nodes.push(node);
+    source.document.roots.push("imported-joint".into());
+    source
+        .document
+        .animation
+        .rest_transforms
+        .insert("imported-joint".into(), imported_rest.clone());
+    let original = source.document.clone();
+    let prepared = proposal(
+        &source,
+        json!([{"op":"create_trs_clip","alias":"motion","node":id("imported-joint"),
+            "name":"Additional clip","channels":["translation"]}]),
+    );
+    assert_eq!(prepared.document.nodes[0].transform, authored);
+    assert_eq!(
+        prepared.document.animation.rest_transforms["imported-joint"],
+        imported_rest
+    );
+    assert_eq!(
+        prepared.document.animation.clips[&prepared.created_ids["motion"]].tracks[0].values,
+        myth_scene_io::AnimationValues::Vector3(vec![authored.translation])
+    );
+    assert_eq!(source.document, original);
+    assert!(!source.can_undo());
 }
