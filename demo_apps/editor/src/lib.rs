@@ -3,6 +3,7 @@
 pub mod animation;
 pub mod app;
 pub mod assets;
+pub mod authoring;
 pub mod behavior;
 pub mod demo_support;
 pub mod project;

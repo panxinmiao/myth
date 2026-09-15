@@ -1,0 +1,787 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use myth_scene_io::{
+    AssetDocument, BehaviorAssetReference, BehaviorCatalog, BehaviorOwner, MaterialDocument,
+    NodeDocument, Result, SceneDocument, SceneIoError,
+};
+
+use crate::animation::authoring as animation;
+use crate::assets::materials::editor as materials;
+use crate::scene::session::{AddKind, EditorSession};
+
+use super::types::{
+    CameraProjection, EditOperation, EditRequest, EditSummary, EntityRef, LightParameters,
+    MAX_OPERATIONS, NodeKind, OwnerRef, PreparedEdit, StandardMaterialParameters, TrsChannel,
+    TrsKeyValue,
+};
+
+pub(super) fn invalid(message: impl std::fmt::Display) -> SceneIoError {
+    SceneIoError::Invalid(format!("Authoring: {message}"))
+}
+
+/// Prepare against an exact in-process document revision and the current
+/// project's catalog. This does not execute a catalog's native implementation.
+pub fn prepare(
+    session: &EditorSession,
+    request: EditRequest,
+    catalog: &BehaviorCatalog,
+) -> Result<PreparedEdit> {
+    if request.base_revision != session.revision() {
+        return Err(invalid(
+            "document revision changed; query the current scene and prepare again",
+        ));
+    }
+    valid_text(&request.label, "label", 128)?;
+    if request.operations.is_empty() || request.operations.len() > MAX_OPERATIONS {
+        return Err(invalid(format!("provide 1..={MAX_OPERATIONS} operations")));
+    }
+    catalog.validate()?;
+    session.document.validate()?;
+    let mut document = session.document.clone();
+    let mut aliases = BTreeMap::new();
+    let mut summary = Vec::new();
+    for (index, operation) in request.operations.into_iter().enumerate() {
+        let result = apply_operation(&mut document, &mut aliases, operation, session, catalog)
+            .map_err(|error| invalid(format!("operation {index}: {error}")))?;
+        summary.push(result);
+    }
+    crate::behavior::editor::validate_logic_edit_with_catalog(&document, catalog)?;
+    // Reuse the session's rest-pose normalization and source invariants. Only a
+    // clone receives this command; the host performs the actual final commit.
+    let mut normalized = session.clone();
+    normalized.apply_document(&request.label, document)?;
+    Ok(PreparedEdit {
+        base_revision: request.base_revision,
+        label: request.label,
+        document: normalized.document,
+        summary,
+        created_ids: aliases
+            .into_iter()
+            .map(|(alias, (_, id))| (alias, id))
+            .collect(),
+    })
+}
+
+pub fn prepare_builtin(session: &EditorSession, request: EditRequest) -> Result<PreparedEdit> {
+    prepare(
+        session,
+        request,
+        &crate::scene::workflow::builtin_behavior_catalog(),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntityKind {
+    Node,
+    Material,
+    Behavior,
+    Clip,
+}
+type Aliases = BTreeMap<String, (EntityKind, String)>;
+
+fn valid_text(value: &str, label: &str, limit: usize) -> Result<()> {
+    if value.trim().is_empty() || value.len() > limit || value.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "{label} must have 1..={limit} bytes without control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn check_alias(aliases: &Aliases, alias: &str) -> Result<()> {
+    valid_text(alias, "alias", 128)?;
+    if !alias
+        .bytes()
+        .all(|value| value.is_ascii_alphanumeric() || matches!(value, b'_' | b'-'))
+    {
+        return Err(invalid(
+            "aliases may contain only ASCII letters, digits, '-' and '_'",
+        ));
+    }
+    if aliases.contains_key(alias) {
+        return Err(invalid(format!("duplicate alias '{alias}'")));
+    }
+    Ok(())
+}
+
+fn resolve(reference: &EntityRef, aliases: &Aliases, kind: EntityKind) -> Result<String> {
+    match reference {
+        EntityRef::Id { id } => {
+            valid_text(id, "id", 1024)?;
+            Ok(id.clone())
+        }
+        EntityRef::Alias { alias } => match aliases.get(alias) {
+            Some((actual, id)) if *actual == kind => Ok(id.clone()),
+            Some(_) => Err(invalid(format!(
+                "alias '{alias}' has the wrong object type"
+            ))),
+            None => Err(invalid(format!("alias '{alias}' has not been created yet"))),
+        },
+    }
+}
+
+fn node_mut<'a>(document: &'a mut SceneDocument, id: &str) -> Result<&'a mut NodeDocument> {
+    document
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == id)
+        .ok_or_else(|| invalid(format!("node '{id}' does not exist")))
+}
+
+fn node_id(document: &SceneDocument, reference: &EntityRef, aliases: &Aliases) -> Result<String> {
+    let id = resolve(reference, aliases, EntityKind::Node)?;
+    if !document.nodes.iter().any(|node| node.id == id) {
+        return Err(invalid(format!("node '{id}' does not exist")));
+    }
+    Ok(id)
+}
+
+fn summary(operation: &str, targets: Vec<String>, description: impl Into<String>) -> EditSummary {
+    EditSummary {
+        operation: operation.into(),
+        targets,
+        description: description.into(),
+    }
+}
+
+fn apply_operation(
+    document: &mut SceneDocument,
+    aliases: &mut Aliases,
+    operation: EditOperation,
+    session: &EditorSession,
+    catalog: &BehaviorCatalog,
+) -> Result<EditSummary> {
+    match operation {
+        EditOperation::CreateNode {
+            alias,
+            kind,
+            name,
+            parent,
+        } => {
+            check_alias(aliases, &alias)?;
+            valid_text(&name, "node name", 256)?;
+            let parent = parent
+                .as_ref()
+                .map(|value| node_id(document, value, aliases))
+                .transpose()?;
+            let mut isolated =
+                EditorSession::from_document(document.clone(), session.asset_base.clone(), None)?;
+            let temporary_id = isolated.add(kind.into())?;
+            *document = isolated.document;
+            // The constructor's short allocator starts at one in this isolated
+            // session. Give the new object a durable identity before publishing
+            // aliases, so delete/create never reuses a removed node's ID.
+            let id = loop {
+                let id = format!("authoring-node-{}", uuid::Uuid::new_v4());
+                if !document.nodes.iter().any(|node| node.id == id)
+                    && !session.document.nodes.iter().any(|node| node.id == id)
+                    && !aliases.values().any(|(_, existing)| existing == &id)
+                {
+                    break id;
+                }
+            };
+            node_mut(document, &temporary_id)?.id.clone_from(&id);
+            for root in &mut document.roots {
+                if root == &temporary_id {
+                    root.clone_from(&id);
+                }
+            }
+            if document.active_camera.as_ref() == Some(&temporary_id) {
+                document.active_camera = Some(id.clone());
+            }
+            node_mut(document, &id)?.name = Some(name.clone());
+            if let Some(parent) = parent {
+                document.roots.retain(|root| root != &id);
+                node_mut(document, &parent)?.children.push(id.clone());
+            }
+            aliases.insert(alias, (EntityKind::Node, id.clone()));
+            Ok(summary(
+                "create_node",
+                vec![id],
+                format!("Create {kind:?} '{name}'"),
+            ))
+        }
+        EditOperation::SetTransform { node, local } => {
+            let id = node_id(document, &node, aliases)?;
+            local.validate()?;
+            node_mut(document, &id)?.transform = local;
+            Ok(summary(
+                "set_transform",
+                vec![id],
+                "Set local translation, XYZW rotation and scale",
+            ))
+        }
+        EditOperation::RenameNode { node, name } => {
+            valid_text(&name, "node name", 256)?;
+            let id = node_id(document, &node, aliases)?;
+            node_mut(document, &id)?.name = Some(name.clone());
+            Ok(summary(
+                "rename_node",
+                vec![id],
+                format!("Rename node to '{name}'"),
+            ))
+        }
+        EditOperation::DeleteNode { node } => {
+            let id = node_id(document, &node, aliases)?;
+            let mut isolated =
+                EditorSession::from_document(document.clone(), session.asset_base.clone(), None)?;
+            isolated.selected = Some(id.clone());
+            isolated.delete_selected()?;
+            let removed: Vec<_> = document
+                .nodes
+                .iter()
+                .filter(|node| {
+                    !isolated
+                        .document
+                        .nodes
+                        .iter()
+                        .any(|remaining| remaining.id == node.id)
+                })
+                .map(|node| node.id.clone())
+                .collect();
+            let count = removed.len();
+            *document = isolated.document;
+            Ok(summary(
+                "delete_node",
+                removed,
+                format!("Delete subtree '{id}' ({count} nodes); retain shared assets"),
+            ))
+        }
+        EditOperation::CreateMaterial {
+            alias,
+            name,
+            parameters,
+        } => {
+            check_alias(aliases, &alias)?;
+            valid_text(&name, "material name", 256)?;
+            let (created, id) = materials::create_material(document, parameters.kind(), None)?;
+            *document = materials::rename_material(&created, &id, &name)?;
+            set_material(document, &id, &parameters)?;
+            aliases.insert(alias, (EntityKind::Material, id.clone()));
+            Ok(summary(
+                "create_material",
+                vec![id],
+                format!("Create standard material '{name}'"),
+            ))
+        }
+        EditOperation::SetMaterial {
+            material,
+            parameters,
+        } => {
+            let id = resolve(&material, aliases, EntityKind::Material)?;
+            let users = crate::assets::materials::library::material_usage(document, &id).total();
+            set_material(document, &id, &parameters)?;
+            Ok(summary(
+                "set_material",
+                vec![id],
+                format!("Edit shared material; {users} scene references use this asset"),
+            ))
+        }
+        EditOperation::AssignMaterial { node, material } => {
+            let node = node_id(document, &node, aliases)?;
+            let material = resolve(&material, aliases, EntityKind::Material)?;
+            *document = materials::assign_material(document, &node, &material)?;
+            Ok(summary(
+                "assign_material",
+                vec![node, material],
+                "Bind a material asset to one mesh",
+            ))
+        }
+        EditOperation::MakeMaterialUnique { node, alias } => {
+            check_alias(aliases, &alias)?;
+            let node = node_id(document, &node, aliases)?;
+            let (candidate, material) = materials::make_unique(document, &node)?;
+            *document = candidate;
+            aliases.insert(alias, (EntityKind::Material, material.clone()));
+            Ok(summary(
+                "make_material_unique",
+                vec![node, material],
+                "Copy complete material for one mesh; retain textures, source and advanced parameters",
+            ))
+        }
+        EditOperation::SetLight { node, parameters } => {
+            let id = node_id(document, &node, aliases)?;
+            validate_light(&parameters)?;
+            let light = node_mut(document, &id)?
+                .light
+                .as_mut()
+                .ok_or_else(|| invalid("node has no light"))?;
+            if std::mem::discriminant(&light.kind) != std::mem::discriminant(&parameters.kind) {
+                return Err(invalid(
+                    "changing the light kind is unsupported; create the required light kind",
+                ));
+            }
+            light.color = parameters.color;
+            light.intensity = parameters.intensity;
+            light.kind = parameters.kind;
+            light.cast_shadows = parameters.cast_shadows;
+            light.validate()?;
+            Ok(summary(
+                "set_light",
+                vec![id],
+                "Set light parameters; retain flags and advanced shadow settings",
+            ))
+        }
+        EditOperation::SetCamera { node, parameters } => {
+            let id = node_id(document, &node, aliases)?;
+            let camera = node_mut(document, &id)?
+                .camera
+                .as_mut()
+                .ok_or_else(|| invalid("node has no camera"))?;
+            camera.projection = match parameters.projection {
+                CameraProjection::Perspective => myth_scene_io::ProjectionDocument::Perspective,
+                CameraProjection::Orthographic => myth_scene_io::ProjectionDocument::Orthographic,
+            };
+            camera.fov_radians = parameters.fov_radians;
+            camera.aspect = parameters.aspect;
+            camera.near = parameters.near;
+            camera.far = parameters.far;
+            camera.ortho_size = parameters.ortho_size;
+            camera.validate()?;
+            Ok(summary(
+                "set_camera",
+                vec![id],
+                "Set lens parameters; retain anti-aliasing and debug settings",
+            ))
+        }
+        EditOperation::SetActiveCamera { node } => {
+            let id = node_id(document, &node, aliases)?;
+            if node_mut(document, &id)?.camera.is_none() {
+                return Err(invalid("node has no camera"));
+            }
+            document.active_camera = Some(id.clone());
+            Ok(summary(
+                "set_active_camera",
+                vec![id],
+                "Set the scene's active camera",
+            ))
+        }
+        EditOperation::CameraLookAt {
+            node,
+            target_world,
+            up_world,
+        } => {
+            let id = node_id(document, &node, aliases)?;
+            camera_look_at(document, &id, target_world, up_world)?;
+            Ok(summary(
+                "camera_look_at",
+                vec![id],
+                "Aim camera -Z at the world-space target",
+            ))
+        }
+        EditOperation::AttachBehavior {
+            alias,
+            type_id,
+            version,
+            owner,
+            params,
+            node_refs,
+            asset_refs,
+            enabled,
+            phase,
+        } => {
+            check_alias(aliases, &alias)?;
+            let descriptor = catalog.types.iter().find(|item| item.type_id == type_id && item.version == version)
+                .ok_or_else(|| invalid(format!("behavior '{type_id}' version {version} is not in the current creation catalog")))?;
+            let owner = match owner {
+                OwnerRef::Scene => BehaviorOwner::Scene,
+                OwnerRef::Node { node } => BehaviorOwner::Node(node_id(document, &node, aliases)?),
+            };
+            let mut behavior = descriptor.create_document(owner)?;
+            if let Some(params) = params {
+                behavior.params = params;
+            }
+            behavior.enabled = enabled;
+            if let Some(phase) = phase {
+                behavior.phase = phase;
+            }
+            for (name, reference) in node_refs {
+                if !descriptor.node_refs.iter().any(|field| field.name == name) {
+                    return Err(invalid(format!(
+                        "undeclared behavior node reference '{name}'"
+                    )));
+                }
+                behavior
+                    .node_refs
+                    .insert(name, node_id(document, &reference, aliases)?);
+            }
+            for (name, reference) in asset_refs {
+                let field = descriptor
+                    .asset_refs
+                    .iter()
+                    .find(|field| field.name == name)
+                    .ok_or_else(|| {
+                        invalid(format!("undeclared behavior asset reference '{name}'"))
+                    })?;
+                let id = match &reference {
+                    EntityRef::Id { id } => id.clone(),
+                    EntityRef::Alias { .. } => resolve(&reference, aliases, EntityKind::Material)?,
+                };
+                if !document.assets.contains_key(&id) {
+                    return Err(invalid(format!("asset '{id}' does not exist")));
+                }
+                behavior.asset_refs.insert(
+                    name,
+                    BehaviorAssetReference {
+                        asset: id,
+                        kind: field.kind,
+                    },
+                );
+            }
+            descriptor.validate_document(&behavior)?;
+            let id = behavior.id.clone();
+            document.behaviors.push(behavior);
+            aliases.insert(alias, (EntityKind::Behavior, id.clone()));
+            Ok(summary(
+                "attach_behavior",
+                vec![id],
+                format!("Attach registered behavior '{type_id}' v{version}"),
+            ))
+        }
+        EditOperation::CreateTrsClip {
+            alias,
+            node,
+            name,
+            channels,
+        } => {
+            check_alias(aliases, &alias)?;
+            valid_text(&name, "animation name", 256)?;
+            if channels.is_empty() || channels.len() > 3 {
+                return Err(invalid("choose 1..=3 distinct TRS channels"));
+            }
+            let node = node_id(document, &node, aliases)?;
+            let mut selected = animation::TrsChannels::default();
+            for channel in channels {
+                let present = match channel {
+                    TrsChannel::Translation => &mut selected.translation,
+                    TrsChannel::Rotation => &mut selected.rotation,
+                    TrsChannel::Scale => &mut selected.scale,
+                };
+                if *present {
+                    return Err(invalid("duplicate TRS channel"));
+                }
+                *present = true;
+            }
+            let created = animation::create_transform_clip(document, &node, selected)?;
+            let id = created
+                .animation
+                .clips
+                .keys()
+                .find(|id| !document.animation.clips.contains_key(*id))
+                .ok_or_else(|| invalid("clip creation produced no new identity"))?
+                .clone();
+            *document = animation::rename_clip(&created, &id, &name)?;
+            aliases.insert(alias, (EntityKind::Clip, id.clone()));
+            Ok(summary(
+                "create_trs_clip",
+                vec![node, id],
+                format!("Create animation clip '{name}' with initial local pose"),
+            ))
+        }
+        EditOperation::UpsertTrsKey { clip, time, key } => {
+            let id = resolve(&clip, aliases, EntityKind::Clip)?;
+            if animation::clip_references(document, &id).len() != 1 {
+                return Err(invalid(
+                    "TRS key editing requires a clip bound to exactly one action; make shared clips unique first",
+                ));
+            }
+            let (property, value) = match key {
+                TrsKeyValue::Translation { value } => (
+                    myth_scene_io::AnimationProperty::Translation,
+                    animation::KeyValue::Vector3(value),
+                ),
+                TrsKeyValue::Rotation { value } => {
+                    myth_scene_io::TransformDocument {
+                        rotation: value,
+                        ..Default::default()
+                    }
+                    .validate()?;
+                    (
+                        myth_scene_io::AnimationProperty::Rotation,
+                        animation::KeyValue::Quaternion(value),
+                    )
+                }
+                TrsKeyValue::Scale { value } => (
+                    myth_scene_io::AnimationProperty::Scale,
+                    animation::KeyValue::Vector3(value),
+                ),
+            };
+            let clip = document
+                .animation
+                .clips
+                .get(&id)
+                .ok_or_else(|| invalid("clip does not exist"))?;
+            let tracks: Vec<_> = clip
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| track.property == property)
+                .map(|(index, _)| index)
+                .collect();
+            if tracks.len() != 1 {
+                return Err(invalid(
+                    "property must identify exactly one track; multi-node and missing tracks are unsupported",
+                ));
+            }
+            *document = animation::upsert_key(document, &id, tracks[0], time, value)?;
+            Ok(summary(
+                "upsert_trs_key",
+                vec![id],
+                format!("Set {property:?} key at {time} seconds"),
+            ))
+        }
+        EditOperation::RecordTrsKey {
+            clip,
+            node,
+            time,
+            channels,
+        } => {
+            let id = resolve(&clip, aliases, EntityKind::Clip)?;
+            let target = node_id(document, &node, aliases)?;
+            let references = animation::clip_references(document, &id);
+            if references.len() != 1 {
+                return Err(invalid(
+                    "recording requires a clip bound to exactly one action",
+                ));
+            }
+            let reference = &references[0];
+            if document.animation.players[&reference.player].actions[&reference.action]
+                .targets
+                .iter()
+                .any(|id| id != &target)
+            {
+                return Err(invalid(
+                    "recording requires a single-node action bound to the requested node",
+                ));
+            }
+            if channels.is_empty() || channels.len() > 3 {
+                return Err(invalid("choose 1..=3 distinct TRS channels"));
+            }
+            let mut selected = animation::TrsChannels::default();
+            for channel in channels {
+                let present = match channel {
+                    TrsChannel::Translation => &mut selected.translation,
+                    TrsChannel::Rotation => &mut selected.rotation,
+                    TrsChannel::Scale => &mut selected.scale,
+                };
+                if *present {
+                    return Err(invalid("duplicate TRS channel"));
+                }
+                *present = true;
+            }
+            let pose = node_mut(document, &target)?.transform.clone();
+            *document = animation::record_transform(
+                document,
+                &reference.player,
+                &reference.action,
+                &target,
+                time,
+                &pose,
+                selected,
+            )?;
+            Ok(summary(
+                "record_trs_key",
+                vec![id, target],
+                format!("Record current local pose at {time} seconds"),
+            ))
+        }
+    }
+}
+
+impl From<NodeKind> for AddKind {
+    fn from(value: NodeKind) -> Self {
+        match value {
+            NodeKind::Empty => Self::Empty,
+            NodeKind::Box => Self::Box,
+            NodeKind::Sphere => Self::Sphere,
+            NodeKind::Plane => Self::Plane,
+            NodeKind::Camera => Self::Camera,
+            NodeKind::DirectionalLight => Self::DirectionalLight,
+            NodeKind::PointLight => Self::PointLight,
+            NodeKind::SpotLight => Self::SpotLight,
+            NodeKind::RectAreaLight => Self::RectAreaLight,
+        }
+    }
+}
+
+impl StandardMaterialParameters {
+    fn kind(&self) -> materials::MaterialKind {
+        match self {
+            Self::Physical { .. } => materials::MaterialKind::Physical,
+            Self::Phong { .. } => materials::MaterialKind::Phong,
+            Self::Unlit { .. } => materials::MaterialKind::Unlit,
+        }
+    }
+}
+
+fn unit(value: f32) -> bool {
+    value.is_finite() && (0.0..=1.0).contains(&value)
+}
+fn nonnegative(value: f32) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+fn set_material(
+    document: &mut SceneDocument,
+    id: &str,
+    parameters: &StandardMaterialParameters,
+) -> Result<()> {
+    let Some(AssetDocument::Material(material)) = document.assets.get_mut(id) else {
+        return Err(invalid("asset is not a material"));
+    };
+    let material = match material {
+        MaterialDocument::Gltf {
+            overrides: Some(value),
+            ..
+        } => value.as_mut(),
+        MaterialDocument::Gltf {
+            overrides: None, ..
+        } => return Err(invalid("glTF material has no loaded authored override")),
+        other => other,
+    };
+    let color = match parameters {
+        StandardMaterialParameters::Physical { color, .. }
+        | StandardMaterialParameters::Phong { color, .. }
+        | StandardMaterialParameters::Unlit { color } => color,
+    };
+    if !color.iter().copied().all(unit) {
+        return Err(invalid(
+            "material color requires finite linear RGBA values in [0, 1]",
+        ));
+    }
+    match (material, parameters) {
+        (
+            MaterialDocument::Physical(material),
+            StandardMaterialParameters::Physical {
+                color,
+                roughness,
+                metalness,
+            },
+        ) => {
+            if !unit(*roughness) || !unit(*metalness) {
+                return Err(invalid("roughness and metalness must be within [0, 1]"));
+            }
+            material.data.parameters.color = *color;
+            material.data.parameters.roughness = *roughness;
+            material.data.parameters.metalness = *metalness;
+        }
+        (
+            MaterialDocument::Phong(material),
+            StandardMaterialParameters::Phong {
+                color,
+                specular,
+                shininess,
+            },
+        ) => {
+            if !specular.iter().copied().all(unit) || !nonnegative(*shininess) {
+                return Err(invalid(
+                    "Phong specular must be within [0, 1] and shininess nonnegative",
+                ));
+            }
+            material.parameters.color = *color;
+            material.parameters.specular = *specular;
+            material.parameters.shininess = *shininess;
+        }
+        (MaterialDocument::Unlit(material), StandardMaterialParameters::Unlit { color }) => {
+            material.parameters.color = *color;
+        }
+        _ => {
+            return Err(invalid(
+                "material type differs or is custom; create and assign a standard material explicitly",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_light(value: &LightParameters) -> Result<()> {
+    use myth_scene_io::LightKindDocument;
+    if !value.color.iter().copied().all(nonnegative) || !nonnegative(value.intensity) {
+        return Err(invalid(
+            "light color and intensity must be finite and nonnegative",
+        ));
+    }
+    let valid = match value.kind {
+        LightKindDocument::Directional => true,
+        LightKindDocument::Point { range } => nonnegative(range) && range > 0.0,
+        LightKindDocument::Spot {
+            range,
+            inner_cone,
+            outer_cone,
+        } => {
+            nonnegative(range)
+                && range > 0.0
+                && nonnegative(inner_cone)
+                && nonnegative(outer_cone)
+                && inner_cone <= outer_cone
+                && outer_cone > 0.0
+                && outer_cone <= std::f32::consts::FRAC_PI_2
+        }
+        LightKindDocument::RectArea {
+            range,
+            width,
+            height,
+        } => [range, width, height]
+            .iter()
+            .all(|value| nonnegative(*value) && *value > 0.0),
+    };
+    if !valid {
+        return Err(invalid(
+            "light distances/sizes must be positive; spot cones require 0 <= inner <= outer <= pi/2",
+        ));
+    }
+    Ok(())
+}
+
+fn camera_look_at(
+    document: &mut SceneDocument,
+    id: &str,
+    target: [f32; 3],
+    up: [f32; 3],
+) -> Result<()> {
+    use glam::{Mat4, Quat, Vec3};
+    let camera = node_mut(document, id)?;
+    if camera.camera.is_none() {
+        return Err(invalid("look-at requires a camera node"));
+    }
+    let mut eye = Vec3::from_array(camera.transform.translation);
+    let mut current = id.to_owned();
+    let mut visited = BTreeSet::new();
+    while let Some(parent) = document
+        .nodes
+        .iter()
+        .find(|node| node.children.contains(&current))
+    {
+        if !visited.insert(parent.id.clone()) {
+            return Err(invalid("camera parent cycle"));
+        }
+        let rotation = Quat::from_array(parent.transform.rotation);
+        let scale = Vec3::from_array(parent.transform.scale);
+        if rotation.dot(Quat::IDENTITY).abs() < 1.0 - 1e-6 || !scale.abs_diff_eq(Vec3::ONE, 1e-6) {
+            return Err(invalid(
+                "look-at does not support rotated or scaled camera parents; use a root camera or translated parent chain",
+            ));
+        }
+        eye += Vec3::from_array(parent.transform.translation);
+        current.clone_from(&parent.id);
+    }
+    let target = Vec3::from_array(target);
+    let up = Vec3::from_array(up);
+    let forward = target - eye;
+    if !target.is_finite()
+        || !up.is_finite()
+        || !eye.is_finite()
+        || forward.length_squared() < 1e-10
+        || up.length_squared() < 1e-10
+        || forward.normalize().cross(up.normalize()).length_squared() < 1e-10
+    {
+        return Err(invalid(
+            "look-at needs finite distinct eye/target positions and a nonparallel, nonzero up vector",
+        ));
+    }
+    let (_, rotation, _) = Mat4::look_at_rh(eye, target, up.normalize())
+        .inverse()
+        .to_scale_rotation_translation();
+    node_mut(document, id)?.transform.rotation = rotation.normalize().to_array();
+    Ok(())
+}

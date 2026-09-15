@@ -1,0 +1,327 @@
+use std::collections::BTreeMap;
+
+use myth_scene_io::{BehaviorPhase, LightKindDocument, SceneDocument, TransformDocument};
+use serde::{Deserialize, Serialize};
+
+pub const AUTHORING_API_VERSION: u32 = 1;
+pub const MAX_OPERATIONS: usize = 128;
+pub const MAX_QUERY_LIMIT: u16 = 100;
+
+/// IDs refer to an existing document object; aliases refer to an earlier create
+/// operation in the same request. Aliases never resolve by display name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EntityRef {
+    Id { id: String },
+    Alias { alias: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    Empty,
+    Box,
+    Sphere,
+    Plane,
+    Camera,
+    DirectionalLight,
+    PointLight,
+    SpotLight,
+    RectAreaLight,
+}
+
+/// Only these standard parameters change. Texture bindings, provenance and
+/// advanced properties are retained; changing the material type is rejected.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StandardMaterialParameters {
+    Physical {
+        color: [f32; 4],
+        roughness: f32,
+        metalness: f32,
+    },
+    Phong {
+        color: [f32; 4],
+        specular: [f32; 3],
+        shininess: f32,
+    },
+    Unlit {
+        color: [f32; 4],
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightParameters {
+    /// Linear RGB; nonnegative values, including HDR values, are accepted.
+    pub color: [f32; 3],
+    pub intensity: f32,
+    /// Distances use scene units and spot cone angles use radians.
+    pub kind: LightKindDocument,
+    pub cast_shadows: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraProjection {
+    Perspective,
+    Orthographic,
+}
+
+/// Lens-only update; existing anti-aliasing and debug settings are retained.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraParameters {
+    pub projection: CameraProjection,
+    pub fov_radians: f32,
+    pub aspect: f32,
+    pub near: f32,
+    pub far: Option<f32>,
+    pub ortho_size: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OwnerRef {
+    Scene,
+    Node { node: EntityRef },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrsChannel {
+    Translation,
+    Rotation,
+    Scale,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TrsKeyValue {
+    Translation { value: [f32; 3] },
+    Rotation { value: [f32; 4] },
+    Scale { value: [f32; 3] },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EditOperation {
+    CreateNode {
+        alias: String,
+        kind: NodeKind,
+        name: String,
+        parent: Option<EntityRef>,
+    },
+    /// Replaces local TRS explicitly. Rotation is a unit XYZW quaternion.
+    SetTransform {
+        node: EntityRef,
+        local: TransformDocument,
+    },
+    RenameNode {
+        node: EntityRef,
+        name: String,
+    },
+    /// Delete a subtree and its node-owned behaviors. Shared assets remain;
+    /// remaining animation, skin or external behavior references block deletion.
+    DeleteNode {
+        node: EntityRef,
+    },
+    CreateMaterial {
+        alias: String,
+        name: String,
+        parameters: StandardMaterialParameters,
+    },
+    SetMaterial {
+        material: EntityRef,
+        parameters: StandardMaterialParameters,
+    },
+    AssignMaterial {
+        node: EntityRef,
+        material: EntityRef,
+    },
+    /// Copy the mesh's complete material and rebind only this mesh. Textures
+    /// remain shared, and glTF source/overrides and advanced fields are retained.
+    MakeMaterialUnique {
+        node: EntityRef,
+        alias: String,
+    },
+    SetLight {
+        node: EntityRef,
+        parameters: LightParameters,
+    },
+    SetCamera {
+        node: EntityRef,
+        parameters: CameraParameters,
+    },
+    SetActiveCamera {
+        node: EntityRef,
+    },
+    /// Aim a camera's local -Z axis at a world-space point. Translated parents
+    /// are supported; rotated/scaled parent chains are explicitly rejected.
+    CameraLookAt {
+        node: EntityRef,
+        target_world: [f32; 3],
+        up_world: [f32; 3],
+    },
+    AttachBehavior {
+        alias: String,
+        type_id: String,
+        version: u32,
+        owner: OwnerRef,
+        /// Missing params use descriptor defaults; supplied params are complete.
+        params: Option<serde_json::Value>,
+        node_refs: BTreeMap<String, EntityRef>,
+        asset_refs: BTreeMap<String, EntityRef>,
+        enabled: bool,
+        phase: Option<BehaviorPhase>,
+    },
+    /// Creates a single-node clip/action with an initial key at zero.
+    CreateTrsClip {
+        alias: String,
+        node: EntityRef,
+        name: String,
+        channels: Vec<TrsChannel>,
+    },
+    /// The property identifies a unique TRS track. Multi-track ambiguity and
+    /// clips shared by multiple actions are rejected instead of guessed.
+    UpsertTrsKey {
+        clip: EntityRef,
+        time: f32,
+        key: TrsKeyValue,
+    },
+    /// Record a node's current local pose after operations such as look-at.
+    /// This avoids requiring a client to calculate camera quaternions.
+    RecordTrsKey {
+        clip: EntityRef,
+        node: EntityRef,
+        time: f32,
+        channels: Vec<TrsChannel>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditRequest {
+    pub base_revision: u64,
+    pub label: String,
+    pub operations: Vec<EditOperation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditSummary {
+    pub operation: String,
+    pub targets: Vec<String>,
+    pub description: String,
+}
+
+/// Trusted in-process candidate, deliberately not deserializable from a tool.
+/// Construct it through `prepare`; never accept a replacement document from
+/// an external client as if it had passed the typed authoring checks.
+#[derive(Debug, Clone)]
+pub struct PreparedEdit {
+    pub base_revision: u64,
+    pub label: String,
+    pub document: SceneDocument,
+    pub summary: Vec<EditSummary>,
+    pub created_ids: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryKind {
+    Nodes,
+    Assets,
+    Animations,
+    Behaviors,
+}
+
+fn default_limit() -> u16 {
+    25
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryRequest {
+    pub kind: QueryKind,
+    #[serde(default)]
+    pub after_id: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: u16,
+    #[serde(default)]
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryPage {
+    pub kind: QueryKind,
+    pub total_matches: usize,
+    pub next_after_id: Option<String>,
+    pub items: Vec<QueryItem>,
+}
+
+/// Responses intentionally omit dense geometry, key arrays, behavior state,
+/// opaque metadata and source code. Use stable IDs for follow-up requests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QueryItem {
+    Node {
+        id: String,
+        name: Option<String>,
+        parent: Option<String>,
+        children: usize,
+        local: TransformDocument,
+        visible: bool,
+        components: Vec<String>,
+        material: Option<String>,
+    },
+    Asset {
+        id: String,
+        name: Option<String>,
+        asset_kind: String,
+        material_users: Option<usize>,
+    },
+    Animation {
+        id: String,
+        name: String,
+        duration: f32,
+        tracks: usize,
+        keys: usize,
+        actions: usize,
+    },
+    Behavior {
+        id: String,
+        type_id: String,
+        version: u32,
+        owner: myth_scene_io::BehaviorOwner,
+        enabled: bool,
+        phase: BehaviorPhase,
+    },
+}
+
+impl QueryItem {
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Node { id, .. }
+            | Self::Asset { id, .. }
+            | Self::Animation { id, .. }
+            | Self::Behavior { id, .. } => id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityCatalog {
+    pub api_version: u32,
+    pub description: String,
+    pub limits: BTreeMap<String, usize>,
+    pub conventions: Vec<String>,
+    pub limitations: Vec<String>,
+    pub edit_request_schema: serde_json::Value,
+    pub query_request_schema: serde_json::Value,
+}
