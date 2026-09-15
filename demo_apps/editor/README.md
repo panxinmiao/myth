@@ -2,7 +2,7 @@
 
 Myth Editor 是位于 `demo_apps/editor` 的独立桌面应用，与引擎共享 Cargo workspace。它使用引擎的公开接口和 `myth_scene_io`，为场景创建、属性编辑、预览及保存提供最小工作闭环。初期留在仓库内便于同步验证引擎变化；应用内部按编辑会话、界面、视口和运行时适配分层，后续可以整体迁移为独立项目。
 
-当前支持项目清单与多场景编辑，以及对象/相机动画制作、灯光环境和渲染配置、SSS 资产、材质球预览、场景镜头预览和 Grid 深度遮挡。六个 Showcase 均提供内置演示工程，共 17 个场景变体，支持保存、重载及两种预览模式。项目资源浏览、依赖诊断、恢复历史和带审查的模型结构重新导入继续使用同一套编辑事务。应用面向原生桌面运行，界面使用英文，避免依赖系统中文字体。后续脚本与工程运行的范围见[开发阶段](ROADMAP.md)。
+当前支持标准项目目录与多场景编辑，以及对象/相机动画制作、灯光环境和渲染配置、SSS 资产、材质球预览、场景镜头预览和 Grid 深度遮挡。六个 Showcase 均提供内置演示工程，共 17 个场景变体，支持保存、重载及两种预览模式。项目资源浏览、依赖诊断、恢复历史和带审查的模型结构重新导入继续使用同一套编辑事务。应用面向原生桌面运行，界面使用英文，避免依赖系统中文字体。后续脚本与工程运行的范围见[开发阶段](ROADMAP.md)。
 
 ## 启动
 
@@ -12,11 +12,11 @@ Myth Editor 是位于 `demo_apps/editor` 的独立桌面应用，与引擎共享
 cargo run -p myth_editor --release
 ```
 
-应用优先恢复记住的工程；没有工程记录时创建一个可直接编辑的示例场景。也可以指定已有场景或工程清单：
+应用优先恢复记住的工程；没有工程记录时创建一个可直接编辑的示例场景。也可以指定项目目录或已有场景：
 
 ```powershell
 cargo run -p myth_editor --release -- "D:/my-project/scenes/example.mythscene"
-cargo run -p myth_editor --release -- "D:/my-project/portrait.myth-project.json"
+cargo run -p myth_editor --release -- "D:/my-project"
 ```
 
 首次编译会构建引擎和图形依赖，耗时长于后续启动。
@@ -77,22 +77,26 @@ PLY / MGS 外部源继续按 URI 引用，保存不重写源文件。原生 `.my
 
 SceneLogic 默认新建目录只包含标准通用类型。项目 **Build / refresh behaviors** 导出的类型目录仍可补充项目组件并创建实例；兼容层能识别已有演示组件，不代表这些类型自动加入普通项目的新建目录。修改项目 Rust 后重新 Build 并启动播放会话，无需重启编辑器。
 
-## 项目与多场景（M6a）
+## 标准项目目录与多场景
 
-工程清单 `.myth-project.json` 保存工程名称、持久 ProjectId、场景条目及其 SceneId、启动场景和项目渲染配置。每份 `.mythscene` 继续保存自己的对象、动画、材质、灯光、环境和镜头。`.myth-editor/` 是本机编辑器工作区，保存导航相机/AA 偏好、最近场景与恢复设置。
+**项目以目录为打开和保存目标**。目录中的固定 `project.myth-project.json` 保存工程名称、持久 ProjectId、场景条目及其 SceneId、启动场景和项目渲染配置，由编辑器管理。每份 `.mythscene` 继续保存自己的对象、动画、材质、灯光、环境和镜头。完整目录规范、Rust 开发流程和旧项目兼容规则见[项目目录指南](../../docs/editor-projects.md)。
+
+普通项目的 `code/` 在第一次 **New Rust behavior...** 或 **Run settings > Create Rust project template** 时创建；`.myth-editor/` 按需保存本地偏好、构建产物、恢复快照与临时预览。`assets/` 用于主动组织共享源资源，导入外部文件不会自动把它们搬入该目录。
+
+新项目先在相邻临时目录完成场景、原生侧文件及模板准备，再发布到选定目录；准备失败保留当前编辑会话，目标可重试。打开旧项目时，目录内优先使用标准清单，否则发现唯一的 `*.myth-project.json`；多个旧清单需要拖入具体文件或以命令行指定。旧清单不会被自动重命名，场景和项目 schema 不因目录规范改变。
 
 在底部 **Project > Scenes** 使用以下操作：
 
-- **New project... / Open project...**：创建工程或打开已有清单。新工程同时创建并保存 `scenes/main.mythscene`。创建目标不能覆盖已有工程或场景文件。
+- **New project...**：在目录选择器中新建或选择一个空目录。新工程生成 `project.myth-project.json`、`scenes/main.mythscene`、`assets/`、README 和 `.gitignore`；项目名默认采用目录名。**Open project folder...** 直接选择已有项目目录。新建操作不覆盖已有目录内容。
 - **New scene... / Add existing...**：创建工程内场景，或加入已有文件。工程目录内的场景直接登记；目录外的场景需要明确选择工程内新位置，按场景保存流程复制并重定位资源 URI。
 - **Open scene**：先选择清单条目，再打开。一次只编辑一个场景；切换沿用未保存场景修改保护，目标完整加载成功后才替换当前场景及资产上下文。
 - **Scene name / Apply name**：修改条目显示名，保留 SceneId 和文件路径。名称显示会省略，悬停查看全名、路径与 ID；输入框编辑完整名称。
 - **Duplicate active...**：将当前活动场景的作者内容复制为新文件，分配新 SceneId，原文件保留。新副本开始自己的撤销历史。
 - **Set startup**：指定工程默认打开的场景。重新打开工程优先恢复工作区记住的有效最近场景，没有有效记录时使用启动项。列表分别标记 `Active` 和 `Startup`。
 - **Remove from project**：只移除清单条目，**不删除场景文件或资源**。移除启动项后以剩余首项作为启动项；可以移除至空清单。
-- **Project name / Apply name、Save project、Close project**：编辑工程名称、保存清单或结束工程编辑。
+- **Project name / Apply name、Save project、Close project**：编辑工程名称、将项目元数据保存到当前根目录，或结束工程编辑。Save project 不再选择 JSON 文件；改显示名也不会重命名目录。
 
-**工程与场景有独立的修改状态。** `Save project` 只写清单，不替代场景 `Save` / Ctrl+S；在已打开工程内保存场景时，也会提交当前待保存的清单修改。项目名称、启动项和项目渲染配置的修改显示为 `Unsaved project`。新建、加入、复制和移除条目的文件操作同样会提交相应清单；场景 `Save scene to new location...`（Save As）会在新位置保存成功后更新条目路径并保持 SceneId。要保留两份可独立管理的场景，应使用 Duplicate active。首版不提供 Project Save As；工程复制与依赖打包后续单独设计。
+**工程与场景有独立的修改状态。** `Save project` 自动更新当前项目目录内的清单，不替代场景 `Save` / Ctrl+S；在已打开工程内保存场景时，也会提交当前待保存的清单修改。项目名称、启动项和项目渲染配置的修改显示为 `Unsaved project`。新建、加入、复制和移除条目的文件操作同样会提交相应清单；场景 `Save scene to new location...`（Save As）会在新位置保存成功后更新条目路径并保持 SceneId。要保留两份可独立管理的场景，应使用 Duplicate active。首版不提供 Project Save As；工程复制与依赖打包后续单独设计。
 
 清单内场景必须位于工程目录内，使用相对清单目录的路径；场景自己的模型、图片、HDR、LUT 等 URI **仍相对该场景文件所在目录**。这些资源可以在工程外，跨盘可保持绝对路径。普通保存不会重写源 GLB、贴图或环境文件；程序化数据和动画二进制等由现有 Scene IO 原生资源流程保存。复制场景共享源文件，不共享可变的材质覆盖或运行时状态。
 
@@ -100,7 +104,7 @@ SceneLogic 默认新建目录只包含标准通用类型。项目 **Build / refr
 
 工程打开期间也可以编辑独立场景，保存后不会自动登记到清单；需要时使用 Add existing。独立场景另存为不能覆盖工程清单或已登记的另一场景；应先打开对应清单项进行编辑。若场景已经保存而清单写入失败，错误会明确报告这一部分完成的状态，内存中的原会话仍保留，磁盘场景不会自动回滚。
 
-**File > Create demo project** 或 **Project > Scenes > Create demo project** 在所选的新目录中生成普通工程、`scenes/` 下的场景变体和 `code/` 下的 Rust 预览宿主。六个入口分别为 Portrait、Myth Orrery、Prism Folio、Lantern Court、Memory Grove 和 Lumen Tides；现有目录中的工程、场景及代码不会被覆盖。只需单个示例时，可用 **File > New showcase scene** 的分类菜单。
+**File > Create demo project** 或 **Project > Scenes > Create demo project** 选择新建或空目录，在其中生成标准工程、`scenes/` 下的场景变体和 `code/` 下的 Rust 预览宿主。六个入口分别为 Portrait、Myth Orrery、Prism Folio、Lantern Court、Memory Grove 和 Lumen Tides；现有目录中的工程、场景及代码不会被覆盖。只需单个示例时，可用 **File > New showcase scene** 的分类菜单。
 
 | 演示工程 | 场景变体 | 主要编辑入口 |
 | --- | --- | --- |
@@ -124,15 +128,15 @@ $env:CARGO_INCREMENTAL = '0'
 cargo run -j 1 -p myth_editor --release --example project_portrait
 ```
 
-默认输出 `target/m6a-portrait-project/portrait.myth-project.json`；使用 `-- "D:/MyPortrait"` 可指定新目录。若清单已经存在，只打开并验证，不覆盖已有修改。验证会检查三份场景的资源可用性；完成后在编辑器中使用 Open project 打开清单。
+默认输出项目目录 `target/m6a-portrait-project`，其内部清单为 `project.myth-project.json`；使用 `-- "D:/MyPortrait"` 可指定新目录。已有项目只打开并验证，不覆盖已有修改。验证会检查三份场景的资源可用性；完成后在编辑器中使用 **Open project folder...** 打开该目录。
 
-生成全部六个演示工程并逐场景检查资源，可运行 `cargo run -j 1 -p myth_editor --example showcase_projects -- "D:/MythDemos"`。已有清单只会打开验证。画面对照分别使用 `showcase_parity`（Portrait / Orrery）与 `showcase_remaining_parity`（其余四项）示例；后者默认将原生、编辑器场景镜头与保存重载的截图写入 `target/editor-showcase-remaining-parity/`。
+生成全部六个演示工程并逐场景检查资源，可运行 `cargo run -j 1 -p myth_editor --example showcase_projects -- "D:/MythDemos"`；默认输出 `target/showcase-demo-projects/<slug>/`，每个项目各有 `project.myth-project.json`。已有项目只会打开验证。画面对照分别使用 `showcase_parity`（Portrait / Orrery）与 `showcase_remaining_parity`（其余四项）示例；后者默认将原生、编辑器场景镜头与保存重载的截图写入 `target/editor-showcase-remaining-parity/`。
 
 ## 项目资源、重新导入与恢复（M3b2）
 
 旧目录模式通过 `File > Choose asset folder...` 或 Project 面板的同名按钮选择资源浏览与恢复目录；它本身不创建工程清单。打开正式工程后使用清单所在目录；要另选资源目录，先 Close project。新建独立场景以所选目录作为资源基目录，已打开场景保持自己的资源解析基目录。
 
-启动工作目录的 `.myth-editor/workspace.json` 记住上次目录/工程清单；工程目录下的 `.myth-editor/project.json` 保存导航相机、恢复策略和按 ProjectId 区分的最近场景。同目录的多个清单不会按场景显示名猜测最近项。设置修改后在后台保存，正常退出时写完最新设置。正式工程的各向异性过滤以清单为准，旧目录模式仍读取原偏好。换一个工作目录启动时使用该目录自己的项目记录。配置损坏或项目已不存在时显示原因并保留可用的独立场景入口。
+启动工作目录的 `.myth-editor/workspace.json` 分别记住资源浏览目录和正式项目目录；旧的非标准清单选择仍保留精确恢复提示。工程目录下的 `.myth-editor/project.json` 保存导航相机、恢复策略和按 ProjectId 区分的最近场景。同目录的多个清单不会按场景显示名猜测最近项。设置修改后在后台保存，正常退出时写完最新设置。正式工程的各向异性过滤以清单为准，旧目录模式仍读取原偏好。换一个工作目录启动时使用该目录自己的项目记录。配置损坏或项目已不存在时显示原因并保留可用的独立场景入口。
 
 **Files** 按相对路径列出模型、图片、环境贴图、场景及 Shader 等文件，可搜索并直接打开场景或导入支持的模型/图片。Shader、原生侧车文件等类型当前用于浏览。Refresh 重新扫描磁盘。索引跳过 `.git`、`target`、`node_modules`、`.myth-editor`、符号链接及 Windows junction；默认最多列出 10,000 个资源、检查 50,000 个目录项、深入 32 层，达到限制或遇到访问错误时会提示。
 
@@ -341,7 +345,7 @@ cargo run -p myth_editor --release --example showcase_parity
 
 1. 新建或打开工程，点击顶栏 **Run settings**。
 2. 核对 **Myth SDK root**，点击 **Create Rust project template**，生成 `code/Cargo.toml`、`code/src/main.rs`、`code/src/behaviors.rs`。已有 `code/` 会拒绝覆盖；已有代码可填写 Manifest / Package / Binary 后 **Apply build configuration**。
-3. 保存工程清单以保留 `rust: { manifest, package, bin }` 配置。manifest 相对工程目录，必须指向工程内的 Cargo.toml。模板通过本地 path 依赖 Myth SDK，迁移机器后需修正 `code/Cargo.toml` 的依赖路径。
+3. 点击 **Save project**，在当前项目目录内保留 `rust: { manifest, package, bin }` 配置。manifest 相对工程目录，必须指向工程内的 Cargo.toml。模板通过本地 path 依赖 Myth SDK，迁移机器后需修正 `code/Cargo.toml` 的依赖路径。
 4. 点击 **Build / refresh behaviors**。构建成功后，宿主 `--describe` 导出类型目录；在 SceneLogic 给 Box 添加 **Project Spinner**，Apply 后点击 **Play project**。
 5. 在独立窗口观察场景，使用 **Pause project / Resume project / Step project / Stop project** 控制；Step 在暂停时推进 `1/60 s`。
 6. 从 **View source → Open externally** 修改对应 Rust 文件，停止旧宿主并重新 Build / Play。只重建、重启项目宿主，无需重启编辑器；当前没有运行中热重载。
@@ -359,7 +363,7 @@ $env:CARGO_INCREMENTAL = '0'
 cargo run -j 1 -p myth_editor --example behavior_project
 ```
 
-打开 `target/behavior-project/behavior.myth-project.json` 后 Build / Play，修改模板中的旋转逻辑再重建检查效果。完整验收流程、schema 与生命周期见[行为组件指南](../../docs/behavior-components.md)，后续多场景运行与脚本后端边界见[项目与执行设计](../../docs/editor-project-scripting-design.md)。
+通过 **Open project folder...** 打开 `target/behavior-project` 后 Build / Play，修改模板中的旋转逻辑再重建检查效果。完整验收流程、schema 与生命周期见[行为组件指南](../../docs/behavior-components.md)，后续多场景运行与脚本后端边界见[项目与执行设计](../../docs/editor-project-scripting-design.md)。
 
 ## 视口与快捷键
 
@@ -449,4 +453,4 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 
 `app` 与 `ui` 的内部文件按协调流程和面板职责拆分；外部使用 `myth_editor::app::EditorApp`、`myth_editor::ui::UiState` 等模块入口。原先平铺的 Rust 路径已迁入职责域，例如 `myth_editor::session` 改为 `myth_editor::scene::session`；旧根路径不保留 `pub use` 别名。
 
-编辑器依赖引擎、Scene IO、[`myth_project`](../../crates/myth_project/Cargo.toml) 和 [`myth_preview`](../../crates/myth_preview/Cargo.toml)；引擎 crate 不反向依赖编辑器。Grid/Volume 代码示例存放在本应用的 [`crates/gpu_lights`](crates/gpu_lights/README.md)，包名为 `myth_editor_gpu_lights`，设置 `publish = false`，不属于引擎 SDK。目录与 Rust 包名调整不改变场景格式、组件 type ID 或用户项目的 `code/src` 布局。
+编辑器依赖引擎、Scene IO、[`myth_project`](../../crates/myth_project/Cargo.toml) 和 [`myth_preview`](crates/preview/README.md)；引擎 crate 不反向依赖编辑器。`myth_project` 保留为独立项目格式库；预览 SDK `myth_preview` 位于 `demo_apps/editor/crates/preview`，由编辑器工具链维护，crate 名和协议不变。Grid/Volume 代码示例存放在本应用的 [`crates/gpu_lights`](crates/gpu_lights/README.md)，包名为 `myth_editor_gpu_lights`，设置 `publish = false`，不属于引擎 SDK。目录与 Rust 包名调整不改变场景格式、组件 type ID 或用户项目的 `code/src` 布局。

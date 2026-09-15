@@ -4,8 +4,9 @@ use std::{
 };
 
 use myth_project::{
-    MAX_PROJECT_BYTES, PROJECT_SCHEMA_VERSION, ProjectDocument, ProjectId, ProjectScene,
-    ProjectSession, SceneId,
+    ASSETS_DIRECTORY, CODE_DIRECTORY, MAX_PROJECT_BYTES, PROJECT_MANIFEST_FILE,
+    PROJECT_SCHEMA_VERSION, ProjectDocument, ProjectId, ProjectScene, ProjectSession,
+    SCENES_DIRECTORY, SceneId, resolve_project_manifest,
 };
 
 struct Directory(PathBuf);
@@ -84,6 +85,233 @@ fn empty_project_can_be_saved_without_startup_scene() {
     assert!(reopened.document().scenes.is_empty());
     assert_eq!(reopened.document().startup_scene, None);
     assert!(!reopened.is_dirty());
+}
+
+#[test]
+fn directory_project_is_prepared_then_saved_and_reopened_by_root() {
+    let directory = Directory::new();
+    let root = directory.0.join("new/project");
+    let mut project = ProjectSession::create_in_directory(&root, one_scene()).unwrap();
+    assert!(root.is_dir());
+    assert!(project.is_dirty());
+    assert_eq!(project.path(), project.manifest_path());
+    assert_eq!(project.manifest_path(), root.join(PROJECT_MANIFEST_FILE));
+    assert!(!project.manifest_path().exists());
+    assert!(!root.join(CODE_DIRECTORY).exists());
+    assert!(!root.join(".myth-editor").exists());
+    assert!(project.save().is_err(), "pending scene has not been saved");
+    let scene_path = root.join(SCENES_DIRECTORY).join("main.mythscene");
+    fs::create_dir_all(scene_path.parent().unwrap()).unwrap();
+    fs::write(&scene_path, b"scene").unwrap();
+    project.save().unwrap();
+
+    let reopened = ProjectSession::open(&root).unwrap();
+    assert_eq!(reopened.document(), project.document());
+    assert_eq!(reopened.manifest_path(), project.manifest_path());
+    assert!(!reopened.is_dirty());
+    assert_eq!(
+        resolve_project_manifest(&root).unwrap(),
+        resolve_project_manifest(project.manifest_path()).unwrap()
+    );
+    assert_eq!(
+        reopened.resolve_scene(project.document().scenes[0].id).unwrap(),
+        scene_path
+    );
+}
+
+#[test]
+fn directory_creation_preserves_existing_assets_and_unrelated_files() {
+    let directory = Directory::new();
+    let source = directory.scene(&format!("{ASSETS_DIRECTORY}/original.glb"), b"asset bytes");
+    let unrelated = directory.scene("notes.txt", b"project notes");
+    let mut project = ProjectSession::create_in_directory(
+        &directory.0,
+        ProjectDocument::new("Existing content"),
+    )
+    .unwrap();
+    assert!(!project.manifest_path().exists());
+    project.save().unwrap();
+    ProjectSession::open(&directory.0).unwrap();
+    assert_eq!(fs::read(source).unwrap(), b"asset bytes");
+    assert_eq!(fs::read(unrelated).unwrap(), b"project notes");
+}
+
+#[test]
+fn opening_a_directory_discovers_one_legacy_manifest_without_migration() {
+    let directory = Directory::new();
+    let mut project = directory.project();
+    project.save().unwrap();
+    let original = fs::read(project.path()).unwrap();
+    let reopened = ProjectSession::open(&directory.0).unwrap();
+    assert_eq!(reopened.document(), project.document());
+    assert_eq!(reopened.manifest_path(), project.path());
+    assert_eq!(resolve_project_manifest(&directory.0).unwrap(), project.path());
+    assert!(!directory.0.join(PROJECT_MANIFEST_FILE).exists());
+    assert_eq!(fs::read(project.path()).unwrap(), original);
+}
+
+#[test]
+fn directory_discovery_accepts_an_uppercase_legacy_manifest_suffix() {
+    let directory = Directory::new();
+    let mut project = ProjectSession::create(
+        directory.0.join("Legacy.MYTH-PROJECT.JSON"),
+        ProjectDocument::new("Uppercase legacy"),
+    )
+    .unwrap();
+    project.save().unwrap();
+    let original = fs::read(project.path()).unwrap();
+    let reopened = ProjectSession::open(&directory.0).unwrap();
+    assert_eq!(reopened.document(), project.document());
+    assert_eq!(reopened.manifest_path(), project.path());
+    assert_eq!(fs::read(project.path()).unwrap(), original);
+    assert!(!directory.0.join(PROJECT_MANIFEST_FILE).exists());
+}
+
+#[test]
+fn mixed_case_legacy_suffixes_still_require_an_explicit_file_choice() {
+    let directory = Directory::new();
+    for filename in ["first.myth-project.json", "second.MYTH-PROJECT.JSON"] {
+        let mut project = ProjectSession::create(
+            directory.0.join(filename),
+            ProjectDocument::new(filename),
+        )
+        .unwrap();
+        project.save().unwrap();
+    }
+    let error = ProjectSession::open(&directory.0).unwrap_err().to_string();
+    assert!(error.contains("multiple project manifests"));
+    assert!(error.contains("first.myth-project.json"));
+    assert!(error.contains("second.MYTH-PROJECT.JSON"));
+    assert!(
+        ProjectSession::create_in_directory(&directory.0, ProjectDocument::new("Replacement"))
+            .is_err()
+    );
+    assert!(!directory.0.join(PROJECT_MANIFEST_FILE).exists());
+}
+
+#[test]
+fn an_explicit_legacy_manifest_does_not_require_a_standard_filename() {
+    let directory = Directory::new();
+    let mut project = ProjectSession::create(
+        directory.0.join("custom-project.json"),
+        ProjectDocument::new("Explicit legacy file"),
+    )
+    .unwrap();
+    project.save().unwrap();
+    assert!(ProjectSession::open(&directory.0).is_err());
+    assert_eq!(
+        ProjectSession::open(project.path()).unwrap().document(),
+        project.document()
+    );
+}
+
+#[test]
+fn a_standard_manifest_takes_precedence_over_legacy_candidates() {
+    let directory = Directory::new();
+    let mut project = ProjectSession::create_in_directory(
+        &directory.0,
+        ProjectDocument::new("Standard"),
+    )
+    .unwrap();
+    project.save().unwrap();
+    // Discovery does not parse or select unrelated legacy candidates when the
+    // conventional manifest exists, even if those candidates are malformed.
+    directory.scene("one.myth-project.json", b"invalid JSON");
+    directory.scene("two.myth-project.json", b"also invalid JSON");
+    let reopened = ProjectSession::open(&directory.0).unwrap();
+    assert_eq!(reopened.document().name, "Standard");
+    assert_eq!(reopened.manifest_path(), project.manifest_path());
+}
+
+#[test]
+fn multiple_legacy_manifests_require_an_explicit_file_choice() {
+    let directory = Directory::new();
+    for name in ["first", "second"] {
+        let mut project = ProjectSession::create(
+            directory.0.join(format!("{name}.myth-project.json")),
+            ProjectDocument::new(name),
+        )
+        .unwrap();
+        project.save().unwrap();
+    }
+    let error = ProjectSession::open(&directory.0).unwrap_err().to_string();
+    assert!(error.contains("multiple project manifests"));
+    assert!(error.contains("first.myth-project.json"));
+    assert!(error.contains("second.myth-project.json"));
+    assert!(!directory.0.join(PROJECT_MANIFEST_FILE).exists());
+    assert_eq!(
+        ProjectSession::open(directory.0.join("first.myth-project.json"))
+            .unwrap()
+            .document()
+            .name,
+        "first"
+    );
+    assert!(
+        ProjectSession::create_in_directory(&directory.0, ProjectDocument::new("Replacement"))
+            .is_err()
+    );
+}
+
+#[test]
+fn directory_discovery_never_searches_nested_projects_or_unrelated_json() {
+    let directory = Directory::new();
+    let mut nested = ProjectSession::create_in_directory(
+        directory.0.join("nested"),
+        ProjectDocument::new("Nested"),
+    )
+    .unwrap();
+    nested.save().unwrap();
+    directory.scene("unrelated.json", b"{}");
+    let error = ProjectSession::open(&directory.0).unwrap_err().to_string();
+    assert!(error.contains("no project manifest found"));
+    assert!(error.contains(PROJECT_MANIFEST_FILE));
+    assert!(!directory.0.join(PROJECT_MANIFEST_FILE).exists());
+}
+
+#[test]
+fn directory_creation_never_overwrites_standard_or_legacy_projects() {
+    for filename in [PROJECT_MANIFEST_FILE, "legacy.myth-project.json"] {
+        let directory = Directory::new();
+        let mut project = ProjectSession::create(
+            directory.0.join(filename),
+            ProjectDocument::new("Original"),
+        )
+        .unwrap();
+        project.save().unwrap();
+        let original = fs::read(project.path()).unwrap();
+        let error = ProjectSession::create_in_directory(
+            &directory.0,
+            ProjectDocument::new("Replacement"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("project manifest already exists"));
+        assert_eq!(fs::read(project.path()).unwrap(), original);
+    }
+}
+
+#[test]
+fn directory_creation_validates_the_document_before_creating_its_root() {
+    let directory = Directory::new();
+    let root = directory.0.join("invalid");
+    let mut document = one_scene();
+    document.scenes[0].path = "../outside.mythscene".into();
+    assert!(ProjectSession::create_in_directory(&root, document).is_err());
+    assert!(!root.exists());
+}
+
+#[test]
+fn directory_open_rejects_a_non_file_standard_manifest_without_falling_back() {
+    let directory = Directory::new();
+    let mut legacy = directory.project();
+    legacy.save().unwrap();
+    fs::create_dir(directory.0.join(PROJECT_MANIFEST_FILE)).unwrap();
+    let error = ProjectSession::open(&directory.0).unwrap_err().to_string();
+    assert!(error.contains("regular file"));
+    assert_eq!(
+        ProjectSession::open(legacy.path()).unwrap().document(),
+        legacy.document()
+    );
 }
 
 #[test]
@@ -537,6 +765,74 @@ fn linked_scene_ancestors_and_project_roots_are_rejected() {
         fs::read(outside.0.join("main.mythscene")).unwrap(),
         b"outside"
     );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn directory_project_apis_reject_linked_roots_and_pending_linked_parents() {
+    let directory = Directory::new();
+    let outside = Directory::new();
+    let mut outside_project = ProjectSession::create_in_directory(
+        &outside.0,
+        ProjectDocument::new("Outside"),
+    )
+    .unwrap();
+    outside_project.save().unwrap();
+    let original = fs::read(outside_project.manifest_path()).unwrap();
+    let linked = directory.0.join("linked");
+    directory_link(&outside.0, &linked);
+    assert!(resolve_project_manifest(&linked).is_err());
+    assert!(ProjectSession::open(&linked).is_err());
+    assert!(
+        ProjectSession::create_in_directory(&linked, ProjectDocument::new("Replacement"))
+            .is_err()
+    );
+    assert!(
+        ProjectSession::create_in_directory(
+            linked.join("pending/project"),
+            ProjectDocument::new("Escape"),
+        )
+        .is_err()
+    );
+    assert!(!outside.0.join("pending").exists());
+    assert_eq!(fs::read(outside_project.manifest_path()).unwrap(), original);
+    // Remove just the link, keeping the temporary-directory cleanup independent
+    // of the host platform's recursive junction behavior.
+    #[cfg(unix)]
+    fs::remove_file(linked).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(linked).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn directory_project_preflight_preserves_scene_alias_and_ancestor_validation() {
+    let directory = Directory::new();
+    let first = directory.scene("scenes/main.mythscene", b"main");
+    fs::hard_link(first, directory.0.join("scenes/alias.mythscene")).unwrap();
+    let mut document = one_scene();
+    document
+        .scenes
+        .push(ProjectScene::new("Alias", "scenes/alias.mythscene"));
+    assert!(
+        ProjectSession::create_in_directory(&directory.0, document)
+            .unwrap_err()
+            .to_string()
+            .contains("same file")
+    );
+    assert!(!directory.0.join(PROJECT_MANIFEST_FILE).exists());
+
+    let another = Directory::new();
+    let outside = Directory::new();
+    let linked = another.0.join("scenes");
+    directory_link(&outside.0, &linked);
+    assert!(ProjectSession::create_in_directory(&another.0, one_scene()).is_err());
+    assert!(!another.0.join(PROJECT_MANIFEST_FILE).exists());
+    assert!(fs::read_dir(&outside.0).unwrap().next().is_none());
+    #[cfg(unix)]
+    fs::remove_file(linked).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(linked).unwrap();
 }
 
 #[cfg(unix)]

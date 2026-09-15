@@ -17,14 +17,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         PathBuf::from,
     );
     for template in ShowcaseProject::ALL {
-        let manifest = destination
-            .join(template.slug())
-            .join(format!("{}.myth-project.json", template.slug()));
-        let project = if manifest.exists() {
-            ProjectSession::open(&manifest)?
+        let root = destination.join(template.slug());
+        let project = if myth_project::resolve_project_manifest(&root).is_ok() {
+            ProjectSession::open(&root)?
         } else {
             let install = Box::pin(project_workspace::create_showcase_project(
-                manifest.clone(),
+                root.clone(),
                 showcase_scenes::bundled_asset_root(),
                 template,
                 ProjectRendererSettings {
@@ -57,7 +55,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 opened.session.document.nodes.len()
             );
         }
-        println!("Project: {}", manifest.display());
+        println!("Project: {}", root.display());
     }
     Ok(())
 }

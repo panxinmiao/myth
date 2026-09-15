@@ -1,15 +1,15 @@
 # 项目、多场景与行为执行设计
 
-状态：工程与多场景编辑基础、原生行为组件、可选择执行阶段、项目 Rust 独立宿主已接入。当前可编程入口是项目自己的 Rust 源文件；尚未引入脚本 VM、运行中热重载或跨场景运行调度。具体操作与 API 见[行为组件与项目 Rust 运行指南](behavior-components.md)。
+状态：工程与多场景编辑基础、原生行为组件、可选择执行阶段、项目 Rust 独立宿主已接入。当前可编程入口是项目自己的 Rust 源文件；尚未引入脚本 VM、运行中热重载或跨场景运行调度。项目布局与文件操作见[项目目录指南](editor-projects.md)，行为操作与 API 见[行为组件与项目 Rust 运行指南](behavior-components.md)。
 
 ## 当前分层
 
 | 层 | 已实现职责 | 当前边界 |
 | --- | --- | --- |
-| `myth_project` | 持久 ProjectId / SceneId、场景清单、启动项、共享渲染设置、可选 Rust 构建配置 | 不持有运行时 Scene 或 GPU 资源 |
+| `myth_project` | 独立项目格式库：目录清单发现、持久 ProjectId / SceneId、场景清单、启动项、共享渲染及可选 Rust 构建配置 | 不依赖编辑器 UI，不持有运行时 Scene 或 GPU 资源 |
 | `myth_scene` | `SceneLogic`、行为实例身份与所有者、启用状态、前后阶段、生命周期和错误诊断 | 原生 Rust API；没有脚本执行预算或事务回滚 |
 | `myth_scene_io` | 场景 v6、强类型行为 codec、可序列化类型目录和参数描述、未知行为保留 | 文档与目录不包含可执行 Rust 代码 |
-| `myth_preview` | 项目链接的独立宿主，严格加载场景，执行并渲染，接收 Pause / Step / Stop | 单个运行场景，画面显示在独立窗口 |
+| `myth_preview` | 编辑器工具链的预览 SDK，供项目链接独立宿主，严格加载与渲染场景，接收 Pause / Step / Stop | 位于 `demo_apps/editor/crates/preview`，crate 名和协议保持兼容；单场景、独立窗口 |
 | Editor | 场景与行为制作、构建配置、Cargo 结果与日志、目录导入、运行快照和进程控制 | 不把项目 Rust 类型动态装入编辑器进程 |
 
 编辑器内部，`project` 负责项目和构建宿主，`behavior` 负责行为参数与源码制作，`scene` 负责作者文档事务与 IO，`app` 协调执行。普通项目模板归 `project/templates`，演示模板归 `demo_support/templates`；已有用户项目的 `code/src` 布局不随应用源码目录调整而改变。其余职责、公开 Rust 路径和私有示例的依赖方向见[编辑器架构](../demo_apps/editor/ARCHITECTURE.md)。
@@ -18,7 +18,7 @@
 
 ## 项目、场景与工作区
 
-**项目**定义内容目录与构建入口。清单版本独立于 Scene IO：项目清单当前为 schema 1，新增的 `rust` 是可选字段，旧工程无需迁移即可打开。
+**项目**以根目录作为创建、打开与保存入口，固定 `project.myth-project.json` 描述内容目录与构建入口，由编辑器管理文件名。清单版本独立于 Scene IO，当前为 schema 1；可选 `rust` 字段及旧项目格式保持不变。
 
 **场景**保存节点、资产、镜头、灯光、环境、动画、行为参数与显式初始状态。Portrait 的三种光照是同一工程中的三个普通场景，共享源 GLB/HDR/LUT，各自保存作者设置；它们没有自动继承或同步修改关系。
 
@@ -27,17 +27,30 @@
 ```text
 MyProject/
   project.myth-project.json
+  README.md
+  .gitignore
   scenes/
     main.mythscene
+    main.mythscene.assets/     # 原生内容，随场景保留
     studio.mythscene
-  code/
+  assets/                     # 共享源资源，外部导入不会自动搬入
+  code/                       # 普通项目首次创建 Rust 行为/模板时生成
     Cargo.toml
     Cargo.lock
     src/main.rs
     src/behaviors.rs
-  .myth-editor/
-    preview/<unique-session>/  # 临时运行快照
+    src/generated_behaviors.rs
+    src/behaviors/<module>.rs
+  .myth-editor/                # 本地状态，按需生成
+    project.json
+    recovery/
+    build/
+    preview/<unique-session>/
 ```
+
+New project 在目录选择器中接受新建或空目录；Open project folder 选择已有根目录；Save project 更新当前根内的清单。新建流程在相邻临时目录完成初始场景、sidecar 和模板后再发布，失败保留当前会话，选定目标可以重试。打开旧目录优先使用标准清单，否则自动发现唯一旧 `*.myth-project.json`；多个旧清单须用拖放或命令行明确文件。旧文件不会自动重命名，显式选择仍可精准恢复。
+
+新模板自带 README 和 `.gitignore`，默认忽略 `.myth-editor/` 及 `code/target/`。Scene sidecar、源资产、Rust 源码和应用的 Cargo.lock 属于应保留的项目内容。`scenes/`、`assets/` 是标准默认位置；场景仍可登记在项目根内其他合法路径，旧布局不因此失效。
 
 清单中的可选构建配置：
 
@@ -49,7 +62,7 @@ MyProject/
 }
 ```
 
-`manifest` 相对工程目录，必须指向工程内的 Cargo.toml；package / bin 是 Cargo 名称，不是 shell 命令。创建模板时在该 Cargo.toml 中写入所选 Myth SDK 的本地 path 依赖。复制工程到其他机器后需修正这个依赖位置；清单的相对路径并不自动使 SDK 依赖可移植。
+`manifest` 相对工程目录，必须指向工程内的 Cargo.toml；package / bin 是 Cargo 名称，不是 shell 命令。创建模板时在该 Cargo.toml 中写入所选 Myth SDK 的本地 path 依赖。复制工程到其他机器后需修正这个依赖位置；旧 `crates/myth_preview` 依赖应改为 SDK 下的 `demo_apps/editor/crates/preview`，无需修改 `myth_preview` crate 名或源码调用。编辑器不会自动改写已有项目依赖；清单的相对路径并不自动使 SDK 依赖可移植。
 
 打开工程只读取内容和配置。用户明确点击 Build / Play 后才运行 Cargo 和项目宿主。初始化模板遇到已有 `code/` 会拒绝覆盖；已有代码可通过 Run settings 绑定其 manifest / package / bin。
 
@@ -109,7 +122,7 @@ restore、添加实例和 `prepare_render` 均不触发生命周期。第一次�
 
 ## 编辑器与独立宿主流程
 
-1. Run settings 初始化 Rust 模板或应用已有 Cargo 配置，保存工程清单。
+1. 打开项目目录，由 New Rust behavior 或 Run settings 初始化 Rust 模板，或应用已有 Cargo 配置；Save project 将配置保存到当前项目。
 2. Build / refresh behaviors 编译项目，再启动其 `--describe` 入口取得并校验目录。协议入口不加载场景或调用行为生命周期；导出过程仍是在独立进程运行项目的 Rust main / 注册代码。
 3. SceneLogic 使用目录生成属性表单，作者选择 owner、参数、引用、启用状态及阶段，再显式 Apply。
 4. Play project 为当前已应用但可未保存的作者场景创建临时快照，保留原资源解析基准，构建并启动独立窗口；所有行为均由项目宿主的实际注册表严格预检。

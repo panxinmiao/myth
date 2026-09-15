@@ -17,19 +17,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let destination = std::env::args_os().nth(1).map_or_else(
         || {
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/m6a-portrait-project/portrait.myth-project.json")
+                .join("../../target/m6a-portrait-project")
         },
         PathBuf::from,
     );
-    let destination = if destination
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().ends_with(".myth-project.json"))
-    {
-        destination
-    } else {
-        destination.join("portrait.myth-project.json")
-    };
-    let installed = if destination.exists() {
+    let installed = if myth_project::resolve_project_manifest(&destination).is_ok() {
         println!("Opening existing project: {}", destination.display());
         project_workspace::open_project(destination, None).await?
     } else {
@@ -41,7 +33,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ))
         .await?
     };
-    let manifest = installed.project.path().to_path_buf();
+    let root = installed.project.root().to_path_buf();
+    let manifest = installed.project.manifest_path().to_path_buf();
     drop(installed);
     let project = ProjectSession::open(&manifest)?;
     println!(
@@ -80,6 +73,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
         println!("    {}", opened.session.path.as_ref().unwrap().display());
     }
-    println!("Verified saved project: {}", manifest.display());
+    println!("Verified saved project: {}", root.display());
     Ok(())
 }

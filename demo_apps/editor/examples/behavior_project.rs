@@ -1,5 +1,5 @@
 //! Create a real project with a project-owned Rust behavior for acceptance.
-//! Then open the printed manifest in Myth Editor and choose Build / Play.
+//! Then open the printed project directory in Myth Editor and choose Build / Play.
 use myth_editor::project::runtime as project_runtime;
 use myth_editor::scene::session::EditorSession;
 use myth_project::{ProjectDocument, ProjectScene, ProjectSession};
@@ -13,22 +13,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     std::fs::create_dir_all(&root)?;
     let root = std::path::absolute(root)?;
-    let manifest = root.join("behavior.myth-project.json");
-    if manifest.exists() {
-        println!("Open existing project: {}", manifest.display());
+    if myth_project::resolve_project_manifest(&root).is_ok() {
+        ProjectSession::open(&root)?;
+        println!("Open existing project: {}", root.display());
         return Ok(());
     }
     let mut document = ProjectDocument::new("Rust Behavior Workshop");
-    let scene = ProjectScene::new("Native spinner", PathBuf::from("main.mythscene"));
+    let scene = ProjectScene::new("Native spinner", PathBuf::from("scenes/main.mythscene"));
     document.startup_scene = Some(scene.id);
     document.scenes.push(scene);
-    let mut project = ProjectSession::create(&manifest, document)?;
+    let mut project = myth_editor::project::layout::create(&root, document)?;
     let settings = project_runtime::initialize(
         &project,
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
     )?;
     project.document_mut().rust = Some(settings);
-    let mut session = EditorSession::new(root.clone())?;
+    let mut session = EditorSession::new(root.join("scenes"))?;
     session.document.behaviors.push(BehaviorDocument {
         id: "workshop-spinner".into(),
         type_id: "project.spinner".into(),
@@ -41,9 +41,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         node_refs: std::collections::BTreeMap::default(),
         asset_refs: std::collections::BTreeMap::default(),
     });
-    session.document.save_to_file(root.join("main.mythscene"))?;
+    session.document.save_to_file(root.join("scenes/main.mythscene"))?;
     project.save()?;
-    println!("Open project: {}", manifest.display());
+    println!("Open project: {}", root.display());
     println!(
         "Edit Rust: {}",
         root.join("code/src/behaviors.rs").display()

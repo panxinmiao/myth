@@ -72,8 +72,8 @@ fn main() -> Result<()> {
     }
     std::fs::create_dir_all(&root)?;
     let root = std::path::absolute(root)?;
-    let mut project = ProjectSession::create(
-        root.join("verification.myth-project.json"),
+    let mut project = myth_editor::project::layout::create(
+        &root,
         ProjectDocument::new("Native behavior verification"),
     )?;
     project.document_mut().rust = Some(project_runtime::initialize(

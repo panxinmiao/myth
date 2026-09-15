@@ -57,10 +57,7 @@ async fn remaining_projects_save_reopen_switch_and_keep_native_host_registration
         ShowcaseProject::Grove,
         ShowcaseProject::Lumen,
     ] {
-        let path = directory
-            .0
-            .join(template.slug())
-            .join("demo.myth-project.json");
+        let path = directory.0.join(template.slug());
         let install = Box::pin(project_workspace::create_showcase_project(
             path.clone(),
             root.clone(),

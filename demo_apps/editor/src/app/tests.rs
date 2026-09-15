@@ -21,6 +21,31 @@ use super::lifecycle::{shortcuts};
 use myth::scene_io::{NodeDocument, SceneDocument};
 
 #[test]
+fn opening_a_directory_routes_through_project_unsaved_protection() {
+    use super::files::{is_project_path, open_intent, project_display_name};
+    use super::Intent;
+
+    let root = std::env::temp_dir().join(format!("myth-editor-open-project-{}", uuid::Uuid::new_v4()));
+    // A directory name may resemble an asset extension; its meaning is still a project folder.
+    let project = root.join("项目.glb");
+    std::fs::create_dir_all(&project).unwrap();
+    assert!(is_project_path(&project));
+    assert_eq!(project_display_name(&project), "项目.glb");
+    let intent = open_intent(project.clone());
+    assert!(matches!(&intent, Intent::OpenProject(Some(path)) if path == &project));
+    assert!(intent.leaves_project());
+    assert!(intent.replaces_scene());
+
+    let manifest = root.join("Legacy.MYTH-PROJECT.JSON");
+    assert!(matches!(open_intent(manifest.clone()), Intent::OpenProject(Some(path)) if path == manifest));
+    let scene = root.join("scene.mythscene");
+    assert!(matches!(open_intent(scene.clone()), Intent::Open(Some(path)) if path == scene));
+    assert!(!is_project_path(&root.join("scene.json")));
+    std::fs::remove_dir(project).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn transform_shortcuts_require_an_editing_viewport() {
     for (playing, viewport_active, changes) in [
         (false, true, true), (false, false, false), (true, true, false),

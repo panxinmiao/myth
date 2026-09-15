@@ -109,8 +109,8 @@ impl AppHandler for EditorApp {
         if let Some(path) = std::env::args_os().nth(1) {
             let path = PathBuf::from(path);
             app.perform(open_intent(path));
-        } else if let Some(path) = workspace.config.last_manifest {
-            app.perform(Intent::OpenProject(Some(path)));
+        } else if let Some(path) = workspace.config.project_to_reopen() {
+            app.perform(Intent::OpenProject(Some(path.to_path_buf())));
         }
         app
     }
@@ -128,7 +128,9 @@ impl AppHandler for EditorApp {
                 .resize(size.width, size.height, window.scale_factor());
         }
         if let WindowEvent::DroppedFile(path) = event {
-            if path.extension().is_some_and(|ext| {
+            if path.is_dir() {
+                self.request(open_intent(path.clone()));
+            } else if path.extension().is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
             }) {
                 self.import(Some(path.clone()));

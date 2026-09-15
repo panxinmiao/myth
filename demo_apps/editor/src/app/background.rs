@@ -364,7 +364,7 @@ impl EditorApp {
                     if let Some(warning) = config.warning {
                         self.error = Some(warning);
                     }
-                    self.remember_manifest(Some(project.path()));
+                    self.remember_project_selection(Some(project.path()));
                 }
                 self.ui_state.renderer.anisotropy_clamp =
                     project.document().renderer.anisotropy_clamp;
@@ -394,7 +394,7 @@ impl EditorApp {
                 self.project = None;
                 self.active_project_scene = None;
                 self.ui_state.renderer = self.saved_settings.renderer.clone();
-                self.remember_manifest(None);
+                self.remember_project_selection(None);
                 self.ui_state
                     .record_event("Project closed; the current scene remains open independently.");
             }

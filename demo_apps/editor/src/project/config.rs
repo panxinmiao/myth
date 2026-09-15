@@ -64,8 +64,13 @@ impl ProjectConfig {
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceConfig {
     pub schema_version: u32,
+    /// Asset-browser root, also used while working with standalone scenes.
     pub last_project: Option<PathBuf>,
-    #[serde(default)]
+    /// Formal project directory to reopen; separate from the asset-browser root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_open_project: Option<PathBuf>,
+    /// Compatibility hint for explicitly selected, nonstandard manifest names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_manifest: Option<PathBuf>,
 }
 
@@ -74,15 +79,23 @@ impl Default for WorkspaceConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             last_project: None,
+            last_open_project: None,
             last_manifest: None,
         }
     }
 }
 
 impl WorkspaceConfig {
+    /// Legacy manifest selections retain their identity even when multiple
+    /// projects shared a folder. New standard projects are opened by directory.
+    #[must_use]
+    pub fn project_to_reopen(&self) -> Option<&Path> {
+        self.last_manifest.as_deref().or(self.last_open_project.as_deref())
+    }
+
     pub fn validate(&self) -> Result<()> {
         check_version(self.schema_version)?;
-        for path in self.last_project.iter().chain(self.last_manifest.iter()) {
+        for path in self.last_project.iter().chain(self.last_open_project.iter()).chain(self.last_manifest.iter()) {
             let text = path
                 .to_str()
                 .ok_or_else(|| invalid("remembered project path must be valid Unicode"))?;
@@ -246,13 +259,15 @@ pub fn load_project(project_root: &Path) -> ConfigLoad<ProjectConfig> {
 
 fn normalize_workspace(config: &mut WorkspaceConfig, startup_dir: &Path) -> Result<()> {
     config.validate()?;
-    if let Some(project) = &config.last_project {
-        let path = if project.is_absolute() {
-            project.clone()
-        } else {
-            startup_dir.join(project)
-        };
-        config.last_project = Some(canonical_directory(&path)?);
+    for selected in [&mut config.last_project, &mut config.last_open_project] {
+        if let Some(project) = selected {
+            let path = if project.is_absolute() {
+                project.clone()
+            } else {
+                startup_dir.join(project)
+            };
+            *selected = Some(canonical_directory(&path)?);
+        }
     }
     if let Some(path) = &config.last_manifest {
         config.last_manifest = Some(std::path::absolute(if path.is_absolute() {
@@ -327,14 +342,23 @@ pub fn remember_project(startup_dir: &Path, project_root: Option<&Path>) -> Resu
     )
 }
 
-/// Remember a formal project separately from the legacy browser folder.
-pub fn remember_manifest(startup_dir: &Path, manifest: Option<&Path>, root: &Path) -> Result<()> {
+/// Remember a formal project directory separately from the asset-browser root.
+/// Nonstandard manifest names are retained only as a legacy selection hint.
+pub fn remember_project_selection(startup_dir: &Path, manifest: Option<&Path>, root: &Path) -> Result<()> {
     save_workspace(
         startup_dir,
         &WorkspaceConfig {
             last_project: Some(root.to_path_buf()),
-            last_manifest: manifest.map(Path::to_path_buf),
+            last_open_project: manifest.map(|_| root.to_path_buf()),
+            last_manifest: manifest
+                .filter(|path| path.file_name().is_none_or(|name| name != myth_project::PROJECT_MANIFEST_FILE))
+                .map(Path::to_path_buf),
             ..WorkspaceConfig::default()
         },
     )
+}
+
+/// Compatibility entry point for callers that still identify projects by manifest.
+pub fn remember_manifest(startup_dir: &Path, manifest: Option<&Path>, root: &Path) -> Result<()> {
+    remember_project_selection(startup_dir, manifest, root)
 }

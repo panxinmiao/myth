@@ -30,7 +30,7 @@ $env:CARGO_INCREMENTAL = '0'
 cargo run -j 1 -p myth_editor --example behavior_project
 ```
 
-默认输出 `target/behavior-project/behavior.myth-project.json`；参数 `-- "D:/MyBehaviorProject"` 可指定目录。已存在的清单不会被模板覆盖。打开工程后按上述 Build / Play 流程验证。
+默认输出项目目录 `target/behavior-project/`，内部清单为 `project.myth-project.json`；参数 `-- "D:/MyBehaviorProject"` 可指定目录。在 **Open project folder...** 中选择这个目录，再按上述 Build / Play 流程验证。已有项目只会打开，不会被模板覆盖；旧清单文件仍可兼容读取。目录职责、资源移动和版本控制约定见[项目目录指南](editor-projects.md)。
 
 ### 绑定已有 Rust 工程
 

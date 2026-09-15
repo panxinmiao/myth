@@ -53,18 +53,16 @@ impl EditorApp {
                     anisotropy_clamp: self.ui_state.renderer.anisotropy_clamp,
                 };
                 self.spawn(async move {
-                    let Some(file) = rfd::AsyncFileDialog::new()
-                        .set_title(template.map_or_else(|| "Create Myth project".into(), |template| format!("Create {} demo project in a new folder", template.label())))
+                    let Some(folder) = rfd::AsyncFileDialog::new()
+                        .set_title(template.map_or_else(|| "Create Myth project — choose or create an empty folder".into(), |template| format!("Create {} demo project — choose or create an empty folder", template.label())))
                         .set_directory(root)
-                        .set_file_name(template.map_or_else(|| "project.myth-project.json".into(), |template| format!("{}.myth-project.json", template.slug())))
-                        .add_filter("Myth project", &["json"])
-                        .save_file()
+                        .pick_folder()
                         .await
                     else {
                         return Ok(TaskResult::Cancelled);
                     };
                     flush.await?;
-                    let path = file.path().to_path_buf();
+                    let path = folder.path().to_path_buf();
                     let install = if let Some(template) = template {
                         Box::pin(project_workspace::create_showcase_project(
                             path,
@@ -74,7 +72,7 @@ impl EditorApp {
                         ))
                         .await?
                     } else {
-                        let name = scene_display_name(&path);
+                        let name = project_display_name(&path);
                         project_workspace::create_project(path, name, renderer).await?
                     };
                     Ok(TaskResult::Workspace {
@@ -89,15 +87,14 @@ impl EditorApp {
                     let path = if let Some(path) = path {
                         path
                     } else {
-                        let Some(file) = rfd::AsyncFileDialog::new()
-                            .set_title("Open Myth project")
-                            .add_filter("Myth project", &["json"])
-                            .pick_file()
+                        let Some(folder) = rfd::AsyncFileDialog::new()
+                            .set_title("Open Myth project folder")
+                            .pick_folder()
                             .await
                         else {
                             return Ok(TaskResult::Cancelled);
                         };
-                        file.path().to_path_buf()
+                        folder.path().to_path_buf()
                     };
                     flush.await?;
                     let project = ProjectSession::open(&path).map_err(project_error)?;
@@ -334,7 +331,7 @@ impl EditorApp {
             };
             if is_project_path(&path) {
                 return Err(project_error(
-                    "A scene cannot be saved over a project manifest. Choose a .mythscene file.",
+                    "Choose a .mythscene file, rather than a project folder or manifest.",
                 ));
             }
             if let Some(project) = project {
@@ -566,11 +563,16 @@ pub(super) fn open_intent(path: PathBuf) -> Intent {
 }
 
 pub(super) fn is_project_path(path: &std::path::Path) -> bool {
-    path.file_name().is_some_and(|name| {
+    path.is_dir() || path.file_name().is_some_and(|name| {
         name.to_string_lossy()
             .to_ascii_lowercase()
             .ends_with(".myth-project.json")
     })
+}
+
+pub(super) fn project_display_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map_or_else(|| "Myth project".into(), |name| name.to_string_lossy().into_owned())
 }
 
 pub(super) fn catalog_scene_for_path(project: &ProjectSession, path: &std::path::Path) -> Option<SceneId> {

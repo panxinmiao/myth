@@ -14,6 +14,7 @@ use crate::scene::session::EditorSession;
 use crate::demo_support::scenes as showcase_scenes;
 use crate::demo_support::scenes::ShowcaseProject;
 use crate::scene::workflow;
+use super::layout::StagedProject;
 
 pub struct WorkspaceInstall {
     pub project: ProjectSession,
@@ -41,16 +42,50 @@ fn create_candidate(
     path: &Path,
     name: String,
     renderer: ProjectRendererSettings,
-) -> Result<ProjectSession> {
+) -> Result<(ProjectSession, Option<StagedProject>)> {
     let path = std::path::absolute(path)?;
+    let legacy_manifest = !path.is_dir()
+        && path.file_name().is_some_and(|name| {
+            name.to_string_lossy().to_ascii_lowercase().ends_with(".myth-project.json")
+        });
+    let mut document = ProjectDocument::new(name);
+    document.renderer = renderer;
+    if !legacy_manifest {
+        return StagedProject::create(&path, document)
+            .map(|(project, staging)| (project, Some(staging)))
+            .map_err(project_error);
+    }
+    // Explicit manifest paths remain available to older callers. New editor
+    // projects always target a directory and use the standard layout above.
     require_new_file(&path)?;
     let root = path
         .parent()
         .ok_or_else(|| project_error("The project file needs a parent directory."))?;
     std::fs::create_dir_all(root)?;
-    let mut document = ProjectDocument::new(name);
-    document.renderer = renderer;
-    ProjectSession::create(path, document).map_err(project_error)
+    ProjectSession::create(path, document)
+        .map(|project| (project, None))
+        .map_err(project_error)
+}
+
+async fn publish_created_project(
+    install: WorkspaceInstall,
+    staging: Option<StagedProject>,
+) -> Result<WorkspaceInstall> {
+    let Some(staging) = staging else {
+        return Ok(install);
+    };
+    let active_scene = install.active_scene;
+    // Release loaded resources and rebuild file bases from the final directory.
+    // Staging and destination have the same parent, so scene-relative source
+    // URIs and sidecars retain their meaning without rewriting the saved files.
+    drop(install);
+    let root = staging.publish().map_err(project_error)?;
+    open_project(root.clone(), active_scene).await.map_err(|error| {
+        project_error(format!(
+            "Project was created in {}, but reopening it failed: {error}. The saved project remains available there.",
+            root.display(),
+        ))
+    })
 }
 
 fn target_path(project: &ProjectSession, path: &Path) -> Result<PathBuf> {
@@ -88,7 +123,7 @@ fn commit_catalog(project: &mut ProjectSession, written_scene: Option<&Path>) ->
         if let Some(path) = written_scene {
             project_error(format!(
                 "The scene was saved to {}, but its catalog could not be saved: {error}. \
-                 The current workspace was kept; the saved file may be opened independently.",
+                 The current workspace was kept.",
                 path.display()
             ))
         } else {
@@ -166,15 +201,23 @@ pub async fn save_standalone_scene(
     })
 }
 
-/// Create a project with a saved procedural starter scene and startup entry.
+/// Create a directory project with a saved starter scene and startup entry.
+/// Explicit legacy manifest destinations remain supported for existing callers.
 pub async fn create_project(
     path: PathBuf,
     name: String,
     renderer: ProjectRendererSettings,
 ) -> Result<WorkspaceInstall> {
-    let project = create_candidate(&path, name, renderer)?;
+    let (project, staging) = create_candidate(&path, name, renderer)?;
     let scene_path = project.root().join("scenes/main.mythscene");
-    create_scene(project, "Main".into(), scene_path).await
+    let install = create_scene(project, "Main".into(), scene_path).await.map_err(|error| {
+        if staging.is_some() {
+            project_error(format!("Project creation did not complete: {error}. No files were published to the selected folder; it can be retried when empty."))
+        } else {
+            error
+        }
+    })?;
+    publish_created_project(install, staging).await
 }
 
 /// Reopen a project, restoring a valid workspace selection or its startup scene.
@@ -408,7 +451,7 @@ pub async fn create_showcase_project(
     template: ShowcaseProject,
     renderer: ProjectRendererSettings,
 ) -> Result<WorkspaceInstall> {
-    let mut project = create_candidate(&path, template.label().into(), renderer)?;
+    let (mut project, staging) = create_candidate(&path, template.label().into(), renderer)?;
     require_new_file(&project.root().join("code"))?;
     // Reject all target collisions before writing the first scene.
     let mut planned = Vec::new();
@@ -433,11 +476,17 @@ pub async fn create_showcase_project(
         }
         .await;
         let (session, loaded) = result.map_err(|error| {
-            project_error(format!(
-                "Demo project creation did not complete: {error}. No project catalog was \
-                 published. Any completed scene files remain in {}.",
-                project.root().display()
-            ))
+            if staging.is_some() {
+                project_error(format!(
+                    "Demo project creation did not complete: {error}. No project was published. No files were published to the selected folder; it can be retried when empty."
+                ))
+            } else {
+                project_error(format!(
+                    "Demo project creation did not complete: {error}. No project catalog was \
+                     published. Any completed scene files remain in {}.",
+                    project.root().display()
+                ))
+            }
         })?;
         if first.is_none() {
             first = Some((id, session, loaded));
@@ -448,16 +497,31 @@ pub async fn create_showcase_project(
         &project,
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
     )
-    .map_err(|error| project_error(format!(
-        "Demo preview host creation did not complete: {error}. No project catalog was published. \
-         Completed scenes and any generated code remain in {}.", project.root().display()
-    )))?;
+    .map_err(|error| {
+        if staging.is_some() {
+            project_error(format!(
+                "Demo preview host creation did not complete: {error}. No project was published. No files were published to the selected folder; it can be retried when empty."
+            ))
+        } else {
+            project_error(format!(
+                "Demo preview host creation did not complete: {error}. No project catalog was published. \
+                 Completed scenes and any generated code remain in {}.", project.root().display()
+            ))
+        }
+    })?;
     project.document_mut().rust = Some(settings);
-    commit_catalog(&mut project, session.path.as_deref())?;
-    Ok(WorkspaceInstall {
+    commit_catalog(&mut project, session.path.as_deref()).map_err(|error| {
+        if staging.is_some() {
+            project_error(format!("Demo project creation did not complete: {error}. No files were published to the selected folder; it can be retried when empty."))
+        } else {
+            error
+        }
+    })?;
+    let install = WorkspaceInstall {
         project,
         active_scene: Some(id),
         session,
         loaded,
-    })
+    };
+    publish_created_project(install, staging).await
 }

@@ -22,6 +22,8 @@
 
 原平铺模块的公开 Rust 路径随之迁移，不在 crate 根保留旧 `pub use` 别名。此次整理不改变场景格式或行为 type ID，也不迁移已有用户项目的 `code/src` 文件。Grid/Volume 示例属于编辑器私有的 [`myth_editor_gpu_lights`](crates/gpu_lights/README.md)（`publish = false`），不进入引擎通用制作 API；引擎 crate 不依赖它。
 
+预览 SDK [`myth_preview`](crates/preview/README.md) 由编辑器工具链维护，源码归 `demo_apps/editor/crates/preview`。它供用户 Rust 项目链接，保留 crate 名和协议，不把它当作可任意破坏的私有实现。`myth_project` 继续独立维护项目格式、身份、路径与清单发现，不依赖编辑器或 GPU。
+
 ## M1：静态场景编辑闭环
 
 已建立场景树、对象属性、实时视口、拾取与变换工具，支持基本对象创建、复制和删除，以及撤销重做、新建、打开、保存、另存为和 glTF 导入。
@@ -168,6 +170,8 @@ Materials 库管理已绑定和未绑定的场景材质，支持搜索、重命�
 **M6a：工程基础（已接入代码）**。`myth_project` 提供可分发的 ProjectDocument、持久 ProjectId/SceneId、场景目录、启动项和共享渲染配置，与 `.myth-editor` 偏好分开。编辑器支持 New/Open/Save/Close Project、场景新建/加入/重命名/复制/移除/设启动；一次编辑一个场景，工程清单与场景分别维护修改状态。Create Portrait project 生成 Cinematic、Studio、Daylight 三份普通场景，共享外部资源来源并保留独立配置。
 
 场景路径相对清单、资源 URI 相对场景文件；加入工程不改变资源解析基目录。Save As 保持 SceneId，Duplicate 分配新 ID，移除条目不删除文件，普通保存不重写外部 GLB/贴图/HDR。目标场景准备并保存成功后才提交清单；失败保留当前会话。工程重新打开时恢复有效的最近场景，否则使用启动项；Play scene 仍运行当前编辑场景。Project Save As、运行时场景切换、多标签、叠加场景及可移植资源打包不属于 M6a。
+
+**M6a2：标准项目目录（已接入）**。创建与打开以项目根目录为目标，固定 `project.myth-project.json`，默认提供 `scenes/`、`assets/`、README 和 `.gitignore`。普通项目的 `code/` 按需创建，`.myth-editor/` 保存本地状态、构建与预览；Save project 自动更新当前目录内的清单。新目录生成在临时目录完成后发布，失败可重试。旧清单路径仍兼容：标准优先，否则唯一旧清单自动发现，多旧清单需显式选择，不自动改名或搬资源。项目/场景 schema、各场景资源 URI 基准保持不变。规范及迁移步骤见[项目目录指南](../../docs/editor-projects.md)。
 
 **M6b：行为组件与 Rust 项目宿主（已接入）**。行为拥有稳定实例 ID、节点归属、参数 schema、显式引用、启用状态与 BeforeAnimation / AfterAnimation 执行阶段。Rust 编译型行为通过项目注册表成为可创建的组件；编辑器支持生成行为源码、查看/编辑代码、构建并发现类型，以及多个类型和实例。独立播放会话支持暂停、单步和停止，修改 Rust 后重建并重新启动该会话；编辑器内预览继续用于动画和已有 codec。解释型脚本、动态库热替换及通用状态迁移尚未实现。使用方法见[行为组件说明](../../docs/behavior-components.md)。
 

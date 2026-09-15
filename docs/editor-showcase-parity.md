@@ -17,13 +17,15 @@
 
 ## 使用与预览
 
-1. 在编辑器的演示工程入口选择模板，为新的 `.myth-project.json` 选择一个新目录。
+1. 在 **File > Create demo project** 选择模板，在目录选择器中新建或选择空目录。编辑器生成标准 `project.myth-project.json`、`scenes/`、`assets/`、`code/`、README 和 `.gitignore`；无需指定 JSON 文件名。
 2. 在 Project 场景列表切换不同配置。修改场景后使用普通 Save；修改启动场景等项目配置后保存项目。
 3. 在 SceneLogic 中选择演示行为，编辑可见参数与节点/材质引用。编辑器内预览使用场景模拟时间，暂停时动态逻辑随模拟一起停止。
 4. 使用 Viewport preview 检查场景内动画与内置演示行为。使用 Play project 检查真实项目宿主及自己添加的 Rust 行为。
 5. 使用 New Rust behavior 创建自己的类型，Build 后添加实例；修改 Rust 源码后重新构建并重启播放会话。
 
 每个演示项目均自动生成 `code/Cargo.toml`、`code/src/main.rs` 和 `code/src/behaviors.rs`。宿主显式注册 Showcase 行为与自定义材质；保留 `behaviors::run` 提供的渲染扩展，Lumen Tides 的 GPU 光源才能参与渲染。编辑器生成的新行为模块与原注册文件分开存放。
+
+以后通过 **Open project folder...** 打开整个项目目录；**Save project** 更新当前目录内的清单。新建准备失败时保留当前作者会话，目标目录可重试。现有项目只打开，不覆盖重建。标准结构、旧清单兼容及搬迁规则见[项目目录指南](editor-projects.md)。
 
 ## 重点对照
 
@@ -55,7 +57,7 @@
 
 最后一轮回归通过 156 项编辑器单元测试、10 项宿主单元测试和 35 项格式/迁移测试；各新增场景、项目生成、Gaussian 编辑与原生二进制测试亦已通过。严格 Clippy 检查覆盖 `myth_scene_io`、`myth_preview`、`showcase`、`myth_editor` 的全部 targets，使用 `--no-deps -- -D warnings`。
 
-可用以下命令重复生成工程及画面对照。已有工程清单会被重开验证，不会覆盖重建。
+可用以下命令重复生成工程及画面对照。默认工程目录为 `target/showcase-demo-projects/<slug>/`，每个新工程使用标准 `project.myth-project.json`；已有可识别项目会被重开验证，不会覆盖重建。
 
 ```sh
 cargo run -p myth_editor --release --example showcase_projects

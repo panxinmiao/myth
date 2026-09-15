@@ -4,7 +4,94 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::{MAX_PROJECT_BYTES, ProjectDocument, Result, invalid};
+use crate::{MAX_PROJECT_BYTES, PROJECT_MANIFEST_FILE, ProjectDocument, Result, invalid};
+
+/// Resolve a project directory or an explicitly selected existing manifest.
+///
+/// A directory's standard manifest takes precedence. Without it, exactly one
+/// top-level `*.myth-project.json` legacy manifest is accepted. This never
+/// searches child directories, renames files, or changes their contents.
+pub fn resolve_project_manifest(path: impl AsRef<Path>) -> Result<PathBuf> {
+    let path = path.as_ref();
+    if fs::symlink_metadata(path)?.is_dir() {
+        let root = canonical_root(path)?;
+        return find_manifest(&root)?.ok_or_else(|| {
+            invalid(format!(
+                "no project manifest found in {}; expected {PROJECT_MANIFEST_FILE} or one legacy *.myth-project.json file",
+                root.display()
+            ))
+        });
+    }
+    let (path, _) = manifest_path(path)?;
+    check_regular_file(&path, true)?;
+    Ok(path)
+}
+
+pub(crate) fn find_manifest(root: &Path) -> Result<Option<PathBuf>> {
+    let standard = root.join(PROJECT_MANIFEST_FILE);
+    match fs::symlink_metadata(&standard) {
+        Ok(_) => {
+            check_regular_file(&standard, true)?;
+            return Ok(Some(standard));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".myth-project.json"))
+        {
+            check_regular_file(&entry.path(), true)?;
+            candidates.push(entry.path());
+        }
+    }
+    candidates.sort();
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.pop()),
+        _ => Err(invalid(format!(
+            "multiple project manifests found in {}; open a manifest file explicitly: {}",
+            root.display(),
+            candidates
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// Create missing root components one at a time, validating the existing parent
+/// before writing through it. In particular, do not create a project below a
+/// link or reparse point simply because its final directory does not exist yet.
+pub(crate) fn create_root(path: &Path) -> Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => canonical_root(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .ok_or_else(|| invalid("project directory has no parent"))?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| invalid("project directory needs a name"))?;
+            let parent = create_root(parent)?;
+            let root = parent.join(name);
+            match fs::create_dir(&root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            canonical_root(&root)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
 
 pub(crate) fn ordinary_path(path: PathBuf) -> PathBuf {
     #[cfg(windows)]

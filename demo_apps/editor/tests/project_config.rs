@@ -12,6 +12,7 @@ use myth_editor::project::config::load_project;
 use myth_editor::project::config::load_workspace;
 use myth_editor::project::config::remember_manifest;
 use myth_editor::project::config::remember_project;
+use myth_editor::project::config::remember_project_selection;
 use myth_editor::project::config::save_project;
 use myth_editor::project::config::save_workspace;
 
@@ -95,6 +96,8 @@ fn legacy_preferences_default_manifest_and_recent_scene_fields_without_rewriting
     let workspace = load_workspace(&directory.0);
     assert!(workspace.warning.is_none());
     assert!(workspace.config.last_manifest.is_none());
+    assert!(workspace.config.last_open_project.is_none());
+    assert!(workspace.config.project_to_reopen().is_none());
     assert_eq!(
         fs::canonicalize(workspace.config.last_project.unwrap()).unwrap(),
         fs::canonicalize(&selected).unwrap()
@@ -132,6 +135,11 @@ fn remembering_a_manifest_keeps_its_legacy_root_and_can_return_to_folder_mode() 
     let loaded = load_workspace(&startup);
     assert!(loaded.warning.is_none());
     assert_eq!(
+        fs::canonicalize(loaded.config.last_open_project.as_ref().unwrap()).unwrap(),
+        fs::canonicalize(&project_root).unwrap()
+    );
+    assert_eq!(loaded.config.project_to_reopen(), loaded.config.last_manifest.as_deref());
+    assert_eq!(
         fs::canonicalize(loaded.config.last_project.unwrap()).unwrap(),
         fs::canonicalize(&project_root).unwrap()
     );
@@ -147,11 +155,47 @@ fn remembering_a_manifest_keeps_its_legacy_root_and_can_return_to_folder_mode() 
     let folder_mode = load_workspace(&startup);
     assert!(folder_mode.warning.is_none());
     assert!(folder_mode.config.last_manifest.is_none());
+    assert!(folder_mode.config.project_to_reopen().is_none());
     assert_eq!(
         fs::canonicalize(folder_mode.config.last_project.unwrap()).unwrap(),
         fs::canonicalize(&project_root).unwrap()
     );
     assert_no_temporary_files(&startup);
+}
+
+#[test]
+fn standard_projects_remember_directories_and_old_manifest_preferences_still_reopen() {
+    let directory = Directory::new();
+    let startup = directory.folder("workspace");
+    let project_root = directory.folder("workspace/standard project");
+    let manifest = project_root.join(myth_project::PROJECT_MANIFEST_FILE);
+    let project_bytes = b"project data must not be rewritten by preferences";
+    fs::write(&manifest, project_bytes).unwrap();
+    let config_path = directory.file("workspace/.myth-editor/workspace.json", &serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "last_project": "standard project",
+        "last_manifest": format!("standard project/{}", myth_project::PROJECT_MANIFEST_FILE),
+    })).unwrap());
+    let legacy_bytes = fs::read(&config_path).unwrap();
+    let legacy = load_workspace(&startup);
+    assert!(legacy.warning.is_none());
+    assert_eq!(fs::canonicalize(legacy.config.project_to_reopen().unwrap()).unwrap(), fs::canonicalize(&manifest).unwrap());
+    assert_eq!(fs::read(&config_path).unwrap(), legacy_bytes, "loading old preferences must not rewrite them");
+
+    remember_project_selection(&startup, Some(&manifest), &project_root).unwrap();
+    let saved = load_workspace(&startup);
+    assert!(saved.warning.is_none());
+    assert_eq!(fs::canonicalize(saved.config.project_to_reopen().unwrap()).unwrap(), fs::canonicalize(&project_root).unwrap());
+    assert!(saved.config.last_manifest.is_none());
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(json.get("last_open_project").is_some());
+    assert!(json.get("last_manifest").is_none());
+    assert_eq!(fs::read(&manifest).unwrap(), project_bytes);
+
+    remember_project_selection(&startup, None, &project_root).unwrap();
+    let closed = load_workspace(&startup);
+    assert!(closed.config.project_to_reopen().is_none());
+    assert!(closed.config.last_project.is_some(), "closing a project keeps the asset-browser folder");
 }
 
 #[test]
@@ -380,6 +424,7 @@ fn deleted_project_or_invalid_workspace_falls_back_without_touching_scene_settin
         r#"{"schema_version":2,"last_project":null}"#,
         r#"{"schema_version":1,"last_project":""}"#,
         r#"{"schema_version":1,"last_project":"\u0000"}"#,
+        r#"{"schema_version":1,"last_project":null,"last_open_project":""}"#,
         r#"{"schema_version":1,"last_project":null,"global_path":"unexpected"}"#,
     ] {
         fs::write(&path, malformed).unwrap();

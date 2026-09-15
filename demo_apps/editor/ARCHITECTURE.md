@@ -62,7 +62,7 @@
 | --- | --- |
 | 场景作者文档 | `scene::session::EditorSession` 保存当前文档、选择、修改状态与历史；领域操作校验候选文档后提交事务 |
 | 未应用表单与制作草稿 | UI 和各领域面板持有；显式 Apply 才提交，切换对象、场景或进入后台操作时保护草稿。连续属性拖动可先预览文档修改，结束时合并为一次 Undo |
-| 项目与本地偏好 | `myth_project` 定义项目场景清单；`project` 管理工作区与 `.mytheditor` 偏好。编辑相机姿态和辅助线开关不写成场景对象 |
+| 项目与本地偏好 | `myth_project` 定义项目场景清单和目录发现规则；`project::layout` 创建标准布局，`project::workspace` 协调内容发布，`project::config` 管理 `.myth-editor` 偏好。编辑相机姿态和辅助线开关不写成场景对象 |
 | 编辑场景运行时 | `LoadedScene` 由 IO 创建。可安全同步的属性通过 `scene::runtime_sync` 或 `animation::runtime_sync` 安装；需要重建的操作在候选加载成功后替换 |
 | 临时制作与预览 | 动画姿态、材质预览和 Viewport preview 使用独立状态；播放时间、阻尼及行为运行结果不会因停止预览而自动写回作者文档 |
 | 项目原生运行 | `project::runtime` 构建项目代码并启动 `myth_preview` 宿主；项目 Rust 行为不动态加载进编辑器进程 |
@@ -85,10 +85,11 @@ Grid/Volume 代码示例位于 [`demo_apps/editor/crates/gpu_lights`](crates/gpu
 
 ## 模板归属
 
-编辑器源码模板按用途存放，生成的用户项目布局保持不变。
+编辑器源码模板按用途存放。新项目以目录为入口，固定使用 `project.myth-project.json`，创建 `scenes/`、`assets/`、`README.md` 和 `.gitignore`。`code/` 与 `.myth-editor/` 按需生成。完整约定见[项目目录指南](../../docs/editor-projects.md)。旧项目的清单名、目录和源码不自动迁移。
 
 | 模板 | 用途与生成位置 |
 | --- | --- |
+| [`project/templates/project_readme.md`](src/project/templates/project_readme.md) | 新项目根目录的 `README.md`，说明内容布局、代码入口和移动项目的条件 |
 | [`project/templates/project_behaviors.rs`](src/project/templates/project_behaviors.rs) | 普通项目的 `code/src/behaviors.rs`；标准注册表与项目 Rust 示例，使用 `myth_preview`，不要求 Showcase |
 | [`demo_support/templates/showcase_behaviors.rs`](src/demo_support/templates/showcase_behaviors.rs) | 演示工程的 `code/src/behaviors.rs`；显式注册 Showcase 并提供 Lumen 渲染适配器 |
 | [`behavior/templates/scene_behavior.rs`](src/behavior/templates/scene_behavior.rs) | 新建场景级 Rust Behavior 的源文件骨架 |
@@ -166,7 +167,7 @@ Grid/Volume 代码示例位于 [`demo_apps/editor/crates/gpu_lights`](crates/gpu
 
 验证入口随职责保留：局部规则使用领域单元测试，完整文档事务和实际 egui 交互使用 [`tests`](tests)，原生宿主与 GPU 输出使用 [`examples`](examples)。目录整理后的编译和运行结果以实际执行记录为准，历史里程碑记录不代替本次验证。
 
-## 本次整理验证（2026-09-15）
+## 模块整理验证（2026-09-15）
 
 - 166 项单元测试、61 项集成测试通过，覆盖动画制作、面板草稿、项目与多场景、保存和 Undo、重新导入、旧 GPU 组件及 Showcase 场景。
 - Editor、私有 GPU crate 与 Showcase 的所有 targets 通过严格 Clippy；Showcase 原生、WASM 和根目录 `hero_capture` 构建检查通过，已复现的 4 组未使用代码警告消除。
@@ -174,3 +175,12 @@ Grid/Volume 代码示例位于 [`demo_apps/editor/crates/gpu_lights`](crates/gpu
 - 24 项实际 GPU 图像比较通过；重新构建的私有 GPU 示例宿主能加载整理前保存的 Grid / Volume 场景，并完成模拟、窗口渲染和暂停 / 单步 / 继续 / 停止。
 
 此次拆分保留了既有测试和行为模板。另行核对应用方法及 UI 代码项，在规范化模块路径、导入和内部可见性后，方法体、控件 ID 与执行顺序保持一致。
+
+## 项目目录与预览 SDK 验证（2026-09-15）
+
+- 258 项测试通过：Editor 单元测试 159 项，项目格式库 39 项，预览 SDK 11 项，以及项目目录、工作区、配置、宿主 UI、扩展边界和演示项目集成测试 49 项。
+- 覆盖标准目录及旧清单发现、混合大小写歧义、旧工作区恢复、目录搬迁后资源重载、按需创建代码、失败重试、发布冲突及替换临时目录时的内容保护。
+- Editor、`myth_project` 和 `myth_preview` 的全部 targets / features 通过严格 Clippy；Release 编辑器和项目示例构建成功，16 个实际 GPU / UI smoke 状态通过。
+- 用新目录生成普通 Rust 行为项目，以独立 Cargo workspace 离线构建 Release 宿主；成功导出 `project.spinner` 目录并模拟 60 帧，节点旋转符合预期，作者场景文件保持不变。
+
+目录新建在独立暂存目录中准备内容，完成后发布并从最终路径重开；显式旧清单创建 API 保持原行为。项目与场景 schema 不变，Rust 预览 SDK 的包名和协议不变，旧本地 SDK path 依赖需要按迁移说明调整。

@@ -15,7 +15,7 @@
 
 ## 1. 通用工作流程
 
-1. 新建普通项目，然后选择 **File → New empty scene**。如果只需要单个场景，也可以先建空场景，稍后保存到项目。
+1. 使用 **File → New project...** 选择新建或空目录，生成标准项目；然后选择 **File → New empty scene**。已有项目通过 **Open project folder...** 选择其根目录。如果只需要单个场景，也可以先建空场景，稍后保存到项目。
 2. 通过 **File → Import glTF / GLB** 或 Content Browser 的 **Import → glTF / GLB...** 导入下表中的原始模型。各项路径相对仓库根目录。
 3. 在 Content Browser 的 **Scene library → Models** 中选择源模型，使用 **Place in scene** 可再次放置。每次放置获得独立的场景节点、动画绑定和骨骼绑定。源模型条目在删除全部实例后仍保留。
 4. 创建相机、灯光和所需组件。相机、灯光和材质的修改只影响当前场景文档；Play 的运行时变更不自动覆盖编辑状态。
@@ -25,6 +25,8 @@
 8. 保存场景，关闭后重开，再用内部 Play Scene 和独立项目预览分别检查。普通新项目宿主只含标准行为和项目代码；自定义行为及 GPU 渲染扩展需要项目显式接入。修改 Rust 后重新 Build，再启动新的预览会话。
 
 文中的内部 Play 对应工具栏 **Viewport preview**，独立预览对应 **Play project**。先完成一个基础场景，再用 **Project → Scenes → Duplicate active...** 创建光照变体；工程内 Save As 更新当前场景条目的路径，不会同时保留两个场景条目。
+
+项目使用根目录中的固定 `project.myth-project.json`，Save project 自动管理该文件；场景默认位于 `scenes/`，原生资源保存在各场景旁的 `.assets/`。可以先把源模型、HDR 等放入项目 `assets/` 再导入，或继续使用外部源；导入不会自动复制外部文件。普通项目首次创建 Rust Behavior 或初始化 Run settings 模板时生成 `code/`。目录及代码开发说明见[项目目录指南](editor-projects.md)。
 
 SceneLogic 默认新建目录仅包含标准通用类型。已有演示和旧 GPU 组件通过兼容层及通用 schema 表单继续查看、编辑、保存；要在普通项目中创建相应类型，应在项目代码中注册它，再 **Build / refresh behaviors** 导入类型目录。需要渲染扩展的组件还须接入宿主适配器，类型目录本身不包含可执行代码。演示项目模板显式接入这些依赖，编辑器不会重写已有用户项目。
 

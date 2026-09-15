@@ -39,7 +39,7 @@ pub(super) fn menu_bar(ui: &mut Ui, state: &mut UiState, input: &UiInput<'_>, ac
             ui.menu_button("File", |ui| {
                 for (label, command) in [
                     ("New project...", crate::project::catalog::CatalogCommand::NewProject),
-                    ("Open project...", crate::project::catalog::CatalogCommand::OpenProject),
+                    ("Open project folder...", crate::project::catalog::CatalogCommand::OpenProject),
                     ("Save project", crate::project::catalog::CatalogCommand::SaveProject),
                     ("Close project", crate::project::catalog::CatalogCommand::CloseProject),
                 ] {

@@ -40,7 +40,7 @@ pub fn draw(ui: &mut Ui, state: &mut CatalogUiState, editable: bool) -> Vec<Cata
     ui.horizontal_wrapped(|ui| {
         for (label, command) in [
             ("New project...", CatalogCommand::NewProject),
-            ("Open project...", CatalogCommand::OpenProject),
+            ("Open project folder...", CatalogCommand::OpenProject),
         ] {
             if ui.add_enabled(editable, Button::new(label)).clicked() {
                 commands.push(command);
@@ -110,9 +110,9 @@ pub fn draw(ui: &mut Ui, state: &mut CatalogUiState, editable: bool) -> Vec<Cata
             commands.push(CatalogCommand::CloseProject);
         }
     });
-    let manifest_path = project.path().display().to_string();
-    ui.add(egui::Label::new(compact_name(&manifest_path, 70)).truncate())
-        .on_hover_text(&manifest_path);
+    let project_root = project.root().display().to_string();
+    ui.add(egui::Label::new(compact_name(&project_root, 70)).truncate())
+        .on_hover_text(format!("Project folder: {project_root}\nManifest: {}", project.path().display()));
     egui::CollapsingHeader::new("Project name").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled(
@@ -488,7 +488,7 @@ mod tests {
         assert_ne!(harness.state.selected, harness.state.active_scene);
         for label in [
             "New project...",
-            "Open project...",
+            "Open project folder...",
             "Save project",
             "Close project",
             "New scene...",

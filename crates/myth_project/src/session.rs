@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::{ProjectDocument, Result, SceneId, file, invalid};
+use crate::{PROJECT_MANIFEST_FILE, ProjectDocument, Result, SceneId, file, invalid};
 
 /// One manifest and its last successfully saved authoring state.
 ///
@@ -19,6 +19,25 @@ pub struct ProjectSession {
 }
 
 impl ProjectSession {
+    /// Prepare a project directory using the standard manifest filename.
+    ///
+    /// Missing root directories are created, but the manifest is not written
+    /// until [`Self::save`]. Existing unrelated contents are retained, and an
+    /// existing standard or legacy manifest prevents creation. Tools create
+    /// conventional content and code subdirectories when needed; this method
+    /// does not copy assets or change scene resource paths.
+    pub fn create_in_directory(root: impl AsRef<Path>, document: ProjectDocument) -> Result<Self> {
+        document.validate()?;
+        let root = file::create_root(&std::path::absolute(root.as_ref())?)?;
+        if let Some(path) = file::find_manifest(&root)? {
+            return Err(invalid(format!(
+                "project manifest already exists: {}",
+                path.display()
+            )));
+        }
+        Self::create(root.join(PROJECT_MANIFEST_FILE), document)
+    }
+
     /// Prepare a new project at a fixed manifest path. The root must exist;
     /// catalog scene files may be created before the first save.
     pub fn create(path: impl AsRef<Path>, document: ProjectDocument) -> Result<Self> {
@@ -39,8 +58,10 @@ impl ProjectSession {
         Ok(session)
     }
 
+    /// Open a project directory or an explicit legacy manifest file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let (path, root) = file::manifest_path(path.as_ref())?;
+        let path = file::resolve_project_manifest(path)?;
+        let (path, root) = file::manifest_path(&path)?;
         let document = Arc::new(file::read(&path)?);
         let session = Self {
             saved: Some(document.clone()),
@@ -61,8 +82,15 @@ impl ProjectSession {
         Arc::make_mut(&mut self.document)
     }
 
+    /// The manifest file location. Retained for existing file-based callers.
     #[must_use]
     pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The resolved manifest file, even when the project was opened by directory.
+    #[must_use]
+    pub fn manifest_path(&self) -> &Path {
         &self.path
     }
 

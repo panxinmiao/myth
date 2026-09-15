@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod catalog;
 pub mod config;
+pub mod layout;
 pub mod panel;
 pub mod renderer_preferences;
 pub mod runtime;

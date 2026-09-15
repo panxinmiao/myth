@@ -10,7 +10,7 @@ use crate::scene::recovery;
 use crate::ui;
 use crate::scene::workflow;
 use super::{EditorApp, Intent, TaskResult, DeferredPreview, project_error};
-use super::files::{scene_display_name, project_scene_destination};
+use super::files::{open_intent, scene_display_name, project_scene_destination};
 
 impl EditorApp {
     pub(super) fn poll_project_runtime(&mut self) {
@@ -77,7 +77,7 @@ impl EditorApp {
                         self.edit_project(|document| document.rust = Some(settings));
                         self.poll_project_runtime();
                         self.ui_state.runtime.status = "Rust host configured. Build to discover project behaviors.".into();
-                        self.ui_state.record_event("Rust project configured; save the project manifest to retain this configuration.");
+                        self.ui_state.record_event("Rust project configured; save the project to retain this configuration.");
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -153,7 +153,7 @@ impl EditorApp {
                     self.edit_project(|document| document.rust = Some(settings));
                     self.poll_project_runtime();
                     project = self.project.clone().expect("configured project");
-                    self.ui_state.record_event("Rust host initialized; save the project manifest to retain its configuration.");
+                    self.ui_state.record_event("Rust host initialized; save the project to retain its configuration.");
                 }
                 let created = crate::behavior::sources::create(&project, &spec, self.ui_state.behavior_catalog())?;
                 let mut source = behavior_code_editor::read_source(&project, &created.path, spec.display_name)?;
@@ -283,8 +283,8 @@ impl EditorApp {
         });
     }
 
-    pub(super) fn remember_manifest(&mut self, manifest: Option<&std::path::Path>) {
-        if let Err(error) = project_config::remember_manifest(
+    pub(super) fn remember_project_selection(&mut self, manifest: Option<&std::path::Path>) {
+        if let Err(error) = project_config::remember_project_selection(
             &self.startup_dir,
             manifest,
             &self.ui_state.project.root,
@@ -328,7 +328,7 @@ impl EditorApp {
                         warnings.push(format!("Previous project settings were not saved: {error}"));
                     }
                     let Some(folder) = rfd::AsyncFileDialog::new()
-                        .set_title("Choose project folder")
+                        .set_title("Choose asset folder for standalone scenes")
                         .set_directory(root)
                         .pick_folder()
                         .await
@@ -361,7 +361,7 @@ impl EditorApp {
         }
         self.finish_inspector();
         match command {
-            ProjectCommand::OpenScene(path) => self.request(Intent::Open(Some(path))),
+            ProjectCommand::OpenScene(path) => self.request(open_intent(path)),
             ProjectCommand::Restore(snapshot) => self.request(Intent::Restore(snapshot)),
             ProjectCommand::CreateRecovery => self.create_recovery(true),
             ProjectCommand::PlanCleanup | ProjectCommand::PlanDelete(_) => {
