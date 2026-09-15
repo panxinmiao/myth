@@ -471,6 +471,54 @@ impl Renderer {
         Ok(())
     }
 
+    /// Creates a retained offscreen observer view on this renderer's device.
+    ///
+    /// The view owns its target, resource caches, render graph and temporal
+    /// history. It inherits the current renderer settings but does not follow
+    /// later settings changes automatically. Its `Rgba8UnormSrgb` target can be
+    /// sampled directly by UI rendered on the parent device; no GPU readback or
+    /// second adapter/device is needed. Keep the returned renderer across frames.
+    /// Gamma-space UI shaders (including myth_egui) must sample an explicitly
+    /// created `Rgba8Unorm` view of this target to avoid a second sRGB decode.
+    /// Its render attachment continues to use `Rgba8UnormSrgb`.
+    ///
+    /// Render observer views before the primary renderer, using the same already
+    /// evaluated scene and frame time. Observers do not acknowledge the scene's
+    /// mutation journal, commit shared Morph history or draw editing helpers.
+    /// Their own view and submitted-world histories still advance normally.
+    /// This preserves incremental extraction and velocity in the primary view.
+    /// Scene simulation and camera stepping remain the caller's responsibility.
+    ///
+    /// Returns an error before allocating GPU resources if this renderer is not
+    /// initialized, an extent is zero, or it exceeds the device's 2D texture limit.
+    pub fn create_offscreen_view(&self, width: u32, height: u32) -> Result<Self> {
+        let state = self
+            .context
+            .as_ref()
+            .ok_or(myth_core::RenderError::NotInitialized)?;
+        let wgpu_ctx = state.wgpu_ctx.create_offscreen_view(
+            &self.init_config,
+            &self.settings,
+            width,
+            height,
+        )?;
+        let mut view = Self::new(self.init_config.clone(), self.settings.clone());
+        #[cfg(feature = "3dgs")]
+        {
+            view.gaussian_shadow_projection_cache_enabled =
+                self.gaussian_shadow_projection_cache_enabled;
+        }
+        view.size = (width, height);
+        view.assemble_state(wgpu_ctx);
+        view.context
+            .as_mut()
+            .expect("offscreen renderer was assembled")
+            .render_frame
+            .extracted_scene
+            .set_observer_view();
+        Ok(view)
+    }
+
     /// Assembles the internal renderer state from a fully initialised GPU context.
     fn assemble_state(&mut self, wgpu_ctx: WgpuContext) {
         let resource_manager = ResourceManager::new(
@@ -2228,6 +2276,175 @@ mod tests {
             Renderer::new(RendererInitConfig::default(), RendererSettings::default());
         init_shared_headless_renderer(&mut renderer, 128, 128, None);
         renderer
+    }
+
+    #[test]
+    fn offscreen_view_rejects_uninitialized_and_invalid_extents() {
+        let renderer = Renderer::new(RendererInitConfig::default(), RendererSettings::default());
+        assert!(matches!(
+            renderer.create_offscreen_view(64, 64),
+            Err(myth_core::Error::Render(
+                myth_core::RenderError::NotInitialized
+            ))
+        ));
+        let renderer = init_headless_renderer();
+        let limit = renderer.device().unwrap().limits().max_texture_dimension_2d;
+        for (width, height) in [(0, 64), (64, 0), (limit + 1, 64), (64, limit + 1)] {
+            assert!(renderer.create_offscreen_view(width, height).is_err());
+        }
+        assert_eq!(renderer.size(), (128, 128));
+    }
+
+    #[test]
+    fn offscreen_view_shares_device_but_isolates_targets_settings_and_frame_state() {
+        let parent = init_headless_renderer();
+        let mut observer = parent.create_offscreen_view(64, 32).unwrap();
+        assert_eq!(observer.size(), (64, 32));
+        assert_eq!(observer.settings(), parent.settings());
+        assert_eq!(
+            observer.surface_format(),
+            Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+        );
+        assert!(
+            observer
+                .headless_texture()
+                .unwrap()
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC)
+        );
+        assert_ne!(
+            parent
+                .context
+                .as_ref()
+                .unwrap()
+                .render_frame
+                .render_state
+                .id,
+            observer
+                .context
+                .as_ref()
+                .unwrap()
+                .render_frame
+                .render_state
+                .id
+        );
+
+        // Using a child texture in a parent-device binding is the contract
+        // needed by an immediate-mode UI, and fails wgpu validation if the
+        // constructor accidentally requested a second logical device.
+        let device = parent.device().unwrap();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("offscreen shared-device regression"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let texture_view =
+            observer
+                .headless_texture()
+                .unwrap()
+                .create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                    ..Default::default()
+                });
+        let _binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("offscreen shared-device regression"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&texture_view),
+            }],
+        });
+        let settings = RendererSettings {
+            path: RenderPath::BasicForward,
+            ..observer.settings().clone()
+        };
+        observer.update_settings(settings);
+        observer.resize(48, 24);
+        assert_eq!(parent.size(), (128, 128));
+        assert_eq!(parent.settings().path, RenderPath::HighFidelity);
+        assert_eq!(observer.size(), (48, 24));
+        assert_eq!(observer.headless_texture().unwrap().width(), 48);
+    }
+
+    #[test]
+    fn offscreen_observer_preserves_primary_incremental_morph_and_helper_state() {
+        let mut parent = init_headless_renderer();
+        let mut observer = parent.create_offscreen_view(64, 64).unwrap();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let node = spawn_test_morph_box_with_delta(&mut scene, &assets, Vec3::new(0.2, 0.0, 0.0));
+        scene.replace_helper_batches(vec![helper_test_batch()]);
+        let camera = make_taa_camera();
+
+        for (frame_index, weight, previous) in [(0, 1.0, 0.0), (1, 0.5, 1.0), (2, 0.25, 0.5)] {
+            scene.set_morph_weights(node, vec![weight]);
+            scene
+                .edit_node(node)
+                .set_position(frame_index as f32 * 0.1, 0.0, 0.0);
+            scene.prepare_render();
+            let cursor = scene.render_mutations().cursor;
+            let entries = scene.render_mutations().entries.len();
+            let full_rebuild = scene.render_mutations().requires_full_rebuild;
+
+            render_frame(&mut observer, &mut scene, camera, &assets, frame_index);
+            let pending = scene.render_mutations();
+            assert_eq!(pending.cursor, cursor, "observer changed the scene journal");
+            assert_eq!(
+                pending.entries.len(),
+                entries,
+                "observer drained the scene journal"
+            );
+            assert_eq!(pending.requires_full_rebuild, full_rebuild);
+            assert_eq!(scene.helper_batches().len(), 1);
+            assert!(!execution_contains_pass(
+                observer.context.as_ref().unwrap(),
+                "Helper_Overlay"
+            ));
+            assert!(execution_contains_pass(
+                observer.context.as_ref().unwrap(),
+                "TAA_Resolve"
+            ));
+
+            render_frame(&mut parent, &mut scene, camera, &assets, frame_index);
+            assert!(scene.render_mutations().entries.is_empty());
+            assert!(execution_contains_pass(
+                parent.context.as_ref().unwrap(),
+                "Helper_Overlay"
+            ));
+            let mesh = scene.meshes.get(node).unwrap();
+            let uniforms = mesh.morph_uniforms();
+            assert!((uniforms.weights[0].x - weight).abs() <= f32::EPSILON);
+            assert!(
+                (uniforms.prev_weights[0].x - previous).abs() <= f32::EPSILON,
+                "observer consumed Morph velocity before the primary view"
+            );
+            drop(uniforms);
+            if frame_index > 0 {
+                for renderer in [&parent, &observer] {
+                    let stats = renderer
+                        .context
+                        .as_ref()
+                        .unwrap()
+                        .render_frame
+                        .last_render_world_sync_stats();
+                    assert_eq!(
+                        stats.full_rebuild_reason,
+                        RenderWorldFullRebuildReason::None
+                    );
+                    assert_eq!(stats.items_updated, 1);
+                }
+            }
+        }
+        assert_eq!(observer.readback_pixels().unwrap().len(), 64 * 64 * 4);
+        assert_eq!(parent.readback_pixels().unwrap().len(), 128 * 128 * 4);
     }
 
     fn init_headless_gpu_renderer(path: RenderPath, mode: GpuDrivenMode) -> Renderer {

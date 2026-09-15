@@ -423,6 +423,9 @@ bitflags! {
 /// Cull phase where each `RenderView` (main camera, shadow cascades, etc.)
 /// performs its own culling against this shared list.
 pub struct ExtractedScene {
+    /// An auxiliary view retains independent render history while leaving the
+    /// scene's shared journal and Morph history for its primary renderer.
+    observer_view: bool,
     /// All active render items (NOT frustum-culled).
     /// Each `RenderView` in the Cull phase filters and culls from this list.
     pub render_items: Vec<ExtractedRenderItem>,
@@ -594,6 +597,7 @@ impl ExtractedScene {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            observer_view: false,
             render_items: Vec::new(),
             render_world: PersistentRenderWorld::new(),
             render_world_pending: FxHashMap::default(),
@@ -644,6 +648,7 @@ impl ExtractedScene {
     #[must_use]
     pub fn with_capacity(item_capacity: usize) -> Self {
         Self {
+            observer_view: false,
             render_items: Vec::with_capacity(item_capacity),
             render_world: PersistentRenderWorld::new(),
             render_world_pending: FxHashMap::default(),
@@ -688,6 +693,14 @@ impl ExtractedScene {
             local_light_upload_cache: Vec::with_capacity(16),
             directional_light_upload_cache: Vec::with_capacity(4),
         }
+    }
+
+    pub(crate) fn set_observer_view(&mut self) {
+        self.observer_view = true;
+    }
+
+    pub(crate) fn is_observer_view(&self) -> bool {
+        self.observer_view
     }
 
     /// Clear data for reuse
@@ -1023,13 +1036,15 @@ impl ExtractedScene {
                 self.render_world.commit_reuse(&self.render_items);
             }
         }
-        let acknowledged = scene.acknowledge_render_mutations(mutation_cursor);
-        debug_assert!(
-            acknowledged,
-            "persistent RenderWorld rejected its exact Scene mutation cursor"
-        );
-        if !acknowledged {
-            self.render_world.invalidate_scene_authority();
+        if !self.observer_view {
+            let acknowledged = scene.acknowledge_render_mutations(mutation_cursor);
+            debug_assert!(
+                acknowledged,
+                "persistent RenderWorld rejected its exact Scene mutation cursor"
+            );
+            if !acknowledged {
+                self.render_world.invalidate_scene_authority();
+            }
         }
         self.gpu_driven_synopsis = if capture_gpu_driven_facts {
             self.render_world.synopsis()
@@ -1545,6 +1560,9 @@ impl ExtractedScene {
         render_lists: &RenderLists,
         draw_plans: &DrawPlanStore,
     ) {
+        if self.observer_view {
+            return;
+        }
         for &frame_source in draw_plans.emitted_morph_history_sources() {
             let Some(extracted_source) = render_lists.extracted_source(frame_source) else {
                 continue;

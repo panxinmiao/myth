@@ -3510,13 +3510,15 @@ impl<'a> FrameComposer<'a> {
             // frame's clean camera after Present has materialized the scene.
             // The earlier final-LDR capture and all temporal-history writers
             // remain independent; custom UI hooks consume the helper surface.
-            if let Some(view) = myth_gizmos::HelperView::new(
-                self.ctx.camera.unjittered_projection * self.ctx.camera.view_matrix,
-                glam::Vec2::new(
-                    self.frame_config.width as f32,
-                    self.frame_config.height as f32,
-                ),
-            ) {
+            if !self.ctx.extracted_scene.is_observer_view()
+                && let Some(view) = myth_gizmos::HelperView::new(
+                    self.ctx.camera.unjittered_projection * self.ctx.camera.view_matrix,
+                    glam::Vec2::new(
+                        self.frame_config.width as f32,
+                        self.frame_config.height as f32,
+                    ),
+                )
+            {
                 post_scene_blackboard.surface_out = self.ctx.helper_mesh_pass.add_to_graph(
                     &mut graph_ctx,
                     &view,

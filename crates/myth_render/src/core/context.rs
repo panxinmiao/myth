@@ -481,6 +481,49 @@ impl WgpuContext {
         })
     }
 
+    /// Creates a sampled offscreen target on the same logical GPU device.
+    /// Higher-level resource and temporal caches remain owned by its renderer.
+    pub(crate) fn create_offscreen_view(
+        &self,
+        init_config: &RendererInitConfig,
+        settings: &RendererSettings,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > limit || height > limit {
+            return Err(Error::General(format!(
+                "Offscreen view dimensions must be between 1 and {limit}, got {width}x{height}"
+            )));
+        }
+        let view_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        Ok(Self {
+            instance: None,
+            adapter: None,
+            adapter_info: self.adapter_info.clone(),
+            surface_recreation_requested: AtomicBool::new(false),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            surface: None,
+            config: None,
+            headless_texture: Some(Self::create_headless_texture(
+                &self.device,
+                width,
+                height,
+                view_format,
+            )),
+            target_width: width,
+            target_height: height,
+            depth_format: init_config.depth_format,
+            surface_view_format: view_format,
+            msaa_samples: 1,
+            anisotropy_clamp: settings.anisotropy_clamp,
+            render_path: settings.path,
+            pipeline_settings_version: 0,
+            gpu_driven_capabilities: self.gpu_driven_capabilities.clone(),
+        })
+    }
+
     /// Builds an isolated headless context around a process-shared test
     /// device. Each caller still owns its target texture and all higher-level
     /// renderer state; only the immutable wgpu device/queue handles are shared.
@@ -532,6 +575,10 @@ impl WgpuContext {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> wgpu::Texture {
+        // Rendering still targets the sRGB view. A gamma-space UI such as
+        // egui samples the paired Unorm view so hardware does not decode the
+        // texels before the UI shader applies its own gamma conversion.
+        let gamma_view_format = [format.remove_srgb_suffix()];
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Headless Render Target"),
             size: wgpu::Extent3d {
@@ -546,7 +593,11 @@ impl WgpuContext {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+            view_formats: if format.is_srgb() {
+                &gamma_view_format
+            } else {
+                &[]
+            },
         })
     }
 

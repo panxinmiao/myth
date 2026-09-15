@@ -289,6 +289,47 @@ impl UiPass {
         self.renderer.register_native_texture(device, view, filter)
     }
 
+    /// Rebinds a native texture while retaining its egui ID, for example after
+    /// resizing a live camera target. Call between UI submissions and provide a
+    /// view created on the same device. Submitted commands retain their prior
+    /// binding through wgpu, so no device wait or texture readback is needed.
+    /// Returns `false` for missing, managed, or already retired IDs.
+    pub fn update_native_texture(
+        &mut self,
+        device: &wgpu::Device,
+        id: egui::TextureId,
+        view: &wgpu::TextureView,
+        filter: wgpu::FilterMode,
+    ) -> bool {
+        if !matches!(id, egui::TextureId::User(_))
+            || self.renderer.texture(&id).is_none()
+            || self.textures_delta.0.free.contains(&id)
+        {
+            return false;
+        }
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("myth_egui_native_texture_sampler"),
+            mag_filter: filter,
+            min_filter: filter,
+            ..Default::default()
+        });
+        self.renderer
+            .update_external_texture(device, id, view, &sampler);
+        true
+    }
+
+    /// Retires an ID returned by [`Self::register_native_texture`] after the
+    /// next successfully submitted UI pass. Remove the image from UI before
+    /// requesting retirement; a skipped/failed frame keeps its binding alive.
+    pub fn free_native_texture(&mut self, id: egui::TextureId) {
+        if matches!(id, egui::TextureId::User(_))
+            && self.renderer.texture(&id).is_some()
+            && !self.textures_delta.0.free.contains(&id)
+        {
+            self.textures_delta.queue_free(id);
+        }
+    }
+
     /// Collects pending platform input for one egui frame.
     ///
     /// Run the returned token before calling [`Self::end_frame`]. Keeping the
