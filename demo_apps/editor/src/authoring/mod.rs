@@ -9,6 +9,7 @@ mod operations;
 mod query;
 mod schema;
 mod scope;
+mod texture_bindings;
 mod types;
 mod visual_settings;
 
@@ -21,6 +22,7 @@ pub use animation_inspection::{
 pub use operations::{prepare, prepare_builtin};
 pub use query::query;
 pub use schema::{capabilities, edit_request_schema, query_request_schema};
+pub use texture_bindings::MaterialTextureSlot;
 pub use types::*;
 pub use visual_settings::{
     BackgroundParameters, BackgroundSettingsSummary, BackgroundTextureMapping, BloomParameters,

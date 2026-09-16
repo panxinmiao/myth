@@ -210,11 +210,13 @@ fn summarize(
                     .map(|name| name.chars().take(256).collect()),
                 source_kind: visual_settings::texture_source_kind(texture).into(),
                 dimension: visual_settings::texture_dimension(texture).into(),
+                color_space: super::texture_bindings::color_space(texture),
                 allowed_uses: if texture.view_dimension() == wgpu::TextureViewDimension::D2 {
                     vec![
                         "ibl".into(),
                         "background_equirectangular".into(),
                         "background_planar".into(),
+                        "material_texture_slot".into(),
                     ]
                 } else {
                     Vec::new()

@@ -164,7 +164,7 @@ pub fn run() -> myth::Result<()> {
     let mut monitor_generation = 0;
     let mut monitor_frames = 0;
 
-    for frame_index in 0..340 {
+    for frame_index in 0..364 {
         let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
@@ -646,6 +646,14 @@ pub fn run() -> myth::Result<()> {
             }
             viewport.frame_bounds(&bounds);
         }
+        if frame_index == 340 {
+            state = UiState::default();
+            state.dock = DockTab::Assets;
+            let (root, catalog) = project_library_fixture(&base);
+            state.asset_library.open = true;
+            state.asset_library.root = Some(root);
+            state.asset_library.catalog = Some(Arc::new(catalog));
+        }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
@@ -936,7 +944,7 @@ pub fn run() -> myth::Result<()> {
         }
         if [
             3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223, 231, 247,
-            255, 267, 279, 283, 307, 331, 339,
+            255, 267, 279, 283, 307, 331, 339, 363,
         ]
         .contains(&frame_index)
         {
@@ -965,6 +973,7 @@ pub fn run() -> myth::Result<()> {
                 307 => "editor-previs-preview.png",
                 331 => "editor-greybox-library.png",
                 339 => "editor-camera-tools.png",
+                363 => "editor-project-library.png",
                 _ => "editor-agent-proposal.png",
             };
             if (199..=223).contains(&frame_index) {
@@ -1000,6 +1009,21 @@ pub fn run() -> myth::Result<()> {
                     "Greybox library must fit the screen: {window:?}"
                 );
             }
+            if frame_index == 363 {
+                let window = context
+                    .memory(|memory| {
+                        memory.area_rect(egui::Id::new("project_asset_library_window"))
+                    })
+                    .expect("Project library has a settled area");
+                assert!(
+                    screen_rect.expand(1.0).contains_rect(window),
+                    "Project library must fit the screen: {window:?}"
+                );
+                assert_eq!(
+                    state.asset_library.catalog.as_ref().unwrap().entries.len(),
+                    3
+                );
+            }
             save_frame(&mut engine, &base, final_viewport, name)?;
             screenshot_count += 1;
         }
@@ -1022,10 +1046,82 @@ pub fn run() -> myth::Result<()> {
         "camera monitor must render live scene views across editor frames"
     );
     assert_eq!(
-        screenshot_count, 25,
-        "all existing UI cases and the camera tools must render"
+        screenshot_count, 26,
+        "all existing UI cases and the project library must render"
     );
     Ok(())
+}
+
+fn project_library_fixture(
+    base: &Path,
+) -> (std::path::PathBuf, crate::assets::library::LibraryCatalog) {
+    use crate::assets::library::{self, AssetMetadata, LibraryKind};
+    let root = base
+        .join("target")
+        .join(format!("library-smoke-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let source = root.join("surface.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([174, 103, 72, 255]))
+        .save(&source)
+        .unwrap();
+    let mut catalog = library::LibraryCatalog::default();
+    for (name, encoding) in [
+        ("Terracotta color", TextureColorSpace::Srgb),
+        ("Roughness mask", TextureColorSpace::Linear),
+    ] {
+        let mut staged = library::stage_file(
+            &root,
+            &source,
+            LibraryKind::Texture,
+            AssetMetadata {
+                name: name.into(),
+                collection: "Surfaces/Ceramics".into(),
+                description: "Small fixture image imported through the project library workflow."
+                    .into(),
+                tags: vec!["ceramic".into(), "interior".into()],
+            },
+            encoding,
+        )
+        .unwrap();
+        staged.entry.facts = pollster::block_on(library::usage::validate_import(
+            &staged.entry,
+            staged.path(),
+        ))
+        .unwrap();
+        catalog = staged.publish().unwrap();
+    }
+    let mut document = SceneDocument::new();
+    document.assets.insert(
+        "ceramic".into(),
+        AssetDocument::Material(myth_scene_io::MaterialDocument::physical(
+            [0.68, 0.4, 0.28, 1.0],
+            0.4,
+            0.0,
+        )),
+    );
+    let mut staged = library::stage_bundle(
+        &root,
+        &document,
+        &root,
+        "ceramic",
+        AssetMetadata {
+            name: "Warm ceramic".into(),
+            collection: "Surfaces/Ceramics".into(),
+            description:
+                "Reusable standard PBR material. Add to a scene, then apply to a selected mesh."
+                    .into(),
+            tags: vec!["ceramic".into(), "warm".into()],
+        },
+    )
+    .unwrap();
+    staged.entry.facts = pollster::block_on(library::usage::validate_import(
+        &staged.entry,
+        staged.path(),
+    ))
+    .unwrap();
+    assert_eq!(catalog.entries.len(), 2);
+    catalog = staged.publish().unwrap();
+    (root, catalog)
 }
 
 fn long_timeline_scene(base: &Path) -> EditorSession {

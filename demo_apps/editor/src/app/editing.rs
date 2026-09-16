@@ -184,6 +184,10 @@ impl EditorApp {
             self.content_action(command);
             return;
         }
+        if let UiAction::AssetLibrary(command) = action {
+            self.asset_library_action(command);
+            return;
+        }
         if let UiAction::InspectBehavior(id) = action {
             if !self.block_unapplied() {
                 self.ui_state.inspect_behavior(&id);
@@ -232,7 +236,7 @@ impl EditorApp {
         match action {
             UiAction::Previs(_) => unreachable!("handled shot command"),
             UiAction::Agent(_) => unreachable!("handled assistant command"),
-            UiAction::Content(_) | UiAction::InspectBehavior(_) => {
+            UiAction::Content(_) | UiAction::AssetLibrary(_) | UiAction::InspectBehavior(_) => {
                 unreachable!("handled content command")
             }
             UiAction::ImportGaussian(format) => self.import_gaussian(None, format),
@@ -642,9 +646,15 @@ impl EditorApp {
 
     pub(super) fn install_candidate(&mut self, candidate: EditorSession) {
         if only_shots_changed(&self.session.document, &candidate.document) {
-            self.loaded.bindings.editor_metadata.clone_from(&candidate.document.editor_metadata);
+            self.loaded
+                .bindings
+                .editor_metadata
+                .clone_from(&candidate.document.editor_metadata);
             if let Some(pose) = &mut self.pose {
-                pose.loaded.bindings.editor_metadata.clone_from(&candidate.document.editor_metadata);
+                pose.loaded
+                    .bindings
+                    .editor_metadata
+                    .clone_from(&candidate.document.editor_metadata);
             }
             self.session = candidate;
             self.ui_state.reconcile(&self.session.document);
@@ -723,7 +733,10 @@ pub(super) fn install_authoring_runtime(
     loaded: &mut LoadedScene,
 ) -> AuthoringRuntimeInstall {
     if only_shots_changed(before, after) {
-        loaded.bindings.editor_metadata.clone_from(&after.editor_metadata);
+        loaded
+            .bindings
+            .editor_metadata
+            .clone_from(&after.editor_metadata);
         return AuthoringRuntimeInstall::Properties;
     }
     if before.animation != after.animation
@@ -743,13 +756,20 @@ pub(super) fn install_authoring_runtime(
     }
 }
 
-fn only_shots_changed(before: &myth_scene_io::SceneDocument, after: &myth_scene_io::SceneDocument) -> bool {
+fn only_shots_changed(
+    before: &myth_scene_io::SceneDocument,
+    after: &myth_scene_io::SceneDocument,
+) -> bool {
     let key = crate::previs::document::METADATA_KEY;
-    if before.editor_metadata.get(key) == after.editor_metadata.get(key) { return false; }
+    if before.editor_metadata.get(key) == after.editor_metadata.get(key) {
+        return false;
+    }
     let mut normalized = before.clone();
     if let Some(value) = after.editor_metadata.get(key) {
         normalized.editor_metadata.insert(key.into(), value.clone());
-    } else { normalized.editor_metadata.remove(key); }
+    } else {
+        normalized.editor_metadata.remove(key);
+    }
     normalized == *after
 }
 

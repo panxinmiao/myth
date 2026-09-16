@@ -2,6 +2,7 @@
 
 mod agent;
 mod agent_connections;
+mod asset_library;
 mod background;
 mod camera_monitor;
 mod editing;
@@ -70,6 +71,16 @@ impl Intent {
 }
 
 enum TaskResult {
+    Library {
+        root: PathBuf,
+        catalog: Box<crate::assets::library::LibraryCatalog>,
+        notice: String,
+    },
+    LibraryUse {
+        session: Box<EditorSession>,
+        loaded: Box<LoadedScene>,
+        asset: crate::assets::library::usage::ImportedAsset,
+    },
     Workspace {
         install: Box<WorkspaceInstall>,
         saved: bool,
@@ -179,6 +190,7 @@ pub struct EditorApp {
     ui_state: UiState,
     viewport: Viewport,
     camera_monitor: camera_monitor::CameraMonitorWorkspace,
+    asset_library: asset_library::LibraryWorkspace,
     task: Option<JoinHandle<IoResult<TaskResult>>>,
     project_task: Option<JoinHandle<IoResult<ProjectScan>>>,
     project_needs_refresh: bool,

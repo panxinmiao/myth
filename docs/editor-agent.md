@@ -6,6 +6,8 @@ Scene assistant 根据自然语言使用编辑器的结构化工具查询场景�
 
 镜头预演现已接入 24 种分类白模目录：`list_greybox_library` 查询与 GUI 相同的尺寸、标签和创建 ID，`create_proxy` 组装原生可编辑节点。Shot 创建、更新、删除、查询继续复用候选审核；`frame_subject` 计算基础几何构图，`describe_shot` 检查实际包围范围的投影。局部请求可用 `scope` 限定既有节点与 clip，越界整批拒绝。Apply 后仍为一次 Undo，不自动保存或导出。使用与边界见[白模库与摄影构图](editor-greybox-photography.md)；固定工具回放、GPU 验证与真实模型服务端到端验收分开记录。
 
+Assistant 还可使用[项目素材库](editor-asset-library.md)中的用户素材：先用 `query_asset_library` 查询登记后的模型、3D Gaussian、材质、纹理和环境，再用 `prepare_use_library_asset` 按稳定 ID 与版本加入隔离候选。返回的新场景资源 ID 可继续用于材质应用、`assign_texture` 贴图绑定和环境设置。连续放置与修改沿用同一个 proposal，Apply 后一次 Undo；导入项目素材仍由用户通过 Content Browser 完成。
+
 ## 连接模型服务
 
 打开底部的 **Assistant** 标签，或使用 **Window → Scene assistant**。展开 **Model connection**：

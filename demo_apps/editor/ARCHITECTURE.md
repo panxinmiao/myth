@@ -14,7 +14,7 @@
 | [`ui`](src/ui/mod.rs) | 菜单、层级树、通用属性检查器、工作区布局；持有面板状态，输出 `UiAction` |
 | [`scene`](src/scene/mod.rs) | `session` 持有作者文档、选择和 Undo；`workflow` 执行 IO 与构造运行时；`runtime_sync` 同步属性；`recovery` 管理恢复快照 |
 | [`project`](src/project/mod.rs) | `catalog` / `workspace` 管理项目与多场景；`assets` 诊断项目资源；`runtime` 管理 Rust 构建与宿主；`config` / `renderer_preferences` / `source_watch` 管理偏好和来源变化 |
-| [`assets`](src/assets/mod.rs) | `browser` 管理内容库和放置；`reimport` 合并来源更新；`gaussian` 负责导入与检查；`materials` 负责材质库、编辑与 SSS profile |
+| [`assets`](src/assets/mod.rs) | `browser` 管理场景内容和放置；`library` 管理项目素材索引、依赖副本、检索面板和实例化；`reimport` 合并来源更新；`gaussian` 负责导入与检查；`materials` 负责材质库、编辑与 SSS profile |
 | [`animation`](src/animation/mod.rs) | `authoring` / `curves` 与 `keyframes` 处理制作数据；`editor` / `workbench` 提供面板；`pose` / `preview` 隔离采样状态；`selection` / `runtime_sync` 协调选择和安装 |
 | [`behavior`](src/behavior/mod.rs) | `editor` 管理行为实例和草稿；`inspector` 根据 schema 生成表单；`sources` 生成、登记与定位 Rust 类型；`code_editor` 提供源码只读查看和外部编辑入口 |
 | [`viewport`](src/viewport/mod.rs) | `controller` 实现编辑导航、拾取和 Gizmo；`camera` 编辑场景镜头；`settings` 管理编辑相机偏好；`controls` 绘制视口工具；`input` 路由播放输入；`interaction` 定义共享变换模式 |
@@ -29,6 +29,7 @@
 | [`app/mod.rs`](src/app/mod.rs) | 应用状态、操作意图、后台结果和待处理会话类型；公开应用类型与 smoke 入口 |
 | [`app/lifecycle.rs`](src/app/lifecycle.rs) | `AppHandler` 初始化、窗口事件、逐帧更新、渲染与退出；收集输入和快捷键 |
 | [`app/agent.rs`](src/app/agent.rs) | 主线程工具调度、项目/场景/版本保护、异步候选加载与一次 Undo 提交、带来源信息的视口观察 |
+| [`app/asset_library.rs`](src/app/asset_library.rs) | 当前项目目录加载、文件选择、后台复制与验证、素材库发布、可撤销的场景使用；`app/agent/library.rs` 将同一套解析和实例化接入 Agent 候选 |
 | [`app/editing.rs`](src/app/editing.rs) | UI 编辑请求、Inspector 事务、场景候选安装、动画与姿态制作、场景和材质预览 |
 | [`app/files.rs`](src/app/files.rs) | 新建、打开、导入、保存、内容放置，以及未保存或未应用修改的处理 |
 | [`app/project.rs`](src/app/project.rs) | 项目命令、多场景清单操作、构建与独立宿主控制、行为源码命令 |
@@ -71,6 +72,8 @@
 | 项目原生运行 | `project::runtime` 构建项目代码并启动 `myth_preview` 宿主；项目 Rust 行为不动态加载进编辑器进程 |
 
 面板绘制返回类型化操作请求，不在 egui 绘制闭包中直接读写场景文件或安装运行时。应用完成 UI 后执行请求，后台任务返回候选结果或错误。加载失败应保留当前可用会话。新操作应沿用这条事务路径，避免只改运行时而丢失保存信息，或先删除当前场景再尝试加载。
+
+项目素材库与场景作者文档独立：`assets::library::storage` 保存 `assets/library/index.json` 及带摘要的文件副本，`usage` 用既有模型、Gaussian 和 Scene IO 工作流加载资源并分配新的场景 ID。库条目不是运行时实例或 prefab 继承关系。UI 和 Agent 共用 `resolve_entry` 与 `usage::instantiate`；库导入先暂存、引擎验证后发布，场景使用先构造完整候选再提交。场景引用普通资源路径，运行时和独立预览宿主不依赖素材库索引。格式、迁移和首版边界见[项目素材库指南](../../docs/editor-asset-library.md)。
 
 播放输入由 `viewport::input` 根据视口、实际镜头画面范围和 UI 交互状态路由。场景 Orbit 等运行时控制器属于标准行为；编辑导航由 `viewport::controller` 处理。新增控制器应复用引擎输入和行为接口，面板只提供参数与绑定入口。
 

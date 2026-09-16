@@ -8,6 +8,8 @@ Myth Editor 是位于 `demo_apps/editor` 的独立桌面应用，与引擎共享
 
 底部 **Previs** 提供[镜头预演工作区](../../docs/editor-previs.md)：Shot 引用场景相机和动画，支持帧范围、FPS、输出尺寸、单帧预览及可取消的 MP4 导出，随场景保存并沿用 Undo。**Greybox library** 提供 24 种按人物、建筑、家具和道具分类的可编辑白模，可搜索并查询尺寸；Content Browser、Window 与 Previs 共用此入口。Assistant 可使用同一目录组装场景，通过 `frame_subject` 构图、`describe_shot` 检查投影，并以 `scope` 校验局部修改。详见[白模库与摄影构图](../../docs/editor-greybox-photography.md)及[来源与许可](third_party/blockout/README.md)。视频导出需 PATH 中的 `ffmpeg`（libx264）和 `ffprobe`，只采样选定动画，不执行 SceneLogic/Behavior。
 
+**Content Browser > Project library** 提供[项目素材库](../../docs/editor-asset-library.md)：导入 GLTF/GLB、3D Gaussian、颜色/数据贴图和 HDR 环境，或保存当前场景的标准材质及贴图依赖。素材复制到项目目录，同一项目多个场景与 Assistant 共享；支持分类、标签、描述和搜索。导入不会自动放置对象，使用素材时创建可撤销的场景实例或资产。
+
 ## 启动
 
 在仓库根目录执行：
@@ -26,6 +28,8 @@ cargo run -p myth_editor --release -- "D:/my-project"
 首次编译会构建引擎和图形依赖，耗时长于后续启动。
 
 无窗口的 GPU 验证可运行 `cargo run -p myth_editor -- --smoke-test`，它使用实际场景、视口和面板生成 `target/editor-smoke.png`（材质与资源）、`target/editor-animation.png`（动画定位与 SceneLogic）、`target/editor-playback.png`（自动推进）、`target/editor-keyframes.png`（关键帧）和 `target/editor-imported-playback.png`（真实 GLB 骨骼动画播放）。会话及保存流程测试使用 `cargo test -p myth_editor`。
+
+项目素材库还生成 `target/editor-project-library.png`。该阶段把小型图片和标准材质实际导入 `target/library-smoke-<ID>/`，验证加载、登记和面板布局，不访问日常项目或模型服务配置。
 
 M3b1 还生成 `target/editor-long-names.png`、`target/editor-project-assets.png`、`target/editor-project-dependencies.png` 和 `target/editor-recovery.png`。smoke 的恢复数据只写入 `target/editor-smoke-project`，不进入日常项目的恢复目录。
 

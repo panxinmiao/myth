@@ -2,5 +2,6 @@
 
 pub mod browser;
 pub mod gaussian;
+pub mod library;
 pub mod materials;
 pub mod reimport;

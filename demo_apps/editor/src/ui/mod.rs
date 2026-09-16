@@ -377,13 +377,21 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 });
             }
             DockTab::Assets => {
-                if ui
-                    .button("Greybox library")
-                    .on_hover_text("Browse reusable scene parts by category and size.")
-                    .clicked()
-                {
-                    state.previs.library.open = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("Project library")
+                        .on_hover_text("Import and organize reusable project assets for scene creation and the assistant.")
+                        .clicked()
+                    {
+                        state.asset_library.open = true;
+                    }
+                    if ui
+                        .button("Greybox library")
+                        .on_hover_text("Browse reusable scene parts by category and size.")
+                        .clicked()
+                    {
+                        state.previs.library.open = true;
+                    }
+                });
                 actions.extend(
                     crate::assets::browser::draw(
                         ui,
@@ -648,6 +656,32 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         )
         .into_iter()
         .map(UiAction::BehaviorCode),
+    );
+    let library_material = state
+        .selected_asset
+        .as_deref()
+        .filter(|id| {
+            matches!(
+                input.document.assets.get(*id),
+                Some(myth_scene_io::AssetDocument::Material(_))
+            )
+        })
+        .or_else(|| {
+            input
+                .selection
+                .and_then(|id| input.document.nodes.iter().find(|node| node.id == id))
+                .and_then(|node| node.mesh.as_ref())
+                .map(|mesh| mesh.material.as_str())
+        });
+    actions.extend(
+        crate::assets::library::panel::draw(
+            root_ui.ctx(),
+            &mut state.asset_library,
+            editable,
+            library_material,
+        )
+        .into_iter()
+        .map(UiAction::AssetLibrary),
     );
     let (response, overlay_blocked) = central.inner;
     let viewport_blocked = popup_was_open || overlay_blocked;

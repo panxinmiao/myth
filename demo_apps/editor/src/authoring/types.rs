@@ -192,6 +192,14 @@ pub enum EditOperation {
         node: EntityRef,
         material: EntityRef,
     },
+    /// Bind or clear an existing texture; importing source files is a separate
+    /// host operation. Color/data slots require matching texture color space.
+    AssignTexture {
+        material: EntityRef,
+        slot: super::texture_bindings::MaterialTextureSlot,
+        #[serde(deserialize_with = "required_nullable_texture_id")]
+        texture_id: Option<String>,
+    },
     /// Copy the mesh's complete material and rebind only this mesh. Textures
     /// remain shared, and glTF source/overrides and advanced fields are retained.
     MakeMaterialUnique {
@@ -396,6 +404,7 @@ pub enum QueryItem {
         name: Option<String>,
         source_kind: String,
         dimension: String,
+        color_space: Option<myth_scene_io::TextureColorSpace>,
         /// Uses supported by the current authoring tools, not all engine uses.
         allowed_uses: Vec<String>,
     },

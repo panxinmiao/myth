@@ -20,6 +20,9 @@ MyProject/
     models/
     textures/
     environments/
+    library/                    # 首次导入项目素材时生成
+      index.json                # 分类、标签、稳定 ID 与资源版本
+      entries/                  # 素材及其完整受支持依赖
   code/                         # 普通项目按需创建，演示项目包含宿主
     Cargo.toml
     Cargo.lock
@@ -42,6 +45,7 @@ MyProject/
 | `scenes/` | 默认场景目录。清单可登记项目目录内的其他场景路径；每份场景保持独立作者状态。 |
 | `<场景文件名>.assets/` | 场景 Save 生成的原生几何、图片、动画和 Gaussian 等二进制数据。它是场景内容，应随场景保存和迁移，不是可随意删除的构建缓存。 |
 | `assets/` | 共享源模型、纹理、HDR、LUT 等的推荐位置。子目录由用户按内容需要组织；新模板只创建 `assets/` 本身。 |
+| `assets/library/` | [项目素材库](editor-asset-library.md)管理的索引与文件副本。多个场景和 Assistant 共享，随项目迁移；属于项目内容，不是缓存。 |
 | `code/` | 可选 Rust 应用。普通项目首次创建 Behavior 或初始化 Rust 模板时生成；已有代码可通过 Run settings 绑定。 |
 | `.myth-editor/` | 编辑器本地偏好、恢复快照、临时预览和默认构建产物。新项目的 `.gitignore` 排除此目录，也排除 `code/target/`。 |
 | `README.md`、`.gitignore` | 新建项目自带的使用说明与版本管理默认规则。打开旧项目不会补写或覆盖已有文件。 |

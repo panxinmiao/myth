@@ -270,6 +270,19 @@ pub fn edit_request_schema() -> Value {
             "Copy the mesh's complete material and rebind only this mesh. Texture bindings, advanced parameters and glTF source/overrides are retained. Use the alias to edit the new material in the same request.",
         ),
         operation(
+            "assign_texture",
+            vec![
+                ("material", reference("entity_ref")),
+                (
+                    "slot",
+                    enumeration(&super::texture_bindings::MaterialTextureSlot::NAMES),
+                ),
+                ("texture_id", optional(text())),
+            ],
+            &[],
+            "Bind an existing 2D scene texture ID, or null to clear; retain UV transform. map/emissive_map/specular_map/sheen_color_map accept color textures with their declared sRGB or linear encoding (ordinary color images usually use sRGB); all other slots require linear data. Query textures first. Physical supports all listed slots; Phong supports map/normal_map/specular_map/emissive_map; Unlit supports map. Custom materials require their own schema. Shared material changes affect all users; use make_material_unique for one mesh.",
+        ),
+        operation(
             "set_light",
             vec![
                 ("node", reference("entity_ref")),
@@ -612,7 +625,7 @@ pub fn capabilities() -> CapabilityCatalog {
         ],
         limitations: vec![
             "No file access, source-code execution, import, GPU-light authoring, arbitrary JSON replacement or reparenting of existing objects. Deletion retains shared assets and rejects dangling references.".into(),
-            "Material editing supports selected standard parameters only and affects all asset users. Make a material unique to edit one mesh independently; custom parameter schemas and material type conversion are unsupported.".into(),
+            "Material editing supports selected standard parameters and validated 2D texture slots, and affects all asset users. Make a material unique to edit one mesh independently; custom parameter schemas and material type conversion are unsupported.".into(),
             "Light kind conversion and advanced shadow editing are not exposed by this API.".into(),
             "Appearance tools accept only existing 2D texture IDs. Procedural sky, cubemap assignment, LUT/lens-effect editing, SSSS registries and SSAO/SSGI/SSR editing are not exposed. Disable active procedural sky in the editor before replacing its map or background.".into(),
             "Scene camera AA is authored scene data; editor camera overrides and renderer/device preferences are separate. Tools allow only guaranteed MSAA counts 1/4. High Fidelity is required for post-processing/FXAA/TAA; MSAA above one sample prevents SSGI/SSR for that view.".into(),

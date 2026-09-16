@@ -364,8 +364,14 @@ fn queries_expose_existing_texture_uses_and_effective_settings_without_dense_dat
     assert_eq!(wire["items"][1]["name"], "studio.hdr");
     assert_eq!(
         wire["items"][1]["allowed_uses"],
-        json!(["ibl", "background_equirectangular", "background_planar"])
+        json!([
+            "ibl",
+            "background_equirectangular",
+            "background_planar",
+            "material_texture_slot"
+        ])
     );
+    assert_eq!(wire["items"][1]["color_space"], "linear");
     assert!(!wire.to_string().contains("private/"));
     assert!(!wire.to_string().contains("uri"));
     let settings = query(&session.document, &query_kind(QueryKind::SceneSettings)).unwrap();

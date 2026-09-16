@@ -461,6 +461,28 @@ fn apply_operation(
                 "Copy complete material for one mesh; retain textures, source and advanced parameters",
             ))
         }
+        EditOperation::AssignTexture {
+            material,
+            slot,
+            texture_id,
+        } => {
+            let material = resolve(&material, aliases, EntityKind::Material)?;
+            if let Some(id) = &texture_id {
+                valid_text(id, "texture id", 1024)?;
+                super::texture_bindings::validate_texture(document, id, slot)?;
+            }
+            *document =
+                materials::assign_texture(document, &material, slot.name(), texture_id.as_deref())?;
+            Ok(summary(
+                "assign_texture",
+                vec![material],
+                format!(
+                    "Bind {} to {}; retain UV transform and all other slots",
+                    texture_id.as_deref().unwrap_or("no texture"),
+                    slot.name()
+                ),
+            ))
+        }
         EditOperation::SetLight { node, parameters } => {
             let id = node_id(document, &node, aliases)?;
             validate_light(&parameters)?;

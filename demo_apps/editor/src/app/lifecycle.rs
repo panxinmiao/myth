@@ -81,6 +81,7 @@ impl AppHandler for EditorApp {
             ui_state: UiState::default(),
             viewport: Viewport::default(),
             camera_monitor: super::camera_monitor::CameraMonitorWorkspace::default(),
+            asset_library: super::asset_library::LibraryWorkspace::default(),
             task: None,
             project_task: None,
             project_needs_refresh: true,
@@ -161,6 +162,7 @@ impl AppHandler for EditorApp {
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         self.poll_previs();
         self.poll_task();
+        self.poll_asset_library();
         self.poll_project_runtime();
         self.poll_agent(engine);
         self.background_work();

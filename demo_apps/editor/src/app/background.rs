@@ -345,6 +345,41 @@ impl EditorApp {
         }
         let result = pollster::block_on(self.task.take().expect("finished task"));
         match result {
+            Ok(Ok(TaskResult::Library {
+                root,
+                catalog,
+                notice,
+            })) => {
+                if self
+                    .project
+                    .as_ref()
+                    .is_some_and(|project| project.root() == root)
+                {
+                    self.ui_state.asset_library.catalog = Some(Arc::new(*catalog));
+                    self.ui_state.asset_library.error = None;
+                    self.ui_state.asset_library.notice = Some(notice.clone());
+                    self.ui_state.record_event(notice);
+                    self.project_needs_refresh = true;
+                }
+            }
+            Ok(Ok(TaskResult::LibraryUse {
+                session,
+                loaded,
+                asset,
+            })) => {
+                self.install_scene(*session, *loaded, false);
+                if matches!(
+                    asset.kind,
+                    crate::assets::library::LibraryKind::Material
+                        | crate::assets::library::LibraryKind::Texture
+                        | crate::assets::library::LibraryKind::Environment
+                ) {
+                    self.ui_state.selected_asset = Some(asset.id);
+                    self.ui_state.inspector = crate::ui::InspectorTab::Material;
+                    self.ui_state.dock = crate::ui::DockTab::Assets;
+                }
+                self.ui_state.asset_library.notice = Some("Added to the scene. Undo removes this use; the shared library entry is retained.".into());
+            }
             Ok(Ok(TaskResult::Workspace { install, saved })) => {
                 if !saved {
                     self.close_material_preview();
