@@ -1,6 +1,6 @@
 # 场景、相机、渲染视图与窗口的组合模型
 
-状态：设计约定，尚未完成运行时迁移。本文定义引擎层的目标边界；下文新接口和类型名为设计名，不是可直接调用的现有 API。素材预览和画中画应建立在同一套组合模型上，应用接入范围见[编辑器预览设计](editor-views-and-previews.md)。
+状态：设计约定，尚未完成运行时迁移。本文定义引擎层的目标边界；下文新接口和类型名为设计名，不是可直接调用的现有 API。素材预览和画中画应建立在同一套组合模型上，应用接入范围见[编辑器预览设计](editor-views-and-previews.md)，实施成本与单视图性能约束见[重构评估](render-view-refactor-assessment.md)。
 
 ## 六种独立职责
 
@@ -33,7 +33,7 @@ ViewInstance 通过引用选择 SceneFrame 和 CameraSample，输出到逻辑 Re
 | 材质球、缩略图或离线导出 | 独立临时场景或指定 SceneFrame → 离屏输出；可以没有窗口 |
 | 工具面板从主窗口分离 | 改变 PresentationViewport 的承载窗口；输出规格不变时可保留 ViewId、目标与历史 |
 
-每个独立渲染视图拥有自己的逻辑输出。首版采用一视图一组离屏附件，便于隔离和组合；将来允许通过明确依赖在 atlas、共享附件或 Surface 中直接渲染。多个视图写同一区域时必须显式声明合成、清除、加载与顺序，不能无规则地覆盖。物理纹理池复用需尊重历史和消费者生命周期。
+每个独立渲染视图拥有自己的逻辑输出，逻辑输出不强制新增离屏纹理。单窗口单视图保留现有 Surface 输出、RDG 转发折叠和已有中间附件复用，不为多视图抽象增加一次整屏 copy/合成。画中画、素材预览或跨窗口复用确实需要可采样图像时，才按需求物化离屏输出。直接输出 Surface 的结果仅在当前呈现帧有效；需要保留或交给多个消费者的输出使用具有相应生命周期的纹理。后续 atlas 或多个视图写同一区域必须显式声明合成、清除、加载与顺序。物理纹理池复用需尊重历史和消费者生命周期。
 
 相机定义可以跨场景复用；节点姿态引用仍带场景身份。将场景 A 的节点相机用于场景 B 时，必须显式解析 A 的已发布姿态，并约定坐标映射与时间来源。普通接口优先支持目标场景的节点相机或外部相机样本，不能把无效 NodeHandle 当作“自由组合”。
 
@@ -118,7 +118,7 @@ GPU 设备丢失会使设备代次及相关视图历史失效，场景作者数�
 | 当前实现 | 迁移目标 |
 | --- | --- |
 | [`Camera`](../crates/myth_scene/src/camera.rs) 混合镜头、viewport_size、jitter 和可消费 cut | 镜头/姿态来源只读求值；逐视图状态独立，cut 使用版本 |
-| [`Engine::resize` / `begin_frame`](../crates/myth_app/src/engine.rs) 修改活动相机尺寸、推进相机并渲染活动场景 | 保留为单场景单视图便利入口，内部委托通用会话与视图接口 |
+| [`Engine::resize` / `compose_frame`](../crates/myth_app/src/engine.rs) 修改活动相机尺寸、推进相机并渲染活动场景 | 保留为单场景单视图便利入口，内部委托通用会话与视图接口 |
 | [`TemporalDomainKey`](../crates/myth_render/src/graph/core/persistent.rs) 以 scene + camera 分域 | 以稳定视图身份隔离；同相机可供多个不同配置的视图使用 |
 | [`extract_into`](../crates/myth_render/src/graph/extracted.rs) 接受可变 Scene，并按角色确认 journal | 场景发布者负责相机无关同步；视图读取发布结果做独立准备 |
 | [`Skeleton`](../crates/myth_scene/src/skeleton.rs) 求值时 latch previous，Morph previous 由 Scene 渲染提交维护 | 保留模拟内部需要的状态；渲染 previous 按视图上次成功提交选择 |
