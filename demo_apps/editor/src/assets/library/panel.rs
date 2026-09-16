@@ -402,14 +402,19 @@ fn draw_toolbar(
 
 fn draw_filters(ui: &mut egui::Ui, state: &mut LibraryUiState) {
     ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut state.search)
-                .hint_text("Search name, description or tags")
-                .desired_width((ui.available_width() - 50.0).max(80.0)),
-        );
-        if ui.small_button("Clear").clicked() {
-            state.search.clear();
-        }
+        // Lay out the trailing button first: its measured width depends on
+        // fonts and padding. Guessing it makes the row overflow a little every
+        // frame, which egui's resizable Window feeds back into its next width.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Clear").clicked() {
+                state.search.clear();
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut state.search)
+                    .hint_text("Search name, description or tags")
+                    .desired_width(f32::INFINITY),
+            );
+        });
     });
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("project_library_kind")
@@ -772,8 +777,10 @@ mod tests {
 
     impl Harness {
         fn new(state: LibraryUiState, width: f32) -> Self {
+            let context = egui::Context::default();
+            crate::ui::configure_style(&context);
             Self {
-                context: egui::Context::default(),
+                context,
                 state,
                 screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0)),
             }
@@ -821,6 +828,65 @@ mod tests {
                 ));
             }
             commands
+        }
+
+        fn resize_width(&mut self, delta: f32) {
+            let from = self.state.window_rect.unwrap().right_center();
+            let to = from + egui::vec2(delta, 0.0);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for events in [
+                vec![egui::Event::PointerMoved(from)],
+                vec![button(from, true)],
+                vec![egui::Event::PointerMoved(to)],
+                vec![button(to, false)],
+            ] {
+                assert!(self.frame(true, events).is_empty());
+            }
+            self.settle(true);
+        }
+
+        fn assert_stable(&mut self, description: &str) {
+            let before = self.state.window_rect.unwrap();
+            for frame in 0..120 {
+                assert!(self.frame(true, Vec::new()).is_empty());
+                let after = self.state.window_rect.unwrap();
+                assert!(
+                    (after.size() - before.size()).abs().max_elem() <= 1.0,
+                    "{description}, idle frame {frame}: {before:?} -> {after:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn library_window_stays_still_between_resizes() {
+        for width in [480.0, 1440.0] {
+            for populated in [false, true] {
+                let entries = populated.then(|| entry("chair", LibraryKind::Model, "Chair"));
+                let mut harness = Harness::new(state(catalog(entries)), width);
+                harness.settle(true);
+                let before = harness.state.window_rect.unwrap();
+                harness.assert_stable(&format!("screen {width}, populated {populated}"));
+                harness.resize_width(-80.0);
+                let smaller = harness.state.window_rect.unwrap();
+                assert!(
+                    smaller.width() < before.width() - 50.0,
+                    "window must shrink after dragging its edge: {before:?} -> {smaller:?}"
+                );
+                harness.assert_stable("after shrinking");
+                harness.resize_width(50.0);
+                let larger = harness.state.window_rect.unwrap();
+                assert!(
+                    larger.width() > smaller.width() + 30.0,
+                    "window must grow after dragging its edge: {smaller:?} -> {larger:?}"
+                );
+                harness.assert_stable("after growing");
+            }
         }
     }
 
