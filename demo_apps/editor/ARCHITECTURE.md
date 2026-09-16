@@ -60,6 +60,8 @@
 
 ## 文档、界面与运行时边界
 
+视图、素材预览与原生窗口的现状和分层方案见[多视图与素材预览设计](../../docs/editor-views-and-previews.md)。现有 Camera monitor 共享主 GPU 设备；独立素材场景还需补齐离屏 owner 提交语义，标准 AppRunner 与 myth_egui 目前仍是单原生窗口接线。
+
 作者数据以 `SceneDocument` 为准，运行时 `Scene` 及其资源是文档加载或预览得到的状态。保持这一区分，才能让保存、Undo 和停止播放具有一致含义。
 
 | 状态 | 所有者与规则 |
