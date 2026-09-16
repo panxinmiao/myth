@@ -1,9 +1,10 @@
-//! A preview-owned temporal camera preserves scene lens settings and fits its
-//! image inside the physical window. Black bars mask pixels outside that image.
+//! Read-only preview camera framing over a persistent rendering view.
+//! Black bars mask pixels outside the authored lens image.
 
-use myth::prelude::{Camera, Mat4, NodeHandle, Scene, Vec2, Vec3};
+use myth::prelude::{Mat4, Scene, Vec2, Vec3};
 use myth::renderer::graph::core::{ExecuteContext, PassNode, RenderTargetOps, TextureNodeId};
-use myth::scene::{Frustum, RenderCamera};
+use myth::renderer::{PreparedViewCamera, ViewInstance};
+use myth::scene::{CameraProjectionFit, Frustum};
 use myth::scene_io::CameraDocument;
 use myth::wgpu;
 
@@ -20,48 +21,34 @@ fn fs() -> @location(0) vec4f {
 }
 ";
 
-#[derive(PartialEq)]
-struct CameraKey {
-    scene: u32,
-    node: NodeHandle,
-    identity: u128,
-    settings: CameraDocument,
-    size: [u32; 2],
-    temporal: bool,
-}
-
-struct CachedCamera {
-    key: CameraKey,
-    camera: Camera,
-}
-
-#[derive(Default)]
-pub(crate) struct PreviewCamera {
-    cached: Option<CachedCamera>,
-}
+pub(crate) struct PreviewCamera;
 
 pub(crate) struct CameraFrame {
-    pub camera: RenderCamera,
+    pub camera: PreparedViewCamera,
     pub bars: [[u32; 4]; 4],
 }
 
 impl PreviewCamera {
-    pub fn snapshot(
-        &mut self,
-        scene: &mut Scene,
+    /// Resolve the source without consuming cuts or advancing jitter. Only
+    /// FrameComposer's successful GPU submission commits the supplied view.
+    pub fn prepare(
+        renderer: &myth::Renderer,
+        view: &mut ViewInstance,
+        scene: &Scene,
         size: [u32; 2],
         temporal: bool,
     ) -> Result<CameraFrame, String> {
-        let result = self.snapshot_inner(scene, size, temporal);
+        let result = Self::prepare_inner(renderer, view, scene, size, temporal);
         if result.is_err() {
-            self.cached = None;
+            view.invalidate();
         }
         result
     }
 
-    fn snapshot_inner(
-        &mut self,
-        scene: &mut Scene,
+    fn prepare_inner(
+        renderer: &myth::Renderer,
+        view: &mut ViewInstance,
+        scene: &Scene,
         size: [u32; 2],
         temporal: bool,
     ) -> Result<CameraFrame, String> {
@@ -72,55 +59,27 @@ impl PreviewCamera {
         let world = scene
             .world_transform(handle)
             .ok_or("Active camera node was removed")?;
-        let matrix = Mat4::from(world);
-        if !matrix.is_finite() || matrix.determinant().abs() < 1.0e-9 {
-            return Err("Active camera has an invalid or singular world transform".into());
-        }
-        let scene_id = scene.id();
         let source = scene
-            .camera_mut(handle)
+            .camera(handle)
             .ok_or("Active camera component was removed")?;
         let settings = CameraDocument::from_runtime(source).map_err(|error| error.to_string())?;
         let image = ImageRect::fit(size, settings.aspect);
-        let key = CameraKey {
-            scene: scene_id,
-            node: handle,
-            identity: source.uuid().as_u128(),
-            settings,
-            size,
-            temporal,
-        };
-        // Consume only runtime cut state, never authoring projection or AA data.
-        // Scene's transform system owns continuous-animation versus teleport cuts.
-        let cut = source.extract_render_camera().camera_cut != 0;
-        if self.cached.as_ref().is_none_or(|cached| cached.key != key) {
-            let mut camera = source.clone();
-            camera.set_viewport_size(image.extent.x, image.extent.y);
-            camera.set_aspect(source.aspect());
-            if !temporal && camera.is_taa_enabled() {
-                camera.set_aa_mode(myth::resources::AntiAliasingMode::None);
-            }
-            self.cached = Some(CachedCamera { key, camera });
-        }
-        let camera = &mut self
-            .cached
-            .as_mut()
-            .expect("prepared preview camera")
-            .camera;
-        if cut {
-            camera.mark_camera_cut();
-        }
-        camera.mark_next_view_update_continuous();
-        camera.update_view_projection(&world);
-        if temporal {
-            camera.step_frame();
-        }
-        let mut snapshot = camera.extract_render_camera();
+        let sample = source
+            .sample_for_world(&world)
+            .ok_or("Active camera has an invalid or singular world transform")?;
+        view.camera_settings.projection_fit = CameraProjectionFit::PreserveAspect;
+        view.camera_settings.aa_mode = (!temporal && sample.aa_mode.is_taa())
+            .then_some(myth::resources::AntiAliasingMode::None);
+        let mut snapshot = renderer
+            .prepare_view_camera(view, &sample, scene.id(), (size[0], size[1]))
+            .ok_or("Preview camera or output extent is invalid")?;
         let scale = image.extent / Vec2::new(size[0] as f32, size[1] as f32);
         let mapping = Mat4::from_scale(Vec3::new(scale.x, scale.y, 1.0));
-        snapshot.projection_matrix = mapping * snapshot.projection_matrix;
         snapshot.unjittered_projection = mapping * snapshot.unjittered_projection;
-        snapshot.jitter *= scale;
+        // Jitter is already measured in full output pixels. Apply it after
+        // letterbox fitting so a narrower camera image does not shrink it.
+        let jitter = Mat4::from_translation(Vec3::new(snapshot.jitter.x, snapshot.jitter.y, 0.0));
+        snapshot.projection_matrix = jitter * snapshot.unjittered_projection;
         snapshot.view_projection_matrix = snapshot.projection_matrix * snapshot.view_matrix;
         snapshot.frustum = Frustum::from_matrix(snapshot.view_projection_matrix);
         Ok(CameraFrame {
@@ -247,8 +206,43 @@ mod gpu_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use myth::prelude::{Camera, RendererInitConfig, RendererSettings};
     use myth::resources::AntiAliasingMode;
     use myth::scene_io::AntiAliasingDocument;
+
+    struct PreviewFixture {
+        renderer: myth::Renderer,
+        view: ViewInstance,
+    }
+
+    impl Default for PreviewFixture {
+        fn default() -> Self {
+            Self {
+                renderer: myth::Renderer::new(
+                    RendererInitConfig::default(),
+                    RendererSettings::default(),
+                ),
+                view: ViewInstance::new(),
+            }
+        }
+    }
+
+    impl PreviewFixture {
+        fn submit(
+            &mut self,
+            scene: &Scene,
+            size: [u32; 2],
+            temporal: bool,
+        ) -> Result<CameraFrame, String> {
+            let result =
+                PreviewCamera::prepare(&self.renderer, &mut self.view, scene, size, temporal)?;
+            assert!(
+                self.view.commit(),
+                "CPU fixture simulates a successful queue submission"
+            );
+            Ok(result)
+        }
+    }
 
     fn scene(orthographic: bool) -> Scene {
         let source = if orthographic {
@@ -271,13 +265,13 @@ mod tests {
     #[test]
     fn camera_temporal_history_advances_without_changing_authored_lens_for_both_projections() {
         for orthographic in [false, true] {
-            let mut scene = scene(orthographic);
+            let scene = scene(orthographic);
             let handle = scene.active_camera.unwrap();
             let original = CameraDocument::from_runtime(scene.camera(handle).unwrap()).unwrap();
-            let mut camera = PreviewCamera::default();
+            let mut camera = PreviewFixture::default();
             let mut jitters = std::collections::BTreeSet::new();
             for index in 0..10 {
-                let frame = camera.snapshot(&mut scene, [1280, 720], true).unwrap();
+                let frame = camera.submit(&scene, [1280, 720], true).unwrap();
                 assert_eq!(frame.camera.camera_cut, u32::from(index == 0));
                 jitters.insert((
                     frame.camera.jitter.x.to_bits(),
@@ -317,11 +311,11 @@ mod tests {
     fn resize_lens_aa_identity_and_explicit_cuts_reject_history_once() {
         let mut scene = scene(false);
         let handle = scene.active_camera.unwrap();
-        let mut camera = PreviewCamera::default();
-        camera.snapshot(&mut scene, [1280, 720], true).unwrap();
+        let mut camera = PreviewFixture::default();
+        camera.submit(&scene, [1280, 720], true).unwrap();
         assert_eq!(
             camera
-                .snapshot(&mut scene, [1280, 720], true)
+                .submit(&scene, [1280, 720], true)
                 .unwrap()
                 .camera
                 .camera_cut,
@@ -329,26 +323,18 @@ mod tests {
         );
         for size in [[900, 900], [1280, 720]] {
             assert_eq!(
-                camera
-                    .snapshot(&mut scene, size, true)
-                    .unwrap()
-                    .camera
-                    .camera_cut,
+                camera.submit(&scene, size, true).unwrap().camera.camera_cut,
                 1
             );
             assert_eq!(
-                camera
-                    .snapshot(&mut scene, size, true)
-                    .unwrap()
-                    .camera
-                    .camera_cut,
+                camera.submit(&scene, size, true).unwrap().camera.camera_cut,
                 0
             );
         }
         scene.camera_mut(handle).unwrap().set_aspect(2.0);
         assert_eq!(
             camera
-                .snapshot(&mut scene, [1280, 720], true)
+                .submit(&scene, [1280, 720], true)
                 .unwrap()
                 .camera
                 .camera_cut,
@@ -356,7 +342,7 @@ mod tests {
         );
         assert_eq!(
             camera
-                .snapshot(&mut scene, [1280, 720], true)
+                .submit(&scene, [1280, 720], true)
                 .unwrap()
                 .camera
                 .camera_cut,
@@ -365,7 +351,7 @@ mod tests {
         scene.camera_mut(handle).unwrap().mark_camera_cut();
         assert_eq!(
             camera
-                .snapshot(&mut scene, [1280, 720], true)
+                .submit(&scene, [1280, 720], true)
                 .unwrap()
                 .camera
                 .camera_cut,
@@ -373,7 +359,7 @@ mod tests {
         );
         assert_eq!(
             camera
-                .snapshot(&mut scene, [1280, 720], true)
+                .submit(&scene, [1280, 720], true)
                 .unwrap()
                 .camera
                 .camera_cut,
@@ -383,18 +369,20 @@ mod tests {
             .camera_mut(handle)
             .unwrap()
             .set_aa_mode(AntiAliasingMode::MSAA(4));
-        let frame = camera.snapshot(&mut scene, [1280, 720], true).unwrap();
+        let frame = camera.submit(&scene, [1280, 720], true).unwrap();
         assert_eq!(frame.camera.camera_cut, 1);
         assert_eq!(frame.camera.jitter, Vec2::ZERO);
         assert_eq!(frame.camera.aa_mode.msaa_sample_count(), 4);
         let old_id = frame.camera.camera_id;
+        let old_source = camera.view.camera_source_id();
         let new_camera = CameraDocument::from_runtime(scene.camera(handle).unwrap())
             .unwrap()
             .to_runtime()
             .unwrap();
         scene.set_camera(handle, new_camera);
-        let frame = camera.snapshot(&mut scene, [1280, 720], true).unwrap();
-        assert_ne!(frame.camera.camera_id, old_id);
+        let frame = camera.submit(&scene, [1280, 720], true).unwrap();
+        assert_eq!(frame.camera.camera_id, old_id);
+        assert_ne!(camera.view.camera_source_id(), old_source);
         assert_eq!(frame.camera.camera_cut, 1);
     }
 
@@ -402,8 +390,8 @@ mod tests {
     fn continuous_camera_motion_keeps_history_but_invalid_cameras_do_not_reuse_stale_snapshots() {
         let mut scene = scene(false);
         let handle = scene.active_camera.unwrap();
-        let mut camera = PreviewCamera::default();
-        camera.snapshot(&mut scene, [1280, 720], true).unwrap();
+        let mut camera = PreviewFixture::default();
+        camera.submit(&scene, [1280, 720], true).unwrap();
         for index in 1_u16..=5 {
             scene.edit_node_transform(handle, |transform| {
                 transform.position.x = f32::from(index) * 10.0;
@@ -415,7 +403,7 @@ mod tests {
             scene.prepare_render();
             assert_eq!(
                 camera
-                    .snapshot(&mut scene, [1280, 720], true)
+                    .submit(&scene, [1280, 720], true)
                     .unwrap()
                     .camera
                     .camera_cut,
@@ -426,7 +414,7 @@ mod tests {
         scene.prepare_render();
         assert_eq!(
             camera
-                .snapshot(&mut scene, [1280, 720], true)
+                .submit(&scene, [1280, 720], true)
                 .unwrap()
                 .camera
                 .camera_cut,
@@ -434,19 +422,64 @@ mod tests {
         );
         scene.edit_node_transform(handle, |transform| transform.scale = Vec3::ZERO);
         scene.prepare_render();
-        assert!(camera.snapshot(&mut scene, [1280, 720], true).is_err());
+        assert!(camera.submit(&scene, [1280, 720], true).is_err());
         scene.edit_node_transform(handle, |transform| transform.scale = Vec3::ONE);
         scene.prepare_render();
         assert_eq!(
             camera
-                .snapshot(&mut scene, [1280, 720], true)
+                .submit(&scene, [1280, 720], true)
                 .unwrap()
                 .camera
                 .camera_cut,
             1
         );
         scene.remove_node(handle);
-        assert!(camera.snapshot(&mut scene, [1280, 720], true).is_err());
+        assert!(camera.submit(&scene, [1280, 720], true).is_err());
+    }
+
+    #[test]
+    fn preparation_and_abandon_do_not_consume_source_cuts_or_advance_preview_jitter() {
+        let mut scene = scene(false);
+        let handle = scene.active_camera.unwrap();
+        scene.camera_mut(handle).unwrap().mark_camera_cut();
+        let source_epoch = scene.camera(handle).unwrap().sample().cut_epoch;
+        let mut fixture = PreviewFixture::default();
+        let first = PreviewCamera::prepare(
+            &fixture.renderer,
+            &mut fixture.view,
+            &scene,
+            [1280, 720],
+            true,
+        )
+        .unwrap();
+        fixture.view.abandon();
+        assert_eq!(fixture.view.submission_serial(), 0);
+        let retried = PreviewCamera::prepare(
+            &fixture.renderer,
+            &mut fixture.view,
+            &scene,
+            [1280, 720],
+            true,
+        )
+        .unwrap();
+        assert_eq!(retried.camera.jitter, first.camera.jitter);
+        assert_eq!(retried.camera.camera_cut, 1);
+        assert_eq!(
+            scene.camera(handle).unwrap().sample().cut_epoch,
+            source_epoch
+        );
+        assert_eq!(
+            scene
+                .camera_mut(handle)
+                .unwrap()
+                .extract_render_camera()
+                .camera_cut,
+            1
+        );
+        assert!(fixture.view.commit());
+        let submitted = fixture.submit(&scene, [1280, 720], true).unwrap();
+        assert_eq!(submitted.camera.camera_cut, 0);
+        assert_ne!(submitted.camera.jitter, first.camera.jitter);
     }
 
     #[test]
@@ -457,9 +490,9 @@ mod tests {
                 assert!(x + width <= size[0] && y + height <= size[1]);
             }
         }
-        let mut scene = scene(false);
-        let mut camera = PreviewCamera::default();
-        let frame = camera.snapshot(&mut scene, [1280, 720], false).unwrap();
+        let scene = scene(false);
+        let mut camera = PreviewFixture::default();
+        let frame = camera.submit(&scene, [1280, 720], false).unwrap();
         assert_eq!(frame.camera.jitter, Vec2::ZERO);
         assert!(!frame.camera.aa_mode.is_taa());
         assert!(
@@ -470,7 +503,7 @@ mod tests {
         );
         assert_eq!(
             camera
-                .snapshot(&mut scene, [1280, 720], true)
+                .submit(&scene, [1280, 720], true)
                 .unwrap()
                 .camera
                 .camera_cut,

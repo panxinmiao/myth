@@ -94,6 +94,7 @@ function sidebarZh() {
       collapsed: true,
       items: [
         { text: '渲染路径与帧合成', link: '/zh/architecture/rendering-pipeline' },
+        { text: '多视图渲染与迁移', link: '/render-views' },
         { text: 'Render Graph 渲染图', link: '/zh/architecture/render-graph' },
         { text: '异步资源与加载管线', link: '/zh/architecture/asset-pipeline' },
         { text: '场景保存与加载', link: '/zh/architecture/scene-persistence' },

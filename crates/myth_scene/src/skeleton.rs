@@ -25,6 +25,12 @@ pub struct SkinBinding {
     pub bind_matrix_inv: Affine3A,
 }
 
+/// Current evaluated joint pose, independent of render frequency.
+///
+/// Rendering history belongs to each view. Advanced integrations that previously
+/// read `prev_joint_matrices` or called `latch_previous_matrices` must retain their
+/// last submitted pose in their view state instead of advancing it at simulation
+/// time. The ordinary scene update and rendering APIs perform that separation.
 #[derive(Debug, Clone)]
 pub struct Skeleton {
     pub id: Uuid,
@@ -51,10 +57,6 @@ pub struct Skeleton {
     // Data flow: data here -> copy to GPU Uniform Buffer
     #[doc(hidden)]
     pub joint_matrices: CpuBuffer<Vec<Mat4>>,
-
-    // Previous frame's joint matrices (used for velocity calculation in TAA)
-    #[doc(hidden)]
-    pub prev_joint_matrices: CpuBuffer<Vec<Mat4>>,
 }
 
 impl Skeleton {
@@ -85,12 +87,6 @@ impl Skeleton {
             Some(&format!("SkeletonJointMatrices_{name}")),
         );
 
-        let prev_joint_matrices = CpuBuffer::new(
-            vec![Mat4::IDENTITY; count],
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            Some(&format!("SkeletonPrevJointMatrices_{name}")),
-        );
-
         Self {
             id: Uuid::new_v4(),
             name: name.to_string(),
@@ -99,14 +95,7 @@ impl Skeleton {
             local_bounds: None,
             root_bone_index,
             joint_matrices,
-            prev_joint_matrices,
         }
-    }
-
-    #[inline]
-    pub fn latch_previous_matrices(&mut self) {
-        let curr = self.joint_matrices.read().clone();
-        *self.prev_joint_matrices.write() = curr;
     }
 
     /// Gets the local space bounding box (lazy computed)
@@ -207,9 +196,8 @@ impl Skeleton {
         nodes: &SlotMap<NodeHandle, Node>,
         root_matrix_inv: Affine3A,
     ) {
-        // Latch current joint matrices to previous before updating
-        self.latch_previous_matrices();
-
+        // Only current simulation state lives on Skeleton. Each render view
+        // owns its last successfully submitted pose, independently of tick rate.
         for (i, &bone_handle) in self.bones.iter().enumerate() {
             // 1. Get current bone's world transform for this frame (computed by scene graph system)
             let Some(bone_node) = nodes.get(bone_handle) else {

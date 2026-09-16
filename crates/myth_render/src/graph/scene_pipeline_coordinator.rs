@@ -1137,8 +1137,8 @@ fn push_resolved_command(
     pipeline_id: RenderPipelineId,
     sort_key: u64,
 ) {
-    if source.commits_morph_history {
-        draw_plans.record_emitted_morph_history_source(source.frame_source);
+    if source.commits_deformation_history {
+        draw_plans.record_emitted_deformation_history_source(source.frame_source);
     }
     draw_plans.push_command(
         DrawCommand {

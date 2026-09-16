@@ -4,6 +4,9 @@ use uuid::Uuid;
 
 use myth_resources::{AntiAliasingMode, BoundingBox, Ray3};
 
+mod view;
+pub use view::{CameraProjectionFit, CameraSample, CameraViewSettings, CameraViewState};
+
 // ─── Debug View Types (compile-time gated) ──────────────────────────────
 
 /// Semantic identifier for the debug visualisation mode.
@@ -175,13 +178,18 @@ pub fn halton(index: u32, base: u32) -> f32 {
 
 /// Pure stack-based render camera snapshot (POD).
 ///
-/// Extracted from [`Camera`] once per frame and consumed by the renderer.
+/// Resolved by [`CameraViewState`] (or the legacy [`Camera`] extraction API)
+/// for one rendering attempt and consumed by the renderer.
 /// Contains both the (potentially jittered) matrices for rasterization and
 /// the unjittered projection needed for UI / raycasting.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct RenderCamera {
-    /// Stable camera identity used to partition temporal history.
+    /// Effective identity used to partition rendering history.
+    ///
+    /// Legacy camera extraction uses the camera source UUID. A persistent
+    /// rendering view replaces it with that view's identity through
+    /// [`Self::with_view_identity`], allowing one source to serve several views.
     pub camera_id: u128,
     pub view_matrix: Mat4,
     /// Projection matrix — may contain TAA sub-pixel jitter.
@@ -246,6 +254,8 @@ pub struct Camera {
     view_state_initialized: bool,
     next_view_update_is_continuous: bool,
     pending_camera_cut: bool,
+    // Unlike the legacy pending bit, this is never consumed by a renderer.
+    cut_epoch: u64,
 }
 
 const CAMERA_CUT_POSITION_THRESHOLD_SQ: f32 = 4.0;
@@ -411,6 +421,7 @@ impl Camera {
             view_state_initialized: false,
             next_view_update_is_continuous: false,
             pending_camera_cut: false,
+            cut_epoch: 0,
         };
 
         cam.update_projection_matrix();
@@ -445,6 +456,7 @@ impl Camera {
             view_state_initialized: false,
             next_view_update_is_continuous: false,
             pending_camera_cut: false,
+            cut_epoch: 0,
         };
 
         cam.update_projection_matrix();
@@ -465,6 +477,10 @@ impl Camera {
 
     pub fn mark_camera_cut(&mut self) {
         self.pending_camera_cut = true;
+        self.cut_epoch = self
+            .cut_epoch
+            .checked_add(1)
+            .expect("camera cut epoch overflow");
     }
 
     /// Treats the next world-pose update as part of a continuous trajectory.

@@ -195,7 +195,7 @@ struct HostApp {
     controls: Option<Receiver<HostCommand>>,
     paused: bool,
     exit: bool,
-    camera: PreviewCamera,
+    view: myth::renderer::ViewInstance,
     letterbox: LetterboxRenderer,
     render_extension: Box<dyn crate::PreviewRenderExtension>,
     outcome: HostOutcome,
@@ -257,7 +257,7 @@ impl AppHandler for HostApp {
             controls,
             paused: false,
             exit: false,
-            camera: PreviewCamera::default(),
+            view: myth::renderer::ViewInstance::new(),
             letterbox: LetterboxRenderer::default(),
             render_extension: prepared.render_extension,
             outcome: prepared.outcome,
@@ -309,7 +309,9 @@ impl AppHandler for HostApp {
         if width == 0 || height == 0 {
             return;
         }
-        let camera = match self.camera.snapshot(
+        let camera = match PreviewCamera::prepare(
+            &engine.renderer,
+            &mut self.view,
             scene,
             [width, height],
             engine.renderer.render_path().supports_post_processing(),
@@ -331,11 +333,14 @@ impl AppHandler for HostApp {
         } else {
             None
         };
-        if let Some(frame) =
-            engine
-                .renderer
-                .begin_frame(scene, camera.camera, &self.loaded.assets, time)
-        {
+        let scene_frame = scene.publish_frame();
+        if let Some(frame) = engine.renderer.begin_prepared_view(
+            &scene_frame,
+            &mut self.view,
+            camera.camera,
+            &self.loaded.assets,
+            time,
+        ) {
             let frame = self.render_extension.inject(frame);
             if let Some(pipeline) = pipeline {
                 frame
@@ -536,7 +541,7 @@ mod tests {
             controls: None,
             paused: false,
             exit: false,
-            camera: PreviewCamera::default(),
+            view: myth::renderer::ViewInstance::new(),
             letterbox: LetterboxRenderer::default(),
             render_extension: Box::new(FailingExtension(Arc::clone(&preparations))),
             outcome: outcome.clone(),

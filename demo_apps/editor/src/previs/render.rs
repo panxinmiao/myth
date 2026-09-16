@@ -62,32 +62,33 @@ impl ShotRenderer {
             .ok_or("Shot camera is missing.")?;
         let world = crate::viewport::camera::valid_camera_world(&self.loaded, handle)
             .ok_or("Shot camera has an invalid world transform.")?;
-        let mut camera = self.loaded.scene.cameras[handle].clone();
-        camera.set_viewport_size(self.shot.width as f32, self.shot.height as f32);
-        camera.set_aspect(self.shot.width as f32 / self.shot.height as f32);
-        camera.mark_camera_cut();
-        let samples: u32 = if camera.is_taa_enabled() { 8 } else { 1 };
+        let camera = self.loaded.scene.cameras[handle]
+            .sample_for_world(&world)
+            .ok_or("Shot camera has an invalid world transform.")?;
+        let samples: u32 = if camera.aa_mode.is_taa() { 8 } else { 1 };
+        self.engine.default_view.restart_sequence();
+        self.engine.default_view.show_helpers = false;
+        self.extension
+            .prepare(
+                &mut self.engine.renderer,
+                &self.loaded.scene,
+                &self.loaded.assets,
+            )
+            .map_err(|error| error.to_string())?;
+        // A still's convergence samples all consume exactly one evaluated pose.
+        // Only view submission advances; there is no repeated skeleton update.
+        let published = self.loaded.scene.publish_frame();
         for sample in 0..samples {
             if cancelled() {
                 return Err("Shot rendering cancelled.".into());
             }
-            camera.step_frame();
-            camera.update_view_projection(&world);
-            let camera = camera.extract_render_camera();
-            self.loaded.scene.prepare_render();
-            self.extension
-                .prepare(
-                    &mut self.engine.renderer,
-                    &self.loaded.scene,
-                    &self.loaded.assets,
-                )
-                .map_err(|error| error.to_string())?;
             let composer = self
                 .engine
                 .renderer
-                .begin_frame(
-                    &mut self.loaded.scene,
-                    camera,
+                .begin_view(
+                    &published,
+                    &mut self.engine.default_view,
+                    &camera,
                     &self.loaded.assets,
                     FrameTime {
                         time,
@@ -98,6 +99,7 @@ impl ShotRenderer {
                 .ok_or("Unable to acquire the shot render target.")?;
             self.extension.inject(composer).render();
         }
+        drop(published);
         let pixels = self
             .engine
             .readback_pixels()

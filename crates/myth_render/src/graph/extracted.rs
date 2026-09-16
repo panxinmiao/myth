@@ -423,9 +423,6 @@ bitflags! {
 /// Cull phase where each `RenderView` (main camera, shadow cascades, etc.)
 /// performs its own culling against this shared list.
 pub struct ExtractedScene {
-    /// An auxiliary view retains independent render history while leaving the
-    /// scene's shared journal and Morph history for its primary renderer.
-    observer_view: bool,
     /// All active render items (NOT frustum-culled).
     /// Each `RenderView` in the Cull phase filters and culls from this list.
     pub render_items: Vec<ExtractedRenderItem>,
@@ -597,7 +594,6 @@ impl ExtractedScene {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            observer_view: false,
             render_items: Vec::new(),
             render_world: PersistentRenderWorld::new(),
             render_world_pending: FxHashMap::default(),
@@ -648,7 +644,6 @@ impl ExtractedScene {
     #[must_use]
     pub fn with_capacity(item_capacity: usize) -> Self {
         Self {
-            observer_view: false,
             render_items: Vec::with_capacity(item_capacity),
             render_world: PersistentRenderWorld::new(),
             render_world_pending: FxHashMap::default(),
@@ -695,14 +690,6 @@ impl ExtractedScene {
         }
     }
 
-    pub(crate) fn set_observer_view(&mut self) {
-        self.observer_view = true;
-    }
-
-    pub(crate) fn is_observer_view(&self) -> bool {
-        self.observer_view
-    }
-
     /// Clear data for reuse
     pub fn clear(&mut self) {
         // `render_items` is the persistent render-world payload. Its length
@@ -740,6 +727,7 @@ impl ExtractedScene {
     /// Extracts ALL active meshes into `render_items` without frustum culling.
     /// Frustum culling is deferred to the Cull phase where each `RenderView`
     /// independently culls from this unified list.
+    #[cfg(any(test, feature = "rdg_bench_support"))]
     pub(crate) fn extract_into(
         &mut self,
         scene: &mut Scene,
@@ -755,6 +743,36 @@ impl ExtractedScene {
         // only its retained dirty subtrees. Do not settle Scene's legacy
         // previous matrices here -- RenderWorld owns submitted-frame history.
         scene.flush_dirty_world_matrices();
+        let batch = scene.render_mutations();
+        let cursor = batch.cursor;
+        let stats = self.extract_published(
+            scene,
+            &batch,
+            camera,
+            assets,
+            elapsed_seconds,
+            max_light_count,
+            capture_gpu_driven_facts,
+        );
+        if !scene.acknowledge_render_mutations(cursor) {
+            self.render_world.invalidate_scene_authority();
+        }
+        stats
+    }
+
+    /// Prepare a view from a published, immutable scene. Publication owns CPU
+    /// journal acknowledgement; no render view can consume another's input.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extract_published(
+        &mut self,
+        scene: &Scene,
+        mutation_batch: &myth_scene::SceneMutationBatch<'_>,
+        camera: &RenderCamera,
+        assets: &AssetServer,
+        elapsed_seconds: f64,
+        max_light_count: usize,
+        capture_gpu_driven_facts: bool,
+    ) -> RenderWorldSyncStats {
         // Queue submission is marked through a shared reference because the
         // graph arena still owns immutable snapshot borrows. Materialize that
         // result only now, after the previous graph/arena has been cleared and
@@ -764,8 +782,6 @@ impl ExtractedScene {
         self.gpu_driven_facts_captured = capture_gpu_driven_facts;
         self.extract_lights(scene, camera, max_light_count);
 
-        let mutation_batch = scene.render_mutations();
-        let mutation_cursor = mutation_batch.cursor;
         let scene_id = mutation_batch.scene_id;
         let topology_epoch = mutation_batch.topology_epoch;
         self.render_world
@@ -783,7 +799,7 @@ impl ExtractedScene {
         let geometry_asset_epoch = assets.geometries.global_version();
         let material_asset_epoch = assets.materials.global_version();
         let render_world_plan = self.render_world.begin_sync(
-            &mutation_batch,
+            mutation_batch,
             capture_gpu_driven_facts,
             geometry_asset_epoch,
             material_asset_epoch,
@@ -1034,16 +1050,6 @@ impl ExtractedScene {
             RenderWorldSyncPlan::Reuse => {
                 self.material_fact_scratch.note_idle();
                 self.render_world.commit_reuse(&self.render_items);
-            }
-        }
-        if !self.observer_view {
-            let acknowledged = scene.acknowledge_render_mutations(mutation_cursor);
-            debug_assert!(
-                acknowledged,
-                "persistent RenderWorld rejected its exact Scene mutation cursor"
-            );
-            if !acknowledged {
-                self.render_world.invalidate_scene_authority();
             }
         }
         self.gpu_driven_synopsis = if capture_gpu_driven_facts {
@@ -1551,26 +1557,29 @@ impl ExtractedScene {
         status
     }
 
-    /// Advance CPU morph history for draw resources consumed by a submitted
+    /// Advance view deformation history for draw resources consumed by a submitted
     /// frame. Abandoned composers and failed target acquisition never call
     /// this commit boundary.
     pub(crate) fn commit_prepared_draw_history(
         &self,
-        scene: &mut Scene,
+        scene: &Scene,
+        view_poses: &mut super::view_pose::ViewPoseHistory,
         render_lists: &RenderLists,
         draw_plans: &DrawPlanStore,
     ) {
-        if self.observer_view {
-            return;
-        }
-        for &frame_source in draw_plans.emitted_morph_history_sources() {
+        for &frame_source in draw_plans.emitted_deformation_history_sources() {
             let Some(extracted_source) = render_lists.extracted_source(frame_source) else {
                 continue;
             };
             let Some(item) = self.render_items.get(extracted_source.index()) else {
                 continue;
             };
-            scene.commit_submitted_morph_history(item.node_handle);
+            if let Some(mesh) = scene.meshes.get(item.node_handle) {
+                let skeleton = item
+                    .skeleton
+                    .and_then(|key| scene.skeleton_pool.get(key).map(|skeleton| (key, skeleton)));
+                view_poses.commit_source(item.node_handle, mesh, skeleton);
+            }
         }
     }
 

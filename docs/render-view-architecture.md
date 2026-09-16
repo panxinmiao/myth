@@ -1,6 +1,6 @@
 # 场景、相机、渲染视图与窗口的组合模型
 
-状态：设计约定，尚未完成运行时迁移。本文定义引擎层的目标边界；下文新接口和类型名为设计名，不是可直接调用的现有 API。素材预览和画中画应建立在同一套组合模型上，应用接入范围见[编辑器预览设计](editor-views-and-previews.md)，实施成本与单视图性能约束见[重构评估](render-view-refactor-assessment.md)。
+状态：核心多视图接口及主要消费者迁移已实现。本文继续定义目标边界；`SceneSession`、`CameraSource` 和独立 `RenderTarget` 等名称仍表示职责，不应全部理解为已有公共类型。当前可调用接口、使用示例和迁移说明见[多视图使用指南](render-views.md)，实测和验收范围见[验证记录](render-view-validation.md)。素材详情 UI 与原生多窗口属于后续接入，范围见[编辑器预览设计](editor-views-and-previews.md)；单视图性能要求仍遵循[重构评估](render-view-refactor-assessment.md)。
 
 ## 六种独立职责
 
@@ -17,7 +17,7 @@
 
 日常说的“编辑器视口”通常组合了 ViewInstance、输出图像、PresentationViewport 和交互控制器。需要区分它们：移动显示区域不等于修改镜头，重复展示图像不等于再次渲染。底层 raster viewport/scissor、egui 的原生 viewport 也不作为上述概念的别名。
 
-当前 [`core::view::RenderView`](../crates/myth_render/src/core/view.rs) 已经存在，但表示主相机/阴影等 pass 的投影与剔除子视图，缺少持久 ViewId、目标绑定和输出历史。保留它的内部职责；新的持久视图暂称 ViewInstance，避免名称相同却语义不同。
+当前 [`core::view::RenderView`](../crates/myth_render/src/core/view.rs) 已经存在，但表示主相机/阴影等 pass 的投影与剔除子视图，缺少持久 ViewId、目标绑定和输出历史。保留它的内部职责；持久输出视图使用独立的 `ViewInstance` 类型，避免名称相同却语义不同。
 
 ## 组合关系
 
@@ -113,20 +113,26 @@ GPU 设备丢失会使设备代次及相关视图历史失效，场景作者数�
 
 输入从 Window → PresentationViewport → 交互控制器路由。控制器可以发出相机或场景编辑命令，渲染视图本身不拥有输入驱动的 Scene 更新。拾取请求记录 ViewId、SceneFrame、目标代次和显示到渲染像素的映射；窗口移动、异步结果过期和场景切换不能把结果应用到错误对象。
 
-## 当前耦合与迁移顺序
+## 已落地的运行时边界
 
-| 当前实现 | 迁移目标 |
+| 迁移前的耦合 | 当前接口与实现 |
 | --- | --- |
-| [`Camera`](../crates/myth_scene/src/camera.rs) 混合镜头、viewport_size、jitter 和可消费 cut | 镜头/姿态来源只读求值；逐视图状态独立，cut 使用版本 |
-| [`Engine::resize` / `compose_frame`](../crates/myth_app/src/engine.rs) 修改活动相机尺寸、推进相机并渲染活动场景 | 保留为单场景单视图便利入口，内部委托通用会话与视图接口 |
-| [`TemporalDomainKey`](../crates/myth_render/src/graph/core/persistent.rs) 以 scene + camera 分域 | 以稳定视图身份隔离；同相机可供多个不同配置的视图使用 |
-| [`extract_into`](../crates/myth_render/src/graph/extracted.rs) 接受可变 Scene，并按角色确认 journal | 场景发布者负责相机无关同步；视图读取发布结果做独立准备 |
-| [`Skeleton`](../crates/myth_scene/src/skeleton.rs) 求值时 latch previous，Morph previous 由 Scene 渲染提交维护 | 保留模拟内部需要的状态；渲染 previous 按视图上次成功提交选择 |
-| [`RenderState`](../crates/myth_render/src/graph/render_state.rs) 的相机历史在 extraction/update 时推进 | 视图尝试和成功提交分离；失败不能污染下一次历史 |
-| [`create_offscreen_view`](../crates/myth_render/src/renderer.rs) 固定 observer，主 Renderer 负责部分共享提交 | 创建普通视图并绑定场景输入；所有视图平等，不要求主视图最后执行 |
-| AppRunner 与 myth_egui 使用单原生窗口 | 窗口管理与视图呈现分开，保留已有单窗口默认流程 |
+| `Camera` 混合镜头、viewport_size、jitter 和可消费 cut | 新路径读取 `CameraSample`；`CameraViewState` 独立维护 jitter 与已观察 cut epoch。旧 Camera 便捷方法保留兼容，不是新多视图入口的历史所有者 |
+| `Engine::resize` / `compose_frame` 修改作者相机尺寸、推进相机 | `Engine::default_view` 持有默认视图；resize 更新输出与输入尺寸，compose 内部使用普通视图路径 |
+| 时间域用 scene + camera source 分区 | `ViewInstance` 将 `RenderCamera.camera_id` 设为稳定 ViewId；source ID 单独保留，同源镜头可独立渲染 |
+| renderer extraction 按 owner/observer 确认 Scene journal | `Scene::publish_frame` 产生只读借用；最后释放发布 guard 时确认该 CPU frontier，各视图拥有自己的同步 cursor |
+| Skeleton / Morph 的 previous 由模拟或主 renderer 更新 | 渲染 previous 属于视图，并在成功 GPU 提交后推进；模拟维护当前求值结果 |
+| 相机 previous 在 extraction 时推进 | prepare / commit / abandon 分离，丢弃 composer 不提交视图历史 |
+| 离屏视图需要主 renderer 最后提交 | `create_offscreen_view` 创建共享设备的普通离屏 backend，两个普通视图可按任意顺序消费同一个 SceneFrame |
+| 窗口区域直接等同于渲染视图 | `ViewOutput` 描述已提交画面；`PresentationViewport` 只负责展示区域与输入映射，不触发场景求值或渲染 |
 
-现有 owner/observer 只作为迁移期间的内部适配策略，继续保护当前画中画；**不把它确立为长期公共场景/视图关系，也不要求用户选择谁有权提交 Scene**。其当前行为分两处：CPU extraction 确认 mutation journal，成功绘制提交才更新 Morph history；这两项不能笼统合并为一个“场景提交”。
+当前 `SceneFrame` 是同步、零深拷贝的借用发布，不是跨模拟 tick 保留的完整场景快照。发布过程完成必要的 transform / 当前 pose 准备；每个消费者获得同一个只读 Scene 和 mutation batch。guard 释放后，错过变更覆盖范围的视图会安全执行完整同步，不通过保留无限 journal 维持增量路径。CPU frontier 的确认与某视图是否提交 GPU 工作无关。
+
+**共享作者 Scene、当前 pose 与发布 frontier，不等于已经将所有 CPU 渲染事实集中提取一次。** 当前后端仍按视图保留增量 RenderWorld、current-item 派生缓存及逐视图历史；多个 backend 共享 device/queue，但 ResourceManager 和部分 GPU 资源缓存仍独立。集中共享相机无关派生事实和进一步消除重复上传，是明确保留的后端优化方向；不能把这些缓存称为独立场景模拟，也不能宣称已完成集中去重。单视图与多视图的实际代价以[验证记录](render-view-validation.md)中的直接测量为准。
+
+同一 backend 可以串行执行多个持久视图并保留各自历史，但它们默认写同一个物理输出。后一次写入会使旧输出 token 失效；需要两幅画面同时保持可采样时，使用两个保留输出 backend，或显式完成调用方自己的输出保存/合成。`ViewOutput` 不拥有纹理，不能靠复制描述符延长图像寿命。
+
+下面的阶段顺序仍作为目标路线；前两阶段的接口与历史隔离已有实现，集中 CPU 事实共享、更多后端资源共享仍是当前实现与完整目标之间的边界：
 
 实施分阶段进行，先落基础再扩展素材 UI：
 

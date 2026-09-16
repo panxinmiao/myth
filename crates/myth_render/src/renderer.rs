@@ -2,8 +2,24 @@
 //!
 //! The main [`Renderer`] struct orchestrating GPU rendering operations.
 
+use crate::scene_input::SceneInput;
+use crate::view::{PreparedViewCamera, ViewInstance, ViewOutput};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+fn next_backend_identity() -> u64 {
+    static NEXT_BACKEND: AtomicU32 = AtomicU32::new(1);
+    u64::from(
+        NEXT_BACKEND
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("renderer backend identity exhausted"),
+    )
+}
+
+#[cfg(test)]
+#[path = "renderer/multiview_tests.rs"]
+mod multiview_tests;
 
 use crate::core::binding::GlobalBindGroupCache;
 use crate::core::gpu::Tracked;
@@ -250,6 +266,10 @@ fn camera_for_render_path(mut camera: RenderCamera, render_path: RenderPath) -> 
 /// 3. Render frames with [`Renderer::begin_frame`]
 /// 4. Clean up with [`Renderer::maybe_prune`]
 pub struct Renderer {
+    backend_id: u64,
+    target_generation: u64,
+    submitted_output: Option<ViewOutput>,
+    legacy_show_helpers: bool,
     size: (u32, u32),
     init_config: RendererInitConfig,
     settings: RendererSettings,
@@ -273,6 +293,8 @@ struct RendererState {
     shader_manager: ShaderManager,
 
     render_frame: RenderFrame,
+    active_view: Option<u128>,
+    dormant_views: rustc_hash::FxHashMap<u128, DormantViewState>,
     /// Render lists (separated from `render_frame` to avoid borrow conflicts)
     render_lists: RenderLists,
     // /// Frame blackboard (cross-pass transient data communication, cleared each frame)
@@ -360,6 +382,43 @@ struct RendererState {
     cached_readback_buffer_size: u64,
 }
 
+/// Only additional views allocate this retained state. GPU Scene recipes carry
+/// previous transforms, so they must follow the view together with CPU history.
+struct DormantViewState {
+    last_used_frame: u64,
+    frame: RenderFrame,
+    gpu_scene: GpuScene,
+    capacity: GpuSceneCapacityLedger,
+    render: GpuSceneRenderFeature,
+    cull: GpuSceneCullFeature,
+    policy: GpuDrivenAutoPolicy,
+}
+
+impl Default for DormantViewState {
+    fn default() -> Self {
+        Self {
+            last_used_frame: 0,
+            frame: RenderFrame::new(),
+            gpu_scene: GpuScene::new(),
+            capacity: GpuSceneCapacityLedger::new(),
+            render: GpuSceneRenderFeature::new(),
+            cull: GpuSceneCullFeature::new(),
+            policy: GpuDrivenAutoPolicy::new(),
+        }
+    }
+}
+
+impl DormantViewState {
+    fn swap_active(&mut self, state: &mut RendererState) {
+        std::mem::swap(&mut self.frame, &mut state.render_frame);
+        std::mem::swap(&mut self.gpu_scene, &mut state.gpu_scene);
+        std::mem::swap(&mut self.capacity, &mut state.gpu_scene_capacity);
+        std::mem::swap(&mut self.render, &mut state.gpu_scene_render);
+        std::mem::swap(&mut self.cull, &mut state.gpu_scene_cull);
+        std::mem::swap(&mut self.policy, &mut state.gpu_driven_policy);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameTime {
     pub time: f32,
@@ -387,6 +446,10 @@ impl Renderer {
     #[must_use]
     pub fn new(init_config: RendererInitConfig, settings: RendererSettings) -> Self {
         Self {
+            backend_id: next_backend_identity(),
+            target_generation: 1,
+            submitted_output: None,
+            legacy_show_helpers: true,
             init_config,
             settings,
             #[cfg(feature = "debug_view")]
@@ -471,7 +534,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Creates a retained offscreen observer view on this renderer's device.
+    /// Creates a retained offscreen rendering backend on the same GPU device.
     ///
     /// The view owns its target, resource caches, render graph and temporal
     /// history. It inherits the current renderer settings but does not follow
@@ -482,12 +545,10 @@ impl Renderer {
     /// created `Rgba8Unorm` view of this target to avoid a second sRGB decode.
     /// Its render attachment continues to use `Rgba8UnormSrgb`.
     ///
-    /// Render observer views before the primary renderer, using the same already
-    /// evaluated scene and frame time. Observers do not acknowledge the scene's
-    /// mutation journal, commit shared Morph history or draw editing helpers.
-    /// Their own view and submitted-world histories still advance normally.
-    /// This preserves incremental extraction and velocity in the primary view.
-    /// Scene simulation and camera stepping remain the caller's responsibility.
+    /// Render ordinary `ViewInstance`s in any order from one shared
+    /// `SceneFrame`. Simulation is owned by the caller, while every view
+    /// maintains its own successfully submitted history. Editing helpers are
+    /// an explicit view setting; the legacy entry point omits them here.
     ///
     /// Returns an error before allocating GPU resources if this renderer is not
     /// initialized, an extent is zero, or it exceeds the device's 2D texture limit.
@@ -510,17 +571,18 @@ impl Renderer {
         }
         view.size = (width, height);
         view.assemble_state(wgpu_ctx);
-        view.context
-            .as_mut()
-            .expect("offscreen renderer was assembled")
-            .render_frame
-            .extracted_scene
-            .set_observer_view();
+        view.legacy_show_helpers = false;
         Ok(view)
     }
 
     /// Assembles the internal renderer state from a fully initialised GPU context.
     fn assemble_state(&mut self, wgpu_ctx: WgpuContext) {
+        self.backend_id = next_backend_identity();
+        self.target_generation = self
+            .target_generation
+            .checked_add(1)
+            .expect("target generation exhausted");
+        self.submitted_output = None;
         let resource_manager = ResourceManager::new(
             wgpu_ctx.device.clone(),
             wgpu_ctx.queue.clone(),
@@ -557,6 +619,8 @@ impl Renderer {
             shader_manager: ShaderManager::new(),
 
             render_frame,
+            active_view: None,
+            dormant_views: rustc_hash::FxHashMap::default(),
             render_lists: RenderLists::new(),
             global_bind_group_cache,
 
@@ -621,6 +685,14 @@ impl Renderer {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
+        if self.size == (width, height) {
+            return;
+        }
+        self.target_generation = self
+            .target_generation
+            .checked_add(1)
+            .expect("target generation exhausted");
+        self.submitted_output = None;
         self.size = (width, height);
         if let Some(state) = &mut self.context {
             state.wgpu_ctx.resize(width, height);
@@ -647,7 +719,14 @@ impl Renderer {
             .context
             .as_mut()
             .ok_or(myth_core::RenderError::NotInitialized)?;
-        state.wgpu_ctx.resume_surface(window)
+        state.wgpu_ctx.resume_surface(window)?;
+        self.backend_id = next_backend_identity();
+        self.target_generation = self
+            .target_generation
+            .checked_add(1)
+            .expect("target generation exhausted");
+        self.submitted_output = None;
+        Ok(())
     }
 
     /// Recreates a surface that the backend reported as lost.
@@ -666,6 +745,12 @@ impl Renderer {
             return Ok(false);
         }
         state.wgpu_ctx.resume_surface(window)?;
+        self.backend_id = next_backend_identity();
+        self.target_generation = self
+            .target_generation
+            .checked_add(1)
+            .expect("target generation exhausted");
+        self.submitted_output = None;
         Ok(true)
     }
 
@@ -708,6 +793,110 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
+        let input = SceneInput::owned(scene.publish_frame());
+        self.begin_published_frame(input, None, camera, assets, frame_time)
+    }
+
+    /// Render a persistent view from a publication shared with other views.
+    /// No scene update, animation step, or author-camera mutation occurs here.
+    pub fn begin_view<'a>(
+        &'a mut self,
+        frame: &'a myth_scene::SceneFrame<'_>,
+        view: &'a mut ViewInstance,
+        sample: &myth_scene::CameraSample,
+        assets: &'a AssetServer,
+        frame_time: FrameTime,
+    ) -> Option<FrameComposer<'a>> {
+        let camera = self.prepare_view_camera(view, sample, frame.scene().id(), self.size)?;
+        self.begin_prepared_view(frame, view, camera, assets, frame_time)
+    }
+
+    /// Resolve a view camera before applying a presentation-specific clip-space
+    /// transform. The returned token identifies this exact preparation and
+    /// target generation; it does not commit history. Re-preparing the same
+    /// view supersedes previous tokens, even for the same scene and camera.
+    pub fn prepare_view_camera(
+        &self,
+        view: &mut ViewInstance,
+        sample: &myth_scene::CameraSample,
+        scene_id: u32,
+        size: (u32, u32),
+    ) -> Option<PreparedViewCamera> {
+        view.prepare_for_backend(
+            sample,
+            scene_id,
+            size,
+            self.backend_id,
+            self.target_generation,
+        )
+    }
+
+    /// Advanced form for an already prepared view camera, e.g. a center-panel
+    /// clip-space mapping. Rejects superseded, abandoned, or target/backend-
+    /// invalidated preparations without committing history. Rejection of an
+    /// older token preserves any newer pending preparation on the same view.
+    pub fn begin_prepared_view<'a>(
+        &'a mut self,
+        frame: &'a myth_scene::SceneFrame<'_>,
+        view: &'a mut ViewInstance,
+        camera: PreparedViewCamera,
+        assets: &'a AssetServer,
+        frame_time: FrameTime,
+    ) -> Option<FrameComposer<'a>> {
+        let camera = view.accept_prepared(
+            camera,
+            frame.scene().id(),
+            self.backend_id,
+            self.target_generation,
+        )?;
+        self.begin_published_frame(
+            SceneInput::borrowed(frame),
+            Some(view),
+            camera,
+            assets,
+            frame_time,
+        )
+    }
+
+    /// Whether a retained output descriptor still identifies this backend's
+    /// current image. Resizing or rendering another view invalidates old tokens.
+    #[must_use]
+    pub fn is_output_current(&self, output: ViewOutput) -> bool {
+        output.kind == crate::view::ViewOutputKind::RetainedTexture
+            && self
+                .submitted_output
+                .is_some_and(|current| current.same_frame(output))
+            && output.target_generation == self.target_generation
+    }
+
+    /// Single-view convenience form which retains its publication through
+    /// composition. Use `begin_view` to share one publication across views.
+    pub fn begin_view_frame<'a>(
+        &'a mut self,
+        scene: &'a mut Scene,
+        view: &'a mut ViewInstance,
+        sample: &myth_scene::CameraSample,
+        assets: &'a AssetServer,
+        frame_time: FrameTime,
+    ) -> Option<FrameComposer<'a>> {
+        view.bind_backend(self.backend_id);
+        let input = SceneInput::owned(scene.publish_frame());
+        let camera = view.prepare(sample, input.id(), self.size.0, self.size.1)?;
+        self.begin_published_frame(input, Some(view), camera, assets, frame_time)
+    }
+
+    #[allow(clippy::large_types_passed_by_value)] // Own the adjustable snapshot through frame composition.
+    fn begin_published_frame<'a>(
+        &'a mut self,
+        scene: SceneInput<'a>,
+        view_instance: Option<&'a mut ViewInstance>,
+        camera: RenderCamera,
+        assets: &'a AssetServer,
+        frame_time: FrameTime,
+    ) -> Option<FrameComposer<'a>> {
+        // Own cancellation before any fallible target/backend preparation.
+        // The guard moves into the composer only after construction succeeds.
+        let view_attempt = crate::graph::composer::ViewAttempt(view_instance);
         if self.size.0 == 0 || self.size.1 == 0 {
             return None;
         }
@@ -715,7 +904,7 @@ impl Renderer {
         #[cfg(feature = "debug_view")]
         let camera = camera_with_debug_view_override(camera, self.debug_view_mode_override);
         let state = self.context.as_mut()?;
-        let camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
+        let mut camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
         #[cfg(feature = "rdg_bench_support")]
         state
             .rdg_gpu_timings
@@ -728,10 +917,47 @@ impl Renderer {
         state
             .rdg_diagnostics
             .start_renderer_attempt(frame_time.frame_count);
-        let frame_attempt = RdgRendererAttemptGuard::new(&state.rdg_diagnostics);
         // Invalidate every arena node before GPU Scene maintenance can clear
         // or shrink slices borrowed by the previous graph's pass payloads.
         state.graph_storage.clear();
+        // Preserve per-view CPU history by moving retained caches, never
+        // cloning scene tables. The common one-view path does not allocate a
+        // map entry or scan objects for this switch.
+        let view_key = view_attempt
+            .0
+            .as_ref()
+            .map_or(0, |view| view.id().as_u128());
+        if state.active_view != Some(view_key) {
+            if let Some(previous) = state.active_view {
+                let mut next = state.dormant_views.remove(&view_key).unwrap_or_default();
+                next.swap_active(state);
+                next.last_used_frame = state.resource_manager.frame_index();
+                state.dormant_views.insert(previous, next);
+            }
+            state.active_view = Some(view_key);
+        }
+        // Local handles/versions are scoped to storage owners. The retained
+        // owner follows its view: alternating two independent scene libraries
+        // must not invalidate each other's derived caches on every frame.
+        let namespace_changed = state
+            .render_frame
+            .asset_namespace
+            .as_ref()
+            .is_some_and(|previous| !previous.same_namespace(assets));
+        if namespace_changed {
+            state
+                .gpu_scene
+                .reset_residency(&mut state.persistent_buffer_registry);
+            state.render_frame = RenderFrame::new();
+            state.gpu_scene_capacity = GpuSceneCapacityLedger::new();
+            state.gpu_scene_render = GpuSceneRenderFeature::new();
+            state.gpu_scene_cull = GpuSceneCullFeature::new();
+            state.gpu_driven_policy = GpuDrivenAutoPolicy::new();
+        }
+        if namespace_changed || state.render_frame.asset_namespace.is_none() {
+            state.render_frame.asset_namespace = Some(assets.clone());
+        }
+        let frame_attempt = RdgRendererAttemptGuard::new(&state.rdg_diagnostics);
         if self.settings.gpu_driven != GpuDrivenMode::Off {
             state.gpu_scene_maintenance_armed = true;
         }
@@ -778,13 +1004,18 @@ impl Renderer {
             .then(|| {
                 state
                     .environment_cache
-                    .published_pmrem_mip_level_count(scene.id(), &state.history_registry)
+                    .published_pmrem_mip_level_count_for_assets(
+                        scene.id(),
+                        assets,
+                        &state.history_registry,
+                    )
                     .map(|mip_count| mip_count.saturating_sub(1) as f32)
             })
             .flatten();
-        state.render_frame.extract(
+        state.render_frame.extract_published(
             &mut state.resource_manager,
-            scene,
+            &scene,
+            &scene.mutations(),
             &camera,
             assets,
             frame_time,
@@ -794,6 +1025,11 @@ impl Renderer {
             feature_config,
             published_pmrem_max_mip,
         );
+        // New/retired namespace or view caches have no committed frame. Keep
+        // the cut asserted through failed attempts, regardless of camera age.
+        if state.render_frame.render_state.temporal_serial() == 1 {
+            camera.camera_cut = 1;
+        }
         let render_world_stats = state.render_frame.last_render_world_sync_stats();
         let hierarchy_stats = scene.last_transform_update_stats();
         let mutation_journal = scene.render_mutation_journal_stats();
@@ -875,6 +1111,14 @@ impl Renderer {
 
             extracted_scene: &mut state.render_frame.extracted_scene,
             render_state: &state.render_frame.render_state,
+            view_poses: &mut state.render_frame.view_poses,
+            show_helpers: view_attempt
+                .0
+                .as_ref()
+                .map_or(self.legacy_show_helpers, |view| view.show_helpers),
+            view_instance: view_attempt,
+            target_generation: self.target_generation,
+            submitted_output: &mut self.submitted_output,
             renderer_settings: &self.settings,
             clustered_lighting_enabled,
 
@@ -964,6 +1208,17 @@ impl Renderer {
             // is touched for every active camera, so with the same TTL it can
             // never expire while an associated feature history remains live.
             let current_frame = state.resource_manager.frame_index();
+            state.dormant_views.retain(|_, cached| {
+                if current_frame.saturating_sub(cached.last_used_frame) > TEMPORAL_DOMAIN_TTL_FRAMES
+                {
+                    cached
+                        .gpu_scene
+                        .reset_residency(&mut state.persistent_buffer_registry);
+                    false
+                } else {
+                    true
+                }
+            });
             let taa_domains = state.taa_pass.garbage_collect(
                 &mut state.history_registry,
                 current_frame,
@@ -2279,6 +2534,126 @@ mod tests {
     }
 
     #[test]
+    fn prepared_view_rejects_stale_target_and_backend_without_committing_another_attempt() {
+        let mut renderer = init_headless_renderer();
+        let mut other_backend = renderer.create_offscreen_view(128, 128).unwrap();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let frame = scene.publish_frame();
+        let mut camera = Camera::new_perspective(60.0, 1.0, 0.1);
+        camera.set_aa_mode(AntiAliasingMode::taa());
+        let sample = camera.sample();
+        let mut view = ViewInstance::new();
+        let time = FrameTime::default();
+
+        let old = renderer
+            .prepare_view_camera(&mut view, &sample, frame.scene().id(), (128, 128))
+            .unwrap();
+        let current = renderer
+            .prepare_view_camera(&mut view, &sample, frame.scene().id(), (128, 128))
+            .unwrap();
+        assert!(
+            renderer
+                .begin_prepared_view(&frame, &mut view, old, &assets, time)
+                .is_none()
+        );
+        assert_eq!(view.submission_serial(), 0);
+        // Same-size resize is a true no-op and must preserve this preparation.
+        renderer.resize(128, 128);
+        renderer
+            .begin_prepared_view(&frame, &mut view, current, &assets, time)
+            .expect("rejecting an old token must leave the latest attempt usable")
+            .render();
+        assert_eq!(view.submission_serial(), 1);
+        let output = view.output().unwrap();
+        assert!(renderer.is_output_current(output));
+
+        let before_resize = renderer
+            .prepare_view_camera(&mut view, &sample, frame.scene().id(), (128, 128))
+            .unwrap();
+        let pending_jitter = before_resize.jitter;
+        renderer.resize(160, 96);
+        assert!(!renderer.is_output_current(output));
+        assert!(
+            renderer
+                .begin_prepared_view(&frame, &mut view, before_resize, &assets, time)
+                .is_none()
+        );
+        assert!(
+            !view.commit(),
+            "a stale target cannot commit its pending camera"
+        );
+        assert_eq!(view.submission_serial(), 1);
+        // Panel size may be smaller than the target: validity checks target
+        // generation, not equality with the prepared camera's raster extent.
+        let retry = renderer
+            .prepare_view_camera(&mut view, &sample, frame.scene().id(), (128, 128))
+            .unwrap();
+        assert_eq!(retry.jitter, pending_jitter);
+        renderer
+            .begin_prepared_view(&frame, &mut view, retry, &assets, time)
+            .unwrap()
+            .render();
+        assert_eq!(view.submission_serial(), 2);
+
+        let first_backend = renderer
+            .prepare_view_camera(&mut view, &sample, frame.scene().id(), (128, 128))
+            .unwrap();
+        let second_backend = other_backend
+            .prepare_view_camera(&mut view, &sample, frame.scene().id(), (128, 128))
+            .unwrap();
+        assert!(
+            renderer
+                .begin_prepared_view(&frame, &mut view, first_backend, &assets, time)
+                .is_none()
+        );
+        assert_eq!(view.submission_serial(), 2);
+        other_backend
+            .begin_prepared_view(&frame, &mut view, second_backend, &assets, time)
+            .expect("rejecting the old backend must preserve the new backend attempt")
+            .render();
+        assert_eq!(view.submission_serial(), 3);
+        assert!(other_backend.is_output_current(view.output().unwrap()));
+
+        let abandoned = other_backend
+            .prepare_view_camera(&mut view, &sample, frame.scene().id(), (128, 128))
+            .unwrap();
+        view.abandon();
+        assert!(
+            other_backend
+                .begin_prepared_view(&frame, &mut view, abandoned, &assets, time)
+                .is_none()
+        );
+        assert!(!view.commit());
+        assert_eq!(view.submission_serial(), 3);
+    }
+
+    #[test]
+    fn uninitialized_backend_cancels_a_prepared_view_on_early_exit() {
+        let mut renderer =
+            Renderer::new(RendererInitConfig::default(), RendererSettings::default());
+        renderer.resize(128, 128);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let frame = scene.publish_frame();
+        let sample = Camera::new_perspective(60.0, 1.0, 0.1).sample();
+        let mut view = ViewInstance::new();
+        let camera = renderer
+            .prepare_view_camera(&mut view, &sample, frame.scene().id(), (128, 128))
+            .unwrap();
+        assert!(
+            renderer
+                .begin_prepared_view(&frame, &mut view, camera, &assets, FrameTime::default())
+                .is_none()
+        );
+        assert!(
+            !view.commit(),
+            "failure before Composer construction must abandon the attempt"
+        );
+        assert_eq!(view.submission_serial(), 0);
+    }
+
+    #[test]
     fn offscreen_view_rejects_uninitialized_and_invalid_extents() {
         let renderer = Renderer::new(RendererInitConfig::default(), RendererSettings::default());
         assert!(matches!(
@@ -2375,16 +2750,22 @@ mod tests {
     }
 
     #[test]
-    fn offscreen_observer_preserves_primary_incremental_morph_and_helper_state() {
+    fn published_views_preserve_incremental_morph_and_explicit_helper_state() {
         let mut parent = init_headless_renderer();
         let mut observer = parent.create_offscreen_view(64, 64).unwrap();
         let assets = AssetServer::new();
         let mut scene = Scene::new();
         let node = spawn_test_morph_box_with_delta(&mut scene, &assets, Vec3::new(0.2, 0.0, 0.0));
         scene.replace_helper_batches(vec![helper_test_batch()]);
-        let camera = make_taa_camera();
+        let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
+        camera.set_aa_mode(AntiAliasingMode::taa());
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 5.0)));
+        let sample = camera.sample();
+        let mut main_view = ViewInstance::new();
+        let mut monitor_view = ViewInstance::new();
+        monitor_view.show_helpers = false;
 
-        for (frame_index, weight, previous) in [(0, 1.0, 0.0), (1, 0.5, 1.0), (2, 0.25, 0.5)] {
+        for (frame_index, weight, previous) in [(0, 1.0, 1.0), (1, 0.5, 1.0), (2, 0.25, 0.5)] {
             scene.set_morph_weights(node, vec![weight]);
             scene
                 .edit_node(node)
@@ -2394,16 +2775,40 @@ mod tests {
             let entries = scene.render_mutations().entries.len();
             let full_rebuild = scene.render_mutations().requires_full_rebuild;
 
-            render_frame(&mut observer, &mut scene, camera, &assets, frame_index);
-            let pending = scene.render_mutations();
-            assert_eq!(pending.cursor, cursor, "observer changed the scene journal");
+            let frame = scene.publish_frame();
+            let time = FrameTime {
+                frame_count: frame_index,
+                ..FrameTime::default()
+            };
+            // Swap order every frame: both consumers read one immutable input.
+            if frame_index % 2 == 0 {
+                observer
+                    .begin_view(&frame, &mut monitor_view, &sample, &assets, time)
+                    .unwrap()
+                    .render();
+                parent
+                    .begin_view(&frame, &mut main_view, &sample, &assets, time)
+                    .unwrap()
+                    .render();
+            } else {
+                parent
+                    .begin_view(&frame, &mut main_view, &sample, &assets, time)
+                    .unwrap()
+                    .render();
+                observer
+                    .begin_view(&frame, &mut monitor_view, &sample, &assets, time)
+                    .unwrap()
+                    .render();
+            }
+            let pending = frame.mutations();
+            assert_eq!(pending.cursor, cursor, "view changed the scene journal");
             assert_eq!(
                 pending.entries.len(),
                 entries,
-                "observer drained the scene journal"
+                "view drained the scene journal"
             );
             assert_eq!(pending.requires_full_rebuild, full_rebuild);
-            assert_eq!(scene.helper_batches().len(), 1);
+            assert_eq!(frame.scene().helper_batches().len(), 1);
             assert!(!execution_contains_pass(
                 observer.context.as_ref().unwrap(),
                 "Helper_Overlay"
@@ -2413,20 +2818,28 @@ mod tests {
                 "TAA_Resolve"
             ));
 
-            render_frame(&mut parent, &mut scene, camera, &assets, frame_index);
+            drop(frame);
             assert!(scene.render_mutations().entries.is_empty());
             assert!(execution_contains_pass(
                 parent.context.as_ref().unwrap(),
                 "Helper_Overlay"
             ));
-            let mesh = scene.meshes.get(node).unwrap();
-            let uniforms = mesh.morph_uniforms();
-            assert!((uniforms.weights[0].x - weight).abs() <= f32::EPSILON);
-            assert!(
-                (uniforms.prev_weights[0].x - previous).abs() <= f32::EPSILON,
-                "observer consumed Morph velocity before the primary view"
-            );
-            drop(uniforms);
+            for renderer in [&parent, &observer] {
+                let uniforms = renderer
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .render_frame
+                    .view_poses
+                    .morph_buffer(node)
+                    .unwrap()
+                    .read();
+                assert!((uniforms.weights[0].x - weight).abs() <= f32::EPSILON);
+                assert!(
+                    (uniforms.prev_weights[0].x - previous).abs() <= f32::EPSILON,
+                    "a view consumed another view's Morph history"
+                );
+            }
             if frame_index > 0 {
                 for renderer in [&parent, &observer] {
                     let stats = renderer
@@ -3367,13 +3780,14 @@ mod tests {
                 .expect("submitted texture missing")
                 .mipmaps_submitted()
         );
-        let submitted = scene
-            .meshes
-            .get(mesh_node)
-            .expect("test mesh missing")
-            .morph_uniforms();
+        let submitted = state
+            .render_frame
+            .view_poses
+            .morph_buffer(mesh_node)
+            .expect("submitted view Morph pose missing")
+            .read();
         assert!((submitted.weights[0].x - 1.0).abs() <= f32::EPSILON);
-        assert!(submitted.prev_weights[0].x.abs() <= f32::EPSILON);
+        assert!((submitted.prev_weights[0].x - 1.0).abs() <= f32::EPSILON);
     }
 
     #[test]
@@ -7793,21 +8207,23 @@ mod tests {
         }
 
         render_frame(&mut renderer, &mut scene, make_camera(), &assets, 1);
-        let visible = scene
-            .meshes
-            .get(visible_node)
-            .expect("visible test mesh missing")
-            .morph_uniforms();
+        let state = renderer.context.as_ref().unwrap();
+        let visible = state
+            .render_frame
+            .view_poses
+            .morph_buffer(visible_node)
+            .expect("visible view Morph pose missing")
+            .read();
         assert!((visible.prev_weights[0].x - 1.0).abs() <= f32::EPSILON);
         drop(visible);
 
-        let culled = scene
-            .meshes
-            .get(culled_node)
-            .expect("culled test mesh missing")
-            .morph_uniforms();
-        assert!(culled.weights[0].x.abs() <= f32::EPSILON);
-        assert!(culled.prev_weights[0].x.abs() <= f32::EPSILON);
+        assert!(
+            state
+                .render_frame
+                .view_poses
+                .morph_buffer(culled_node)
+                .is_none()
+        );
     }
 
     #[test]
@@ -8052,12 +8468,6 @@ mod tests {
 
         let morph_node = spawn_test_morph_box(&mut scene, &assets);
         scene.edit_node(morph_node).set_position(-1.5, 0.0, 0.0);
-        let morph_buffer_id = scene
-            .meshes
-            .get(morph_node)
-            .expect("morph mesh missing")
-            .morph_uniforms
-            .id();
 
         let skinned_node =
             scene.spawn_box(0.5, 0.5, 0.5, PhysicalMaterial::new(Vec4::ONE), &assets);
@@ -8069,10 +8479,7 @@ mod tests {
             vec![Affine3A::IDENTITY],
             0,
         );
-        let skin_buffer_ids = [
-            skeleton.joint_matrices.id(),
-            skeleton.prev_joint_matrices.id(),
-        ];
+        let skin_buffer_id = skeleton.joint_matrices.id();
         let skeleton_key = scene.add_skeleton(skeleton);
         scene.bind_skeleton(skinned_node, skeleton_key, BindMode::Attached);
         assert!(
@@ -8118,7 +8525,13 @@ mod tests {
                 .is_initialized(),
             "a missing skeleton falls back to rigid and must remain lazy"
         );
-        for buffer_id in std::iter::once(morph_buffer_id).chain(skin_buffer_ids) {
+        let morph_buffer_id = state
+            .render_frame
+            .view_poses
+            .morph_buffer(morph_node)
+            .expect("view morph history missing")
+            .id();
+        for buffer_id in [morph_buffer_id, skin_buffer_id] {
             assert!(
                 state
                     .resource_manager

@@ -37,6 +37,7 @@ pub(crate) mod scene_pipeline_coordinator;
 pub(crate) mod scene_pipeline_prepare;
 pub(crate) mod scene_source_prepare;
 pub mod shadow_utils;
+pub(crate) mod view_pose;
 
 pub use composer::FrameComposer;
 pub use core::{

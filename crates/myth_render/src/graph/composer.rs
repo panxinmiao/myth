@@ -136,7 +136,6 @@ use crate::renderer::FrameTime;
 use crate::settings::{GpuDrivenMode, RendererSettings};
 use myth_assets::AssetServer;
 use myth_resources::texture::TextureSource;
-use myth_scene::Scene;
 use myth_scene::background::BackgroundMapping;
 use myth_scene::camera::RenderCamera;
 use smallvec::SmallVec;
@@ -206,6 +205,22 @@ fn present_then_reconfigure_if_needed<T>(
     }
 }
 
+pub(crate) struct ViewAttempt<'a>(pub(crate) Option<&'a mut crate::view::ViewInstance>);
+
+impl ViewAttempt<'_> {
+    fn as_mut(&mut self) -> Option<&mut crate::view::ViewInstance> {
+        self.0.as_deref_mut()
+    }
+}
+
+impl Drop for ViewAttempt<'_> {
+    fn drop(&mut self) {
+        if let Some(view) = self.0.as_mut() {
+            view.abandon();
+        }
+    }
+}
+
 pub struct ComposerContext<'a> {
     pub wgpu_ctx: &'a mut WgpuContext,
     pub(crate) frame_readback: &'a mut FrameReadbackQueue,
@@ -224,7 +239,12 @@ pub struct ComposerContext<'a> {
     pub render_lists: &'a mut RenderLists,
 
     // External scene data
-    pub scene: &'a mut Scene,
+    pub scene: crate::scene_input::SceneInput<'a>,
+    pub(crate) view_poses: &'a mut super::view_pose::ViewPoseHistory,
+    pub(crate) view_instance: ViewAttempt<'a>,
+    pub(crate) show_helpers: bool,
+    pub(crate) target_generation: u64,
+    pub(crate) submitted_output: &'a mut Option<crate::view::ViewOutput>,
     pub camera: RenderCamera,
     pub assets: &'a AssetServer,
     pub frame_time: FrameTime,
@@ -1786,10 +1806,16 @@ impl<'a> FrameComposer<'a> {
         #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
         let mut gaussian_visible_sample = None;
         #[cfg(feature = "3dgs-sog")]
-        let _ = self
-            .ctx
-            .assets
-            .begin_streamed_sog_demand_epoch(self.ctx.resource_manager.frame_index());
+        if !is_high_fidelity {
+            self.ctx
+                .gaussian_splatting_pass
+                .begin_streamed_view_demands(
+                    self.ctx.assets,
+                    self.ctx.extracted_scene.scene_id,
+                    self.ctx.camera.camera_id,
+                    self.ctx.resource_manager.frame_index(),
+                );
+        }
         #[cfg(feature = "3dgs")]
         let gaussian_snapshot = if is_high_fidelity {
             let attempt = gaussian_residency_attempt
@@ -2262,6 +2288,7 @@ impl<'a> FrameComposer<'a> {
                         self.ctx.environment_cache.extract(
                             self.ctx.history_registry,
                             scene_id,
+                            self.ctx.assets,
                             &environment,
                             self.ctx.resource_manager.frame_index(),
                             base_shader_identity,
@@ -2900,10 +2927,10 @@ impl<'a> FrameComposer<'a> {
 
                         // 4. SSSS
                         if ssss_enabled {
-                            let ssss_snapshot = {
-                                let registry = self.ctx.assets.sss_registry.read();
-                                self.ctx.ssss_pass.extract(self.ctx.frame_arena, &registry)
-                            };
+                            let ssss_snapshot = self
+                                .ctx
+                                .ssss_pass
+                                .extract(self.ctx.frame_arena, &self.ctx.assets.sss_registry);
 
                             if is_msaa {
                                 let hdr_desc = TextureDesc::new_2d(
@@ -3510,7 +3537,7 @@ impl<'a> FrameComposer<'a> {
             // frame's clean camera after Present has materialized the scene.
             // The earlier final-LDR capture and all temporal-history writers
             // remain independent; custom UI hooks consume the helper surface.
-            if !self.ctx.extracted_scene.is_observer_view()
+            if self.ctx.show_helpers
                 && let Some(view) = myth_gizmos::HelperView::new(
                     self.ctx.camera.unjittered_projection * self.ctx.camera.view_matrix,
                     glam::Vec2::new(
@@ -3978,8 +4005,9 @@ impl<'a> FrameComposer<'a> {
                     #[cfg(feature = "rdg_bench_support")]
                     let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::SourceMaterialize);
                     storage.scene_source_prepare.materialize(
-                        self.ctx.scene,
+                        &self.ctx.scene,
                         self.ctx.resource_manager,
+                        self.ctx.view_poses,
                         storage.geometry_frames.resolver(),
                         storage.material_plans.resolver(),
                     );
@@ -4392,8 +4420,28 @@ impl<'a> FrameComposer<'a> {
             // until the next extraction because graph payloads still borrow
             // its records.
             self.ctx.extracted_scene.mark_world_history_submitted();
+            self.ctx.render_state.mark_submitted();
+            if let Some(view) = self.ctx.view_instance.as_mut() {
+                view.commit();
+                let kind = if self.ctx.wgpu_ctx.is_headless() {
+                    crate::view::ViewOutputKind::RetainedTexture
+                } else {
+                    crate::view::ViewOutputKind::SurfaceTransient
+                };
+                view.publish_output(
+                    self.ctx.scene.frame_id(),
+                    self.ctx.target_generation,
+                    self.frame_config.width,
+                    self.frame_config.height,
+                    kind,
+                );
+                *self.ctx.submitted_output = view.output();
+            } else {
+                *self.ctx.submitted_output = None;
+            }
             self.ctx.extracted_scene.commit_prepared_draw_history(
-                self.ctx.scene,
+                &self.ctx.scene,
+                self.ctx.view_poses,
                 self.ctx.render_lists,
                 &graph.storage.draw_plans,
             );

@@ -18,8 +18,9 @@ use myth::gizmos::{
     HelperDepthMode, HelperView,
 };
 use myth::prelude::{Camera, NodeHandle, SceneRaycastOptions, Transform};
+use myth::renderer::{PreparedViewCamera, ViewInstance};
 use myth::resources::{AntiAliasingMode, BoundingBox, Ray3};
-use myth::scene::{Frustum, RenderCamera};
+use myth::scene::{CameraProjectionFit, CameraSample, Frustum, RenderCamera};
 use myth::scene_io::{CameraDocument, LoadedScene, NodeId, SceneDocument, TransformDocument};
 
 /// One gesture produces Begin, zero or more Update events, then Commit/Cancel.
@@ -76,11 +77,12 @@ struct SceneCameraKey {
     pixels_per_point: f32,
 }
 
-/// Temporal state belongs to the editor view, never the authored component.
-/// Reusing this camera also keeps extraction from consuming the source's cuts.
-struct SceneCameraPreview {
-    key: SceneCameraKey,
-    camera: Camera,
+#[derive(Clone, Copy)]
+struct ViewInput {
+    camera: CameraSample,
+    scene_id: u32,
+    size: (u32, u32),
+    mapping: Mat4,
 }
 
 #[allow(
@@ -95,6 +97,8 @@ pub struct Viewport {
     yaw: f32,
     pitch: f32,
     render_snapshot: Option<RenderCamera>,
+    render_input: Option<ViewInput>,
+    render_view: ViewInstance,
     view: Option<HelperView>,
     gizmo: Option<Gizmo>,
     drag: Option<Drag>,
@@ -103,7 +107,7 @@ pub struct Viewport {
     camera_aspect: CameraAspect,
     content_rect: Option<Rect>,
     camera_status: Option<String>,
-    scene_camera: Option<SceneCameraPreview>,
+    scene_camera: Option<SceneCameraKey>,
     editor_settings: crate::viewport::settings::EditorCameraSettings,
     editor_configuration: Option<(u32, CameraDocument)>,
     editor_layout: Option<(Rect, [u32; 2], f32)>,
@@ -128,6 +132,8 @@ impl Default for Viewport {
             yaw: 0.6,
             pitch: 0.35,
             render_snapshot: None,
+            render_input: None,
+            render_view: ViewInstance::new(),
             view: None,
             gizmo: None,
             drag: None,
@@ -176,6 +182,7 @@ impl Viewport {
             self.camera_view = view;
             self.navigation = None;
             self.scene_camera = None;
+            self.render_view.invalidate();
             self.camera.mark_camera_cut();
         }
     }
@@ -189,6 +196,7 @@ impl Viewport {
         if self.camera_aspect != aspect {
             self.camera_aspect = aspect;
             self.scene_camera = None;
+            self.render_view.invalidate();
         }
     }
 
@@ -202,9 +210,7 @@ impl Viewport {
     /// sequence; normal playback and paused redraws must not call this.
     pub fn invalidate_scene_history(&mut self) {
         self.camera.mark_camera_cut();
-        if let Some(preview) = &mut self.scene_camera {
-            preview.camera.mark_camera_cut();
-        }
+        self.render_view.invalidate();
         // A missing preview already requests a cut when initialized. The
         // authored camera's pending cut and temporal state remain untouched.
     }
@@ -239,7 +245,6 @@ impl Viewport {
                 self.editor_layout = None;
             }
         }
-        self.camera.step_frame();
     }
 
     #[must_use]
@@ -265,6 +270,36 @@ impl Viewport {
 
     pub fn render_camera(&mut self) -> Option<RenderCamera> {
         self.render_snapshot.take()
+    }
+
+    /// Binds GPU history only when rendering. Repeated CPU layout/input
+    /// preparation never advances jitter; submission owns that transition.
+    pub fn prepare_render_camera(
+        &mut self,
+        renderer: &myth::Renderer,
+    ) -> Option<PreparedViewCamera> {
+        let input = self.render_input?;
+        self.prepare_render_camera_for_scene(renderer, input.scene_id)
+    }
+
+    pub fn prepare_render_camera_for_scene(
+        &mut self,
+        renderer: &myth::Renderer,
+        scene_id: u32,
+    ) -> Option<PreparedViewCamera> {
+        let input = self.render_input?;
+        let mut snapshot = renderer.prepare_view_camera(
+            &mut self.render_view,
+            &input.camera,
+            scene_id,
+            input.size,
+        )?;
+        *snapshot.camera_mut() = map_camera(*snapshot.camera(), input.mapping);
+        Some(snapshot)
+    }
+
+    pub fn render_view_mut(&mut self) -> &mut ViewInstance {
+        &mut self.render_view
     }
 
     #[must_use]
@@ -483,6 +518,7 @@ impl Viewport {
         self.scene_camera = None;
         self.view = None;
         self.render_snapshot = None;
+        self.render_input = None;
         self.content_rect = None;
         let Some(mapping) = panel_clip_transform(rect, size, ppp) else {
             return;
@@ -496,22 +532,38 @@ impl Viewport {
         self.pose.look_at(self.target, Vec3::Y);
         let layout = (rect, size, ppp);
         if self.editor_layout != Some(layout) {
-            self.camera
-                .set_viewport_size(rect.width() * ppp, rect.height() * ppp);
+            self.render_view.invalidate();
             self.editor_layout = Some(layout);
         }
-        self.camera
-            .update_view_projection(&Affine3A::from_scale_rotation_translation(
-                Vec3::ONE,
-                self.pose.rotation,
-                self.pose.position,
-            ));
-        let mut snapshot = self.camera.extract_render_camera();
-        snapshot.projection_matrix = mapping * snapshot.projection_matrix;
-        snapshot.unjittered_projection = mapping * snapshot.unjittered_projection;
-        snapshot.jitter *= Vec2::new(mapping.x_axis.x, mapping.y_axis.y);
-        snapshot.view_projection_matrix = snapshot.projection_matrix * snapshot.view_matrix;
-        snapshot.frustum = Frustum::from_matrix(snapshot.view_projection_matrix);
+        let Some(sample) =
+            self.camera
+                .sample_for_world(&Affine3A::from_scale_rotation_translation(
+                    Vec3::ONE,
+                    self.pose.rotation,
+                    self.pose.position,
+                ))
+        else {
+            return;
+        };
+        self.render_view.camera_settings.projection_fit = CameraProjectionFit::MatchOutput;
+        let scene_id = self.editor_configuration.as_ref().map_or(0, |key| key.0);
+        let output_size = (
+            (rect.width() * ppp).round().max(1.0) as u32,
+            (rect.height() * ppp).round().max(1.0) as u32,
+        );
+        let Some(snapshot) =
+            self.render_view
+                .prepare(&sample, scene_id, output_size.0, output_size.1)
+        else {
+            return;
+        };
+        let snapshot = map_camera(snapshot, mapping);
+        self.render_input = Some(ViewInput {
+            camera: sample,
+            scene_id,
+            size: output_size,
+            mapping,
+        });
         self.view = HelperView::new(
             snapshot.unjittered_projection * snapshot.view_matrix,
             Vec2::new(size[0] as f32, size[1] as f32),
@@ -529,6 +581,7 @@ impl Viewport {
     ) -> bool {
         self.view = None;
         self.render_snapshot = None;
+        self.render_input = None;
         self.content_rect = None;
         loaded.scene.update_matrix_world();
         let handle = match &self.camera_view {
@@ -577,33 +630,35 @@ impl Viewport {
         if self
             .scene_camera
             .as_ref()
-            .is_none_or(|preview| preview.key != key)
+            .is_none_or(|previous| *previous != key)
         {
-            let mut camera = source.clone();
-            camera.set_viewport_size(rect.width() * ppp, rect.height() * ppp);
-            if self.camera_aspect == CameraAspect::Fixed {
-                camera.set_aspect(source.aspect());
-            }
-            self.scene_camera = Some(SceneCameraPreview { key, camera });
+            self.render_view.invalidate();
+            self.scene_camera = Some(key);
         }
-        let camera = &mut self
-            .scene_camera
-            .as_mut()
-            .expect("scene camera prepared")
-            .camera;
-        // Advance once per editor update, retaining the Halton sequence and
-        // previous world pose between frames. Configuration changes above are
-        // the only reason to reapply viewport/lens setters and request a cut.
-        camera.step_frame();
-        camera.update_view_projection(&world);
-        let mut snapshot = camera.extract_render_camera();
-        snapshot.projection_matrix = mapping * snapshot.projection_matrix;
-        snapshot.unjittered_projection = mapping * snapshot.unjittered_projection;
-        // The jitter was generated in panel pixels; the renderer consumes it
-        // in full-target NDC, just like the mapped rasterization projection.
-        snapshot.jitter *= Vec2::new(mapping.x_axis.x, mapping.y_axis.y);
-        snapshot.view_projection_matrix = snapshot.projection_matrix * snapshot.view_matrix;
-        snapshot.frustum = Frustum::from_matrix(snapshot.view_projection_matrix);
+        let Some(sample) = source.sample_for_world(&world) else {
+            return false;
+        };
+        self.render_view.camera_settings.projection_fit = match self.camera_aspect {
+            CameraAspect::Fixed => CameraProjectionFit::PreserveAspect,
+            CameraAspect::Viewport => CameraProjectionFit::MatchOutput,
+        };
+        let output_size = (
+            (rect.width() * ppp).round().max(1.0) as u32,
+            (rect.height() * ppp).round().max(1.0) as u32,
+        );
+        let Some(snapshot) =
+            self.render_view
+                .prepare(&sample, loaded.scene.id(), output_size.0, output_size.1)
+        else {
+            return false;
+        };
+        let snapshot = map_camera(snapshot, mapping);
+        self.render_input = Some(ViewInput {
+            camera: sample,
+            scene_id: loaded.scene.id(),
+            size: output_size,
+            mapping,
+        });
         self.view = HelperView::new(
             snapshot.unjittered_projection * snapshot.view_matrix,
             Vec2::new(size[0] as f32, size[1] as f32),
@@ -888,6 +943,17 @@ fn apply_local(loaded: &mut LoadedScene, handle: NodeHandle, value: &TransformDo
 }
 
 /// Map local panel NDC into full render-target NDC. Z/W remain unchanged.
+fn map_camera(mut snapshot: RenderCamera, mapping: Mat4) -> RenderCamera {
+    snapshot.projection_matrix = mapping * snapshot.projection_matrix;
+    snapshot.unjittered_projection = mapping * snapshot.unjittered_projection;
+    // The source view resolves jitter in panel pixels; the backend consumes
+    // full-target NDC, exactly like the mapped rasterization projection.
+    snapshot.jitter *= Vec2::new(mapping.x_axis.x, mapping.y_axis.y);
+    snapshot.view_projection_matrix = snapshot.projection_matrix * snapshot.view_matrix;
+    snapshot.frustum = Frustum::from_matrix(snapshot.view_projection_matrix);
+    snapshot
+}
+
 fn panel_clip_transform(rect: Rect, size: [u32; 2], ppp: f32) -> Option<Mat4> {
     if size.contains(&0)
         || !rect.is_finite()
@@ -953,6 +1019,12 @@ pub(crate) fn local_from_world(
 
 #[cfg(test)]
 mod tests {
+    fn submitted_camera(viewport: &mut super::Viewport) -> super::RenderCamera {
+        let camera = viewport.render_camera().unwrap();
+        assert!(viewport.render_view.commit());
+        camera
+    }
+
     use super::*;
 
     struct NavigationHarness {
@@ -1411,7 +1483,7 @@ mod tests {
                 GizmoSpace::World,
                 true,
             );
-            let snapshot = viewport.render_camera().unwrap();
+            let snapshot = submitted_camera(&mut viewport);
             assert!(snapshot.aa_mode.is_taa());
             assert_eq!(snapshot.camera_cut, u32::from(frame == 0));
             if let Some(previous) = camera_id {
@@ -1448,7 +1520,7 @@ mod tests {
             GizmoSpace::World,
             true,
         );
-        let snapshot = viewport.render_camera().unwrap();
+        let snapshot = submitted_camera(&mut viewport);
         assert_eq!(snapshot.aa_mode.msaa_sample_count(), 4);
         assert!(!snapshot.aa_mode.is_taa());
         assert_eq!(snapshot.camera_cut, 1);
@@ -1489,7 +1561,7 @@ mod tests {
             let mut camera_id = None;
             for frame in 0..6 {
                 assert!(viewport.refresh_scene_camera(&mut loaded, panel, [1200, 900], 1.5));
-                let snapshot = viewport.render_camera().unwrap();
+                let snapshot = submitted_camera(&mut viewport);
                 assert_eq!(snapshot.camera_cut, u32::from(frame == 0));
                 assert!(snapshot.aa_mode.is_taa() && snapshot.aa_mode.is_fxaa());
                 if let Some(previous) = previous_jitter {
@@ -1525,6 +1597,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_viewport_preparation_does_not_advance_unsubmitted_camera() {
+        let mut camera = Camera::new_perspective(60.0, 2.0, 0.1);
+        camera.set_aa_mode(AntiAliasingMode::taa());
+        let mut loaded = camera_scene(&camera).await;
+        let panel = Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 300.0));
+        let mut viewport = Viewport::default();
+        viewport.set_camera_view(CameraView::ActiveScene);
+        assert!(viewport.refresh_scene_camera(&mut loaded, panel, [1200, 900], 1.5));
+        let first = viewport.render_camera().unwrap();
+        assert!(viewport.refresh_scene_camera(&mut loaded, panel, [1200, 900], 1.5));
+        let retried = viewport.render_camera().unwrap();
+        assert_eq!(first.jitter, retried.jitter);
+        assert_eq!(retried.camera_cut, 1);
+        assert_eq!(viewport.render_view.submission_serial(), 0);
+        assert!(viewport.render_view.commit());
+        assert!(viewport.refresh_scene_camera(&mut loaded, panel, [1200, 900], 1.5));
+        let after_submission = viewport.render_camera().unwrap();
+        assert_ne!(after_submission.jitter, retried.jitter);
+        assert_eq!(after_submission.camera_cut, 0);
+    }
+
+    #[tokio::test]
     async fn scene_preview_resets_history_for_layout_lens_aa_and_camera_changes() {
         let mut camera = Camera::new_perspective(60.0, 2.0, 0.1);
         camera.set_aa_mode(AntiAliasingMode::taa());
@@ -1535,7 +1629,7 @@ mod tests {
         viewport.set_camera_view(CameraView::ActiveScene);
         let sample = |viewport: &mut Viewport, loaded: &mut LoadedScene, panel, size, ppp| {
             assert!(viewport.refresh_scene_camera(loaded, panel, size, ppp));
-            viewport.render_camera().unwrap()
+            submitted_camera(viewport)
         };
         assert_eq!(
             sample(&mut viewport, &mut loaded, panel, [1200, 900], 1.5).camera_cut,
@@ -1632,7 +1726,10 @@ mod tests {
         let old_id = sample(&mut viewport, &mut loaded, moved, [1400, 900], 1.0).camera_id;
         let snapshot = sample(&mut viewport, &mut replacement, moved, [1400, 900], 1.0);
         assert_eq!(snapshot.camera_cut, 1);
-        assert_ne!(snapshot.camera_id, old_id);
+        assert_eq!(
+            snapshot.camera_id, old_id,
+            "the same view keeps its identity across scene changes"
+        );
     }
 
     #[tokio::test]
@@ -1653,7 +1750,7 @@ mod tests {
                 CameraDocument::from_runtime(&loaded.scene.cameras[handle]).unwrap(),
                 authored_settings
             );
-            viewport.render_camera().unwrap()
+            submitted_camera(viewport)
         };
         let first = sample(&mut viewport, &mut loaded);
         assert_eq!(first.camera_cut, 1);
@@ -1746,7 +1843,7 @@ mod tests {
         let event = update(&mut viewport, &mut loaded);
         assert!(event.transform.is_none() && event.selection.is_none());
         assert!(loaded.scene.helper_batches().is_empty());
-        let first = viewport.render_camera().unwrap();
+        let first = submitted_camera(&mut viewport);
         assert!(
             first
                 .position
@@ -1768,7 +1865,7 @@ mod tests {
             value.position.x = 7.0;
         });
         update(&mut viewport, &mut loaded);
-        let moved = viewport.render_camera().unwrap();
+        let moved = submitted_camera(&mut viewport);
         assert!(
             moved
                 .position
@@ -1830,7 +1927,7 @@ mod tests {
         let b = view.ray(center + Vec2::new(100.0, 0.0)).unwrap();
         assert!(a.direction.abs_diff_eq(b.direction, 1.0e-5));
         assert!((b.origin.x - a.origin.x).abs() > 0.1);
-        let snapshot = viewport.render_camera().unwrap();
+        let snapshot = submitted_camera(&mut viewport);
         assert!((snapshot.near - 0.25).abs() < f32::EPSILON);
         assert!((snapshot.far - 100.0).abs() < f32::EPSILON);
         assert!(

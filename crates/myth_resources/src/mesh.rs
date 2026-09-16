@@ -26,6 +26,7 @@ fn compare_active_morph_targets(a: (u32, f32), b: (u32, f32)) -> std::cmp::Order
 #[derive(Debug, Default)]
 pub struct LazyMorphUniformBuffer {
     buffer: OnceLock<Box<CpuBuffer<MorphUniforms>>>,
+    vertex_count: u32,
 }
 
 impl LazyMorphUniformBuffer {
@@ -38,14 +39,35 @@ impl LazyMorphUniformBuffer {
     #[inline]
     #[doc(hidden)]
     pub fn get_or_init(&self) -> &CpuBuffer<MorphUniforms> {
-        self.buffer
-            .get_or_init(|| Box::new(CpuBuffer::new_uniform(None)))
+        self.buffer.get_or_init(|| {
+            Box::new(CpuBuffer::new(
+                MorphUniforms {
+                    vertex_count: self.vertex_count,
+                    ..MorphUniforms::default()
+                },
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                None,
+            ))
+        })
+    }
+
+    fn reset(&mut self, vertex_count: u32) {
+        self.vertex_count = vertex_count;
+        if let Some(buffer) = self.buffer.get() {
+            *buffer.write() = MorphUniforms {
+                vertex_count,
+                ..MorphUniforms::default()
+            };
+        }
     }
 }
 
 impl Clone for LazyMorphUniformBuffer {
     fn clone(&self) -> Self {
-        let cloned = Self::default();
+        let cloned = Self {
+            vertex_count: self.vertex_count,
+            ..Self::default()
+        };
         if let Some(buffer) = self.buffer.get() {
             // Match CpuBuffer's clone contract: a cloned mesh gets a fresh
             // CPU buffer identity and no cached GPU handle.
@@ -160,10 +182,16 @@ pub struct Mesh {
     /// Morph Target original influences (use setter methods to modify)
     morph_target_influences: Vec<f32>,
 
-    /// Cached influences from the previous frame (used for change detection)
+    /// Optional legacy immediate-render history. The regular renderer keeps
+    /// previous weights per view and never materializes this vector.
     prev_morph_target_influences: Vec<f32>,
 
-    /// Morph Uniform Buffer (used by GPU, updated every frame)
+    /// Author-data revision and target-set generation; neither is a render frame.
+    morph_revision: u64,
+    morph_generation: u64,
+
+    /// Legacy immediate-render uniform, allocated only when explicitly used.
+    /// Normal rendering packs a separate uniform owned by its render view.
     #[doc(hidden)]
     pub morph_uniforms: LazyMorphUniformBuffer,
 
@@ -193,6 +221,8 @@ impl Mesh {
             render_order: 0,
             morph_target_influences: Vec::new(),
             prev_morph_target_influences: Vec::new(),
+            morph_revision: 0,
+            morph_generation: 0,
             morph_uniforms: LazyMorphUniformBuffer::default(),
             // morph_dirty: false,
             morph_update_frames: 0,
@@ -203,6 +233,20 @@ impl Mesh {
     #[inline]
     pub fn morph_target_influences(&self) -> &[f32] {
         &self.morph_target_influences
+    }
+
+    /// Content revision for view-owned deformation history.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn morph_revision(&self) -> u64 {
+        self.morph_revision
+    }
+
+    /// Changes when the target set is replaced, invalidating every view's history.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn morph_generation(&self) -> u64 {
+        self.morph_generation
     }
 
     pub fn morph_uniforms(&self) -> BufferReadGuard<'_, MorphUniforms> {
@@ -217,14 +261,15 @@ impl Mesh {
     /// should be called after loading geometry
     pub fn init_morph_targets(&mut self, target_count: u32, vertex_count: u32) {
         self.morph_target_influences = vec![0.0; target_count as usize];
-        self.prev_morph_target_influences = vec![0.0; target_count as usize];
+        // Legacy immediate-render history is materialized only by its explicit
+        // compatibility API. Normal rendering owns this storage per view.
+        self.prev_morph_target_influences.clear();
+        self.morph_revision = self.morph_revision.wrapping_add(1);
+        self.morph_generation = self.morph_generation.wrapping_add(1);
 
         // Re-initialization is a temporal reset: no packed state from a
         // previous geometry is allowed to survive into the new target set.
-        *self.morph_uniforms.write() = MorphUniforms {
-            vertex_count,
-            ..MorphUniforms::default()
-        };
+        self.morph_uniforms.reset(vertex_count);
         self.morph_update_frames = 0;
     }
 
@@ -240,6 +285,7 @@ impl Mesh {
             && self.morph_target_influences[index].to_bits() != weight.to_bits()
         {
             self.morph_target_influences[index] = weight;
+            self.morph_revision = self.morph_revision.wrapping_add(1);
             self.morph_update_frames = 2;
         }
     }
@@ -249,6 +295,7 @@ impl Mesh {
         let len = weights.len().min(self.morph_target_influences.len());
         if self.morph_target_influences[..len] != weights[..len] {
             self.morph_target_influences[..len].copy_from_slice(&weights[..len]);
+            self.morph_revision = self.morph_revision.wrapping_add(1);
             // self.morph_dirty = true;
             // Once changed, we must update the GPU buffer for 2 consecutive frames!
             // Frame 1: Push the new current weights to GPU.
@@ -259,28 +306,34 @@ impl Mesh {
 
     /// Packs current and previous morph weights into the GPU-facing uniform.
     ///
-    /// This does not advance temporal history. A renderer may prepare an
-    /// attempt that is later abandoned; call [`Self::commit_morph_history`]
-    /// only after the commands using this uniform have been submitted.
+    /// This legacy single-consumer helper does not advance temporal history.
+    /// Pair it with [`Self::commit_morph_history`] only after submission. The
+    /// engine's regular renderer uses [`Self::pack_morph_uniforms`] with its own
+    /// view history instead; using this API additionally allocates a legacy cache.
     pub fn prepare_morph_uniforms(&self) {
         if self.morph_target_influences.is_empty() || self.morph_update_frames == 0 {
             return;
         }
-        debug_assert_eq!(
-            self.morph_target_influences.len(),
-            self.prev_morph_target_influences.len(),
-            "current and previous morph target vectors must stay shape-compatible"
-        );
+        let mut packed = self.morph_uniforms.write();
+        self.pack_morph_uniforms(&self.prev_morph_target_influences, &mut packed);
+    }
+
+    /// Packs current author weights against an explicitly owned previous pose.
+    ///
+    /// This does not mutate the mesh or its legacy temporal cache. Renderers use
+    /// it with the last successfully submitted weights of their own view.
+    #[doc(hidden)]
+    pub fn pack_morph_uniforms(&self, previous_weights: &[f32], packed: &mut MorphUniforms) {
+        packed.vertex_count = self.morph_uniforms.vertex_count;
 
         let mut active_targets = ActiveMorphTargets::new();
 
         let active_memberships_match = collect_current_morph_targets(
             &self.morph_target_influences,
-            &self.prev_morph_target_influences,
+            previous_weights,
             &mut active_targets,
         );
 
-        let mut packed = self.morph_uniforms.write();
         packed.count = active_targets.len() as u32;
         packed.flags = 0;
         let mut indices_match = active_memberships_match;
@@ -296,7 +349,7 @@ impl Mesh {
                 // This value is needed by the shared-index velocity path
                 // anyway. Prove canonical previous ordering while it is hot,
                 // so the common steady case needs no additional traversal.
-                let previous_weight = self.prev_morph_target_influences[target_index as usize];
+                let previous_weight = previous_weights[target_index as usize];
                 packed.prev_weights[vec_index][component] = previous_weight;
                 let previous_abs = previous_weight.abs();
                 indices_match = last_previous_abs > previous_abs
@@ -314,7 +367,7 @@ impl Mesh {
             // Active-set transitions require an independent previous top-128
             // selection. Reuse the same inline scratch; if more than 128
             // targets are active, SmallVec spills at most once.
-            collect_active_morph_targets(&self.prev_morph_target_influences, &mut active_targets);
+            collect_active_morph_targets(previous_weights, &mut active_targets);
             packed.prev_count = active_targets.len() as u32;
             let mut indices_match = packed.count == packed.prev_count;
             for (packed_index, &(target_index, weight)) in active_targets.iter().enumerate() {
@@ -654,6 +707,17 @@ mod tests {
             uniforms.flags & MORPH_FLAG_CURRENT_PREVIOUS_INDICES_MATCH,
             0
         );
+    }
+
+
+    #[test]
+    fn initialized_morph_mesh_does_not_allocate_legacy_render_history() {
+        let mesh = morph_mesh(256);
+        assert!(!mesh.morph_uniforms.is_initialized());
+        let mut packed = MorphUniforms::default();
+        mesh.pack_morph_uniforms(mesh.morph_target_influences(), &mut packed);
+        assert_eq!(packed.vertex_count, 17);
+        assert!(!mesh.morph_uniforms.is_initialized());
     }
 
     #[test]

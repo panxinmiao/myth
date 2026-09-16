@@ -2,7 +2,7 @@
 //!
 //! Manages per-frame render state (camera, time, and other global uniforms).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use myth_resources::buffer::CpuBuffer;
 use myth_resources::uniforms::RenderStateUniforms;
@@ -90,6 +90,8 @@ pub struct RenderState {
     /// Previous matrices and local frame sequence, partitioned by temporal
     /// render domain so interleaved scene/camera rendering cannot cross-talk.
     temporal_views: FxHashMap<TemporalDomainKey, TemporalViewState>,
+    pending_temporal_view: Option<(TemporalDomainKey, TemporalViewState)>,
+    submitted: AtomicBool,
     current_temporal_serial: u64,
     /// Diagnostic mirror of the most recently extracted frame's resolved
     /// debug-view mode.
@@ -124,6 +126,8 @@ impl RenderState {
                 Some("RenderState Uniforms"),
             ),
             temporal_views: FxHashMap::default(),
+            pending_temporal_view: None,
+            submitted: AtomicBool::new(false),
             current_temporal_serial: 0,
             #[cfg(feature = "debug_view")]
             debug_view_mode: myth_scene::camera::DebugViewMode::None,
@@ -141,8 +145,8 @@ impl RenderState {
     }
 
     /// Sequence number of the current `(scene, camera)` temporal domain.
-    /// It advances on every extract attempt for that domain, independently of
-    /// frames spent rendering other domains.
+    /// The pending serial advances only relative to successfully submitted
+    /// work. Abandoned attempts reuse the same serial.
     #[must_use]
     pub const fn temporal_serial(&self) -> u64 {
         self.current_temporal_serial
@@ -156,6 +160,7 @@ impl RenderState {
         renderer_frame: u64,
         viewport_size: (u32, u32),
     ) {
+        self.settle_submission();
         #[cfg(feature = "debug_view")]
         {
             self.debug_view_mode = camera.debug_view.mode;
@@ -163,14 +168,25 @@ impl RenderState {
         }
 
         let key = TemporalDomainKey::new(scene_id, camera.camera_id);
-        let previous = self.temporal_views.get(&key).copied().filter(|state| {
-            renderer_frame.saturating_sub(state.last_used_frame) <= TEMPORAL_DOMAIN_TTL_FRAMES
+        if self.temporal_views.get(&key).is_some_and(|state| {
+            renderer_frame.saturating_sub(state.last_used_frame) > TEMPORAL_DOMAIN_TTL_FRAMES
+        }) {
+            self.temporal_views.remove(&key);
+        }
+        let previous = self.temporal_views.get_mut(&key).map(|state| {
+            // Liveness follows attempts, just like the effect-history caches;
+            // the committed matrices and serial remain untouched on failure.
+            state.last_used_frame = renderer_frame;
+            *state
         });
-        let prev_vp = previous.map_or(glam::Mat4::IDENTITY, |state| state.view_projection);
-        let prev_j = previous.map_or(glam::Vec2::ZERO, |state| state.jitter);
-        let prev_unjittered_vp = previous.map_or(glam::Mat4::IDENTITY, |state| {
-            state.unjittered_view_projection
-        });
+        let continuous = previous.filter(|_| camera.camera_cut == 0);
+        let prev_vp =
+            continuous.map_or(camera.view_projection_matrix, |state| state.view_projection);
+        let prev_j = continuous.map_or(camera.jitter, |state| state.jitter);
+        let prev_unjittered_vp = continuous
+            .map_or(camera.unjittered_projection * camera.view_matrix, |state| {
+                state.unjittered_view_projection
+            });
         let temporal_serial = previous.map_or(1, |state| {
             state
                 .serial
@@ -207,8 +223,9 @@ impl RenderState {
         u.camera_far = camera.far;
         drop(u);
 
-        // Latch current values only for this scene/camera domain.
-        self.temporal_views.insert(
+        // Stage this attempt. The queue-submit boundary publishes acceptance;
+        // extraction and composition alone must not advance rendered history.
+        self.pending_temporal_view = Some((
             key,
             TemporalViewState {
                 view_projection: camera.view_projection_matrix,
@@ -217,13 +234,31 @@ impl RenderState {
                 serial: temporal_serial,
                 last_used_frame: renderer_frame,
             },
-        );
+        ));
         self.current_temporal_serial = temporal_serial;
+    }
+
+    /// Called only after this attempt's command buffers entered the GPU queue.
+    /// The immutable marker avoids extending mutable borrows through RDG's
+    /// arena. No allocation or lock is needed on the submission path.
+    pub(crate) fn mark_submitted(&self) {
+        self.submitted.store(true, Ordering::Release);
+    }
+
+    fn settle_submission(&mut self) {
+        if self.submitted.swap(false, Ordering::AcqRel) {
+            if let Some((key, state)) = self.pending_temporal_view.take() {
+                self.temporal_views.insert(key, state);
+            }
+        } else {
+            self.pending_temporal_view = None;
+        }
     }
 
     /// Drop previous-view state for scene/camera domains that have not been
     /// extracted within `ttl` renderer frames.
     pub(crate) fn garbage_collect_temporal_views(&mut self, current_frame: u64, ttl: u64) -> usize {
+        self.settle_submission();
         let before = self.temporal_views.len();
         self.temporal_views
             .retain(|_, state| current_frame.saturating_sub(state.last_used_frame) <= ttl);
@@ -251,19 +286,25 @@ mod tests {
         }
     }
 
+    fn submit(state: &mut RenderState, scene: u32, camera: &RenderCamera, frame: u64) {
+        state.update(scene, camera, frame_time(), frame, (64, 64));
+        state.mark_submitted();
+        state.settle_submission();
+    }
+
     #[test]
     fn temporal_serial_and_previous_state_are_partitioned_by_scene_and_camera() {
         let mut state = RenderState::new();
         let camera_a = camera(1);
         let camera_b = camera(2);
 
-        state.update(10, &camera_a, frame_time(), 1, (64, 64));
+        submit(&mut state, 10, &camera_a, 1);
         assert_eq!(state.temporal_serial(), 1);
-        state.update(10, &camera_b, frame_time(), 2, (64, 64));
+        submit(&mut state, 10, &camera_b, 2);
         assert_eq!(state.temporal_serial(), 1);
-        state.update(10, &camera_a, frame_time(), 3, (64, 64));
+        submit(&mut state, 10, &camera_a, 3);
         assert_eq!(state.temporal_serial(), 2);
-        state.update(11, &camera_a, frame_time(), 4, (64, 64));
+        submit(&mut state, 11, &camera_a, 4);
         assert_eq!(state.temporal_serial(), 1);
         assert_eq!(state.temporal_views.len(), 3);
     }
@@ -274,9 +315,9 @@ mod tests {
         let camera_a = camera(1);
         let camera_b = camera(2);
 
-        state.update(10, &camera_a, frame_time(), 10, (64, 64));
-        state.update(10, &camera_b, frame_time(), 10, (64, 64));
-        state.update(10, &camera_a, frame_time(), 12, (64, 64));
+        submit(&mut state, 10, &camera_a, 10);
+        submit(&mut state, 10, &camera_b, 10);
+        submit(&mut state, 10, &camera_a, 12);
 
         assert_eq!(state.garbage_collect_temporal_views(12, 2), 0);
         assert_eq!(state.garbage_collect_temporal_views(13, 2), 1);
@@ -286,7 +327,7 @@ mod tests {
         assert_eq!(state.temporal_serial(), 1);
         assert_eq!(
             state.uniforms.read().prev_view_projection,
-            glam::Mat4::IDENTITY
+            camera_b.view_projection_matrix
         );
 
         state.update(10, &camera_a, frame_time(), 14, (64, 64));
@@ -298,7 +339,7 @@ mod tests {
         let mut state = RenderState::new();
         let camera = camera(1);
 
-        state.update(10, &camera, frame_time(), 1, (64, 64));
+        submit(&mut state, 10, &camera, 1);
         state.update(
             10,
             &camera,
@@ -310,8 +351,58 @@ mod tests {
         assert_eq!(state.temporal_serial(), 1);
         assert_eq!(
             state.uniforms.read().prev_view_projection,
-            glam::Mat4::IDENTITY
+            camera.view_projection_matrix
         );
-        assert_eq!(state.temporal_views.len(), 1);
+        assert_eq!(state.temporal_views.len(), 0);
+    }
+
+    #[test]
+    fn failed_attempts_keep_the_last_submitted_camera_and_serial_live() {
+        let mut state = RenderState::new();
+        let mut first = camera(9);
+        first.camera_cut = 0;
+        submit(&mut state, 1, &first, 1);
+        let mut moved = first;
+        moved.view_projection_matrix = glam::Mat4::from_translation(glam::Vec3::X);
+        for frame in 2..TEMPORAL_DOMAIN_TTL_FRAMES * 2 {
+            state.update(1, &moved, frame_time(), frame, (64, 64));
+            assert_eq!(state.temporal_serial(), 2);
+            assert_eq!(
+                state.uniforms.read().prev_view_projection,
+                first.view_projection_matrix
+            );
+            state.garbage_collect_temporal_views(frame, TEMPORAL_DOMAIN_TTL_FRAMES);
+        }
+        state.update(1, &moved, frame_time(), 300, (64, 64));
+        state.mark_submitted();
+        state.update(1, &first, frame_time(), 301, (64, 64));
+        assert_eq!(state.temporal_serial(), 3);
+        assert_eq!(
+            state.uniforms.read().prev_view_projection,
+            moved.view_projection_matrix
+        );
+    }
+
+    #[test]
+    fn cut_resets_velocity_without_committing_an_abandoned_attempt() {
+        let mut state = RenderState::new();
+        let first = camera(9);
+        submit(&mut state, 1, &first, 1);
+        let mut cut = first;
+        cut.camera_cut = 1;
+        cut.view_projection_matrix = glam::Mat4::from_translation(glam::Vec3::Y);
+        state.update(1, &cut, frame_time(), 2, (64, 64));
+        assert_eq!(
+            state.uniforms.read().prev_view_projection,
+            cut.view_projection_matrix
+        );
+        let mut retry = first;
+        retry.camera_cut = 0;
+        state.update(1, &retry, frame_time(), 3, (64, 64));
+        assert_eq!(
+            state.uniforms.read().prev_view_projection,
+            first.view_projection_matrix
+        );
+        assert_eq!(state.temporal_serial(), 2);
     }
 }

@@ -531,24 +531,13 @@ impl AppHandler for EditorApp {
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
         use myth::renderer::graph::core::{GraphBlackboard, HookStage};
-        let Some(camera) = self.viewport.render_camera() else {
+        let Some(camera) = self.viewport.prepare_render_camera(&engine.renderer) else {
             return;
         };
         self.begin_agent_capture(engine, &camera);
-        // Prepare the displayed scene once. The monitor observes this exact
-        // pose before the main view consumes shared submission history.
-        {
-            let loaded = self
-                .agent_animation_preview
-                .as_mut()
-                .or(self.agent_preview.as_mut())
-                .or(self.material_preview.as_mut())
-                .or(self.preview.as_mut())
-                .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
-                .unwrap_or(&mut self.loaded);
-            loaded.scene.prepare_render();
-        }
-        self.render_camera_monitor(engine);
+        let monitor_enabled = self.preview.is_none()
+            && self.material_preview.is_none()
+            && self.ui_state.camera_view == CameraView::Editor;
         let loaded = self
             .agent_animation_preview
             .as_mut()
@@ -557,6 +546,9 @@ impl AppHandler for EditorApp {
             .or(self.preview.as_mut())
             .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
             .unwrap_or(&mut self.loaded);
+        // The update authority evaluates once. Both views then borrow exactly
+        // one publication; neither rendering order nor redraw advances it.
+        loaded.scene.prepare_render();
         let result =
             self.render_extension
                 .prepare(&mut engine.renderer, &loaded.scene, &loaded.assets);
@@ -573,10 +565,36 @@ impl AppHandler for EditorApp {
             &mut loaded.scene
         };
         let time = engine.frame_time();
-        let Some(composer) = engine
-            .renderer
-            .begin_frame(scene, camera, &loaded.assets, time)
-        else {
+        let frame = scene.publish_frame();
+        self.camera_monitor.render(
+            &engine.renderer,
+            &frame,
+            &loaded.bindings,
+            &loaded.assets,
+            &mut self.ui_state.camera_monitor,
+            &mut self.ui_pass,
+            monitor_enabled && !render_failed,
+            self.session.revision(),
+            time,
+        );
+        let camera = if render_failed {
+            let Some(camera) = self
+                .viewport
+                .prepare_render_camera_for_scene(&engine.renderer, frame.id().scene_id())
+            else {
+                return;
+            };
+            camera
+        } else {
+            camera
+        };
+        let Some(composer) = engine.renderer.begin_prepared_view(
+            &frame,
+            self.viewport.render_view_mut(),
+            camera,
+            &loaded.assets,
+            time,
+        ) else {
             return;
         };
         let composer = if render_failed {

@@ -41,8 +41,8 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use myth_assets::AssetServer;
 use myth_assets::manager::SceneManager;
-use myth_render::Renderer;
 use myth_render::settings::{RendererInitConfig, RendererSettings};
+use myth_render::{Renderer, ViewInstance};
 #[cfg(feature = "3dgs")]
 use myth_render::{VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickStatus};
 use myth_resources::input::Input;
@@ -82,6 +82,9 @@ struct WebLoadingState {
 /// 4. Render using [`Renderer::begin_frame`]
 pub struct Engine {
     pub renderer: Renderer,
+    /// The convenience rendering path's persistent view. Its output size and
+    /// temporal history are independent of the scene's authored camera.
+    pub default_view: ViewInstance,
     pub scene_manager: SceneManager,
     pub assets: AssetServer,
     pub input: Input,
@@ -109,6 +112,7 @@ impl Engine {
         let assets = AssetServer::new();
         Self {
             renderer: Renderer::new(init_config, settings),
+            default_view: ViewInstance::new(),
             scene_manager: SceneManager::new(assets.clone()),
             assets,
             input: Input::new(),
@@ -477,7 +481,8 @@ impl Engine {
     /// Handles window resize events.
     ///
     /// This method should be called whenever the window size changes.
-    /// It updates the renderer's surface configuration and camera aspect ratios.
+    /// It updates the output configuration and input extent. The default view
+    /// resolves its projection from the output without editing author cameras.
     ///
     /// # Arguments
     ///
@@ -486,10 +491,6 @@ impl Engine {
     pub fn resize(&mut self, width: u32, height: u32) {
         self.renderer.resize(width, height);
         self.input.inject_resize(width, height);
-
-        if width > 0 && height > 0 {
-            self.update_camera_viewport(width as f32, height as f32);
-        }
     }
 
     /// Updates the engine state for the current frame.
@@ -558,48 +559,23 @@ impl Engine {
         self.web_loading.scene_ready_sent = true;
     }
 
-    fn update_camera_viewport(&mut self, width: f32, height: f32) {
-        let Some(scene) = self.scene_manager.active_scene_mut() else {
-            return;
-        };
-        let Some(cam_handle) = scene.active_camera else {
-            return;
-        };
-        if let Some(cam) = scene.cameras.get_mut(cam_handle) {
-            cam.set_viewport_size(width, height);
-        }
-    }
-
-    /// Syncs the active camera's AA state with the renderer and advances the
-    /// temporal jitter sequence.
-    fn step_camera_frame(&mut self) {
-        let Some(scene) = self.scene_manager.active_scene_mut() else {
-            return;
-        };
-        let Some(cam_handle) = scene.active_camera else {
-            return;
-        };
-        if let Some(cam) = scene.cameras.get_mut(cam_handle)
-            && self.renderer.render_path().supports_post_processing()
-        {
-            cam.step_frame();
-        }
-    }
-
     /// Prepares a new frame for rendering by extracting scene data and configuring the renderer.
     ///
     /// Returns a `FrameComposer` if a frame could be prepared, or `None` if no active scene or camera is available.
     pub fn compose_frame(&mut self) -> Option<FrameComposer<'_>> {
-        self.step_camera_frame();
-
         let scene_handle = self.scene_manager.active_handle()?;
         let scene = self.scene_manager.get_scene_mut(scene_handle)?;
+        scene.flush_dirty_world_matrices();
         let camera_node = scene.active_camera?;
-        let cam = scene.cameras.get_mut(camera_node)?;
-        let render_camera = cam.extract_render_camera();
-
-        self.renderer
-            .begin_frame(scene, render_camera, &self.assets, self.frame_time)
+        let world = scene.world_transform(camera_node)?;
+        let sample = scene.cameras.get(camera_node)?.sample_for_world(&world)?;
+        self.renderer.begin_view_frame(
+            scene,
+            &mut self.default_view,
+            &sample,
+            &self.assets,
+            self.frame_time,
+        )
     }
 
     /// Renders the active scene using the active camera.
@@ -623,6 +599,31 @@ impl Engine {
 impl Default for Engine {
     fn default() -> Self {
         Self::new(RendererInitConfig::default(), RendererSettings::default())
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn output_resize_and_unsubmitted_composition_do_not_edit_author_camera() {
+        let mut engine = Engine::default();
+        let scene = engine.scene_manager.create_active();
+        let mut camera = myth_scene::Camera::new_perspective(50.0, 2.0, 0.1);
+        camera.set_aa_mode(myth_resources::AntiAliasingMode::taa());
+        let node = scene.add_camera(camera);
+        scene.active_camera = Some(node);
+        scene.prepare_render();
+        let before = format!("{:?}", scene.cameras[node]);
+        engine.resize(800, 600);
+        // The unavailable backend is an abandoned attempt, not a submitted
+        // camera frame. This also exercises the ordinary compatibility entry.
+        assert!(engine.compose_frame().is_none());
+        assert!(engine.compose_frame().is_none());
+        assert_eq!(engine.default_view.submission_serial(), 0);
+        let scene = engine.scene_manager.active_scene().unwrap();
+        assert_eq!(format!("{:?}", scene.cameras[node]), before);
     }
 }
 

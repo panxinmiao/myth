@@ -8,14 +8,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use wgpu::ShaderStages;
 
 use myth_assets::TextureHandle;
-use myth_resources::buffer::BufferRef;
+use myth_resources::buffer::{BufferRef, CpuBuffer};
 use myth_resources::texture::TextureSource;
 use myth_resources::uniforms::WgslStruct;
-use myth_resources::uniforms::{DynamicModelUniforms, EnvironmentUniforms, RenderStateUniforms};
+use myth_resources::uniforms::{
+    DynamicModelUniforms, EnvironmentUniforms, MorphUniforms, RenderStateUniforms,
+};
 use myth_resources::{Mesh, geometry::Geometry};
-use myth_scene::skeleton::Skeleton;
 
 use crate::core::binding::Bindings;
+use crate::graph::view_pose::SkinBuffers;
 use myth_resources::builder::{Binding, BindingDesc};
 use myth_resources::{BindingResource, ResourceBuilder, WgslStructName};
 
@@ -53,27 +55,12 @@ impl ResourceManager {
     // Skeleton management
     // ========================================================================
 
-    /// Upload skeleton data (current and previous frame joints) to GPU.
-    pub fn prepare_skeleton(&mut self, skeleton: &Skeleton) {
-        let buffer_ref = skeleton.joint_matrices.handle();
-        let buffer_guard = skeleton.joint_matrices.read();
-        self.resources.write_buffer(
-            &self.device,
-            &self.queue,
-            self.frame_index,
-            &buffer_ref,
-            bytemuck::cast_slice(buffer_guard.as_slice()),
-        );
-
-        let prev_buffer_ref = skeleton.prev_joint_matrices.handle();
-        let prev_buffer_guard = skeleton.prev_joint_matrices.read();
-        self.resources.write_buffer(
-            &self.device,
-            &self.queue,
-            self.frame_index,
-            &prev_buffer_ref,
-            bytemuck::cast_slice(prev_buffer_guard.as_slice()),
-        );
+    /// Upload current scene joints and this view's last submitted joints.
+    pub(crate) fn prepare_skin_buffers(&mut self, skin: SkinBuffers<'_>) {
+        self.ensure_buffer(skin.current);
+        if skin.previous.id() != skin.current.id() {
+            self.ensure_buffer(skin.previous);
+        }
     }
 
     /// Register an internally generated texture (e.g. Render Target)
@@ -178,10 +165,12 @@ impl ResourceManager {
     /// The caller owns the asset keep-alive and the stamps captured by the
     /// graph attempt. This path never reopens Geometry `AssetStorage` while
     /// preparing each live instance.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_draw_object_exact_geometry(
         &mut self,
         mesh: &Mesh,
-        skeleton: Option<&Skeleton>,
+        skeleton: Option<SkinBuffers<'_>>,
+        morph: Option<&CpuBuffer<MorphUniforms>>,
         geometry: &Geometry,
         geometry_asset_version: u32,
         geometry_asset_identity: u64,
@@ -192,7 +181,7 @@ impl ResourceManager {
 
         let has_morph_targets = geometry.has_morph_targets();
         if has_morph_targets {
-            self.ensure_buffer(mesh.morph_uniforms.get_or_init());
+            self.ensure_buffer(morph?);
         }
         if !self.get_geometry(mesh.geometry).is_some_and(|gpu| {
             (gpu.asset_version, gpu.asset_identity)
@@ -202,13 +191,13 @@ impl ResourceManager {
             return None;
         }
 
-        Some(self.prepare_object_bindings_id(mesh, skeleton, geometry))
+        Some(self.prepare_object_bindings_id(skeleton, morph, geometry))
     }
 
     fn prepare_object_bindings_id(
         &mut self,
-        mesh: &Mesh,
-        skeleton: Option<&Skeleton>,
+        skeleton: Option<SkinBuffers<'_>>,
+        morph: Option<&CpuBuffer<MorphUniforms>>,
         geometry: &Geometry,
     ) -> u64 {
         let has_morph_targets = geometry.has_morph_targets();
@@ -244,8 +233,8 @@ impl ResourceManager {
         };
 
         self.prepare_object_bindings_id_slow(
-            mesh,
             skeleton,
+            morph,
             geometry,
             has_morph_targets,
             rigid_l0_key,
@@ -263,8 +252,8 @@ impl ResourceManager {
     #[inline(never)]
     fn prepare_object_bindings_id_slow(
         &mut self,
-        mesh: &Mesh,
-        skeleton: Option<&Skeleton>,
+        skeleton: Option<SkinBuffers<'_>>,
+        morph: Option<&CpuBuffer<MorphUniforms>>,
         geometry: &Geometry,
         has_morph_targets: bool,
         rigid_l0_key: Option<RigidObjectBindGroupL0Key>,
@@ -285,7 +274,11 @@ impl ResourceManager {
             ShaderStages::VERTEX | ShaderStages::FRAGMENT,
         );
         if has_morph_targets {
-            mesh.define_bindings(&mut builder);
+            builder.add_uniform::<MorphUniforms>(
+                "morph_targets",
+                morph.expect("morph geometry requires a prepared view pose"),
+                ShaderStages::VERTEX,
+            );
         }
         geometry.define_bindings(&mut builder);
         debug_assert!(
@@ -296,7 +289,7 @@ impl ResourceManager {
         if let Some(skeleton) = skeleton {
             builder.add_storage_buffer(
                 "skins",
-                &skeleton.joint_matrices.handle(),
+                &skeleton.current.handle(),
                 None,
                 true,
                 ShaderStages::VERTEX,
@@ -304,7 +297,7 @@ impl ResourceManager {
             );
             builder.add_storage_buffer(
                 "prev_skins",
-                &skeleton.prev_joint_matrices.handle(),
+                &skeleton.previous.handle(),
                 None,
                 true,
                 ShaderStages::VERTEX,

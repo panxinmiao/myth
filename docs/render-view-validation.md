@@ -6,6 +6,8 @@
 
 固定起点 `A0 = 556343e7d342e825da0876868214a94a2a40da31`。每个阶段对比直接父提交，最终组合再对比 A0，不能用连续更换基线掩盖累计退化。不要在执行前后修改被测源码，不要将调试构建与 Release 数据混比。
 
+本次最终整帧比较预先固定：`FullOff` 为主要单视图工作负载，`NoDraw`、`Untextured`、`FullAuto` 为控制项；使用 DX12、8 个 ABBA/BAAB block、每进程 10,000 帧预热和 200,000 帧测量。比较固定 A0 与最终实现提交，原始数据不混入其它并行构建或 GPU 测试。当前直接父提交只有 M0 验证脚本和文档，与 A0 的被测运行时代码相同。
+
 ## 捕获现有 CPU 基线
 
 [`capture-render-view-baseline.ps1`](../scripts/capture-render-view-baseline.ps1) 串行调用现有 bench，使用 `--locked --offline --profile release -j 1`、`CARGO_INCREMENTAL=0`，显式启用 `winit,gltf,http,advanced_noise,rdg_bench_support`。脚本不切换分支、不清理构建缓存、不修改全局 Git 配置，也不启动编辑器或模型服务。
@@ -95,3 +97,26 @@ CPU 同步微基准之外，采集整帧 CPU p50/p95、GPU frame/pass 时间、�
 整程序正式统计继续使用既有 `scripts/compare-render-world.ps1` 的隔离 revision 与 ABBA/BAAB 比较，运行前声明 primary/control arms。其正式样本门槛与 no-regression 判据以 `scripts/README.md` 为准；上述 CPU capture 不替代它、不降低它的门槛。针对改造，2%–3% 的可重复变化应触发调查；低于报警线但有明确新增工作的成本也要解释，不能视为允许支付的固定开销。
 
 最终记录必须区分：确实执行且通过的正确性测试、采样范围内的性能结果、尚未测到的平台或 workload。单视图无成本是实测与计数共同约束，不能仅靠类型抽象或静态审查作保证。
+
+## M0 实际捕获记录（2026-09-17）
+
+已从固定 A0 **`556343e7d342e825da0876868214a94a2a40da31`** 的干净隔离工作树完成 `Quick / All / before` 捕获，三个程序均 exit 0。结果目录：
+
+```text
+target/render-view-baselines/multiview-before-556343e7d342-20260916T215959061Z-3331daf7/
+```
+
+构建为 rustc 1.97.1 / Cargo 1.97.1、Windows x64、Release、`CARGO_INCREMENTAL=0`；依赖锁摘要为 `8E781A90107A011D76C3E670E937B5C4A7EE468F55180D43E023CB103119D0AE`。完整参数与主机信息以该目录 `manifest.json` 为准。
+
+下表原样归纳 Criterion 输出的时间估计区间和中心值，单位 ns，**不是整帧耗时**：
+
+| workload | 下界 | 中心值 | 上界 |
+| --- | ---: | ---: | ---: |
+| RenderWorld 静态 1 个对象 | 204.05 | 209.35 | 213.99 |
+| RenderWorld 静态 10,000 个对象 | 221.47 | 231.45 | 240.36 |
+| Morph 相同 indices / 1 个 target | 19.913 | 20.107 | 20.340 |
+| Morph 相同 indices / 32 个 target | 234.14 | 237.57 | 240.85 |
+
+allocation probe 的完整断言集通过：其既有稳态零分配 workload 保持为零。预期非零分配仍被准确记录：两个 256-target Morph 压力 case 各分配/释放一次 2,048 B；首次 lazy Morph uniform materialization 分配一次 2,112 B，之后的 warm 路径为零。这不能推断尚未接入的 SceneFrame 或多视图路径也已通过分配验收。
+
+**本次捕获期间存在其他 Cargo 编译进程，CPU 争用与负载不受控。** 因此这轮数据只证明基线程序可执行、结果可保存及已有分配断言通过；时间数值是初始诊断证据，不能用于严格的性能退化/非劣结论。正式比较需要在无并行构建或其他重负载条件下，重新对 A0 与最终候选执行相同 workload 的配对测量，并完成前文要求的 GPU、整帧和新增路径验收。

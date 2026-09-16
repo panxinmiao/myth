@@ -7013,7 +7013,7 @@ mod tests {
                     object_interface: crate::graph::asset_frame::ObjectInterfaceId::from_index(0),
                     material_bind_group: bind_group_slot,
                     object_bind_group: (bind_group_slot, 0),
-                    commits_morph_history: false,
+                    commits_deformation_history: false,
                 });
         assert_eq!(prepared_source.index(), 0);
         assert!(storage.prepared_draws.source(prepared_source).is_some());

@@ -3848,7 +3848,7 @@ impl GpuScene {
         true
     }
 
-    fn reset_residency(&mut self, registry: &mut PersistentBufferRegistry) {
+    pub(crate) fn reset_residency(&mut self, registry: &mut PersistentBufferRegistry) {
         for id in [
             self.persistent_instance_buffer.take(),
             self.persistent_geometry_buffer.take(),

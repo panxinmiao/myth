@@ -4,6 +4,9 @@
 //! builds, but absent from default shipping builds. Its narrow semantic API
 //! avoids exposing backend command-plan internals or timing an approximate public topology.
 
+mod view_pose;
+pub use view_pose::ViewPoseBenchHarness;
+
 use myth_assets::{AssetServer, GeometryHandle, MaterialHandle, TextureHandle};
 use myth_resources::{
     BoundingBox, BufferRef, MaterialTrait, RenderableMaterialTrait, ResourceBuilder,
@@ -1104,22 +1107,21 @@ impl MorphHistoryWarmBenchHarness {
         if spec.morph_source_stride != 0 {
             for _ in 0..spec.plan_alias_count {
                 for source_index in (0..spec.source_count).step_by(spec.morph_source_stride) {
-                    self.plans
-                        .record_emitted_morph_history_source(FrameSourceId::from_index(
-                            source_index,
-                        ));
+                    self.plans.record_emitted_deformation_history_source(
+                        FrameSourceId::from_index(source_index),
+                    );
                 }
             }
         }
 
         let mut checksum = 0_u64;
-        for source in self.plans.emitted_morph_history_sources() {
+        for source in self.plans.emitted_deformation_history_sources() {
             checksum = checksum
                 .wrapping_mul(0x9e37_79b1_85eb_ca87)
                 .wrapping_add(source.index() as u64 + 1);
         }
         MorphHistoryWarmRunToken {
-            recorded_source_count: self.plans.emitted_morph_history_sources().len(),
+            recorded_source_count: self.plans.emitted_deformation_history_sources().len(),
             checksum,
         }
     }

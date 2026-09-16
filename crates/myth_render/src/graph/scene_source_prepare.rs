@@ -40,6 +40,7 @@ use super::frame::{
     PreparedDrawStore, RenderLists,
 };
 use super::material_plan::{MaterialFrameId, MaterialPlanResolver};
+use super::view_pose::ViewPoseHistory;
 
 const SCENE_SOURCE_RECIPE_BASELINE: usize = 512;
 const SCENE_SOURCE_SKELETON_BASELINE: usize = 32;
@@ -99,7 +100,7 @@ struct MaterializedSceneSource {
     recipe: SceneSourceRecipeId,
     dynamic_offset: u32,
     object_bind_group_id: u64,
-    commits_morph_history: bool,
+    commits_deformation_history: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -346,13 +347,13 @@ impl SceneSourcePrepareStore {
     ///
     /// Model slots are allocated in recipe order and flushed once before any
     /// object BindGroup observes the model buffer. Skeletons are uploaded once
-    /// in their stable planned order. Morph packing remains here, rather than
-    /// Gather, because it mutates submit-committed Scene history; it must become
-    /// an immutable/COW recipe before this phase is parallelized.
+    /// in their stable planned order. Morph packing mutates only this view's
+    /// attempted GPU payload; author Scene state and committed history stay read-only.
     pub(crate) fn materialize(
         &mut self,
-        scene: &mut Scene,
+        scene: &Scene,
         resource_manager: &mut ResourceManager,
+        view_poses: &mut ViewPoseHistory,
         geometry_frames: GeometryFrameResolver<'_>,
         material_plans: MaterialPlanResolver<'_>,
     ) {
@@ -386,7 +387,10 @@ impl SceneSourcePrepareStore {
 
         for &skeleton_key in &self.skeleton_plan {
             if let Some(skeleton) = scene.skeleton_pool.get(skeleton_key) {
-                resource_manager.prepare_skeleton(skeleton);
+                view_poses.prepare_skin(skeleton_key, skeleton);
+                if let Some(buffers) = view_poses.skin_buffers(skeleton_key, skeleton) {
+                    resource_manager.prepare_skin_buffers(buffers);
+                }
             }
         }
 
@@ -411,13 +415,22 @@ impl SceneSourcePrepareStore {
 
             let has_morph_targets = geometry.asset.has_morph_targets();
             if has_morph_targets {
-                mesh.prepare_morph_uniforms();
+                view_poses.prepare_morph(recipe.node_handle, mesh);
             }
-            let commits_morph_history =
-                has_morph_targets && !mesh.morph_target_influences().is_empty();
+            let commits_deformation_history = (has_morph_targets
+                && !mesh.morph_target_influences().is_empty())
+                || skeleton.is_some();
+            let skin_buffers = recipe
+                .skeleton
+                .zip(skeleton)
+                .and_then(|(key, skeleton)| view_poses.skin_buffers(key, skeleton));
+            let morph_buffer = has_morph_targets
+                .then(|| view_poses.morph_buffer(recipe.node_handle))
+                .flatten();
             let Some(object_bind_group_id) = resource_manager.prepare_draw_object_exact_geometry(
                 mesh,
-                skeleton,
+                skin_buffers,
+                morph_buffer,
                 &geometry.asset,
                 geometry.key.asset_version,
                 geometry.key.asset_identity,
@@ -428,7 +441,7 @@ impl SceneSourcePrepareStore {
                 recipe: recipe.id,
                 dynamic_offset: allocation.dynamic_offset,
                 object_bind_group_id,
-                commits_morph_history,
+                commits_deformation_history,
             });
         }
 
@@ -488,7 +501,7 @@ impl SceneSourcePrepareStore {
                 object_interface,
                 material_bind_group: material_bind_group_slot,
                 object_bind_group: (object_bind_group_slot, physical.dynamic_offset),
-                commits_morph_history: physical.commits_morph_history,
+                commits_deformation_history: physical.commits_deformation_history,
             });
         }
 

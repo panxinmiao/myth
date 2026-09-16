@@ -671,9 +671,6 @@ impl AnimationDocument {
         scene.sync_morph_weights();
         scene.update_matrix_world();
         scene.update_skeletons();
-        for (_, skeleton) in &mut scene.skeleton_pool {
-            skeleton.latch_previous_matrices();
-        }
         Ok(())
     }
 

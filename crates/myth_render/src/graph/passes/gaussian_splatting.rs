@@ -89,7 +89,9 @@ use myth_assets::mgs::{
     MythGaussianStreamRepresentationDemand, MythGaussianStreamSnapshot,
 };
 #[cfg(feature = "3dgs-sog")]
-use myth_assets::{StreamedSogChunkDemand, StreamedSogPayloadId, StreamedSogSnapshot};
+use myth_assets::{
+    StreamedSogChunkDemand, StreamedSogDemandProducer, StreamedSogPayloadId, StreamedSogSnapshot,
+};
 use myth_gaussian::stream::{
     GaussianRegionId, GaussianRegionSelection, GaussianRepresentation, GaussianRepresentationId,
     GaussianStream, GaussianStreamBounds, GaussianStreamSpan,
@@ -11150,6 +11152,8 @@ pub struct GaussianSplattingFeature {
     streamed_instances: FxHashMap<StreamedGaussianInstanceKey, StreamedGaussianInstanceState>,
     #[cfg(feature = "3dgs-sog")]
     streamed_scenes: FxHashMap<(u32, u128), StreamedSceneEvaluationState>,
+    #[cfg(feature = "3dgs-sog")]
+    streamed_demand_namespace: StreamedSogDemandProducer,
 }
 
 #[cfg(test)]
@@ -11244,6 +11248,8 @@ impl GaussianSplattingFeature {
             streamed_instances: FxHashMap::default(),
             #[cfg(feature = "3dgs-sog")]
             streamed_scenes: FxHashMap::default(),
+            #[cfg(feature = "3dgs-sog")]
+            streamed_demand_namespace: StreamedSogDemandProducer::new(),
         }
     }
 
@@ -11336,6 +11342,23 @@ impl GaussianSplattingFeature {
         feature
     }
 
+    /// Refresh even empty/basic-path views so their previous SOG selection is
+    /// released, without invalidating other views or another renderer's clock.
+    #[cfg(feature = "3dgs-sog")]
+    pub(crate) fn begin_streamed_view_demands(
+        &self,
+        assets: &AssetServer,
+        scene_id: u32,
+        view_id: u128,
+        frame_epoch: u64,
+    ) {
+        let _ = assets.begin_streamed_sog_view_demands(
+            self.streamed_demand_namespace.for_view(view_id),
+            scene_id,
+            frame_epoch,
+        );
+    }
+
     /// Captures only graph-shaping metadata plus exact-version Arc owners.
     /// No WGPU resource is created or uploaded here.
     #[must_use]
@@ -11359,10 +11382,7 @@ impl GaussianSplattingFeature {
         let _ = residency;
         #[cfg(feature = "3dgs-sog")]
         {
-            // This call is authoritative even when the scene contains no
-            // visible streamed instance. Repeating it for another view in the
-            // same renderer frame is intentionally idempotent.
-            let _ = assets.begin_streamed_sog_demand_epoch(frame_epoch);
+            self.begin_streamed_view_demands(assets, scene.scene_id, camera.camera_id, frame_epoch);
             self.streamed_instances.retain(|_, state| {
                 frame_epoch.saturating_sub(state.last_seen_epoch)
                     <= STREAMED_INSTANCE_STATE_TTL_FRAMES
@@ -13363,8 +13383,13 @@ impl GaussianSplattingFeature {
                         priority: demand.priority,
                     })
                     .collect::<Vec<_>>();
-                let _ =
-                    assets.submit_streamed_sog_chunk_demands(handle, frame_epoch, &source_demands);
+                let _ = assets.submit_streamed_sog_view_chunk_demands(
+                    handle,
+                    self.streamed_demand_namespace.for_view(camera.camera_id),
+                    scene.scene_id,
+                    frame_epoch,
+                    source_demands,
+                );
             }
         }
 

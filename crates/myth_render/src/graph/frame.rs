@@ -340,8 +340,8 @@ pub(crate) struct PreparedDrawSource {
     pub(crate) material_bind_group: DrawBindGroupSlot,
     pub(crate) object_bind_group: (DrawBindGroupSlot, u32),
     /// Whether a submitted command using this source must advance the Mesh's
-    /// CPU morph-history window. Rigid and skin-only sources keep this false.
-    pub(crate) commits_morph_history: bool,
+    /// View deformation-history window. Only rigid sources keep this false.
+    pub(crate) commits_deformation_history: bool,
 }
 
 /// Compact graph-attempt source preparation addressed through frame-local IDs.
@@ -562,14 +562,14 @@ pub(crate) struct DrawPlanStore {
     buffer_lookup: FxHashMap<u64, DrawBufferSlot>,
     bind_groups: Vec<Tracked<wgpu::BindGroup>>,
     bind_group_lookup: FxHashMap<u64, DrawBindGroupSlot>,
-    /// Unique sources whose morph payload reached at least one finalized live
+    /// Unique sources whose deformation payload reached a finalized live
     /// command. A generation-stamped dense membership table removes the old
     /// per-submit HashSet allocation while keeping main/prepass/shadow aliases
     /// idempotent.
-    morph_history_sources: Vec<FrameSourceId>,
-    morph_history_source_stamps: Vec<u32>,
-    morph_history_source_generation: u32,
-    morph_history_active_domain_len: usize,
+    deformation_history_sources: Vec<FrameSourceId>,
+    deformation_history_source_stamps: Vec<u32>,
+    deformation_history_source_generation: u32,
+    deformation_history_active_domain_len: usize,
     attempt_token: u64,
 }
 
@@ -603,10 +603,10 @@ impl DrawPlanStore {
             bind_group_lookup: FxHashMap::default(),
             // Morphing is intentionally cold: a wholly rigid application
             // should not pay even one allocation for history bookkeeping.
-            morph_history_sources: Vec::new(),
-            morph_history_source_stamps: Vec::new(),
-            morph_history_source_generation: 1,
-            morph_history_active_domain_len: 0,
+            deformation_history_sources: Vec::new(),
+            deformation_history_source_stamps: Vec::new(),
+            deformation_history_source_generation: 1,
+            deformation_history_active_domain_len: 0,
             attempt_token: next_draw_plan_attempt(),
         }
     }
@@ -625,9 +625,9 @@ impl DrawPlanStore {
         self.buffers.clear();
         self.bind_group_lookup.clear();
         self.bind_groups.clear();
-        self.morph_history_sources.clear();
-        self.morph_history_active_domain_len = 0;
-        self.advance_morph_history_generation();
+        self.deformation_history_sources.clear();
+        self.deformation_history_active_domain_len = 0;
+        self.advance_deformation_history_generation();
         self.attempt_token = next_draw_plan_attempt();
     }
 
@@ -645,11 +645,11 @@ impl DrawPlanStore {
             + estimated_hash_map_footprint(&self.buffer_lookup, DRAW_PHYSICAL_OWNER_BASELINE)
             + vec_footprint(&self.bind_groups, DRAW_PHYSICAL_OWNER_BASELINE)
             + estimated_hash_map_footprint(&self.bind_group_lookup, DRAW_PHYSICAL_OWNER_BASELINE)
-            + vec_footprint(&self.morph_history_sources, 0)
+            + vec_footprint(&self.deformation_history_sources, 0)
             + CapacityUsage::new(
-                self.morph_history_active_domain_len
+                self.deformation_history_active_domain_len
                     .saturating_mul(std::mem::size_of::<u32>()),
-                self.morph_history_source_stamps
+                self.deformation_history_source_stamps
                     .capacity()
                     .saturating_mul(std::mem::size_of::<u32>()),
                 0,
@@ -718,48 +718,52 @@ impl DrawPlanStore {
             retained_bytes,
         );
         shrink_vec_by_family_ratio(
-            &mut self.morph_history_sources,
+            &mut self.deformation_history_sources,
             0,
             target_bytes,
             retained_bytes,
         );
         trim_zero_baseline_u32_join(
-            &mut self.morph_history_source_stamps,
+            &mut self.deformation_history_source_stamps,
             target_bytes,
             retained_bytes,
         );
     }
 
-    /// Record one source whose morph state is represented by an emitted live
+    /// Record one source whose deformation is represented by an emitted live
     /// command. The first occurrence establishes stable commit order; aliases
     /// in other live plans are O(1) stamped no-ops.
     #[inline]
-    pub(crate) fn record_emitted_morph_history_source(&mut self, source: FrameSourceId) {
+    pub(crate) fn record_emitted_deformation_history_source(&mut self, source: FrameSourceId) {
         let required = source.index() + 1;
-        if self.morph_history_source_stamps.len() < required {
-            self.morph_history_source_stamps.resize(required, 0);
+        if self.deformation_history_source_stamps.len() < required {
+            self.deformation_history_source_stamps.resize(required, 0);
         }
-        self.morph_history_active_domain_len = self.morph_history_active_domain_len.max(required);
-        if self.morph_history_source_stamps[source.index()] == self.morph_history_source_generation
+        self.deformation_history_active_domain_len =
+            self.deformation_history_active_domain_len.max(required);
+        if self.deformation_history_source_stamps[source.index()]
+            == self.deformation_history_source_generation
         {
             return;
         }
-        self.morph_history_source_stamps[source.index()] = self.morph_history_source_generation;
-        self.morph_history_sources.push(source);
+        self.deformation_history_source_stamps[source.index()] =
+            self.deformation_history_source_generation;
+        self.deformation_history_sources.push(source);
     }
 
     #[inline]
     #[must_use]
-    pub(crate) fn emitted_morph_history_sources(&self) -> &[FrameSourceId] {
-        &self.morph_history_sources
+    pub(crate) fn emitted_deformation_history_sources(&self) -> &[FrameSourceId] {
+        &self.deformation_history_sources
     }
 
-    fn advance_morph_history_generation(&mut self) {
-        self.morph_history_source_generation = self.morph_history_source_generation.wrapping_add(1);
-        if self.morph_history_source_generation == 0 {
+    fn advance_deformation_history_generation(&mut self) {
+        self.deformation_history_source_generation =
+            self.deformation_history_source_generation.wrapping_add(1);
+        if self.deformation_history_source_generation == 0 {
             // The only O(high-water) stamp clear occurs once per u32 wrap.
-            self.morph_history_source_stamps.fill(0);
-            self.morph_history_source_generation = 1;
+            self.deformation_history_source_stamps.fill(0);
+            self.deformation_history_source_generation = 1;
         }
     }
 
@@ -1248,8 +1252,8 @@ impl DrawPlanStore {
             && self.buffer_lookup.is_empty()
             && self.bind_groups.is_empty()
             && self.bind_group_lookup.is_empty()
-            && self.morph_history_sources.is_empty()
-            && self.morph_history_active_domain_len == 0
+            && self.deformation_history_sources.is_empty()
+            && self.deformation_history_active_domain_len == 0
     }
 
     #[cfg(test)]
@@ -1896,6 +1900,8 @@ impl RenderKey {
 pub struct RenderFrame {
     pub(crate) render_state: RenderState,
     pub(crate) extracted_scene: ExtractedScene,
+    pub(crate) view_poses: super::view_pose::ViewPoseHistory,
+    pub(crate) asset_namespace: Option<AssetServer>,
     last_render_world_sync_stats: RenderWorldSyncStats,
 }
 
@@ -1911,6 +1917,8 @@ impl RenderFrame {
         Self {
             render_state: RenderState::new(),
             extracted_scene: ExtractedScene::with_capacity(1024),
+            view_poses: super::view_pose::ViewPoseHistory::default(),
+            asset_namespace: None,
             last_render_world_sync_stats: RenderWorldSyncStats::default(),
         }
     }
@@ -1970,19 +1978,58 @@ impl RenderFrame {
         feature_config: RenderFrameFeatureConfig,
         published_pmrem_max_mip: Option<f32>,
     ) {
+        let frame = scene.publish_frame();
+        self.extract_published(
+            resource_manager,
+            frame.scene(),
+            &frame.mutations(),
+            camera,
+            assets,
+            frame_time,
+            render_lists,
+            surface_size,
+            max_extracted_lights,
+            feature_config,
+            published_pmrem_max_mip,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extract_published(
+        &mut self,
+        resource_manager: &mut ResourceManager,
+        scene: &Scene,
+        mutations: &myth_scene::SceneMutationBatch<'_>,
+        camera: &RenderCamera,
+        assets: &AssetServer,
+        frame_time: FrameTime,
+        render_lists: &mut RenderLists,
+        surface_size: (u32, u32),
+        max_extracted_lights: usize,
+        feature_config: RenderFrameFeatureConfig,
+        published_pmrem_max_mip: Option<f32>,
+    ) {
         use crate::core::view::RenderView;
 
         resource_manager.next_frame();
 
         // ── 1. Extract ─────────────────────────────────────────────────
-        let render_world_stats = self.extracted_scene.extract_into(
+        let render_world_stats = self.extracted_scene.extract_published(
             scene,
+            mutations,
             camera,
             assets,
             f64::from(frame_time.time),
             max_extracted_lights,
             feature_config.gpu_driven != GpuDrivenMode::Off,
         );
+        self.view_poses
+            .begin_attempt(scene.id(), camera.camera_cut != 0);
+        if render_world_stats.full_rebuild_reason
+            != super::render_world::RenderWorldFullRebuildReason::None
+        {
+            self.view_poses.retain_scene(scene);
+        }
 
         // ── 2. Resolve frame-dependent shader variants ────────────────
         self.resolve_scene_feature_variants(scene, feature_config);
@@ -2714,7 +2761,7 @@ mod draw_plan_tests {
             object_interface: ObjectInterfaceId::from_index(7),
             material_bind_group: DrawBindGroupSlot(11),
             object_bind_group: (DrawBindGroupSlot(13), 256),
-            commits_morph_history: false,
+            commits_deformation_history: false,
         });
 
         let (joined_id, joined) = prepared
@@ -2752,7 +2799,7 @@ mod draw_plan_tests {
             object_interface: ObjectInterfaceId::from_index(7),
             material_bind_group: DrawBindGroupSlot(11),
             object_bind_group: (DrawBindGroupSlot(13), 256),
-            commits_morph_history: false,
+            commits_deformation_history: false,
         });
         assert_eq!(next, PreparedSourceId::from_index(0));
         assert_eq!(prepared.prepared_source_id(frame_source), Some(next));
@@ -2947,9 +2994,9 @@ mod draw_plan_tests {
     #[test]
     fn morph_history_storage_is_cold_until_needed_and_generation_deduplicated() {
         let mut store = DrawPlanStore::new();
-        assert!(store.emitted_morph_history_sources().is_empty());
-        assert_eq!(store.morph_history_sources.capacity(), 0);
-        assert_eq!(store.morph_history_source_stamps.capacity(), 0);
+        assert!(store.emitted_deformation_history_sources().is_empty());
+        assert_eq!(store.deformation_history_sources.capacity(), 0);
+        assert_eq!(store.deformation_history_source_stamps.capacity(), 0);
 
         let plan = store.reserve_plan(DrawPlanKey::Opaque);
         store.mark_live(plan);
@@ -2957,41 +3004,44 @@ mod draw_plan_tests {
         store.push_command(test_command(0), &[]);
         store.finish_finalize(plan, start);
 
-        assert!(store.emitted_morph_history_sources().is_empty());
-        assert_eq!(store.morph_history_sources.capacity(), 0);
-        assert_eq!(store.morph_history_source_stamps.capacity(), 0);
+        assert!(store.emitted_deformation_history_sources().is_empty());
+        assert_eq!(store.deformation_history_sources.capacity(), 0);
+        assert_eq!(store.deformation_history_source_stamps.capacity(), 0);
 
         let source_37 = FrameSourceId::from_index(37);
         let source_5 = FrameSourceId::from_index(5);
 
-        store.record_emitted_morph_history_source(source_37);
-        store.record_emitted_morph_history_source(source_5);
-        store.record_emitted_morph_history_source(source_37);
+        store.record_emitted_deformation_history_source(source_37);
+        store.record_emitted_deformation_history_source(source_5);
+        store.record_emitted_deformation_history_source(source_37);
         assert_eq!(
-            store.emitted_morph_history_sources(),
+            store.emitted_deformation_history_sources(),
             &[source_37, source_5],
             "main/prepass/shadow aliases must commit a source only once"
         );
-        let retained_stamp_len = store.morph_history_source_stamps.len();
+        let retained_stamp_len = store.deformation_history_source_stamps.len();
 
         store.clear();
-        assert!(store.emitted_morph_history_sources().is_empty());
-        assert_eq!(store.morph_history_source_stamps.len(), retained_stamp_len);
-        store.record_emitted_morph_history_source(source_37);
-        assert_eq!(store.emitted_morph_history_sources(), &[source_37]);
+        assert!(store.emitted_deformation_history_sources().is_empty());
+        assert_eq!(
+            store.deformation_history_source_stamps.len(),
+            retained_stamp_len
+        );
+        store.record_emitted_deformation_history_source(source_37);
+        assert_eq!(store.emitted_deformation_history_sources(), &[source_37]);
 
-        store.morph_history_source_stamps.fill(1);
-        store.morph_history_source_generation = u32::MAX;
+        store.deformation_history_source_stamps.fill(1);
+        store.deformation_history_source_generation = u32::MAX;
         store.clear();
-        assert_eq!(store.morph_history_source_generation, 1);
+        assert_eq!(store.deformation_history_source_generation, 1);
         assert!(
             store
-                .morph_history_source_stamps
+                .deformation_history_source_stamps
                 .iter()
                 .all(|&stamp| stamp == 0),
             "generation wrap must erase ancient morph-history stamps once"
         );
-        assert_eq!(store.morph_history_active_domain_len, 0);
+        assert_eq!(store.deformation_history_active_domain_len, 0);
     }
 
     #[test]

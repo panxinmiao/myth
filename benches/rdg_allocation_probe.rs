@@ -179,6 +179,7 @@ fn measure<T: Copy>(operation: impl FnOnce() -> T) -> (T, AllocationStats) {
 
 fn main() {
     verify_counter_is_live();
+    run_view_publication_allocation_scenarios();
     println!(
         "RDG retained-topology allocation guard (warm samples cover real graph and Material transaction paths)"
     );
@@ -293,6 +294,71 @@ fn main() {
         ] {
             run_gpu_driven_matrix_scenario(spec, mode);
         }
+    }
+}
+
+fn run_view_publication_allocation_scenarios() {
+    use myth_render::{ViewInstance, graph::bench_support::ViewPoseBenchHarness};
+    use myth_scene::{Node, Scene, camera::Camera};
+
+    // Object count is deliberately varied: publication must not clone or walk
+    // a clean scene merely because a second view consumes the same result.
+    for count in [1, 10_000] {
+        let mut scene = Scene::new();
+        for _ in 0..count {
+            scene.add_node(Node::new());
+        }
+        scene.prepare_render();
+        let sample = Camera::new_perspective(60.0, 1.0, 0.1).sample();
+        let mut views = [ViewInstance::new(), ViewInstance::new()];
+        for view_count in [1, 2] {
+            let mut run = || {
+                let frame = scene.publish_frame();
+                for view in &mut views[..view_count] {
+                    black_box(
+                        view.prepare(&sample, frame.id().scene_id(), 640, 360)
+                            .unwrap(),
+                    );
+                    assert!(view.commit());
+                }
+                black_box(frame.mutations().cursor);
+            };
+            for _ in 0..32 {
+                run();
+            }
+            let (_, stats) = measure(|| {
+                for _ in 0..128 {
+                    run();
+                }
+            });
+            assert_eq!(
+                stats,
+                AllocationStats::default(),
+                "warm scene publication and view camera submission must not allocate"
+            );
+            println!(
+                "view_publication nodes={count} views={view_count} iterations=128 allocations=0 bytes=0"
+            );
+        }
+    }
+    for (joints, targets) in [(1, 1), (128, 32), (256, 128)] {
+        let mut harness = ViewPoseBenchHarness::new(joints, targets);
+        for _ in 0..32 {
+            black_box(harness.run());
+        }
+        let (_, stats) = measure(|| {
+            for _ in 0..128 {
+                black_box(harness.run());
+            }
+        });
+        assert_eq!(
+            stats,
+            AllocationStats::default(),
+            "warm submitted skin/morph history must reuse its storage"
+        );
+        println!(
+            "view_pose joints={joints} targets={targets} iterations=128 allocations=0 bytes=0"
+        );
     }
 }
 

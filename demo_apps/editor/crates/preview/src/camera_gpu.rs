@@ -51,7 +51,7 @@ fn preview_camera_letterbox_and_taa_gpu() {
     source.set_aa_mode(AntiAliasingMode::taa());
     let camera_node = scene.add_camera(source);
     scene.active_camera = Some(camera_node);
-    let mut camera = PreviewCamera::default();
+    let mut view = myth::renderer::ViewInstance::new();
     let mut letterbox = LetterboxRenderer::default();
     let mut global_frame = 0_u32;
 
@@ -68,7 +68,42 @@ fn preview_camera_letterbox_and_taa_gpu() {
                 transform.position = Vec3::new(frame_index as f32 * 0.005, 0.0, 5.0);
             });
             scene.prepare_render();
-            let snapshot = camera.snapshot(&mut scene, [WIDTH, HEIGHT], true).unwrap();
+            let scene_frame = scene.publish_frame();
+            let mut snapshot = PreviewCamera::prepare(
+                &renderer,
+                &mut view,
+                scene_frame.scene(),
+                [WIDTH, HEIGHT],
+                true,
+            )
+            .unwrap();
+            if global_frame == 0 {
+                let jitter = snapshot.camera.jitter;
+                let abandoned = renderer
+                    .begin_prepared_view(
+                        &scene_frame,
+                        &mut view,
+                        snapshot.camera,
+                        &assets,
+                        FrameTime {
+                            time: 0.0,
+                            delta_time: 0.0,
+                            frame_count: 0,
+                        },
+                    )
+                    .expect("first preview attempt can be prepared");
+                drop(abandoned);
+                assert_eq!(view.submission_serial(), 0);
+                snapshot = PreviewCamera::prepare(
+                    &renderer,
+                    &mut view,
+                    scene_frame.scene(),
+                    [WIDTH, HEIGHT],
+                    true,
+                )
+                .unwrap();
+                assert_eq!(snapshot.camera.jitter, jitter);
+            }
             assert_eq!(snapshot.camera.camera_cut, u32::from(frame_index == 0));
             assert!(snapshot.camera.aa_mode.is_taa());
             jitters.insert((
@@ -80,8 +115,9 @@ fn preview_camera_letterbox_and_taa_gpu() {
                 renderer.surface_format().unwrap(),
             );
             renderer
-                .begin_frame(
-                    &mut scene,
+                .begin_prepared_view(
+                    &scene_frame,
+                    &mut view,
                     snapshot.camera,
                     &assets,
                     FrameTime {
@@ -125,6 +161,7 @@ fn preview_camera_letterbox_and_taa_gpu() {
                 "terminal letterbox pass was not declared"
             );
             global_frame += 1;
+            assert_eq!(view.submission_serial(), u64::from(global_frame));
         }
         let pixels = readback_with_timeout(&renderer);
         assert_letterboxed_scene(&pixels, image_rect);

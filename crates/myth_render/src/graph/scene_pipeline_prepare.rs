@@ -219,7 +219,7 @@ pub(crate) struct AcceptedPreparedSource {
     pub(crate) geometry: GeometryFrameId,
     pub(crate) material_bind_group: DrawBindGroupSlot,
     pub(crate) object_bind_group: (DrawBindGroupSlot, u32),
-    pub(crate) commits_morph_history: bool,
+    pub(crate) commits_deformation_history: bool,
     /// Preserve the established Shadow sort key without reopening Material.
     pub(crate) material_bind_group_id: u64,
 }
@@ -235,7 +235,7 @@ impl AcceptedPreparedSource {
             geometry: source.geometry,
             material_bind_group: source.material_bind_group,
             object_bind_group: source.object_bind_group,
-            commits_morph_history: source.commits_morph_history,
+            commits_deformation_history: source.commits_deformation_history,
             material_bind_group_id,
         }
     }

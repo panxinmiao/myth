@@ -17,30 +17,30 @@ static NEXT_PERSISTENT_TEXTURE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_HISTORY_SET_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Number of renderer frames an inactive scene/camera temporal domain remains
+/// Number of renderer frames an inactive scene/view temporal domain remains
 /// reusable. The frame-end sweep enforces the memory bound, while each active
 /// domain also checks this age on re-entry so missed sweeps cannot revive stale
 /// temporal state.
 pub(crate) const TEMPORAL_DOMAIN_TTL_FRAMES: u64 = 120;
 
-/// Stable identity for state that belongs to one scene/camera timeline.
+/// Stable identity for state that belongs to one scene/view timeline.
 ///
 /// Feature histories and the renderer's previous-view state share this key,
 /// but retain independent lifetimes: disabling one feature must not reset the
 /// view state used by another temporal consumer.
+/// Explicit-view rendering supplies `ViewId::as_u128()`. The legacy low-level
+/// `RenderCamera` adapter may still supply a camera source ID; new views use a
+/// separate identity namespace even when several views read the same camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TemporalDomainKey {
     scene_id: u32,
-    camera_id: u128,
+    view_id: u128,
 }
 
 impl TemporalDomainKey {
     #[must_use]
-    pub const fn new(scene_id: u32, camera_id: u128) -> Self {
-        Self {
-            scene_id,
-            camera_id,
-        }
+    pub const fn new(scene_id: u32, view_id: u128) -> Self {
+        Self { scene_id, view_id }
     }
 }
 

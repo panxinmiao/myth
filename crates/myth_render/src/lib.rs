@@ -14,7 +14,9 @@ pub mod core;
 pub mod graph;
 pub mod pipeline;
 pub mod renderer;
+pub mod scene_input;
 pub mod settings;
+pub mod view;
 #[cfg(feature = "3dgs")]
 pub mod visual_picker;
 
@@ -49,6 +51,10 @@ pub use settings::{
     GaussianStreamingRegionPhase, GaussianStreamingRegionStats, GaussianStreamingRepresentationKey,
     GaussianStreamingSourceKind, GaussianStreamingSourceStats, GaussianWorksetPolicy,
     GaussianWorksetStats,
+};
+pub use view::{
+    PreparedViewCamera, PresentationFit, PresentationViewport, ViewCameraSettings, ViewId,
+    ViewInstance, ViewOutput, ViewOutputKind, ViewportRect,
 };
 #[cfg(feature = "3dgs")]
 pub use visual_picker::{

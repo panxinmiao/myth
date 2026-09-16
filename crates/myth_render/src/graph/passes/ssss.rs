@@ -50,9 +50,9 @@ use crate::pipeline::{
     ColorTargetKey, FullscreenPipelineKey, RenderPipelineId, ShaderCompilationOptions, ShaderSource,
 };
 use myth_resources::ssss::{SssProfileData, SssRegistry};
+use parking_lot::{Mutex, RwLock};
 use std::mem::size_of;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Feature (long-lived, stored in RenderFeatures)
@@ -60,6 +60,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy)]
 pub struct SsssSnapshot<'a> {
+    registry_owner: &'a Arc<RwLock<SssRegistry>>,
     registry_version: u64,
     profiles: &'a [SssProfileData; 256],
 }
@@ -77,7 +78,14 @@ pub struct SsssFeature {
 struct SsssSharedResources {
     bind_group_layout: OnceLock<Tracked<wgpu::BindGroupLayout>>,
     profiles_buffer: OnceLock<Tracked<wgpu::Buffer>>,
-    last_submitted_registry_version: AtomicU64,
+    last_submitted_registry: Mutex<Option<SubmittedRegistry>>,
+}
+
+/// Keeping the owner alive prevents allocator address reuse from making a
+/// different registry with the same version look like the submitted source.
+struct SubmittedRegistry {
+    owner: Arc<RwLock<SssRegistry>>,
+    version: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +115,7 @@ impl SsssFeature {
             shared: SsssSharedResources {
                 bind_group_layout: OnceLock::new(),
                 profiles_buffer: OnceLock::new(),
-                last_submitted_registry_version: AtomicU64::new(u64::MAX),
+                last_submitted_registry: Mutex::new(None),
             },
             horizontal: SsssPipelineResources::default(),
             vertical: SsssPipelineResources::default(),
@@ -116,8 +124,14 @@ impl SsssFeature {
 
     /// Capture the current registry into frame-local POD storage. This performs
     /// no WGPU work and does not retain per-frame snapshot state on the feature.
-    pub fn extract<'a>(&self, arena: &'a FrameArena, registry: &SssRegistry) -> SsssSnapshot<'a> {
+    pub fn extract<'a>(
+        &self,
+        arena: &'a FrameArena,
+        registry_owner: &'a Arc<RwLock<SssRegistry>>,
+    ) -> SsssSnapshot<'a> {
+        let registry = registry_owner.read();
         SsssSnapshot {
+            registry_owner,
             registry_version: registry.version,
             profiles: arena.alloc(registry.buffer_data),
         }
@@ -213,13 +227,36 @@ impl SsssFeature {
 }
 
 impl SsssSharedResources {
-    fn profiles_need_upload(&self, registry_version: u64) -> bool {
-        self.last_submitted_registry_version.load(Ordering::Acquire) != registry_version
+    fn profiles_need_upload(
+        &self,
+        registry_owner: &Arc<RwLock<SssRegistry>>,
+        registry_version: u64,
+    ) -> bool {
+        self.last_submitted_registry
+            .lock()
+            .as_ref()
+            .is_none_or(|submitted| {
+                !Arc::ptr_eq(&submitted.owner, registry_owner)
+                    || submitted.version != registry_version
+            })
     }
 
-    fn mark_profiles_submitted(&self, registry_version: u64) {
-        self.last_submitted_registry_version
-            .store(registry_version, Ordering::Release);
+    fn mark_profiles_submitted(
+        &self,
+        registry_owner: &Arc<RwLock<SssRegistry>>,
+        registry_version: u64,
+    ) {
+        let mut submitted = self.last_submitted_registry.lock();
+        if let Some(submitted) = submitted.as_mut()
+            && Arc::ptr_eq(&submitted.owner, registry_owner)
+        {
+            submitted.version = registry_version;
+        } else {
+            *submitted = Some(SubmittedRegistry {
+                owner: Arc::clone(registry_owner),
+                version: registry_version,
+            });
+        }
     }
 
     /// Ensure the shared cross-frame resources exist and that dynamic profile
@@ -237,7 +274,7 @@ impl SsssSharedResources {
             }))
         });
 
-        if self.profiles_need_upload(snapshot.registry_version) {
+        if self.profiles_need_upload(snapshot.registry_owner, snapshot.registry_version) {
             ctx.queue_writes.write_unmanaged_buffer(
                 profiles_buffer,
                 0,
@@ -455,7 +492,7 @@ impl<'a> PassNode<'a> for SsssHorizontalNode<'a> {
 
     fn after_submit(&mut self) {
         self.shared
-            .mark_profiles_submitted(self.snapshot.registry_version);
+            .mark_profiles_submitted(self.snapshot.registry_owner, self.snapshot.registry_version);
     }
 }
 
@@ -537,39 +574,108 @@ impl<'a> PassNode<'a> for SsssVerticalNode<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::SsssSharedResources;
-    use std::sync::OnceLock;
-    use std::sync::atomic::AtomicU64;
+    use super::{SsssFeature, SsssSharedResources};
+    use crate::graph::core::FrameArena;
+    use myth_resources::ssss::SssRegistry;
+    use parking_lot::{Mutex, RwLock};
+    use std::sync::{Arc, OnceLock};
 
     fn shared() -> SsssSharedResources {
         SsssSharedResources {
             bind_group_layout: OnceLock::new(),
             profiles_buffer: OnceLock::new(),
-            last_submitted_registry_version: AtomicU64::new(u64::MAX),
+            last_submitted_registry: Mutex::new(None),
         }
     }
 
     #[test]
     fn profile_version_advances_only_at_submission() {
         let shared = shared();
-        assert!(shared.profiles_need_upload(1));
+        let owner = Arc::new(RwLock::new(SssRegistry::new()));
+        assert!(shared.profiles_need_upload(&owner, 1));
 
         // An aborted prepare does not acknowledge the staged profile bytes.
-        assert!(shared.profiles_need_upload(1));
+        assert!(shared.profiles_need_upload(&owner, 1));
 
-        shared.mark_profiles_submitted(1);
-        assert!(!shared.profiles_need_upload(1));
-        assert!(shared.profiles_need_upload(2));
+        shared.mark_profiles_submitted(&owner, 1);
+        assert!(!shared.profiles_need_upload(&owner, 1));
+        assert!(shared.profiles_need_upload(&owner, 2));
     }
 
     #[test]
     fn newer_retry_publishes_only_its_own_version() {
         let shared = shared();
-        assert!(shared.profiles_need_upload(4));
-        assert!(shared.profiles_need_upload(5));
+        let owner = Arc::new(RwLock::new(SssRegistry::new()));
+        assert!(shared.profiles_need_upload(&owner, 4));
+        assert!(shared.profiles_need_upload(&owner, 5));
 
-        shared.mark_profiles_submitted(5);
-        assert!(!shared.profiles_need_upload(5));
-        assert!(shared.profiles_need_upload(4));
+        shared.mark_profiles_submitted(&owner, 5);
+        assert!(!shared.profiles_need_upload(&owner, 5));
+        assert!(shared.profiles_need_upload(&owner, 4));
+    }
+
+    #[test]
+    fn equal_versions_from_different_registries_require_upload() {
+        let feature = SsssFeature::new();
+        let arena = FrameArena::new();
+        let first = Arc::new(RwLock::new(SssRegistry::new()));
+        let second = Arc::new(RwLock::new(SssRegistry::new()));
+        second.write().buffer_data[1].scatter_radius = 8.0;
+        let first_snapshot = feature.extract(&arena, &first);
+        let second_snapshot = feature.extract(&arena, &second);
+        assert_eq!(
+            first_snapshot.registry_version,
+            second_snapshot.registry_version
+        );
+        assert_ne!(first_snapshot.profiles[1], second_snapshot.profiles[1]);
+        feature.shared.mark_profiles_submitted(
+            first_snapshot.registry_owner,
+            first_snapshot.registry_version,
+        );
+        assert!(feature.shared.profiles_need_upload(
+            second_snapshot.registry_owner,
+            second_snapshot.registry_version,
+        ));
+
+        // Merely extracting/abandoning the replacement preserves the old
+        // submission, and warm submissions retain only one owner reference.
+        assert!(
+            !feature
+                .shared
+                .profiles_need_upload(&first, first_snapshot.registry_version)
+        );
+        assert_eq!(Arc::strong_count(&first), 2);
+        feature
+            .shared
+            .mark_profiles_submitted(&first, first_snapshot.registry_version);
+        assert_eq!(Arc::strong_count(&first), 2);
+        feature.shared.mark_profiles_submitted(
+            second_snapshot.registry_owner,
+            second_snapshot.registry_version,
+        );
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert!(
+            !feature
+                .shared
+                .profiles_need_upload(&second, second_snapshot.registry_version)
+        );
+        assert!(
+            feature
+                .shared
+                .profiles_need_upload(&first, first_snapshot.registry_version)
+        );
+    }
+
+    #[test]
+    fn submitted_registry_owner_is_retained_until_replacement() {
+        let shared = shared();
+        let first = Arc::new(RwLock::new(SssRegistry::new()));
+        let weak_first = Arc::downgrade(&first);
+        shared.mark_profiles_submitted(&first, 1);
+        drop(first);
+        assert!(weak_first.upgrade().is_some());
+        let second = Arc::new(RwLock::new(SssRegistry::new()));
+        shared.mark_profiles_submitted(&second, 1);
+        assert!(weak_first.upgrade().is_none());
     }
 }

@@ -799,7 +799,9 @@ pub fn run() -> myth::Result<()> {
             GizmoSpace::World,
             false,
         );
-        let camera = viewport.render_camera().expect("editor navigation camera");
+        let camera = viewport
+            .prepare_render_camera(&engine.renderer)
+            .expect("editor navigation camera");
         if [240, 252, 264].contains(&frame_index) {
             assistant_capture = Some(
                 engine
@@ -818,21 +820,24 @@ pub fn run() -> myth::Result<()> {
 
         let time = engine.frame_time();
         loaded.scene.prepare_render();
+        let published = loaded.scene.publish_frame();
         if let Some(size) = state.camera_monitor.requested_size {
-            let source_camera = loaded
-                .scene
+            let source_camera = published
+                .scene()
                 .active_camera
-                .and_then(|handle| loaded.scene.cameras.get(handle))
+                .and_then(|handle| published.scene().cameras.get(handle))
                 .cloned();
             let id = monitor_renderer
                 .render(
                     &engine.renderer,
-                    &mut loaded,
+                    &published,
+                    &loaded.bindings,
+                    &loaded.assets,
                     &state.camera_monitor.camera,
                     size,
                     time,
                 )
-                .expect("live monitor render before primary view");
+                .expect("live monitor render from shared publication");
             let generation = monitor_renderer.generation();
             if monitor_texture.is_none() || monitor_generation != generation {
                 let view =
@@ -861,11 +866,12 @@ pub fn run() -> myth::Result<()> {
             }
             state.camera_monitor.texture = monitor_texture;
             state.camera_monitor.rendered_camera = Some(id);
-            state.camera_monitor.rendered_scene = Some(loaded.scene.id());
+            state.camera_monitor.rendered_scene = Some(published.id().scene_id());
             state.camera_monitor.status = None;
             monitor_frames += 1;
             if let Some(mut before) = source_camera {
-                let mut after = loaded.scene.cameras[loaded.scene.active_camera.unwrap()].clone();
+                let mut after =
+                    published.scene().cameras[published.scene().active_camera.unwrap()].clone();
                 assert_eq!(
                     CameraDocument::from_runtime(&before).unwrap(),
                     CameraDocument::from_runtime(&after).unwrap()
@@ -878,7 +884,13 @@ pub fn run() -> myth::Result<()> {
         }
         let composer = engine
             .renderer
-            .begin_frame(&mut loaded.scene, camera, &loaded.assets, time)
+            .begin_prepared_view(
+                &published,
+                viewport.render_view_mut(),
+                camera,
+                &loaded.assets,
+                time,
+            )
             .expect("headless editor frame composition");
         composer
             .add_custom_pass(HookStage::AfterPostProcess, |graph, blackboard| {
@@ -901,6 +913,7 @@ pub fn run() -> myth::Result<()> {
                 }
             })
             .render();
+        drop(published);
         if let Some(id) = assistant_capture
             && let Some(frame) = engine
                 .renderer

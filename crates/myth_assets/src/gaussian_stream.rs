@@ -57,8 +57,52 @@ const RETRY_BACKOFF_UPDATES: [u64; MAX_CHUNK_RETRIES as usize] = [
 ];
 const RETRY_RECOVERY_UPDATES: u64 = RETRY_BASE_UPDATES * STREAM_TRANSPORT_RECOVERY_FACTOR as u64;
 const ENVIRONMENT_PAGE_NAMESPACE: u64 = 1 << 62;
+const VIEW_DEMAND_LEASE_TTL: Duration = Duration::from_secs(30);
 
 static NEXT_STREAM_SOURCE_IDENTITY: AtomicU64 = AtomicU64::new(1);
+static NEXT_DEMAND_PRODUCER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Stable Streamed SOG demand owner, independent of renderer-local frame clocks.
+/// Create one namespace per renderer/consumer and derive a key for each view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GaussianStreamDemandProducer {
+    namespace: u64,
+    view: u128,
+}
+
+impl Default for GaussianStreamDemandProducer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GaussianStreamDemandProducer {
+    const LEGACY: Self = Self {
+        namespace: 0,
+        view: 0,
+    };
+
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            namespace: NEXT_DEMAND_PRODUCER_ID
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("Streamed SOG demand producer identity exhausted"),
+            view: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn for_view(self, view: u128) -> Self {
+        Self { view, ..self }
+    }
+}
+
+struct ViewDemandLease {
+    epoch: u64,
+    scene_id: u32,
+    last_seen: Instant,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GaussianStreamCompatibilityPolicy {
@@ -729,6 +773,10 @@ struct SourceState {
     profile: Option<GaussianStreamProfile>,
     chunks: ChunkRecords,
     demand_epoch: Option<u64>,
+    /// Activated only when view-scoped consumers use this source. Demand Vecs
+    /// are moved from the renderer, not copied into a second per-frame table.
+    producer_mode: bool,
+    producer_demands: HashMap<GaussianStreamDemandProducer, Vec<GaussianStreamChunkDemand>>,
     demanded_chunks: u32,
     demanded_queued_chunks: u32,
     bootstrap_chunks: u32,
@@ -858,6 +906,7 @@ struct ManagerState {
     next_request_id: u64,
     policy: GaussianStreamPolicy,
     demand_epoch: Option<u64>,
+    view_producers: HashMap<GaussianStreamDemandProducer, ViewDemandLease>,
     storage_epoch: Option<u64>,
     sources: HashMap<GaussianAssetHandle, SourceState>,
     // Physical jobs remain here until their completion is drained, even when
@@ -955,6 +1004,7 @@ impl GaussianStreamManager {
                 next_request_id: 1,
                 policy: GaussianStreamPolicy::default(),
                 demand_epoch: None,
+                view_producers: HashMap::new(),
                 storage_epoch: None,
                 sources: HashMap::new(),
                 active_requests: HashSet::new(),
@@ -1000,6 +1050,8 @@ impl GaussianStreamManager {
             profile: None,
             chunks: ChunkRecords::default(),
             demand_epoch: None,
+            producer_mode: false,
+            producer_demands: HashMap::new(),
             demanded_chunks: 0,
             demanded_queued_chunks: 0,
             bootstrap_chunks: 0,
@@ -1187,6 +1239,26 @@ impl GaussianStreamManager {
         let Some(manifest) = source.manifest.as_ref().map(Arc::clone) else {
             return false;
         };
+        if source.producer_mode {
+            let retained = source
+                .producer_demands
+                .entry(GaussianStreamDemandProducer::LEGACY)
+                .or_default();
+            retained.extend(demands.iter().filter_map(|demand| {
+                let range = manifest
+                    .leaf(demand.range.leaf())?
+                    .lod(demand.range.lod_level())?;
+                (demand.references != 0 && range.id() == demand.range).then_some(
+                    GaussianStreamChunkDemand {
+                        chunk: range.chunk(),
+                        references: demand.references,
+                        priority: demand.priority,
+                    },
+                )
+            }));
+            rebuild_producer_demands(source, now);
+            return true;
+        }
         if source.demand_epoch != Some(epoch) {
             source.demand_epoch = Some(epoch);
             source.demanded_chunks = 0;
@@ -1240,6 +1312,20 @@ impl GaussianStreamManager {
         if source.manifest.is_none() {
             return false;
         }
+        if source.producer_mode {
+            source
+                .producer_demands
+                .entry(GaussianStreamDemandProducer::LEGACY)
+                .or_default()
+                .extend(
+                    demands
+                        .iter()
+                        .copied()
+                        .filter(|demand| demand.references != 0),
+                );
+            rebuild_producer_demands(source, now);
+            return true;
+        }
         if source.demand_epoch != Some(epoch) {
             source.demand_epoch = Some(epoch);
             source.demanded_chunks = 0;
@@ -1284,11 +1370,86 @@ impl GaussianStreamManager {
         true
     }
 
+    /// Epoch ordering is scoped to this producer. No backend can supersede a
+    /// slower backend's demand by advancing its own frame counter.
+    pub(crate) fn begin_view_demands(
+        &self,
+        producer: GaussianStreamDemandProducer,
+        scene_id: u32,
+        epoch: u64,
+    ) -> bool {
+        let mut state = self.state.lock();
+        if state.sources.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(lease) = state.view_producers.get_mut(&producer) {
+            if epoch != lease.epoch && !demand_epoch_is_newer(epoch, lease.epoch) {
+                return false;
+            }
+            lease.last_seen = now;
+            if lease.epoch == epoch && lease.scene_id == scene_id {
+                return true;
+            }
+            lease.epoch = epoch;
+            lease.scene_id = scene_id;
+        } else {
+            state.view_producers.insert(
+                producer,
+                ViewDemandLease {
+                    epoch,
+                    scene_id,
+                    last_seen: now,
+                },
+            );
+        }
+        release_producer_demands(&mut state, producer);
+        true
+    }
+
+    pub(crate) fn submit_view_chunk_demands(
+        &self,
+        handle: GaussianAssetHandle,
+        producer: GaussianStreamDemandProducer,
+        scene_id: u32,
+        epoch: u64,
+        demands: Vec<GaussianStreamChunkDemand>,
+    ) -> bool {
+        let mut state = self.state.lock();
+        let Some(lease) = state.view_producers.get_mut(&producer) else {
+            return false;
+        };
+        if lease.epoch != epoch || lease.scene_id != scene_id {
+            return false;
+        }
+        lease.last_seen = Instant::now();
+        let now = state.update;
+        let Some(source) = state.sources.get_mut(&handle) else {
+            return false;
+        };
+        if source.manifest.is_none() {
+            return false;
+        }
+        promote_producer_demands(source);
+        source.producer_demands.insert(producer, demands);
+        rebuild_producer_demands(source, now);
+        true
+    }
+
+    pub(crate) fn cancel_view_demands(&self, producer: GaussianStreamDemandProducer) {
+        let mut state = self.state.lock();
+        state.view_producers.remove(&producer);
+        release_producer_demands(&mut state, producer);
+    }
+
     pub(crate) fn update(&self) -> GaussianStreamManagerUpdate {
         let completions: Vec<_> = self.rx.try_iter().collect();
         let mut state = self.state.lock();
         state.update = state.update.saturating_add(1);
         let now = state.update;
+        if !state.view_producers.is_empty() {
+            expire_view_demands(&mut state, Instant::now());
+        }
         let mut settlements = Vec::new();
         for completion in completions {
             apply_completion(&mut state, completion, &mut settlements);
@@ -1305,6 +1466,14 @@ fn begin_demand_epoch(state: &mut ManagerState, epoch: u64) {
         .is_some_and(|current| epoch < current && demand_epoch_is_newer(epoch, current));
     state.demand_epoch = Some(epoch);
     for source in state.sources.values_mut() {
+        if source.producer_mode {
+            // The compatibility epoch owns one lane, not every renderer view.
+            source
+                .producer_demands
+                .remove(&GaussianStreamDemandProducer::LEGACY);
+            rebuild_producer_demands(source, state.update);
+            continue;
+        }
         // This pass is authoritative for tracked sources. Sources inserted
         // later retain `None` and take the submit-time initialization path.
         source.demand_epoch = Some(epoch);
@@ -1320,6 +1489,87 @@ fn begin_demand_epoch(state: &mut ManagerState, epoch: u64) {
             }
         }
     }
+}
+
+/// One-time conversion preserves an already-active compatibility consumer.
+fn promote_producer_demands(source: &mut SourceState) {
+    if source.producer_mode {
+        return;
+    }
+    source.producer_mode = true;
+    let legacy: Vec<_> = source
+        .chunks
+        .data
+        .iter()
+        .filter(|record| record.is_demanded(source.demand_epoch))
+        .filter_map(|record| match record.key {
+            ChunkKey::Data(chunk) => Some(GaussianStreamChunkDemand {
+                chunk,
+                references: record.references,
+                priority: record.priority,
+            }),
+            ChunkKey::Environment => None,
+        })
+        .collect();
+    if !legacy.is_empty() {
+        source
+            .producer_demands
+            .insert(GaussianStreamDemandProducer::LEGACY, legacy);
+    }
+}
+
+/// Reuses the epoch-based lazy chunk reset. A single producer visits just its
+/// submitted demand slice, with no chunk-table scan, clone, or new allocation.
+fn rebuild_producer_demands(source: &mut SourceState, now: u64) {
+    let epoch = source.demand_epoch.map_or(0, |epoch| epoch.wrapping_add(1));
+    if epoch == 0 {
+        for record in source.chunks.values_mut() {
+            record.demand_epoch = None;
+        }
+    }
+    source.demand_epoch = Some(epoch);
+    source.demanded_chunks = 0;
+    source.demanded_queued_chunks = 0;
+    let retained = std::mem::take(&mut source.producer_demands);
+    for demands in retained.values() {
+        for demand in demands {
+            if demand.references != 0 {
+                apply_chunk_demand(
+                    source,
+                    ChunkKey::Data(demand.chunk),
+                    epoch,
+                    demand.references,
+                    demand.priority,
+                    now,
+                );
+            }
+        }
+    }
+    source.producer_demands = retained;
+}
+
+fn release_producer_demands(state: &mut ManagerState, producer: GaussianStreamDemandProducer) {
+    for source in state.sources.values_mut() {
+        if source.producer_demands.remove(&producer).is_some() {
+            rebuild_producer_demands(source, state.update);
+        }
+    }
+}
+
+fn expire_view_demands(state: &mut ManagerState, now: Instant) {
+    let update = state.update;
+    let sources = &mut state.sources;
+    state.view_producers.retain(|producer, lease| {
+        if now.saturating_duration_since(lease.last_seen) < VIEW_DEMAND_LEASE_TTL {
+            return true;
+        }
+        for source in sources.values_mut() {
+            if source.producer_demands.remove(producer).is_some() {
+                rebuild_producer_demands(source, update);
+            }
+        }
+        false
+    });
 }
 
 /// RFC-1982-style serial comparison for renderer frame epochs. Legitimate
@@ -2977,6 +3227,273 @@ mod tests {
         assert_eq!(source.status_counts, status_counts);
         assert_eq!(source.demanded_chunks, demanded_chunks);
         assert_eq!(source.demanded_queued_chunks, demanded_queued_chunks);
+    }
+
+    fn ready_view_demand_source(
+        manager: &GaussianStreamManager,
+        storage: &AssetStorage<GaussianAssetHandle, GaussianAsset>,
+    ) -> (GaussianAssetHandle, StreamedSogChunkId) {
+        let handle = storage.reserve();
+        let manifest = lifecycle_manifest();
+        let fine = manifest.leaves()[0].lod(0).unwrap().chunk();
+        let source = String::from(r"C:\virtual\view-lod-meta.json");
+        let reader = AssetResourceResolver::unrestricted(AssetReaderVariant::new(&source).unwrap());
+        let job = manager.begin_source(
+            handle,
+            source,
+            reader,
+            "view-lod-meta.json".into(),
+            GaussianStreamCompatibilityPolicy::FormalV1,
+        );
+        manager
+            .sender()
+            .send(Completion::Manifest {
+                handle,
+                identity: job.identity,
+                generation: job.generation,
+                result: Ok(manifest),
+            })
+            .unwrap();
+        for _ in 0..8 {
+            let update = manager.update();
+            for job in &update.jobs {
+                finish_fake_chunk(manager, job);
+            }
+            if manager.state.lock().sources[&handle].coarse_ready() {
+                return (handle, fine);
+            }
+        }
+        panic!("synthetic SOG bootstrap did not settle");
+    }
+
+    fn view_chunk(
+        chunk: StreamedSogChunkId,
+        references: u32,
+        priority: f32,
+    ) -> Vec<GaussianStreamChunkDemand> {
+        vec![GaussianStreamChunkDemand {
+            chunk,
+            references,
+            priority,
+        }]
+    }
+
+    #[test]
+    fn view_demands_keep_fast_slow_and_cross_renderer_consumers_independent() {
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+        let manager = GaussianStreamManager::new();
+        let (first, first_fine) = ready_view_demand_source(&manager, &storage);
+        let (second, second_fine) = ready_view_demand_source(&manager, &storage);
+        let renderer = GaussianStreamDemandProducer::new();
+        let fast = renderer.for_view(11);
+        let sibling = renderer.for_view(22);
+        let slow = GaussianStreamDemandProducer::new().for_view(11);
+        assert!(manager.begin_view_demands(fast, 1, 1000));
+        assert!(manager.submit_view_chunk_demands(
+            first,
+            fast,
+            1,
+            1000,
+            view_chunk(first_fine, 2, 0.8)
+        ));
+        assert!(manager.begin_view_demands(sibling, 1, 1));
+        assert!(manager.submit_view_chunk_demands(
+            second,
+            sibling,
+            1,
+            1,
+            view_chunk(second_fine, 1, 0.2)
+        ));
+        // Another renderer's local frame zero is not stale relative to 1000.
+        assert!(manager.begin_view_demands(slow, 1, 0));
+        assert!(manager.submit_view_chunk_demands(
+            first,
+            slow,
+            1,
+            0,
+            view_chunk(first_fine, 3, 0.3)
+        ));
+        {
+            let state = manager.state.lock();
+            let source = &state.sources[&first];
+            assert_eq!(source.chunks[&ChunkKey::Data(first_fine)].references, 5);
+            assert_eq!(source.chunks[&ChunkKey::Data(first_fine)].priority, 0.8);
+            assert_incremental_chunk_state(source);
+        }
+        let loading = manager.update();
+        assert_eq!(
+            loading.jobs.len(),
+            2,
+            "both views must reach the chunk scheduler"
+        );
+        for epoch in 1001..1110 {
+            // The fast view now sees nothing. Its frames and asset updates must
+            // neither erase nor age out another producer's in-flight request.
+            assert!(manager.begin_view_demands(fast, 1, epoch));
+            assert!(manager.update().jobs.is_empty());
+        }
+        assert!(
+            loading
+                .jobs
+                .iter()
+                .all(|job| !job.cancellation.is_cancelled())
+        );
+        let state = manager.state.lock();
+        assert_eq!(
+            state.sources[&first].chunks[&ChunkKey::Data(first_fine)].references,
+            3
+        );
+        assert_eq!(state.sources[&second].demanded_chunks, 1);
+        assert_incremental_chunk_state(&state.sources[&first]);
+        assert_incremental_chunk_state(&state.sources[&second]);
+    }
+
+    #[test]
+    fn view_demands_move_existing_storage_and_replace_without_double_counting() {
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+        let manager = GaussianStreamManager::new();
+        let (handle, fine) = ready_view_demand_source(&manager, &storage);
+        let producer = GaussianStreamDemandProducer::new();
+        assert!(manager.begin_view_demands(producer, 1, 7));
+        let demands = view_chunk(fine, 4, 0.5);
+        let allocation = demands.as_ptr();
+        let capacity = demands.capacity();
+        assert!(manager.submit_view_chunk_demands(handle, producer, 1, 7, demands));
+        {
+            let state = manager.state.lock();
+            let retained = &state.sources[&handle].producer_demands[&producer];
+            assert_eq!(retained.as_ptr(), allocation);
+            assert_eq!(retained.capacity(), capacity);
+        }
+        assert!(manager.begin_view_demands(producer, 1, 7));
+        assert!(manager.submit_view_chunk_demands(
+            handle,
+            producer,
+            1,
+            7,
+            view_chunk(fine, 2, 0.1)
+        ));
+        let state = manager.state.lock();
+        let source = &state.sources[&handle];
+        assert_eq!(source.chunks[&ChunkKey::Data(fine)].references, 2);
+        assert_eq!(source.chunks[&ChunkKey::Data(fine)].priority, 0.1);
+        assert_incremental_chunk_state(source);
+    }
+
+    #[test]
+    fn view_demands_scene_switch_empty_frame_and_cancel_only_release_their_owner() {
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+        let manager = GaussianStreamManager::new();
+        let (handle, fine) = ready_view_demand_source(&manager, &storage);
+        let a = GaussianStreamDemandProducer::new();
+        let b = a.for_view(2);
+        for producer in [a, b] {
+            assert!(manager.begin_view_demands(producer, 1, 10));
+            assert!(manager.submit_view_chunk_demands(
+                handle,
+                producer,
+                1,
+                10,
+                view_chunk(fine, 1, 1.0)
+            ));
+        }
+        assert!(manager.begin_view_demands(a, 2, 11));
+        assert!(!manager.submit_view_chunk_demands(handle, a, 1, 11, view_chunk(fine, 50, 1.0)));
+        assert!(!manager.begin_view_demands(a, 1, 10));
+        assert_eq!(
+            manager.state.lock().sources[&handle].chunks[&ChunkKey::Data(fine)].references,
+            1
+        );
+        manager.cancel_view_demands(a);
+        assert_eq!(manager.state.lock().sources[&handle].demanded_chunks, 1);
+        assert!(manager.begin_view_demands(b, 1, 11));
+        assert_eq!(manager.state.lock().sources[&handle].demanded_chunks, 0);
+        assert!(manager.submit_view_chunk_demands(handle, b, 1, 11, view_chunk(fine, 1, 1.0)));
+        let loading = manager.update();
+        assert_eq!(loading.jobs.len(), 1);
+        manager.cancel_view_demands(b);
+        assert!(!manager.submit_view_chunk_demands(handle, b, 1, 11, view_chunk(fine, 1, 1.0)));
+        for _ in 0..=UNUSED_COOLDOWN_UPDATES {
+            manager.update();
+        }
+        assert!(loading.jobs[0].cancellation.is_cancelled());
+        assert_incremental_chunk_state(&manager.state.lock().sources[&handle]);
+    }
+
+    #[test]
+    fn view_demands_expire_by_monotonic_time_not_another_views_frame_clock() {
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+        let manager = GaussianStreamManager::new();
+        let (handle, fine) = ready_view_demand_source(&manager, &storage);
+        let a = GaussianStreamDemandProducer::new();
+        let b = a.for_view(1);
+        for (producer, epoch) in [(a, 1), (b, u64::MAX - 1)] {
+            assert!(manager.begin_view_demands(producer, 1, epoch));
+            assert!(manager.submit_view_chunk_demands(
+                handle,
+                producer,
+                1,
+                epoch,
+                view_chunk(fine, 1, 0.2)
+            ));
+        }
+        let mut state = manager.state.lock();
+        let start = Instant::now();
+        state.view_producers.get_mut(&a).unwrap().last_seen = start;
+        state.view_producers.get_mut(&b).unwrap().last_seen = start + Duration::from_secs(1);
+        expire_view_demands(&mut state, start + VIEW_DEMAND_LEASE_TTL);
+        assert!(!state.view_producers.contains_key(&a));
+        assert!(state.view_producers.contains_key(&b));
+        let source = &state.sources[&handle];
+        assert_eq!(source.chunks[&ChunkKey::Data(fine)].references, 1);
+        assert_incremental_chunk_state(source);
+        expire_view_demands(
+            &mut state,
+            start + VIEW_DEMAND_LEASE_TTL + Duration::from_secs(1),
+        );
+        assert!(state.view_producers.is_empty());
+        assert_eq!(state.sources[&handle].demanded_chunks, 0);
+        assert_incremental_chunk_state(&state.sources[&handle]);
+    }
+
+    #[test]
+    fn view_demands_coexist_with_the_legacy_epoch_consumer() {
+        let storage = AssetStorage::<GaussianAssetHandle, GaussianAsset>::new();
+        let manager = GaussianStreamManager::new();
+        let (handle, fine) = ready_view_demand_source(&manager, &storage);
+        assert!(manager.submit_chunk_demands(handle, 30, &view_chunk(fine, 2, 0.9)));
+        let producer = GaussianStreamDemandProducer::new();
+        assert!(manager.begin_view_demands(producer, 1, 0));
+        assert!(manager.submit_view_chunk_demands(
+            handle,
+            producer,
+            1,
+            0,
+            view_chunk(fine, 3, 0.1)
+        ));
+        assert_eq!(
+            manager.state.lock().sources[&handle].chunks[&ChunkKey::Data(fine)].references,
+            5
+        );
+        assert!(manager.begin_demand_epoch(31));
+        assert_eq!(
+            manager.state.lock().sources[&handle].chunks[&ChunkKey::Data(fine)].references,
+            3
+        );
+        assert!(manager.submit_chunk_demands(handle, 31, &view_chunk(fine, 4, 0.7)));
+        assert_eq!(
+            manager.state.lock().sources[&handle].chunks[&ChunkKey::Data(fine)].references,
+            7
+        );
+        manager.cancel_view_demands(producer);
+        assert_eq!(
+            manager.state.lock().sources[&handle].chunks[&ChunkKey::Data(fine)].references,
+            4
+        );
+        assert!(manager.begin_demand_epoch(32));
+        let state = manager.state.lock();
+        assert_eq!(state.sources[&handle].demanded_chunks, 0);
+        assert_incremental_chunk_state(&state.sources[&handle]);
     }
 
     #[test]

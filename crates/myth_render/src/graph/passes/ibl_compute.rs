@@ -1,6 +1,6 @@
 //! Logical scene-environment caches and deferred PMREM generation.
 //!
-//! [`EnvironmentCacheFeature`] owns only logical, per-scene cache domains and
+//! [`EnvironmentCacheFeature`] owns logical cache domains per scene and asset namespace, and
 //! publication metadata. [`IblComputeFeature`] owns only cross-frame static
 //! pipeline resources. Keeping the two lifetimes separate lets the composer
 //! observe post-submit cache receipts while a live graph still borrows the IBL
@@ -9,7 +9,9 @@
 use std::hash::{Hash, Hasher};
 
 use glam::Vec3;
+use myth_assets::AssetServer;
 use rustc_hash::{FxHashMap, FxHasher};
+use std::sync::Arc;
 
 use crate::core::binding::PreparedBindGroupId;
 use crate::core::gpu::{CommonSampler, CubeSourceType, GpuEnvironment, Tracked};
@@ -136,6 +138,9 @@ struct PendingPmremPublication {
 }
 
 struct EnvironmentCacheDomain {
+    // Retain the storage owners named by EnvironmentDomainKey. In particular,
+    // allocator address reuse cannot alias an inactive library's cache.
+    _assets: AssetServer,
     base_cache: CacheId,
     pmrem_cache: CacheId,
     published_base: Option<PublishedBaseMetadata>,
@@ -145,7 +150,26 @@ struct EnvironmentCacheDomain {
     last_used_frame: u64,
 }
 
-/// Scene-local logical cache coordinator.
+/// Environment sources resolve through these two storages. Other asset
+/// storages do not affect their meaning and must not evict a valid PMREM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct EnvironmentDomainKey {
+    scene_id: u32,
+    textures: usize,
+    images: usize,
+}
+
+impl EnvironmentDomainKey {
+    fn new(scene_id: u32, assets: &AssetServer) -> Self {
+        Self {
+            scene_id,
+            textures: Arc::as_ptr(&assets.textures) as usize,
+            images: Arc::as_ptr(&assets.images) as usize,
+        }
+    }
+}
+
+/// Logical cache coordinator partitioned by scene and environment asset namespace.
 ///
 /// The feature never owns WGPU resources. [`HistoryRegistry`] remains the
 /// sole authority for physical allocation and validity; the metadata kept here
@@ -153,7 +177,7 @@ struct EnvironmentCacheDomain {
 /// sun/moon directions, and correlate typed post-submit receipts.
 #[derive(Default)]
 pub struct EnvironmentCacheFeature {
-    domains: FxHashMap<u32, EnvironmentCacheDomain>,
+    domains: FxHashMap<EnvironmentDomainKey, EnvironmentCacheDomain>,
 }
 
 impl EnvironmentCacheFeature {
@@ -162,13 +186,15 @@ impl EnvironmentCacheFeature {
         Self::default()
     }
 
-    /// Plan the base-cube and PMREM caches for one scene without performing
-    /// any CPU-heavy derivation or WGPU work.
+    /// Plan the base-cube and PMREM caches for one scene and asset namespace
+    /// without performing any CPU-heavy derivation or WGPU work. A namespace
+    /// owns its pending-source fallback independently of other views/libraries.
     #[allow(clippy::too_many_arguments)]
     pub fn extract(
         &mut self,
         registry: &mut HistoryRegistry,
         scene_id: u32,
+        assets: &AssetServer,
         environment: &GpuEnvironment,
         attempt_serial: u64,
         base_producer_shader_identity: u64,
@@ -186,17 +212,18 @@ impl EnvironmentCacheFeature {
 
         let domain = self
             .domains
-            .entry(scene_id)
+            .entry(EnvironmentDomainKey::new(scene_id, assets))
             .or_insert_with(|| EnvironmentCacheDomain {
+                _assets: assets.clone(),
                 base_cache: registry.create_cache(),
                 pmrem_cache: registry.create_cache(),
                 published_base: None,
                 published_pmrem: None,
                 pending_base: None,
                 pending_pmrem: None,
-                last_used_frame: environment.last_used_frame,
+                last_used_frame: attempt_serial,
             });
-        domain.last_used_frame = environment.last_used_frame;
+        domain.last_used_frame = attempt_serial;
 
         if !environment.source_ready {
             // Readiness is deliberately checked before planning: a transiently
@@ -350,33 +377,60 @@ impl EnvironmentCacheFeature {
 
     #[inline]
     #[must_use]
+    /// Last published sun direction in this scene's most recently planned
+    /// asset namespace. This is a diagnostic query, not a source resolver.
     pub fn last_published_sun_direction(&self, scene_id: u32) -> Option<Vec3> {
-        self.domains
-            .get(&scene_id)
+        self.last_scene_domain(scene_id)
             .and_then(|domain| domain.published_base)
             .and_then(|published| published.sun_direction)
     }
 
     #[must_use]
+    /// Published texture from this scene's most recently planned namespace.
+    /// Actual render graphs use the exact texture in [`EnvironmentCacheSnapshot`].
     pub fn published_pmrem_view<'a>(
         &self,
         scene_id: u32,
         registry: &'a HistoryRegistry,
     ) -> Option<&'a Tracked<wgpu::TextureView>> {
-        let domain = self.domains.get(&scene_id)?;
+        let domain = self.last_scene_domain(scene_id)?;
         let published = domain.published_pmrem?;
         registry.get_valid_cache_texture_view(domain.pmrem_cache, published.key, 0)
     }
 
     /// Number of mip levels in the currently published PMREM, if it is still
-    /// valid in the registry.
+    /// valid in the registry. With multiple asset namespaces this reports the
+    /// most recently planned domain, for diagnostics. Render planning must use
+    /// [`Self::published_pmrem_mip_level_count_for_assets`] instead.
     #[must_use]
     pub fn published_pmrem_mip_level_count(
         &self,
         scene_id: u32,
         registry: &HistoryRegistry,
     ) -> Option<u32> {
-        let domain = self.domains.get(&scene_id)?;
+        let domain = self.last_scene_domain(scene_id)?;
+        Self::published_mip_count(domain, registry)
+    }
+
+    /// Published mip count for this exact environment namespace. A new
+    /// library with a pending source cannot inherit another library's PMREM.
+    #[must_use]
+    pub fn published_pmrem_mip_level_count_for_assets(
+        &self,
+        scene_id: u32,
+        assets: &AssetServer,
+        registry: &HistoryRegistry,
+    ) -> Option<u32> {
+        let domain = self
+            .domains
+            .get(&EnvironmentDomainKey::new(scene_id, assets))?;
+        Self::published_mip_count(domain, registry)
+    }
+
+    fn published_mip_count(
+        domain: &EnvironmentCacheDomain,
+        registry: &HistoryRegistry,
+    ) -> Option<u32> {
         let published = domain.published_pmrem?;
         registry
             .is_cache_valid(domain.pmrem_cache, published.key)
@@ -386,33 +440,45 @@ impl EnvironmentCacheFeature {
     #[inline]
     #[must_use]
     pub fn has_scene_state(&self, scene_id: u32) -> bool {
-        self.domains.contains_key(&scene_id)
+        self.domains.keys().any(|key| key.scene_id == scene_id)
     }
 
-    /// Retire inactive cache domains atomically and return the associated
-    /// scene IDs so the renderer can evict global bind groups that retain the
-    /// old PMREM views.
+    fn last_scene_domain(&self, scene_id: u32) -> Option<&EnvironmentCacheDomain> {
+        self.domains
+            .iter()
+            .filter(|(key, _)| key.scene_id == scene_id)
+            .max_by_key(|(_, domain)| domain.last_used_frame)
+            .map(|(_, domain)| domain)
+    }
+
+    /// Retire each inactive namespace after a bounded attempt TTL. Return a
+    /// scene ID only once its final namespace expires, so another live view
+    /// does not lose its global bindings when an unused library is released.
     pub fn maintain(&mut self, registry: &mut HistoryRegistry, current_frame: u64) -> Vec<u32> {
-        let retired: Vec<u32> = self
+        let retired: Vec<EnvironmentDomainKey> = self
             .domains
             .iter()
-            .filter_map(|(&scene_id, domain)| {
+            .filter_map(|(&key, domain)| {
                 (current_frame.saturating_sub(domain.last_used_frame) > SCENE_CACHE_TTL)
-                    .then_some(scene_id)
+                    .then_some(key)
             })
             .collect();
 
-        for scene_id in &retired {
+        let mut retired_scenes = Vec::new();
+        for key in retired {
             let domain = self
                 .domains
-                .remove(scene_id)
+                .remove(&key)
                 .expect("retired environment cache domain disappeared");
             let base_removed = registry.remove_cache(domain.base_cache);
             let pmrem_removed = registry.remove_cache(domain.pmrem_cache);
             debug_assert!(base_removed && pmrem_removed);
+            if !self.has_scene_state(key.scene_id) && !retired_scenes.contains(&key.scene_id) {
+                retired_scenes.push(key.scene_id);
+            }
         }
 
-        retired
+        retired_scenes
     }
 }
 
@@ -952,11 +1018,13 @@ mod tests {
 
     #[test]
     fn pmrem_resize_does_not_change_base_key() {
+        let assets = AssetServer::new();
         let mut registry = HistoryRegistry::new();
         let mut feature = EnvironmentCacheFeature::new();
         let first = feature.extract(
             &mut registry,
             1,
+            &assets,
             &procedural_environment(256, 128, 17),
             1,
             101,
@@ -968,6 +1036,7 @@ mod tests {
         let second = feature.extract(
             &mut registry,
             1,
+            &assets,
             &procedural_environment(256, 64, 17),
             2,
             101,
@@ -986,6 +1055,7 @@ mod tests {
 
     #[test]
     fn procedural_throttle_uses_the_last_published_static_and_celestial_baseline() {
+        let assets = AssetServer::new();
         let mut registry = HistoryRegistry::new();
         let mut feature = EnvironmentCacheFeature::new();
         let initial_sun = Vec3::Z;
@@ -993,6 +1063,7 @@ mod tests {
         let initial = feature.extract(
             &mut registry,
             7,
+            &assets,
             &procedural_environment(256, 128, 100),
             1,
             101,
@@ -1008,6 +1079,7 @@ mod tests {
         let throttled = feature.extract(
             &mut registry,
             7,
+            &assets,
             &procedural_environment(256, 128, 101),
             2,
             101,
@@ -1025,6 +1097,7 @@ mod tests {
         let invalidated = feature.extract(
             &mut registry,
             7,
+            &assets,
             &procedural_environment(256, 128, 102),
             3,
             101,
@@ -1045,6 +1118,7 @@ mod tests {
         let next = feature.extract(
             &mut registry,
             7,
+            &assets,
             &procedural_environment(256, 128, 103),
             4,
             101,
@@ -1065,6 +1139,7 @@ mod tests {
         let static_replacement = feature.extract(
             &mut registry,
             7,
+            &assets,
             &changed_static,
             5,
             101,
@@ -1079,11 +1154,13 @@ mod tests {
 
     #[test]
     fn pending_or_culled_replacement_keeps_the_last_published_textures() {
+        let assets = AssetServer::new();
         let mut registry = HistoryRegistry::new();
         let mut feature = EnvironmentCacheFeature::new();
         let published = feature.extract(
             &mut registry,
             11,
+            &assets,
             &texture_environment(100, true),
             1,
             101,
@@ -1101,6 +1178,7 @@ mod tests {
         let replacement = feature.extract(
             &mut registry,
             11,
+            &assets,
             &texture_environment(200, true),
             2,
             101,
@@ -1128,11 +1206,228 @@ mod tests {
 
         let mut pending = procedural_environment(512, 64, 300);
         pending.source_ready = false;
-        let fallback = feature.extract(&mut registry, 11, &pending, 3, 303, 404, None, None, 256);
+        let fallback = feature.extract(
+            &mut registry,
+            11,
+            &assets,
+            &pending,
+            3,
+            303,
+            404,
+            None,
+            None,
+            256,
+        );
         assert_eq!(fallback.base_texture(), published.base_texture());
         assert_eq!(fallback.pmrem_texture(), published.pmrem_texture());
         assert!(fallback.base_plan.is_some_and(|plan| plan.valid));
         assert!(fallback.pmrem_plan.is_some_and(|plan| plan.valid));
         assert!(!fallback.needs_pmrem_write());
+    }
+
+
+    fn extract_texture(
+        feature: &mut EnvironmentCacheFeature,
+        registry: &mut HistoryRegistry,
+        assets: &AssetServer,
+        environment: &GpuEnvironment,
+        attempt: u64,
+    ) -> EnvironmentCacheSnapshot {
+        feature.extract(
+            registry,
+            42,
+            assets,
+            environment,
+            attempt,
+            101,
+            202,
+            None,
+            None,
+            256,
+        )
+    }
+
+    fn publish_environment(
+        feature: &mut EnvironmentCacheFeature,
+        registry: &mut HistoryRegistry,
+        snapshot: EnvironmentCacheSnapshot,
+    ) {
+        let receipts = [
+            publish(registry, snapshot.base_plan.unwrap()),
+            publish(registry, snapshot.pmrem_plan.unwrap()),
+        ];
+        feature.observe_publications(&receipts);
+    }
+
+    #[test]
+    fn pending_namespace_cannot_inherit_another_libraries_pmrem_or_mips() {
+        let first = AssetServer::new();
+        let mut registry = HistoryRegistry::new();
+        let mut feature = EnvironmentCacheFeature::new();
+        let published = extract_texture(
+            &mut feature,
+            &mut registry,
+            &first,
+            &texture_environment(100, true),
+            1,
+        );
+        publish_environment(&mut feature, &mut registry, published);
+
+        // A replacement of either storage alone changes the interpretation
+        // of a source handle, even if every public version remains identical.
+        for replace_images in [false, true] {
+            let mut second = first.clone();
+            if replace_images {
+                second.images = Arc::new(myth_assets::AssetStorage::new());
+            } else {
+                second.textures = Arc::new(myth_assets::AssetStorage::new());
+            }
+            assert_eq!(
+                feature.published_pmrem_mip_level_count_for_assets(42, &second, &registry),
+                None
+            );
+            let pending = extract_texture(
+                &mut feature,
+                &mut registry,
+                &second,
+                &texture_environment(100, false),
+                2,
+            );
+            assert!(pending.base_texture().is_none());
+            assert!(pending.pmrem_texture().is_none());
+            assert_eq!(
+                feature.published_pmrem_mip_level_count_for_assets(42, &second, &registry),
+                None
+            );
+            assert_eq!(
+                feature.published_pmrem_mip_level_count_for_assets(42, &first, &registry),
+                Some(8)
+            );
+        }
+
+        let fallback = extract_texture(
+            &mut feature,
+            &mut registry,
+            &first,
+            &texture_environment(200, false),
+            3,
+        );
+        assert_eq!(fallback.base_texture(), published.base_texture());
+        assert_eq!(fallback.pmrem_texture(), published.pmrem_texture());
+        assert_eq!(fallback.pmrem_mip_level_count, 8);
+    }
+
+    #[test]
+    fn alternating_warm_namespaces_reuse_their_own_published_textures() {
+        let first = AssetServer::new();
+        let second = AssetServer::new();
+        let mut registry = HistoryRegistry::new();
+        let mut feature = EnvironmentCacheFeature::new();
+        let first_environment = texture_environment(100, true);
+        let mut second_environment = texture_environment(100, true);
+        second_environment.pmrem_size = 64;
+        let a = extract_texture(&mut feature, &mut registry, &first, &first_environment, 1);
+        publish_environment(&mut feature, &mut registry, a);
+        let b = extract_texture(&mut feature, &mut registry, &second, &second_environment, 2);
+        publish_environment(&mut feature, &mut registry, b);
+        assert_ne!(a.pmrem_texture(), b.pmrem_texture());
+
+        for attempt in 3..9 {
+            let (assets, environment, expected) = if attempt % 2 == 1 {
+                (&first, &first_environment, a)
+            } else {
+                (&second, &second_environment, b)
+            };
+            let warm = extract_texture(&mut feature, &mut registry, assets, environment, attempt);
+            assert_eq!(warm.base_texture(), expected.base_texture());
+            assert_eq!(warm.pmrem_texture(), expected.pmrem_texture());
+            assert!(warm.base_plan.unwrap().valid);
+            assert!(!warm.needs_pmrem_write());
+            assert_eq!(
+                feature.published_pmrem_mip_level_count_for_assets(42, assets, &registry),
+                Some(expected.pmrem_mip_level_count)
+            );
+        }
+        assert_eq!(feature.domains.len(), 2);
+    }
+
+    #[test]
+    fn unrelated_asset_changes_and_clones_share_environment_namespace() {
+        let assets = AssetServer::new();
+        let mut changed = assets.clone();
+        changed.geometries = Arc::new(myth_assets::AssetStorage::new());
+        let mut registry = HistoryRegistry::new();
+        let mut feature = EnvironmentCacheFeature::new();
+        let published = extract_texture(
+            &mut feature,
+            &mut registry,
+            &assets,
+            &texture_environment(100, true),
+            1,
+        );
+        publish_environment(&mut feature, &mut registry, published);
+        let warm = extract_texture(
+            &mut feature,
+            &mut registry,
+            &changed,
+            &texture_environment(100, true),
+            2,
+        );
+        assert_eq!(warm.pmrem_texture(), published.pmrem_texture());
+        assert!(!warm.needs_pmrem_write());
+        assert_eq!(feature.domains.len(), 1);
+    }
+
+    #[test]
+    fn retiring_one_namespace_preserves_the_other_and_releases_owners() {
+        let first = AssetServer::new();
+        let first_owner = Arc::downgrade(&first.textures);
+        let second = AssetServer::new();
+        let mut registry = HistoryRegistry::new();
+        let mut feature = EnvironmentCacheFeature::new();
+        let a = extract_texture(
+            &mut feature,
+            &mut registry,
+            &first,
+            &texture_environment(100, true),
+            1,
+        );
+        publish_environment(&mut feature, &mut registry, a);
+        let a_cache = a.pmrem_plan.unwrap().commit.unwrap().cache_id;
+        let b = extract_texture(
+            &mut feature,
+            &mut registry,
+            &second,
+            &texture_environment(200, true),
+            SCENE_CACHE_TTL,
+        );
+        publish_environment(&mut feature, &mut registry, b);
+        drop(first);
+        assert!(
+            first_owner.upgrade().is_some(),
+            "cache keys retain their exact storage owner"
+        );
+
+        assert!(
+            feature
+                .maintain(&mut registry, SCENE_CACHE_TTL + 2)
+                .is_empty()
+        );
+        assert!(first_owner.upgrade().is_none());
+        assert!(!registry.is_cache_valid(a_cache, a.pmrem_key.unwrap()));
+        assert_eq!(feature.domains.len(), 1);
+        assert_eq!(
+            feature.published_pmrem_mip_level_count_for_assets(42, &second, &registry),
+            Some(8)
+        );
+        assert_eq!(
+            feature.maintain(&mut registry, SCENE_CACHE_TTL * 2 + 1),
+            vec![42]
+        );
+        assert!(feature.domains.is_empty());
+        assert_eq!(
+            feature.published_pmrem_mip_level_count_for_assets(42, &second, &registry),
+            None
+        );
     }
 }

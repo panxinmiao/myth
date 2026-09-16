@@ -38,6 +38,7 @@ paste = { workspace = true }
 bitflags = { workspace = true }
 serde = { workspace = true }
 image = { workspace = true }
+uuid = { workspace = true }
 
 # Templating for shader generation
 minijinja = { workspace = true }

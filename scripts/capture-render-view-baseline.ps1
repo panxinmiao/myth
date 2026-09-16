@@ -114,8 +114,8 @@ function Invoke-Benchmark([string]$Name, [string[]]$Arguments) {
     $startInfo.Environment['CRITERION_HOME'] = Join-Path $runDirectory 'criterion'
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
-    $stdout = [IO.FileStream]::new($stdoutPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
-    $stderr = [IO.FileStream]::new($stderrPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    $stdout = [IO.FileStream]::new($stdoutPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite, 1)
+    $stderr = [IO.FileStream]::new($stderrPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite, 1)
     $watch = [Diagnostics.Stopwatch]::StartNew()
     try {
         if (-not $process.Start()) { throw "Could not start $Name." }

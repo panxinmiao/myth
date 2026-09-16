@@ -447,14 +447,7 @@ async fn imported_skin_and_buffers_survive_animation_edit_when_source_file_is_un
         .scene
         .skeleton_pool
         .iter()
-        .map(|(id, skeleton)| {
-            (
-                id,
-                skeleton.id,
-                skeleton.joint_matrices.id(),
-                skeleton.prev_joint_matrices.id(),
-            )
-        })
+        .map(|(id, skeleton)| (id, skeleton.id, skeleton.joint_matrices.id()))
         .collect();
     let materials: Vec<_> = loaded
         .bindings
@@ -503,11 +496,10 @@ async fn imported_skin_and_buffers_survive_animation_edit_when_source_file_is_un
         assert_eq!(actual.bind_mode, mode);
         assert_eq!(actual.bind_matrix_inv, bind);
     }
-    for (key, id, current, previous) in skeletons {
+    for (key, id, current) in skeletons {
         let actual = &loaded.scene.skeleton_pool[key];
         assert_eq!(actual.id, id);
         assert_eq!(actual.joint_matrices.id(), current);
-        assert_eq!(actual.prev_joint_matrices.id(), previous);
     }
     for (handle, (owner, version, identity)) in materials {
         let actual = loaded

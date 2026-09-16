@@ -15,6 +15,7 @@ use crate::gaussian_policy::{
 #[cfg(feature = "3dgs-sog")]
 use crate::gaussian_stream::{
     GaussianStreamChunkDemand as StreamedSogChunkDemand, GaussianStreamCompatibilityPolicy,
+    GaussianStreamDemandProducer as StreamedSogDemandProducer,
     GaussianStreamLodDemand as StreamedSogLodDemand, GaussianStreamManager,
     GaussianStreamSnapshot as StreamedSogSnapshot, run_chunk_job, run_manifest_job,
 };
@@ -394,6 +395,48 @@ impl Default for AssetServer {
 }
 
 impl AssetServer {
+    /// Whether handles and cached asset facts refer to the same storage owners.
+    ///
+    /// Clones share a namespace until a public storage field or a fallback
+    /// handle is replaced. Matching handles, entry versions and storage epochs
+    /// alone do not establish this identity. Asset contents may still change
+    /// inside a namespace; consumers must also validate their normal versions.
+    ///
+    /// This performs a fixed number of pointer/value comparisons without
+    /// locking or allocating. A consumer retaining this identity across calls
+    /// should keep an `AssetServer` clone, rather than saving raw Arc addresses,
+    /// so a dropped storage cannot be mistaken for a later allocation.
+    #[must_use]
+    pub fn same_namespace(&self, other: &Self) -> bool {
+        if !Arc::ptr_eq(&self.geometries, &other.geometries)
+            || !Arc::ptr_eq(&self.materials, &other.materials)
+            || !Arc::ptr_eq(&self.images, &other.images)
+            || !Arc::ptr_eq(&self.textures, &other.textures)
+            || !Arc::ptr_eq(&self.prefabs, &other.prefabs)
+            || !Arc::ptr_eq(&self.sss_registry, &other.sss_registry)
+            || self.default_white_texture != other.default_white_texture
+            || self.default_black_texture != other.default_black_texture
+            || self.default_normal_texture != other.default_normal_texture
+        {
+            return false;
+        }
+        #[cfg(feature = "3dgs")]
+        if !Arc::ptr_eq(&self.gaussian_assets, &other.gaussian_assets)
+            || !Arc::ptr_eq(&self.myth_gaussian_streams, &other.myth_gaussian_streams)
+        {
+            return false;
+        }
+        #[cfg(feature = "3dgs-sog")]
+        if !Arc::ptr_eq(&self.gaussian_streams, &other.gaussian_streams) {
+            return false;
+        }
+        #[cfg(feature = "3dgs-voxel")]
+        if !Arc::ptr_eq(&self.voxel_collisions, &other.voxel_collisions) {
+            return false;
+        }
+        true
+    }
+
     #[must_use]
     pub fn new() -> Self {
         let images = Arc::new(AssetStorage::new());
@@ -1230,14 +1273,63 @@ impl AssetServer {
             .submit_chunk_demands(handle, epoch, demands)
     }
 
-    /// Begins one authoritative streamed-Gaussian demand epoch.
+    /// Begins the compatibility consumer's streamed-Gaussian demand epoch.
     ///
     /// Call this once per render frame even when no streamed sources are
-    /// visible, then submit every visible source with the same `epoch`.
+    /// visible, then submit every visible source with the same `epoch`. This
+    /// legacy lane has one clock: independent views should use the producer API.
+    /// Advancing it never clears producer-scoped view demands.
     #[cfg(feature = "3dgs-sog")]
     #[must_use]
     pub fn begin_streamed_sog_demand_epoch(&self, epoch: u64) -> bool {
         self.gaussian_streams.begin_demand_epoch(epoch)
+    }
+
+    /// Starts one view's authoritative demand set, including an empty set.
+    /// Epochs are compared only within this producer; scene changes clear its
+    /// former scene's claims. Other views retain their last submitted demands.
+    /// Repeating the same scene/epoch is idempotent. Call for invisible views
+    /// too, so their old selection is released immediately.
+    ///
+    /// Unrefreshed producers expire after 30 seconds of monotonic time, during
+    /// asset updates. Their chunks then follow the ordinary cancellation/cache
+    /// cooldown. Use `cancel_streamed_sog_view_demands` for immediate release of
+    /// demand protection when a view closes. A paused retained image can allow
+    /// its lease to expire; resuming rendering establishes fresh demand.
+    #[cfg(feature = "3dgs-sog")]
+    #[must_use]
+    pub fn begin_streamed_sog_view_demands(
+        &self,
+        producer: StreamedSogDemandProducer,
+        scene_id: u32,
+        epoch: u64,
+    ) -> bool {
+        self.gaussian_streams
+            .begin_view_demands(producer, scene_id, epoch)
+    }
+
+    /// Moves this source's already-aggregated chunk demands into the view's
+    /// lease without cloning the Vec. Replaces the same view/source submission;
+    /// overlapping view demands sum references and take the maximum priority.
+    #[cfg(feature = "3dgs-sog")]
+    #[must_use]
+    pub fn submit_streamed_sog_view_chunk_demands(
+        &self,
+        handle: GaussianAssetHandle,
+        producer: StreamedSogDemandProducer,
+        scene_id: u32,
+        epoch: u64,
+        demands: Vec<StreamedSogChunkDemand>,
+    ) -> bool {
+        self.gaussian_streams
+            .submit_view_chunk_demands(handle, producer, scene_id, epoch, demands)
+    }
+
+    /// Releases only this producer's demand protection. Other views' shared
+    /// chunks remain protected; unused requests/cache follow normal cooldown.
+    #[cfg(feature = "3dgs-sog")]
+    pub fn cancel_streamed_sog_view_demands(&self, producer: StreamedSogDemandProducer) {
+        self.gaussian_streams.cancel_view_demands(producer);
     }
 
     /// Loads a glTF/GLB model, returning a [`PrefabHandle`] immediately.
@@ -2571,5 +2663,79 @@ impl myth_scene::GeometryQuery for AssetServer {
                     identity,
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::*;
+
+    #[test]
+    fn clones_share_namespace_but_equal_handle_versions_do_not() {
+        let assets = AssetServer::new();
+        let retained = assets.clone();
+        assert!(assets.same_namespace(&retained));
+        assert!(!assets.same_namespace(&AssetServer::new()));
+
+        let old_handle = assets.geometries.add(Geometry::new_box(1.0, 1.0, 1.0));
+        let mut replacement = assets.clone();
+        replacement.geometries = Arc::new(AssetStorage::new());
+        let new_handle = replacement.geometries.add(Geometry::new_box(2.0, 2.0, 2.0));
+        assert_eq!(old_handle, new_handle);
+        assert_eq!(
+            assets.geometries.global_version(),
+            replacement.geometries.global_version()
+        );
+        assert!(!retained.same_namespace(&replacement));
+        assert!(!replacement.same_namespace(&retained));
+        assert!(assets.same_namespace(&retained));
+    }
+
+    #[test]
+    fn every_public_storage_owner_and_fallback_is_part_of_namespace() {
+        let assets = AssetServer::new();
+        let other = AssetServer::new();
+        macro_rules! changed_field {
+            ($field:ident) => {{
+                let mut changed = assets.clone();
+                changed.$field = other.$field.clone();
+                assert!(!assets.same_namespace(&changed), stringify!($field));
+            }};
+        }
+        changed_field!(geometries);
+        changed_field!(materials);
+        changed_field!(images);
+        changed_field!(textures);
+        changed_field!(prefabs);
+        changed_field!(sss_registry);
+        #[cfg(feature = "3dgs")]
+        {
+            changed_field!(gaussian_assets);
+            changed_field!(myth_gaussian_streams);
+        }
+        #[cfg(feature = "3dgs-sog")]
+        changed_field!(gaussian_streams);
+        #[cfg(feature = "3dgs-voxel")]
+        changed_field!(voxel_collisions);
+
+        let mut changed = assets.clone();
+        changed.default_white_texture = assets.default_black_texture;
+        assert!(!assets.same_namespace(&changed));
+        changed = assets.clone();
+        changed.default_black_texture = assets.default_normal_texture;
+        assert!(!assets.same_namespace(&changed));
+        changed = assets.clone();
+        changed.default_normal_texture = assets.default_white_texture;
+        assert!(!assets.same_namespace(&changed));
+    }
+
+    #[test]
+    fn in_place_asset_updates_preserve_namespace() {
+        let assets = AssetServer::new();
+        let retained = assets.clone();
+        assets.images.add(Image::solid_color([255, 0, 0, 255]));
+        assets.sss_registry.write().version += 1;
+        assert!(assets.same_namespace(&retained));
+        assert_eq!(Arc::strong_count(&assets.geometries), 2);
     }
 }

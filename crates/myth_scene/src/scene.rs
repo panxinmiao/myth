@@ -69,18 +69,25 @@ pub trait SceneLogic: Any + Send + Sync + 'static {
     fn update(&mut self, _scene: &mut Scene, _input: &Input, _dt: f32) {}
 
     /// Runs immediately before the first simulation update of an activation.
-    fn on_start(&mut self, _context: &mut crate::BehaviorContext<'_>) -> crate::BehaviorResult { Ok(()) }
+    fn on_start(&mut self, _context: &mut crate::BehaviorContext<'_>) -> crate::BehaviorResult {
+        Ok(())
+    }
 
     /// Context-aware simulation hook; existing implementations of `update`
     /// continue working unchanged through this default adapter.
-    fn update_context(&mut self, context: &mut crate::BehaviorContext<'_>) -> crate::BehaviorResult {
+    fn update_context(
+        &mut self,
+        context: &mut crate::BehaviorContext<'_>,
+    ) -> crate::BehaviorResult {
         context.update_legacy(self);
         Ok(())
     }
 
     /// Explicit teardown on disable/removal/shutdown. Rendering and Drop never
     /// execute this hook implicitly.
-    fn on_stop(&mut self, _context: &mut crate::BehaviorContext<'_>) -> crate::BehaviorResult { Ok(()) }
+    fn on_stop(&mut self, _context: &mut crate::BehaviorContext<'_>) -> crate::BehaviorResult {
+        Ok(())
+    }
 }
 
 /// Syntactic sugar: allows using closures directly as scene logic.
@@ -385,6 +392,22 @@ impl TransformUpdateState {
     }
 }
 
+/// Pending current-pose work survives intermediate transform flushes. Raw
+/// public storage edits additionally invalidate the corresponding input stamps.
+/// This is fixed-size bookkeeping; publishing a prepared scene does not scan
+/// its nodes, skins, or morph weights again.
+#[derive(Default)]
+struct RenderPreparationState {
+    skeletons_dirty: bool,
+    morph_dirty: bool,
+    prepared_skeleton_inputs: [SceneStorageStamp; 3],
+    prepared_morph_inputs: [SceneStorageStamp; 4],
+    #[cfg(test)]
+    skeleton_passes: u64,
+    #[cfg(test)]
+    morph_passes: u64,
+}
+
 /// The scene graph container.
 ///
 /// Scene is the pure data layer that stores scene graph hierarchy and component data.
@@ -420,6 +443,8 @@ impl TransformUpdateState {
 pub struct Scene {
     /// Unique scene identifier (assigned automatically, read-only)
     id: u32,
+    /// Publication identity is independent of mutation and simulation clocks.
+    published_frame_sequence: u64,
 
     // === Core Node Storage ===
     /// Low-level node storage retained as a fail-closed extension boundary.
@@ -506,6 +531,7 @@ pub struct Scene {
     transform_update_state: TransformUpdateState,
     pending_render_transform_update_stats: transform_system::TransformUpdateStats,
     last_transform_update_stats: transform_system::TransformUpdateStats,
+    render_preparation: RenderPreparationState,
 
     // === Scene Logic System ===
     pub(crate) behaviors: crate::behavior::BehaviorStorage,
@@ -524,6 +550,7 @@ impl Scene {
             .expect("Scene identity space exhausted");
         Self {
             id,
+            published_frame_sequence: 0,
 
             nodes: SceneStorage::new(SlotMap::with_key(), id),
             root_nodes: Vec::new(),
@@ -569,6 +596,7 @@ impl Scene {
             pending_render_transform_update_stats: transform_system::TransformUpdateStats::default(
             ),
             last_transform_update_stats: transform_system::TransformUpdateStats::default(),
+            render_preparation: RenderPreparationState::default(),
 
             behaviors: crate::behavior::BehaviorStorage::default(),
         }
@@ -653,6 +681,44 @@ impl Scene {
         self.mutation_journal.batch(self.storage_generations())
     }
 
+    /// Publishes a read-only rendering boundary for any number of views.
+    ///
+    /// Flushes late world-transform and derived current-pose edits once, then
+    /// prevents mutable scene access until the returned frame is dropped. The
+    /// frame borrows existing storage rather than cloning nodes, components or
+    /// the mutation journal.
+    /// Releasing it acknowledges its CPU mutation frontier, independently of
+    /// whether any view submitted GPU work.
+    ///
+    /// This does not run simulation or advance animation. Skeleton and Morph
+    /// preparation runs only when its inputs have changed since [`Self::update`]
+    /// or [`Self::prepare_render`]; already-prepared state is reused with O(1)
+    /// checks. A paused scene can render the same publication repeatedly without
+    /// advancing its state or recomputing its pose for each view.
+    #[inline]
+    pub fn publish_frame(&mut self) -> crate::SceneFrame<'_> {
+        self.flush_dirty_world_matrices();
+        if !self.skins.is_empty()
+            && (self.render_preparation.skeletons_dirty
+                || self.render_preparation.prepared_skeleton_inputs != self.skeleton_inputs())
+        {
+            self.update_skeletons();
+        }
+        if !self.morph_weights.is_empty()
+            && (self.render_preparation.morph_dirty
+                || self.render_preparation.prepared_morph_inputs != self.morph_inputs())
+        {
+            self.sync_morph_weights();
+        }
+        self.sync_shader_defines();
+        self.published_frame_sequence = self
+            .published_frame_sequence
+            .checked_add(1)
+            .expect("Scene frame publication sequence exhausted");
+        let publication = self.published_frame_sequence;
+        crate::SceneFrame::new(self, publication)
+    }
+
     /// Acknowledges the CPU-derived state captured through `cursor`.
     ///
     /// Returns `false` for a cursor from another scene or from the future.
@@ -728,6 +794,10 @@ impl Scene {
     #[inline]
     fn record_render_mutation(&mut self, node: NodeHandle, flags: SceneMutationFlags) {
         self.render_frontend_idle_acknowledgements = 0;
+        if flags.contains(SceneMutationFlags::TOPOLOGY) {
+            self.render_preparation.skeletons_dirty = true;
+            self.render_preparation.morph_dirty = true;
+        }
         if flags.intersects(SceneMutationFlags::TRANSFORM | SceneMutationFlags::TOPOLOGY) {
             self.transform_update_state
                 .mark_dirty_root(self.nodes.inner(), node);
@@ -1089,6 +1159,7 @@ impl Scene {
 
     /// Sets the mesh component for a node.
     pub fn set_mesh(&mut self, handle: NodeHandle, mesh: Mesh) {
+        self.render_preparation.morph_dirty = true;
         self.meshes.inner_mut_for(self.id).insert(handle, mesh);
         self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
     }
@@ -1106,6 +1177,7 @@ impl Scene {
         if !self.meshes.contains_key(handle) {
             return None;
         }
+        self.render_preparation.morph_dirty = true;
         self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
         self.meshes.inner_mut_for(self.id).get_mut(handle)
     }
@@ -1487,8 +1559,15 @@ impl Scene {
         }
     }
 
-    /// Sets the Camera component for a node
-    pub fn set_camera(&mut self, handle: NodeHandle, camera: Camera) {
+    /// Sets the Camera component and initializes its cached pose from the node.
+    ///
+    /// A clean node will not be visited by the next incremental transform
+    /// flush, so inserting or replacing its camera must refresh the cache now.
+    /// Pending node edits still flow through the normal dirty-subtree flush.
+    pub fn set_camera(&mut self, handle: NodeHandle, mut camera: Camera) {
+        if let Some(node) = self.nodes.get(handle) {
+            camera.update_view_projection(&node.transform.world_matrix);
+        }
         self.cameras.insert(handle, camera);
     }
 
@@ -1552,6 +1631,7 @@ impl Scene {
         bind_mode: BindMode,
     ) {
         if let Some(node) = self.nodes.get(handle) {
+            self.render_preparation.skeletons_dirty = true;
             let bind_matrix_inv = node.transform.world_matrix.inverse();
             self.skins.inner_mut_for(self.id).insert(
                 handle,
@@ -1572,6 +1652,7 @@ impl Scene {
 
     /// Sets morph weights
     pub fn set_morph_weights(&mut self, handle: NodeHandle, weights: Vec<f32>) {
+        self.render_preparation.morph_dirty = true;
         self.morph_weights
             .inner_mut_for(self.id)
             .insert(handle, weights);
@@ -1588,6 +1669,7 @@ impl Scene {
         if !self.morph_weights.contains_key(handle) {
             return None;
         }
+        self.render_preparation.morph_dirty = true;
         self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
         self.morph_weights
             .inner_mut_for(self.id)
@@ -1601,6 +1683,7 @@ impl Scene {
         handle: NodeHandle,
         data: &myth_animation::values::MorphWeightData,
     ) {
+        self.render_preparation.morph_dirty = true;
         self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
         let weights = self
             .morph_weights
@@ -1804,6 +1887,8 @@ impl Scene {
             }
         }
         if untracked_hierarchy {
+            self.render_preparation.skeletons_dirty = true;
+            self.render_preparation.morph_dirty = true;
             self.mutation_journal
                 .force_full_rebuild(SceneFullRebuildReasons::UNTRACKED_HIERARCHY);
             self.transform_update_state.full_traversal_required = true;
@@ -1834,6 +1919,8 @@ impl Scene {
             stats.merge(update);
             stats.full_traversal = true;
             if stats.untracked_hierarchy_mutations != 0 {
+                self.render_preparation.skeletons_dirty = true;
+                self.render_preparation.morph_dirty = true;
                 self.mutation_journal
                     .force_full_rebuild(SceneFullRebuildReasons::UNTRACKED_HIERARCHY);
             }
@@ -1844,6 +1931,7 @@ impl Scene {
             self.transform_update_state.settle_roots.clear();
             self.transform_update_state.settle_full_traversal = stats.changed_world_matrices != 0;
             stats.retained_bytes = self.transform_update_state.estimated_retained_bytes();
+            self.render_preparation.skeletons_dirty |= stats.changed_world_matrices != 0;
             return stats;
         }
 
@@ -1886,6 +1974,7 @@ impl Scene {
         }
 
         stats.retained_bytes = self.transform_update_state.estimated_retained_bytes();
+        self.render_preparation.skeletons_dirty |= stats.changed_world_matrices != 0;
         stats
     }
 
@@ -1920,6 +2009,7 @@ impl Scene {
     }
 
     pub fn add_skeleton(&mut self, skeleton: Skeleton) -> SkeletonKey {
+        self.render_preparation.skeletons_dirty = true;
         self.skeleton_pool.inner_mut_for(self.id).insert(skeleton)
     }
 
@@ -2003,7 +2093,8 @@ impl Scene {
     /// Application persistence adapters can upcast an instance to [`Any`] and
     /// read its typed state. No executable callback is serialized automatically.
     pub fn logic_instances(&self) -> impl ExactSizeIterator<Item = &dyn SceneLogic> {
-        self.behavior_instances().map(crate::BehaviorInstance::logic)
+        self.behavior_instances()
+            .map(crate::BehaviorInstance::logic)
     }
 
     /// Whether this scene owns runtime logic callbacks. Persistence adapters
@@ -2030,7 +2121,12 @@ impl Scene {
         self.update_matrix_world();
         // 1. Execute native behaviors before animation in authored order.
         let mut behaviors = self.begin_behavior_tick();
-        self.run_behavior_phase(&mut behaviors, crate::BehaviorPhase::BeforeAnimation, input, dt);
+        self.run_behavior_phase(
+            &mut behaviors,
+            crate::BehaviorPhase::BeforeAnimation,
+            input,
+            dt,
+        );
 
         // 2. Animation system update (modifies node Transform)
         {
@@ -2042,7 +2138,12 @@ impl Scene {
         }
 
         // 3. Late behaviors observe animated poses and can apply final adjustments.
-        self.run_behavior_phase(&mut behaviors, crate::BehaviorPhase::AfterAnimation, input, dt);
+        self.run_behavior_phase(
+            &mut behaviors,
+            crate::BehaviorPhase::AfterAnimation,
+            input,
+            dt,
+        );
         self.finish_behavior_tick(behaviors, input);
 
         // 4. Refresh derived state consumed by rendering.
@@ -2065,6 +2166,23 @@ impl Scene {
         self.update_skeletons();
         self.sync_morph_weights();
         self.sync_shader_defines();
+    }
+
+    fn skeleton_inputs(&self) -> [SceneStorageStamp; 3] {
+        [
+            self.nodes.external_mutation_generation(),
+            self.skins.external_mutation_generation(),
+            self.skeleton_pool.external_mutation_generation(),
+        ]
+    }
+
+    fn morph_inputs(&self) -> [SceneStorageStamp; 4] {
+        [
+            self.nodes.external_mutation_generation(),
+            self.meshes.external_mutation_generation(),
+            self.morph_weights.external_mutation_generation(),
+            self.split_primitive_tags.external_mutation_generation(),
+        ]
     }
 
     pub fn update_skeletons(&mut self) {
@@ -2092,6 +2210,12 @@ impl Scene {
                     skeleton.compute_local_bounds(&self.nodes);
                 }
             }
+        }
+        self.render_preparation.skeletons_dirty = false;
+        self.render_preparation.prepared_skeleton_inputs = self.skeleton_inputs();
+        #[cfg(test)]
+        {
+            self.render_preparation.skeleton_passes += 1;
         }
     }
 
@@ -2122,6 +2246,12 @@ impl Scene {
                     }
                 }
             }
+        }
+        self.render_preparation.morph_dirty = false;
+        self.render_preparation.prepared_morph_inputs = self.morph_inputs();
+        #[cfg(test)]
+        {
+            self.render_preparation.morph_passes += 1;
         }
     }
 
@@ -2378,6 +2508,7 @@ impl AnimationTarget for Scene {
     }
 
     fn morph_weights_mut(&mut self, handle: NodeHandle) -> &mut Vec<f32> {
+        self.render_preparation.morph_dirty = true;
         self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
         self.morph_weights
             .inner_mut_for(self.id)
@@ -2392,6 +2523,290 @@ mod tests {
     use super::*;
     use myth_resources::{GeometryHandle, MaterialHandle};
     use slotmap::KeyData;
+
+    fn prepared_pose_scene() -> (Scene, NodeHandle, NodeHandle, SkeletonKey) {
+        let mut scene = Scene::new();
+        let geometry = GeometryHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001));
+        let material = MaterialHandle::from(KeyData::from_ffi(0x0000_0001_0000_0002));
+        let mut mesh = Mesh::new(geometry, material);
+        mesh.init_morph_targets(2, 1);
+        let mesh_node = scene.add_mesh(mesh);
+        let bone = scene.add_node(Node::new());
+        let skeleton = scene.add_skeleton(Skeleton::new(
+            "publication pose",
+            vec![bone],
+            vec![Affine3A::IDENTITY],
+            0,
+        ));
+        scene.bind_skeleton(mesh_node, skeleton, BindMode::Attached);
+        scene.set_morph_weights(mesh_node, vec![0.25, 0.75]);
+        scene.prepare_render();
+        (scene, mesh_node, bone, skeleton)
+    }
+
+    #[test]
+    fn publication_reuses_prepared_pose_for_all_views_without_another_pass() {
+        let (mut scene, _, _, skeleton) = prepared_pose_scene();
+        let joint_version = scene.skeleton_pool[skeleton].joint_matrices.version();
+        let skeleton_passes = scene.render_preparation.skeleton_passes;
+        let morph_passes = scene.render_preparation.morph_passes;
+
+        for _ in 0..120 {
+            let frame = scene.publish_frame();
+            let first_view = frame.scene();
+            let second_view = frame.scene();
+            assert!(std::ptr::eq(first_view, second_view));
+            assert_eq!(
+                first_view.render_preparation.skeleton_passes,
+                skeleton_passes
+            );
+            assert_eq!(second_view.render_preparation.morph_passes, morph_passes);
+            assert_eq!(
+                second_view.skeleton_pool[skeleton].joint_matrices.version(),
+                joint_version
+            );
+        }
+    }
+
+    #[test]
+    fn publication_refreshes_late_bones_even_after_an_earlier_transform_flush() {
+        let (mut scene, _, bone, skeleton) = prepared_pose_scene();
+        scene.update(&Input::default(), 0.0);
+        let prepared_passes = scene.render_preparation.skeleton_passes;
+        let morph_passes = scene.render_preparation.morph_passes;
+
+        for (index, x) in [3.0, 6.0].into_iter().enumerate() {
+            scene.edit_node(bone).set_position(x, 0.0, 0.0);
+            if index == 1 {
+                // Engine camera queries can already have flushed the hierarchy.
+                // The subsequent clean flush must not lose pending joint work.
+                assert_eq!(scene.flush_dirty_world_matrices().changed_world_matrices, 1);
+                assert_eq!(scene.flush_dirty_world_matrices().changed_world_matrices, 0);
+            }
+            let frame = scene.publish_frame();
+            let published = frame.scene();
+            assert_eq!(
+                published.skeleton_pool[skeleton].joint_matrices.read()[0]
+                    .w_axis
+                    .truncate(),
+                Vec3::new(x, 0.0, 0.0)
+            );
+            assert_eq!(
+                published.render_preparation.skeleton_passes,
+                prepared_passes + index as u64 + 1
+            );
+            assert_eq!(published.render_preparation.morph_passes, morph_passes);
+            let version = published.skeleton_pool[skeleton].joint_matrices.version();
+            assert_eq!(
+                frame.scene().skeleton_pool[skeleton]
+                    .joint_matrices
+                    .version(),
+                version
+            );
+        }
+    }
+
+    #[test]
+    fn publication_refreshes_raw_skin_and_skeleton_edits_on_clean_nodes() {
+        let (mut scene, mesh, _, skeleton) = prepared_pose_scene();
+        let binding = scene.skins.get_mut(mesh).unwrap();
+        binding.bind_mode = BindMode::Detached;
+        binding.bind_matrix_inv = Affine3A::from_translation(Vec3::X * 2.0);
+        {
+            let frame = scene.publish_frame();
+            assert_eq!(
+                frame.scene().skeleton_pool[skeleton].joint_matrices.read()[0]
+                    .w_axis
+                    .truncate(),
+                Vec3::X * 2.0
+            );
+        }
+        scene
+            .skeleton_pool
+            .get_mut(skeleton)
+            .unwrap()
+            .inverse_bind_matrices[0] = Affine3A::from_translation(Vec3::X * 4.0);
+        let frame = scene.publish_frame();
+        assert_eq!(
+            frame.scene().skeleton_pool[skeleton].joint_matrices.read()[0]
+                .w_axis
+                .truncate(),
+            Vec3::X * 6.0
+        );
+    }
+
+    #[test]
+    fn publication_refreshes_late_morph_components_and_replaced_meshes() {
+        let (mut scene, mesh, _, _) = prepared_pose_scene();
+        scene.update(&Input::default(), 0.0);
+        let skeleton_passes = scene.render_preparation.skeleton_passes;
+        let morph_passes = scene.render_preparation.morph_passes;
+        scene
+            .morph_weights_mut(mesh)
+            .unwrap()
+            .copy_from_slice(&[0.8, 0.2]);
+        {
+            let frame = scene.publish_frame();
+            assert_eq!(
+                frame.scene().mesh(mesh).unwrap().morph_target_influences(),
+                &[0.8, 0.2]
+            );
+            assert_eq!(
+                frame.scene().render_preparation.morph_passes,
+                morph_passes + 1
+            );
+            assert_eq!(
+                frame.scene().render_preparation.skeleton_passes,
+                skeleton_passes
+            );
+        }
+
+        // The low-level public storage boundary is detected independently of
+        // tracked mutation APIs and the render journal acknowledgement.
+        scene
+            .morph_weights
+            .get_mut(mesh)
+            .unwrap()
+            .copy_from_slice(&[0.6, 0.4]);
+        {
+            let frame = scene.publish_frame();
+            assert_eq!(
+                frame.scene().mesh(mesh).unwrap().morph_target_influences(),
+                &[0.6, 0.4]
+            );
+        }
+        AnimationTarget::morph_weights_mut(&mut scene, mesh).copy_from_slice(&[0.4, 0.6]);
+        {
+            let frame = scene.publish_frame();
+            assert_eq!(
+                frame.scene().mesh(mesh).unwrap().morph_target_influences(),
+                &[0.4, 0.6]
+            );
+        }
+
+        let geometry = GeometryHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001));
+        let material = MaterialHandle::from(KeyData::from_ffi(0x0000_0001_0000_0002));
+        let mut replacement = Mesh::new(geometry, material);
+        replacement.init_morph_targets(2, 1);
+        scene.set_mesh(mesh, replacement);
+        let frame = scene.publish_frame();
+        assert_eq!(
+            frame.scene().mesh(mesh).unwrap().morph_target_influences(),
+            &[0.4, 0.6]
+        );
+    }
+
+    #[test]
+    fn publication_refreshes_split_morph_targets_after_identity_reparenting() {
+        let (mut scene, mesh, _, _) = prepared_pose_scene();
+        scene.morph_weights.remove(mesh);
+        let first_parent = scene.add_node(Node::new());
+        let second_parent = scene.add_node(Node::new());
+        scene.set_morph_weights(first_parent, vec![0.1, 0.9]);
+        scene.set_morph_weights(second_parent, vec![0.9, 0.1]);
+        scene.split_primitive_tags.insert(mesh, SplitPrimitiveTag);
+        scene.attach(mesh, first_parent);
+        scene.prepare_render();
+        assert_eq!(
+            scene.mesh(mesh).unwrap().morph_target_influences(),
+            &[0.1, 0.9]
+        );
+
+        scene.attach(mesh, second_parent);
+        assert_eq!(scene.flush_dirty_world_matrices().changed_world_matrices, 0);
+        let frame = scene.publish_frame();
+        assert_eq!(
+            frame.scene().mesh(mesh).unwrap().morph_target_influences(),
+            &[0.9, 0.1]
+        );
+    }
+
+    #[test]
+    fn publication_refreshes_late_environment_defines() {
+        let mut scene = Scene::new();
+        scene.prepare_render();
+        let texture = myth_resources::TextureHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001));
+        scene.environment.set_env_map(Some(texture));
+        {
+            let frame = scene.publish_frame();
+            assert!(frame.scene().shader_defines().contains("HAS_ENV_MAP"));
+        }
+        scene
+            .environment
+            .set_env_map(None::<myth_resources::TextureHandle>);
+        let frame = scene.publish_frame();
+        assert!(!frame.scene().shader_defines().contains("HAS_ENV_MAP"));
+    }
+
+    #[test]
+    fn inserting_camera_on_clean_node_initializes_its_published_pose() {
+        let mut scene = Scene::new();
+        let parent = scene.add_node(Node::new());
+        let child = scene.add_to_parent(Node::new(), parent);
+        scene.edit_node(parent).set_position(3.0, 0.0, -4.0);
+        scene.edit_node(child).set_position(0.0, 2.0, 0.0);
+        scene.prepare_render();
+        let expected_world = scene.world_transform(child).unwrap();
+
+        scene.set_camera(child, Camera::new_perspective(45.0, 1.5, 0.1));
+        assert_eq!(
+            scene.camera(child).unwrap().sample().world_matrix(),
+            expected_world
+        );
+        // Consume the earlier preparation's diagnostics, then verify that
+        // publication need not visit an otherwise clean transform hierarchy.
+        scene.flush_dirty_world_matrices();
+        let frame = scene.publish_frame();
+        assert_eq!(frame.scene().last_transform_update_stats().visited_nodes, 0);
+        assert_eq!(
+            frame.scene().camera(child).unwrap().sample().world_matrix(),
+            expected_world
+        );
+        drop(frame);
+
+        // The insertion does not suppress pending transform updates either.
+        scene.edit_node(child).set_position(0.0, 5.0, 0.0);
+        scene.set_camera(child, Camera::new_perspective(50.0, 1.0, 0.1));
+        let frame = scene.publish_frame();
+        assert_eq!(
+            Vec3::from(
+                frame
+                    .scene()
+                    .camera(child)
+                    .unwrap()
+                    .sample()
+                    .world_matrix()
+                    .translation
+            ),
+            Vec3::new(3.0, 5.0, -4.0)
+        );
+    }
+
+    #[test]
+    fn replacing_camera_on_clean_node_rebinds_the_new_camera_pose() {
+        let mut scene = Scene::new();
+        let node = scene.add_node(Node::new());
+        scene.edit_node(node).set_position(5.0, 3.0, -2.0);
+        scene.set_camera(node, Camera::new_perspective(45.0, 1.5, 0.1));
+        scene.prepare_render();
+        let expected_world = scene.world_transform(node).unwrap();
+        let previous_source = scene.camera(node).unwrap().sample().source_id;
+
+        let mut replacement = Camera::new_orthographic(2.0, 1.0, 0.1, 100.0);
+        replacement.update_view_projection(&Affine3A::from_translation(Vec3::splat(20.0)));
+        scene.set_camera(node, replacement);
+        scene.flush_dirty_world_matrices();
+        let frame = scene.publish_frame();
+        let sample = frame.scene().camera(node).unwrap().sample();
+        assert_ne!(sample.source_id, previous_source);
+        assert_eq!(sample.projection_type, crate::ProjectionType::Orthographic);
+        assert_eq!(sample.world_matrix(), expected_world);
+        assert_eq!(
+            sample.view_matrix(),
+            glam::Mat4::from(expected_world).inverse()
+        );
+        assert_eq!(frame.scene().last_transform_update_stats().visited_nodes, 0);
+    }
 
     #[test]
     fn prepare_render_refreshes_world_transforms_without_executing_logic() {

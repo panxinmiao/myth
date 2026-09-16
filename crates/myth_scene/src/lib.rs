@@ -18,6 +18,7 @@ pub mod mutation;
 pub mod node;
 pub mod node_editor;
 pub mod scene;
+pub mod scene_frame;
 pub mod scene_hit;
 pub mod skeleton;
 pub mod transform_system;
@@ -70,7 +71,10 @@ pub use behavior::{
     BehaviorContext, BehaviorDiagnostic, BehaviorError, BehaviorId, BehaviorInstance,
     BehaviorMetadata, BehaviorOwner, BehaviorPhase, BehaviorResult, BehaviorStage,
 };
-pub use camera::{Camera, Frustum, ProjectionType, RenderCamera};
+pub use camera::{
+    Camera, CameraProjectionFit, CameraSample, CameraViewSettings, CameraViewState, Frustum,
+    ProjectionType, RenderCamera,
+};
 #[cfg(feature = "debug_view")]
 pub use camera::{DebugViewMode, DebugViewSettings};
 pub use day_night::DayNightCycle;
@@ -95,6 +99,7 @@ pub use mutation::{
 pub use node::Node;
 pub use node_editor::NodeEditor;
 pub use scene::{CallbackLogic, NodeBuilder, Scene, SceneLogic, SplitPrimitiveTag};
+pub use scene_frame::{SceneFrame, SceneFrameId};
 pub use scene_hit::{
     SceneHit, SceneHitDomain, SceneHitQuality, SceneHitSource, SceneRaycastLimitations,
     SceneRaycastOptions, SceneRaycastOutcome,

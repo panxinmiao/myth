@@ -1,13 +1,15 @@
 //! Retained GPU rendering for the camera monitor. The scene is evaluated once
-//! by the editor; this observer renders it before the main view settles history.
+//! by the editor; each camera consumes the same read-only scene publication.
 
-use myth::prelude::{Camera, NodeHandle};
+use myth::prelude::{AssetServer, NodeHandle};
+use myth::renderer::ViewInstance;
 use myth::renderer::graph::core::RdgAttemptOutcome;
 use myth::renderer::renderer::FrameTime;
+use myth::scene::{CameraProjectionFit, SceneFrame};
 use myth_preview::PreviewRenderExtension;
-use myth_scene_io::{CameraDocument, LoadedScene};
+use myth_scene_io::{CameraDocument, SceneBindings};
 
-use super::camera::{CameraView, valid_camera_world};
+use super::camera::CameraView;
 
 #[derive(PartialEq)]
 struct CameraKey {
@@ -20,18 +22,21 @@ struct CameraKey {
 #[derive(Default)]
 pub struct CameraMonitorRenderer {
     renderer: Option<myth::Renderer>,
-    camera: Option<(CameraKey, Camera)>,
+    camera: Option<CameraKey>,
+    view: ViewInstance,
     extension: crate::demo_support::PreviewAdapter,
     generation: u64,
 }
 
 impl CameraMonitorRenderer {
-    /// The caller must prepare the scene's transforms/skins once, then render
-    /// this view BEFORE the main renderer consumes the scene mutation history.
+    /// Scene simulation and pose evaluation belong to the caller. This view
+    /// has independent history and may render in any order with other views.
     pub fn render(
         &mut self,
         main: &myth::Renderer,
-        loaded: &mut LoadedScene,
+        frame: &SceneFrame<'_>,
+        bindings: &SceneBindings,
+        assets: &AssetServer,
         target: &CameraView,
         size: [u32; 2],
         time: FrameTime,
@@ -39,28 +44,28 @@ impl CameraMonitorRenderer {
         if size.contains(&0) || size.iter().any(|&side| side > 960) {
             return Err("Camera monitor output must be within 1–960 pixels per side.".into());
         }
+        let scene = frame.scene();
         let handle = match target {
-            CameraView::ActiveScene => loaded.scene.active_camera,
-            CameraView::Camera(id) => loaded.node(id),
+            CameraView::ActiveScene => scene.active_camera,
+            CameraView::Camera(id) => bindings.nodes.get(id).copied(),
             CameraView::Editor => None,
         }
         .ok_or("The requested scene camera is unavailable.")?;
-        let id = loaded
-            .bindings
+        let id = bindings
             .nodes
             .iter()
             .find_map(|(id, &node)| (node == handle).then(|| id.clone()))
             .ok_or("The requested camera has no scene binding.")?;
-        let source = loaded
-            .scene
+        let source = scene
             .cameras
             .get(handle)
             .ok_or("The selected node is no longer a camera.")?;
-        let world = valid_camera_world(loaded, handle)
+        let world = scene
+            .world_transform(handle)
             .ok_or("The scene camera has an invalid lens or transform.")?;
         let settings = CameraDocument::from_runtime(source).map_err(|error| error.to_string())?;
         let key = CameraKey {
-            scene: loaded.scene.id(),
+            scene: scene.id(),
             node: handle,
             settings,
             size,
@@ -68,7 +73,7 @@ impl CameraMonitorRenderer {
         if self
             .camera
             .as_ref()
-            .is_none_or(|(previous, _)| previous.scene != key.scene)
+            .is_none_or(|previous| previous.scene != key.scene)
         {
             // Release caches that belonged to a departed scene, keeping memory
             // bounded while switching projects or temporary pose scenes.
@@ -91,44 +96,26 @@ impl CameraMonitorRenderer {
             self.generation = self.generation.wrapping_add(1);
         }
         renderer.update_settings(main.settings().clone());
-        if self
-            .camera
-            .as_ref()
-            .is_none_or(|(previous, _)| previous != &key)
-        {
-            let mut camera = source.clone();
-            camera.set_viewport_size(size[0] as f32, size[1] as f32);
-            camera.set_aspect(source.aspect());
-            camera.mark_camera_cut();
-            self.camera = Some((key, camera));
+        if self.camera.as_ref().is_none_or(|previous| previous != &key) {
+            self.view.invalidate();
+            self.camera = Some(key);
         }
-        let camera = &mut self.camera.as_mut().expect("prepared monitor camera").1;
-        camera.step_frame();
-        camera.update_view_projection(&world);
-        // Morph previous weights currently belong to the primary scene
-        // submission. An offscreen-only mesh may have a stale velocity baseline;
-        // reject temporal history here rather than settling shared scene state.
-        if loaded
-            .scene
-            .meshes
-            .iter()
-            .any(|(_, mesh)| !mesh.morph_target_influences().is_empty())
-        {
-            camera.mark_camera_cut();
-        }
-        let snapshot = camera.extract_render_camera();
+        self.view.show_helpers = false;
+        self.view.camera_settings.projection_fit = CameraProjectionFit::PreserveAspect;
+        let sample = source
+            .sample_for_world(&world)
+            .ok_or("The scene camera has an invalid transform.")?;
         self.extension
-            .prepare(renderer, &loaded.scene, &loaded.assets)
+            .prepare(renderer, scene, assets)
             .map_err(|error| error.to_string())?;
         let composer = renderer
-            .begin_frame(&mut loaded.scene, snapshot, &loaded.assets, time)
+            .begin_view(frame, &mut self.view, &sample, assets, time)
             .ok_or("Unable to render the camera monitor.")?;
         self.extension.inject(composer).render();
         if renderer
             .latest_rdg_diagnostics()
             .is_none_or(|frame| frame.outcome() != RdgAttemptOutcome::Submitted)
         {
-            camera.mark_camera_cut();
             return Err("The camera monitor frame could not be submitted.".into());
         }
         Ok(id)
@@ -143,8 +130,6 @@ impl CameraMonitorRenderer {
     }
 
     pub fn invalidate_history(&mut self) {
-        if let Some((_, camera)) = &mut self.camera {
-            camera.mark_camera_cut();
-        }
+        self.view.invalidate();
     }
 }
