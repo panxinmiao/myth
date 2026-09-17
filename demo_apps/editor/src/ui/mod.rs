@@ -223,7 +223,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 .show(ui, |ui| {
                     ui.scope(|ui| {
                         match state.inspector {
-                            InspectorTab::Asset => asset_workspace::inspector(ui, state, editable, &mut actions),
+                            InspectorTab::Asset => asset_workspace::inspector(ui, state, &input, editable, &mut actions),
                             InspectorTab::Environment | InspectorTab::Rendering => {
                                 if state.inspector == InspectorTab::Rendering {
                                     ui.add_enabled_ui(!input.busy, |ui| {

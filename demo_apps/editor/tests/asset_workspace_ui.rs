@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
-use myth_editor::assets::workspace::{self, AssetSelection, WorkspaceState};
+use myth_editor::assets::workspace::{self, AssetSelection, BuiltinPage, WorkspaceState};
 use myth_editor::previs::proxies::{ProxyCategory, ProxyKind};
 use myth_editor::project::assets::{ProjectAsset, ProjectAssetKind, ProjectIndex};
 use myth_editor::project::config::RecentProject;
@@ -329,6 +329,88 @@ fn builtin_search_and_category_select_only_a_recipe_without_creating_scene_conte
         harness.state.selected,
         Some(AssetSelection::Builtin(ProxyKind::Doorway)),
         "filtering must not silently replace the Inspector selection"
+    );
+}
+
+#[test]
+fn character_and_motion_browsers_stay_bounded_without_loading_motion_thumbnails() {
+    for width in [320.0, 480.0, 1440.0] {
+        for page in [BuiltinPage::Characters, BuiltinPage::Motions] {
+            for tiles in [false, true] {
+                let mut harness = Harness::new(width, View::Builtin);
+                harness.state.builtin_page = page;
+                harness.state.tiles = tiles;
+                harness.warm();
+                harness.assert_stable();
+                harness.resize_width(-40.0);
+                harness.assert_stable();
+                if page == BuiltinPage::Motions {
+                    assert!(
+                        harness.state.visible_assets.is_empty(),
+                        "scrolling motions must not instantiate characters for thumbnails"
+                    );
+                } else {
+                    assert!(
+                        harness
+                            .state
+                            .visible_assets
+                            .iter()
+                            .all(|selection| { matches!(selection, AssetSelection::Character(_)) })
+                    );
+                }
+                harness.state.search = "no-such-built-in-asset".into();
+                harness.warm();
+                harness.assert_stable();
+            }
+        }
+    }
+}
+
+#[test]
+fn catalog_selection_preserves_identity_filters_variants_and_requests_only_audition() {
+    use myth_editor::assets::characters;
+    let catalog = characters::catalog();
+    let character = catalog.characters.first().expect("character catalog");
+    let motion = catalog
+        .motions
+        .iter()
+        .find(|motion| !motion.root_motion && motion.duration_seconds > 1.0)
+        .expect("in-place motion");
+    let mut harness = Harness::new(700.0, View::Builtin);
+    harness.state.builtin_page = BuiltinPage::Characters;
+    harness.state.search.clone_from(&character.id);
+    harness.warm();
+    assert_eq!(
+        harness.state.visible_assets,
+        [AssetSelection::Character(character.id.clone())]
+    );
+    let label = myth_editor::ui::display_name::compact_name(&character.name, 22);
+    assert_eq!(harness.click(&label), (true, None));
+    assert_eq!(
+        harness.state.selected,
+        Some(AssetSelection::Character(character.id.clone()))
+    );
+
+    harness.state.builtin_page = BuiltinPage::Motions;
+    harness.state.search.clone_from(&motion.id);
+    harness.state.motion_category = Some(motion.category.clone());
+    harness.state.preview.playing = false;
+    harness.warm();
+    let label = myth_editor::ui::display_name::compact_name(&motion.name, 22);
+    assert_eq!(harness.click(&label), (true, None));
+    assert_eq!(
+        harness.state.selected,
+        Some(AssetSelection::Motion(motion.id.clone()))
+    );
+    assert!(harness.state.preview.playing && harness.state.preview.restart);
+    assert!(harness.state.visible_assets.is_empty());
+    harness.state.motion_root_motion = Some(true);
+    harness.warm();
+    assert!(harness.has_text("No matching assets."));
+    assert_eq!(
+        harness.state.selected,
+        Some(AssetSelection::Motion(motion.id.clone())),
+        "filter changes must not replace the audition or scene selection"
     );
 }
 

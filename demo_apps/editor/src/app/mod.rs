@@ -6,6 +6,7 @@ mod asset_library;
 mod asset_preview;
 mod background;
 mod camera_monitor;
+mod characters;
 mod editing;
 mod files;
 mod lifecycle;

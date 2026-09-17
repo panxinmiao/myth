@@ -24,6 +24,8 @@ use crate::assets::library::{self, LibraryKind};
 use crate::assets::workspace::{AssetSelection, WorkspaceState};
 use crate::scene::{session::EditorSession, workflow};
 
+mod motion;
+
 const IMAGE_SIDE: u32 = 320;
 const RESIDENT_SCENES: usize = 2;
 const THUMBNAILS: usize = 64;
@@ -80,6 +82,7 @@ struct PreparedPreview {
     fixed_bounds: Option<BoundingBox>,
     flat: bool,
     studio: bool,
+    motion: Option<motion::MotionPlayback>,
 }
 
 impl PreparedPreview {
@@ -94,11 +97,14 @@ impl PreparedPreview {
             fixed_bounds,
             flat,
             studio,
+            motion: None,
         }
     }
 
     fn into_scene(self) -> PreviewScene {
-        PreviewScene::new(self.loaded, self.fixed_bounds, self.flat, self.studio)
+        let mut scene = PreviewScene::new(self.loaded, self.fixed_bounds, self.flat, self.studio);
+        scene.motion = self.motion;
+        scene
     }
 }
 
@@ -144,6 +150,7 @@ struct PreviewScene {
     used: u64,
     frames: u32,
     started: Option<Instant>,
+    motion: Option<motion::MotionPlayback>,
 }
 
 #[derive(Clone, Copy)]
@@ -240,6 +247,12 @@ impl AssetPreviewWorkspace {
         let reset = std::mem::take(&mut state.preview.reset);
         let selected = requested.then(|| state.selected.clone()).flatten();
         let selected_key = selected.as_ref().map(AssetSelection::key);
+        for (key, scene) in &mut self.scenes {
+            if selected_key.as_ref() != Some(key)
+                && let Some(motion) = &mut scene.motion {
+                motion.suspend();
+            }
+        }
         if reset
             && let Some(key) = selected_key.as_ref()
             && self.failures.remove(key).is_some()
@@ -292,6 +305,9 @@ impl AssetPreviewWorkspace {
                 state.preview.status = Some(error.clone());
             } else if let Some(scene) = self.scenes.get_mut(key) {
                 scene.used = self.clock;
+                if let Some(motion) = &mut scene.motion {
+                    motion.advance(&mut scene.loaded, &mut state.preview);
+                }
                 scene.orbit.apply(delta, zoom, reset);
                 if reset || delta != egui::Vec2::ZERO || zoom != 0.0 {
                     scene.view.invalidate();
@@ -472,6 +488,7 @@ impl PreviewScene {
             used: 0,
             frames: 0,
             started: None,
+            motion: None,
         }
     }
 
@@ -644,6 +661,8 @@ fn scene_bounds(loaded: &LoadedScene) -> BoundingBox {
 
 async fn load(selection: AssetSelection, root: Option<PathBuf>) -> LoadResult {
     match selection {
+        AssetSelection::Character(id) => motion::load_character(&id, None).await,
+        AssetSelection::Motion(id) => motion::load_character("mannequin_f", Some(&id)).await,
         AssetSelection::Builtin(kind) => {
             let (document, _) =
                 crate::previs::proxies::add_proxy(&SceneDocument::new(), kind, [0.0; 3])
@@ -1256,7 +1275,7 @@ mod tests {
         );
     }
 
-    fn capture_workspace_ui(
+    pub(super) fn capture_workspace_ui(
         main: &mut myth::Renderer,
         workspace: &mut AssetPreviewWorkspace,
         assets: WorkspaceState,

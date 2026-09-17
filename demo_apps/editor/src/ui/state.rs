@@ -190,6 +190,7 @@ pub enum UiAction {
     Previs(crate::previs::panel::PrevisAction),
     Content(crate::assets::browser::Command),
     AssetLibrary(crate::assets::library::panel::LibraryCommand),
+    Character(crate::assets::characters::CharacterCommand),
     ProjectManager(crate::project::manager::ManagerCommand),
     ImportGaussian(crate::assets::gaussian::import::GaussianImportFormat),
     AddOrbit(String),

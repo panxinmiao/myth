@@ -29,6 +29,16 @@ function isGalleryLink(url: string) {
 function sidebarEn() {
   return [
     {
+      text: 'Editor (中文指南)',
+      collapsed: true,
+      items: [
+        { text: '项目管理', link: '/editor-projects' },
+        { text: '项目素材库', link: '/editor-asset-library' },
+        { text: '角色与动作素材库', link: '/editor-character-library' },
+        { text: '场景创作助手', link: '/editor-agent' },
+      ]
+    },
+    {
       text: 'Guide',
       collapsed: false,
       items: [
@@ -75,6 +85,16 @@ function sidebarEn() {
 
 function sidebarZh() {
   return [
+    {
+      text: '编辑器',
+      collapsed: true,
+      items: [
+        { text: '项目管理', link: '/editor-projects' },
+        { text: '项目素材库', link: '/editor-asset-library' },
+        { text: '角色与动作素材库', link: '/editor-character-library' },
+        { text: '场景创作助手', link: '/editor-agent' },
+      ]
+    },
     {
       text: '基础指南',
       collapsed: false,

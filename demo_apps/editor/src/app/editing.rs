@@ -192,6 +192,10 @@ impl EditorApp {
             self.asset_library_action(command);
             return;
         }
+        if let UiAction::Character(command) = action {
+            self.character_action(command);
+            return;
+        }
         if let UiAction::InspectBehavior(id) = action {
             if !self.block_unapplied() {
                 self.ui_state.inspect_behavior(&id);
@@ -240,7 +244,7 @@ impl EditorApp {
         match action {
             UiAction::Previs(_) => unreachable!("handled shot command"),
             UiAction::Agent(_) => unreachable!("handled assistant command"),
-            UiAction::Content(_) | UiAction::AssetLibrary(_) | UiAction::InspectBehavior(_) => {
+            UiAction::Content(_) | UiAction::AssetLibrary(_) | UiAction::Character(_) | UiAction::InspectBehavior(_) => {
                 unreachable!("handled content command")
             }
             UiAction::ImportGaussian(format) => self.import_gaussian(None, format),

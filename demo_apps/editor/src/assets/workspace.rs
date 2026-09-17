@@ -14,6 +14,8 @@ use egui::{Color32, Sense, Ui};
 pub enum AssetSelection {
     Project { id: String, revision: String },
     Builtin(ProxyKind),
+    Character(String),
+    Motion(String),
     File(PathBuf),
 }
 
@@ -22,6 +24,8 @@ impl AssetSelection {
         match self {
             Self::Project { id, revision } => format!("project:{id}:{revision}"),
             Self::Builtin(kind) => format!("builtin:{}", kind.id()),
+            Self::Character(id) => format!("character:{id}"),
+            Self::Motion(id) => format!("motion:{id}"),
             Self::File(path) => format!("file:{}", path.display()),
         }
     }
@@ -29,6 +33,14 @@ impl AssetSelection {
 
 #[derive(Clone, Debug)]
 pub struct AssetDrag(pub AssetSelection);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuiltinPage {
+    #[default]
+    Greybox,
+    Characters,
+    Motions,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProjectPage {
@@ -47,6 +59,12 @@ pub struct WorkspaceState {
     pub search: String,
     pub folder: PathBuf,
     pub builtin_category: Option<ProxyCategory>,
+    pub builtin_page: BuiltinPage,
+    pub motion_category: Option<String>,
+    /// None shows both source variants. False is in-place, true is root motion.
+    pub motion_root_motion: Option<bool>,
+    /// Character chosen for the explicit "Create character with motion" action.
+    pub motion_character: Option<String>,
     pub thumbnails: BTreeMap<String, egui::TextureId>,
     pub visible_assets: Vec<AssetSelection>,
     pub preview: PreviewState,
@@ -64,6 +82,10 @@ impl Default for WorkspaceState {
             search: String::new(),
             folder: PathBuf::new(),
             builtin_category: None,
+            builtin_page: BuiltinPage::default(),
+            motion_category: None,
+            motion_root_motion: Some(false),
+            motion_character: None,
             thumbnails: BTreeMap::new(),
             visible_assets: Vec::new(),
             preview: PreviewState::default(),
@@ -74,7 +96,7 @@ impl Default for WorkspaceState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PreviewState {
     pub texture: Option<egui::TextureId>,
     pub key: Option<String>,
@@ -83,6 +105,30 @@ pub struct PreviewState {
     pub orbit_delta: egui::Vec2,
     pub zoom: f32,
     pub reset: bool,
+    pub playing: bool,
+    pub restart: bool,
+    pub motion_time: f32,
+    pub motion_duration: f32,
+    pub seek: Option<f32>,
+}
+
+impl Default for PreviewState {
+    fn default() -> Self {
+        Self {
+            texture: None,
+            key: None,
+            status: None,
+            requested: false,
+            orbit_delta: egui::Vec2::ZERO,
+            zoom: 0.0,
+            reset: false,
+            playing: true,
+            restart: false,
+            motion_time: 0.0,
+            motion_duration: 0.0,
+            seek: None,
+        }
+    }
 }
 
 pub fn asset_card(
@@ -202,10 +248,15 @@ fn paint_square_image(ui: &Ui, texture: egui::TextureId, available: egui::Rect) 
 }
 
 pub fn draw_builtin(ui: &mut Ui, state: &mut WorkspaceState) -> bool {
-    let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         ui.strong("Built-in assets");
-        ui.weak("Greybox parts · drag into the viewport to create an instance");
+        ui.selectable_value(&mut state.builtin_page, BuiltinPage::Greybox, "Greybox");
+        ui.selectable_value(
+            &mut state.builtin_page,
+            BuiltinPage::Characters,
+            "Characters",
+        );
+        ui.selectable_value(&mut state.builtin_page, BuiltinPage::Motions, "Motions");
         ui.selectable_value(&mut state.tiles, true, "Grid");
         ui.selectable_value(&mut state.tiles, false, "List");
     });
@@ -215,6 +266,23 @@ pub fn draw_builtin(ui: &mut Ui, state: &mut WorkspaceState) -> bool {
             .desired_width(f32::INFINITY),
     );
     ui.separator();
+    let changed = match state.builtin_page {
+        BuiltinPage::Greybox => draw_greybox(ui, state),
+        BuiltinPage::Characters => characters::draw_characters(ui, state),
+        BuiltinPage::Motions => characters::draw_motions(ui, state),
+    };
+    if changed && matches!(state.selected, Some(AssetSelection::Motion(_))) {
+        state.preview.playing = true;
+        state.preview.restart = true;
+    }
+    changed
+}
+
+mod characters;
+
+fn draw_greybox(ui: &mut Ui, state: &mut WorkspaceState) -> bool {
+    let mut changed = false;
+    ui.weak("Drag a greybox part into the viewport to create an instance.");
     if ui.available_width() >= 430.0 {
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(

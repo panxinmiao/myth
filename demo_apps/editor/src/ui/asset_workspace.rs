@@ -121,6 +121,7 @@ pub(super) fn builtin_library(ui: &mut egui::Ui, state: &mut UiState) {
 pub(super) fn inspector(
     ui: &mut egui::Ui,
     state: &mut UiState,
+    input: &UiInput<'_>,
     editable: bool,
     actions: &mut Vec<UiAction>,
 ) {
@@ -132,6 +133,9 @@ pub(super) fn inspector(
     if state.asset_workspace.preview.key != selection_key {
         state.asset_workspace.preview.texture = None;
         state.asset_workspace.preview.status = None;
+        state.asset_workspace.preview.motion_time = 0.0;
+        state.asset_workspace.preview.motion_duration = 0.0;
+        state.asset_workspace.preview.seek = None;
     }
     match state.asset_workspace.selected.clone() {
         Some(AssetSelection::Project { ref id, .. }) => {
@@ -171,6 +175,12 @@ pub(super) fn inspector(
                 ));
             }
             ui.weak("Creates editable objects. Each instance can be changed independently.");
+        }
+        Some(AssetSelection::Character(id)) => {
+            character_inspector(ui, state, &id, editable, actions);
+        }
+        Some(AssetSelection::Motion(id)) => {
+            motion_inspector(ui, state, input, &id, editable, actions);
         }
         Some(AssetSelection::File(path)) => {
             ui.heading(path.file_name().unwrap_or_default().to_string_lossy());
@@ -275,6 +285,225 @@ pub(super) fn drop_asset(
         AssetSelection::Builtin(kind) => Some(UiAction::Previs(
             crate::previs::panel::PrevisAction::AddProxy(*kind),
         )),
+        AssetSelection::Character(id) => Some(UiAction::Character(
+            crate::assets::characters::CharacterCommand::Add {
+                character_id: id.clone(),
+                motion_id: None,
+            },
+        )),
+        AssetSelection::Motion(id) => input.selection.map(|target| {
+            UiAction::Character(crate::assets::characters::CharacterCommand::ApplyMotion {
+                target: target.into(),
+                motion_id: id.clone(),
+            })
+        }),
         AssetSelection::File(_) => None,
     }
+}
+
+fn character_inspector(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    id: &str,
+    editable: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    use crate::assets::characters::{self, CharacterCommand};
+    let Some(character) = characters::character(id) else {
+        ui.weak("This character is no longer in the built-in catalog.");
+        return;
+    };
+    ui.heading(&character.name);
+    ui.weak("Built-in / Characters");
+    workspace::preview_widget(ui, &mut state.asset_workspace.preview);
+    ui.label(&character.description);
+    let [minimum, maximum] = character.bounds;
+    ui.label(format!(
+        "Size: {:.2} × {:.2} × {:.2} m (W × H × D)",
+        maximum[0] - minimum[0],
+        maximum[1] - minimum[1],
+        maximum[2] - minimum[2],
+    ));
+    ui.weak("+Y is up; the character faces +Z before rotation.");
+    ui.weak(character.tags.join(" · "));
+    if ui
+        .add_enabled(editable, egui::Button::new("Add character to scene"))
+        .clicked()
+    {
+        actions.push(UiAction::Character(CharacterCommand::Add {
+            character_id: character.id.clone(),
+            motion_id: None,
+        }));
+    }
+    if ui.button("Browse motions").clicked() {
+        state.asset_workspace.builtin_page = workspace::BuiltinPage::Motions;
+        state.asset_workspace.motion_character = Some(character.id.clone());
+        state.asset_workspace.search.clear();
+        state.dock = super::DockTab::Library;
+    }
+    ui.weak(
+        "Each character is an independent scene instance. Choose a motion to preview or apply it.",
+    );
+}
+
+fn motion_inspector(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    input: &UiInput<'_>,
+    id: &str,
+    editable: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    use crate::assets::characters::{self, CharacterCommand};
+    let Some(motion) = characters::motion(id) else {
+        ui.weak("This motion is no longer in the built-in catalog.");
+        return;
+    };
+    ui.heading(&motion.name);
+    ui.weak(format!("Built-in / Motions / {}", motion.category));
+    ui.weak("Preview: Mannequin F");
+    workspace::preview_widget(ui, &mut state.asset_workspace.preview);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(if state.asset_workspace.preview.playing {
+                "Pause preview"
+            } else {
+                "Play preview"
+            })
+            .clicked()
+        {
+            state.asset_workspace.preview.playing = !state.asset_workspace.preview.playing;
+            if !state.asset_workspace.preview.playing
+                && std::mem::take(&mut state.asset_workspace.preview.restart)
+            {
+                // Explicit pause while loading wins over the automatic reset
+                // requested by selecting a new or cached motion.
+                state.asset_workspace.preview.seek = Some(0.0);
+            }
+        }
+        if ui.button("Restart preview").clicked() {
+            state.asset_workspace.preview.restart = true;
+        }
+    });
+    let preview = &mut state.asset_workspace.preview;
+    let duration = if preview.motion_duration > 0.0 {
+        preview.motion_duration
+    } else {
+        motion.duration_seconds
+    };
+    if ui
+        .add_enabled(
+            preview.texture.is_some(),
+            egui::Slider::new(&mut preview.motion_time, 0.0..=duration)
+                .text("Time")
+                .suffix(" s")
+                .max_decimals(2),
+        )
+        .changed()
+    {
+        preview.seek = Some(preview.motion_time);
+        preview.playing = false;
+    }
+    ui.label(&motion.description);
+    ui.label(format!(
+        "{:.2} seconds · {} · {}",
+        motion.duration_seconds,
+        if motion.root_motion {
+            "Root motion"
+        } else {
+            "In place"
+        },
+        if motion.default_loop {
+            "Loop"
+        } else {
+            "Play once"
+        },
+    ));
+    if motion.root_motion {
+        let [x, y, z] = motion.root_displacement;
+        ui.label(format!("Root displacement: ({x:.2}, {y:.2}, {z:.2}) m"));
+        ui.weak("Uses the clip's authored root movement. Movement resets on repeat; it does not drive collision or accumulate across loops.");
+    }
+    ui.weak(motion.tags.join(" · "));
+    ui.separator();
+    let target_name = input.selection.map(|target| {
+        input
+            .document
+            .nodes
+            .iter()
+            .find(|node| node.id == target)
+            .and_then(|node| node.name.as_deref())
+            .unwrap_or(target)
+    });
+    if let Some(name) = target_name {
+        ui.horizontal(|ui| {
+            ui.label("Selected:");
+            super::display_name::label(ui, name);
+        });
+    }
+    if ui
+        .add_enabled(
+            editable && input.selection.is_some(),
+            egui::Button::new("Apply to selected character"),
+        )
+        .on_hover_text(
+            "Select a character created from this library, or one of its children in the scene hierarchy.",
+        )
+        .clicked()
+        && let Some(target) = input.selection
+    {
+        actions.push(UiAction::Character(CharacterCommand::ApplyMotion {
+            target: target.into(),
+            motion_id: motion.id.clone(),
+        }));
+    }
+    ui.weak("Activates this action for the selected character. Other actions remain available in Animation; other characters keep their own playback.");
+    ui.separator();
+    ui.label("New character");
+    let catalog = characters::catalog();
+    if state
+        .asset_workspace
+        .motion_character
+        .as_deref()
+        .and_then(characters::character)
+        .is_none()
+    {
+        state.asset_workspace.motion_character =
+            catalog.characters.first().map(|entry| entry.id.clone());
+    }
+    let selected_name = state
+        .asset_workspace
+        .motion_character
+        .as_deref()
+        .and_then(characters::character)
+        .map_or("Choose a character", |entry| entry.name.as_str());
+    super::display_name::combo_box(ui, "motion_character", selected_name, |ui| {
+        for character in &catalog.characters {
+            super::display_name::selectable_value(
+                ui,
+                &mut state.asset_workspace.motion_character,
+                Some(character.id.clone()),
+                &character.id,
+                &character.name,
+            );
+        }
+    });
+    if ui
+        .add_enabled(
+            editable && state.asset_workspace.motion_character.is_some(),
+            egui::Button::new("Create character with motion"),
+        )
+        .clicked()
+        && let Some(character_id) = state.asset_workspace.motion_character.clone()
+    {
+        actions.push(UiAction::Character(CharacterCommand::Add {
+            character_id,
+            motion_id: Some(motion.id.clone()),
+        }));
+    }
+    ui.collapsing("Source details", |ui| {
+        ui.label(format!("Pack: {}", motion.pack));
+        super::display_name::label(ui, &motion.source_name);
+        super::display_name::label(ui, &motion.id);
+    });
 }
