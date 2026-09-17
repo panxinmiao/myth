@@ -326,6 +326,15 @@ fn dense_content_browser_does_not_expand_over_the_viewport_across_frames() {
             AssetDocument::Material(MaterialDocument::Physical(Box::default())),
         );
     }
+    // Project assets and current-scene resources now have separate pages.
+    // These in-memory materials belong to the latter; exercise its actual
+    // navigation instead of relying on the old content browser default.
+    h.warm();
+    h.click_text("Current scene resources");
+    assert_eq!(
+        h.state.asset_workspace.page,
+        myth_editor::assets::workspace::ProjectPage::SceneResources
+    );
     let first = h.warm().viewport;
     assert!(
         first.height() > 400.0,
@@ -339,6 +348,7 @@ fn dense_content_browser_does_not_expand_over_the_viewport_across_frames() {
         );
     }
     h.click_text("Tiles");
+    assert!(h.state.content.tiles, "the actual tile control must switch the resource browser");
     for _ in 0..10 {
         assert!(
             h.frame(Vec::new()).viewport.height() > 400.0,

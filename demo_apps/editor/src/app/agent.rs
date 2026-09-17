@@ -4,6 +4,7 @@ mod animation_inspection;
 mod characters;
 mod library;
 mod photography;
+mod sequences;
 
 use super::EditorApp;
 use crate::{
@@ -66,7 +67,7 @@ struct PendingCapture {
 }
 
 struct PendingEncoding {
-    task: JoinHandle<Result<(String, [u32; 2]), String>>,
+    task: JoinHandle<Result<crate::agent::observation::EncodedViewport, String>>,
     reply: oneshot::Sender<ToolReply>,
     metadata: Option<Value>,
     version: ObservationVersion,
@@ -182,12 +183,18 @@ Use camera_look_at and bounds to compute sensible framing instead of guessing or
 For scene assembly query list_greybox_library; create_proxy kinds are catalog IDs with meters and editable parts. Do not invent unavailable assets. \
 Also query query_asset_library for user-imported project assets before assembling scenes. Use its exact library_id and asset_revision with prepare_use_library_asset, then use the returned instance/material/texture scene IDs in later edits. Library entries are reusable sources, not scene node IDs. No path, download or library file modification is available. \
 For animated actors use query_character_library to find real characters and motions (search also accepts Chinese tags); prepare_character adds an independent actor or applies a motion to an existing actor. Pass proposal_id to extend the candidate. Use returned instance/player/action/clip IDs to place, inspect and audition. In-place is the usual choice for separately keyed actor placement; root-motion variants preserve bone displacement and default to Once without physical locomotion or cross-loop accumulation. Applying a motion disables overlapping skeletal actions but preserves independent placement tracks. Non-overlapping placement and skeletal actions on the same player may be sampled together. Only the selected clip is copied; do not attach all catalog motions. \
+For timed performances use query_sequences and prepare_sequence. A looping Walk plus a separate placement clip does not stop walking on arrival. For a catalog actor walking to a destination, prefer prepare_sequence operation walk_to with its exact root actor ID, world destination on the current ground plane, walking/idle in-place catalog IDs, speed, start, transition and idle_seconds. It generates editable placement and Walk-to-Idle sections and activates the sequence. Select a free stopping point beside furniture, not the furniture center; no collision or navigation is provided. To arrange other performances, upsert explicit tracks/sections referencing inspected player/action IDs. Query and preserve existing sections before replacing a sequence. Root motion and external placement must not both apply the same displacement. \
+Check sequences with preview_sequence at scene times before, during and after transitions/arrival, then get_animation_pose and capture_viewport with sample_id. preview_animation is only source clip audition and cannot verify the sequence schedule. For a Shot using a sequence set its sequence ID and actions=[]; Play, sequence audition and Shot rendering share sequence-owned animation evaluation, but free-running actions and scene behaviors are outside isolated sampling. Restore the animation view before handing over the proposal. \
 For material maps query scene textures and use assign_texture with the declared color encoding and standard slot. Library texture/environment import only adds an asset; bind it explicitly. Use make_material_unique before changing one object's shared material. \
 Use frame_subject to fit native greybox subjects with the saved Shot width/height, then describe_shot and images to inspect. This changes authored camera pose only; animated cameras require recording the intended keys and restoring their authored pose. \
 For instructions such as 'only change this camera', pass prepare_scene_edit scope with exact existing node_ids and clip_ids; it rejects unrelated authored changes. Do not silently drop a requested scope to bypass an error. \
 For delayed motion use an explicit hold key before movement (e.g. camera keys at 0,6,8 seconds), and inspect actual bindings before changing an endpoint. \
 Prefer existing assets and registered behaviors; arbitrary code, shell, downloads and file writes are unavailable. \
 For lighting and image quality, query scene_settings and textures first. Texture references must use listed texture IDs, never paths. \
+Inspect existing lights, ambient, effective IBL, emissive materials and exposure together before adding light. Intensity uses engine-relative values, not calibrated lux/candela: directional has no distance falloff; point/spot use inverse-square falloff with a range cutoff; rectangle intensity is radiance-like and its area affects illumination. Range is not brightness. \
+For a new meter-scale neutral previs setup without a lighting brief, start conservatively: one directional around 1, ambient around 0.02 per linear RGB channel, exposure 1, and no added IBL unless an existing map is needed. These are starting examples, not limits; preserve existing art direction and do not reset unrelated settings. Avoid stacking starter-scene fill, a bright IBL and several strong lights. \
+Before judging lighting use frame_view with the intended scene camera_id, then capture_viewport. Read image_diagnostics together with the image: measurements describe the whole final-LDR viewport including sky/background/emission, not subject exposure or proof of HDR clipping. Bright skies, white sets, saturated colors and intentional high/low-key images can be valid. Never force a universal histogram target. \
+If the image needs correction, refine one cause at a time (key/fill/IBL or exposure), keep the same camera and animation pose, recapture, and use at most three lighting refinement passes before explaining remaining uncertainty. Do not use gamma to compensate for excessive lighting, or claim visual checks when images are disabled. \
 Preserve procedural sky and advanced render settings unless an advertised operation explicitly edits them. \
 Scene camera AA is distinct from the editor camera override; inspect viewport context or frame_view through the authored camera before judging it. MSAA can disable screen-space GI/reflections. \
 Keep changes within the user's task, preserve unrelated objects, and finish with a concise explanation of the proposal and any limitations.";
@@ -988,7 +995,7 @@ impl EditorApp {
             reply,
             ..
         } = request;
-        if name == "preview_animation" {
+        if name == "preview_animation" || name == "preview_sequence" {
             self.start_agent_animation_inspection(args, reply);
             return;
         }
@@ -1002,6 +1009,10 @@ impl EditorApp {
         }
         if name == "prepare_character" {
             self.prepare_character_proposal(args, reply);
+            return;
+        }
+        if name == "prepare_sequence" {
+            self.prepare_sequence_proposal(args, reply);
             return;
         }
         if name == "prepare_scene_edit" {
@@ -1070,6 +1081,10 @@ impl EditorApp {
 
     fn agent_read_tool(&mut self, name: &str, mut args: Value) -> Result<Value, String> {
         match name {
+            "query_sequences" => {
+                self.animation_inspection_scope(&mut args)?;
+                sequences::query(self.agent_document(), args)
+            }
             "query_character_library" => {
                 let mut result = characters::query(args)?;
                 let instances = crate::assets::characters::usage::scene_characters(self.agent_document())
@@ -1311,10 +1326,7 @@ impl EditorApp {
                 ));
             } else {
                 let reply = match pollster::block_on(pending.task) {
-                    Ok(Ok((image, dimensions))) => ToolReply {
-                        value: json!({"ok":true,"capture":pending.metadata,"image_dimensions":dimensions}),
-                        image: Some(image),
-                    },
+                    Ok(Ok(capture)) => capture.into_tool_reply(pending.metadata),
                     Ok(Err(error)) => ToolReply::error("capture_failed", &error),
                     Err(_) => ToolReply::error("capture_failed", "Viewport image encoder stopped."),
                 };
@@ -1434,6 +1446,9 @@ pub(super) fn tool_definitions() -> Vec<Value> {
     let mut edit = authoring::edit_request_schema();
     edit["properties"]["proposal_id"] = json!({"type":["string","null"],"description":"Existing proposal ID to refine; omit to begin from the authoring document."});
     vec![
+        tool("query_sequences", "Inspect scene-time sequences by stable ID. No ID lists sequence summaries; sequence_id lists tracks; sequence_id plus track_id lists sections. Paged, no dense curves. Requires current base_revision/proposal_id.", sequences::query_schema()),
+        tool("prepare_sequence", "Prepare a scene performance as one undoable proposal: upsert/delete/activate a sequence, or walk_to for a catalog character. Walk_to imports only exact in-place walk/idle motions and creates editable placement and blended motion tracks, with arrival followed by Idle. World destination must be on current ground plane; no navigation/collision. Pass proposal_id to refine. Never applies or saves.", sequences::prepare_schema()),
+        tool("preview_sequence", "Sample an isolated scene sequence at scene time, using the same section looping, trimming, speed, hold and crossfade evaluator as Scene Play and Shot output. No behaviors/events/writes. Returns sample_id for get_animation_pose and capture_viewport. Inspect before, during and after arrival/transition, then restore_animation_view.", animation_inspection::sequence_preview_schema()),
         tool("query_character_library", "Discover built-in humanoid characters and motion clips by stable ID, search, category and root-motion variant. Returns durations, tags, variant pairs and rest bounds, with paged motions. No paths or file contents. Use before prepare_character.", characters::query_schema()),
         tool("prepare_character", "Prepare an isolated character edit: add a catalog character with an optional motion, or apply a catalog motion to an existing character root/descendant. Verifies rig compatibility, preserves placement and other actors, retains older actions disabled. Returns instance/player/action/clip IDs. Refine with proposal_id; the user applies as one Undo. No writes, arbitrary paths, code or behaviors.", characters::prepare_schema()),
         tool(
@@ -1531,7 +1546,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "capture_viewport",
-            "Capture the next rendered scene viewport with revision, camera and animation-sample metadata. Pass sample_id to require a specific current animation observation. Only when images_enabled is true. Does not capture editor panels or desktop.",
+            "Capture the next rendered scene viewport with revision, camera and animation-sample metadata, plus image_diagnostics: final-LDR linear Rec.709 luminance distribution and dark/near-white/near-limit-channel fractions before resizing or compression. These whole-viewport observations include the background; near-white pixels do not prove HDR clipping and thresholds are not quality targets. Use the intended scene camera and same pose for comparisons. Pass sample_id to require a specific current animation observation. Only when images_enabled is true. Does not capture editor panels or desktop.",
             json!({"type":"object","additionalProperties":false,"properties":{"sample_id":{"type":["string","null"],"maxLength":128}}}),
         ),
     ]

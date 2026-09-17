@@ -12,6 +12,7 @@ mod files;
 mod lifecycle;
 mod previs;
 mod project;
+mod sequence;
 pub mod smoke;
 
 #[cfg(test)]

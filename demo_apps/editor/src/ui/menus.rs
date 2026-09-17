@@ -212,6 +212,11 @@ pub(super) fn menu_bar(
                     ui.close();
                 }
             }
+            if ui.selectable_label(state.dock == DockTab::Animation && state.animation_sequence, "Animation sequences").clicked() {
+                state.dock = DockTab::Animation;
+                state.animation_sequence = true;
+                ui.close();
+            }
             ui.separator();
             for (label, tab) in [
                 ("Object Inspector", InspectorTab::Object),

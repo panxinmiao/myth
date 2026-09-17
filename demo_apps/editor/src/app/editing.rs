@@ -120,6 +120,10 @@ impl EditorApp {
     }
 
     pub(super) fn action(&mut self, action: UiAction, editing: bool) {
+        if let UiAction::Sequence(command) = action {
+            self.sequence_action(command);
+            return;
+        }
         if let UiAction::ProjectManager(command) = action {
             self.project_manager_action(command);
             return;
@@ -242,6 +246,7 @@ impl EditorApp {
             return;
         }
         match action {
+            UiAction::Sequence(_) => unreachable!("handled sequence command"),
             UiAction::Previs(_) => unreachable!("handled shot command"),
             UiAction::Agent(_) => unreachable!("handled assistant command"),
             UiAction::Content(_) | UiAction::AssetLibrary(_) | UiAction::Character(_) | UiAction::InspectBehavior(_) => {

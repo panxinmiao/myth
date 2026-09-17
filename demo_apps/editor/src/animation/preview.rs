@@ -43,17 +43,42 @@ pub struct PreviewStatus {
 #[derive(Default)]
 pub struct PreviewController {
     paused: bool,
+    sequence_only: bool,
 }
 
 impl PreviewController {
     /// Start a newly instantiated Play scene using its authored startup policy.
     pub fn reset(&mut self) {
         self.paused = false;
+        self.sequence_only = false;
+    }
+
+    /// Timeline audition uses the ordinary isolated preview, but runs no logic.
+    pub fn for_sequence(playing: bool) -> Self {
+        Self {
+            paused: !playing,
+            sequence_only: true,
+        }
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
     }
 
     pub fn advance(&mut self, loaded: &mut LoadedScene, input: &Input, dt: f32) {
         if !self.paused && dt.is_finite() && dt > 0.0 {
-            loaded.scene.update(input, dt);
+            if self.sequence_only {
+                if let Err(error) = loaded.scene.advance_sequence(dt) {
+                    log::warn!("Sequence audition stopped: {error}");
+                    self.paused = true;
+                }
+            } else {
+                loaded.scene.update(input, dt);
+            }
         }
     }
 
@@ -65,21 +90,36 @@ impl PreviewController {
     ) -> Result<(), String> {
         match command {
             PreviewCommand::PlayAction { player, action } => {
+                if preview_action(loaded, &player, &action)?.clip().duration <= 0.0 {
+                    return Err("This clip has no duration to play".into());
+                }
+                loaded.scene.set_active_sequence(None)?;
                 play_action(loaded, &player, &action)?;
+                self.sequence_only = false;
                 self.paused = false;
             }
             PreviewCommand::Pause => self.paused = true,
             PreviewCommand::Resume => self.paused = false,
             PreviewCommand::Step => {
                 self.paused = true;
-                loaded.scene.update(input, 1.0 / 60.0);
+                if self.sequence_only {
+                    loaded.scene.advance_sequence(1.0 / 60.0)?;
+                } else {
+                    loaded.scene.update(input, 1.0 / 60.0);
+                }
             }
             PreviewCommand::Seek {
                 player,
                 action,
                 time,
             } => {
+                if !time.is_finite() {
+                    return Err("Preview time must be finite".into());
+                }
+                preview_action(loaded, &player, &action)?;
+                loaded.scene.set_active_sequence(None)?;
                 seek(loaded, &player, &action, time)?;
+                self.sequence_only = false;
                 self.paused = true;
             }
         }
@@ -118,6 +158,27 @@ impl PreviewController {
             actions,
         }
     }
+}
+
+/// Validate a clip audition before relinquishing an active sequence. A rejected
+/// command must preserve its cursor, pose and sequence-only playback mode.
+fn preview_action<'a>(
+    loaded: &'a LoadedScene,
+    player: &str,
+    name: &str,
+) -> Result<&'a myth::animation::AnimationAction, String> {
+    let handle = *loaded
+        .bindings
+        .nodes
+        .get(player)
+        .ok_or("The preview player no longer exists")?;
+    loaded
+        .scene
+        .animation_mixers
+        .get(handle)
+        .ok_or("The selected node has no animation player")?
+        .get_action(name)
+        .ok_or_else(|| "The preview action no longer exists".into())
 }
 
 fn play_action(loaded: &mut LoadedScene, player: &str, name: &str) -> Result<(), String> {
@@ -604,6 +665,133 @@ mod tests {
                 .is_err()
         );
         assert!(preview.status(&scene).actions["target"]["Move"].time.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn rejected_clip_commands_preserve_active_sequence_and_its_transport() {
+        use myth_scene_io::{
+            AnimationSequenceDocument, SequenceSectionDocument, SequenceTrackDocument,
+        };
+        let mut source = document();
+        source.animation.clips.insert(
+            "still".into(),
+            AnimationClipDocument {
+                name: "Still".into(),
+                duration: 0.0,
+                tracks: Vec::new(),
+                events: Vec::new(),
+            },
+        );
+        source
+            .animation
+            .players
+            .get_mut("target")
+            .unwrap()
+            .actions
+            .insert(
+                "Still".into(),
+                AnimationActionDocument::new("still", Vec::new()),
+            );
+        source.animation.sequences.insert(
+            "main".into(),
+            AnimationSequenceDocument {
+                name: "Main".into(),
+                duration: 4.0,
+                looping: false,
+                tracks: vec![SequenceTrackDocument {
+                    id: "movement".into(),
+                    name: "Movement".into(),
+                    player: "target".into(),
+                    sections: vec![SequenceSectionDocument {
+                        id: "walk".into(),
+                        action: "Move".into(),
+                        start: 0.0,
+                        end: 4.0,
+                        source_start: 0.0,
+                        source_end: None,
+                        speed: 1.0,
+                        looping: true,
+                        fade_in: 0.0,
+                        fade_out: 0.0,
+                    }],
+                }],
+            },
+        );
+        source.animation.active_sequence = Some("main".into());
+        let mut scene = loaded(&source);
+        let mut preview = PreviewController::for_sequence(true);
+        let input = Input::default();
+        preview.advance(&mut scene, &input, 0.5);
+        let node = scene.node("target").unwrap();
+        let original_pose = scene.scene.node(node).unwrap().transform.position;
+        let original_bindings = scene.bindings.animation.clone();
+        let invalid = [
+            PreviewCommand::PlayAction {
+                player: "missing".into(),
+                action: "Move".into(),
+            },
+            PreviewCommand::PlayAction {
+                player: "target".into(),
+                action: "missing".into(),
+            },
+            PreviewCommand::PlayAction {
+                player: "target".into(),
+                action: "Still".into(),
+            },
+            PreviewCommand::Seek {
+                player: "missing".into(),
+                action: "Move".into(),
+                time: 1.0,
+            },
+            PreviewCommand::Seek {
+                player: "target".into(),
+                action: "missing".into(),
+                time: 1.0,
+            },
+            PreviewCommand::Seek {
+                player: "target".into(),
+                action: "Move".into(),
+                time: f32::NAN,
+            },
+        ];
+        for paused in [false, true] {
+            preview.set_paused(paused);
+            for command in &invalid {
+                assert!(preview.apply(command.clone(), &mut scene, &input).is_err());
+                assert_eq!(scene.scene.active_sequence(), Some("main"));
+                assert_eq!(
+                    scene.scene.sequence_time().unwrap().to_bits(),
+                    0.5_f32.to_bits()
+                );
+                assert!(scene.scene.sequence_playing());
+                assert_eq!(preview.paused(), paused);
+                assert!(preview.sequence_only);
+                assert_eq!(
+                    scene.scene.node(node).unwrap().transform.position,
+                    original_pose
+                );
+                assert_eq!(scene.bindings.animation, original_bindings);
+            }
+        }
+        preview.set_paused(false);
+        preview.advance(&mut scene, &input, 0.25);
+        assert_eq!(
+            scene.scene.sequence_time().unwrap().to_bits(),
+            0.75_f32.to_bits()
+        );
+        assert!((scene.scene.node(node).unwrap().transform.position.x - 1.5).abs() < 1e-6);
+        preview
+            .apply(
+                PreviewCommand::PlayAction {
+                    player: "target".into(),
+                    action: "Move".into(),
+                },
+                &mut scene,
+                &input,
+            )
+            .unwrap();
+        assert!(scene.scene.active_sequence().is_none());
+        assert!(!preview.sequence_only && !preview.paused());
     }
 
     fn draw_preview_frame(

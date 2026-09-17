@@ -190,6 +190,7 @@ impl AppHandler for EditorApp {
         }
         self.ui_state.pose = self.pose.as_ref().map(|pose| pose.session.clone());
         self.ui_state.workbench.revision = self.session.revision();
+        self.refresh_sequence_ui();
         if let Some(pose) = &self.pose {
             if let Some(document) = &mut self.ui_state.pose_document {
                 animation_pose::update_pose_document(Arc::make_mut(document), &pose.loaded);
@@ -297,6 +298,8 @@ impl AppHandler for EditorApp {
                 self.agent_action(command);
             } else if let UiAction::Previs(command) = action {
                 self.previs_action(command);
+            } else if let UiAction::Sequence(command) = action {
+                self.sequence_action(command);
             } else if let UiAction::Runtime(command) = action {
                 self.runtime_action(command);
             } else if let UiAction::BehaviorCode(command) = action {

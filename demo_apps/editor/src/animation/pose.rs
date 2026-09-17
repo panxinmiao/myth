@@ -163,7 +163,7 @@ impl PoseBaseline {
         })
     }
 
-    fn restore(&self, loaded: &mut LoadedScene) {
+    pub(super) fn restore(&self, loaded: &mut LoadedScene) {
         for (&handle, transform) in &self.transforms {
             write_transform(loaded, handle, transform);
         }
@@ -181,6 +181,8 @@ pub(super) fn sample_poses(
     baseline: &PoseBaseline,
     actions: &[(NodeHandle, &str, f32)],
 ) {
+    // Clip audition intentionally ignores the scene sequence.
+    let _ = loaded.scene.set_active_sequence(None);
     // Clear each mixer's restoration history before restoring the baseline.
     // Otherwise an old action could restore its rest TRS over authored
     // defaults on a subsequent sample. Morph requires explicit restoration:

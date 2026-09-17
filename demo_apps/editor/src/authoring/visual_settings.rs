@@ -171,6 +171,8 @@ pub(super) fn settings_summary(document: &SceneDocument) -> SceneSettingsSummary
         active_camera_aa,
         notes: vec![
             "Environment rotation and background uniform rotation are radians; colors are linear. Ambient light is independent of IBL; zero IBL intensity disables map/sky lighting.".into(),
+            "Direct lights, ambient and effective IBL contribute together; scene exposure multiplies the combined image before tone mapping. Background display intensity is separate from IBL illumination. Light intensity uses engine-relative values, not calibrated lux/candela.".into(),
+            "For lighting evaluation use the intended scene camera and compare capture_viewport images plus image_diagnostics at the same pose. Final-LDR near-white pixels are not proof of HDR clipping; sky, emissive surfaces and intentional high-key lighting affect whole-viewport statistics.".into(),
             "Solid color uses clear_color for hardware clear; gradient and texture backgrounds use the reported uniforms. Procedural sky takes priority over a stored IBL texture; disable it in the editor before replacing the map or background with these tools.".into(),
             "Post-processing, FXAA and TAA require High Fidelity. MSAA above one sample disables SSGI and SSR for that view; camera AA does not change these authored effect switches.".into(),
             "These are authored scene settings. The current editor view may use separate camera AA preferences; inspect editor context for effective view settings. SSSS additionally needs a compatible material/profile.".into(),

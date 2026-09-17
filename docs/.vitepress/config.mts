@@ -35,6 +35,7 @@ function sidebarEn() {
         { text: '项目管理', link: '/editor-projects' },
         { text: '项目素材库', link: '/editor-asset-library' },
         { text: '角色与动作素材库', link: '/editor-character-library' },
+        { text: '场景动画编排', link: '/editor-sequences' },
         { text: '场景创作助手', link: '/editor-agent' },
       ]
     },
@@ -92,6 +93,7 @@ function sidebarZh() {
         { text: '项目管理', link: '/editor-projects' },
         { text: '项目素材库', link: '/editor-asset-library' },
         { text: '角色与动作素材库', link: '/editor-character-library' },
+        { text: '场景动画编排', link: '/editor-sequences' },
         { text: '场景创作助手', link: '/editor-agent' },
       ]
     },

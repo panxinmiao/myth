@@ -123,7 +123,10 @@ pub fn edit_request_schema() -> Value {
     let light = object(
         vec![
             ("color", vector(3, nonnegative())),
-            ("intensity", nonnegative()),
+            (
+                "intensity",
+                json!({"type":"number","minimum":0,"description":"Engine-relative strength, not calibrated lux/candela. Directional has no distance falloff; point/spot use inverse-square falloff plus a range cutoff; rectangle uses radiance-like strength integrated over its transformed area. Start with existing values and inspect the rendered camera before increasing."}),
+            ),
             ("kind", light_kind),
             ("cast_shadows", json!({"type":"boolean"})),
         ],
@@ -289,7 +292,7 @@ pub fn edit_request_schema() -> Value {
                 ("parameters", reference("light")),
             ],
             &[],
-            "Edit an existing light of the same kind. Colors are linear RGB, ranges use scene units, cone angles use radians. Retain advanced shadow configuration.",
+            "Edit an existing light of the same kind. Colors are linear RGB, ranges are world-space cutoff distances (not brightness), cone angles use radians. Intensity is engine-relative, not calibrated physical photometry. Account for existing direct lights, ambient, IBL and scene exposure; inspect capture_viewport image_diagnostics with the actual image. Retain advanced shadow configuration.",
         ),
         operation(
             "set_camera",
@@ -434,6 +437,7 @@ fn shot_parameters_schema() -> Value {
         vec![
             ("name", name()),
             ("camera", reference("entity_ref")),
+            ("sequence", optional(text())),
             (
                 "actions",
                 json!({"type":"array","maxItems":crate::animation::inspection::MAX_INSPECTION_ACTIONS,"items":object(vec![("player",reference("entity_ref")),("action",text())],&[])}),
@@ -456,10 +460,10 @@ fn shot_parameters_schema() -> Value {
                 json!({"type":"integer","minimum":64,"maximum":4096}),
             ),
         ],
-        &[],
+        &["sequence"],
     );
     schema["description"] = json!(
-        "Shot timing uses absolute clip frames at frame/fps, ignoring action startup offsets/speed/looping. Start is inclusive and end exclusive; 1..36000 frames and at most 4096×2160 total pixels. Actions use exact player/action keys, at most one per player and no overlapping target/property pairs. An empty actions list renders the static authored pose. Camera and player aliases must identify nodes from earlier operations."
+        "When sequence is set, actions must be empty and frame/fps samples that scene-time sequence with authored section looping/speed/crossfades. Without sequence, legacy actions use absolute clip time and ignore startup offsets/speed/looping; disjoint actions may share a player. Start inclusive, end exclusive; 1..36000 frames and at most 4096×2160 total pixels. Empty actions without sequence renders static authored pose. Camera and player aliases must identify nodes from earlier operations."
     );
     schema
 }
@@ -621,7 +625,7 @@ pub fn capabilities() -> CapabilityCatalog {
             "Names and labels are bounded by UTF-8 byte length; schema structural checks are followed by authoritative scene and semantic validation.".into(),
             "A prepared proposal does not mutate the active scene or save files. Runtime loading, project/scene identity, pending draft checks and final revision checks belong to the application.".into(),
             "Query scene_settings before appearance edits and textures before assigning maps. Background edits synchronize rendered uniforms; basic appearance edits retain advanced fields. Exposure is a multiplier, not EV.".into(),
-            "Shots reference existing scene cameras and exact animation player/action keys. They sample clip absolute time frame/fps with inclusive start and exclusive end. Proxy and Shot edits share the existing one-Undo transaction and never save files.".into(),
+            "Shots reference existing scene cameras and either a sequence ID (actions empty) or exact animation player/action keys. frame/fps means scene time for sequences and clip time for legacy actions, with inclusive start and exclusive end. Proxy and Shot edits share the existing one-Undo transaction and never save files.".into(),
         ],
         limitations: vec![
             "No file access, source-code execution, import, GPU-light authoring, arbitrary JSON replacement or reparenting of existing objects. Deletion retains shared assets and rejects dangling references.".into(),

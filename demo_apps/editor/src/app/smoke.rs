@@ -164,8 +164,10 @@ pub fn run() -> myth::Result<()> {
     let mut monitor_generation = 0;
     let mut monitor_frames = 0;
 
-    for frame_index in 0..388 {
-        let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
+    for frame_index in 0..400 {
+        let playing = (4..56).contains(&frame_index)
+            || (60..112).contains(&frame_index)
+            || frame_index >= 392;
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
                 &session.document,
@@ -656,7 +658,38 @@ pub fn run() -> myth::Result<()> {
         }
         if frame_index == 364 {
             state = UiState::default();
-            state.project_manager.begin_creation(&base.join("target"), crate::project::manager::ProjectTemplate::Basic3D);
+            state.project_manager.begin_creation(
+                &base.join("target"),
+                crate::project::manager::ProjectTemplate::Basic3D,
+            );
+        }
+        if frame_index == 388 {
+            session = sequence_smoke_session(&base);
+            loaded = pollster::block_on(workflow::instantiate_document(
+                &session.document,
+                &session.asset_base,
+            ))
+            .expect("load sequence smoke scene");
+            viewport = Viewport::default();
+            state = UiState::default();
+            state.dock = DockTab::Animation;
+            state.animation_sequence = true;
+            animation_display = None;
+        }
+        if frame_index == 392 || frame_index == 396 {
+            let time = if frame_index == 392 { 2.0 } else { 5.2 };
+            loaded
+                .scene
+                .seek_sequence(time)
+                .expect("sample smoke sequence");
+            controller = PreviewController::for_sequence(false);
+            state.sequence.preview =
+                Some(crate::animation::sequence_panel::SequencePreviewStatus {
+                    sequence: "smoke-sequence".into(),
+                    time,
+                    duration: 6.0,
+                    playing: false,
+                });
         }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
@@ -931,7 +964,11 @@ pub fn run() -> myth::Result<()> {
                 (rect.right().floor() - rect.left().ceil()) as u32,
                 (rect.bottom().floor() - rect.top().ceil()) as u32,
             ];
-            let (uri, dimensions) = crate::agent::observation::encode_viewport(frame, crop)
+            let crate::agent::observation::EncodedViewport {
+                image: uri,
+                dimensions,
+                diagnostics,
+            } = crate::agent::observation::encode_viewport(frame, crop)
                 .expect("encode actual GPU observation");
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(uri.split_once(',').unwrap().1)
@@ -939,6 +976,16 @@ pub fn run() -> myth::Result<()> {
             let captured = image::load_from_memory(&bytes).unwrap();
             assert_eq!([captured.width(), captured.height()], dimensions);
             assert!(dimensions[0] <= 1280 && dimensions[1] <= 1280 && dimensions[0] < WIDTH);
+            assert_eq!(diagnostics.measured_viewport_pixels, crop);
+            assert_eq!(
+                diagnostics.pixel_count,
+                u64::from(crop[2]) * u64::from(crop[3])
+            );
+            assert!((0.0..=1.0).contains(&diagnostics.luminance.mean));
+            assert!(
+                diagnostics.near_white_pixel_fraction
+                    <= diagnostics.near_limit_channel_pixel_fraction
+            );
             let image_name = if frame_index >= 260 {
                 "editor-agent-animation-end-viewport.png"
             } else if frame_index >= 248 {
@@ -950,6 +997,13 @@ pub fn run() -> myth::Result<()> {
                 animation_images.push(bytes);
             }
             captured.save(base.join("target").join(image_name)).unwrap();
+            std::fs::write(
+                base.join("target")
+                    .join(image_name)
+                    .with_extension("diagnostics.json"),
+                serde_json::to_vec_pretty(&diagnostics).unwrap(),
+            )
+            .unwrap();
             assistant_capture = None;
             assistant_observed = true;
             println!("Assistant final-LDR viewport capture passed: {dimensions:?}");
@@ -961,7 +1015,7 @@ pub fn run() -> myth::Result<()> {
         }
         if [
             3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223, 231, 247,
-            255, 267, 279, 283, 307, 331, 339, 363, 387,
+            255, 267, 279, 283, 307, 331, 339, 363, 387, 391, 395, 399,
         ]
         .contains(&frame_index)
         {
@@ -992,6 +1046,9 @@ pub fn run() -> myth::Result<()> {
                 339 => "editor-camera-tools.png",
                 363 => "editor-project-library.png",
                 387 => "editor-project-wizard.png",
+                391 => "editor-sequence.png",
+                395 => "editor-sequence-preview.png",
+                399 => "editor-sequence-end.png",
                 _ => "editor-agent-proposal.png",
             };
             if (199..=223).contains(&frame_index) {
@@ -1031,8 +1088,13 @@ pub fn run() -> myth::Result<()> {
                 );
             }
             if frame_index == 387 {
-                let window = context.memory(|memory| memory.area_rect(egui::Id::new("project_manager"))).expect("project wizard");
-                assert!(screen_rect.expand(1.0).contains_rect(window), "project wizard fits screen: {window:?}");
+                let window = context
+                    .memory(|memory| memory.area_rect(egui::Id::new("project_manager")))
+                    .expect("project wizard");
+                assert!(
+                    screen_rect.expand(1.0).contains_rect(window),
+                    "project wizard fits screen: {window:?}"
+                );
             }
             save_frame(&mut engine, &base, final_viewport, name)?;
             screenshot_count += 1;
@@ -1056,10 +1118,59 @@ pub fn run() -> myth::Result<()> {
         "camera monitor must render live scene views across editor frames"
     );
     assert_eq!(
-        screenshot_count, 27,
+        screenshot_count, 30,
         "all existing UI cases and the project library must render"
     );
     Ok(())
+}
+
+fn sequence_smoke_session(base: &Path) -> EditorSession {
+    use myth_scene_io::{
+        AnimationSequenceDocument, SequenceSectionDocument, SequenceTrackDocument,
+    };
+    let mut session = EditorSession::new(base.to_path_buf()).unwrap();
+    let player = session.selected.clone().unwrap();
+    let mut document = animation_editor::create_rotation_clip(&session.document, &player).unwrap();
+    let action = document.animation.players[&player]
+        .actions
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let section = |id: &str, start, end, looping, fade_in, fade_out| SequenceSectionDocument {
+        id: id.into(),
+        action: action.clone(),
+        start,
+        end,
+        looping,
+        fade_in,
+        fade_out,
+        source_start: 0.0,
+        source_end: None,
+        speed: 1.0,
+    };
+    document.animation.sequences.insert(
+        "smoke-sequence".into(),
+        AnimationSequenceDocument {
+            name: "Timed object performance".into(),
+            duration: 6.0,
+            looping: false,
+            tracks: vec![SequenceTrackDocument {
+                id: "object-track".into(),
+                name: "Object motion".into(),
+                player,
+                sections: vec![
+                    section("first", 0.0, 4.0, true, 0.0, 0.5),
+                    section("second", 3.5, 6.0, false, 0.5, 0.0),
+                ],
+            }],
+        },
+    );
+    document.animation.active_sequence = Some("smoke-sequence".into());
+    session
+        .apply_document("Prepare sequence smoke scene", document)
+        .unwrap();
+    session
 }
 
 fn project_library_fixture(

@@ -102,6 +102,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
     let pending_panels = freeze_panels.then(|| {
         (
             state.animation.clone(),
+            state.sequence.clone(),
             state.material.clone(),
             state.logic.clone(),
             state.keyframes.clone(),
@@ -300,7 +301,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         });
 
     let authoring_dock =
-        state.dock == DockTab::Animation && state.animation_authoring && !input.playing;
+        state.dock == DockTab::Animation && (state.animation_authoring || state.animation_sequence) && !input.playing;
     let maximized = state.dock == DockTab::Animation && state.animation_maximized;
     let available_height = root_ui.available_height();
     let maximum_height = (available_height - 150.0).max(120.0);
@@ -408,7 +409,12 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 asset_workspace::project_resources(ui, state, &input, editable, &mut actions);
             }
             DockTab::Animation => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut state.animation_sequence, false, "Clips");
+                    ui.selectable_value(&mut state.animation_sequence, true, "Sequence");
+                    // Share one wrapping toolbar so choosing the Sequence page
+                    // does not take a track row away from the existing Clips UI.
+                    if !state.animation_sequence {
                     if ui
                         .add_enabled_ui(!input.playing, |ui| {
                             ui.selectable_label(
@@ -430,7 +436,15 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                     {
                         state.animation_authoring = false;
                     }
+                    }
                 });
+                if state.animation_sequence {
+                    let other_draft = state.pending_panels().iter().any(|panel| *panel != "Sequence");
+                    actions.extend(crate::animation::sequence_panel::draw(
+                        ui, &mut state.sequence, input.document, editable && !other_draft,
+                        input.busy || other_draft, input.playing,
+                    ).into_iter().map(UiAction::Sequence));
+                } else {
                 if state.animation_authoring && !input.playing {
                     let before = state.workbench.selection();
                     let commands = animation_workbench::draw(
@@ -487,6 +501,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                             AnimationCommand::Inspect(_) => unreachable!("handled above"),
                         });
                     }
+                }
                 }
             }
             DockTab::Materials => {
@@ -661,8 +676,9 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         && let Some(action) = asset_workspace::drop_asset(&payload.0, state, &input) {
         actions.push(action);
     }
-    if let Some((animation, material, logic, keyframes, workbench)) = pending_panels {
+    if let Some((animation, sequence, material, logic, keyframes, workbench)) = pending_panels {
         state.animation = animation;
+        state.sequence = sequence;
         state.material = material;
         state.logic = logic;
         state.keyframes = keyframes;

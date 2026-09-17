@@ -197,6 +197,7 @@ fn resolve_shot_parameters(
         name: parameters.name,
         camera,
         actions,
+        sequence: parameters.sequence,
         start_frame: parameters.start_frame,
         end_frame: parameters.end_frame,
         fps: parameters.fps,

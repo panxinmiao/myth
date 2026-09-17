@@ -72,6 +72,8 @@ pub struct UiState {
     pub material_preview: Option<String>,
     pub material_preview_aspect: f32,
     pub animation_authoring: bool,
+    pub animation_sequence: bool,
+    pub sequence: crate::animation::sequence_panel::SequenceUiState,
     pub animation_maximized: bool,
     pub(super) animation_layout_generation: u64,
     pub workbench: WorkbenchState,
@@ -120,6 +122,9 @@ impl UiState {
         if self.animation.has_pending_changes() {
             panels.push("Animation");
         }
+        if self.sequence.has_pending_changes() {
+            panels.push("Sequence");
+        }
         if self.logic.has_pending_changes() {
             panels.push("SceneLogic");
         }
@@ -158,6 +163,7 @@ impl UiState {
         self.logic.reconcile(document);
         self.keyframes.reconcile(document);
         self.previs.reconcile(document);
+        self.sequence.reconcile(document);
         if self
             .selected_asset
             .as_ref()
@@ -201,6 +207,7 @@ pub enum UiAction {
     ImportLut,
     ImportEnvironment(crate::ui::render_settings::EnvironmentImportTarget),
     Workbench(WorkbenchCommand),
+    Sequence(crate::animation::sequence_panel::SequenceCommand),
     EditPose {
         node: String,
         transform: myth_scene_io::TransformDocument,

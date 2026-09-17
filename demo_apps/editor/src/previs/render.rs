@@ -13,7 +13,7 @@ use crate::animation::inspection::AnimationInspection;
 /// Each output frame starts a fresh camera history. TAA uses eight stationary
 /// samples at the exact authored time, so a still does not depend on scrubbing
 /// order and uses the same sampling policy as an exported movie frame.
-pub const RENDER_POLICY: &str = "authored-animation-v1; output-aspect; TAA=8 stationary samples with camera cut per frame; no behaviors/events/helpers/UI";
+pub const RENDER_POLICY: &str = "authored-animation-v2; sequence-or-clips; output-aspect; TAA=8 stationary samples with camera cut per frame; no behaviors/events/helpers/UI";
 
 pub struct ShotRenderer {
     pub loaded: LoadedScene,
@@ -27,9 +27,32 @@ impl ShotRenderer {
     pub async fn new(document: &SceneDocument, base: &Path, shot: &Shot) -> Result<Self, String> {
         shot.validate()?;
         validate_references(document, shot)?;
-        let loaded = crate::scene::workflow::instantiate_document(document, base)
+        let mut loaded = crate::scene::workflow::instantiate_document(document, base)
             .await
             .map_err(|error| error.to_string())?;
+        let mut sampler = AnimationInspection::default();
+        if let Some(sequence) = &shot.sequence {
+            sampler.sample_sequence(&mut loaded, sequence, 0.0)?;
+        } else {
+            loaded.scene.set_active_sequence(None)?;
+            // Deactivating a sequence restores ordinary mixer playback. A
+            // legacy static Shot instead starts at the authored scene pose.
+            for node in &document.nodes {
+                let transform = node
+                    .transform
+                    .to_runtime()
+                    .map_err(|error| error.to_string())?;
+                loaded
+                    .scene
+                    .edit_node_transform(loaded.bindings.nodes[&node.id], |pose| *pose = transform);
+            }
+            for (id, weights) in &document.animation.morph_weights {
+                loaded
+                    .scene
+                    .set_morph_weights(loaded.bindings.nodes[id], weights.clone());
+            }
+            loaded.scene.prepare_render();
+        }
         let mut engine = Engine::default();
         engine
             .init_headless(shot.width, shot.height, None)
@@ -38,7 +61,7 @@ impl ShotRenderer {
         Ok(Self {
             loaded,
             engine,
-            sampler: AnimationInspection::default(),
+            sampler,
             extension: crate::demo_support::PreviewAdapter::default(),
             shot: shot.clone(),
         })
@@ -50,7 +73,9 @@ impl ShotRenderer {
         if cancelled() {
             return Err("Shot rendering cancelled.".into());
         }
-        if !self.shot.actions.is_empty() {
+        if self.shot.sequence.is_some() {
+            self.loaded.scene.seek_sequence(time)?;
+        } else if !self.shot.actions.is_empty() {
             self.sampler
                 .sample(&mut self.loaded, &self.shot.actions, time)?;
         }

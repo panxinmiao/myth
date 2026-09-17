@@ -17,8 +17,25 @@ struct SampleRequest {
     base_revision: u64,
     #[serde(default)]
     proposal_id: Option<String>,
+    #[serde(default)]
     actions: Vec<ActionSelection>,
+    #[serde(default)]
+    sequence: Option<String>,
     time_seconds: f32,
+}
+
+impl SampleRequest {
+    fn sample(
+        &self,
+        sampler: &mut AnimationInspection,
+        loaded: &mut LoadedScene,
+    ) -> Result<AnimationSample, String> {
+        if let Some(sequence) = &self.sequence {
+            sampler.sample_sequence(loaded, sequence, self.time_seconds)
+        } else {
+            sampler.sample(loaded, &self.actions, self.time_seconds)
+        }
+    }
 }
 
 struct Observation {
@@ -76,7 +93,7 @@ impl Workspace {
                 "base_revision":observation.base.revision,
                 "proposal_id":observation.request.proposal_id,
                 "sample":observation.sample,
-                "policy":"Selected actions at clip time, weight/speed 1; other actions stopped. No scene-logic updates, playback simulation, event dispatch or authored edits."
+                "policy":if observation.request.sequence.is_some() {"Scene sequence at absolute time with authored section trim/rate/loop/crossfades and property ownership. Same evaluator as Scene Play and Shot export. No behaviors, events or authored edits."} else {"Selected actions at clip time, weight/speed 1; other actions stopped. No scene-logic updates, playback simulation, event dispatch or authored edits."}
             }),
             None => json!({"loading":self.loading(),"sample_id":null}),
         }
@@ -139,28 +156,37 @@ impl EditorApp {
                         .into(),
                 );
             }
-            if request.actions.is_empty()
+            if (request.sequence.is_none() && request.actions.is_empty())
+                || (request.sequence.is_some() && !request.actions.is_empty())
                 || request.actions.len() > 16
                 || !request.time_seconds.is_finite()
                 || !(0.0..=1.0e6).contains(&request.time_seconds)
             {
                 return Err(
-                    "Choose 1..16 actions and a finite clip time within 0..=1000000 seconds."
+                    "Choose a sequence OR 1..16 actions and a finite time within 0..=1000000 seconds."
                         .into(),
                 );
             }
             // Validate stable bindings before any resource load begins.
             let document = self.agent_document();
+            if let Some(sequence) = &request.sequence
+                && !document.animation.sequences.contains_key(sequence)
+            {
+                return Err("Sequence ID not found. Query sequences first.".into());
+            }
             let mut players = std::collections::BTreeSet::new();
             for selection in &request.actions {
-                if !players.insert(&selection.player)
+                if !players.insert((&selection.player, &selection.action))
                     || [&selection.player, &selection.action]
                         .into_iter()
                         .any(|id| {
                             id.is_empty() || id.len() > 1024 || id.chars().any(char::is_control)
                         })
                 {
-                    return Err("Choose distinct players with complete player/action IDs of 1..=1024 bytes.".into());
+                    return Err(
+                        "Choose distinct player/action pairs with complete IDs of 1..=1024 bytes."
+                            .into(),
+                    );
                 }
                 if !document
                     .animation
@@ -189,9 +215,7 @@ impl EditorApp {
         ) && observation.base == stamp
             && observation.request.proposal_id == request.proposal_id
         {
-            let result = observation
-                .sampler
-                .sample(loaded, &request.actions, request.time_seconds);
+            let result = request.sample(&mut observation.sampler, loaded);
             match result {
                 Ok(sample) => {
                     crate::animation::pose::update_pose_document(
@@ -215,15 +239,14 @@ impl EditorApp {
         }
         let mut document = self.agent_document().clone();
         let asset_base = self.session.asset_base.clone();
-        let selections = request.actions.clone();
-        let time = request.time_seconds;
+        let sample_request = request.clone();
         let task = tokio::spawn(async move {
             let mut loaded = workflow::instantiate_document(&document, &asset_base)
                 .await
                 .map_err(|error| error.to_string())?;
             tokio::task::spawn_blocking(move || {
                 let mut sampler = AnimationInspection::default();
-                let sample = sampler.sample(&mut loaded, &selections, time)?;
+                let sample = sample_request.sample(&mut sampler, &mut loaded)?;
                 crate::animation::pose::update_pose_document(&mut document, &loaded);
                 Ok((loaded, sample, document, sampler))
             })
@@ -261,11 +284,16 @@ impl EditorApp {
             });
         self.ui_state.agent.animation_inspection = request.map(|request| AnimationInspectionUi {
             time_seconds: request.time_seconds,
-            action_labels: request
-                .actions
-                .iter()
-                .map(|action| format!("{} · {}", action.player, action.action))
-                .collect(),
+            action_labels: request.sequence.as_ref().map_or_else(
+                || {
+                    request
+                        .actions
+                        .iter()
+                        .map(|action| format!("{} · {}", action.player, action.action))
+                        .collect()
+                },
+                |id| vec![format!("Sequence · {id}")],
+            ),
             loading: self.agent.inspection.loading(),
         });
     }
@@ -352,7 +380,7 @@ impl EditorApp {
                     self.invalidate_view_history();
                     let _ = pending.reply.send(ToolReply::json(json!({
                         "ok":true, "animation_inspection":self.agent.inspection.metadata(),
-                        "note":"The isolated pose is now visible; use get_animation_pose for transforms and capture_viewport for the next rendered frame. This does not validate runtime behavior or startup blending."
+                        "note":"The isolated pose is now visible; use get_animation_pose for transforms and capture_viewport for the next rendered frame. See policy for sequence vs clip-time semantics; neither runs scene behaviors."
                     })));
                 }
                 Err(error) => {
@@ -421,6 +449,14 @@ pub(super) fn preview_schema() -> Value {
                 "properties":{"player":{"type":"string","minLength":1,"maxLength":1024},"action":{"type":"string","minLength":1,"maxLength":1024}}
             }}
         },"required":["base_revision","actions","time_seconds"]})
+}
+
+pub(super) fn sequence_preview_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["base_revision","sequence","time_seconds"],"properties":{
+        "base_revision":{"type":"integer","minimum":0},"proposal_id":{"type":["string","null"]},
+        "sequence":{"type":"string","minLength":1,"maxLength":128},
+        "time_seconds":{"type":"number","minimum":0,"maximum":1_000_000}
+    }})
 }
 
 pub(super) fn inspect_schema() -> Value {

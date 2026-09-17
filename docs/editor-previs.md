@@ -5,7 +5,7 @@
 ## 创建、预览和导出镜头
 
 1. 在场景中准备命名相机，以及需要的相机或对象动画 action。已有动画工具和 Scene assistant 可以帮助准备这些场景内容。
-2. 打开底部 **Previs**（或 **Window → Previs**），创建或选择 Shot，指定 camera/actions 引用、起止帧、FPS 和尺寸；也可以让 Agent 准备 Shot 候选并应用。默认镜头使用 `[0, 120)`、24 FPS，即 5 秒。
+2. 打开底部 **Previs**（或 **Window → Previs**），创建或选择 Shot，指定 camera、Sequence 或 actions 引用、起止帧、FPS 和尺寸；也可以让 Agent 准备 Shot 候选并应用。默认镜头使用 `[0, 120)`、24 FPS，即 5 秒。
 3. 使用 **Preview frame** 请求指定帧。渲染图像显示在独立 **Shot Preview** 窗口中，不切换作者运行时的活动相机，也不把采样姿态写回作者场景。
 4. 使用 **Export** 选择一个尚不存在的输出目录，后台按固定帧范围渲染并编码，成功后发布含 MP4 与清单的完整目录。界面显示阶段、已完成帧数和取消入口，任务结束后报告结果或具体错误。
 
@@ -21,7 +21,8 @@ Shot 是 `SceneDocument.editor_metadata["myth.editor.previs.v1"]` 中有版本�
 | --- | --- |
 | `id`、`name` | 标识镜头；改名不改变身份。 |
 | `camera` | 指定场景内的相机节点 ID；节点名称用于显示，稳定引用用于解析。 |
-| `actions` | `[{ "player": "节点 ID", "action": "该 player 中的 action key" }]`；显式列出本镜头参与采样的 action。空列表表示静态镜头。 |
+| `sequence` | 可选场景序列 ID；选择后按场景时间编排动作，并要求 actions 为空。 |
+| `actions` | `[{ "player": "节点 ID", "action": "该 player 中的 action key" }]`；未选 Sequence 时显式列出试听 action。两者都为空表示静态镜头。 |
 | `start_frame`、`end_frame` | 整数帧区间，统一为左闭右开 `[start_frame, end_frame)`。 |
 | `fps` | 该镜头的固定采样帧率，与墙上时钟和 GUI 刷新率无关。 |
 | `width`、`height` | 预览帧与视频导出的输出尺寸；相机画幅按该输出计算。 |
@@ -48,7 +49,11 @@ frame = start_frame + index,  0 <= index < frame_count
 
 `[0, 120)`、24 FPS 产生帧号 0 到 119，共 120 帧；第 119 帧在场景时间 `119 / 24` 秒采样，最后一帧的显示时长使输出总长达到 5 秒。不得额外导出第 120 帧。非零起始帧继续引用场景时间，输出视频的第一帧时间戳从零开始。
 
-每个请求建立独立 headless `Engine`，在隔离场景中解析 Shot 的相机和 action 引用。采样时间由帧号计算，不以实时播放增量、UI 帧率或编码耗时推进。预演使用动画检查器的显式采样规则：每个已选 action 在 `min(frame / fps, clip_duration)` 求值，越过片段末端保持末帧；采样临时使用完整权重和正常速度，不继承作者播放会话的 enabled、paused、start_time、time_scale、weight 或循环状态。未列入 Shot 的 action 不混入输出，空 action 列表保留作者姿态。原有 action 文档参数保持不变。
+每个请求建立独立 headless `Engine`，在隔离场景中解析 Shot 的相机和动画引用。采样时间由帧号计算，不以实时播放增量、UI 帧率或编码耗时推进。
+
+选中 **Sequence** 时，按 `frame / fps` 对场景序列求值，遵循各片段的排期、裁剪、速度、循环和交叉过渡。这与场景播放对序列控制属性的规则一致。超出总时长的取帧保持序列末态；即使序列配置循环，显式取帧仍定位到末端，循环只用于实时推进。编排说明见[场景动画编排](editor-sequences.md)。
+
+未选 Sequence 时，继续使用动画检查器的片段试听规则：每个已选 action 在 `min(frame / fps, clip_duration)` 求值，越过片段末端保持末帧；采样临时使用完整权重和正常速度，不继承作者播放会话的 enabled、paused、start_time、time_scale、weight 或循环状态。未列入 Shot 的 action 不混入输出；Sequence 和 actions 都为空时保留作者姿态。原有 action 文档参数保持不变。
 
 预演仅求值受支持的声明式动画与渲染内容，**不执行 Behavior / SceneLogic 生命周期、项目 Rust 代码或动画事件的用户回调**。隔离加载沿用编辑器已注册的内置 codec，未知 Behavior 作为数据保留；渲染只刷新派生变换、骨骼和 Morph，不调用推进行为的 `Engine.update`。依赖脚本、物理或外部状态产生的动作，应在后续明确定义的烘焙流程中转换为可采样数据；预演不复现完整运行中的应用。
 

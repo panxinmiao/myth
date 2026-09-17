@@ -32,6 +32,12 @@ pub fn prepare(
     after: &SceneDocument,
     loaded: &LoadedScene,
 ) -> Result<PreparedAnimationUpdate> {
+    if !before.animation.sequences.is_empty() || !after.animation.sequences.is_empty() {
+        return Err(SceneIoError::Unsupported(
+            "Sequence bindings require rebuilding the isolated runtime after an animation edit"
+                .into(),
+        ));
+    }
     if !same_non_animation(before, after)
         || before.animation.skeletons != after.animation.skeletons
         || before.animation.skins != after.animation.skins

@@ -36,6 +36,10 @@ pub struct SampledAction {
 pub struct AnimationSample {
     pub requested_time: f32,
     pub actions: Vec<SampledAction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence_time: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -95,6 +99,48 @@ impl AnimationInspection {
         Ok(AnimationSample {
             requested_time: time,
             actions,
+            sequence: None,
+            sequence_time: None,
+        })
+    }
+
+    /// Evaluate the same scene-time schedule as Play and Shot output, without
+    /// behaviors/events. Reuses this inspection's authored baseline on switches.
+    pub fn sample_sequence(
+        &mut self,
+        loaded: &mut LoadedScene,
+        sequence: &str,
+        time: f32,
+    ) -> Result<AnimationSample, String> {
+        if !time.is_finite() || time < 0.0 || time > 1.0e6 {
+            return Err(
+                "Sequence sample time must be finite and within 0..1000000 seconds.".into(),
+            );
+        }
+        if !loaded.bindings.animation.sequences.contains_key(sequence) {
+            return Err("Sequence ID is absent from this observation.".into());
+        }
+        if self
+            .baseline
+            .as_ref()
+            .is_none_or(|baseline| !baseline.belongs_to(loaded))
+        {
+            self.baseline = Some(Arc::new(PoseBaseline::capture(loaded)?));
+        }
+        let baseline = self.baseline.as_ref().expect("captured baseline");
+        baseline.validate_structure(loaded)?;
+        // Restore a previous clip audition or sequence before evaluating. Only
+        // the private runtime changes, never loaded.bindings or SceneDocument.
+        loaded.scene.set_active_sequence(None)?;
+        baseline.restore(loaded);
+        loaded.scene.set_active_sequence(Some(sequence))?;
+        loaded.scene.seek_sequence(time)?;
+        loaded.scene.set_sequence_playing(false);
+        Ok(AnimationSample {
+            requested_time: time,
+            actions: Vec::new(),
+            sequence: Some(sequence.into()),
+            sequence_time: loaded.scene.sequence_time(),
         })
     }
 }
@@ -423,6 +469,163 @@ mod tests {
             loaded.scene.active_camera,
             Some(loaded.bindings.nodes["camera"])
         );
+    }
+
+    #[tokio::test]
+    async fn sequence_inspection_and_transport_share_time_without_pose_or_behavior_leaks() {
+        use myth_scene_io::{
+            AnimationSequenceDocument, SequenceSectionDocument, SequenceTrackDocument,
+        };
+        let mut source = document();
+        source.animation.sequences.insert(
+            "main".into(),
+            AnimationSequenceDocument {
+                name: "Scheduled motion".into(),
+                duration: 5.0,
+                looping: false,
+                tracks: vec![SequenceTrackDocument {
+                    id: "movement".into(),
+                    name: "Movement".into(),
+                    player: "target".into(),
+                    sections: vec![SequenceSectionDocument {
+                        id: "move".into(),
+                        action: "Object action".into(),
+                        start: 1.0,
+                        end: 4.0,
+                        source_start: 0.0,
+                        source_end: None,
+                        speed: 1.0,
+                        looping: true,
+                        fade_in: 0.0,
+                        fade_out: 0.0,
+                    }],
+                }],
+            },
+        );
+        let original = source.clone();
+        let mut loaded = load(&source).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        loaded.scene.add_logic(CountLifecycle(calls.clone()));
+        let mut sampler = AnimationInspection::default();
+        sampler.sample_sequence(&mut loaded, "main", 2.25).unwrap();
+        let expected = node(&loaded, "target");
+        assert_eq!(expected.local.translation, [2.5, 0.0, 0.0]);
+        sampler.sample_sequence(&mut loaded, "main", 5.0).unwrap();
+        sampler
+            .sample(
+                &mut loaded,
+                &[
+                    selection("target", "Object action"),
+                    selection("camera", "Camera action"),
+                ],
+                4.0,
+            )
+            .unwrap();
+        let sample = sampler.sample_sequence(&mut loaded, "main", 2.25).unwrap();
+        assert_eq!(sample.sequence.as_deref(), Some("main"));
+        assert_eq!(sample.sequence_time, Some(2.25));
+        assert_eq!(node(&loaded, "target"), expected);
+        assert_eq!(
+            node(&loaded, "camera").local,
+            source
+                .nodes
+                .iter()
+                .find(|node| node.id == "camera")
+                .unwrap()
+                .transform
+        );
+        let before_error = node(&loaded, "target");
+        assert!(
+            sampler
+                .sample_sequence(&mut loaded, "missing", 1.0)
+                .is_err()
+        );
+        assert!(
+            sampler
+                .sample_sequence(&mut loaded, "main", f32::NAN)
+                .is_err()
+        );
+        assert_eq!(node(&loaded, "target"), before_error);
+        loaded.scene.seek_sequence(1.0).unwrap();
+        loaded.scene.set_sequence_playing(true);
+        let mut transport = crate::animation::preview::PreviewController::for_sequence(true);
+        transport.advance(&mut loaded, &myth::resources::Input::default(), 1.25);
+        assert_eq!(node(&loaded, "target"), expected);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(source, original);
+        assert_eq!(loaded.bindings.animation, original.animation);
+    }
+
+    #[tokio::test]
+    async fn selecting_a_different_sequence_keeps_unowned_authored_pose_for_transport_and_shots() {
+        use myth_scene_io::{
+            AnimationSequenceDocument, SequenceSectionDocument, SequenceTrackDocument,
+        };
+        let mut source = document();
+        // Explicit neutral animation data can legitimately differ from the
+        // authored scene pose (e.g. a retained imported rest transform).
+        source
+            .animation
+            .rest_transforms
+            .insert("target".into(), TransformDocument::default());
+        let make_sequence = |player: &str, action: &str| AnimationSequenceDocument {
+            name: player.into(),
+            duration: 4.0,
+            looping: false,
+            tracks: vec![SequenceTrackDocument {
+                id: "track".into(),
+                name: "Track".into(),
+                player: player.into(),
+                sections: vec![SequenceSectionDocument {
+                    id: "section".into(),
+                    action: action.into(),
+                    start: 0.0,
+                    end: 4.0,
+                    source_start: 0.0,
+                    source_end: None,
+                    speed: 1.0,
+                    looping: true,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                }],
+            }],
+        };
+        source
+            .animation
+            .sequences
+            .insert("startup".into(), make_sequence("target", "Object action"));
+        source
+            .animation
+            .sequences
+            .insert("camera".into(), make_sequence("camera", "Camera action"));
+        source.animation.active_sequence = Some("startup".into());
+        let mut loaded = load(&source).await;
+        assert_eq!(node(&loaded, "target").local.translation, [9.0, 0.0, 0.0]);
+        let mut sampler = AnimationInspection::default();
+        sampler.sample_sequence(&mut loaded, "camera", 1.0).unwrap();
+        assert_eq!(node(&loaded, "target").local.translation, [9.0, 0.0, 0.0]);
+        sampler
+            .sample_sequence(&mut loaded, "startup", 0.5)
+            .unwrap();
+        assert_eq!(node(&loaded, "target").local.translation, [1.0, 0.0, 0.0]);
+        sampler.sample_sequence(&mut loaded, "camera", 1.0).unwrap();
+        assert_eq!(node(&loaded, "target").local.translation, [9.0, 0.0, 0.0]);
+
+        // UI audition and Shot output both initialize via this sampler, then
+        // use the core's advance/seek without repeating baseline restoration.
+        loaded.scene.set_sequence_playing(true);
+        let mut transport = crate::animation::preview::PreviewController::for_sequence(true);
+        transport.advance(&mut loaded, &myth::resources::Input::default(), 0.5);
+        let mut shot = load(&source).await;
+        AnimationInspection::default()
+            .sample_sequence(&mut shot, "camera", 0.0)
+            .unwrap();
+        shot.scene.seek_sequence(1.5).unwrap();
+        assert_eq!(node(&loaded, "target"), node(&shot, "target"));
+        assert_eq!(node(&loaded, "camera"), node(&shot, "camera"));
+        assert_eq!(node(&shot, "target").local.translation, [9.0, 0.0, 0.0]);
+        assert_eq!(loaded.bindings.animation, source.animation);
+        assert_eq!(shot.bindings.animation, source.animation);
     }
 
     #[tokio::test]

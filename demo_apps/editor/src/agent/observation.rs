@@ -1,13 +1,41 @@
 //! Encode the engine's final-LDR readback, cropped to the scene viewport.
 //! The renderer excludes surface-only UI overlays from this capture path.
 
-use super::protocol::MAX_IMAGE_BYTES;
+mod diagnostics;
+
+use super::protocol::{MAX_IMAGE_BYTES, ToolReply};
 use base64::Engine as _;
+use diagnostics::DiagnosticsAccumulator;
 use myth::renderer::core::{FrameReadback, FrameReadbackColorSpace, FrameReadbackPixelFormat};
+use serde_json::{Value, json};
+
+pub use diagnostics::ViewportDiagnostics;
 
 pub const MAX_IMAGE_EDGE: u32 = 1280;
 
-pub fn encode_viewport(frame: FrameReadback, crop: [u32; 4]) -> Result<(String, [u32; 2]), String> {
+pub struct EncodedViewport {
+    pub image: String,
+    pub dimensions: [u32; 2],
+    pub diagnostics: ViewportDiagnostics,
+}
+
+impl EncodedViewport {
+    /// Image and measurements always describe the same captured frame. The
+    /// caller rejects stale revisions before publishing this reply.
+    pub fn into_tool_reply(self, capture: Option<Value>) -> ToolReply {
+        ToolReply {
+            value: json!({
+                "ok": true,
+                "capture": capture,
+                "image_dimensions": self.dimensions,
+                "image_diagnostics": self.diagnostics,
+            }),
+            image: Some(self.image),
+        }
+    }
+}
+
+pub fn encode_viewport(frame: FrameReadback, crop: [u32; 4]) -> Result<EncodedViewport, String> {
     let [x, y, width, height] = crop;
     if width == 0
         || height == 0
@@ -24,12 +52,14 @@ pub fn encode_viewport(frame: FrameReadback, crop: [u32; 4]) -> Result<(String, 
         .ok_or("Invalid frame readback pixels")?;
     let mut image = image::imageops::crop_imm(&source, x, y, width, height).to_image();
     drop(source);
+    let mut diagnostics = DiagnosticsAccumulator::new(frame.color_space);
     // Work only on the scene crop. Normalize physical surface order and its
     // transfer function before resizing; captures are always opaque.
     for pixel in image.pixels_mut() {
         if frame.pixel_format == FrameReadbackPixelFormat::Bgra8 {
             pixel.0.swap(0, 2);
         }
+        diagnostics.observe(&pixel.0);
         if frame.color_space == FrameReadbackColorSpace::Linear {
             for value in &mut pixel.0[..3] {
                 let linear = f32::from(*value) / 255.0;
@@ -43,6 +73,7 @@ pub fn encode_viewport(frame: FrameReadback, crop: [u32; 4]) -> Result<(String, 
         }
         pixel.0[3] = 255;
     }
+    let diagnostics = diagnostics.finish(crop);
     let image = image::DynamicImage::ImageRgba8(image);
     let mut image = if width > MAX_IMAGE_EDGE || height > MAX_IMAGE_EDGE {
         image.resize(
@@ -59,7 +90,11 @@ pub fn encode_viewport(frame: FrameReadback, crop: [u32; 4]) -> Result<(String, 
         .write_to(&mut png, image::ImageFormat::Png)
         .map_err(|error| format!("Could not encode viewport: {error}"))?;
     if let Some(uri) = bounded_data_url("data:image/png;base64,", png.get_ref()) {
-        return Ok((uri, dimensions));
+        return Ok(EncodedViewport {
+            image: uri,
+            dimensions,
+            diagnostics,
+        });
     }
     // Noisy render targets can exceed the transport budget as PNG. Prefer a
     // quality-80 JPEG before reducing the image further. Bound the complete
@@ -76,7 +111,11 @@ pub fn encode_viewport(frame: FrameReadback, crop: [u32; 4]) -> Result<(String, 
             )
             .map_err(|error| format!("Could not encode viewport: {error}"))?;
         if let Some(uri) = bounded_data_url("data:image/jpeg;base64,", &jpeg) {
-            return Ok((uri, [image.width(), image.height()]));
+            return Ok(EncodedViewport {
+                image: uri,
+                dimensions: [image.width(), image.height()],
+                diagnostics,
+            });
         }
         image = image.resize(
             (image.width() / 2).max(1),
@@ -115,13 +154,20 @@ mod tests {
     }
     #[test]
     fn crop_normalizes_bgra_and_excludes_other_pixels() {
-        let (uri, dimensions) = encode_viewport(frame(), [1, 0, 1, 1]).unwrap();
+        let EncodedViewport {
+            image: uri,
+            dimensions,
+            diagnostics,
+        } = encode_viewport(frame(), [1, 0, 1, 1]).unwrap();
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(uri.split_once(',').unwrap().1)
             .unwrap();
         let png = image::load_from_memory(&bytes).unwrap().to_rgba8();
         assert_eq!(dimensions, [1, 1]);
         assert_eq!(png.get_pixel(0, 0).0, [120, 110, 100, 255]);
+        assert_eq!(diagnostics.pixel_count, 1);
+        assert_eq!(diagnostics.measured_viewport_pixels, [1, 0, 1, 1]);
+        assert_eq!(diagnostics.dark_pixel_fraction, 0.0);
     }
     #[test]
     fn invalid_crop_and_pixel_length_are_rejected() {
@@ -152,12 +198,20 @@ mod tests {
             color_space: FrameReadbackColorSpace::Linear,
             pixels: vec![0, 1, 255, 0, 64, 128, 255, 127],
         };
-        let (uri, dimensions) = encode_viewport(linear, [0, 0, 2, 1]).unwrap();
+        let EncodedViewport {
+            image: uri,
+            dimensions,
+            diagnostics,
+        } = encode_viewport(linear, [0, 0, 2, 1]).unwrap();
         assert_eq!(dimensions, [2, 1]);
         assert!(uri.starts_with("data:image/png;base64,"));
         let image = decode(&uri);
         assert_eq!(image.get_pixel(0, 0).0, [0, 13, 255, 255]);
         assert_eq!(image.get_pixel(1, 0).0, [137, 188, 255, 255]);
+        let expected =
+            (0.7152 / 255.0 + 0.0722 + 0.2126 * 64.0 / 255.0 + 0.7152 * 128.0 / 255.0 + 0.0722)
+                / 2.0;
+        assert!((diagnostics.luminance.mean - expected).abs() < 1e-12);
     }
 
     #[test]
@@ -169,12 +223,17 @@ mod tests {
             color_space: FrameReadbackColorSpace::Srgb,
             pixels: [12, 34, 56, 255].repeat(2560 * 640),
         };
-        let (uri, dimensions) = encode_viewport(frame, [0, 0, 2560, 640]).unwrap();
+        let EncodedViewport {
+            image: uri,
+            dimensions,
+            diagnostics,
+        } = encode_viewport(frame, [0, 0, 2560, 640]).unwrap();
         assert_eq!(dimensions, [1280, 320]);
         let image = decode(&uri);
         assert_eq!(image.dimensions(), (1280, 320));
         assert_eq!(image.get_pixel(640, 160).0, [12, 34, 56, 255]);
         assert!(uri.len() <= MAX_IMAGE_BYTES);
+        assert_eq!(diagnostics.pixel_count, 2560 * 640);
     }
 
     #[test]
@@ -195,10 +254,70 @@ mod tests {
             color_space: FrameReadbackColorSpace::Srgb,
             pixels,
         };
-        let (uri, dimensions) = encode_viewport(frame, [0, 0, 1280, 1280]).unwrap();
+        let EncodedViewport {
+            image: uri,
+            dimensions,
+            diagnostics,
+        } = encode_viewport(frame, [0, 0, 1280, 1280]).unwrap();
         assert!(uri.starts_with("data:image/jpeg;base64,"));
         assert!(uri.len() <= MAX_IMAGE_BYTES);
         assert_eq!(dimensions, [1280, 1280]);
         assert_eq!(decode(&uri).dimensions(), (1280, 1280));
+        assert_eq!(diagnostics.pixel_count, 1280 * 1280);
+        assert_eq!(
+            diagnostics.source,
+            "final_ldr_viewport_before_resize_and_compression"
+        );
+    }
+
+    #[test]
+    fn tool_reply_preserves_capture_identity_and_separates_diagnostics_from_image() {
+        let captured = encode_viewport(frame(), [1, 0, 1, 1]).unwrap();
+        let metadata = json!({"base_revision":42,"proposal_id":"candidate-7","runtime_camera_id":"camera-2","animation_inspection":{"sample_id":"sample-3"}});
+        let reply = captured.into_tool_reply(Some(metadata.clone()));
+        assert_eq!(reply.value["capture"], metadata);
+        assert_eq!(reply.value["image_dimensions"], json!([1, 1]));
+        assert_eq!(reply.value["image_diagnostics"]["pixel_count"], 1);
+        assert_eq!(
+            reply.value["image_diagnostics"]["measured_viewport_pixels"],
+            json!([1, 0, 1, 1])
+        );
+        assert!(
+            reply.value["image_diagnostics"]["limitations"][0]
+                .as_str()
+                .unwrap()
+                .contains("do not prove HDR clipping")
+        );
+        assert!(reply.image.unwrap().starts_with("data:image/png;base64,"));
+        // Statistics remain in the bounded text result, never duplicating image data.
+        assert!(serde_json::to_vec(&reply.value).unwrap().len() < 8 * 1024);
+    }
+
+    #[test]
+    fn measurements_exclude_outside_crop_and_precede_downsampling() {
+        let mut pixels = vec![255, 255, 255, 255];
+        for _ in 0..1280 {
+            pixels.extend_from_slice(&[0, 0, 0, 255, 255, 255, 255, 255]);
+        }
+        pixels.extend_from_slice(&[255, 255, 255, 255]);
+        let frame = FrameReadback {
+            width: 2562,
+            height: 1,
+            pixel_format: FrameReadbackPixelFormat::Rgba8,
+            color_space: FrameReadbackColorSpace::Srgb,
+            pixels,
+        };
+        let capture = encode_viewport(frame, [1, 0, 2560, 1]).unwrap();
+        assert_eq!(capture.dimensions, [1280, 1]);
+        assert_eq!(capture.diagnostics.pixel_count, 2560);
+        assert_eq!(capture.diagnostics.dark_pixel_fraction, 0.5);
+        assert_eq!(capture.diagnostics.near_white_pixel_fraction, 0.5);
+        assert_eq!(capture.diagnostics.luminance.mean, 0.5);
+        assert_eq!(capture.diagnostics.luminance.p50, 0.0);
+        assert_eq!(capture.diagnostics.luminance.p95, 1.0);
+        // Downsampling blends neighboring dark/light source pixels. Computing
+        // statistics from this transport image would lose their distribution.
+        let image = decode(&capture.image);
+        assert!((1..255).contains(&image.get_pixel(640, 0)[0]));
     }
 }

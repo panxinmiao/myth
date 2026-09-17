@@ -21,6 +21,8 @@ pub struct Shot {
     pub id: String,
     pub name: String,
     pub camera: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<String>,
     pub actions: Vec<ActionSelection>,
     pub start_frame: u32,
     /// Exclusive: the default 0..120 range emits frames 0 through 119.
@@ -36,6 +38,7 @@ impl Default for Shot {
             id: uuid::Uuid::new_v4().to_string(),
             name: "Shot".into(),
             camera: String::new(),
+            sequence: None,
             actions: Vec::new(),
             start_frame: 0,
             end_frame: 120,
@@ -53,6 +56,12 @@ impl Shot {
         text(&self.id, 128, false, "Shot ID")?;
         text(&self.name, 256, false, "Shot name")?;
         text(&self.camera, 1024, true, "Camera reference")?;
+        if let Some(sequence) = &self.sequence {
+            text(sequence, 1024, false, "Sequence reference")?;
+            if !self.actions.is_empty() {
+                return Err("A Shot uses either one sequence or explicit clip actions; clear the actions before choosing a sequence.".into());
+            }
+        }
         if !(1..=120).contains(&self.fps) {
             return Err("Shot FPS must be between 1 and 120.".into());
         }
@@ -208,6 +217,18 @@ pub fn validate_references(document: &SceneDocument, shot: &Shot) -> Result<(), 
     {
         return Err("Choose an existing scene camera for this Shot.".into());
     }
+    if let Some(id) = &shot.sequence {
+        return document
+            .animation
+            .sequences
+            .get(id)
+            .ok_or_else(|| {
+                "The Shot's sequence is missing. Select another sequence or choose clip actions."
+                    .to_owned()
+            })?
+            .validate(&document.animation)
+            .map_err(|error| error.to_string());
+    }
     let mut selected_actions = BTreeSet::new();
     let mut properties = BTreeSet::new();
     for selection in &shot.actions {
@@ -320,6 +341,50 @@ mod tests {
         });
         shot.validate().unwrap();
         assert!(validate_references(&session.document, &shot).is_err());
+    }
+
+    #[test]
+    fn shot_sequence_reference_is_optional_exclusive_and_validated_before_render() {
+        let mut session = EditorSession::new(".".into()).unwrap();
+        let mut shot = Shot {
+            camera: session.document.active_camera.clone().unwrap(),
+            ..Default::default()
+        };
+        let legacy = serde_json::to_value(&shot).unwrap();
+        assert!(legacy.get("sequence").is_none());
+        assert_eq!(serde_json::from_value::<Shot>(legacy).unwrap(), shot);
+        session.document.animation.sequences.insert(
+            "main".into(),
+            myth_scene_io::AnimationSequenceDocument {
+                name: "Main sequence".into(),
+                duration: 5.0,
+                looping: false,
+                tracks: vec![],
+            },
+        );
+        shot.sequence = Some("main".into());
+        validate_references(&session.document, &shot).unwrap();
+        let saved = write(
+            &session.document,
+            &PrevisDocument {
+                shots: vec![shot.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(read(&saved).unwrap().shots[0].sequence, shot.sequence);
+        shot.actions.push(ActionSelection {
+            player: "actor".into(),
+            action: "Walk".into(),
+        });
+        assert!(shot.validate().unwrap_err().contains("either one sequence"));
+        shot.actions.clear();
+        shot.sequence = Some("missing".into());
+        assert!(
+            validate_references(&session.document, &shot)
+                .unwrap_err()
+                .contains("missing")
+        );
     }
 
     #[test]

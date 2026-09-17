@@ -125,6 +125,9 @@ pub struct ShotParameters {
     pub name: String,
     pub camera: EntityRef,
     pub actions: Vec<ShotActionReference>,
+    /// Scene-time sequence; mutually exclusive with legacy clip audition actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<String>,
     pub start_frame: u32,
     pub end_frame: u32,
     pub fps: u32,

@@ -9,4 +9,6 @@ pub mod pose;
 pub mod preview;
 pub mod runtime_sync;
 pub mod selection;
+pub mod sequence_authoring;
+pub mod sequence_panel;
 pub mod workbench;

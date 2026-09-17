@@ -485,6 +485,38 @@ fn draw_draft(ui: &mut egui::Ui, document: &SceneDocument, shot: &mut Shot) {
         ));
     });
     ui.horizontal_wrapped(|ui| {
+        ui.label("Animation source");
+        let selected_name = shot.sequence.as_ref().map_or_else(
+            || "Clip actions / static".to_owned(),
+            |id| {
+                document.animation.sequences.get(id).map_or_else(
+                    || format!("Missing sequence [{id}]"),
+                    |sequence| sequence.name.clone(),
+                )
+            },
+        );
+        display_name::combo_box(ui, "shot_sequence", &selected_name, |ui| {
+            let before = shot.sequence.clone();
+            ui.selectable_value(&mut shot.sequence, None, "Clip actions / static");
+            for (id, sequence) in &document.animation.sequences {
+                display_name::selectable_value(
+                    ui,
+                    &mut shot.sequence,
+                    Some(id.clone()),
+                    id,
+                    &sequence.name,
+                );
+            }
+            if before != shot.sequence && shot.sequence.is_some() {
+                shot.actions.clear();
+            }
+        });
+    });
+    if shot.sequence.is_some() {
+        ui.weak("The Shot samples this sequence at its output frame time. Section ranges, looping and fades use the sequence settings.");
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
         ui.label("Actions");
         ui.add_enabled_ui(shot.actions.len() < MAX_INSPECTION_ACTIONS, |ui| {
             ui.menu_button("Add action", |ui| {
@@ -745,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn adding_a_shot_action_keeps_other_actions_from_the_same_player() {
+    fn shot_controls_keep_disjoint_actions_and_clear_them_when_selecting_a_sequence() {
         use myth_scene_io::{AnimationActionDocument, AnimationPlayerDocument, NodeDocument};
 
         fn frame(
@@ -788,6 +820,15 @@ mod tests {
                 .insert(action.into(), AnimationActionDocument::new(action, vec![]));
         }
         document.animation.players.insert("actor".into(), player);
+        document.animation.sequences.insert(
+            "main".into(),
+            myth_scene_io::AnimationSequenceDocument {
+                name: "Main sequence".into(),
+                duration: 5.0,
+                looping: false,
+                tracks: vec![],
+            },
+        );
         let mut shot = Shot {
             actions: vec![ActionSelection {
                 player: "actor".into(),
@@ -834,5 +875,33 @@ mod tests {
                 },
             ]
         );
+        for label in ["Clip actions / static", "Main sequence"] {
+            frame(&context, &document, &mut shot, vec![]);
+            let output = frame(&context, &document, &mut shot, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| position(&shape.shape, label))
+                .unwrap_or_else(|| panic!("visible sequence choice: {label}"));
+            for pressed in [true, false] {
+                frame(
+                    &context,
+                    &document,
+                    &mut shot,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        }
+        assert_eq!(shot.sequence.as_deref(), Some("main"));
+        assert!(shot.actions.is_empty());
+        shot.validate().unwrap();
     }
 }

@@ -79,7 +79,9 @@ assets/characters/
 
 Assistant 先通过 `query_character_library` 查询角色、动作类别、标签、时长和运动模式，使用返回的精确 ID。随后通过 `prepare_character` 的 `add` 或 `apply_motion` 在隔离候选中创建角色或绑定动作；已有候选可以继续加入站位、相机和动画修改。`query_scene`、`inspect_animation` 与 `preview_animation` 用于检查实例、轨道和动作效果。
 
-在 Shot 或 Assistant 动画检查中，可以同时选择同一个 player 下的骨骼动作和外层路线。一次最多选择 16 个 action；所选动作不能重复，也不能同时驱动同一节点的同一动画属性。这样可以一起检查角色姿态、行进路线和相机构图。Shot 的帧率、时间范围和输出设置见[场景预演指南](editor-previs.md)。
+需要“走到桌前后停止并待机”等完整表演时，使用[场景动画编排](editor-sequences.md)。Assistant 的 `prepare_sequence` 可以生成带减速和 Walk→Idle 过渡的可编辑序列；通过 `preview_sequence` 检查场景时间，并让 Shot 引用该序列。
+
+在单片段试听中，仍可同时选择同一个 player 下的骨骼动作和外层路线。一次最多选择 16 个 action；所选动作不能重复，也不能同时驱动同一节点的同一动画属性。这种试听不执行序列排期。Shot 的帧率、时间范围和输出设置见[场景预演指南](editor-previs.md)。
 
 候选准备好后，由用户在 Assistant 面板审核并 **Apply proposal**；同一候选中的修改一起应用，一次 Undo 可撤销。Discard 不改变作者场景。查询和准备工具只使用登记的角色、动作 ID，不接受模型自行填写文件路径或从网络下载购买内容。完整候选工作流见[场景创作助手指南](editor-agent.md)。
 
