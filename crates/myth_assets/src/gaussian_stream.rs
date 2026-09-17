@@ -3317,7 +3317,9 @@ mod tests {
             let state = manager.state.lock();
             let source = &state.sources[&first];
             assert_eq!(source.chunks[&ChunkKey::Data(first_fine)].references, 5);
-            assert_eq!(source.chunks[&ChunkKey::Data(first_fine)].priority, 0.8);
+            assert!(
+                (source.chunks[&ChunkKey::Data(first_fine)].priority - 0.8).abs() < f32::EPSILON
+            );
             assert_incremental_chunk_state(source);
         }
         let loading = manager.update();
@@ -3376,7 +3378,7 @@ mod tests {
         let state = manager.state.lock();
         let source = &state.sources[&handle];
         assert_eq!(source.chunks[&ChunkKey::Data(fine)].references, 2);
-        assert_eq!(source.chunks[&ChunkKey::Data(fine)].priority, 0.1);
+        assert!((source.chunks[&ChunkKey::Data(fine)].priority - 0.1).abs() < f32::EPSILON);
         assert_incremental_chunk_state(source);
     }
 

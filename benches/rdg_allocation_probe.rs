@@ -309,6 +309,23 @@ fn run_view_publication_allocation_scenarios() {
             scene.add_node(Node::new());
         }
         scene.prepare_render();
+        // Finish construction and release its historical capacity before
+        // measuring the stable publication path. Scene already reclaims idle
+        // journal/transform capacity every 300 acknowledgements; otherwise the
+        // two cases below cross that maintenance boundary with construction's
+        // 10,000-node high-water mark still retained. Keep that existing
+        // lifecycle work visible, but outside the zero-allocation plateau.
+        drop(scene.publish_frame());
+        let journal_before = scene.render_mutation_journal_stats();
+        assert!(!scene.render_mutations().requires_full_rebuild);
+        assert_eq!(journal_before.pending_entries, 0);
+        let (_, journal_maintenance) = measure(|| scene.trim_render_mutation_journal());
+        let (_, transform_maintenance) = measure(|| scene.trim_transform_update_capacity());
+        let journal_after = scene.render_mutation_journal_stats();
+        println!(
+            "view_publication_setup nodes={count} journal_bytes_before={} journal_bytes_after={} journal_maintenance={journal_maintenance:?} transform_maintenance={transform_maintenance:?}",
+            journal_before.estimated_retained_bytes, journal_after.estimated_retained_bytes,
+        );
         let sample = Camera::new_perspective(60.0, 1.0, 0.1).sample();
         let mut views = [ViewInstance::new(), ViewInstance::new()];
         for view_count in [1, 2] {
@@ -326,7 +343,7 @@ fn run_view_publication_allocation_scenarios() {
             for _ in 0..32 {
                 run();
             }
-            let (_, stats) = measure(|| {
+            let ((), stats) = measure(|| {
                 for _ in 0..128 {
                     run();
                 }
@@ -346,7 +363,7 @@ fn run_view_publication_allocation_scenarios() {
         for _ in 0..32 {
             black_box(harness.run());
         }
-        let (_, stats) = measure(|| {
+        let ((), stats) = measure(|| {
             for _ in 0..128 {
                 black_box(harness.run());
             }

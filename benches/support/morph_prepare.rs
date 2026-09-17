@@ -90,9 +90,9 @@ impl MorphPrepareFixture {
         mesh.update_morph_uniforms();
         mesh.set_morph_target_influences(&current);
 
-        // `init_morph_targets` materialized the lazy CpuBuffer above. Execute
-        // packing once so every remaining one-time path is also outside the
-        // Criterion timer and allocation counter.
+        // The explicit legacy update above materialized its lazy CpuBuffer.
+        // Execute packing once so every remaining one-time path is also
+        // outside the Criterion timer and allocation counter.
         mesh.prepare_morph_uniforms();
         let fixture = Self { case, mesh };
         fixture.validate();

@@ -1250,7 +1250,7 @@ mod tests {
     fn publish_environment(
         feature: &mut EnvironmentCacheFeature,
         registry: &mut HistoryRegistry,
-        snapshot: EnvironmentCacheSnapshot,
+        snapshot: &EnvironmentCacheSnapshot,
     ) {
         let receipts = [
             publish(registry, snapshot.base_plan.unwrap()),
@@ -1271,7 +1271,7 @@ mod tests {
             &texture_environment(100, true),
             1,
         );
-        publish_environment(&mut feature, &mut registry, published);
+        publish_environment(&mut feature, &mut registry, &published);
 
         // A replacement of either storage alone changes the interpretation
         // of a source handle, even if every public version remains identical.
@@ -1327,9 +1327,9 @@ mod tests {
         let mut second_environment = texture_environment(100, true);
         second_environment.pmrem_size = 64;
         let a = extract_texture(&mut feature, &mut registry, &first, &first_environment, 1);
-        publish_environment(&mut feature, &mut registry, a);
+        publish_environment(&mut feature, &mut registry, &a);
         let b = extract_texture(&mut feature, &mut registry, &second, &second_environment, 2);
-        publish_environment(&mut feature, &mut registry, b);
+        publish_environment(&mut feature, &mut registry, &b);
         assert_ne!(a.pmrem_texture(), b.pmrem_texture());
 
         for attempt in 3..9 {
@@ -1365,7 +1365,7 @@ mod tests {
             &texture_environment(100, true),
             1,
         );
-        publish_environment(&mut feature, &mut registry, published);
+        publish_environment(&mut feature, &mut registry, &published);
         let warm = extract_texture(
             &mut feature,
             &mut registry,
@@ -1392,7 +1392,7 @@ mod tests {
             &texture_environment(100, true),
             1,
         );
-        publish_environment(&mut feature, &mut registry, a);
+        publish_environment(&mut feature, &mut registry, &a);
         let a_cache = a.pmrem_plan.unwrap().commit.unwrap().cache_id;
         let b = extract_texture(
             &mut feature,
@@ -1401,7 +1401,7 @@ mod tests {
             &texture_environment(200, true),
             SCENE_CACHE_TTL,
         );
-        publish_environment(&mut feature, &mut registry, b);
+        publish_environment(&mut feature, &mut registry, &b);
         drop(first);
         assert!(
             first_owner.upgrade().is_some(),

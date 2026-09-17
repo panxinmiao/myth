@@ -14,6 +14,8 @@ const GPU_DRAIN_TIMEOUT: Duration = Duration::from_mins(1);
 pub(crate) struct SerializedGpuSample {
     pub(crate) renderer_frame: u64,
     pub(crate) total_ns: u64,
+    /// Encoder-recorded staging copies only; excludes queue-owned uploads.
+    pub(crate) upload_prefix_ns: u64,
     pub(crate) pass_ns: Vec<u64>,
     pub(crate) pass_present: Vec<bool>,
 }
@@ -110,6 +112,7 @@ fn record_completed_sample(
     samples.push(SerializedGpuSample {
         renderer_frame: timings.renderer_frame(),
         total_ns: timings.gpu_total_ns() as u64,
+        upload_prefix_ns: timings.upload_prefix_ns() as u64,
         pass_ns,
         pass_present,
     });

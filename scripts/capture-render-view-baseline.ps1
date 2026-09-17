@@ -6,6 +6,10 @@
 .DESCRIPTION
     Runs existing benchmarks serially, with the locked offline dependency set.
     SourceRoot can be an isolated checkout; this script never changes revisions.
+    Builds default to a target directory isolated by the resolved source commit.
+    CargoTargetDirectory remains an explicit override; do not share an override
+    between revisions, because timestamp-based freshness can reuse stale local
+    workspace artifacts from another checkout.
     Quick selects a small measured workload, not a formal performance gate.
 .EXAMPLE
     pwsh scripts/capture-render-view-baseline.ps1 -Stage before -Case Quick -PlanOnly
@@ -43,11 +47,6 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $scriptRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $sourceDirectory = if ($SourceRoot) { [IO.Path]::GetFullPath($SourceRoot) } else { $scriptRoot }
-$targetDirectory = if ($CargoTargetDirectory) {
-    [IO.Path]::GetFullPath($CargoTargetDirectory)
-} else {
-    Join-Path $scriptRoot 'target'
-}
 
 function Get-ToolPath([string]$Name) {
     $command = Get-Command $Name -CommandType Application -ErrorAction Stop | Select-Object -First 1
@@ -152,6 +151,15 @@ if (-not (Test-Path -LiteralPath (Join-Path $sourceDirectory 'Cargo.lock') -Path
 $initialStamp = Get-SourceStamp
 if ($initialStamp.Status -and -not $AllowDirty) {
     throw 'SourceRoot is dirty. Use an isolated clean checkout for a baseline, or explicitly use -AllowDirty for non-authoritative local experiments.'
+}
+# Resolve the source identity before choosing a build directory. Separate
+# checkouts may contain identical timestamps, so their local crate artifacts
+# must not share Cargo's freshness cache. PlanOnly computes this path but never
+# creates it or invokes Cargo; explicit overrides remain the caller's choice.
+$targetDirectory = if ($CargoTargetDirectory) {
+    [IO.Path]::GetFullPath($CargoTargetDirectory)
+} else {
+    Join-Path $scriptRoot "target/render-view-builds/$($initialStamp.Revision)"
 }
 
 $commonArguments = @('bench', '--locked', '--offline', '--profile', 'release', '-j', '1',
