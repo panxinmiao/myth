@@ -512,8 +512,6 @@ fn draw_draft(ui: &mut egui::Ui, document: &SceneDocument, shot: &mut Shot) {
                                             .on_hover_text(action)
                                             .clicked()
                                         {
-                                            shot.actions
-                                                .retain(|selection| selection.player != *player_id);
                                             shot.actions.push(ActionSelection {
                                                 player: player_id.clone(),
                                                 action: action.clone(),
@@ -744,5 +742,95 @@ mod tests {
         assert_eq!(state.draft.as_ref().unwrap().name, "My pending edit");
         assert_ne!(state.source.as_ref(), previs.shots.first());
         assert!(state.has_pending_changes());
+    }
+
+    #[test]
+    fn adding_a_shot_action_keeps_other_actions_from_the_same_player() {
+        use myth_scene_io::{AnimationActionDocument, AnimationPlayerDocument, NodeDocument};
+        let mut document = SceneDocument::new();
+        document.nodes.push(NodeDocument::new("actor"));
+        let mut player = AnimationPlayerDocument::default();
+        for action in ["Walk", "Placement"] {
+            player
+                .actions
+                .insert(action.into(), AnimationActionDocument::new(action, vec![]));
+        }
+        document.animation.players.insert("actor".into(), player);
+        let mut shot = Shot {
+            actions: vec![ActionSelection {
+                player: "actor".into(),
+                action: "Walk".into(),
+            }],
+            ..Default::default()
+        };
+        let context = egui::Context::default();
+        fn frame(
+            context: &egui::Context,
+            document: &SceneDocument,
+            shot: &mut Shot,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default()
+                        .show_inside(root, |ui| draw_draft(ui, document, shot));
+                },
+            )
+        }
+        fn position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| position(shape, label)),
+                _ => None,
+            }
+        }
+        for label in ["Add action", "actor", "Placement"] {
+            frame(&context, &document, &mut shot, vec![]);
+            let output = frame(&context, &document, &mut shot, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| position(&shape.shape, label))
+                .unwrap_or_else(|| panic!("visible menu entry: {label}"));
+            for pressed in [true, false] {
+                frame(
+                    &context,
+                    &document,
+                    &mut shot,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        }
+        assert_eq!(
+            shot.actions,
+            vec![
+                ActionSelection {
+                    player: "actor".into(),
+                    action: "Walk".into()
+                },
+                ActionSelection {
+                    player: "actor".into(),
+                    action: "Placement".into()
+                },
+            ]
+        );
     }
 }

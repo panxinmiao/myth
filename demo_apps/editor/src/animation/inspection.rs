@@ -112,13 +112,13 @@ fn validate_selections(
             "Select 1..={MAX_INSPECTION_ACTIONS} animation actions."
         ));
     }
-    let mut players = BTreeSet::new();
+    let mut selected_actions = BTreeSet::new();
     let mut properties = BTreeSet::new();
     let mut actions = Vec::with_capacity(selections.len());
     let mut handles = Vec::with_capacity(selections.len());
     for selection in selections {
-        if !players.insert(&selection.player) {
-            return Err("Select at most one action per animation player.".into());
+        if !selected_actions.insert((&selection.player, &selection.action)) {
+            return Err("Select each animation action only once.".into());
         }
         let handle = loaded
             .node(&selection.player)
@@ -544,6 +544,97 @@ mod tests {
         let target = node(&loaded, "target");
         assert_eq!(target.local.translation, [2.0, 0.0, 0.0]);
         assert_eq!(target.local.scale, [2.0; 3]);
+    }
+
+    #[tokio::test]
+    async fn one_player_combines_actor_placement_and_joint_motion_without_order_dependence() {
+        let mut source = document();
+        let mut joint = NodeDocument::new("joint");
+        joint.transform.translation = [0.0, 5.0, 0.0];
+        source.nodes[0].children.push(joint.id.clone());
+        source
+            .animation
+            .rest_transforms
+            .insert(joint.id.clone(), joint.transform.clone());
+        source.nodes.push(joint);
+        source.animation.clips.insert(
+            "joint-clip".into(),
+            clip(AnimationProperty::Translation, [0.0, 4.0, 0.0], 4.0),
+        );
+        let joint_action = AnimationActionDocument::new("joint-clip", vec!["joint".into()]);
+        let player = source.animation.players.get_mut("target").unwrap();
+        player
+            .actions
+            .insert("Joint motion".into(), joint_action.clone());
+        player
+            .actions
+            .insert("Alternative joint motion".into(), joint_action);
+        source.validate().unwrap();
+        let mut loaded = load(&source).await;
+        let root = loaded.bindings.nodes["target"];
+        let skeleton = loaded.scene.add_skeleton(Skeleton::new(
+            "Actor skin",
+            vec![loaded.bindings.nodes["joint"]],
+            vec![Affine3A::IDENTITY],
+            0,
+        ));
+        loaded.scene.skins.insert(
+            root,
+            SkinBinding {
+                skeleton,
+                bind_mode: BindMode::Detached,
+                bind_matrix_inv: Affine3A::IDENTITY,
+            },
+        );
+        let mut sampler = AnimationInspection::default();
+        let mut selections = [
+            selection("target", "Object action"),
+            selection("target", "Joint motion"),
+        ];
+        for time in [1.0, 3.0, 0.0] {
+            for _ in 0..2 {
+                let report = sampler.sample(&mut loaded, &selections, time).unwrap();
+                assert_eq!(report.actions.len(), 2);
+                let x = time.min(2.0) * 2.0;
+                assert_eq!(node(&loaded, "target").local.translation, [x, 0.0, 0.0]);
+                assert_eq!(node(&loaded, "joint").local.translation, [0.0, time, 0.0]);
+                let expected_joint = Mat4::from_translation(Vec3::new(x, time, 0.0));
+                assert!(
+                    Mat4::from_cols_array(&node(&loaded, "joint").world_matrix)
+                        .abs_diff_eq(expected_joint, 1e-6)
+                );
+                assert!(
+                    loaded.scene.skeleton_pool[skeleton].joint_matrices.read()[0]
+                        .abs_diff_eq(expected_joint, 1e-6)
+                );
+                let mixer = &loaded.scene.animation_mixers[root];
+                assert_eq!(mixer.time, time);
+                assert!(mixer.events().is_empty());
+                selections.reverse();
+            }
+        }
+        let before = node(&loaded, "joint");
+        for invalid in [
+            vec![
+                selection("target", "Joint motion"),
+                selection("target", "Alternative joint motion"),
+            ],
+            vec![selection("target", "Joint motion"); 2],
+        ] {
+            assert!(sampler.sample(&mut loaded, &invalid, 2.0).is_err());
+            assert_eq!(node(&loaded, "joint"), before);
+        }
+        sampler
+            .sample(&mut loaded, &[selection("target", "Object action")], 0.5)
+            .unwrap();
+        assert_eq!(node(&loaded, "joint").local.translation, [0.0, 5.0, 0.0]);
+        assert!(
+            !loaded.scene.animation_mixers[root]
+                .get_action("Joint motion")
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(loaded.bindings.animation, source.animation);
     }
 
     #[tokio::test]

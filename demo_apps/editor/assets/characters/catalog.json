@@ -1,0 +1,5304 @@
+{
+  "version": 1,
+  "files": [
+    {
+      "file": "Mannequin_F.glb",
+      "sha256": "2ee6cc3fe888d9b144afa8cc4b2ab7bfc5d13a0d5b7548df777f61f64ad65fa6",
+      "bytes": 1442824
+    },
+    {
+      "file": "UAL1_Standard.glb",
+      "sha256": "69591853d817488edaa8fd9bf8fc1d821eaeaf789f8627b3cd23b41c4ed67997",
+      "bytes": 7618436
+    },
+    {
+      "file": "UAL1_Standard_RM.glb",
+      "sha256": "be684571ed655a1b892c2c07e6e2aeca053b606c442d34004adaf1d944090d01",
+      "bytes": 7620504
+    },
+    {
+      "file": "UAL2_Standard.glb",
+      "sha256": "8cee20ab1bc55130092447e810e26df22dd2803eccc54f52137a7d54d7ab88a8",
+      "bytes": 8091444
+    },
+    {
+      "file": "UAL2_Standard_RM.glb",
+      "sha256": "814eee878f82934992d3ea746c539df25e981487109c591f5efbb8dd03286f99",
+      "bytes": 8095936
+    }
+  ],
+  "characters": [
+    {
+      "id": "mannequin_m",
+      "name": "Mannequin M",
+      "description": "Rigged male mannequin included with the standard motion pack; approximately 1.83 metres tall.",
+      "file": "UAL1_Standard.glb",
+      "profile": "ual_standard_v1",
+      "tags": [
+        "humanoid",
+        "mannequin",
+        "character",
+        "previsualization",
+        "male",
+        "人体",
+        "角色",
+        "预演"
+      ],
+      "bounds": [
+        [
+          -0.9722270965576172,
+          0.0004614409990608692,
+          -0.164154052734375
+        ],
+        [
+          0.9722270965576172,
+          1.829177975654602,
+          0.2054443359375
+        ]
+      ]
+    },
+    {
+      "id": "mannequin_f",
+      "name": "Mannequin F",
+      "description": "Rigged female mannequin; approximately 1.81 metres tall. Standard motions use a known-rig rest-pose adjustment to preserve arm proportions.",
+      "file": "Mannequin_F.glb",
+      "profile": "ual_standard_v1",
+      "tags": [
+        "humanoid",
+        "mannequin",
+        "character",
+        "previsualization",
+        "female",
+        "人体",
+        "角色",
+        "预演"
+      ],
+      "bounds": [
+        [
+          -0.881029486656189,
+          0.0020290054380893707,
+          -0.12775962054729462
+        ],
+        [
+          0.881029486656189,
+          1.8082101345062256,
+          0.18127363920211792
+        ]
+      ]
+    }
+  ],
+  "motions": [
+    {
+      "id": "ual1/in_place/tpose",
+      "name": "T pose",
+      "source_name": "A_TPose",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 0,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Poses",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "poses",
+        "t",
+        "pose",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "T pose. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/crouch_fwd",
+      "name": "Crouch forward",
+      "source_name": "Crouch_Fwd_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 1,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "crouch",
+        "fwd",
+        "in_place",
+        "loopable_pose",
+        "crouching",
+        "蹲姿",
+        "stationary_root"
+      ],
+      "description": "Crouch forward. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.0,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/crouch_idle",
+      "name": "Crouch idle",
+      "source_name": "Crouch_Idle_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 2,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "crouch",
+        "in_place",
+        "loopable_pose",
+        "crouching",
+        "蹲姿",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Crouch idle. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.9333334,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/dance",
+      "name": "Dance",
+      "source_name": "Dance_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 3,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "dance",
+        "in_place",
+        "loopable_pose",
+        "dancing",
+        "舞蹈",
+        "stationary_root"
+      ],
+      "description": "Dance. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.0,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/death01",
+      "name": "Fall / death",
+      "source_name": "Death01",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 4,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "death01",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Fall / death. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.4000001,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/driving",
+      "name": "Driving",
+      "source_name": "Driving_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 5,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "driving",
+        "in_place",
+        "loopable_pose",
+        "vehicle",
+        "驾驶",
+        "stationary_root"
+      ],
+      "description": "Driving. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.6666666,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/fixing_kneeling",
+      "name": "Kneeling repair",
+      "source_name": "Fixing_Kneeling",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 6,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Work",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "work",
+        "fixing",
+        "kneeling",
+        "in_place",
+        "repair",
+        "维修",
+        "stationary_root"
+      ],
+      "description": "Kneeling repair. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 5.1999998,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/hit_chest",
+      "name": "Hit chest",
+      "source_name": "Hit_Chest",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 7,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "hit",
+        "chest",
+        "in_place",
+        "container",
+        "箱子",
+        "stationary_root"
+      ],
+      "description": "Hit chest. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.3333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/hit_head",
+      "name": "Hit head",
+      "source_name": "Hit_Head",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 8,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "hit",
+        "head",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Hit head. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.4333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/idle",
+      "name": "Idle",
+      "source_name": "Idle_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 9,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Idle. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/idle_talking",
+      "name": "Idle talking",
+      "source_name": "Idle_Talking_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 10,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "idle",
+        "talking",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "conversation",
+        "对话",
+        "stationary_root"
+      ],
+      "description": "Idle talking. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.9333334,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/idle_torch",
+      "name": "Idle torch",
+      "source_name": "Idle_Torch_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 11,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "torch",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "prop",
+        "火把",
+        "stationary_root"
+      ],
+      "description": "Idle torch. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.2666667,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/interact",
+      "name": "Interact",
+      "source_name": "Interact",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 12,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "interact",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Interact. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/jog_fwd",
+      "name": "Jog forward",
+      "source_name": "Jog_Fwd_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 13,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "jog",
+        "fwd",
+        "in_place",
+        "loopable_pose",
+        "running",
+        "慢跑",
+        "stationary_root"
+      ],
+      "description": "Jog forward. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.9333333,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/jump_land",
+      "name": "Jump land",
+      "source_name": "Jump_Land",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 14,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "jump",
+        "land",
+        "in_place",
+        "jumping",
+        "跳跃",
+        "stationary_root"
+      ],
+      "description": "Jump land. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.2666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/jump",
+      "name": "Jump",
+      "source_name": "Jump_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 15,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "jump",
+        "in_place",
+        "loopable_pose",
+        "jumping",
+        "跳跃",
+        "stationary_root"
+      ],
+      "description": "Jump. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/jump_start",
+      "name": "Jump start",
+      "source_name": "Jump_Start",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 16,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "jump",
+        "start",
+        "in_place",
+        "jumping",
+        "跳跃",
+        "stationary_root"
+      ],
+      "description": "Jump start. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.3333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/pick_up_table",
+      "name": "Pick up from table",
+      "source_name": "PickUp_Table",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 17,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "pick",
+        "up",
+        "table",
+        "in_place",
+        "pickup",
+        "拾取",
+        "stationary_root"
+      ],
+      "description": "Pick up from table. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.8333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/pistol_aim_down",
+      "name": "Pistol aim down",
+      "source_name": "Pistol_Aim_Down",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 18,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "aim",
+        "down",
+        "in_place",
+        "weapon",
+        "手枪",
+        "stationary_root"
+      ],
+      "description": "Pistol aim down. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.1666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/pistol_aim_neutral",
+      "name": "Pistol aim neutral",
+      "source_name": "Pistol_Aim_Neutral",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 19,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "aim",
+        "neutral",
+        "in_place",
+        "weapon",
+        "手枪",
+        "stationary_root"
+      ],
+      "description": "Pistol aim neutral. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.1666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/pistol_aim_up",
+      "name": "Pistol aim up",
+      "source_name": "Pistol_Aim_Up",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 20,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "aim",
+        "up",
+        "in_place",
+        "weapon",
+        "手枪",
+        "stationary_root"
+      ],
+      "description": "Pistol aim up. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.1666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/pistol_idle",
+      "name": "Pistol idle",
+      "source_name": "Pistol_Idle_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 21,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "idle",
+        "in_place",
+        "loopable_pose",
+        "weapon",
+        "手枪",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Pistol idle. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.6666666,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/pistol_reload",
+      "name": "Pistol reload",
+      "source_name": "Pistol_Reload",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 22,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "reload",
+        "in_place",
+        "weapon",
+        "手枪",
+        "stationary_root"
+      ],
+      "description": "Pistol reload. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.6666666,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/pistol_shoot",
+      "name": "Pistol shoot",
+      "source_name": "Pistol_Shoot",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 23,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "shoot",
+        "in_place",
+        "weapon",
+        "手枪",
+        "stationary_root"
+      ],
+      "description": "Pistol shoot. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.6333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/punch_cross",
+      "name": "Punch cross",
+      "source_name": "Punch_Cross",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 24,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "punch",
+        "cross",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Punch cross. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/punch_jab",
+      "name": "Punch jab",
+      "source_name": "Punch_Jab",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 25,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "punch",
+        "jab",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Punch jab. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.8666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/push",
+      "name": "Push",
+      "source_name": "Push_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 26,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "push",
+        "in_place",
+        "loopable_pose",
+        "推",
+        "stationary_root"
+      ],
+      "description": "Push. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.6666667,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/roll",
+      "name": "Roll",
+      "source_name": "Roll",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 27,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "roll",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Roll. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.4666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/sitting_enter",
+      "name": "Sitting enter",
+      "source_name": "Sitting_Enter",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 28,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "sitting",
+        "enter",
+        "in_place",
+        "seated",
+        "坐姿",
+        "stationary_root"
+      ],
+      "description": "Sitting enter. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.3,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/sitting_exit",
+      "name": "Sitting exit",
+      "source_name": "Sitting_Exit",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 29,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "sitting",
+        "exit",
+        "in_place",
+        "seated",
+        "坐姿",
+        "stationary_root"
+      ],
+      "description": "Sitting exit. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.0333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/sitting_idle",
+      "name": "Sitting idle",
+      "source_name": "Sitting_Idle_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 30,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "sitting",
+        "in_place",
+        "loopable_pose",
+        "seated",
+        "坐姿",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Sitting idle. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.6666666,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/sitting_talking",
+      "name": "Sitting talking",
+      "source_name": "Sitting_Talking_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 31,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "sitting",
+        "talking",
+        "in_place",
+        "loopable_pose",
+        "seated",
+        "坐姿",
+        "conversation",
+        "对话",
+        "stationary_root"
+      ],
+      "description": "Sitting talking. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.9333334,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/spell_simple_enter",
+      "name": "Spell simple enter",
+      "source_name": "Spell_Simple_Enter",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 32,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "spell",
+        "simple",
+        "enter",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Spell simple enter. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.5333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/spell_simple_exit",
+      "name": "Spell simple exit",
+      "source_name": "Spell_Simple_Exit",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 33,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "spell",
+        "simple",
+        "exit",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Spell simple exit. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.4333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/spell_simple_idle",
+      "name": "Spell simple idle",
+      "source_name": "Spell_Simple_Idle_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 34,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "spell",
+        "simple",
+        "idle",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Spell simple idle. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.0999999,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/spell_simple_shoot",
+      "name": "Spell simple shoot",
+      "source_name": "Spell_Simple_Shoot",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 35,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "spell",
+        "simple",
+        "shoot",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Spell simple shoot. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/sprint",
+      "name": "Sprint",
+      "source_name": "Sprint_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 36,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "sprint",
+        "in_place",
+        "loopable_pose",
+        "running",
+        "奔跑",
+        "stationary_root"
+      ],
+      "description": "Sprint. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.6666667,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/swim_fwd",
+      "name": "Swim forward",
+      "source_name": "Swim_Fwd_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 37,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "swim",
+        "fwd",
+        "in_place",
+        "loopable_pose",
+        "swimming",
+        "游泳",
+        "stationary_root"
+      ],
+      "description": "Swim forward. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.3333334,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/swim_idle",
+      "name": "Swim idle",
+      "source_name": "Swim_Idle_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 38,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "swim",
+        "in_place",
+        "loopable_pose",
+        "swimming",
+        "游泳",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Swim idle. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 3.3333333,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/sword_attack",
+      "name": "Sword attack",
+      "source_name": "Sword_Attack",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 39,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "attack",
+        "in_place",
+        "weapon",
+        "剑",
+        "stationary_root"
+      ],
+      "description": "Sword attack. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.5333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/sword_idle",
+      "name": "Sword idle",
+      "source_name": "Sword_Idle",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 40,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "idle",
+        "in_place",
+        "loopable_pose",
+        "weapon",
+        "剑",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Sword idle. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.6666666,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/walk_formal",
+      "name": "Walk formal",
+      "source_name": "Walk_Formal_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 41,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "walk",
+        "formal",
+        "in_place",
+        "loopable_pose",
+        "walking",
+        "行走",
+        "stationary_root"
+      ],
+      "description": "Walk formal. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.3333334,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/in_place/walk",
+      "name": "Walk",
+      "source_name": "Walk_Loop",
+      "file": "UAL1_Standard.glb",
+      "clip_index": 42,
+      "pack": "ual1",
+      "root_motion": false,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "walk",
+        "in_place",
+        "loopable_pose",
+        "walking",
+        "行走",
+        "stationary_root"
+      ],
+      "description": "Walk. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.3333334,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/tpose",
+      "name": "T pose",
+      "source_name": "A_TPose",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 0,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Poses",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "poses",
+        "t",
+        "pose",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "T pose. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/crouch_fwd",
+      "name": "Crouch forward",
+      "source_name": "Crouch_Fwd_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 1,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "crouch",
+        "fwd",
+        "root_motion",
+        "loopable_pose",
+        "crouching",
+        "蹲姿",
+        "root_displacement"
+      ],
+      "description": "Crouch forward. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 2.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        1.5
+      ]
+    },
+    {
+      "id": "ual1/root_motion/crouch_idle",
+      "name": "Crouch idle",
+      "source_name": "Crouch_Idle_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 2,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "crouch",
+        "root_motion",
+        "loopable_pose",
+        "crouching",
+        "蹲姿",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Crouch idle. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.9333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/dance",
+      "name": "Dance",
+      "source_name": "Dance_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 3,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "dance",
+        "root_motion",
+        "loopable_pose",
+        "dancing",
+        "舞蹈",
+        "stationary_root"
+      ],
+      "description": "Dance. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/death01",
+      "name": "Fall / death",
+      "source_name": "Death01",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 4,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "death01",
+        "root_motion",
+        "root_displacement"
+      ],
+      "description": "Fall / death. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 2.4000001,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        -0.65
+      ]
+    },
+    {
+      "id": "ual1/root_motion/driving",
+      "name": "Driving",
+      "source_name": "Driving_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 5,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "driving",
+        "root_motion",
+        "loopable_pose",
+        "vehicle",
+        "驾驶",
+        "stationary_root"
+      ],
+      "description": "Driving. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.6666666,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/fixing_kneeling",
+      "name": "Kneeling repair",
+      "source_name": "Fixing_Kneeling",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 6,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Work",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "work",
+        "fixing",
+        "kneeling",
+        "root_motion",
+        "repair",
+        "维修",
+        "stationary_root"
+      ],
+      "description": "Kneeling repair. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 5.1999998,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/hit_chest",
+      "name": "Hit chest",
+      "source_name": "Hit_Chest",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 7,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "hit",
+        "chest",
+        "root_motion",
+        "container",
+        "箱子",
+        "stationary_root"
+      ],
+      "description": "Hit chest. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.3333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/hit_head",
+      "name": "Hit head",
+      "source_name": "Hit_Head",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 8,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "hit",
+        "head",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "Hit head. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.4333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/idle",
+      "name": "Idle",
+      "source_name": "Idle_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 9,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Idle. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/idle_talking",
+      "name": "Idle talking",
+      "source_name": "Idle_Talking_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 10,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "idle",
+        "talking",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "conversation",
+        "对话",
+        "stationary_root"
+      ],
+      "description": "Idle talking. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.9333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/idle_torch",
+      "name": "Idle torch",
+      "source_name": "Idle_Torch_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 11,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "torch",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "prop",
+        "火把",
+        "stationary_root"
+      ],
+      "description": "Idle torch. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.2666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/interact",
+      "name": "Interact",
+      "source_name": "Interact",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 12,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "interact",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "Interact. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/jog_fwd",
+      "name": "Jog forward",
+      "source_name": "Jog_Fwd_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 13,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "jog",
+        "fwd",
+        "root_motion",
+        "loopable_pose",
+        "running",
+        "慢跑",
+        "root_displacement"
+      ],
+      "description": "Jog forward. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 0.9333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        5.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/jump_land",
+      "name": "Jump land",
+      "source_name": "Jump_Land",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 14,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "jump",
+        "land",
+        "root_motion",
+        "jumping",
+        "跳跃",
+        "stationary_root"
+      ],
+      "description": "Jump land. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.2666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/jump",
+      "name": "Jump",
+      "source_name": "Jump_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 15,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "jump",
+        "root_motion",
+        "loopable_pose",
+        "jumping",
+        "跳跃",
+        "stationary_root"
+      ],
+      "description": "Jump. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/jump_start",
+      "name": "Jump start",
+      "source_name": "Jump_Start",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 16,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "jump",
+        "start",
+        "root_motion",
+        "jumping",
+        "跳跃",
+        "stationary_root"
+      ],
+      "description": "Jump start. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.3333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/pick_up_table",
+      "name": "Pick up from table",
+      "source_name": "PickUp_Table",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 17,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "pick",
+        "up",
+        "table",
+        "root_motion",
+        "pickup",
+        "拾取",
+        "stationary_root"
+      ],
+      "description": "Pick up from table. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.8333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/pistol_aim_down",
+      "name": "Pistol aim down",
+      "source_name": "Pistol_Aim_Down",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 18,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "aim",
+        "down",
+        "root_motion",
+        "weapon",
+        "手枪",
+        "stationary_root"
+      ],
+      "description": "Pistol aim down. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.1666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/pistol_aim_neutral",
+      "name": "Pistol aim neutral",
+      "source_name": "Pistol_Aim_Neutral",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 19,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "aim",
+        "neutral",
+        "root_motion",
+        "weapon",
+        "手枪",
+        "stationary_root"
+      ],
+      "description": "Pistol aim neutral. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.1666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/pistol_aim_up",
+      "name": "Pistol aim up",
+      "source_name": "Pistol_Aim_Up",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 20,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "aim",
+        "up",
+        "root_motion",
+        "weapon",
+        "手枪",
+        "stationary_root"
+      ],
+      "description": "Pistol aim up. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.1666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/pistol_idle",
+      "name": "Pistol idle",
+      "source_name": "Pistol_Idle_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 21,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "idle",
+        "root_motion",
+        "loopable_pose",
+        "weapon",
+        "手枪",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Pistol idle. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.6666666,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/pistol_reload",
+      "name": "Pistol reload",
+      "source_name": "Pistol_Reload",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 22,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "reload",
+        "root_motion",
+        "weapon",
+        "手枪",
+        "stationary_root"
+      ],
+      "description": "Pistol reload. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.6666666,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/pistol_shoot",
+      "name": "Pistol shoot",
+      "source_name": "Pistol_Shoot",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 23,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "pistol",
+        "shoot",
+        "root_motion",
+        "weapon",
+        "手枪",
+        "stationary_root"
+      ],
+      "description": "Pistol shoot. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.6333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/punch_cross",
+      "name": "Punch cross",
+      "source_name": "Punch_Cross",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 24,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "punch",
+        "cross",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "Punch cross. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/punch_jab",
+      "name": "Punch jab",
+      "source_name": "Punch_Jab",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 25,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "punch",
+        "jab",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "Punch jab. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.8666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/push",
+      "name": "Push",
+      "source_name": "Push_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 26,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "push",
+        "root_motion",
+        "loopable_pose",
+        "推",
+        "root_displacement"
+      ],
+      "description": "Push. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 2.6666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.8
+      ]
+    },
+    {
+      "id": "ual1/root_motion/roll",
+      "name": "Roll",
+      "source_name": "Roll",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 27,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "roll",
+        "root_motion",
+        "root_displacement"
+      ],
+      "description": "Roll. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 1.4666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        4.9914327
+      ]
+    },
+    {
+      "id": "ual1/root_motion/sitting_enter",
+      "name": "Sitting enter",
+      "source_name": "Sitting_Enter",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 28,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "sitting",
+        "enter",
+        "root_motion",
+        "seated",
+        "坐姿",
+        "stationary_root"
+      ],
+      "description": "Sitting enter. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.3,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/sitting_exit",
+      "name": "Sitting exit",
+      "source_name": "Sitting_Exit",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 29,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "sitting",
+        "exit",
+        "root_motion",
+        "seated",
+        "坐姿",
+        "stationary_root"
+      ],
+      "description": "Sitting exit. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.0333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/sitting_idle",
+      "name": "Sitting idle",
+      "source_name": "Sitting_Idle_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 30,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "sitting",
+        "root_motion",
+        "loopable_pose",
+        "seated",
+        "坐姿",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Sitting idle. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.6666666,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/sitting_talking",
+      "name": "Sitting talking",
+      "source_name": "Sitting_Talking_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 31,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "sitting",
+        "talking",
+        "root_motion",
+        "loopable_pose",
+        "seated",
+        "坐姿",
+        "conversation",
+        "对话",
+        "stationary_root"
+      ],
+      "description": "Sitting talking. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.9333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/spell_simple_enter",
+      "name": "Spell simple enter",
+      "source_name": "Spell_Simple_Enter",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 32,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "spell",
+        "simple",
+        "enter",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "Spell simple enter. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.5333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/spell_simple_exit",
+      "name": "Spell simple exit",
+      "source_name": "Spell_Simple_Exit",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 33,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "spell",
+        "simple",
+        "exit",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "Spell simple exit. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.4333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/spell_simple_idle",
+      "name": "Spell simple idle",
+      "source_name": "Spell_Simple_Idle_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 34,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "spell",
+        "simple",
+        "idle",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Spell simple idle. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.0999999,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/spell_simple_shoot",
+      "name": "Spell simple shoot",
+      "source_name": "Spell_Simple_Shoot",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 35,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "spell",
+        "simple",
+        "shoot",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "Spell simple shoot. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/sprint",
+      "name": "Sprint",
+      "source_name": "Sprint_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 36,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "sprint",
+        "root_motion",
+        "loopable_pose",
+        "running",
+        "奔跑",
+        "root_displacement"
+      ],
+      "description": "Sprint. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 0.6666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        5.5
+      ]
+    },
+    {
+      "id": "ual1/root_motion/swim_fwd",
+      "name": "Swim forward",
+      "source_name": "Swim_Fwd_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 37,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "swim",
+        "fwd",
+        "root_motion",
+        "loopable_pose",
+        "swimming",
+        "游泳",
+        "root_displacement"
+      ],
+      "description": "Swim forward. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 1.3333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        2.9000001
+      ]
+    },
+    {
+      "id": "ual1/root_motion/swim_idle",
+      "name": "Swim idle",
+      "source_name": "Swim_Idle_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 38,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "swim",
+        "root_motion",
+        "loopable_pose",
+        "swimming",
+        "游泳",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Swim idle. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 3.3333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/sword_attack",
+      "name": "Sword attack",
+      "source_name": "Sword_Attack",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 39,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "attack",
+        "root_motion",
+        "weapon",
+        "剑",
+        "root_displacement"
+      ],
+      "description": "Sword attack. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 1.5333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        1.5005059
+      ]
+    },
+    {
+      "id": "ual1/root_motion/sword_idle",
+      "name": "Sword idle",
+      "source_name": "Sword_Idle",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 40,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "idle",
+        "root_motion",
+        "loopable_pose",
+        "weapon",
+        "剑",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Sword idle. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.6666666,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual1/root_motion/walk_formal",
+      "name": "Walk formal",
+      "source_name": "Walk_Formal_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 41,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "walk",
+        "formal",
+        "root_motion",
+        "loopable_pose",
+        "walking",
+        "行走",
+        "root_displacement"
+      ],
+      "description": "Walk formal. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 1.3333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        1.3
+      ]
+    },
+    {
+      "id": "ual1/root_motion/walk",
+      "name": "Walk",
+      "source_name": "Walk_Loop",
+      "file": "UAL1_Standard_RM.glb",
+      "clip_index": 42,
+      "pack": "ual1",
+      "root_motion": true,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "walk",
+        "root_motion",
+        "loopable_pose",
+        "walking",
+        "行走",
+        "root_displacement"
+      ],
+      "description": "Walk. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 1.3333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        1.3
+      ]
+    },
+    {
+      "id": "ual2/in_place/tpose",
+      "name": "T pose",
+      "source_name": "A_TPose",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 0,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Poses",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "poses",
+        "t",
+        "pose",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "T pose. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/chest_open",
+      "name": "Chest open",
+      "source_name": "Chest_Open",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 1,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "chest",
+        "open",
+        "in_place",
+        "container",
+        "箱子",
+        "stationary_root"
+      ],
+      "description": "Chest open. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.3666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/climb_up_1m",
+      "name": "Climb up one metre",
+      "source_name": "ClimbUp_1m",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 2,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "climb",
+        "up",
+        "1m",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Climb up one metre. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.6666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/consume",
+      "name": "Consume",
+      "source_name": "Consume",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 3,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "consume",
+        "in_place",
+        "eating",
+        "饮食",
+        "stationary_root"
+      ],
+      "description": "Consume. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.3333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/farm_harvest",
+      "name": "Farm harvest",
+      "source_name": "Farm_Harvest",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 4,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Work",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "work",
+        "farm",
+        "harvest",
+        "in_place",
+        "farming",
+        "农业",
+        "stationary_root"
+      ],
+      "description": "Farm harvest. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/farm_plant_seed",
+      "name": "Farm plant seed",
+      "source_name": "Farm_PlantSeed",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 5,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Work",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "work",
+        "farm",
+        "plant",
+        "seed",
+        "in_place",
+        "farming",
+        "农业",
+        "stationary_root"
+      ],
+      "description": "Farm plant seed. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.7666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/farm_watering",
+      "name": "Farm watering",
+      "source_name": "Farm_Watering",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 6,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Work",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "work",
+        "farm",
+        "watering",
+        "in_place",
+        "farming",
+        "农业",
+        "stationary_root"
+      ],
+      "description": "Farm watering. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 3.8,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/hit_knockback",
+      "name": "Hit knockback",
+      "source_name": "Hit_Knockback",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 7,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "hit",
+        "knockback",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Hit knockback. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.8333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/idle_fold_arms",
+      "name": "Idle fold arms",
+      "source_name": "Idle_FoldArms_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 8,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "fold",
+        "arms",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Idle fold arms. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/idle_lantern",
+      "name": "Idle lantern",
+      "source_name": "Idle_Lantern_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 9,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "lantern",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "prop",
+        "灯笼",
+        "stationary_root"
+      ],
+      "description": "Idle lantern. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/idle_no",
+      "name": "Shake head",
+      "source_name": "Idle_No_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 10,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "idle",
+        "no",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Shake head. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/idle_rail_call",
+      "name": "Call over a railing",
+      "source_name": "Idle_Rail_Call",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 11,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "idle",
+        "rail",
+        "call",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Call over a railing. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/idle_rail",
+      "name": "Idle rail",
+      "source_name": "Idle_Rail_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 12,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "rail",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Idle rail. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/idle_shield_break",
+      "name": "Idle shield break",
+      "source_name": "Idle_Shield_Break",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 13,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "idle",
+        "shield",
+        "break",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "weapon",
+        "盾",
+        "stationary_root"
+      ],
+      "description": "Idle shield break. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.0666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/idle_shield",
+      "name": "Idle shield",
+      "source_name": "Idle_Shield_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 14,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "shield",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "weapon",
+        "盾",
+        "stationary_root"
+      ],
+      "description": "Idle shield. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/idle_talking_phone",
+      "name": "Talk on phone",
+      "source_name": "Idle_TalkingPhone_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 15,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "idle",
+        "talking",
+        "phone",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "conversation",
+        "对话",
+        "stationary_root"
+      ],
+      "description": "Talk on phone. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.9333334,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/lay_to_idle",
+      "name": "Get up from lying",
+      "source_name": "LayToIdle",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 16,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "lay",
+        "to",
+        "idle",
+        "in_place",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Get up from lying. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.5333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/melee_hook",
+      "name": "Melee hook",
+      "source_name": "Melee_Hook",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 17,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "melee",
+        "hook",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Melee hook. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.4666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/melee_hook_rec",
+      "name": "Melee hook recovery",
+      "source_name": "Melee_Hook_Rec",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 18,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "melee",
+        "hook",
+        "rec",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Melee hook recovery. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.6,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/ninja_jump_idle",
+      "name": "Ninja jump idle",
+      "source_name": "NinjaJump_Idle_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 19,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "ninja",
+        "jump",
+        "idle",
+        "in_place",
+        "loopable_pose",
+        "jumping",
+        "跳跃",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Ninja jump idle. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.0,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/ninja_jump_land",
+      "name": "Ninja jump land",
+      "source_name": "NinjaJump_Land",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 20,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "ninja",
+        "jump",
+        "land",
+        "in_place",
+        "jumping",
+        "跳跃",
+        "stationary_root"
+      ],
+      "description": "Ninja jump land. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.2666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/ninja_jump_start",
+      "name": "Ninja jump start",
+      "source_name": "NinjaJump_Start",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 21,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "ninja",
+        "jump",
+        "start",
+        "in_place",
+        "jumping",
+        "跳跃",
+        "stationary_root"
+      ],
+      "description": "Ninja jump start. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.9666666,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/overhand_throw",
+      "name": "Overhand throw",
+      "source_name": "OverhandThrow",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 22,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "overhand",
+        "throw",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Overhand throw. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.3333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/shield_dash",
+      "name": "Shield dash",
+      "source_name": "Shield_Dash",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 23,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "shield",
+        "dash",
+        "in_place",
+        "weapon",
+        "盾",
+        "stationary_root"
+      ],
+      "description": "Shield dash. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.1,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/shield_one_shot",
+      "name": "Shield one shot",
+      "source_name": "Shield_OneShot",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 24,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "shield",
+        "one",
+        "shot",
+        "in_place",
+        "weapon",
+        "盾",
+        "stationary_root"
+      ],
+      "description": "Shield one shot. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.8333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/slide_exit",
+      "name": "Slide exit",
+      "source_name": "Slide_Exit",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 25,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "slide",
+        "exit",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Slide exit. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/slide",
+      "name": "Slide",
+      "source_name": "Slide_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 26,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "slide",
+        "in_place",
+        "loopable_pose",
+        "stationary_root"
+      ],
+      "description": "Slide. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.0,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/slide_start",
+      "name": "Slide start",
+      "source_name": "Slide_Start",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 27,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "slide",
+        "start",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Slide start. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.8333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/sword_block",
+      "name": "Sword block",
+      "source_name": "Sword_Block",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 28,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "block",
+        "in_place",
+        "weapon",
+        "剑",
+        "stationary_root"
+      ],
+      "description": "Sword block. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.2333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/sword_dash",
+      "name": "Sword dash",
+      "source_name": "Sword_Dash",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 29,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "dash",
+        "in_place",
+        "weapon",
+        "剑",
+        "stationary_root"
+      ],
+      "description": "Sword dash. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.5666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/sword_heavy_combo",
+      "name": "Sword heavy combo",
+      "source_name": "Sword_Heavy_Combo",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 30,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "heavy",
+        "combo",
+        "in_place",
+        "weapon",
+        "剑",
+        "stationary_root"
+      ],
+      "description": "Sword heavy combo. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 4.3333335,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/sword_regular_a",
+      "name": "Sword regular a",
+      "source_name": "Sword_Regular_A",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 31,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "a",
+        "in_place",
+        "weapon",
+        "剑",
+        "stationary_root"
+      ],
+      "description": "Sword regular a. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.4333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/sword_regular_a_rec",
+      "name": "Sword regular a recovery",
+      "source_name": "Sword_Regular_A_Rec",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 32,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "a",
+        "rec",
+        "in_place",
+        "weapon",
+        "剑",
+        "stationary_root"
+      ],
+      "description": "Sword regular a recovery. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.9666666,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/sword_regular_b",
+      "name": "Sword regular b",
+      "source_name": "Sword_Regular_B",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 33,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "b",
+        "in_place",
+        "weapon",
+        "剑",
+        "stationary_root"
+      ],
+      "description": "Sword regular b. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.5333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/sword_regular_b_rec",
+      "name": "Sword regular b recovery",
+      "source_name": "Sword_Regular_B_Rec",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 34,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "b",
+        "rec",
+        "in_place",
+        "weapon",
+        "剑",
+        "stationary_root"
+      ],
+      "description": "Sword regular b recovery. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.0333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/sword_regular_c",
+      "name": "Sword regular c",
+      "source_name": "Sword_Regular_C",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 35,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "c",
+        "in_place",
+        "weapon",
+        "剑",
+        "stationary_root"
+      ],
+      "description": "Sword regular c. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/sword_regular_combo",
+      "name": "Sword regular combo",
+      "source_name": "Sword_Regular_Combo",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 36,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "combo",
+        "in_place",
+        "weapon",
+        "剑",
+        "stationary_root"
+      ],
+      "description": "Sword regular combo. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 3.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/tree_chopping",
+      "name": "Chop a tree",
+      "source_name": "TreeChopping_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 37,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Work",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "work",
+        "tree",
+        "chopping",
+        "in_place",
+        "loopable_pose",
+        "stationary_root"
+      ],
+      "description": "Chop a tree. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 0.9666666,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/walk_carry",
+      "name": "Walk carry",
+      "source_name": "Walk_Carry_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 38,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "walk",
+        "carry",
+        "in_place",
+        "loopable_pose",
+        "walking",
+        "行走",
+        "stationary_root"
+      ],
+      "description": "Walk carry. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.0,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/yes",
+      "name": "Nod yes",
+      "source_name": "Yes",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 39,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "yes",
+        "in_place",
+        "stationary_root"
+      ],
+      "description": "Nod yes. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/zombie_idle",
+      "name": "Zombie idle",
+      "source_name": "Zombie_Idle_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 40,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "zombie",
+        "in_place",
+        "loopable_pose",
+        "僵尸",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Zombie idle. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.3333334,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/zombie_scratch",
+      "name": "Zombie scratch",
+      "source_name": "Zombie_Scratch",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 41,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "zombie",
+        "scratch",
+        "in_place",
+        "僵尸",
+        "stationary_root"
+      ],
+      "description": "Zombie scratch. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.8,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/in_place/zombie_walk_fwd",
+      "name": "Zombie walk forward",
+      "source_name": "Zombie_Walk_Fwd_Loop",
+      "file": "UAL2_Standard.glb",
+      "clip_index": 42,
+      "pack": "ual2",
+      "root_motion": false,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "zombie",
+        "walk",
+        "fwd",
+        "in_place",
+        "loopable_pose",
+        "僵尸",
+        "walking",
+        "行走",
+        "stationary_root"
+      ],
+      "description": "Zombie walk forward. In-place variant. Author a separate actor-container transform track for world-space travel.",
+      "duration_seconds": 1.3333334,
+      "default_loop": true,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/tpose",
+      "name": "T pose",
+      "source_name": "A_TPose",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 0,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Poses",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "poses",
+        "t",
+        "pose",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "T pose. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/chest_open",
+      "name": "Chest open",
+      "source_name": "Chest_Open",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 1,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "chest",
+        "open",
+        "root_motion",
+        "container",
+        "箱子",
+        "stationary_root"
+      ],
+      "description": "Chest open. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.3666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/climb_up_1m",
+      "name": "Climb up one metre",
+      "source_name": "ClimbUp_1m",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 2,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "climb",
+        "up",
+        "1m",
+        "root_motion",
+        "root_displacement"
+      ],
+      "description": "Climb up one metre. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 0.6666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        1.0,
+        1.6763778
+      ]
+    },
+    {
+      "id": "ual2/root_motion/consume",
+      "name": "Consume",
+      "source_name": "Consume",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 3,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "consume",
+        "root_motion",
+        "eating",
+        "饮食",
+        "stationary_root"
+      ],
+      "description": "Consume. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.3333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/farm_harvest",
+      "name": "Farm harvest",
+      "source_name": "Farm_Harvest",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 4,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Work",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "work",
+        "farm",
+        "harvest",
+        "root_motion",
+        "farming",
+        "农业",
+        "stationary_root"
+      ],
+      "description": "Farm harvest. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/farm_plant_seed",
+      "name": "Farm plant seed",
+      "source_name": "Farm_PlantSeed",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 5,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Work",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "work",
+        "farm",
+        "plant",
+        "seed",
+        "root_motion",
+        "farming",
+        "农业",
+        "stationary_root"
+      ],
+      "description": "Farm plant seed. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.7666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/farm_watering",
+      "name": "Farm watering",
+      "source_name": "Farm_Watering",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 6,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Work",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "work",
+        "farm",
+        "watering",
+        "root_motion",
+        "farming",
+        "农业",
+        "stationary_root"
+      ],
+      "description": "Farm watering. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 3.8,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/hit_knockback",
+      "name": "Hit knockback",
+      "source_name": "Hit_Knockback",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 7,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "hit",
+        "knockback",
+        "root_motion",
+        "root_displacement"
+      ],
+      "description": "Hit knockback. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 0.8333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        -3.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/idle_fold_arms",
+      "name": "Idle fold arms",
+      "source_name": "Idle_FoldArms_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 8,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "fold",
+        "arms",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Idle fold arms. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/idle_lantern",
+      "name": "Idle lantern",
+      "source_name": "Idle_Lantern_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 9,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "lantern",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "prop",
+        "灯笼",
+        "stationary_root"
+      ],
+      "description": "Idle lantern. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/idle_no",
+      "name": "Shake head",
+      "source_name": "Idle_No_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 10,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "idle",
+        "no",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Shake head. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/idle_rail_call",
+      "name": "Call over a railing",
+      "source_name": "Idle_Rail_Call",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 11,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "idle",
+        "rail",
+        "call",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Call over a railing. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/idle_rail",
+      "name": "Idle rail",
+      "source_name": "Idle_Rail_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 12,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "rail",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Idle rail. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/idle_shield_break",
+      "name": "Idle shield break",
+      "source_name": "Idle_Shield_Break",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 13,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "idle",
+        "shield",
+        "break",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "weapon",
+        "盾",
+        "stationary_root"
+      ],
+      "description": "Idle shield break. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.0666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/idle_shield",
+      "name": "Idle shield",
+      "source_name": "Idle_Shield_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 14,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "shield",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "weapon",
+        "盾",
+        "stationary_root"
+      ],
+      "description": "Idle shield. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/idle_talking_phone",
+      "name": "Talk on phone",
+      "source_name": "Idle_TalkingPhone_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 15,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "idle",
+        "talking",
+        "phone",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "conversation",
+        "对话",
+        "stationary_root"
+      ],
+      "description": "Talk on phone. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.9333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/lay_to_idle",
+      "name": "Get up from lying",
+      "source_name": "LayToIdle",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 16,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "lay",
+        "to",
+        "idle",
+        "root_motion",
+        "loopable_pose",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Get up from lying. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.5333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/melee_hook",
+      "name": "Melee hook",
+      "source_name": "Melee_Hook",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 17,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "melee",
+        "hook",
+        "root_motion",
+        "root_displacement"
+      ],
+      "description": "Melee hook. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 0.4666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.3546774
+      ]
+    },
+    {
+      "id": "ual2/root_motion/melee_hook_rec",
+      "name": "Melee hook recovery",
+      "source_name": "Melee_Hook_Rec",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 18,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "melee",
+        "hook",
+        "rec",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "Melee hook recovery. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.6,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/ninja_jump_idle",
+      "name": "Ninja jump idle",
+      "source_name": "NinjaJump_Idle_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 19,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "ninja",
+        "jump",
+        "idle",
+        "root_motion",
+        "loopable_pose",
+        "jumping",
+        "跳跃",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Ninja jump idle. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/ninja_jump_land",
+      "name": "Ninja jump land",
+      "source_name": "NinjaJump_Land",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 20,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "ninja",
+        "jump",
+        "land",
+        "root_motion",
+        "jumping",
+        "跳跃",
+        "stationary_root"
+      ],
+      "description": "Ninja jump land. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.2666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/ninja_jump_start",
+      "name": "Ninja jump start",
+      "source_name": "NinjaJump_Start",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 21,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "ninja",
+        "jump",
+        "start",
+        "root_motion",
+        "jumping",
+        "跳跃",
+        "stationary_root"
+      ],
+      "description": "Ninja jump start. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.9666666,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/overhand_throw",
+      "name": "Overhand throw",
+      "source_name": "OverhandThrow",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 22,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "overhand",
+        "throw",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "Overhand throw. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.3333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/shield_dash",
+      "name": "Shield dash",
+      "source_name": "Shield_Dash",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 23,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "shield",
+        "dash",
+        "root_motion",
+        "weapon",
+        "盾",
+        "root_displacement"
+      ],
+      "description": "Shield dash. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 1.1,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/shield_one_shot",
+      "name": "Shield one shot",
+      "source_name": "Shield_OneShot",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 24,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "shield",
+        "one",
+        "shot",
+        "root_motion",
+        "weapon",
+        "盾",
+        "stationary_root"
+      ],
+      "description": "Shield one shot. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.8333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/slide_exit",
+      "name": "Slide exit",
+      "source_name": "Slide_Exit",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 25,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "slide",
+        "exit",
+        "root_motion",
+        "root_displacement"
+      ],
+      "description": "Slide exit. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 0.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        2.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/slide",
+      "name": "Slide",
+      "source_name": "Slide_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 26,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "slide",
+        "root_motion",
+        "loopable_pose",
+        "root_displacement"
+      ],
+      "description": "Slide. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 2.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        9.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/slide_start",
+      "name": "Slide start",
+      "source_name": "Slide_Start",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 27,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Traversal",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "traversal",
+        "slide",
+        "start",
+        "root_motion",
+        "root_displacement"
+      ],
+      "description": "Slide start. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 0.8333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        4.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/sword_block",
+      "name": "Sword block",
+      "source_name": "Sword_Block",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 28,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "block",
+        "root_motion",
+        "weapon",
+        "剑",
+        "stationary_root"
+      ],
+      "description": "Sword block. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.2333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/sword_dash",
+      "name": "Sword dash",
+      "source_name": "Sword_Dash",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 29,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "dash",
+        "root_motion",
+        "weapon",
+        "剑",
+        "root_displacement"
+      ],
+      "description": "Sword dash. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 1.5666667,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        3.6922402
+      ]
+    },
+    {
+      "id": "ual2/root_motion/sword_heavy_combo",
+      "name": "Sword heavy combo",
+      "source_name": "Sword_Heavy_Combo",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 30,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "heavy",
+        "combo",
+        "root_motion",
+        "weapon",
+        "剑",
+        "root_displacement"
+      ],
+      "description": "Sword heavy combo. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 4.3333335,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        5.3242929
+      ]
+    },
+    {
+      "id": "ual2/root_motion/sword_regular_a",
+      "name": "Sword regular a",
+      "source_name": "Sword_Regular_A",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 31,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "a",
+        "root_motion",
+        "weapon",
+        "剑",
+        "root_displacement"
+      ],
+      "description": "Sword regular a. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 0.4333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.8245245
+      ]
+    },
+    {
+      "id": "ual2/root_motion/sword_regular_a_rec",
+      "name": "Sword regular a recovery",
+      "source_name": "Sword_Regular_A_Rec",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 32,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "a",
+        "rec",
+        "root_motion",
+        "weapon",
+        "剑",
+        "root_displacement"
+      ],
+      "description": "Sword regular a recovery. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 0.9666666,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.3088005
+      ]
+    },
+    {
+      "id": "ual2/root_motion/sword_regular_b",
+      "name": "Sword regular b",
+      "source_name": "Sword_Regular_B",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 33,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "b",
+        "root_motion",
+        "weapon",
+        "剑",
+        "root_displacement"
+      ],
+      "description": "Sword regular b. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 0.5333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        -0.0525849
+      ]
+    },
+    {
+      "id": "ual2/root_motion/sword_regular_b_rec",
+      "name": "Sword regular b recovery",
+      "source_name": "Sword_Regular_B_Rec",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 34,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "b",
+        "rec",
+        "root_motion",
+        "weapon",
+        "剑",
+        "root_displacement"
+      ],
+      "description": "Sword regular b recovery. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 1.0333333,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.3697891
+      ]
+    },
+    {
+      "id": "ual2/root_motion/sword_regular_c",
+      "name": "Sword regular c",
+      "source_name": "Sword_Regular_C",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 35,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "c",
+        "root_motion",
+        "weapon",
+        "剑",
+        "root_displacement"
+      ],
+      "description": "Sword regular c. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 2.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        1.5562886
+      ]
+    },
+    {
+      "id": "ual2/root_motion/sword_regular_combo",
+      "name": "Sword regular combo",
+      "source_name": "Sword_Regular_Combo",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 36,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Combat",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "combat",
+        "sword",
+        "regular",
+        "combo",
+        "root_motion",
+        "weapon",
+        "剑",
+        "root_displacement"
+      ],
+      "description": "Sword regular combo. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 3.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        2.3425289
+      ]
+    },
+    {
+      "id": "ual2/root_motion/tree_chopping",
+      "name": "Chop a tree",
+      "source_name": "TreeChopping_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 37,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Work",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "work",
+        "tree",
+        "chopping",
+        "root_motion",
+        "loopable_pose",
+        "stationary_root"
+      ],
+      "description": "Chop a tree. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 0.9666666,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/walk_carry",
+      "name": "Walk carry",
+      "source_name": "Walk_Carry_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 38,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "walk",
+        "carry",
+        "root_motion",
+        "loopable_pose",
+        "walking",
+        "行走",
+        "root_displacement"
+      ],
+      "description": "Walk carry. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 2.0,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        1.3
+      ]
+    },
+    {
+      "id": "ual2/root_motion/yes",
+      "name": "Nod yes",
+      "source_name": "Yes",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 39,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Gestures",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "gestures",
+        "yes",
+        "root_motion",
+        "stationary_root"
+      ],
+      "description": "Nod yes. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 2.5,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/zombie_idle",
+      "name": "Zombie idle",
+      "source_name": "Zombie_Idle_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 40,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Idle",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "idle",
+        "zombie",
+        "root_motion",
+        "loopable_pose",
+        "僵尸",
+        "standing",
+        "待机",
+        "stationary_root"
+      ],
+      "description": "Zombie idle. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.3333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/zombie_scratch",
+      "name": "Zombie scratch",
+      "source_name": "Zombie_Scratch",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 41,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Interaction",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "interaction",
+        "zombie",
+        "scratch",
+        "root_motion",
+        "僵尸",
+        "stationary_root"
+      ],
+      "description": "Zombie scratch. Root-motion variant; plays once by default. This action has no significant net root displacement.",
+      "duration_seconds": 1.8,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": "ual2/root_motion/zombie_walk_fwd",
+      "name": "Zombie walk forward",
+      "source_name": "Zombie_Walk_Fwd_Loop",
+      "file": "UAL2_Standard_RM.glb",
+      "clip_index": 42,
+      "pack": "ual2",
+      "root_motion": true,
+      "category": "Locomotion",
+      "tags": [
+        "humanoid",
+        "character",
+        "previsualization",
+        "locomotion",
+        "zombie",
+        "walk",
+        "fwd",
+        "root_motion",
+        "loopable_pose",
+        "僵尸",
+        "walking",
+        "行走",
+        "root_displacement"
+      ],
+      "description": "Zombie walk forward. Root-motion variant; plays once by default. Root bone moves relative to the actor container; looping does not accumulate actor movement.",
+      "duration_seconds": 1.3333334,
+      "default_loop": false,
+      "root_displacement": [
+        0.0,
+        0.0,
+        1.3999999
+      ]
+    }
+  ]
+}

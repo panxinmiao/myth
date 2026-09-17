@@ -174,8 +174,8 @@ impl PoseBaseline {
 }
 
 /// The caller validates every action and target before entering this mutation.
-/// All selected actions share one restoration pass, allowing disjoint players
-/// to contribute to a single observed pose without erasing one another.
+/// All selected actions share one restoration pass. Disjoint target properties
+/// can belong to one or several players and contribute to the same observed pose.
 pub(super) fn sample_poses(
     loaded: &mut LoadedScene,
     baseline: &PoseBaseline,
@@ -198,10 +198,14 @@ pub(super) fn sample_poses(
         mixer.enabled = false;
     }
     baseline.restore(loaded);
+    let mut selected_players = BTreeMap::<NodeHandle, f32>::new();
     for &(player, action, time) in actions {
         let mixer = mixers.get_mut(player).expect("validated animation player");
         mixer.enabled = true;
-        mixer.time = time;
+        selected_players
+            .entry(player)
+            .and_modify(|cursor| *cursor = cursor.max(time))
+            .or_insert(time);
         mixer
             .action(action)
             .expect("validated animation action")
@@ -210,7 +214,12 @@ pub(super) fn sample_poses(
             .set_weight(1.0)
             .set_time(time)
             .pause();
-        // Pause before update so an exact Loop endpoint does not wrap to zero.
+    }
+    for (player, time) in selected_players {
+        let mixer = mixers.get_mut(player).expect("configured animation player");
+        mixer.time = time;
+        // Configure all actions first, then evaluate each player once. Pausing
+        // before update also keeps an exact Loop endpoint from wrapping to zero.
         mixer.update(0.0, &mut loaded.scene);
         let _ = mixer.drain_events();
     }

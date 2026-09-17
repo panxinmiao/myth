@@ -527,6 +527,11 @@ impl EditorSession {
         let Some(selected) = self.selected.clone() else {
             return Ok(false);
         };
+        if crate::assets::characters::usage::scene_characters(&self.document)?
+            .iter().any(|instance| instance.root_id == selected) {
+            let document = crate::assets::characters::usage::remove_character(&self.document, &selected)?;
+            return self.apply_document("Delete character", document);
+        }
         self.document.validate()?;
         let subtree = self.subtree(&selected)?;
         let mut document = self.document.clone();

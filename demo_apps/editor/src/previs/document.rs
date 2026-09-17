@@ -208,11 +208,11 @@ pub fn validate_references(document: &SceneDocument, shot: &Shot) -> Result<(), 
     {
         return Err("Choose an existing scene camera for this Shot.".into());
     }
-    let mut players = BTreeSet::new();
+    let mut selected_actions = BTreeSet::new();
     let mut properties = BTreeSet::new();
     for selection in &shot.actions {
-        if !players.insert(&selection.player) {
-            return Err("Choose at most one action per animation player.".into());
+        if !selected_actions.insert((&selection.player, &selection.action)) {
+            return Err("Choose each animation action only once.".into());
         }
         let action = document
             .animation
@@ -320,6 +320,97 @@ mod tests {
         });
         shot.validate().unwrap();
         assert!(validate_references(&session.document, &shot).is_err());
+    }
+
+    #[test]
+    fn shot_accepts_disjoint_actions_on_one_player_but_rejects_duplicates_and_overlap() {
+        use myth_scene_io::{
+            AnimationActionDocument, AnimationClipDocument, AnimationInterpolation,
+            AnimationPlayerDocument, AnimationProperty, AnimationTrackDocument, AnimationValues,
+            NodeDocument,
+        };
+        let session = EditorSession::new(".".into()).unwrap();
+        let mut document = session.document;
+        let camera = document.active_camera.clone().unwrap();
+        let mut actor = NodeDocument::new("actor");
+        actor.children.push("joint".into());
+        document.nodes.extend([actor, NodeDocument::new("joint")]);
+        document.roots.push("actor".into());
+        for node in document
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.id.as_str(), "actor" | "joint"))
+        {
+            document
+                .animation
+                .rest_transforms
+                .insert(node.id.clone(), node.transform.clone());
+        }
+        let mut player = AnimationPlayerDocument::default();
+        for (name, target) in [
+            ("Placement", "actor"),
+            ("Walk", "joint"),
+            ("Alternative", "joint"),
+        ] {
+            document.animation.clips.insert(
+                name.into(),
+                AnimationClipDocument {
+                    name: name.into(),
+                    duration: 1.0,
+                    tracks: vec![AnimationTrackDocument {
+                        property: AnimationProperty::Translation,
+                        source_path: vec![target.into()],
+                        interpolation: AnimationInterpolation::Linear,
+                        times: vec![0.0, 1.0],
+                        values: AnimationValues::Vector3(vec![[0.0; 3], [1.0; 3]]),
+                    }],
+                    events: vec![],
+                },
+            );
+            player.actions.insert(
+                name.into(),
+                AnimationActionDocument::new(name, vec![target.into()]),
+            );
+        }
+        document.animation.players.insert("actor".into(), player);
+        document.validate().unwrap();
+        let selection = |action: &str| ActionSelection {
+            player: "actor".into(),
+            action: action.into(),
+        };
+        let mut shot = Shot {
+            camera,
+            actions: vec![selection("Placement"), selection("Walk")],
+            ..Default::default()
+        };
+        validate_references(&document, &shot).unwrap();
+        let saved = write(
+            &document,
+            &PrevisDocument {
+                shots: vec![shot.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(read(&saved).unwrap().shots[0].actions, shot.actions);
+        shot.actions.push(selection("Alternative"));
+        assert!(
+            validate_references(&document, &shot)
+                .unwrap_err()
+                .contains("overlap")
+        );
+        shot.actions = vec![selection("Walk"); 2];
+        assert!(
+            validate_references(&document, &shot)
+                .unwrap_err()
+                .contains("only once")
+        );
+        shot.actions = vec![selection("Walk"); 17];
+        assert!(
+            validate_references(&document, &shot)
+                .unwrap_err()
+                .contains("16")
+        );
     }
 
     #[test]

@@ -4,6 +4,8 @@
 /dist
 node_modules
 /.local-notes/
+# Purchased character/motion payloads are installed locally, not relicensed as code.
+/demo_apps/editor/assets/characters/*.glb
 # Local Blender projects and authoring scripts; ship exported runtime assets only.
 /.local-showcase/
 # Local acceptance evidence and temporary inputs; excluded from source bundles.
