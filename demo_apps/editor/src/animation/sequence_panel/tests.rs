@@ -5,6 +5,8 @@ use myth_scene_io::{
     NodeDocument,
 };
 
+mod playback;
+
 fn fixture() -> SceneDocument {
     let mut document = SceneDocument::new();
     for id in ["actor", "camera"] {

@@ -58,6 +58,8 @@ pub struct SequenceUiState {
     time: f32,
     pixels_per_second: f32,
     error: Option<String>,
+    #[cfg(test)]
+    time_slider_rect: Option<egui::Rect>,
 }
 
 impl Default for SequenceUiState {
@@ -75,6 +77,8 @@ impl Default for SequenceUiState {
             time: 0.0,
             pixels_per_second: 80.0,
             error: None,
+            #[cfg(test)]
+            time_slider_rect: None,
         }
     }
 }
@@ -362,7 +366,9 @@ pub fn draw(
             } else {
                 SequenceCommand::Begin {
                     sequence: state.selected.clone().expect("saved sequence"),
-                    time: state.time,
+                    // Match replay while a preview is still open: after the
+                    // last frame, a new playback session starts from zero.
+                    time: if state.time >= duration { 0.0 } else { state.time },
                     playing: true,
                 }
             });
@@ -376,15 +382,19 @@ pub fn draw(
         {
             commands.push(SequenceCommand::End);
         }
-        if ui
-            .add_enabled(
+        let time_slider = ui.add_enabled(
                 can_preview,
                 egui::Slider::new(&mut state.time, 0.0..=duration.max(0.0))
+                    // Rounding a live cursor on idle redraw emits Seek and
+                    // pauses playback. Clamp/round only actual user edits.
+                    .clamping(egui::SliderClamping::Edits)
                     .text("Time")
                     .suffix(" s")
                     .max_decimals(2),
-            )
-            .changed()
+            );
+        #[cfg(test)]
+        { state.time_slider_rect = Some(time_slider.rect); }
+        if time_slider.changed()
             && let Some(command) = state.seek_command(state.time)
         {
             commands.push(command);
