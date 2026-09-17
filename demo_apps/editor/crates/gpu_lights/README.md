@@ -53,6 +53,6 @@ verifies saved-scene compatibility and producer transitions with actual GPU outp
 Its code-only fixture factories live in the editor's `demo_support` module and are
 not editor UI controls.
 
-For source ownership, template boundaries and the Rust package/module migration,
-see the editor's [architecture guide](../../ARCHITECTURE.md). Engine crates and
-the standard preview host do not depend on this private example.
+For project-host registration and rendering integration, see the
+[preview SDK guide](../preview/README.md). Engine crates and the standard preview
+host do not depend on this private example.

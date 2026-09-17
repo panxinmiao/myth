@@ -4,9 +4,9 @@ Scene assistant 根据自然语言使用编辑器的结构化工具查询场景�
 
 当前版本适合搭建展示场景、调整对象布局和标准材质、布置灯光与镜头、制作对象或相机的 TRS 动画，以及设置环境照明、背景和基本后处理。它是一个有明确能力范围的创作助手，暂不覆盖编辑器的全部功能。
 
-镜头预演现已接入 24 种分类白模目录：`list_greybox_library` 查询与 GUI 相同的尺寸、标签和创建 ID，`create_proxy` 组装原生可编辑节点。Shot 创建、更新、删除、查询继续复用候选审核；`frame_subject` 计算基础几何构图，`describe_shot` 检查实际包围范围的投影。局部请求可用 `scope` 限定既有节点与 clip，越界整批拒绝。Apply 后仍为一次 Undo，不自动保存或导出。使用与边界见[白模库与摄影构图](editor-greybox-photography.md)；固定工具回放、GPU 验证与真实模型服务端到端验收分开记录。
+镜头预演已接入底部 **Asset Library** 的 24 种分类白模：`list_greybox_library` 查询同一目录的尺寸、标签和创建 ID，`create_proxy` 组装原生可编辑节点。Shot 创建、更新、删除、查询继续复用候选审核；`frame_subject` 计算基础几何构图，`describe_shot` 检查实际包围范围的投影。局部请求可用 `scope` 限定既有节点与 clip，越界整批拒绝。Apply 后仍为一次 Undo，不自动保存或导出。使用与边界见[白模库与摄影构图](editor-greybox-photography.md)。
 
-Assistant 还可使用[项目素材库](editor-asset-library.md)中的用户素材：先用 `query_asset_library` 查询登记后的模型、3D Gaussian、材质、纹理和环境，再用 `prepare_use_library_asset` 按稳定 ID 与版本加入隔离候选。返回的新场景资源 ID 可继续用于材质应用、`assign_texture` 贴图绑定和环境设置。连续放置与修改沿用同一个 proposal，Apply 后一次 Undo；导入项目素材仍由用户通过 Content Browser 完成。
+Assistant 还可使用 **Project Resources → Assets** 的[项目素材库](editor-asset-library.md)：先用 `query_asset_library` 查询登记后的模型、3D Gaussian、材质、纹理和环境，再用 `prepare_use_library_asset` 按稳定 ID 与版本加入隔离候选。返回的新场景资源 ID 可继续用于材质应用、`assign_texture` 贴图绑定和环境设置。连续放置与修改沿用同一个 proposal，Apply 后一次 Undo。用户通过 **Assets → Import** 导入项目素材，或在 **Source files** 选中文件后点击 **Import to project**；单纯浏览源文件不会将它登记进项目素材库。
 
 ## 连接模型服务
 

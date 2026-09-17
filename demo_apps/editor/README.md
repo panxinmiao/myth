@@ -2,13 +2,13 @@
 
 Myth Editor 是位于 `demo_apps/editor` 的独立桌面应用，与引擎共享 Cargo workspace。它使用引擎的公开接口和 `myth_scene_io`，为场景创建、属性编辑、预览及保存提供最小工作闭环。初期留在仓库内便于同步验证引擎变化；应用内部按编辑会话、界面、视口和运行时适配分层，后续可以整体迁移为独立项目。
 
-当前支持标准项目目录与多场景编辑，以及对象/相机动画制作、灯光环境和渲染配置、SSS 资产、材质球预览、场景镜头预览和 Grid 深度遮挡。六个 Showcase 均提供内置演示工程，共 17 个场景变体，支持保存、重载及两种预览模式。项目资源浏览、依赖诊断、恢复历史和带审查的模型结构重新导入继续使用同一套编辑事务。应用面向原生桌面运行，基础界面使用英文；系统安装了支持的 CJK 字体时，场景名称和助手对话自动使用中文字体回退。后续脚本与工程运行的范围见[开发阶段](ROADMAP.md)。
+当前支持标准项目目录与多场景编辑，以及对象/相机动画制作、灯光环境和渲染配置、SSS 资产、材质球预览、场景镜头预览和 Grid 深度遮挡。六个 Showcase 均提供内置演示工程，共 17 个场景变体，支持保存、重载及两种预览模式。项目资源浏览、依赖诊断、恢复历史和带审查的模型结构重新导入继续使用同一套编辑事务。应用面向原生桌面运行，基础界面使用英文；系统安装了支持的 CJK 字体时，场景名称和助手对话自动使用中文字体回退。
 
 底部 **Assistant** 提供[场景创作助手](../../docs/editor-agent.md)：连接 OpenRouter、OpenAI、DeepSeek 预设或自定义兼容服务，通过可查询、可验证的操作创建候选场景，支持实际视口观察、继续调整、整批应用和撤销。粘贴会话 API Key 后自动查询模型，可搜索选择并检查工具调用、图片输入能力；高级设置保留环境变量与手动模型 ID。接入方式、已开放操作及限制均见该指南。
 
-底部 **Previs** 提供[镜头预演工作区](../../docs/editor-previs.md)：Shot 引用场景相机和动画，支持帧范围、FPS、输出尺寸、单帧预览及可取消的 MP4 导出，随场景保存并沿用 Undo。**Greybox library** 提供 24 种按人物、建筑、家具和道具分类的可编辑白模，可搜索并查询尺寸；Content Browser、Window 与 Previs 共用此入口。Assistant 可使用同一目录组装场景，通过 `frame_subject` 构图、`describe_shot` 检查投影，并以 `scope` 校验局部修改。详见[白模库与摄影构图](../../docs/editor-greybox-photography.md)及[来源与许可](third_party/blockout/README.md)。视频导出需 PATH 中的 `ffmpeg`（libx264）和 `ffprobe`，只采样选定动画，不执行 SceneLogic/Behavior。
+底部 **Previs** 提供[镜头预演工作区](../../docs/editor-previs.md)：Shot 引用场景相机和动画，支持帧范围、FPS、输出尺寸、单帧预览及可取消的 MP4 导出，随场景保存并沿用 Undo。**Asset Library** 提供 24 种按人物、建筑、家具和道具分类的内置白模，支持搜索、网格/列表浏览和 Inspector 预览；也可从 **Window > Asset Library** 打开。Assistant 使用同一目录组装场景，通过 `frame_subject` 构图、`describe_shot` 检查投影，并以 `scope` 校验局部修改。详见[白模库与摄影构图](../../docs/editor-greybox-photography.md)及[来源与许可](third_party/blockout/README.md)。视频导出需 PATH 中的 `ffmpeg`（libx264）和 `ffprobe`，只采样选定动画，不执行 SceneLogic/Behavior。
 
-**Content Browser > Project library** 提供[项目素材库](../../docs/editor-asset-library.md)：导入 GLTF/GLB、3D Gaussian、颜色/数据贴图和 HDR 环境，或保存当前场景的标准材质及贴图依赖。素材复制到项目目录，同一项目多个场景与 Assistant 共享；支持分类、标签、描述和搜索。导入不会自动放置对象，使用素材时创建可撤销的场景实例或资产。
+**Project Resources > Assets** 提供[项目素材库](../../docs/editor-asset-library.md)：导入 GLTF/GLB、3D Gaussian、颜色/数据贴图和 HDR 环境，或保存当前场景的标准材质及贴图依赖。素材复制到项目目录，同一项目多个场景与 Assistant 共享；支持集合、标签、描述、搜索和收藏。选择素材后在 **Asset Inspector** 预览或编辑元数据；导入不会自动放置对象，使用素材时创建可撤销的实例或场景资产。检查器还提供源引用检查、重导入新版本及可恢复的资产回收站。
 
 ## 启动
 
@@ -18,7 +18,7 @@ Myth Editor 是位于 `demo_apps/editor` 的独立桌面应用，与引擎共享
 cargo run -p myth_editor --release
 ```
 
-应用优先恢复记住的工程；没有工程记录时创建一个可直接编辑的示例场景。也可以指定项目目录或已有场景：
+应用优先恢复记住的工程；没有可恢复项目时显示 **Projects** 欢迎窗口，可新建、打开或选择最近项目，也可继续编辑独立示例场景。**File > Projects...** 随时打开该窗口；从最近列表移除记录不会删除项目文件。也可以指定项目目录或已有场景：
 
 ```powershell
 cargo run -p myth_editor --release -- "D:/my-project/scenes/example.mythscene"
@@ -48,15 +48,17 @@ cargo run -p myth_editor --release --example recovery_render_diagnostic -- --imp
 
 ## 基本工作流
 
-1. 使用 `File > New scene` 新建场景，或通过 `Open scene...` 打开 `.mythscene`（兼容旧 `.myth-scene.json`）。要组织多个场景，先在 `Project > Scenes` 新建或打开工程。
-2. 使用 `Add` 创建空节点、Box、Sphere、Plane、相机或灯光；使用 `Import glTF / GLB...` 导入模型。
+1. 在 **Projects** 中新建或打开工程，再用 **Project Resources > Scenes** 管理场景。也可使用 `File > New scene` 创建独立场景，或通过 `Open scene...` 打开 `.mythscene`（兼容旧 `.myth-scene.json`）。
+2. 使用 `Add` 创建节点、几何体、相机或灯光。内置白模位于 **Asset Library**；可复用项目素材先导入 **Project Resources > Assets**，再通过 Inspector 使用或拖入视口。`File > Import glTF / GLB...` 仍可直接导入当前场景。
 3. 在左侧 `Hierarchy` 中选中节点，或在视口中点击可拾取的对象。搜索框按节点名称和 ID 过滤结果。
 4. 使用视口 Gizmo 或右侧 `Inspector` 修改对象。`Object`、`Material / Texture` 和 `SceneLogic` 标签分别提供对象属性、资源编辑及场景逻辑。
 5. 使用 `Viewport preview` 快速检查动画和内置行为，或用 `Play project` 在独立窗口运行项目 Rust 行为；动画面板的 `Play selected` 播放所选动作。停止预览后用 `Save` 或 `Save scene to new location...`（Save As）保存。项目运行配置见下文 Run settings。
 
 节点属性面板支持名称、可见性和局部位置、旋转、缩放。相机面板提供投影、视场角、裁剪距离等参数，并可指定场景相机。灯光面板提供颜色、强度、阴影开关及对应类型的基础参数。网格面板提供渲染和阴影开关；内置材质面板提供基础颜色，以及 Physical 材质的粗糙度、金属度等参数。
 
-底部包含 `Content Browser`、`Project`、`Materials`、`Animation` 和 `Log`。Content Browser 提供 **Scene library / Project files** 两种视图，按类型过滤，并按类型、源文件或集合/文件夹分组，支持搜索及 List / Tiles。模型和 3D Gaussian 与材质、纹理等子资源分别列出；选择后可 `Place in scene` 重复放置，或定位现有实例。场景资产的 Collection 是持久化的逻辑分类，不移动磁盘文件，支持 Undo / Redo。Project files 使用实际目录分组，支持刷新及导入/打开；Materials 继续集中管理和预览材质。日志记录编辑器操作与错误，不接管引擎的完整日志输出。
+底部 **Project Resources** 分为 **Assets**（项目素材）、**Scenes**（项目场景）、**Source files**（磁盘源文件）与 **Current scene resources**（当前场景引用的资源）。**Asset Library** 是内置白模目录；**Project Tools** 集中显示 Dependencies、Model imports 与 Recovery。Materials、Animation、Previs、Assistant 和 Log 保留各自工作区。
+
+项目素材支持 Grid / List、集合与类型筛选、搜索和收藏。Source files 按真实目录浏览，选中文件后可在 Inspector 导入项目；场景文件可双击打开。Current scene resources 继续支持按 Type / Source / Collection 分组、List / Tiles、模型重复放置和已有实例定位；其中的 Collection 是可撤销的场景元数据，不移动磁盘文件。Materials 集中管理场景材质。日志记录编辑器操作与错误，不接管引擎的完整日志输出。
 
 顶栏保留全局菜单、项目/场景上下文和场景播放控制，`Window` 提供各工作区入口。移动、旋转、缩放和 Local/World 放在视口左上；相机、比例及辅助显示收进右上相机图标菜单。`Editing`、`Animation pose`、`Playing` / `Paused` 区分当前模式。编辑工具仅在场景编辑和姿态制作时显示。
 
@@ -70,12 +72,12 @@ Animation 标题栏的 `Maximize` 扩大时间轴工作区，`Restore` 返回原
 
 六个示例的源文件、镜头、材质、灯光参数及制作边界见[Showcase 制作能力与参数参考](../../docs/editor-showcase-authoring.md)。从空场景复刻示例用于发现通用编辑能力的缺口；当前不承诺所有代码示例都能仅通过 UI 制作。完整演示工程用于效果和配置对照。
 
-- **3DGS**：`File > Import 3D Gaussian...`、Content Browser 的 Import 或拖入文件，支持 `.ply`、`.mgs`、`.myth-gaussian` 和 Memory Grove `.surfels`。重命名为 `.bin` 的 Grove 源需显式选择 `Import Memory Grove surfels...`，避免误认 glTF buffer。选择 Gaussian 节点后在 Object 中编辑显示、照明和阴影属性。
+- **3DGS**：`File > Import 3D Gaussian...`、**Current scene resources > Import** 或拖入文件会直接导入当前场景，支持 `.ply`、`.mgs`、`.myth-gaussian` 和 Memory Grove `.surfels`。要跨场景复用，先通过 **Project Resources > Assets > Import** 复制到项目素材库。重命名为 `.bin` 的 Grove 源需显式选择 `File > Import Memory Grove surfels...`，避免误认 glTF buffer。选择 Gaussian 节点后在 Object 中编辑显示、照明和阴影属性。
 - **资源复用**：Models 表示原始 GLB/glTF 源。`Place in scene` 重新实例化源模型，生成独立的动画、骨骼和节点绑定；已编辑实例的覆盖不会自动成为新实例默认值。3D Gaussian 重复放置共享资源，各节点保留独立组件参数；原生快照和外部引用的区别见下文。删除场景实例不会同时删除库中的源。这是源资产实例化，尚未提供完整的 prefab 覆盖继承、层级模板保存或更新传播。
 - **Orbit 相机**：选择 Camera，在 Object 相机属性中 `Add Orbit controller`，再用 `Edit Orbit controller` 调整目标、旋转/平移/缩放、阻尼和角度/距离限制。左拖旋转、右拖平移、滚轮缩放；控制器作为 `myth.orbit-camera` Behavior 保存。两种播放都支持；暂停冻结控制器，停止恢复作者姿态。编辑器内播放仅把场景画面的输入传入行为，面板、弹窗、文字编辑和相机黑边不会开始导航。查看指定镜头时，输入作用于当前查看的镜头。
 - **代码组件与演示内容**：GPU 灯光目前由项目代码创建，并由宿主显式注册 codec 和渲染扩展。普通 Add 菜单不提供固定 GPU 模式、Prism 或 Lantern 配方，Object 也没有专用 GPU 制作面板。旧场景和演示组件通过 `demo_support` 兼容层继续读取、保存和预览；已有组件的参数可在通用 SceneLogic schema 表单中查看、编辑。Prism / Lantern 的组合工厂保留为代码和演示支持，不属于普通场景编辑操作。
 
-PLY / MGS 外部源继续按 URI 引用，保存不重写源文件。原生 `.myth-gaussian` 导入时保留内容快照，Grove surfels 则转换为无损原生 Gaussian；两者保存后写入 `<场景文件名>.assets` 目录，密集数据不会塞入 JSON。原始路径作为导入来源记录，正常重载使用已保存的原生二进制；再次导入同一原生来源且内容未变时复用资产，源内容改变时创建独立资产。Content Browser 悬停信息分别显示当前 URI 与原始导入路径，原生快照的原始文件不再是加载依赖。
+直接导入场景的 PLY / MGS 外部源继续按 URI 引用，保存不重写源文件。原生 `.myth-gaussian` 导入时保留内容快照，Grove surfels 则转换为无损原生 Gaussian；两者保存后写入 `<场景文件名>.assets` 目录，密集数据不会塞入 JSON。原始路径作为导入来源记录，正常重载使用已保存的原生二进制；再次导入同一原生来源且内容未变时复用资产，源内容改变时创建独立资产。**Current scene resources** 悬停信息分别显示当前 URI 与原始导入路径，原生快照的原始文件不再是加载依赖。
 
 库中保留的模型来源同样参与 Dependencies 和 `Replace path...`，即使场景内已没有实例。Save As、撤销历史和 Recovery 会同步重定位库 URI；在同一卷内保存时优先使用相对场景目录的路径。搬迁工程需保持这些路径关系并携带源模型及其侧文件，跨盘绝对路径或缺失来源应通过依赖面板修复；该流程不会自动复制外部资源。
 
@@ -89,13 +91,13 @@ SceneLogic 默认新建目录只包含标准通用类型。项目 **Build / refr
 
 **项目以目录为打开和保存目标**。目录中的固定 `project.myth-project.json` 保存工程名称、持久 ProjectId、场景条目及其 SceneId、启动场景和项目渲染配置，由编辑器管理。每份 `.mythscene` 继续保存自己的对象、动画、材质、灯光、环境和镜头。完整目录规范、Rust 开发流程和旧项目兼容规则见[项目目录指南](../../docs/editor-projects.md)。
 
-普通项目的 `code/` 在第一次 **New Rust behavior...** 或 **Run settings > Create Rust project template** 时创建；`.myth-editor/` 按需保存本地偏好、构建产物、恢复快照与临时预览。`assets/` 用于主动组织共享源资源，导入外部文件不会自动把它们搬入该目录。
+普通项目的 `code/` 在第一次 **New Rust behavior...** 或 **Run settings > Create Rust project template** 时创建；`.myth-editor/` 按需保存本地偏好、构建产物、恢复快照与临时预览。**Project Resources > Assets > Import** 将素材复制到 `assets/library/`；File 菜单直接导入场景的外部资源仍按原有引用规则处理。
 
 新项目先在相邻临时目录完成场景、原生侧文件及模板准备，再发布到选定目录；准备失败保留当前编辑会话，目标可重试。打开旧项目时，目录内优先使用标准清单，否则发现唯一的 `*.myth-project.json`；多个旧清单需要拖入具体文件或以命令行指定。旧清单不会被自动重命名，场景和项目 schema 不因目录规范改变。
 
-在底部 **Project > Scenes** 使用以下操作：
+在底部 **Project Resources > Scenes** 使用以下操作：
 
-- **New project...**：在目录选择器中新建或选择一个空目录。新工程生成 `project.myth-project.json`、`scenes/main.mythscene`、`assets/`、README 和 `.gitignore`；项目名默认采用目录名。**Open project folder...** 直接选择已有项目目录。新建操作不覆盖已有目录内容。
+- **New project...**：在向导中填写项目显示名、父目录和模板。默认勾选 **Create a subfolder**，可单独修改 Folder name，并在 Final project path 查看最终位置；无需先手工创建空目录。Empty 与 Basic 3D 模板生成 `project.myth-project.json`、`scenes/main.mythscene`、`assets/`、README 和 `.gitignore`，分别提供空场景和基础 3D 场景；Showcase 模板生成对应演示场景与宿主。**Open project folder...** 直接选择已有项目目录。新建不会覆盖已有文件，显示名和目录名可以不同。
 - **New scene... / Add existing...**：创建工程内场景，或加入已有文件。工程目录内的场景直接登记；目录外的场景需要明确选择工程内新位置，按场景保存流程复制并重定位资源 URI。
 - **Open scene**：先选择清单条目，再打开。一次只编辑一个场景；切换沿用未保存场景修改保护，目标完整加载成功后才替换当前场景及资产上下文。
 - **Scene name / Apply name**：修改条目显示名，保留 SceneId 和文件路径。名称显示会省略，悬停查看全名、路径与 ID；输入框编辑完整名称。
@@ -112,7 +114,7 @@ SceneLogic 默认新建目录只包含标准通用类型。项目 **Build / refr
 
 工程打开期间也可以编辑独立场景，保存后不会自动登记到清单；需要时使用 Add existing。独立场景另存为不能覆盖工程清单或已登记的另一场景；应先打开对应清单项进行编辑。若场景已经保存而清单写入失败，错误会明确报告这一部分完成的状态，内存中的原会话仍保留，磁盘场景不会自动回滚。
 
-**File > Create demo project** 或 **Project > Scenes > Create demo project** 选择新建或空目录，在其中生成标准工程、`scenes/` 下的场景变体和 `code/` 下的 Rust 预览宿主。六个入口分别为 Portrait、Myth Orrery、Prism Folio、Lantern Court、Memory Grove 和 Lumen Tides；现有目录中的工程、场景及代码不会被覆盖。只需单个示例时，可用 **File > New showcase scene** 的分类菜单。
+在新建项目向导中选择 Showcase 模板，或通过 **File > Create demo project**、**Project Resources > Scenes > Create demo project** 预选模板，再填写名称与父目录。编辑器创建标准工程、`scenes/` 下的场景变体和 `code/` 下的 Rust 预览宿主。六个入口分别为 Portrait、Myth Orrery、Prism Folio、Lantern Court、Memory Grove 和 Lumen Tides；现有目录中的工程、场景及代码不会被覆盖。只需单个示例时，可用 **File > New showcase scene** 的分类菜单。
 
 | 演示工程 | 场景变体 | 主要编辑入口 |
 | --- | --- | --- |
@@ -142,20 +144,20 @@ cargo run -j 1 -p myth_editor --release --example project_portrait
 
 ## 项目资源、重新导入与恢复（M3b2）
 
-旧目录模式通过 `File > Choose asset folder...` 或 Project 面板的同名按钮选择资源浏览与恢复目录；它本身不创建工程清单。打开正式工程后使用清单所在目录；要另选资源目录，先 Close project。新建独立场景以所选目录作为资源基目录，已打开场景保持自己的资源解析基目录。
+旧目录模式通过 `File > Choose asset folder...` 或 **Project Tools** 的同名按钮选择资源浏览与恢复目录；它本身不创建工程清单。打开正式工程后使用清单所在目录；要另选资源目录，先 Close project。新建独立场景以所选目录作为资源基目录，已打开场景保持自己的资源解析基目录。
 
 启动工作目录的 `.myth-editor/workspace.json` 分别记住资源浏览目录和正式项目目录；旧的非标准清单选择仍保留精确恢复提示。工程目录下的 `.myth-editor/project.json` 保存导航相机、恢复策略和按 ProjectId 区分的最近场景。同目录的多个清单不会按场景显示名猜测最近项。设置修改后在后台保存，正常退出时写完最新设置。正式工程的各向异性过滤以清单为准，旧目录模式仍读取原偏好。换一个工作目录启动时使用该目录自己的项目记录。配置损坏或项目已不存在时显示原因并保留可用的独立场景入口。
 
-**Files** 按相对路径列出模型、图片、环境贴图、场景及 Shader 等文件，可搜索并直接打开场景或导入支持的模型/图片。Shader、原生侧车文件等类型当前用于浏览。Refresh 重新扫描磁盘。索引跳过 `.git`、`target`、`node_modules`、`.myth-editor`、符号链接及 Windows junction；默认最多列出 10,000 个资源、检查 50,000 个目录项、深入 32 层，达到限制或遇到访问错误时会提示。
+**Project Resources > Source files** 按目录浏览模型、Gaussian、图片、环境贴图和场景等源文件。选中文件后，Inspector 提供支持类型的 **Import to project**；场景可双击或通过 **Open scene** 打开。托管素材载荷及原生侧车等支持文件默认隐藏，开启 **Show support files** 后可查看。**Project Tools > Refresh** 重新扫描磁盘。索引跳过 `.git`、`target`、`node_modules`、`.myth-editor`、符号链接及 Windows junction；默认最多列出 10,000 个资源、检查 50,000 个目录项、深入 32 层，达到限制或遇到访问错误时会提示。
 
-**Dependencies** 按 URI 合并当前场景直接引用的文件，显示 Available、Missing、Inaccessible 或 Remote / unverified，并提供问题过滤。悬停查看完整 URI、解析路径和引用数量。项目之外的本地资源同样有效；本地诊断不下载远程 URI。glTF 内部引用的 `.bin` 和图片由实际加载器检查，当前列表不会递归展开模型内部依赖。
+**Project Tools > Dependencies** 按 URI 合并当前场景直接引用的文件，显示 Available、Missing、Inaccessible 或 Remote / unverified，并提供问题过滤。悬停查看完整 URI、解析路径和引用数量。项目之外的本地资源同样有效；本地诊断不下载远程 URI。glTF 内部引用的 `.bin` 和图片由实际加载器检查，当前列表不会递归展开模型内部依赖。
 
 当前本地依赖每 5 秒检查一次文件大小、修改时间和可用性。变化后显示 `Changed`，直到重新载入场景资源；不会自动替换正在编辑的内容。这是元数据轮询，不是内容哈希监控：大小和修改时间均不变的内容变更不会触发提示，模型内部侧车文件也不会单独轮询。模型重新导入的审查阶段另有源文件与本地 glTF 侧车的内容校验。
 
 - **Replace path...** 将同一 URI 的全部引用替换为选中的文件，保留资源 ID、材质覆盖值和动画配置。候选场景完整加载成功后才应用，产生一条 Undo 记录；失败保留当前场景和运行时。不会移动或改写外部文件。
 - **Reload referenced resources** 重新读取引用文件并重建运行时，保留当前作者文档和撤销历史，适合源纹理、几何内容更新后的检查。源模型新增/删除节点或轨道时，应使用下面的 Model imports 审查结构合并；已跟踪模型的来源布局不匹配时会拒绝重新载入，避免按旧索引绑定到错误资源。
 
-**Model imports** 保存通过编辑器新导入 glTF/GLB 的初始基线。`Review reimport...` 比较初次或上次合并的来源数据、当前作者文档和最新源模型；显示节点/clip 的增删、更新、保留的覆盖值和冲突。无冲突的候选会先完整加载，再开放 `Apply reimport`；Apply 对应一次 Undo。应用前再次校验当前文档与源文件，审查后源文件发生变化时需要重新审查。`Repair source...` 可修复模型移动后的路径，包括只有层级、没有网格资源的模型。
+**Project Tools > Model imports** 保存通过编辑器新导入 glTF/GLB 的初始基线。`Review reimport...` 比较初次或上次合并的来源数据、当前作者文档和最新源模型；显示节点/clip 的增删、更新、保留的覆盖值和冲突。无冲突的候选会先完整加载，再开放 `Apply reimport`；Apply 对应一次 Undo。应用前再次校验当前文档与源文件，审查后源文件发生变化时需要重新审查。`Repair source...` 可修复模型移动后的路径，包括只有层级、没有网格资源的模型。
 
 匹配使用导入基线中的唯一来源名称，不使用用户后来修改的显示名或 glTF 数组索引。因此，来源索引重排仍能保留已有节点 ID、绑定和作者参数。当前支持来源节点及动画轨道增删，以及未被用户修改的来源值更新；已编辑的字段保留作者覆盖。来源改名按删除旧对象、增加新对象处理。匿名/重名对象、拆分 primitive 的不稳定身份、共享资源关系歧义、删除有作者修改或外部引用的内容都会阻止合并，要求先处理冲突。
 
@@ -167,7 +169,7 @@ cargo run -j 1 -p myth_editor --release --example project_portrait
 
 Undo 恢复作者文档，不会回滚外部 glTF/GLB 的文件字节。若恢复的旧文档与当前源文件布局不兼容，运行时重建会被拒绝，当前可用场景保持不变；需要先恢复对应源文件版本。普通贴图、buffer 内容或材质参数变化可重新载入，不要求源文件字节与导入时完全相同。可同时恢复旧源资源内容的版本缓存留待后续实现。
 
-**Recovery** 提供 `Snapshot now`、`Automatic snapshots (60 s)` 和历史恢复列表。默认每 60 秒检查一次，仅在未保存的作者文档变化后创建新快照；正在拖动、编辑尚未提交或面板有未 Apply 草稿时会等待。预览期间不触发自动快照，运行时动画、SceneLogic 时钟和编辑相机不参与恢复。
+**Project Tools > Recovery** 提供 `Snapshot now`、`Automatic snapshots (60 s)` 和历史恢复列表。默认每 60 秒检查一次，仅在未保存的作者文档变化后创建新快照；正在拖动、编辑尚未提交或面板有未 Apply 草稿时会等待。预览期间不触发自动快照，运行时动画、SceneLogic 时钟和编辑相机不参与恢复。
 
 快照位于 `<project>/.myth-editor/recovery/<uuid>/`。每份快照有独立场景文件、所需原生侧车资源及最后发布的 manifest；未完成或损坏的记录不会遮挡其他有效快照。正式场景文件不会被自动保存覆盖。外部模型、图片等仍引用源文件，因此恢复快照不是完整项目资源打包。
 
@@ -301,7 +303,7 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 
 **SSSS 注册表**通过场景资产管理：在 **Materials → SSS profiles** 创建、复制或使用 Portrait skin 预设，选中后在 Inspector 编辑散射颜色、半径和显示名，再 `Apply changes`。将 profile 绑定到所选 PBR 材质，并启用材质 SSS 功能和 Render 中的 SSSS。共享 profile 会影响所有引用材质；被引用的 profile 不能直接删除。文件保存稳定资产 ID，加载时重新注册运行时槽位，无需手动维护注册表索引。
 
-`File → Import and apply color LUT...` 接受 `.cube` / `.bin` 三维调色文件，也可从 Render 面板导入。导入成功后应用到场景调色，可撤销；贡献比例保留原值，可在 Render 中调整。Project 面板识别 `.cube` 和 `luts` 目录内的 `.bin`；其他位置的二进制 LUT 使用文件菜单。源文件按路径引用，保存及另存为不重写源文件。Scene IO v5 支持此类型并兼容 v1–v4 场景，包括原生动画 sidecar。
+`File → Import and apply color LUT...` 接受 `.cube` / `.bin` 三维调色文件，也可从 Render 面板导入。导入成功后应用到场景调色，可撤销；贡献比例保留原值，可在 Render 中调整。**Project Resources > Source files** 可浏览 `.cube` 和 `luts` 目录内识别出的 `.bin`，应用 LUT 使用文件菜单或 Render 面板。源文件按路径引用，保存及另存为不重写源文件。Scene IO v5 支持此类型并兼容 v1–v4 场景，包括原生动画 sidecar。
 
 参数归属与使用方式见[渲染设置指南](../../docs/editor-render-settings.md)。
 
@@ -457,7 +459,7 @@ W/E/R/F 仅在编辑状态且鼠标位于视口时生效。在文本输入框中
 
 ## 代码结构
 
-`src/lib.rs` 按制作职责划分模块，面板与操作规则归入各自领域。详细拆分、状态边界、模板归属和扩展落点见[编辑器架构](ARCHITECTURE.md)。
+[`src/lib.rs`](src/lib.rs) 按制作职责公开以下模块，面板与操作规则归入各自领域。
 
 | 模块 | 职责 |
 | --- | --- |

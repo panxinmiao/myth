@@ -54,12 +54,16 @@ MyProject/
 
 ## 创建、打开与保存
 
-1. 使用 **File > New project...**，在目录选择器中新建或选择一个空目录。编辑器使用目录名作为初始项目名，生成标准清单、`scenes/main.mythscene`、`assets/`、README 和 `.gitignore`。
+1. 使用欢迎页或 **File > Projects... > New project...**。填写显示名、父目录和模板；默认自动创建项目子目录，向导会显示最终路径。也可关闭创建子目录，使用已有的空目录。点击 **Create project** 后生成标准清单、`scenes/main.mythscene`、`assets/`、README 和 `.gitignore`。Empty 是空场景，Basic 3D 包含基础相机、灯光和对象，演示模板包含对应示例。
 2. 使用 **File > Open project folder...** 选择已有项目根目录，也可将目录拖入编辑器。Project 面板显示根目录；悬停可查看实际清单路径。
-3. 在 **Project > Scenes** 新建、加入、打开或复制场景。通过 **Set startup** 指定默认场景；重新打开时优先恢复该项目记住的有效最近场景，否则使用启动项。
+3. 在 **Project Resources > Scenes** 新建、加入、打开或复制场景。通过 **Set startup** 指定默认场景；重新打开时优先恢复该项目记住的有效最近场景，否则使用启动项。
 4. **Save project** 更新当前目录中的项目清单，不再弹出 JSON 文件选择器。修改项目显示名不会改目录名。**Close project** 结束项目编辑，并保留独立场景工作入口。
 
 新建项目先在相邻临时目录准备场景、原生资源及模板，完成后发布到选定目录。创建失败保留当前作者会话，不留下可误当成成功项目的半成品；可以修正资源或路径后重试。目标目录有已有内容时不会被覆盖，应使用 Open 或另选空目录。
+
+**Projects** 保存最近项目列表。移除最近记录只影响这个列表，不删除项目目录或资源；缺失的项目也会保留记录并提示重新定位。项目显示名与目录名分别处理，修改显示名不会重命名文件夹。取消创建向导不会写入项目文件。
+
+底部 **Project Resources** 管理当前项目的资产、场景和源文件；**Asset Library** 提供可直接生成场景对象的内置素材。**Project Tools** 集中放置依赖检查、模型重导入和恢复记录，不再与日常资产浏览混排。
 
 **项目与场景分别维护修改状态。** Save project 不替代场景 Save / Ctrl+S。保存已登记的当前场景时，会同时提交待保存的清单修改。创建、加入、复制和移除场景条目也会保存相应清单。切换场景、打开或关闭项目时沿用未保存修改保护。
 
@@ -114,9 +118,9 @@ myth_preview = { path = "D:/myth-engine/demo_apps/editor/crates/preview" }
 
 将源文件放进 `assets/` 后再导入，有助于维护项目内部路径。导入外部 GLB、纹理、HDR、PLY 或 MGS 时，编辑器仍保存源引用，不会自动复制到 `assets/`。普通 Save 不重写外部源文件。GLTF、MGS 等格式的关联文件也需要随来源一起保留。
 
-程序化资源、编辑过的密集动画和原生 Gaussian 等按 Scene IO 规则保存为场景 sidecar；资源详情见[Scene IO 指南](zh/guide/scene-io.md)。Content Browser 的 Collection 是逻辑分类，调整集合不会移动磁盘文件。
+程序化资源、编辑过的密集动画和原生 Gaussian 等按 Scene IO 规则保存为场景 sidecar；资源详情见[Scene IO 指南](zh/guide/scene-io.md)。资产浏览器的 Collection 是逻辑分类，调整集合不会移动磁盘文件。
 
-迁移项目时应携带整个项目目录，保持场景和 sidecar 的相对位置，同时携带或修复仍在目录外的源资源。检查 **Project > Dependencies**，必要时通过 **Replace path...** 修复引用，再确认 Cargo 的 SDK 依赖路径。仅复制项目目录不能保证一个原本依赖外部文件的工程可独立运行，也不会生成独立发布包或可执行程序。
+迁移项目时应携带整个项目目录，保持场景和 sidecar 的相对位置，同时携带或修复仍在目录外的源资源。检查 **Project Tools > Dependencies**，必要时通过 **Replace path...** 修复引用，再确认 Cargo 的 SDK 依赖路径。仅复制项目目录不能保证一个原本依赖外部文件的工程可独立运行，也不会生成独立发布包或可执行程序。
 
 ## 旧项目兼容
 

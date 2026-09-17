@@ -5,7 +5,7 @@
 ## 创建、预览和导出镜头
 
 1. 在场景中准备命名相机，以及需要的相机或对象动画 action。已有动画工具和 Scene assistant 可以帮助准备这些场景内容。
-2. 在 GUI 的 **Shot dock** 创建或选择镜头，指定 camera/actions 引用、起止帧、FPS 和尺寸；也可以让 Agent 准备 Shot 候选并应用。默认镜头使用 `[0, 120)`、24 FPS，即 5 秒。
+2. 打开底部 **Previs**（或 **Window → Previs**），创建或选择 Shot，指定 camera/actions 引用、起止帧、FPS 和尺寸；也可以让 Agent 准备 Shot 候选并应用。默认镜头使用 `[0, 120)`、24 FPS，即 5 秒。
 3. 使用 **Preview frame** 请求指定帧。渲染图像显示在独立 **Shot Preview** 窗口中，不切换作者运行时的活动相机，也不把采样姿态写回作者场景。
 4. 使用 **Export** 选择一个尚不存在的输出目录，后台按固定帧范围渲染并编码，成功后发布含 MP4 与清单的完整目录。界面显示阶段、已完成帧数和取消入口，任务结束后报告结果或具体错误。
 
@@ -80,7 +80,7 @@ frame = start_frame + index,  0 <= index < frame_count
 
 ## 白模与摄影构图
 
-Greybox library 提供 24 种人物、建筑、家具和道具白模。GUI 与 Assistant 使用同一目录；基础几何可以通过 `frame_subject` 构图，用 `describe_shot` 检查投影。局部编辑可用 `scope` 限定允许改变的节点和动画。
+底部 **Asset Library** 提供 24 种人物、建筑、家具和道具白模。选择卡片在 **Asset Inspector** 中查看预览，再使用 **Add to scene** 或拖入场景视口创建实例。项目导入的模型、Gaussian 和材质位于 **Project Resources → Assets**。GUI 与 Assistant 使用同一份白模目录；基础几何可以通过 `frame_subject` 构图，用 `describe_shot` 检查投影。局部编辑可用 `scope` 限定允许改变的节点和动画。
 
 使用方法和支持范围见[白模库与摄影构图](editor-greybox-photography.md)。Assistant 可以准备白模、相机、动画和 Shot 候选；离屏预览与视频导出仍由 GUI 发起。
 

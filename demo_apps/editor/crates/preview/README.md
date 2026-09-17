@@ -55,5 +55,5 @@ version, and source implementation. Saved project and scene formats are not
 changed by the SDK move.
 
 See [Behavior components](../../../../docs/behavior-components.md) for project
-creation, source editing, host controls, and custom rendering integration, and
-[Editor architecture](../../ARCHITECTURE.md) for ownership boundaries.
+creation, source editing, host controls, and custom rendering integration. The
+editor's public modules are listed in [`src/lib.rs`](../../src/lib.rs).
