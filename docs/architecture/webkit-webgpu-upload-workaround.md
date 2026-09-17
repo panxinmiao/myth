@@ -42,19 +42,3 @@ lifetime of the renderer.
 
 Web builds also log uncaptured WebGPU errors and device-loss callbacks so a
 future regression does not degrade into an unexplained black canvas.
-
-## Removal gate
-
-Remove this path only after all of the following are true:
-
-1. WebKit 313712 (or an equivalent fix) is documented or experimentally proven
-   in the oldest stable macOS Safari and iOS/iPadOS versions supported by Myth.
-2. The Platform's published MGS scene passes first-frame and camera-motion smoke
-   tests on those stable versions with `myth_upload_backend=staging`.
-3. The same staging override passes on a WKWebView host and on an iOS browser
-   shell used by Platform testing.
-4. The supported-browser floor has advanced past every affected Safari build.
-
-The removal change should delete `DeferredQueueWrites`, pending CPU payloads,
-WebKit detection and its user-agent tests, the URL override, and this document.
-The uncaptured-error/device-loss diagnostics should remain.

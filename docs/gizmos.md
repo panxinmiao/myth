@@ -116,7 +116,7 @@ The example demonstrates input arbitration, focus/resize cancellation and
 host-owned undo. A raw tool deliberately knows nothing about window focus,
 pointer IDs or database persistence; adapters must maintain those lifetimes.
 
-## Verification and integration
+## Interactive example
 
 Run the dependency-free Mesh example:
 
@@ -128,15 +128,3 @@ W/E/R/B select translate/rotate/uniform scale/bounds; L switches world/local,
 Shift snaps, Escape cancels, Ctrl+Z/Y undo/redo. Empty-space drags orbit. The B
 tool changes host-owned box bounds and maps a Mesh into them; it does not
 pretend to implement arbitrary Mesh topology cropping.
-
-Verification: 41 math/geometry/interaction integration tests, three example
-history tests, Scene mutation-isolation test, and four real-GPU renderer tests
-cover same-frame camera/jitter behavior, buffer growth, clean capture and
-empty visibility. HighFidelity MSAA and TAA paths are exercised. An existing
-BasicForward 4× MSAA color/depth sample-count mismatch occurs before helpers;
-the BasicForward example and helper tests use its supported single-sample path.
-The renderer library contains 701 tests with the `3dgs` feature. Review regressions
-cover thick strokes at viewport edges and edge-on planes stealing axis hits.
-`HelperView` keeps its matrix/inverse immutable as one validated snapshot.
-Platform integration separately exercises streamed Gaussian crop and authoring
-transactions. No cloud rollout is implied by the engine change alone.

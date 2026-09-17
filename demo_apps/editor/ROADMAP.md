@@ -153,7 +153,7 @@ Materials 库管理已绑定和未绑定的场景材质，支持搜索、重命�
 
 **M4b：现有渲染参数工作区（已接入）**。相机 Inspector 提供已有 AA 模式和参数，Render 面板提供场景默认曝光、色调映射、调色、LUT、Bloom、SSAO/SSGI/SSR/SSSS 等。场景镜头预览缓存独立相机并维护 TAA 历史，正确映射面板抖动；切换镜头、镜头参数或视口时产生 camera cut。MSAA 提供共同保证的 1x/4x，并说明与 SSGI/SSR 的兼容边界。
 
-验证覆盖参数空闲保真、真实 UI 操作、HDR 导入作用域、保存重开、Undo/Redo、资源身份保留，以及 Release GPU 下的环境、阴影、曝光与连续 TAA 画面。参数归属及数据演进方案见[渲染设置设计](../../docs/editor-render-settings-design.md)。
+验证覆盖参数空闲保真、真实 UI 操作、HDR 导入作用域、保存重开、Undo/Redo、资源身份保留，以及 Release GPU 下的环境、阴影、曝光与连续 TAA 画面。参数归属见[渲染设置指南](../../docs/editor-render-settings.md)。
 
 **后续渲染阶段**：相机后处理覆盖与逐视图配置解析、其余项目级 RendererSettings 持久化、设备能力筛选与重建提示、有限远透视及相关深度重建。当前场景默认后处理仍由所有镜头共享。
 
@@ -163,9 +163,9 @@ Materials 库管理已绑定和未绑定的场景材质，支持搜索、重命�
 
 **M5b：编辑器相机（已接入）**。自由视图默认继承活动场景相机 AA，姿态和导航镜头独立，提供显式 AA 覆盖及复制入口。编辑器相机偏好和各向异性过滤保存在项目配置，保持作者文档不变；连续 TAA 使用稳定相机身份与历史。
 
-**M5c：两套示例、六种预设（已接入）**。Portrait 和 Myth Orrery 与原 showcase 共用参数代码，从 File 菜单创建普通可编辑场景，支持保存重开与原生模型动画。验收通过 CPU 配置/注册表/动画对比，以及六套预设在 0/1 秒的原 showcase、编辑器和重开场景 GPU 比较。细节见 [Showcase 复现说明](../../docs/editor-showcase-parity.md)。
+**M5c：两套示例、六种预设（已接入）**。Portrait 和 Myth Orrery 与原 showcase 共用参数代码，从 File 菜单创建普通可编辑场景，支持保存重开与原生模型动画。验收通过 CPU 配置/注册表/动画对比，以及六套预设在 0/1 秒的原 showcase、编辑器和重开场景 GPU 比较。细节见 [演示工程指南](../../docs/editor-showcase-projects.md)。
 
-**M5d：完整演示工程（已接入）**。六个工程模板共十七个场景，新增 Prism 的共享玻璃材质、Lantern 的灯光引导、Grove 的 Gaussian Reveal 和 Lumen 的自定义材质及 GPU 光源。演示行为使用共享 rig 和可序列化 codec；工程自动生成支持这些行为与 GPU 扩展的 Rust 预览宿主。Scene IO v7 增加驻留 Gaussian 原生二进制，编辑器补齐 Gaussian 属性编辑和专用材质预览限制。验收覆盖工程创建、编辑/撤销、保存重开、原始示例画面对比与独立宿主，具体结果见 [Showcase 复现说明](../../docs/editor-showcase-parity.md)。
+**M5d：完整演示工程（已接入）**。六个工程模板共十七个场景，新增 Prism 的共享玻璃材质、Lantern 的灯光引导、Grove 的 Gaussian Reveal 和 Lumen 的自定义材质及 GPU 光源。演示行为使用共享 rig 和可序列化 codec；工程自动生成支持这些行为与 GPU 扩展的 Rust 预览宿主。Scene IO v7 增加驻留 Gaussian 原生二进制，编辑器补齐 Gaussian 属性编辑和专用材质预览限制。验收覆盖工程创建、编辑/撤销、保存重开、原始示例画面对比与独立宿主，演示内容见 [演示工程指南](../../docs/editor-showcase-projects.md)。
 
 ## M6：工程、多场景与可编程脚本
 
@@ -179,7 +179,7 @@ Materials 库管理已绑定和未绑定的场景材质，支持搜索、重命�
 
 **M6c：工程运行（后续）**。Play Project 使用启动场景，运行器在帧边界处理脚本发出的场景切换请求，异步加载成功后连同正确 AssetServer 和 bindings 一起提交；覆盖失败/重复/取消请求、生命周期和项目全局状态。当前 SceneManager 不等于已实现文件场景调度。
 
-**M6d：制作增强（后续）**。热重载、状态迁移、对象附着脚本、事件轨及共享不可变资源缓存。阶段范围、存档政策和验收目标见[工程与脚本设计](../../docs/editor-project-scripting-design.md)。
+**M6d：制作增强（后续）**。热重载、状态迁移、对象附着脚本、事件轨及共享不可变资源缓存。现有项目布局见[项目目录指南](../../docs/editor-projects.md)，已支持的行为接口见[行为组件指南](../../docs/behavior-components.md)。
 
 ## M7：可扩展内容制作
 

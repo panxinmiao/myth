@@ -72,7 +72,7 @@ HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密
 
 配置通过临时文件完整发布，损坏或来自未来版本的配置不会被默认值覆盖。若保存密钥失败，界面会分别说明连接参数与密钥的保存结果。没有本机连接记录时，首次启动仍接受旧 `.myth-editor/project.json` 中的 `agent` 配置作为初始值；点击 Save connection 后使用新的本机配置。项目切换不会再加载另一项目的模型服务地址。项目目录与本机偏好的区别见[项目目录与开发指南](editor-projects.md)。
 
-当前使用非流式 Chat Completions 和函数工具调用。OpenAI 兼容服务仍可能在模型 ID、工具 schema、图片输入或请求参数上存在差异。协议与鉴权回归使用本机 HTTP 测试服务；已完成 OpenRouter 云端查询、Box 旋转与相机推进候选生成、应用后自动播放及一次 Undo 的实测。该结果不代表所有模型或高级工具组合均已完成云端验收。
+当前使用非流式 Chat Completions 和函数工具调用。OpenAI 兼容服务仍可能在模型 ID、工具 schema、图片输入或请求参数上存在差异；使用前应确认所选模型支持需要的工具调用与图片输入。
 
 ## 运行限额与继续任务
 
@@ -244,11 +244,11 @@ let proposal = myth_editor::authoring::prepare(&session, edit_request, &behavior
 
 实现参考：
 
-- [Typed authoring API](../demo_apps/editor/src/authoring/mod.rs)
-- [操作 schema 与能力目录](../demo_apps/editor/src/authoring/schema.rs)
-- [编辑器候选、版本检查与运行时安装](../demo_apps/editor/src/app/agent.rs)
-- [动画绑定、轨道和关键帧分页](../demo_apps/editor/src/authoring/animation_inspection.rs)
-- [隔离动画采样与运行时姿态查询](../demo_apps/editor/src/animation/inspection.rs)
-- [动画观察身份、加载和恢复](../demo_apps/editor/src/app/agent/animation_inspection.rs)
-- [模型调用与工具桥接](../demo_apps/editor/src/agent/mod.rs)
-- [确定性场景创作回归用例](../demo_apps/editor/tests/agent_authoring.rs)
+- [Typed authoring API](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/authoring/mod.rs)
+- [操作 schema 与能力目录](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/authoring/schema.rs)
+- [编辑器候选、版本检查与运行时安装](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/app/agent.rs)
+- [动画绑定、轨道和关键帧分页](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/authoring/animation_inspection.rs)
+- [隔离动画采样与运行时姿态查询](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/animation/inspection.rs)
+- [动画观察身份、加载和恢复](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/app/agent/animation_inspection.rs)
+- [模型调用与工具桥接](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/agent/mod.rs)
+- [确定性场景创作回归用例](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/tests/agent_authoring.rs)

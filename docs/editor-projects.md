@@ -91,7 +91,7 @@ cargo run -p myth_editor --release -- "D:/Projects/MyProject/scenes/main.mythsce
 
 ### 预览 SDK 的归属与旧代码升级
 
-[`myth_preview`](../demo_apps/editor/crates/preview/README.md) 由编辑器工具链维护，源码位于 `demo_apps/editor/crates/preview`。它供用户 Rust 应用链接，crate 名、`myth_preview::run(...)` 和预览协议保持不变；普通引擎应用无需依赖它。`myth_project` 仍是独立的项目格式与工具库，不依赖编辑器 UI 或 GPU。
+[`myth_preview`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/preview/README.md) 由编辑器工具链维护，源码位于 `demo_apps/editor/crates/preview`。它供用户 Rust 应用链接，crate 名、`myth_preview::run(...)` 和预览协议保持不变；普通引擎应用无需依赖它。`myth_project` 仍是独立的项目格式与工具库，不依赖编辑器 UI 或 GPU。
 
 旧项目若仍引用已迁走的 `crates/myth_preview`，应修改自己的 `code/Cargo.toml`：
 
@@ -152,4 +152,4 @@ cargo run -j 1 -p myth_editor --example showcase_projects
 
 新生成项目均使用 `project.myth-project.json`。示例遇到已有可识别项目时打开验证，不覆盖修改；可以通过命令后附加 `-- "D:/MyProjects/Example"` 更换输出位置，其中 `showcase_projects` 将该位置作为六个项目的父目录。
 
-编辑器内 **File > Create demo project** 使用同样标准目录，自动提供场景与 `code/` 宿主。演示资源仍来自仓库中的 GLB/HDR 等源文件，项目生成不自动把它们归档至 `assets/`。效果与参数见[Showcase 对照](editor-showcase-parity.md)和[制作参考](editor-showcase-authoring.md)。
+编辑器内 **File > Create demo project** 使用同样标准目录，自动提供场景与 `code/` 宿主。演示资源仍来自仓库中的 GLB/HDR 等源文件，项目生成不自动把它们归档至 `assets/`。效果与参数见[Showcase 对照](editor-showcase-projects.md)和[制作参考](editor-showcase-authoring.md)。

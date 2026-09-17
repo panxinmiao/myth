@@ -162,7 +162,7 @@ document.import_gltf("assets/model.glb", std::path::Path::new("."), "model").awa
 
 `register_standard_behaviors` 包含 `myth.orbit-camera`。调用 `create_orbit_camera_behavior(&document, camera_id, optional_target_id)` 得到节点拥有的行为，再加入 `document.behaviors`。参数包括目标/up、旋转/平移/缩放、阻尼、距离及角度限制。默认在动画之后执行，只有活动相机响应输入；运行快照保留阻尼状态，编辑器普通保存保留作者设置。宿主需要传入相机视口内的像素坐标及尺寸。
 
-GPU 内容由应用代码创建。以 [`myth_editor_gpu_lights`](../../../demo_apps/editor/crates/gpu_lights/README.md) 中的 Grid/Volume 代码示例为例，应用需要显式注册行为和材质 codec，并通过宿主的渲染扩展接入 `GpuLightRenderer`。该 crate 位于编辑器应用内部，设置 `publish = false`，不属于引擎 SDK。`myth_preview` 不自动注册或选择任何 GPU 实现。Showcase 的专用效果同样由演示宿主显式接入适配器。普通新项目只含标准行为和项目代码，已有用户项目不会被编辑器改写。
+GPU 内容由应用代码创建。以 [`myth_editor_gpu_lights`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/gpu_lights/README.md) 中的 Grid/Volume 代码示例为例，应用需要显式注册行为和材质 codec，并通过宿主的渲染扩展接入 `GpuLightRenderer`。该 crate 位于编辑器应用内部，设置 `publish = false`，不属于引擎 SDK。`myth_preview` 不自动注册或选择任何 GPU 实现。Showcase 的专用效果同样由演示宿主显式接入适配器。普通新项目只含标准行为和项目代码，已有用户项目不会被编辑器改写。
 
 文件只保存组件参数和普通资源引用，GPU 缓冲区由已注册的代码在运行时重新构建。编辑器通过显式演示兼容层保留已有场景的读取、保存及预览，通用 SceneLogic schema 可以编辑已有组件参数；这不代表提供固定 GPU 模式菜单或任意 GPU 逻辑的可视化创作。项目 Build 导出的类型目录仍可供编辑器创建项目组件。这些组件遵循注册资源持久化协议，不把渲染 pass 写入场景格式。
 

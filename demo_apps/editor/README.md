@@ -125,7 +125,7 @@ SceneLogic 默认新建目录只包含标准通用类型。项目 **Build / refr
 
 每份场景各自保存配置，可逐个打开、修改、保存与重载。变体之间没有继承关系，修改一份不会修改其余场景。GLB/HDR/LUT 使用仓库内的外部源文件；Gaussian 和程序化发光体几何保存为场景旁的原生二进制。模板要求仓库中的 Showcase 资源可用，生成的 Rust 工程也使用当前 SDK 路径；迁移工程时需一起处理这些外部依赖。
 
-新演示工程的 **Play project** 可以直接构建运行；**New Rust behavior...** 会向同一宿主增加自定义行为，并保留模板显式接入的 codec 与 GPU 渲染扩展。Viewport preview 通过演示兼容层支持这些组件，File 的模板入口只用于创建示例内容。Lantern 默认从完全点亮的 6 秒状态开始，可在通用 SceneLogic 表单将 `start_time` 设为 0 查看引导动画，`loop_sequence` 启用循环；预览时 G 重播、L 切换院灯。Grove 的展开/点模式等同样由已有行为控制。Lumen 的 512 / 2048 档属于该代码示例的参数，不是编辑器的通用 GPU 灯光模式；GPU 分配只存在于预览会话，不写入 JSON。历史画面对照见[Showcase 对齐记录](../../docs/editor-showcase-parity.md)。
+新演示工程的 **Play project** 可以直接构建运行；**New Rust behavior...** 会向同一宿主增加自定义行为，并保留模板显式接入的 codec 与 GPU 渲染扩展。Viewport preview 通过演示兼容层支持这些组件，File 的模板入口只用于创建示例内容。Lantern 默认从完全点亮的 6 秒状态开始，可在通用 SceneLogic 表单将 `start_time` 设为 0 查看引导动画，`loop_sequence` 启用循环；预览时 G 重播、L 切换院灯。Grove 的展开/点模式等同样由已有行为控制。Lumen 的 512 / 2048 档属于该代码示例的参数，不是编辑器的通用 GPU 灯光模式；GPU 分配只存在于预览会话，不写入 JSON。演示内容与使用方式见[演示工程指南](../../docs/editor-showcase-projects.md)。
 
 **Viewport preview 和 Play project 都使用当前编辑场景**：前者在编辑器内预览已注册行为，后者编译并启动项目独立宿主。启动场景目前用于打开工程时的默认选择，尚未实现按启动项执行多场景流程、脚本切换、同时运行多个场景或项目全局状态。独立场景仍可直接打开，不要求创建工程；项目 Rust 构建需要工程上下文。
 
@@ -303,7 +303,7 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 
 `File → Import and apply color LUT...` 接受 `.cube` / `.bin` 三维调色文件，也可从 Render 面板导入。导入成功后应用到场景调色，可撤销；贡献比例保留原值，可在 Render 中调整。Project 面板识别 `.cube` 和 `luts` 目录内的 `.bin`；其他位置的二进制 LUT 使用文件菜单。源文件按路径引用，保存及另存为不重写源文件。Scene IO v5 支持此类型并兼容 v1–v4 场景，包括原生动画 sidecar。
 
-参数归属与后续设计见[渲染设置设计](../../docs/editor-render-settings-design.md)。
+参数归属与使用方式见[渲染设置指南](../../docs/editor-render-settings.md)。
 
 Release GPU 回归命令：
 
@@ -327,7 +327,7 @@ $env:CARGO_INCREMENTAL='0'
 cargo run -p myth_editor --release --example showcase_parity
 ```
 
-此回归对 Portrait / Orrery 六套预设的 0 秒和 1 秒，比较原 showcase、编辑器场景相机、保存重开三者的 GPU 图像，并验证自由相机继承 TAA 与独立 MSAA 的连续帧。输出到 `target/editor-showcase-parity`。其余四个示例现由独立的演示支持层加载；模板画面验证不代表具备相应的纯 UI 制作入口。历史结果见 [Showcase 复现说明](../../docs/editor-showcase-parity.md)。
+此回归对 Portrait / Orrery 六套预设的 0 秒和 1 秒，比较原 showcase、编辑器场景相机、保存重开三者的 GPU 图像，并验证自由相机继承 TAA 与独立 MSAA 的连续帧。输出到 `target/editor-showcase-parity`。其余四个示例现由独立的演示支持层加载；模板画面验证不代表具备相应的纯 UI 制作入口。演示内容见 [演示工程指南](../../docs/editor-showcase-projects.md)。
 
 ## SceneLogic 与行为组件
 
@@ -371,7 +371,7 @@ $env:CARGO_INCREMENTAL = '0'
 cargo run -j 1 -p myth_editor --example behavior_project
 ```
 
-通过 **Open project folder...** 打开 `target/behavior-project` 后 Build / Play，修改模板中的旋转逻辑再重建检查效果。完整验收流程、schema 与生命周期见[行为组件指南](../../docs/behavior-components.md)，后续多场景运行与脚本后端边界见[项目与执行设计](../../docs/editor-project-scripting-design.md)。
+通过 **Open project folder...** 打开 `target/behavior-project` 后 Build / Play，修改模板中的旋转逻辑再重建检查效果。完整验收流程、schema 与生命周期见[行为组件指南](../../docs/behavior-components.md)；项目布局与构建配置见[项目目录指南](../../docs/editor-projects.md)。
 
 ## 视口与快捷键
 

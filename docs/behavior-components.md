@@ -46,7 +46,7 @@ cargo run -j 1 -p myth_editor --example behavior_project
 
 manifest 相对工程清单目录，必须留在工程内；程序需实现 `myth_preview::run(registries)` 的协议。Package / Binary 是 Cargo 目标名称，不能填整段命令。
 
-`myth_preview` 由 editor 工具链维护，目录位于 `demo_apps/editor/crates/preview`，包名与公共 API 保持不变。它是面向用户 Rust 项目的预览 SDK，不属于引擎核心库，也不依赖整个 editor 应用。若旧项目的 `code/Cargo.toml` 仍指向 `<sdk-root>/crates/myth_preview`，请只将该依赖的 `path` 改为 `<sdk-root>/demo_apps/editor/crates/preview`，然后重新 Build；自定义 Cargo 工作区则修改实际声明该依赖的清单。保留原有 `src` 和注册代码。编辑器会提示直接依赖的旧路径失效，但不会覆盖已有 Cargo 清单或用户源码。目录迁移不改变协议版本与场景格式，详见 [Preview SDK 迁移说明](../demo_apps/editor/crates/preview/README.md)。
+`myth_preview` 由 editor 工具链维护，目录位于 `demo_apps/editor/crates/preview`，包名与公共 API 保持不变。它是面向用户 Rust 项目的预览 SDK，不属于引擎核心库，也不依赖整个 editor 应用。若旧项目的 `code/Cargo.toml` 仍指向 `<sdk-root>/crates/myth_preview`，请只将该依赖的 `path` 改为 `<sdk-root>/demo_apps/editor/crates/preview`，然后重新 Build；自定义 Cargo 工作区则修改实际声明该依赖的清单。保留原有 `src` 和注册代码。编辑器会提示直接依赖的旧路径失效，但不会覆盖已有 Cargo 清单或用户源码。目录迁移不改变协议版本与场景格式，详见 [Preview SDK 迁移说明](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/preview/README.md)。
 
 模板使用 Myth SDK 的本地 `path` 依赖，并生成独立 Cargo workspace。更换 SDK 或把工程移到另一台机器后，应修改 `code/Cargo.toml` 中的依赖路径。普通场景保存不会复制 SDK、Rust 源码或外部资源。
 
@@ -199,7 +199,7 @@ registries.behaviors.set_source(
 - 改坏 Rust 代码后 Build，确认错误出现在日志，作者场景不被替换；修复后重新 Build / Play。
 - 正常暂停、单步、继续和停止；修改源码再次构建，无需重启编辑器。
 
-当前未提供运行中热重载、宿主画面嵌入编辑器、项目全局脚本、跨场景切换、脚本语言 VM、SaveGame 或执行时间预算。下一阶段需在这些能力上分别定义状态迁移、资源上下文和失败恢复规则，见[项目与执行设计](editor-project-scripting-design.md)。
+当前未提供运行中热重载、宿主画面嵌入编辑器、项目全局脚本、跨场景切换、脚本语言 VM、SaveGame 或执行时间预算。
 
 ## 带 GPU 扩展的项目
 
@@ -207,32 +207,4 @@ registries.behaviors.set_source(
 
 编辑器生成的演示工程在 `code/src/behaviors.rs` 中示范这一模式：注册共享 Showcase codec，用 `LumenRenderer` 为 Lumen Tides 注入 GPU 灯光。main 调用 `behaviors::run`；新增 Rust Behavior 会保留这个入口。手工修改入口时也应保留 adapter，否则 CPU 行为虽能运行，GPU 专有效果却不会渲染。GPU 扩展目前需要宿主显式编译接入，不通过场景 JSON 加载可执行模块。
 
-普通项目和演示项目分别使用 [`project/templates/project_behaviors.rs`](../demo_apps/editor/src/project/templates/project_behaviors.rs) 与 [`demo_support/templates/showcase_behaviors.rs`](../demo_apps/editor/src/demo_support/templates/showcase_behaviors.rs)。这些是编辑器内部模板的位置，用户项目的 `code/src` 路径保持不变。Grid/Volume 的显式接线见 [GPU 宿主示例](../demo_apps/editor/examples/gpu_field_host.rs)；它使用未发布的编辑器私有 crate [`myth_editor_gpu_lights`](../demo_apps/editor/crates/gpu_lights/README.md)，普通项目不会自动依赖它。源码模块和模板的完整归属见[编辑器架构](../demo_apps/editor/ARCHITECTURE.md)。
-
-## 开发者自动回归
-
-`verify_native_behaviors` 使用同一个长时间存活的编辑会话，实际生成并构建项目、读取类型目录、执行原生行为，再修改生成的 Rust 源码并验证新逻辑生效。它还检查作者文档和 Undo 历史保留，故意制造编译错误、验证错误日志，恢复源码并重新构建；随后连续创建两个节点类型和一个场景类型，验证源码定位、原文件保留，以及同类型多个实例使用独立参数共同执行。此验证使用无窗口模拟。
-
-在仓库根目录先单独构建验证程序，等待 Cargo 完成：
-
-```powershell
-$env:CARGO_INCREMENTAL = "0"
-cargo build -j 1 -p myth_editor --example verify_native_behaviors
-```
-
-随后直接运行生成的可执行文件，传入一个**尚不存在的新目录**。以下目录仅为示例；重复验证时应换用新名称。程序拒绝已有目录，避免覆盖作者代码。
-
-```powershell
-& .\target\debug\examples\verify_native_behaviors.exe "D:\myth-engine\target\native-behavior-check-01"
-```
-
-验证进程内部需要再次调用 Cargo 构建项目。这里将外层构建和执行分为两步，避免共享目标目录时的构建锁争用，也方便区分验证程序与项目宿主的构建日志。成功时程序输出各项 `PASS` 和生成项目的位置，保留文件供检查。
-
-独立宿主相机的宽高比黑边与 TAA 使用实际离屏 GPU 渲染验证。此测试需要本机 GPU，默认忽略；显式执行命令为：
-
-```powershell
-$env:CARGO_INCREMENTAL = "0"
-cargo test -j 1 -p myth_preview --lib preview_camera_letterbox_and_taa_gpu -- --ignored --nocapture
-```
-
-该测试渲染 16 帧并检查输出；原生行为回归和此 GPU 测试已在本里程碑实际运行通过。
+普通项目和演示项目分别使用 [`project/templates/project_behaviors.rs`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/project/templates/project_behaviors.rs) 与 [`demo_support/templates/showcase_behaviors.rs`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/demo_support/templates/showcase_behaviors.rs)。这些是编辑器内部模板的位置，用户项目的 `code/src` 路径保持不变。Grid/Volume 的显式接线见 [GPU 宿主示例](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/examples/gpu_field_host.rs)；它使用未发布的编辑器私有 crate [`myth_editor_gpu_lights`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/gpu_lights/README.md)，普通项目不会自动依赖它。源码模块和模板的完整归属见[编辑器架构](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/ARCHITECTURE.md)。

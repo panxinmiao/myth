@@ -1,4 +1,4 @@
-# 编辑器演示工程与 Showcase 对照
+# 编辑器演示工程
 
 编辑器内置演示以普通 Myth 项目生成到用户选择的目录。场景、材质、动画、行为组件与渲染配置使用正常保存和加载流程；生成后可以编辑、复制场景、切换启动场景，也可以继续添加自己的 Rust Behavior。
 
@@ -45,23 +45,16 @@
 - 原生 Gaussian 格式第一版支持完整驻留的 `MythPackedV1` 页面。流式 MGS 和其它编码继续引用其原始可移植来源；不会静默降级为 PLY，也不会隐式转码改变精度。
 - 行为文件只保存类型 ID、版本、参数、状态和声明的节点/资产引用。运行时句柄、GPU 缓冲区和外部可执行代码不写进场景文档。
 
-## 验收方法
+## 从命令行生成示例工程
 
-自动化覆盖分为两层：`showcase_projects` 测试创建工程、相对场景路径、切换、保存重开、宿主注册和冲突保护；各场景独立测试检查共享 rig 对照、动画时钟、材质、灯光和生成资产。其中 Memory Grove 还验证原始 canopy 与二进制重载结果逐字节一致，并在删除私有临时源、移动场景目录后重新打开。
-
-视觉验收使用相同桌面质量设置、场景相机、宽高比与模拟时间，对比原 Showcase、编辑器预览和保存重开。不要使用不同的编辑器导航姿态判断场景相机的一致性。
-
-2026-09-14 的 Windows Release GPU 验收通过了十一种新增配置在 0/1 秒的三方对比，并额外验证 Lumen 发光节点移动、旋转和缩放后的灯光与几何一致性，共生成 69 张 1280×720 图像。各次对比的平均 RGB 误差均小于 0.00001/255；动态配置还通过实际画面变化断言。切入 Lumen 时启用 GPU 聚类照明，离开后恢复此前渲染设置。图像及完整指标位于运行目录 `target/editor-showcase-remaining-parity/` 和 `target/showcase-gpu-parity.log`。
-
-生成的 Rust 宿主已完成真实构建，导出包含四个演示行为在内的七种行为类型，并对全部十七个保存场景执行 120 帧模拟。Prism、Grove、Lumen 的独立窗口通过渲染、暂停、单步、恢复和停止确认；故意添加第二个 Lumen 灯场时，宿主报告具体诊断并返回非零退出状态。编辑器保留退出前的尾部日志，失败不会伪装成正常停止。记录位于 `target/showcase-native-host-verification.log` 和 `target/showcase-host-verification/`。
-
-最后一轮回归通过 156 项编辑器单元测试、10 项宿主单元测试和 35 项格式/迁移测试；各新增场景、项目生成、Gaussian 编辑与原生二进制测试亦已通过。严格 Clippy 检查覆盖 `myth_scene_io`、`myth_preview`、`showcase`、`myth_editor` 的全部 targets，使用 `--no-deps -- -D warnings`。
-
-可用以下命令重复生成工程及画面对照。默认工程目录为 `target/showcase-demo-projects/<slug>/`，每个新工程使用标准 `project.myth-project.json`；已有可识别项目会被重开验证，不会覆盖重建。
+在仓库根目录运行：
 
 ```sh
 cargo run -p myth_editor --release --example showcase_projects
-cargo run -p myth_editor --release --example showcase_remaining_parity -- all
 ```
 
-桌面演示工程采用明确的桌面配置；浏览器版的触摸交互、页面按钮、设备自动降级和无障碍媒体偏好不作为场景内容复制。编辑器提供对应的场景、行为和预览控制。演示源码当前通过 SDK 路径依赖构建，复制项目到另一台机器后需要配置可用的 Myth SDK 与 Rust 工具链。
+默认输出为 `target/showcase-demo-projects/<slug>/`。每个新工程使用标准 `project.myth-project.json`；已有可识别项目会被重新打开，不会覆盖重建。
+
+桌面演示工程使用桌面质量配置；浏览器版的触摸交互、页面按钮、设备自动降级和媒体偏好不作为场景内容复制。演示源码通过 SDK 路径依赖构建，复制到另一台机器后需要配置可用的 Myth SDK 与 Rust 工具链。
+
+各示例的源资源、参数与通用制作边界见 [Showcase 制作能力与参数参考](editor-showcase-authoring.md)。

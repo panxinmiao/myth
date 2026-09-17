@@ -164,7 +164,7 @@ retain damping state, while ordinary editor saves retain authoring defaults.
 A host must provide input in the camera viewport's pixel coordinates and size.
 
 GPU content is authored in application code. For example, the Grid/Volume code
-examples in [`myth_editor_gpu_lights`](../../demo_apps/editor/crates/gpu_lights/README.md)
+examples in [`myth_editor_gpu_lights`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/gpu_lights/README.md)
 require explicit registration of behavior and material codecs, plus a host render
 extension that installs `GpuLightRenderer`. This unpublished crate lives inside
 the editor application; it is not an engine SDK package.

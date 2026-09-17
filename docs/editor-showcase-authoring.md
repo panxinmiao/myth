@@ -2,7 +2,7 @@
 
 本文列出六个 Showcase 的源资源与场景参数，并区分当前通用编辑器能制作的内容和需要项目代码的内容。**File → New empty scene** 可用于资源导入、材质、普通灯光、相机、动画及渲染设置；原始模型仍由 DCC 工具制作。从空场景复刻示例用于发现通用能力缺口，当前不承诺所有代码示例都能仅通过 UI 完整重建。
 
-普通 Add 菜单不提供 GPU 固定模式或 Prism/Lantern 对象配方，Object 不提供专用 GPU 制作面板。对应工厂、codec 与渲染兼容集中在 [`myth_editor::demo_support`](../demo_apps/editor/src/demo_support/mod.rs)，作为代码和演示支持；工厂分别位于 [`demo_support::showcase_authoring`](../demo_apps/editor/src/demo_support/showcase_authoring.rs) 和 [`demo_support::gpu_fields`](../demo_apps/editor/src/demo_support/gpu_fields.rs)。File 的演示模板可以打开参考内容，但不等同于从空场景完成制作。
+普通 Add 菜单不提供 GPU 固定模式或 Prism/Lantern 对象配方，Object 不提供专用 GPU 制作面板。对应工厂、codec 与渲染兼容集中在 [`myth_editor::demo_support`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/demo_support/mod.rs)，作为代码和演示支持；工厂分别位于 [`demo_support::showcase_authoring`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/demo_support/showcase_authoring.rs) 和 [`demo_support::gpu_fields`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/demo_support/gpu_fields.rs)。File 的演示模板可以打开参考内容，但不等同于从空场景完成制作。
 
 | 示例 | 通用 UI 可制作的部分 | 代码或演示适配要求 |
 | --- | --- | --- |
@@ -101,7 +101,7 @@ Orbit 可以左键拖动旋转、右键拖动平移、滚轮缩放；关闭 Enab
 | SSAO | 开，radius `0.5`，intensity `1.5` | 同左 | 关 |
 | SSSS | 开 | 开 | 开 |
 
-原始参数以 [Portrait rig](../demo_apps/showcase/scenes/portrait/rig.rs) 的 `build_presets`、`skin_profile` 和 `apply_skin_material` 为准。
+原始参数以 [Portrait rig](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/scenes/portrait/rig.rs) 的 `build_presets`、`skin_profile` 和 `apply_skin_material` 为准。
 
 ## 3. Myth Orrery：导入动画与三点照明
 
@@ -128,7 +128,7 @@ Orrery 的机械运动来自 GLB 中的 **Orrery_Cycle**，无需再编写旋转
 
 背景 Alpha 均为 1。Tone mapping 为 AgX / None，Contrast `1.05`，Saturation `1.02`；关闭暗角、色差、颗粒、LUT 和 SSSS。Bloom 开启，strength `0.006`、radius `0.005`、Karis average 开启。SSAO 开启，radius `0.22`、intensity `1.15`。
 
-参数来源：[Orrery rig](../demo_apps/showcase/scenes/myth_orrery/rig.rs)。把 Cinematic、Studio 和 Daylight 分别保存为同一项目的多个场景即可。
+参数来源：[Orrery rig](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/scenes/myth_orrery/rig.rs)。把 Cinematic、Studio 和 Daylight 分别保存为同一项目的多个场景即可。
 
 ## 4. Prism Folio：玻璃光学与材料对照
 
@@ -163,7 +163,7 @@ Orrery 的机械运动来自 GLB 中的 **Orrery_Cycle**，无需再编写旋转
 
 共用 Ambient `(0.015,0.015,0.015)`，AgX / None、Contrast `1.02`、Saturation `1`，SSAO radius `0.18`、intensity `0.9`；关闭 Bloom、SSSS、暗角、色差和颗粒。环境是 `prism_folio/studio.hdr`。
 
-原始参数与光学变体：[Prism rig](../demo_apps/showcase/scenes/prism_folio/rig.rs)。不同导入实例使用独立的节点引用；是否共享材质由其资产绑定决定。
+原始参数与光学变体：[Prism rig](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/scenes/prism_folio/rig.rs)。不同导入实例使用独立的节点引用；是否共享材质由其资产绑定决定。
 
 ## 5. Lantern Court：普通灯具与代码时序
 
@@ -199,7 +199,7 @@ Sun 位置 `(7,12,5)`、目标 `(0,2,0)`、Rotation `(-63.435,32.051,46.704)`；
 
 共用 `myth_orrery/studio.hdr`、Ambient `(0.005,0.005,0.005)`、AgX / None、Contrast `1.04`、Saturation `1.03`、Bloom radius `0.005`、SSAO radius `0.16` / intensity `0.8`；关闭 SSSS、暗角、色差和颗粒。
 
-参数来源：[Lantern rig](../demo_apps/showcase/scenes/lantern_court/rig.rs)。普通灯光和材质参数可以手工编辑；引导曲线与快捷键仍由项目行为代码负责。
+参数来源：[Lantern rig](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/scenes/lantern_court/rig.rs)。普通灯光和材质参数可以手工编辑；引导曲线与快捷键仍由项目行为代码负责。
 
 ## 6. Memory Grove：独立 Gaussian 源与行为
 
@@ -233,7 +233,7 @@ Key 的完整位置公式是 `(sin(-0.55) × 7.5, 8, cos(-0.55) × 7.5)`。环�
 
 保存后，Native Gaussian 进入场景旁的 `<场景文件名>.assets` 目录。直接导入 `.myth-gaussian` 同样保留不可变数据快照；`.surfels` 先无损转换为该格式。删除原文件或临时导入缓存不会影响已保存场景加载；原路径仅作为导入溯源保留，Content Browser 悬停信息区分 Current source 和 Imported from。普通 PLY、MGS 则保留外部源引用，MGS 的关联资源必须和原流文件一起可用。
 
-参考：[Grove rig](../demo_apps/showcase/scenes/memory_grove/rig.rs)、[Grove behavior](../demo_apps/showcase/src/editor_support/grove.rs)、[Scene IO 用户文档](zh/guide/scene-io.md)。
+参考：[Grove rig](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/scenes/memory_grove/rig.rs)、[Grove behavior](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/src/editor_support/grove.rs)、[Scene IO 用户文档](zh/guide/scene-io.md)。
 
 ## 7. Lumen Tides：代码 GPU 光场与场景布置
 
@@ -241,7 +241,7 @@ Key 的完整位置公式是 `(sin(-0.55) × 7.5, 8, cos(-0.55) × 7.5)`。环�
 2. GPU 灯场由项目代码创建：构造发光几何、自定义材质、节点和行为，注册对应 codec，并在宿主中显式接入 Lumen 渲染适配器。可以参考共享 Lumen 实现及 `myth_editor::demo_support` 的代码工厂；普通 Add 和 Object 不提供 Lumen/Grid/Volume 创作入口。直接打开 File 演示模板可以查看效果，但不能作为此步骤已经由用户从零完成的证明。
 3. 原始桌面代码参数为 Preset `Tide`、Count `2048`、Loop time `0`、Speed `1`、Pause motion 关闭、Local illumination 开启。Count `512` 是移动端档位。已有组件可通过通用 SceneLogic schema 查看和修改暴露的参数；新的生成逻辑和渲染行为仍由代码定义。
 4. 在 Inspector 中修改已有光场节点的 Transform，可同时移动、旋转、缩放该实现的 GPU 灯与可见发光标记。若先移动了建筑，应对光场采用匹配的坐标变换。
-5. 创建相机、Sun、HDR 和渲染设置，按下面配置。编辑器私有的 [`myth_editor_gpu_lights`](../demo_apps/editor/crates/gpu_lights/README.md) 提供 Grid/Volume 代码示例，不是编辑器的固定 GPU 模式或引擎 SDK；如何显式接入这类组件可参考 [GPU 代码宿主示例](../demo_apps/editor/examples/gpu_field_host.rs)。Lumen 的河流与拱顶编排使用自己的实现。
+5. 创建相机、Sun、HDR 和渲染设置，按下面配置。编辑器私有的 [`myth_editor_gpu_lights`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/gpu_lights/README.md) 提供 Grid/Volume 代码示例，不是编辑器的固定 GPU 模式或引擎 SDK；如何显式接入这类组件可参考 [GPU 代码宿主示例](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/examples/gpu_field_host.rs)。Lumen 的河流与拱顶编排使用自己的实现。
 
 Sun 位置 `(5,13,8)`、目标 `(0,2,-3)`、Rotation `(-45,17.818,17.014)`。阴影开启，map size `2048`、cascade `1`、normal bias `0.008`、max distance `75`。
 
@@ -253,57 +253,13 @@ Sun 位置 `(5,13,8)`、目标 `(0,2,-3)`、Rotation `(-45,17.818,17.014)`。阴
 
 共用环境 `myth_orrery/studio.hdr`，Ambient `(0.003,0.003,0.003)`；Gradient top `(0.012,0.021,0.035,1)` / bottom `(0.003,0.006,0.012,1)`；AgX / None、Exposure `1.08`、Contrast `1.04`、Saturation `1.04`。Bloom 开启，strength `0.025`、radius `0.005`；SSAO radius `0.26`、intensity `0.65`；SSSS、暗角、色差和颗粒关闭。
 
-主镜头的固定构图使用 Near 约 `4.30125`、Lighting far 约 `40.109975`，由 [Lumen rig](../demo_apps/showcase/scenes/lumen_tides/rig.rs) 的 `fit_depth_range` 对场景包围盒计算。在相机 Object Inspector 中设置 **Near**，勾选 **Finite lighting depth range**，再输入 **Lighting far**。这个远距离控制聚类灯光深度范围和方向光阴影的最大覆盖；透视几何及 Gaussian 仍使用无限远裁剪，不会被该值直接截断。
+主镜头的固定构图使用 Near 约 `4.30125`、Lighting far 约 `40.109975`，由 [Lumen rig](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/scenes/lumen_tides/rig.rs) 的 `fit_depth_range` 对场景包围盒计算。在相机 Object Inspector 中设置 **Near**，勾选 **Finite lighting depth range**，再输入 **Lighting far**。这个远距离控制聚类灯光深度范围和方向光阴影的最大覆盖；透视几何及 Gaussian 仍使用无限远裁剪，不会被该值直接截断。
 
 原 Showcase 会随交互镜头重新拟合该范围；通用 Orbit 当前不会执行这个特定场景函数。自由浏览时可使用 Near `0.5` / Lighting far `75`，避免靠近建筑时受到固定 Near 截面裁切；此时聚类深度划分与原始拟合方式不同。取消 Finite lighting depth range 使用引擎自动照明深度范围，这也不是 Lumen 的专用包围盒拟合。
 
 “Local lights off”保留发光几何体并关闭 Local illumination；“Bloom off”只关闭场景 Bloom。可以将四种状态保存为同一工程的不同场景。
 
-## 8. 验收范围与仍需补齐的能力
-
-通用编辑能力与代码组件兼容需要分别验证：
-
-- 关闭再打开项目时，原始资源条目、Collection、材质名称和场景节点仍在；再次 Place 源模型时不会串用另一个实例的动画或骨骼。
-- 常规 Add 和 Object 不包含固定 GPU 模式或特定 Showcase 配方；普通新项目不隐式依赖演示代码。项目 Build 导入的行为类型仍可以创建。
-- 已有演示和旧 GPU 组件通过兼容层读取、编辑参数、保存和预览；独立宿主必须显式提供所需 codec 和渲染适配器。场景主相机装有 Orbit 时可以导航。
-- Grove 保存后的 Native Gaussian 由场景 sidecar 提供；Lumen 代码实现的光源与标记位置相符。代码组件的画面对照不能替代编辑器 UI 制作能力的验证。
-
-资源回归入口包括 [`gaussian_import`](../demo_apps/editor/tests/gaussian_import.rs) 和 [`content_library`](../demo_apps/editor/tests/content_library.rs)。[`showcase_authoring`](../demo_apps/editor/tests/showcase_authoring.rs) 验证的是演示支持中的代码工厂；它从空文档构造对象，但不再代表普通 UI 有这些专用入口。本轮具体测试结果以对应构建日志为准。
-
-### 此前验证：2026-09-15 的扩展边界（目录整理前）
-
-以下记录对应编辑器按职责拆分目录、GPU 示例迁入私有 crate 之前的版本。记录中的旧包名 `myth_gpu_lights` 现为 [`myth_editor_gpu_lights`](../demo_apps/editor/crates/gpu_lights/README.md)，场景 type ID 与载荷未变。这些结果不代表目录调整后的编译和运行已验证；当前代码归属与 Rust 路径见[编辑器架构](../demo_apps/editor/ARCHITECTURE.md)。
-
-Windows / MSVC 上，编辑器与预览宿主的 168 项单元测试通过；23 项集成测试通过，覆盖真实 egui 菜单、通用行为表单、项目目录优先级、旧 GPU 场景保存重载、代码工厂及演示工程。默认创建列表仅含标准行为，打开旧组件不扩大该列表；项目显式提供的类型仍可创建。普通项目模板在没有 Showcase SDK 目录的情况下也能生成，其实际源码在测试中参与编译。
-
-Release 的代码灯场验收通过 24 项实际 GPU 图像比较，使用当时的 `PreviewAdapter` 检查保存重开、运动、可见性、变换以及 Lumen / Grid 交接和离场恢复；预期相同的画面逐像素一致。`myth_editor`、`myth_preview`、`myth_gpu_lights`（旧包名）的所有 targets 通过严格 Clippy，Release 编辑器和显式 GPU 宿主示例构建成功。
-
-新普通项目完成独立 Cargo 构建，导出 4 个标准行为加项目 Spinner；显式 GPU 示例宿主导出同样的标准行为加 GPU 组件，均不含 Showcase 类型。普通项目 Spinner、代码宿主 Grid / Volume 分别通过 120 帧模拟、窗口渲染和暂停 / 单步 / 继续 / 停止控制验证。
-
-### 历史验证：2026-09-14 的专用制作工具阶段
-
-以下为当时 Windows / MSVC 上的验证记录，保留用于追踪回归。**它们不是本轮场景无关编辑器边界的最新验收**：当时存在的 GPU/Prism/Lantern 专用菜单和 GPU 面板现已移除，普通宿主也不再自动包含下表中的演示及 GPU 类型。
-
-| 验证对象 | 结果 |
-| --- | --- |
-| Gaussian 导入 | 8 项通过，包含 PLY、MGS、原生 Gaussian、Grove 转换及保存后脱离原生源文件 |
-| 内容库 | 10 项通过，包含重复放置真实动画/蒙皮 GLB、逻辑集合、Save As、路径修复、工程搬迁和 Recovery |
-| Prism / Lantern 对象组件 | 4 项通过，直接导入原始模型后添加组件，检查独立引用、Undo 和保存重开 |
-| 真实 egui 与窗口输入 | 6 项界面测试及 8 项输入测试通过，包含密集资源面板尺寸、灯场草稿、镜头光照范围、黑边、DPI、离窗与失焦 |
-| Orbit | 标准行为 9 项、原控制器限制 5 项通过；17 个演示场景的相机交互与状态恢复通过 |
-| GPU 灯场 | 3 项制作流程测试通过；Debug、Release 各 24 项实际 GPU 图像比较通过，覆盖参数、变换、可见性、保存重开、切换生成器和离场恢复 |
-| 新建普通项目宿主 | 实际 Cargo 构建成功，目录包含 10 个行为类型；项目 Spinner、Grid、Volume、Prism、Grove、Lumen 均通过 120 帧模拟和窗口渲染，暂停/单步/继续/停止均有确认 |
-
-该历史版本的资源恢复、重新导入、项目场景管理及 Showcase 回归通过，`myth_scene_io`、`myth_gpu_lights`（旧包名）、`myth_preview`、`showcase` 和 `myth_editor` 的所有 targets 通过严格 Clippy。其 GPU 回归程序保留为代码组件验证，可运行：
-
-```sh
-cargo run -p myth_editor --example gpu_field_authoring -j 1
-cargo run -p myth_editor --release --example gpu_field_authoring -j 1
-```
-
-该程序通过代码从普通 Box 接收体、相机和灯场构造测试场景，不加载 Showcase 模型或 HDR；输出位于 `target/gpu-field-authoring`。历史运行中，保存重开、停止照明与生成器往返的预期相同画面逐像素一致。这证明对应代码路径的渲染行为，不证明存在通用 GPU 可视化创作工具。
-
-### 当前制作边界
+## 8. 当前制作边界
 
 仍需明确区分以下边界：
 
@@ -312,5 +268,3 @@ cargo run -p myth_editor --release --example gpu_field_authoring -j 1
 3. **Showcase 的所有快捷键和前端控件尚未变成通用输入事件图。** Orbit、导入动画、已登记行为和场景配置可以组合；原 Viewer 的数字键切换整套灯光、Prism 的 D/V/F、Grove 的 A/P 等仍不能仅靠通用可视化事件映射完整重建。需要这种运行时交互时，应编写项目 Rust 行为并启动独立 Preview。Lantern 行为已包含 G/L，不代表其他 Viewer 快捷键自动存在。独立预览窗口目前仍可在镜头黑边区域触发鼠标导航，操作速度也按窗口尺寸计算；后续应统一为编辑器视口已经使用的镜头画面输入范围。
 4. **相机镜头切换与场景资源预设不是同一件事。** 可以创建多个相机与多个场景；通用运行时快捷键调度、相机过渡和按场景包围盒自动拟合裁剪范围仍需继续抽象。
 5. **资源库不等于打包导出。** GLB、图片、HDR、PLY、MGS 默认仍引用外部文件；本地生成的原生资源在 Save 时落 sidecar。移动项目时必须携带所有外部依赖，必要时手工归档并修复引用；编辑器当前没有一键项目打包入口。
-
-后续使用 Showcase 检查通用资源、属性、引用和持久化能力；需要代码的组件保持显式代码路径，不以更多专用按钮或新的复杂系统替代这个边界。
