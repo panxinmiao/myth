@@ -85,6 +85,8 @@ struct StoredAnimation {
     rest_transforms: BTreeMap<NodeId, TransformDocument>,
     clips: BTreeMap<String, StoredClip>,
     players: BTreeMap<NodeId, AnimationPlayerDocument>,
+    sequences: BTreeMap<String, crate::AnimationSequenceDocument>,
+    active_sequence: Option<String>,
 }
 
 /// A description-only view of an on-disk scene. Reading/parsing this type does
@@ -135,7 +137,7 @@ impl SceneFileDocument {
                     .map(|(id, clip)| (id.clone(), StoredClip::Inline(clip.clone())))
                     .collect(),
             )
-        } else if matches!(version, 4..=6) {
+        } else if matches!(version, 4..=7) {
             let mut value: serde_json::Value = serde_json::from_str(json)?;
             crate::document::validate_asset_source_versions(&value, u64::from(version))?;
             if version <= 5 {
@@ -315,6 +317,61 @@ impl SceneFileDocument {
                 }
             }
         }
+        if !self.animation.sequences.is_empty() || self.animation.active_sequence.is_some() {
+            // Validate scheduling and references before following native sample
+            // URIs. Only track metadata is needed, never dense array copies.
+            let clips = self
+                .animation
+                .clips
+                .iter()
+                .map(|(id, clip)| {
+                    let (name, duration, tracks) = match clip {
+                        StoredClip::Inline(clip) => (
+                            clip.name.clone(),
+                            clip.duration,
+                            clip.tracks
+                                .iter()
+                                .map(|track| (track.property, track.interpolation))
+                                .collect::<Vec<_>>(),
+                        ),
+                        StoredClip::Native(clip) => (
+                            clip.name.clone(),
+                            clip.duration,
+                            clip.tracks
+                                .iter()
+                                .map(|track| (track.property, track.interpolation))
+                                .collect::<Vec<_>>(),
+                        ),
+                    };
+                    (
+                        id.clone(),
+                        AnimationClipDocument {
+                            name,
+                            duration,
+                            events: Vec::new(),
+                            tracks: tracks
+                                .into_iter()
+                                .map(|(property, interpolation)| AnimationTrackDocument {
+                                    property,
+                                    interpolation,
+                                    source_path: Vec::new(),
+                                    times: Vec::new(),
+                                    values: AnimationValues::Vector3(Vec::new()),
+                                })
+                                .collect(),
+                        },
+                    )
+                })
+                .collect();
+            AnimationDocument {
+                clips,
+                players: self.animation.players.clone(),
+                sequences: self.animation.sequences.clone(),
+                active_sequence: self.animation.active_sequence.clone(),
+                ..Default::default()
+            }
+            .validate_sequences()?;
+        }
         Ok(())
     }
 
@@ -334,6 +391,8 @@ impl SceneFileDocument {
                 rest_transforms: document.animation.rest_transforms.clone(),
                 clips,
                 players: document.animation.players.clone(),
+                sequences: document.animation.sequences.clone(),
+                active_sequence: document.animation.active_sequence.clone(),
             },
             behaviors: document.behaviors.clone(),
             world_markers: document.world_markers.clone(),
@@ -357,6 +416,8 @@ impl SceneFileDocument {
                 rest_transforms: self.animation.rest_transforms.clone(),
                 clips,
                 players: self.animation.players.clone(),
+                sequences: self.animation.sequences.clone(),
+                active_sequence: self.animation.active_sequence.clone(),
             },
             behaviors: self.behaviors.clone(),
             world_markers: self.world_markers.clone(),

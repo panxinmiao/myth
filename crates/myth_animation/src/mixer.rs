@@ -1,4 +1,4 @@
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::{SlotMap, new_key_type};
 
 use crate::action::AnimationAction;
@@ -12,6 +12,9 @@ use myth_core::NodeHandle;
 const ANIMATED_TRANSLATION: u8 = 1 << 0;
 const ANIMATED_ROTATION: u8 = 1 << 1;
 const ANIMATED_SCALE: u8 = 1 << 2;
+
+/// Properties exclusively owned by a scene sequence while it is active.
+pub type AnimationMask = FxHashSet<(NodeHandle, TargetPath)>;
 
 new_key_type! {
     pub struct ActionHandle;
@@ -237,6 +240,18 @@ impl AnimationMixer {
     /// 4. **Application**: Blended values are mixed with the rest pose and
     ///    written to scene nodes.
     pub fn update(&mut self, dt: f32, target: &mut dyn AnimationTarget) {
+        self.update_masked(dt, target, &AnimationMask::default());
+    }
+
+    /// Advance ordinary actions, excluding properties owned by another evaluator.
+    /// Exclusion also applies to rest-pose restoration, so a relinquishing mixer
+    /// cannot overwrite a sequence pose. No action playback flags are changed.
+    pub fn update_masked(
+        &mut self,
+        dt: f32,
+        target: &mut dyn AnimationTarget,
+        excluded: &AnimationMask,
+    ) {
         if !self.enabled {
             return;
         }
@@ -263,6 +278,17 @@ impl AnimationMixer {
 
                 action.update(dt);
                 let t_curr = action.time;
+
+                // Muted source actions must not emit e.g. walking footsteps
+                // while the sequence is holding an idle pose. Their cursors
+                // remain independent and unrelated actions keep their events.
+                if !excluded.is_empty()
+                    && action.clip_binding.bindings.iter().all(|binding| {
+                        excluded.contains(&(self.rig.bones[binding.bone_index], binding.target))
+                    })
+                {
+                    continue;
+                }
 
                 let clip = action.clip();
                 events::collect_events(
@@ -299,6 +325,9 @@ impl AnimationMixer {
                 let track = &clip.tracks[tb.track_index];
                 let cursor = &mut track_cursors[tb.track_index];
                 let node_handle = self.rig.bones[tb.bone_index];
+                if excluded.contains(&(node_handle, tb.target)) {
+                    continue;
+                }
 
                 match (&track.data, tb.target) {
                     (TrackData::Vector3(t), TargetPath::Translation) => {
@@ -333,14 +362,17 @@ impl AnimationMixer {
         // mutations per animated node even for a paused or constant pose.
         for &(node_handle, previous_properties) in &self.animated_last_frame {
             let missing_translation = previous_properties & ANIMATED_TRANSLATION != 0
+                && !excluded.contains(&(node_handle, TargetPath::Translation))
                 && !self
                     .blend_state
                     .has_contribution(node_handle, TargetPath::Translation);
             let missing_rotation = previous_properties & ANIMATED_ROTATION != 0
+                && !excluded.contains(&(node_handle, TargetPath::Rotation))
                 && !self
                     .blend_state
                     .has_contribution(node_handle, TargetPath::Rotation);
             let missing_scale = previous_properties & ANIMATED_SCALE != 0
+                && !excluded.contains(&(node_handle, TargetPath::Scale))
                 && !self
                     .blend_state
                     .has_contribution(node_handle, TargetPath::Scale);

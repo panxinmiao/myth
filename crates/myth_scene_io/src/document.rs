@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub const SCENE_FORMAT: &str = "myth-scene";
-pub const SCENE_VERSION: u32 = 7;
+pub const SCENE_VERSION: u32 = 8;
 
 /// Check wire-format feature introductions before an old document's version is
 /// upgraded. Both inline and file-description readers use the same contract.
@@ -19,6 +19,20 @@ pub(crate) fn validate_asset_source_versions(
     value: &serde_json::Value,
     original_version: u64,
 ) -> Result<()> {
+    if original_version < 8
+        && let Some(animation) = value.get("animation")
+        && (animation
+            .get("sequences")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|v| !v.is_empty())
+            || animation
+                .get("active_sequence")
+                .is_some_and(|v| !v.is_null()))
+    {
+        return Err(SceneIoError::Invalid(
+            "animation sequences require scene version 8".into(),
+        ));
+    }
     let Some(assets) = value.get("assets").and_then(serde_json::Value::as_object) else {
         return Ok(());
     };
@@ -309,7 +323,7 @@ impl SceneDocument {
             }
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
-        if matches!(original_version, Some(2..=6)) {
+        if matches!(original_version, Some(2..=7)) {
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
         if matches!(original_version, Some(1..=5)) {

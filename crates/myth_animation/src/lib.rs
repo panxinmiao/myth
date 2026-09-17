@@ -24,7 +24,7 @@ pub use binder::Binder;
 pub use binding::{ClipBinding, Rig, TargetPath, TrackBinding};
 pub use clip::{AnimationClip, Track, TrackData, TrackMeta};
 pub use events::{AnimationEvent, FiredEvent};
-pub use mixer::{ActionHandle, AnimationMixer};
+pub use mixer::{ActionHandle, AnimationMask, AnimationMixer};
 pub use system::AnimationSystem;
 pub use target::AnimationTarget;
 pub use tracks::{InterpolationMode, KeyframeTrack};

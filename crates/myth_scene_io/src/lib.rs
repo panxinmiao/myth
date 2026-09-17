@@ -6,7 +6,8 @@
 //! version 4 added lossless native animation samples, and version 5 adds external
 //! 3D LUT sources. Version 6 gives behaviors stable identities, node ownership,
 //! enable state and selectable execution phases. Version 7 adds native resident
-//! Gaussian sources. Versions 1 through 6 are upgraded while retaining authored
+//! Gaussian sources. Version 8 adds action-referencing scene sequences.
+//! Versions 1 through 7 are upgraded while retaining authored
 //! identities, values and animation sample references; v6 behavior IDs stay intact.
 
 pub mod animation;
@@ -26,6 +27,7 @@ mod import;
 pub mod materials;
 mod owned;
 mod runtime;
+pub mod sequence;
 pub mod world_marker;
 
 pub use animation::*;
@@ -42,6 +44,7 @@ pub use materials::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub use owned::{save_scene_to_file, save_scene_to_file_with_options};
 pub use runtime::*;
+pub use sequence::*;
 pub use world_marker::*;
 
 /// Application-provided factories/codecs for executable behavior and custom

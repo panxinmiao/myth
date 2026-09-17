@@ -30,6 +30,8 @@ pub struct AnimationDocument {
     pub rest_transforms: BTreeMap<NodeId, TransformDocument>,
     pub clips: BTreeMap<String, AnimationClipDocument>,
     pub players: BTreeMap<NodeId, AnimationPlayerDocument>,
+    pub sequences: BTreeMap<String, crate::AnimationSequenceDocument>,
+    pub active_sequence: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -552,6 +554,7 @@ impl AnimationDocument {
                 }
             }
         }
+        self.validate_sequences()?;
         Ok(())
     }
 
@@ -602,6 +605,7 @@ impl AnimationDocument {
         }
         for (id, weights) in &self.morph_weights {
             validate_morph_target(scene, assets, nodes[id], weights.len())?;
+            scene.rest_morph_weights.insert(nodes[id], weights.clone());
             scene.set_morph_weights(nodes[id], weights.clone());
         }
         for (root, player) in &self.players {
@@ -667,6 +671,9 @@ impl AnimationDocument {
                 }
             }
             scene.animation_mixers.insert(nodes[root], mixer);
+        }
+        if !self.sequences.is_empty() || !scene.animation_sequences.is_empty() {
+            self.install_sequences(scene, nodes)?;
         }
         scene.sync_morph_weights();
         scene.update_matrix_world();
@@ -856,6 +863,7 @@ impl AnimationDocument {
             let weights = if animated_morph_nodes.contains(&id) {
                 authored
                     .and_then(|a| a.morph_weights.get(&id))
+                    .or_else(|| scene.rest_morph_weights.get(handle))
                     .unwrap_or(weights)
             } else {
                 weights
@@ -889,6 +897,7 @@ impl AnimationDocument {
             }
         }
         let node_docs: Vec<_> = nodes.keys().map(NodeDocument::new).collect();
+        result.capture_sequences(scene, nodes, authored)?;
         result.validate(&node_docs)?;
         Ok(result)
     }

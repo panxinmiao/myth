@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use myth_scene_io::{
-    BehaviorDocument, BehaviorOwner, BehaviorPhase, NodeDocument, SceneDocument, SceneFileDocument,
+    BehaviorDocument, BehaviorOwner, BehaviorPhase, NodeDocument, SCENE_VERSION, SceneDocument, SceneFileDocument,
 };
 
 fn scene() -> SceneDocument {
@@ -23,19 +23,19 @@ fn versioned(document: &SceneDocument, version: u32) -> serde_json::Value {
 }
 
 #[test]
-fn both_readers_upgrade_all_previous_versions_to_seven() {
+fn both_readers_upgrade_all_previous_versions_to_current() {
     let document = scene();
-    for version in 1..=6 {
+    for version in 1..SCENE_VERSION {
         let json = versioned(&document, version).to_string();
         let inline = SceneDocument::from_json(&json).unwrap();
         let stored = SceneFileDocument::from_json(&json).unwrap();
         let hydrated = stored.hydrate(std::path::Path::new(".")).unwrap();
-        assert_eq!(inline.version, 7);
-        assert_eq!(hydrated.version, 7);
+        assert_eq!(inline.version, SCENE_VERSION);
+        assert_eq!(hydrated.version, SCENE_VERSION);
         assert_eq!(inline.nodes, document.nodes);
         assert_eq!(hydrated.nodes, document.nodes);
     }
-    let future = versioned(&document, 8).to_string();
+    let future = versioned(&document, SCENE_VERSION + 1).to_string();
     assert!(SceneDocument::from_json(&future).is_err());
     assert!(SceneFileDocument::from_json(&future).is_err());
 }
@@ -135,7 +135,7 @@ fn legacy_behavior_identity_upgrade_still_runs_for_versions_two_through_five() {
             .hydrate(std::path::Path::new("."))
             .unwrap();
         for upgraded in [inline, hydrated] {
-            assert_eq!(upgraded.version, 7);
+            assert_eq!(upgraded.version, SCENE_VERSION);
             let behavior = &upgraded.behaviors[0];
             assert_eq!(behavior.id, "legacy/behavior/0");
             assert_eq!(behavior.owner, BehaviorOwner::Scene);

@@ -20,6 +20,7 @@ pub mod node_editor;
 pub mod scene;
 pub mod scene_frame;
 pub mod scene_hit;
+pub mod sequence;
 pub mod skeleton;
 pub mod transform_system;
 pub mod world_marker;
@@ -27,6 +28,7 @@ pub mod world_marker;
 // Re-exports from dependencies
 pub use myth_core::{NodeHandle, SkeletonKey, Transform};
 pub use myth_gizmos::HelperBatch;
+pub use sequence::{AnimationSequence, SequenceSection, SequenceTrack};
 
 /// A retained geometry allocation observed through [`GeometryQuery`].
 ///

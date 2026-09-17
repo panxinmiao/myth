@@ -478,9 +478,14 @@ pub struct Scene {
     pub morph_weights: SceneStorage<SparseSecondaryMap<NodeHandle, Vec<f32>>>,
     /// Animation mixer components (sparse, only character roots have animations)
     pub animation_mixers: SparseSecondaryMap<NodeHandle, AnimationMixer>,
+    /// Authored scene schedules. Re-select after modifying the active definition.
+    pub animation_sequences: std::collections::BTreeMap<String, crate::AnimationSequence>,
+    pub(crate) sequence_playback: Option<crate::sequence::SequencePlayback>,
     /// Rest pose transforms recorded before animation takes over.
     /// Used to restore nodes when animations stop or blend with weight < 1.0.
     pub rest_transforms: SparseSecondaryMap<NodeHandle, Transform>,
+    /// Authored neutral morph weights, independent of currently sampled poses.
+    pub rest_morph_weights: SparseSecondaryMap<NodeHandle, Vec<f32>>,
     /// Low-level split-primitive tags. Direct mutable access forces a
     /// conservative RenderWorld rebuild.
     pub split_primitive_tags: SceneStorage<SparseSecondaryMap<NodeHandle, SplitPrimitiveTag>>,
@@ -565,7 +570,10 @@ impl Scene {
             skins: SceneStorage::new(SparseSecondaryMap::new(), id),
             morph_weights: SceneStorage::new(SparseSecondaryMap::new(), id),
             animation_mixers: SparseSecondaryMap::new(),
+            animation_sequences: std::collections::BTreeMap::new(),
+            sequence_playback: None,
             rest_transforms: SparseSecondaryMap::new(),
+            rest_morph_weights: SparseSecondaryMap::new(),
 
             split_primitive_tags: SceneStorage::new(SparseSecondaryMap::new(), id),
             #[cfg(feature = "3dgs")]
@@ -922,6 +930,7 @@ impl Scene {
             self.names.remove(node_handle);
             self.animation_mixers.remove(node_handle);
             self.rest_transforms.remove(node_handle);
+            self.rest_morph_weights.remove(node_handle);
             #[cfg(feature = "3dgs")]
             self.gaussian_instances
                 .inner_mut_for(self.id)
@@ -2129,13 +2138,7 @@ impl Scene {
         );
 
         // 2. Animation system update (modifies node Transform)
-        {
-            let mut mixers = std::mem::take(&mut self.animation_mixers);
-            for (_handle, mixer) in &mut mixers {
-                mixer.update(dt, self);
-            }
-            self.animation_mixers = mixers;
-        }
+        self.update_animations(dt);
 
         // 3. Late behaviors observe animated poses and can apply final adjustments.
         self.run_behavior_phase(
