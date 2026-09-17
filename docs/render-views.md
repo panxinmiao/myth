@@ -184,6 +184,8 @@ for _ in 0..8 {
 
 当前发布共享同一个作者 Scene、当前求值 pose 和 mutation batch，无全场景快照复制。每个视图后端仍维护自己的增量 RenderWorld/current-item 派生缓存；这些 CPU 渲染事实尚未集中去重。多个 backend 共享 device/queue，ResourceManager 和部分 GPU 缓存仍独立，因此启用另一个实际渲染视图会增加准备、资源与渲染成本。
 
+仓库内 GPU 灯光扩展的时间由场景更新推进一次，但不同 backend 仍分别执行 `GPU_Field_Generate` / `Lumen_Tide_Light_Generate`，用相同时间重新生成各自的缓冲。这不会重复推进模拟；共享当次 GPU 计算结果仍属于后续扩展资源共享工作，当前 SceneFrame 不提供任意 dispatch 的自动去重。
+
 同一 backend 的闲置视图缓存沿用 120 次渲染尝试的回收期限；关闭一个独立离屏 backend 会释放其拥有的缓存。环境缓存按 scene 和 textures/images 资源库分区，待加载资源只能沿用自己库中的有效输出。Streamed SOG 的需求按 backend/view 租约聚合，慢视图保留自己的需求；空帧、场景切换和显式取消只撤销该视图，停止刷新的租约在 30 秒后回收。独立视图仍共享既定的流式内存与调度预算，不保证所有镜头同时驻留最高 LOD。
 
 单视图使用同一提交和历史机制，输出描述符不强制新增离屏纹理、整屏 copy 或合成 pass。具体 CPU/GPU 时间、上传、分配和驻留变化只能由基线比较确认，不能仅凭类型拆分承诺零成本。[验证文档](render-view-validation.md)记录测量范围与结果，微基准不能替代完整帧的验收。
