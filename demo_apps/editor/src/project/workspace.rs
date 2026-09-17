@@ -208,9 +208,35 @@ pub async fn create_project(
     name: String,
     renderer: ProjectRendererSettings,
 ) -> Result<WorkspaceInstall> {
+    create_starter_project(path, name, renderer, false).await
+}
+
+/// Create from a reviewed wizard request, rechecking the destination immediately
+/// before entering the same staging transaction used by all project templates.
+pub async fn create_from_request(
+    request: super::manager::CreateProjectRequest,
+    renderer: ProjectRendererSettings,
+) -> Result<WorkspaceInstall> {
+    use super::manager::ProjectTemplate;
+    let path = request.destination().map_err(project_error)?;
+    match request.template {
+        ProjectTemplate::Empty => create_starter_project(path, request.name, renderer, true).await,
+        ProjectTemplate::Basic3D => create_project(path, request.name, renderer).await,
+        ProjectTemplate::Showcase(template) => Box::pin(create_named_showcase_project(
+            path, request.name, showcase_scenes::bundled_asset_root(), template, renderer,
+        )).await,
+    }
+}
+
+async fn create_starter_project(
+    path: PathBuf,
+    name: String,
+    renderer: ProjectRendererSettings,
+    empty: bool,
+) -> Result<WorkspaceInstall> {
     let (project, staging) = create_candidate(&path, name, renderer)?;
     let scene_path = project.root().join("scenes/main.mythscene");
-    let install = create_scene(project, "Main".into(), scene_path).await.map_err(|error| {
+    let install = create_scene_with_template(project, "Main".into(), scene_path, empty).await.map_err(|error| {
         if staging.is_some() {
             project_error(format!("Project creation did not complete: {error}. No files were published to the selected folder; it can be retried when empty."))
         } else {
@@ -451,7 +477,17 @@ pub async fn create_showcase_project(
     template: ShowcaseProject,
     renderer: ProjectRendererSettings,
 ) -> Result<WorkspaceInstall> {
-    let (mut project, staging) = create_candidate(&path, template.label().into(), renderer)?;
+    Box::pin(create_named_showcase_project(path, template.label().into(), asset_root, template, renderer)).await
+}
+
+async fn create_named_showcase_project(
+    path: PathBuf,
+    name: String,
+    asset_root: PathBuf,
+    template: ShowcaseProject,
+    renderer: ProjectRendererSettings,
+) -> Result<WorkspaceInstall> {
+    let (mut project, staging) = create_candidate(&path, name, renderer)?;
     require_new_file(&project.root().join("code"))?;
     // Reject all target collisions before writing the first scene.
     let mut planned = Vec::new();

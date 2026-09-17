@@ -13,6 +13,57 @@ use super::{EditorApp, Intent, TaskResult, DeferredPreview, project_error};
 use super::files::{open_intent, scene_display_name, project_scene_destination};
 
 impl EditorApp {
+    pub(super) fn project_manager_action(&mut self, command: crate::project::manager::ManagerCommand) {
+        use crate::project::manager::ManagerCommand;
+        match command {
+            ManagerCommand::Show => {
+                let workspace = project_config::load_workspace(&self.startup_dir);
+                self.ui_state.project_manager.recent = workspace.config.recent_projects;
+                self.ui_state.project_manager.notice = workspace.warning;
+                self.ui_state.project_manager.open = true;
+            }
+            ManagerCommand::New(template) => {
+                if self.task.is_some() || self.modal.is_some() { return; }
+                let parent = self.project.as_ref().and_then(|project| project.root().parent())
+                    .unwrap_or(&self.startup_dir).to_path_buf();
+                self.ui_state.project_manager.begin_creation(&parent, template);
+            }
+            ManagerCommand::Open => self.request(Intent::OpenProject(None)),
+            ManagerCommand::OpenRecent(path) => self.request(Intent::OpenProject(Some(path))),
+            ManagerCommand::RemoveRecent(path) => {
+                match project_config::forget_recent_project(&self.startup_dir, &path) {
+                    Ok(recent) => {
+                        self.ui_state.project_manager.recent = recent;
+                        self.ui_state.project_manager.notice = Some("Removed from recent projects. Files on disk were kept.".into());
+                    }
+                    Err(error) => self.ui_state.project_manager.notice = Some(error.to_string()),
+                }
+            }
+            ManagerCommand::ChooseParent => {
+                if self.task.is_some() || self.modal.is_some() { return; }
+                let Some(draft) = &self.ui_state.project_manager.draft else { return; };
+                let parent = draft.parent.clone();
+                self.spawn(async move {
+                    Ok(match rfd::AsyncFileDialog::new().set_title("Choose parent folder for the new project")
+                        .set_directory(parent).pick_folder().await {
+                        Some(folder) => TaskResult::ProjectParent(folder.path().to_path_buf()),
+                        None => TaskResult::Cancelled,
+                    })
+                });
+            }
+            ManagerCommand::Create(request) => {
+                if let Err(error) = request.destination() {
+                    self.ui_state.project_manager.notice = Some(error);
+                    return;
+                }
+                self.ui_state.project_manager.notice = None;
+                self.request(Intent::CreateProject(request));
+            }
+            ManagerCommand::CancelCreation => self.ui_state.project_manager.cancel_creation(),
+            ManagerCommand::ContinueEditing => self.ui_state.project_manager.installed(),
+        }
+    }
+
     pub(super) fn poll_project_runtime(&mut self) {
         let identity = self.project.as_ref().map(|project| (project.path().to_path_buf(), project.document().rust.clone()));
         if identity != self.runtime_project {
@@ -291,6 +342,7 @@ impl EditorApp {
         ) {
             self.error = Some(format!("Workspace selection was not saved: {error}"));
         }
+        self.ui_state.project_manager.recent = project_config::load_workspace(&self.startup_dir).config.recent_projects;
     }
 
     pub(super) fn project_action(&mut self, command: ProjectCommand) {

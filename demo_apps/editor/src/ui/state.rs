@@ -25,6 +25,7 @@ use std::path::Path;
 pub enum DockTab {
     #[default]
     Assets,
+    Library,
     Project,
     Materials,
     Animation,
@@ -37,6 +38,7 @@ pub enum DockTab {
 pub enum InspectorTab {
     #[default]
     Object,
+    Asset,
     Material,
     Logic,
     Keyframes,
@@ -53,6 +55,8 @@ pub struct UiState {
     pub(super) hierarchy_search: String,
     pub content: crate::assets::browser::BrowserState,
     pub asset_library: crate::assets::library::panel::LibraryUiState,
+    pub asset_workspace: crate::assets::workspace::WorkspaceState,
+    pub project_manager: crate::project::manager::ProjectManagerState,
     pub dock: DockTab,
     pub inspector: InspectorTab,
     pub selected_asset: Option<String>,
@@ -107,6 +111,9 @@ impl UiState {
     #[must_use]
     pub fn pending_panels(&self) -> Vec<&'static str> {
         let mut panels = Vec::new();
+        if self.asset_library.has_pending_changes() {
+            panels.push("Asset metadata");
+        }
         if self.material.has_pending_changes() {
             panels.push("Material / Texture");
         }
@@ -183,6 +190,7 @@ pub enum UiAction {
     Previs(crate::previs::panel::PrevisAction),
     Content(crate::assets::browser::Command),
     AssetLibrary(crate::assets::library::panel::LibraryCommand),
+    ProjectManager(crate::project::manager::ManagerCommand),
     ImportGaussian(crate::assets::gaussian::import::GaussianImportFormat),
     AddOrbit(String),
     InspectBehavior(String),

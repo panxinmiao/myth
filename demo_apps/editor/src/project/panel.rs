@@ -90,6 +90,18 @@ pub enum ProjectCommand {
 }
 
 pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<ProjectCommand> {
+    draw_inner(ui, state, editable, false)
+}
+
+/// Diagnostics live separately from everyday resource and scene browsing.
+pub fn draw_tools(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<ProjectCommand> {
+    if matches!(state.view, ProjectView::Files | ProjectView::Scenes) {
+        state.view = ProjectView::Dependencies;
+    }
+    draw_inner(ui, state, editable, true)
+}
+
+fn draw_inner(ui: &mut Ui, state: &mut ProjectUiState, editable: bool, tools_only: bool) -> Vec<ProjectCommand> {
     let mut commands = Vec::new();
     ui.horizontal_wrapped(|ui| {
         ui.strong("PROJECT");
@@ -122,8 +134,10 @@ pub fn draw(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Vec<Proj
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut state.view, ProjectView::Scenes, "Scenes");
-        ui.selectable_value(&mut state.view, ProjectView::Files, "Files");
+        if !tools_only {
+            ui.selectable_value(&mut state.view, ProjectView::Scenes, "Scenes");
+            ui.selectable_value(&mut state.view, ProjectView::Files, "Files");
+        }
         let missing = state
             .dependencies
             .iter()

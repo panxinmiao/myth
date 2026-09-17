@@ -1,6 +1,7 @@
 //! UI composition. Panels return document commands for the application to execute.
 
 pub mod display_name;
+mod asset_workspace;
 mod fonts;
 mod hierarchy;
 mod inspector;
@@ -12,6 +13,8 @@ mod widgets;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod asset_workspace_tests;
 
 pub use crate::viewport::interaction::{TransformMode, TransformSpace};
 pub use state::{DockTab, InspectorTab, UiAction, UiInput, UiOutput, UiState};
@@ -48,6 +51,24 @@ use myth_scene_io::SceneDocument;
 
 pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutput {
     let mut actions = Vec::new();
+    state.asset_workspace.visible_assets.clear();
+    state.asset_workspace.preview.requested = false;
+    if let Some(crate::assets::workspace::AssetSelection::Project { id, revision }) = &mut state.asset_workspace.selected
+        && let Some(catalog) = &state.asset_library.catalog {
+        if let Some(entry) = catalog.entries.get(id) {
+            revision.clone_from(&entry.revision);
+        } else {
+            state.asset_workspace.selected = None;
+        }
+    }
+    // Legacy entry points now reveal the dock instead of opening overlapping browsers.
+    if std::mem::take(&mut state.asset_library.open) {
+        state.dock = DockTab::Assets;
+        state.asset_workspace.page = crate::assets::workspace::ProjectPage::Assets;
+    }
+    if std::mem::take(&mut state.previs.library.open) {
+        state.dock = DockTab::Library;
+    }
     let previous_inspector = state.inspector;
     let editable = !input.busy && !input.playing;
     let quick_editable = editable && state.pending_panels().is_empty();
@@ -186,6 +207,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             panel_heading(ui, "INSPECTOR");
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut state.inspector, InspectorTab::Object, "Object");
+                ui.selectable_value(&mut state.inspector, InspectorTab::Asset, "Asset");
                 ui.selectable_value(&mut state.inspector, InspectorTab::Material, "Material / Texture");
                 ui.selectable_value(&mut state.inspector, InspectorTab::Logic, "SceneLogic");
                 ui.selectable_value(&mut state.inspector, InspectorTab::Keyframes, "Keyframes");
@@ -201,6 +223,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 .show(ui, |ui| {
                     ui.scope(|ui| {
                         match state.inspector {
+                            InspectorTab::Asset => asset_workspace::inspector(ui, state, editable, &mut actions),
                             InspectorTab::Environment | InspectorTab::Rendering => {
                                 if state.inspector == InspectorTab::Rendering {
                                     ui.add_enabled_ui(!input.busy, |ui| {
@@ -284,6 +307,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
     let animation_dock = state.dock == DockTab::Animation;
     let assistant_dock = state.dock == DockTab::Agent;
     let previs_dock = state.dock == DockTab::Previs;
+    let asset_dock = matches!(state.dock, DockTab::Assets | DockTab::Library);
     let panel_id = egui::Id::new((
         if authoring_dock {
             "editor_animation_authoring"
@@ -293,6 +317,8 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             "editor_assistant"
         } else if previs_dock {
             "editor_previs"
+        } else if asset_dock {
+            "editor_asset_workspace"
         } else {
             "editor_assets"
         },
@@ -303,7 +329,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         .resizable(!maximized)
         .default_size(if assistant_dock {
             380.0
-        } else if animation_dock || previs_dock {
+        } else if animation_dock || previs_dock || asset_dock {
             330.0
         } else {
             230.0
@@ -318,8 +344,9 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         // switching to Animation must leave room for its transport row.
         ui.set_min_height(ui.available_height());
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut state.dock, DockTab::Assets, "Content Browser");
-            ui.selectable_value(&mut state.dock, DockTab::Project, "Project");
+            ui.selectable_value(&mut state.dock, DockTab::Assets, "Project Resources");
+            ui.selectable_value(&mut state.dock, DockTab::Library, "Asset Library");
+            ui.selectable_value(&mut state.dock, DockTab::Project, "Project Tools");
             ui.selectable_value(&mut state.dock, DockTab::Materials, "Materials");
             ui.selectable_value(&mut state.dock, DockTab::Animation, "Animation");
             ui.selectable_value(&mut state.dock, DockTab::Previs, "Previs");
@@ -351,6 +378,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         });
         ui.separator();
         match state.dock {
+            DockTab::Library => asset_workspace::builtin_library(ui, state),
             DockTab::Previs => actions.extend(
                 crate::previs::panel::draw(
                     ui,
@@ -370,39 +398,14 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             DockTab::Project => {
                 ui.add_enabled_ui(!input.busy, |ui| {
                     actions.extend(
-                        project_panel::draw(ui, &mut state.project, quick_editable)
+                        project_panel::draw_tools(ui, &mut state.project, quick_editable)
                             .into_iter()
                             .map(UiAction::Project),
                     );
                 });
             }
             DockTab::Assets => {
-                ui.horizontal(|ui| {
-                    if ui.button("Project library")
-                        .on_hover_text("Import and organize reusable project assets for scene creation and the assistant.")
-                        .clicked()
-                    {
-                        state.asset_library.open = true;
-                    }
-                    if ui
-                        .button("Greybox library")
-                        .on_hover_text("Browse reusable scene parts by category and size.")
-                        .clicked()
-                    {
-                        state.previs.library.open = true;
-                    }
-                });
-                actions.extend(
-                    crate::assets::browser::draw(
-                        ui,
-                        &mut state.content,
-                        input.document,
-                        &state.project,
-                        editable,
-                    )
-                    .into_iter()
-                    .map(UiAction::Content),
-                );
+                asset_workspace::project_resources(ui, state, &input, editable, &mut actions);
             }
             DockTab::Animation => {
                 ui.horizontal(|ui| {
@@ -637,15 +640,10 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             .into_iter()
             .map(UiAction::Previs),
     );
-    actions.extend(
-        crate::previs::panel::draw_library_window(
-            root_ui.ctx(),
-            &mut state.previs,
-            editable && !input.busy,
-        )
-        .into_iter()
-        .map(UiAction::Previs),
-    );
+    if let Some(command) = crate::project::manager::draw_manager(root_ui.ctx(), &mut state.project_manager,
+        state.project.catalog.project.as_ref(), editable) {
+        actions.push(UiAction::ProjectManager(command));
+    }
     actions.extend(
         crate::behavior::code_editor::draw(
             root_ui.ctx(),
@@ -657,34 +655,12 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         .into_iter()
         .map(UiAction::BehaviorCode),
     );
-    let library_material = state
-        .selected_asset
-        .as_deref()
-        .filter(|id| {
-            matches!(
-                input.document.assets.get(*id),
-                Some(myth_scene_io::AssetDocument::Material(_))
-            )
-        })
-        .or_else(|| {
-            input
-                .selection
-                .and_then(|id| input.document.nodes.iter().find(|node| node.id == id))
-                .and_then(|node| node.mesh.as_ref())
-                .map(|mesh| mesh.material.as_str())
-        });
-    actions.extend(
-        crate::assets::library::panel::draw(
-            root_ui.ctx(),
-            &mut state.asset_library,
-            editable,
-            library_material,
-        )
-        .into_iter()
-        .map(UiAction::AssetLibrary),
-    );
     let (response, overlay_blocked) = central.inner;
     let viewport_blocked = popup_was_open || overlay_blocked;
+    if editable && !viewport_blocked && let Some(payload) = response.dnd_release_payload::<crate::assets::workspace::AssetDrag>()
+        && let Some(action) = asset_workspace::drop_asset(&payload.0, state, &input) {
+        actions.push(action);
+    }
     if let Some((animation, material, logic, keyframes, workbench)) = pending_panels {
         state.animation = animation;
         state.material = material;

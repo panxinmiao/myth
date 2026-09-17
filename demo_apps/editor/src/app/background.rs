@@ -50,6 +50,11 @@ impl EditorApp {
             recovery_keep: self.ui_state.project.recovery_keep,
             editor_camera: self.ui_state.editor_camera.clone(),
             viewport: self.ui_state.viewport_preferences.clone(),
+            asset_favorites: if self.project.is_some() {
+                self.ui_state.asset_workspace.favorites.clone()
+            } else {
+                self.saved_settings.asset_favorites.clone()
+            },
             // Formal projects own renderer settings; keep the legacy preference
             // available when a scene is edited without a manifest.
             renderer: if self.project.is_some() {
@@ -345,6 +350,24 @@ impl EditorApp {
         }
         let result = pollster::block_on(self.task.take().expect("finished task"));
         match result {
+            Ok(Ok(TaskResult::LibraryReferences { root, id, revision, report, confirm_trash })) => {
+                if self.ui_state.asset_library.root.as_ref() == Some(&root) {
+                    self.ui_state.asset_library.notice = Some(report.summary());
+                    self.ui_state.asset_library.trash_confirmation = if confirm_trash && report.is_clear()
+                        && self.ui_state.asset_library.selected_entry().is_some_and(|entry| entry.id == id && entry.revision == revision) {
+                        Some((id.clone(), revision.clone()))
+                    } else { None };
+                    self.ui_state.asset_library.references = Some(crate::assets::library::panel::AssetReferenceView {
+                        id, revision, report: Arc::new(report),
+                    });
+                }
+            }
+            Ok(Ok(TaskResult::LibraryTrash { root, records })) => {
+                if self.ui_state.asset_library.root.as_ref() == Some(&root) {
+                    self.ui_state.asset_library.trash = Arc::new(records);
+                    self.ui_state.asset_library.trash_open = true;
+                }
+            }
             Ok(Ok(TaskResult::Library {
                 root,
                 catalog,
@@ -355,6 +378,10 @@ impl EditorApp {
                     .as_ref()
                     .is_some_and(|project| project.root() == root)
                 {
+                    self.ui_state.asset_library.trash = Arc::new(self.ui_state.asset_library.trash.iter()
+                        .filter(|record| !catalog.entries.contains_key(&record.entry.id)).cloned().collect());
+                    self.ui_state.asset_library.references = None;
+                    self.ui_state.asset_library.trash_confirmation = None;
                     self.ui_state.asset_library.catalog = Some(Arc::new(*catalog));
                     self.ui_state.asset_library.error = None;
                     self.ui_state.asset_library.notice = Some(notice.clone());
@@ -383,6 +410,7 @@ impl EditorApp {
             Ok(Ok(TaskResult::Workspace { install, saved })) => {
                 if !saved {
                     self.close_material_preview();
+                    self.ui_state.project_manager.installed();
                 }
                 let WorkspaceInstall {
                     project,
@@ -403,21 +431,23 @@ impl EditorApp {
                     self.ui_state.project.recovery_keep = config.config.recovery_keep;
                     self.ui_state.editor_camera = config.config.editor_camera.clone();
                     self.ui_state.viewport_preferences = config.config.viewport.clone();
+                    self.ui_state.asset_workspace.favorites = config.config.asset_favorites.clone();
                     self.saved_settings = config.config;
                     if let Some(warning) = config.warning {
                         self.error = Some(warning);
                     }
-                    self.remember_project_selection(Some(project.path()));
                 }
+                self.remember_project_selection(Some(project.path()));
                 self.ui_state.renderer.anisotropy_clamp =
                     project.document().renderer.anisotropy_clamp;
                 self.project = Some(project);
                 self.active_project_scene = active_scene;
-                self.ui_state.dock = ui::DockTab::Project;
-                self.ui_state.project.view = ProjectView::Scenes;
+                self.ui_state.dock = ui::DockTab::Assets;
+                self.ui_state.asset_workspace.page = crate::assets::workspace::ProjectPage::Scenes;
                 self.install_scene(session, loaded, saved);
             }
             Ok(Ok(TaskResult::ProjectSaved { project, removed })) => {
+                self.remember_project_selection(Some(project.path()));
                 self.project = Some(*project);
                 if removed.is_some() && removed == self.active_project_scene {
                     self.active_project_scene = None;
@@ -438,6 +468,7 @@ impl EditorApp {
                 self.active_project_scene = None;
                 self.ui_state.renderer = self.saved_settings.renderer.clone();
                 self.remember_project_selection(None);
+                self.ui_state.project_manager.open = true;
                 self.ui_state
                     .record_event("Project closed; the current scene remains open independently.");
             }
@@ -522,6 +553,7 @@ impl EditorApp {
                 self.ui_state.editor_camera = config.editor_camera.clone();
                 self.ui_state.renderer = config.renderer.clone();
                 self.ui_state.viewport_preferences = config.viewport.clone();
+                self.ui_state.asset_workspace.favorites = config.asset_favorites.clone();
                 self.saved_settings = config;
                 self.next_settings_write = Instant::now();
                 if let Some(warning) = warning {
@@ -544,6 +576,11 @@ impl EditorApp {
                 );
             }
             Ok(Ok(TaskResult::Cancelled)) => self.after_save = None,
+            Ok(Ok(TaskResult::ProjectParent(path))) => {
+                if let Some(draft) = &mut self.ui_state.project_manager.draft {
+                    draft.parent = path.display().to_string();
+                }
+            }
             Ok(Ok(TaskResult::Install {
                 session,
                 loaded,
@@ -555,6 +592,7 @@ impl EditorApp {
                         .as_deref()
                         .and_then(|path| catalog_scene_for_path(project, path))
                 });
+                if !saved { self.ui_state.project_manager.installed(); }
                 self.install_scene(*session, *loaded, saved);
             }
             Ok(Ok(TaskResult::Preview { loaded, controller })) => {

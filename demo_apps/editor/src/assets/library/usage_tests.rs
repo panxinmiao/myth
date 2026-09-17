@@ -345,6 +345,87 @@ async fn material_bundle_remaps_conflicting_ids_uv_and_sss_and_loads_without_aut
     assert!(!candidate.undo());
 }
 
+#[tokio::test]
+async fn replacement_material_version_validates_dependencies_and_loads_without_touching_old_payload()
+ {
+    use crate::assets::library::{lifecycle, storage};
+
+    let directory = Directory::new();
+    png(&directory);
+    let project = directory.0.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut bundle = material_bundle();
+    let mut staged = storage::stage_bundle(
+        &project,
+        &bundle,
+        &directory.0,
+        "material",
+        AssetMetadata {
+            name: "Surface".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    staged.entry.facts = validate_import(&staged.entry, staged.path()).await.unwrap();
+    let initial = staged
+        .publish()
+        .unwrap()
+        .entries
+        .into_values()
+        .next()
+        .unwrap();
+    let original_path = storage::resolve_entry(&project, &initial.id, &initial.revision)
+        .unwrap()
+        .path;
+    let original_bytes = std::fs::read(&original_path).unwrap();
+    bundle.assets.insert(
+        "profile".into(),
+        AssetDocument::SssProfile(SssProfileDocument {
+            scatter_color: [0.15, 0.25, 0.35],
+            scatter_radius: 0.4,
+        }),
+    );
+    let mut staged = lifecycle::stage_replacement_bundle(
+        &project,
+        &initial.id,
+        &initial.revision,
+        &bundle,
+        &directory.0,
+        "material",
+    )
+    .unwrap();
+    let facts = validate_import(staged.entry(), staged.path())
+        .await
+        .unwrap();
+    staged.entry_mut().facts = facts;
+    let empty = SceneDocument::new();
+    let catalog = staged
+        .publish(&lifecycle::ReferenceContext::new(&empty, &project, None))
+        .unwrap();
+    let updated = &catalog.entries[&initial.id];
+    let resolved = storage::resolve_entry(&project, &updated.id, &updated.revision).unwrap();
+    assert!(updated.source.starts_with("versions/"));
+    assert_eq!(std::fs::read(&original_path).unwrap(), original_bytes);
+    let (session, loaded, imported) = instantiate(empty_session(&directory), resolved)
+        .await
+        .unwrap();
+    let AssetDocument::Material(MaterialDocument::Physical(material)) =
+        &session.document.assets[&imported.id]
+    else {
+        panic!("expected physical material");
+    };
+    let texture = material.data.textures["map"].asset.as_ref().unwrap();
+    assert!(loaded.bindings.assets.textures.contains_key(texture));
+    let profile = material.sss_profile.as_ref().unwrap();
+    assert_eq!(session.document.assets[profile], bundle.assets["profile"]);
+    let AssetDocument::Texture(TextureDocument::Image { uri, .. }) =
+        &session.document.assets[texture]
+    else {
+        panic!("expected image dependency");
+    };
+    assert!(uri.contains("/versions/"));
+}
+
 fn native(uri: &str, image: &str, view: &str) -> AssetDocument {
     AssetDocument::Texture(TextureDocument::Native {
         uri: uri.into(),

@@ -42,6 +42,7 @@ pub(super) fn menu_bar(
         ui.add_space(8.0);
         ui.add_enabled_ui(!input.busy && !input.playing, |ui| {
             ui.menu_button("File", |ui| {
+                menu_item(ui, "Projects...", "", UiAction::ProjectManager(crate::project::manager::ManagerCommand::Show), actions);
                 for (label, command) in [
                     (
                         "New project...",
@@ -196,13 +197,10 @@ pub(super) fn menu_bar(
             ui.menu_button("Add", |ui| add_menu(ui, actions));
         });
         ui.menu_button("Window", |ui| {
-            if ui.button("Greybox library").clicked() {
-                state.previs.library.open = true;
-                ui.close();
-            }
             for (label, tab) in [
-                ("Content Browser", DockTab::Assets),
-                ("Project", DockTab::Project),
+                ("Project Resources", DockTab::Assets),
+                ("Asset Library", DockTab::Library),
+                ("Project Tools", DockTab::Project),
                 ("Materials", DockTab::Materials),
                 ("Animation", DockTab::Animation),
                 ("Previs", DockTab::Previs),
@@ -217,6 +215,7 @@ pub(super) fn menu_bar(
             ui.separator();
             for (label, tab) in [
                 ("Object Inspector", InspectorTab::Object),
+                ("Asset Inspector", InspectorTab::Asset),
                 ("Material Inspector", InspectorTab::Material),
                 ("SceneLogic", InspectorTab::Logic),
                 ("Keyframes", InspectorTab::Keyframes),

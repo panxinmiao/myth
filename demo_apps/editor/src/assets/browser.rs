@@ -657,13 +657,24 @@ pub fn draw(
     project: &ProjectUiState,
     editable: bool,
 ) -> Vec<Command> {
+    draw_inner(ui, state, document, project, editable, false)
+}
+
+pub fn draw_scene_resources(ui: &mut Ui, state: &mut BrowserState, document: &SceneDocument,
+    project: &ProjectUiState, editable: bool) -> Vec<Command> {
+    state.project_files = false;
+    draw_inner(ui, state, document, project, editable, true)
+}
+
+fn draw_inner(ui: &mut Ui, state: &mut BrowserState, document: &SceneDocument,
+    project: &ProjectUiState, editable: bool, scene_only: bool) -> Vec<Command> {
     let mut commands = Vec::new();
     ui.horizontal_wrapped(|ui| {
-        if ui
+        if !scene_only && (ui
             .selectable_value(&mut state.project_files, false, "Scene library")
             .changed()
             | ui.selectable_value(&mut state.project_files, true, "Project files")
-                .changed()
+                .changed())
         {
             state.group = None;
             state.selected = None;

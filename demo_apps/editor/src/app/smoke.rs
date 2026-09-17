@@ -164,7 +164,7 @@ pub fn run() -> myth::Result<()> {
     let mut monitor_generation = 0;
     let mut monitor_frames = 0;
 
-    for frame_index in 0..364 {
+    for frame_index in 0..388 {
         let playing = (4..56).contains(&frame_index) || (60..112).contains(&frame_index);
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
@@ -654,6 +654,10 @@ pub fn run() -> myth::Result<()> {
             state.asset_library.root = Some(root);
             state.asset_library.catalog = Some(Arc::new(catalog));
         }
+        if frame_index == 364 {
+            state = UiState::default();
+            state.project_manager.begin_creation(&base.join("target"), crate::project::manager::ProjectTemplate::Basic3D);
+        }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
@@ -957,7 +961,7 @@ pub fn run() -> myth::Result<()> {
         }
         if [
             3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223, 231, 247,
-            255, 267, 279, 283, 307, 331, 339, 363,
+            255, 267, 279, 283, 307, 331, 339, 363, 387,
         ]
         .contains(&frame_index)
         {
@@ -987,6 +991,7 @@ pub fn run() -> myth::Result<()> {
                 331 => "editor-greybox-library.png",
                 339 => "editor-camera-tools.png",
                 363 => "editor-project-library.png",
+                387 => "editor-project-wizard.png",
                 _ => "editor-agent-proposal.png",
             };
             if (199..=223).contains(&frame_index) {
@@ -1014,28 +1019,20 @@ pub fn run() -> myth::Result<()> {
                 );
             }
             if frame_index == 331 {
-                let window = context
-                    .memory(|memory| memory.area_rect(egui::Id::new("greybox_library_window")))
-                    .expect("Greybox library has a settled area");
-                assert!(
-                    screen_rect.expand(1.0).contains_rect(window),
-                    "Greybox library must fit the screen: {window:?}"
-                );
+                assert_eq!(state.dock, DockTab::Library);
+                assert!(!state.previs.library.open, "built-in assets use the dock");
             }
             if frame_index == 363 {
-                let window = context
-                    .memory(|memory| {
-                        memory.area_rect(egui::Id::new("project_asset_library_window"))
-                    })
-                    .expect("Project library has a settled area");
-                assert!(
-                    screen_rect.expand(1.0).contains_rect(window),
-                    "Project library must fit the screen: {window:?}"
-                );
+                assert_eq!(state.dock, DockTab::Assets);
+                assert!(!state.asset_library.open, "project assets use the dock");
                 assert_eq!(
                     state.asset_library.catalog.as_ref().unwrap().entries.len(),
                     3
                 );
+            }
+            if frame_index == 387 {
+                let window = context.memory(|memory| memory.area_rect(egui::Id::new("project_manager"))).expect("project wizard");
+                assert!(screen_rect.expand(1.0).contains_rect(window), "project wizard fits screen: {window:?}");
             }
             save_frame(&mut engine, &base, final_viewport, name)?;
             screenshot_count += 1;
@@ -1059,7 +1056,7 @@ pub fn run() -> myth::Result<()> {
         "camera monitor must render live scene views across editor frames"
     );
     assert_eq!(
-        screenshot_count, 26,
+        screenshot_count, 27,
         "all existing UI cases and the project library must render"
     );
     Ok(())

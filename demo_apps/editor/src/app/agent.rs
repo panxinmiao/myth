@@ -1428,7 +1428,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "list_greybox_library",
-            "Discover built-in greybox recipes by category or search. Returns stable create_proxy kind IDs, meter dimensions, bounds, editable part count and usage tags. No downloads; the same catalog is available in the editor's Greybox library.",
+            "Discover built-in greybox recipes by category or search. Returns stable create_proxy kind IDs, meter dimensions, bounds, editable part count and usage tags. No downloads; the same catalog is available in the editor's Asset Library.",
             photography::library_schema(),
         ),
         tool(

@@ -18,6 +18,12 @@ pub struct LibraryUiState {
     pub error: Option<String>,
     pub busy: bool,
     pub notice: Option<String>,
+    pub references: Option<AssetReferenceView>,
+    pub trash: Arc<Vec<super::lifecycle::TrashRecord>>,
+    pub trash_open: bool,
+    pub trash_confirmation: Option<(String, String)>,
+    pub apply_target: Option<String>,
+    collection_rename: Option<(String, String)>,
     search: String,
     kind: Option<LibraryKind>,
     collection: Option<String>,
@@ -30,11 +36,22 @@ pub struct LibraryUiState {
     #[cfg(test)]
     save_rect: Option<egui::Rect>,
     #[cfg(test)]
+    trash_review_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    trash_confirm_rect: Option<egui::Rect>,
+    #[cfg(test)]
     window_rect: Option<egui::Rect>,
     #[cfg(test)]
     rendered_rows: usize,
     #[cfg(test)]
     row_rects: Vec<(String, egui::Rect)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AssetReferenceView {
+    pub id: String,
+    pub revision: String,
+    pub report: Arc<super::lifecycle::ReferenceReport>,
 }
 
 #[derive(Clone, Debug)]
@@ -44,10 +61,23 @@ pub enum LibraryCommand {
         kind: LibraryKind,
         color_space: TextureColorSpace,
     },
+    ImportPath {
+        path: PathBuf,
+        kind: LibraryKind,
+        color_space: TextureColorSpace,
+    },
+    References { id: String, revision: String },
+    ReviewTrash { id: String, revision: String },
+    Trash { id: String, revision: String },
+    ShowTrash,
+    Restore { trash_id: String },
+    Reimport { id: String, revision: String },
+    RenameCollection { old: String, new: String },
     Use {
         id: String,
         revision: String,
     },
+    ApplyToSelected { id: String, revision: String, node: String },
     UpdateMetadata {
         id: String,
         revision: String,
@@ -199,6 +229,30 @@ impl SearchCache {
 }
 
 impl LibraryUiState {
+    pub fn selected_entry(&self) -> Option<&LibraryEntry> {
+        self.catalog.as_ref()?.entries.get(self.selected.as_ref()?)
+    }
+
+    pub fn has_pending_changes(&self) -> bool {
+        self.draft.as_ref().is_some_and(MetadataDraft::changed)
+    }
+
+    pub fn select_entry(&mut self, id: &str) -> bool {
+        if self.selected.as_deref() != Some(id) && self.has_pending_changes() {
+            self.notice = Some("Save or revert the selected asset's metadata before selecting another asset.".into());
+            return false;
+        }
+        let Some(catalog) = self.catalog.clone() else { return false; };
+        if !catalog.entries.contains_key(id) { return false; }
+        if self.selected.as_deref() != Some(id) {
+            self.references = None;
+            self.trash_confirmation = None;
+        }
+        self.selected = Some(id.to_owned());
+        self.refresh_draft(&catalog);
+        true
+    }
+
     fn refresh_cache(&mut self, catalog: &Arc<LibraryCatalog>) {
         if self.scope != self.root {
             self.scope.clone_from(&self.root);
@@ -206,6 +260,11 @@ impl LibraryUiState {
             self.draft = None;
             self.collection = None;
             self.cache = None;
+            self.references = None;
+            self.trash_confirmation = None;
+            self.collection_rename = None;
+            self.trash_open = false;
+            self.trash = Arc::default();
         }
         let replace = self.cache.as_ref().is_none_or(|cache| {
             !Arc::ptr_eq(&cache.catalog, catalog) || cache.revision != catalog.revision
@@ -260,6 +319,141 @@ impl LibraryUiState {
     }
 }
 
+/// Docked project asset browser. The Inspector owns details; browsing does not
+/// import or instantiate anything. The legacy window remains an API adapter.
+pub fn draw_browser(
+    ui: &mut egui::Ui,
+    state: &mut LibraryUiState,
+    workspace: &mut crate::assets::workspace::WorkspaceState,
+    editable: bool,
+    selected_material: Option<&str>,
+) -> Vec<LibraryCommand> {
+    let mut commands = Vec::new();
+    if state.root.is_none() {
+        ui.heading("Project assets");
+        ui.label("Create or open a project to collect assets shared by its scenes.");
+        return commands;
+    }
+    let Some(catalog) = state.catalog.clone() else {
+        if let Some(error) = &state.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
+        else { ui.spinner(); ui.label("Reading project assets…"); }
+        return commands;
+    };
+    state.refresh_cache(&catalog);
+    draw_toolbar(ui, state, editable && !state.busy, selected_material, &mut commands);
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(&mut workspace.tiles, true, "Grid");
+        ui.selectable_value(&mut workspace.tiles, false, "List");
+        ui.checkbox(&mut workspace.favorites_only, "Favorites");
+    });
+    ui.add(egui::TextEdit::singleline(&mut state.search)
+        .hint_text("Search project assets, descriptions or tags").desired_width(f32::INFINITY));
+    if let Some(error) = &state.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
+    if let Some(notice) = &state.notice { ui.add(egui::Label::new(notice).truncate()).on_hover_text(notice); }
+    if state.trash_open {
+        draw_trash(ui, state, editable && !state.busy, &mut commands);
+        return commands;
+    }
+    draw_collection_rename(ui, state, editable && !state.busy, &mut commands);
+    ui.separator();
+    if ui.available_width() < 430.0 {
+        draw_category_filters(ui, state);
+        draw_asset_cards(ui, state, workspace, &catalog);
+        return commands;
+    }
+    let navigation_width = (ui.available_width() * 0.3).min(155.0);
+    let can_manage_collections = editable && !state.busy && !state.has_pending_changes();
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(egui::vec2(navigation_width, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
+            egui::ScrollArea::vertical().id_salt("project_asset_navigation").show(ui, |ui| {
+                ui.strong("Asset types");
+                ui.selectable_value(&mut state.kind, None, "All assets");
+                for kind in [LibraryKind::Model, LibraryKind::Gaussian, LibraryKind::Material, LibraryKind::Texture, LibraryKind::Environment] {
+                    ui.selectable_value(&mut state.kind, Some(kind), kind_label(kind));
+                }
+                ui.separator();
+                ui.strong("Collections").on_hover_text("Logical groups; changing a collection does not move source files.");
+                ui.selectable_value(&mut state.collection, None, "All collections");
+                if let Some(cache) = &state.cache {
+                    for collection in cache.collections.iter() {
+                        let response = ui.add(egui::Button::selectable(state.collection.as_ref() == Some(collection), compact_name(collection, 22)).truncate())
+                            .on_hover_text(collection);
+                        if response.clicked() { state.collection = Some(collection.clone()); }
+                        response.context_menu(|ui| {
+                            if ui.add_enabled(can_manage_collections, egui::Button::new("Rename collection...")).clicked() {
+                                state.collection_rename = Some((collection.clone(), collection.clone()));
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+            });
+        });
+        ui.separator();
+        ui.vertical(|ui| {
+            draw_asset_cards(ui, state, workspace, &catalog);
+        });
+    });
+    commands
+}
+
+fn draw_asset_cards(ui: &mut egui::Ui, state: &mut LibraryUiState, workspace: &mut crate::assets::workspace::WorkspaceState, catalog: &Arc<LibraryCatalog>) {
+    use crate::assets::workspace::{AssetDrag, AssetSelection, asset_card};
+    state.refresh_cache(catalog);
+    let Some(cache) = &state.cache else { return; };
+    let filtered: Vec<_> = cache.filtered.iter().filter(|id| !workspace.favorites_only || workspace.favorites.contains(*id)).cloned().collect();
+    if filtered.is_empty() {
+        ui.weak(if catalog.entries.is_empty() { "Import files into the project to begin. Importing does not place objects in the scene." }
+            else { "No matching assets. Change the filters or search." });
+        return;
+    }
+    let columns = if workspace.tiles { ((ui.available_width() / 145.0) as usize).max(1) } else { 1 };
+    let row_height = if workspace.tiles { 116.0 } else { 47.0 };
+    let mut selected = None;
+    egui::ScrollArea::vertical().id_salt("project_asset_grid").auto_shrink([false, false])
+        .show_rows(ui, row_height, filtered.len().div_ceil(columns), |ui, rows| {
+            let width = ((ui.available_width() - ui.spacing().item_spacing.x * (columns - 1) as f32) / columns as f32).max(1.0);
+            for row in rows {
+                ui.horizontal(|ui| {
+                    for id in filtered.iter().skip(row * columns).take(columns) {
+                        let Some(entry) = catalog.entries.get(id) else { continue; };
+                        let selection = AssetSelection::Project { id: id.clone(), revision: entry.revision.clone() };
+                        let key = selection.key();
+                        let response = asset_card(ui, width, workspace.tiles, &entry.metadata.name, entry.kind.label(),
+                            workspace.selected.as_ref() == Some(&selection), workspace.thumbnails.get(&key).copied());
+                        if matches!(entry.kind, LibraryKind::Model | LibraryKind::Gaussian)
+                            || (entry.kind == LibraryKind::Material && state.apply_target.is_some()) {
+                            response.dnd_set_drag_payload(AssetDrag(selection.clone()));
+                        }
+                        let response = if entry.kind == LibraryKind::Material {
+                            response.on_hover_text("Inspect to add a scene material, or select a scene mesh and drag into the viewport to apply it to that mesh.")
+                        } else { response };
+                        workspace.visible_assets.push(selection.clone());
+                        response.context_menu(|ui| {
+                            let favorite = workspace.favorites.contains(id);
+                            if ui.button(if favorite { "Remove favorite" } else { "Favorite" }).clicked() {
+                                if favorite { workspace.favorites.remove(id); } else { workspace.favorites.insert(id.clone()); }
+                                ui.close();
+                            }
+                            if ui.button("Inspect asset").clicked() { selected = Some((id.clone(), selection.clone())); ui.close(); }
+                        });
+                        if response.clicked() || response.double_clicked() { selected = Some((id.clone(), selection)); }
+                    }
+                });
+            }
+        });
+    if let Some((id, selection)) = selected && state.select_entry(&id) { workspace.selected = Some(selection); }
+}
+
+pub fn draw_inspector(ui: &mut egui::Ui, state: &mut LibraryUiState, editable: bool) -> Vec<LibraryCommand> {
+    let mut commands = Vec::new();
+    if let Some(catalog) = state.catalog.clone() {
+        state.refresh_cache(&catalog);
+        draw_details(ui, state, &catalog, editable && !state.busy, ui.available_height().max(100.0), &mut commands);
+    }
+    commands
+}
+
 fn kind_label(kind: LibraryKind) -> &'static str {
     match kind {
         LibraryKind::Model => "Models",
@@ -289,6 +483,8 @@ pub fn draw(
     {
         state.use_rect = None;
         state.save_rect = None;
+        state.trash_review_rect = None;
+        state.trash_confirm_rect = None;
         state.rendered_rows = 0;
         state.row_rects.clear();
     }
@@ -319,6 +515,10 @@ pub fn draw(
             if let Some(notice) = &state.notice {
                 ui.add(egui::Label::new(notice).truncate()).on_hover_text(notice);
             }
+            if state.trash_open {
+                draw_trash(ui, state, can_mutate, &mut commands);
+                return;
+            }
             if !editable {
                 ui.weak("Return to Edit mode or finish the current operation to use or change assets.");
             }
@@ -327,6 +527,7 @@ pub fn draw(
                 return;
             };
             state.refresh_cache(&catalog);
+            draw_collection_rename(ui, state, can_mutate, &mut commands);
             draw_filters(ui, state);
             state.refresh_cache(&catalog);
             let count = state.cache.as_ref().map_or(0, |cache| cache.filtered.len());
@@ -357,13 +558,13 @@ pub fn draw(
 
 fn draw_toolbar(
     ui: &mut egui::Ui,
-    state: &LibraryUiState,
+    state: &mut LibraryUiState,
     can_mutate: bool,
     selected_material: Option<&str>,
     commands: &mut Vec<LibraryCommand>,
 ) {
     ui.horizontal_wrapped(|ui| {
-        ui.add_enabled_ui(can_mutate, |ui| {
+        ui.add_enabled_ui(can_mutate && !state.has_pending_changes(), |ui| {
             ui.menu_button("Import…", |ui| {
                 for (label, kind, color_space) in [
                     ("Model (GLTF / GLB)…", LibraryKind::Model, TextureColorSpace::Srgb),
@@ -385,17 +586,71 @@ fn draw_toolbar(
         if ui.add_enabled(!state.busy, egui::Button::new("Refresh")).clicked() {
             commands.push(LibraryCommand::Refresh);
         }
+        if ui.add_enabled(!state.busy, egui::Button::new("Asset trash")).clicked() {
+            commands.push(LibraryCommand::ShowTrash);
+        }
+        if state.collection.is_some() && ui.add_enabled(can_mutate && !state.has_pending_changes(), egui::Button::new("Rename collection...")).clicked() {
+            let old = state.collection.clone().expect("selected collection");
+            state.collection_rename = Some((old.clone(), old));
+        }
         let save = ui.add_enabled(
-            can_mutate && selected_material.is_some(),
+            can_mutate && !state.has_pending_changes() && selected_material.is_some(),
             egui::Button::new("Save selected material"),
         );
-        if save.on_hover_text("Select a scene material in the Content Browser, then save it and its textures in this library.").clicked()
+        if save.on_hover_text("Select a scene material or a mesh to save its material and texture dependencies as a reusable project asset.").clicked()
             && let Some(material) = selected_material
         {
             commands.push(LibraryCommand::SaveMaterial { material: material.to_owned() });
         }
         if state.busy {
             ui.spinner();
+        }
+    });
+}
+
+fn draw_collection_rename(ui: &mut egui::Ui, state: &mut LibraryUiState, can_mutate: bool, commands: &mut Vec<LibraryCommand>) {
+    let pending_metadata = state.has_pending_changes();
+    let Some((old, new)) = &mut state.collection_rename else { return; };
+    let mut close = false;
+    ui.group(|ui| {
+        ui.strong("Rename collection");
+        ui.add(egui::Label::new(format!("Current: {old}")).truncate()).on_hover_text(old.as_str());
+        ui.add(egui::TextEdit::singleline(new).desired_width(f32::INFINITY));
+        ui.weak("Renames this collection and its subcollections. Files stay in place.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(can_mutate && !pending_metadata && !new.trim().is_empty() && old != new, egui::Button::new("Rename")).clicked() {
+                commands.push(LibraryCommand::RenameCollection { old: old.clone(), new: new.trim().into() });
+                close = true;
+            }
+            if ui.button("Cancel").clicked() { close = true; }
+        });
+    });
+    if close { state.collection_rename = None; }
+}
+
+fn draw_trash(ui: &mut egui::Ui, state: &mut LibraryUiState, can_mutate: bool, commands: &mut Vec<LibraryCommand>) {
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("Asset trash");
+        if ui.button("Back to assets").clicked() { state.trash_open = false; }
+    });
+    ui.weak("Restore a removed library entry with its original ID and metadata. Payload files stay available for Undo and recovery.");
+    if state.trash.is_empty() && !state.busy { ui.label("Asset trash is empty."); }
+    egui::ScrollArea::vertical().id_salt("project_asset_trash").show(ui, |ui| {
+        for record in state.trash.iter() {
+            ui.group(|ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&record.entry.metadata.name).strong()).truncate())
+                    .on_hover_text(&record.entry.metadata.name);
+                ui.add(egui::Label::new(format!("{} · {}", record.entry.kind.label(), record.entry.id)).truncate())
+                    .on_hover_text(&record.entry.id);
+                if let Some(root) = &state.root {
+                    let path = root.join("assets/library/entries").join(&record.entry.id);
+                    ui.add(egui::Label::new(path.display().to_string()).truncate()).on_hover_text(path.display().to_string());
+                }
+                if ui.add_enabled(can_mutate && !state.has_pending_changes(), egui::Button::new("Restore asset")).clicked() {
+                    commands.push(LibraryCommand::Restore { trash_id: record.trash_id.clone() });
+                }
+            });
         }
     });
 }
@@ -416,6 +671,10 @@ fn draw_filters(ui: &mut egui::Ui, state: &mut LibraryUiState) {
             );
         });
     });
+    draw_category_filters(ui, state);
+}
+
+fn draw_category_filters(ui: &mut egui::Ui, state: &mut LibraryUiState) {
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("project_library_kind")
             .selected_text(state.kind.map_or("All types", kind_label))
@@ -541,8 +800,7 @@ fn draw_list(ui: &mut egui::Ui, state: &mut LibraryUiState, catalog: &LibraryCat
             }
         });
     if let Some(selected) = selected {
-        state.selected = Some(selected);
-        state.refresh_draft(catalog);
+        state.select_entry(&selected);
     }
 }
 
@@ -632,7 +890,7 @@ fn draw_details(
                     "Add to scene assets"
                 }
             };
-            let response = ui.add_enabled(can_mutate, egui::Button::new(use_label));
+            let response = ui.add_enabled(can_mutate && !state.has_pending_changes(), egui::Button::new(use_label));
             #[cfg(test)]
             {
                 state.use_rect = Some(response.rect);
@@ -642,6 +900,12 @@ fn draw_details(
                     id: entry.id.clone(),
                     revision: entry.revision.clone(),
                 });
+            }
+            if entry.kind == LibraryKind::Material
+                && ui.add_enabled(can_mutate && !state.has_pending_changes() && state.apply_target.is_some(),
+                    egui::Button::new("Apply to selected mesh")).on_disabled_hover_text("Select a mesh in the scene hierarchy first.").clicked()
+                && let Some(node) = &state.apply_target {
+                commands.push(LibraryCommand::ApplyToSelected { id: entry.id.clone(), revision: entry.revision.clone(), node: node.clone() });
             }
             match entry.kind {
                 LibraryKind::Model | LibraryKind::Gaussian => {
@@ -656,6 +920,62 @@ fn draw_details(
                 LibraryKind::Environment => {
                     ui.weak("Then choose it in the scene's environment settings.");
                 }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(!state.busy, egui::Button::new("Source references")).clicked() {
+                    commands.push(LibraryCommand::References { id: entry.id.clone(), revision: entry.revision.clone() });
+                }
+                if ui.add_enabled(can_mutate && !state.has_pending_changes() && entry.kind != LibraryKind::Material,
+                    egui::Button::new("Reimport new version...")).on_hover_text("Keep this asset ID and metadata. Existing references block reimport; earlier payloads stay available.").clicked() {
+                    commands.push(LibraryCommand::Reimport { id: entry.id.clone(), revision: entry.revision.clone() });
+                }
+                let response = ui.add_enabled(can_mutate && !state.has_pending_changes(), egui::Button::new("Move to asset trash..."));
+                #[cfg(test)]
+                { state.trash_review_rect = Some(response.rect); }
+                if response.clicked() {
+                    commands.push(LibraryCommand::ReviewTrash { id: entry.id.clone(), revision: entry.revision.clone() });
+                }
+            });
+            if let Some(references) = &state.references
+                && references.id == entry.id && references.revision == entry.revision {
+                let report = &references.report;
+                ui.collapsing(format!("Source dependencies: {}, unchecked: {}", report.usages.len(), report.unknowns.len()), |ui| {
+                    ui.weak("Checks file dependencies. Independently copied scene data may no longer reference this source.");
+                    if report.is_clear() { ui.weak("No source dependencies found in the current document or checked project scenes."); }
+                    for usage in &report.usages {
+                        ui.add(egui::Label::new(&usage.location).truncate()).on_hover_text(&usage.location);
+                        ui.add(egui::Label::new(format!("Assets: {}", usage.assets.join(", "))).truncate()).on_hover_text(usage.assets.join(", "));
+                        ui.add(egui::Label::new(usage.source.display().to_string()).truncate()).on_hover_text(usage.source.display().to_string());
+                    }
+                    for unknown in &report.unknowns {
+                        if let Some(scene) = &unknown.scene {
+                            ui.add(egui::Label::new(scene.display().to_string()).truncate()).on_hover_text(scene.display().to_string());
+                        }
+                        ui.colored_label(egui::Color32::YELLOW, &unknown.detail);
+                    }
+                });
+                if !report.is_clear() { ui.weak("Trash and reimport are blocked while references exist or checks are incomplete."); }
+            }
+            if state.trash_confirmation.as_ref().is_some_and(|(id, revision)| id == &entry.id && revision == &entry.revision) {
+                ui.group(|ui| {
+                    ui.strong("Move this asset to trash?");
+                    ui.weak("This removes its active library entry. Restore it from Asset trash. Files remain at:");
+                    if let Some(root) = &state.root {
+                        let path = root.join("assets/library/entries").join(&entry.id);
+                        ui.add(egui::Label::new(path.display().to_string()).truncate()).on_hover_text(path.display().to_string());
+                    }
+                    ui.weak("References are checked again before the change.");
+                    ui.horizontal_wrapped(|ui| {
+                        let response = ui.add_enabled(can_mutate && !state.has_pending_changes(), egui::Button::new("Confirm move to trash"));
+                        #[cfg(test)]
+                        { state.trash_confirm_rect = Some(response.rect); }
+                        if response.clicked() {
+                            commands.push(LibraryCommand::Trash { id: entry.id.clone(), revision: entry.revision.clone() });
+                            state.trash_confirmation = None;
+                        }
+                        if ui.button("Cancel").clicked() { state.trash_confirmation = None; }
+                    });
+                });
             }
             ui.separator();
             let Some(draft) = state.draft.as_mut() else {
@@ -1055,5 +1375,52 @@ mod tests {
         harness.settle(true);
         assert!(harness.state.use_rect.is_none());
         assert!(harness.state.save_rect.is_none());
+    }
+
+    #[test]
+    fn metadata_draft_blocks_selection_and_use_but_is_kept_for_apply() {
+        let mut harness = Harness::new(state(catalog([
+            entry("chair", LibraryKind::Model, "Chair"),
+            entry("wood", LibraryKind::Texture, "Wood"),
+        ])), 1440.0);
+        harness.settle(true);
+        harness.state.draft.as_mut().unwrap().name = "Unapplied title".into();
+        assert!(!harness.state.select_entry("wood"));
+        assert_eq!(harness.state.selected.as_deref(), Some("chair"));
+        assert_eq!(harness.state.draft.as_ref().unwrap().name, "Unapplied title");
+        let mut app_state = crate::ui::UiState::default();
+        app_state.asset_library = harness.state.clone();
+        assert!(app_state.pending_panels().contains(&"Asset metadata"));
+        harness.settle(true);
+        let button = harness.state.use_rect.unwrap();
+        assert!(harness.click(true, button.center()).is_empty());
+        assert!(harness.state.has_pending_changes());
+        // Refresh and Apply acknowledgment keep the draft until the committed
+        // catalog contains exactly the metadata the user submitted.
+        let draft = harness.state.draft.as_ref().unwrap().clone();
+        let mut acknowledged = (**harness.state.catalog.as_ref().unwrap()).clone();
+        acknowledged.revision += 1;
+        acknowledged.entries.get_mut("chair").unwrap().metadata = draft.metadata();
+        harness.state.refresh_cache(&Arc::new(acknowledged));
+        assert!(!harness.state.has_pending_changes());
+    }
+
+    #[test]
+    fn asset_trash_requires_reference_review_then_explicit_confirmation() {
+        let mut harness = Harness::new(state(catalog([entry("chair", LibraryKind::Model, "Chair")])), 1440.0);
+        harness.settle(true);
+        assert!(harness.state.trash_confirm_rect.is_none());
+        let review = harness.state.trash_review_rect.unwrap();
+        assert!(matches!(harness.click(true, review.center()).as_slice(),
+            [LibraryCommand::ReviewTrash { id, revision }] if id == "chair" && revision == "revision-chair"));
+        assert!(harness.state.trash_confirmation.is_none());
+        // Simulate the checked, clear report delivered by the background worker.
+        harness.state.references = Some(AssetReferenceView { id: "chair".into(), revision: "revision-chair".into(), report: Arc::default() });
+        harness.state.trash_confirmation = Some(("chair".into(), "revision-chair".into()));
+        harness.settle(true);
+        let confirm = harness.state.trash_confirm_rect.unwrap();
+        assert!(matches!(harness.click(true, confirm.center()).as_slice(),
+            [LibraryCommand::Trash { id, revision }] if id == "chair" && revision == "revision-chair"));
+        assert!(harness.state.trash_confirmation.is_none());
     }
 }

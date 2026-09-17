@@ -14,6 +14,13 @@ use std::path::PathBuf;
 
 impl EditorApp {
     pub(super) fn request(&mut self, intent: Intent) {
+        if let Intent::NewProject(template) = intent {
+            self.project_manager_action(crate::project::manager::ManagerCommand::New(
+                template.map_or(crate::project::manager::ProjectTemplate::Basic3D,
+                    crate::project::manager::ProjectTemplate::Showcase),
+            ));
+            return;
+        }
         if self.agent_reviewing() {
             if matches!(intent, Intent::Exit) {
                 self.agent_action(crate::agent::panel::AgentCommand::Discard);
@@ -60,42 +67,19 @@ impl EditorApp {
         }
         match intent {
             Intent::NewProject(template) => {
+                self.project_manager_action(crate::project::manager::ManagerCommand::New(
+                    template.map_or(crate::project::manager::ProjectTemplate::Basic3D,
+                        crate::project::manager::ProjectTemplate::Showcase),
+                ));
+            }
+            Intent::CreateProject(request) => {
                 let flush = self.flush_preferences();
-                let root = self.ui_state.project.root.clone();
                 let renderer = myth_project::ProjectRendererSettings {
                     anisotropy_clamp: self.ui_state.renderer.anisotropy_clamp,
                 };
                 self.spawn(async move {
-                    let Some(folder) = rfd::AsyncFileDialog::new()
-                        .set_title(template.map_or_else(
-                            || "Create Myth project — choose or create an empty folder".into(),
-                            |template| {
-                                format!(
-                                    "Create {} demo project — choose or create an empty folder",
-                                    template.label()
-                                )
-                            },
-                        ))
-                        .set_directory(root)
-                        .pick_folder()
-                        .await
-                    else {
-                        return Ok(TaskResult::Cancelled);
-                    };
                     flush.await?;
-                    let path = folder.path().to_path_buf();
-                    let install = if let Some(template) = template {
-                        Box::pin(project_workspace::create_showcase_project(
-                            path,
-                            crate::demo_support::scenes::bundled_asset_root(),
-                            template,
-                            renderer,
-                        ))
-                        .await?
-                    } else {
-                        let name = project_display_name(&path);
-                        project_workspace::create_project(path, name, renderer).await?
-                    };
+                    let install = Box::pin(project_workspace::create_from_request(request, renderer)).await?;
                     Ok(TaskResult::Workspace {
                         install: Box::new(install),
                         saved: false,
@@ -662,13 +646,6 @@ pub(super) fn is_project_path(path: &std::path::Path) -> bool {
                 .to_ascii_lowercase()
                 .ends_with(".myth-project.json")
         })
-}
-
-pub(super) fn project_display_name(path: &std::path::Path) -> String {
-    path.file_name().map_or_else(
-        || "Myth project".into(),
-        |name| name.to_string_lossy().into_owned(),
-    )
 }
 
 pub(super) fn catalog_scene_for_path(

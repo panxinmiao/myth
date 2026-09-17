@@ -1,6 +1,7 @@
 //! Project-owned reusable content, separate from scene instances and local caches.
 
 pub mod panel;
+pub mod lifecycle;
 pub mod storage;
 pub mod usage;
 

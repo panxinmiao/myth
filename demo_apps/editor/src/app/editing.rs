@@ -120,6 +120,10 @@ impl EditorApp {
     }
 
     pub(super) fn action(&mut self, action: UiAction, editing: bool) {
+        if let UiAction::ProjectManager(command) = action {
+            self.project_manager_action(command);
+            return;
+        }
         if let UiAction::Previs(command) = action {
             self.previs_action(command);
             return;
@@ -261,7 +265,7 @@ impl EditorApp {
             UiAction::Workbench(_) | UiAction::EditPose { .. } => {
                 unreachable!("handled pose command")
             }
-            UiAction::Project(_) => unreachable!("handled project command"),
+            UiAction::Project(_) | UiAction::ProjectManager(_) => unreachable!("handled project command"),
             UiAction::New => self.request(if self.project.is_some() {
                 Intent::NewProjectScene
             } else {

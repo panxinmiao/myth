@@ -117,13 +117,13 @@ pub struct ResolvedEntry {
 /// identified staging directory. The caller may add facts before publication.
 pub struct StagedEntry {
     pub entry: LibraryEntry,
-    project: PathBuf,
-    root: PathBuf,
+    pub(super) project: PathBuf,
+    pub(super) root: PathBuf,
     path: PathBuf,
     id: String,
-    identity: Option<same_file::Handle>,
-    catalog_revision: u64,
-    published: bool,
+    pub(super) identity: Option<same_file::Handle>,
+    pub(super) catalog_revision: u64,
+    pub(super) published: bool,
 }
 
 impl StagedEntry {
@@ -183,7 +183,7 @@ impl StagedEntry {
         Ok(catalog)
     }
 
-    fn owns_directory(&self) -> bool {
+    pub(super) fn owns_directory(&self) -> bool {
         self.identity.as_ref().is_some_and(|identity| {
             regular_directory(&self.root).is_ok()
                 && same_file::Handle::from_path(&self.root)
@@ -484,7 +484,7 @@ fn regular_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn project_directory(path: &Path) -> Result<PathBuf> {
+pub(super) fn project_directory(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path).map_err(io_error)?;
     regular_directory(&absolute)?;
     Ok(crate::project::assets::ordinary_path(
@@ -506,7 +506,7 @@ fn source_file(path: &Path) -> Result<PathBuf> {
     ))
 }
 
-fn child_directory(parent: &Path, child: &str, create: bool) -> Result<Option<PathBuf>> {
+pub(super) fn child_directory(parent: &Path, child: &str, create: bool) -> Result<Option<PathBuf>> {
     regular_directory(parent)?;
     let path = parent.join(child);
     if create {
@@ -527,14 +527,14 @@ fn child_directory(parent: &Path, child: &str, create: bool) -> Result<Option<Pa
     }
 }
 
-fn store_directory(project: &Path, create: bool) -> Result<Option<PathBuf>> {
+pub(super) fn store_directory(project: &Path, create: bool) -> Result<Option<PathBuf>> {
     let Some(assets) = child_directory(project, "assets", create)? else {
         return Ok(None);
     };
     child_directory(&assets, "library", create)
 }
 
-fn ordinary_file_if_present(path: &Path) -> Result<bool> {
+pub(super) fn ordinary_file_if_present(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if is_link(&metadata) || !metadata.is_file() => Err(error(format!(
             "Expected a regular file: {}",
@@ -549,7 +549,7 @@ fn ordinary_file_if_present(path: &Path) -> Result<bool> {
     }
 }
 
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+pub(super) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     if !ordinary_file_if_present(path)? {
         return Err(error(format!(
             "Required file is missing: {}",
@@ -990,7 +990,7 @@ fn hash_file(path: &Path) -> Result<(u64, String)> {
     Ok((bytes, format!("{:x}", digest.finalize())))
 }
 
-fn verify_files(root: &Path, entry: &LibraryEntry) -> Result<()> {
+pub(super) fn verify_files(root: &Path, entry: &LibraryEntry) -> Result<()> {
     regular_directory(root)?;
     for resource in &entry.files {
         let path = root.join(&resource.path);
@@ -1047,7 +1047,7 @@ fn validate_metadata(metadata: &AssetMetadata) -> Result<()> {
     Ok(())
 }
 
-fn revision(entry: &LibraryEntry) -> Result<String> {
+pub(super) fn revision(entry: &LibraryEntry) -> Result<String> {
     let mut entry = entry.clone();
     entry.revision.clear();
     let bytes = serde_json::to_vec(&entry).map_err(|e| error(e.to_string()))?;
@@ -1061,7 +1061,7 @@ fn digest_valid(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-fn validate_entry(entry: &LibraryEntry) -> Result<()> {
+pub(super) fn validate_entry(entry: &LibraryEntry) -> Result<()> {
     if uuid::Uuid::parse_str(&entry.id).is_err() || entry.id.len() != 36 {
         return Err(error("Asset ID must be a canonical UUID."));
     }
@@ -1100,7 +1100,9 @@ fn validate_entry(entry: &LibraryEntry) -> Result<()> {
                 | "myth-image"
         ),
         LibraryKind::Environment => matches!(extension.as_str(), "hdr" | "exr" | "myth-image"),
-        LibraryKind::Material => entry.source == MATERIAL_FILE,
+        LibraryKind::Material => Path::new(&entry.source)
+            .file_name()
+            .is_some_and(|name| name == MATERIAL_FILE),
     };
     if !supported {
         return Err(error("Asset entry point does not match its declared type."));
@@ -1167,7 +1169,7 @@ fn validate_catalog(catalog: &LibraryCatalog) -> Result<()> {
     Ok(())
 }
 
-fn selected_entry<'a>(
+pub(super) fn selected_entry<'a>(
     catalog: &'a LibraryCatalog,
     id: &str,
     expected_revision: &str,
@@ -1184,7 +1186,7 @@ fn selected_entry<'a>(
     Ok(entry)
 }
 
-fn catalog_bytes(catalog: &LibraryCatalog) -> Result<Vec<u8>> {
+pub(super) fn catalog_bytes(catalog: &LibraryCatalog) -> Result<Vec<u8>> {
     validate_catalog(catalog)?;
     let bytes = serde_json::to_vec_pretty(catalog).map_err(|e| error(e.to_string()))?;
     if bytes.len() as u64 > MAX_CATALOG_BYTES {
@@ -1193,12 +1195,12 @@ fn catalog_bytes(catalog: &LibraryCatalog) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-struct CatalogLock {
+pub(super) struct CatalogLock {
     _file: same_file::Handle,
 }
 
 impl CatalogLock {
-    fn acquire(store: &Path) -> Result<Self> {
+    pub(super) fn acquire(store: &Path) -> Result<Self> {
         regular_directory(store)?;
         let path = store.join(".catalog.lock");
         ordinary_file_if_present(&path)?;
@@ -1224,7 +1226,7 @@ impl CatalogLock {
     }
 }
 
-fn atomic_catalog_write(store: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn atomic_catalog_write(store: &Path, bytes: &[u8]) -> Result<()> {
     regular_directory(store)?;
     let destination = store.join("index.json");
     ordinary_file_if_present(&destination)?;

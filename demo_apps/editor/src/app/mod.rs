@@ -3,6 +3,7 @@
 mod agent;
 mod agent_connections;
 mod asset_library;
+mod asset_preview;
 mod background;
 mod camera_monitor;
 mod editing;
@@ -44,6 +45,7 @@ use tokio::task::JoinHandle;
 #[derive(Clone)]
 enum Intent {
     NewProject(Option<crate::demo_support::scenes::ShowcaseProject>),
+    CreateProject(crate::project::manager::CreateProjectRequest),
     OpenProject(Option<PathBuf>),
     CloseProject,
     ProjectScene(SceneId),
@@ -62,15 +64,26 @@ impl Intent {
     fn leaves_project(&self) -> bool {
         matches!(
             self,
-            Self::NewProject(_) | Self::OpenProject(_) | Self::CloseProject | Self::Exit
+            Self::CreateProject(_) | Self::OpenProject(_) | Self::CloseProject | Self::Exit
         )
     }
     fn replaces_scene(&self) -> bool {
-        !matches!(self, Self::CloseProject)
+        !matches!(self, Self::CloseProject | Self::NewProject(_))
     }
 }
 
 enum TaskResult {
+    LibraryReferences {
+        root: PathBuf,
+        id: String,
+        revision: String,
+        report: crate::assets::library::lifecycle::ReferenceReport,
+        confirm_trash: bool,
+    },
+    LibraryTrash {
+        root: PathBuf,
+        records: Vec<crate::assets::library::lifecycle::TrashRecord>,
+    },
     Library {
         root: PathBuf,
         catalog: Box<crate::assets::library::LibraryCatalog>,
@@ -90,6 +103,7 @@ enum TaskResult {
         removed: Option<SceneId>,
     },
     ProjectClosed,
+    ProjectParent(PathBuf),
     Cancelled,
     Exit(Option<String>),
     Notice(String),
@@ -191,6 +205,7 @@ pub struct EditorApp {
     viewport: Viewport,
     camera_monitor: camera_monitor::CameraMonitorWorkspace,
     asset_library: asset_library::LibraryWorkspace,
+    asset_preview: asset_preview::AssetPreviewWorkspace,
     task: Option<JoinHandle<IoResult<TaskResult>>>,
     project_task: Option<JoinHandle<IoResult<ProjectScan>>>,
     project_needs_refresh: bool,

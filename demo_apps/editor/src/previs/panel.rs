@@ -313,7 +313,7 @@ fn draw_shot_list(
                 .retain(|shot| Some(&shot.id) != state.selected_shot.as_ref());
             commands.extend(state.command(document, &next, "Delete Shot"));
         }
-        if ui.button("Greybox library").clicked() {
+        if ui.button("Browse built-in assets").clicked() {
             state.library.open = true;
         }
     });

@@ -218,7 +218,15 @@ fn validate_bundle_uris(document: &SceneDocument, entry: &LibraryEntry) -> Resul
                 || path
                     .components()
                     .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
-                || !entry.files.iter().any(|file| file.path == uri)
+                || !entry.files.iter().any(|file| {
+                    Path::new(&entry.source)
+                        .parent()
+                        .unwrap_or_else(|| Path::new(""))
+                        .join(path)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        == file.path
+                })
             {
                 return Err(invalid(
                     "material dependency is outside the registered asset bundle",

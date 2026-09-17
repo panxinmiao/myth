@@ -82,6 +82,7 @@ impl AppHandler for EditorApp {
             viewport: Viewport::default(),
             camera_monitor: super::camera_monitor::CameraMonitorWorkspace::default(),
             asset_library: super::asset_library::LibraryWorkspace::default(),
+            asset_preview: super::asset_preview::AssetPreviewWorkspace::default(),
             task: None,
             project_task: None,
             project_needs_refresh: true,
@@ -104,6 +105,9 @@ impl AppHandler for EditorApp {
             exit: false,
         };
         app.ui_state.project.root = app.session.asset_base.clone();
+        app.ui_state.project_manager.open = true;
+        app.ui_state.asset_workspace.favorites = config.config.asset_favorites.clone();
+        app.ui_state.project_manager.recent = workspace.config.recent_projects.clone();
         app.ui_state.project.auto_recovery = config.config.auto_recovery;
         app.ui_state.project.recovery_keep = config.config.recovery_keep;
         app.ui_state.editor_camera = config.config.editor_camera.clone();
@@ -531,6 +535,12 @@ impl AppHandler for EditorApp {
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
         use myth::renderer::graph::core::{GraphBlackboard, HookStage};
+        self.asset_preview.render(
+            &engine.renderer,
+            self.project.as_ref().map(|project| project.root()),
+            &mut self.ui_state.asset_workspace,
+            &mut self.ui_pass,
+        );
         let Some(camera) = self.viewport.prepare_render_camera(&engine.renderer) else {
             return;
         };

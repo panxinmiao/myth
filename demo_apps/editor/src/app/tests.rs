@@ -21,8 +21,24 @@ use super::lifecycle::{shortcuts};
 use myth::scene_io::{NodeDocument, SceneDocument};
 
 #[test]
+fn project_wizard_is_harmless_but_confirmed_creation_protects_scene_and_project() {
+    use crate::project::manager::{CreateProjectDraft, ProjectTemplate};
+    use super::Intent;
+
+    let wizard = Intent::NewProject(None);
+    assert!(!wizard.leaves_project());
+    assert!(!wizard.replaces_scene());
+    let request = CreateProjectDraft::new(&std::env::temp_dir(), ProjectTemplate::Empty).request();
+    let intent = Intent::CreateProject(request.clone());
+    assert!(intent.leaves_project());
+    assert!(intent.replaces_scene());
+    let pending_after_save = intent.clone();
+    assert!(matches!(pending_after_save, Intent::CreateProject(value) if value == request));
+}
+
+#[test]
 fn opening_a_directory_routes_through_project_unsaved_protection() {
-    use super::files::{is_project_path, open_intent, project_display_name};
+    use super::files::{is_project_path, open_intent};
     use super::Intent;
 
     let root = std::env::temp_dir().join(format!("myth-editor-open-project-{}", uuid::Uuid::new_v4()));
@@ -30,7 +46,6 @@ fn opening_a_directory_routes_through_project_unsaved_protection() {
     let project = root.join("项目.glb");
     std::fs::create_dir_all(&project).unwrap();
     assert!(is_project_path(&project));
-    assert_eq!(project_display_name(&project), "项目.glb");
     let intent = open_intent(project.clone());
     assert!(matches!(&intent, Intent::OpenProject(Some(path)) if path == &project));
     assert!(intent.leaves_project());
