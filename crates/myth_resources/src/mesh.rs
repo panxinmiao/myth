@@ -160,6 +160,17 @@ fn collect_current_morph_targets(
     memberships_match
 }
 
+/// Morph version metadata and the optional legacy immediate-render history.
+/// Rigid meshes never allocate this state. Current weights remain directly
+/// accessible on Mesh, while render-view history remains external.
+#[derive(Debug, Clone, Default)]
+struct MorphState {
+    previous_influences: Vec<f32>,
+    revision: u64,
+    generation: u64,
+    update_frames: u8,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct Mesh {
@@ -179,24 +190,18 @@ pub struct Mesh {
     // Render Order
     pub render_order: i32,
 
-    /// Morph Target original influences (use setter methods to modify)
+    /// Current authored weights stay inline so packing can borrow their slice
+    /// without resolving the optional metadata and legacy history state.
     morph_target_influences: Vec<f32>,
 
-    /// Optional legacy immediate-render history. The regular renderer keeps
-    /// previous weights per view and never materializes this vector.
-    prev_morph_target_influences: Vec<f32>,
-
-    /// Author-data revision and target-set generation; neither is a render frame.
-    morph_revision: u64,
-    morph_generation: u64,
+    /// Present only after explicit Morph initialization, including an empty
+    /// target set whose generation and vertex count still need to be retained.
+    morph: Option<Box<MorphState>>,
 
     /// Legacy immediate-render uniform, allocated only when explicitly used.
     /// Normal rendering packs a separate uniform owned by its render view.
     #[doc(hidden)]
     pub morph_uniforms: LazyMorphUniformBuffer,
-
-    // pub(crate) morph_dirty: bool,
-    pub(crate) morph_update_frames: u8,
 }
 
 impl Mesh {
@@ -220,12 +225,8 @@ impl Mesh {
             receive_shadows: true,
             render_order: 0,
             morph_target_influences: Vec::new(),
-            prev_morph_target_influences: Vec::new(),
-            morph_revision: 0,
-            morph_generation: 0,
+            morph: None,
             morph_uniforms: LazyMorphUniformBuffer::default(),
-            // morph_dirty: false,
-            morph_update_frames: 0,
         }
     }
 
@@ -239,14 +240,14 @@ impl Mesh {
     #[doc(hidden)]
     #[must_use]
     pub fn morph_revision(&self) -> u64 {
-        self.morph_revision
+        self.morph.as_ref().map_or(0, |morph| morph.revision)
     }
 
     /// Changes when the target set is replaced, invalidating every view's history.
     #[doc(hidden)]
     #[must_use]
     pub fn morph_generation(&self) -> u64 {
-        self.morph_generation
+        self.morph.as_ref().map_or(0, |morph| morph.generation)
     }
 
     pub fn morph_uniforms(&self) -> BufferReadGuard<'_, MorphUniforms> {
@@ -260,47 +261,56 @@ impl Mesh {
     /// initialize morph target influences
     /// should be called after loading geometry
     pub fn init_morph_targets(&mut self, target_count: u32, vertex_count: u32) {
+        let morph = self.morph.get_or_insert_with(Box::default);
         self.morph_target_influences = vec![0.0; target_count as usize];
         // Legacy immediate-render history is materialized only by its explicit
         // compatibility API. Normal rendering owns this storage per view.
-        self.prev_morph_target_influences.clear();
-        self.morph_revision = self.morph_revision.wrapping_add(1);
-        self.morph_generation = self.morph_generation.wrapping_add(1);
+        morph.previous_influences.clear();
+        morph.revision = morph.revision.wrapping_add(1);
+        morph.generation = morph.generation.wrapping_add(1);
+        morph.update_frames = 0;
 
         // Re-initialization is a temporal reset: no packed state from a
         // previous geometry is allowed to survive into the new target set.
         self.morph_uniforms.reset(vertex_count);
-        self.morph_update_frames = 0;
     }
 
     /// Calls this at the end of each frame to latch current morph target influences into the "previous" cache.
     pub fn latch_previous_morph_weights(&mut self) {
-        self.prev_morph_target_influences
-            .clone_from(&self.morph_target_influences);
+        if let Some(morph) = self.morph.as_mut() {
+            morph
+                .previous_influences
+                .clone_from(&self.morph_target_influences);
+        }
     }
 
     /// set influence for a single morph target
     pub fn set_morph_target_influence(&mut self, index: usize, weight: f32) {
+        let Some(morph) = self.morph.as_mut() else {
+            return;
+        };
         if index < self.morph_target_influences.len()
             && self.morph_target_influences[index].to_bits() != weight.to_bits()
         {
             self.morph_target_influences[index] = weight;
-            self.morph_revision = self.morph_revision.wrapping_add(1);
-            self.morph_update_frames = 2;
+            morph.revision = morph.revision.wrapping_add(1);
+            morph.update_frames = 2;
         }
     }
 
     /// batch set morph target influences
     pub fn set_morph_target_influences(&mut self, weights: &[f32]) {
+        let Some(morph) = self.morph.as_mut() else {
+            return;
+        };
         let len = weights.len().min(self.morph_target_influences.len());
         if self.morph_target_influences[..len] != weights[..len] {
             self.morph_target_influences[..len].copy_from_slice(&weights[..len]);
-            self.morph_revision = self.morph_revision.wrapping_add(1);
-            // self.morph_dirty = true;
+            morph.revision = morph.revision.wrapping_add(1);
             // Once changed, we must update the GPU buffer for 2 consecutive frames!
             // Frame 1: Push the new current weights to GPU.
             // Frame 2: Push the latched prev_weights to GPU (to zero out velocity).
-            self.morph_update_frames = 2;
+            morph.update_frames = 2;
         }
     }
 
@@ -311,11 +321,14 @@ impl Mesh {
     /// engine's regular renderer uses [`Self::pack_morph_uniforms`] with its own
     /// view history instead; using this API additionally allocates a legacy cache.
     pub fn prepare_morph_uniforms(&self) {
-        if self.morph_target_influences.is_empty() || self.morph_update_frames == 0 {
+        let Some(morph) = self.morph.as_ref() else {
+            return;
+        };
+        if self.morph_target_influences.is_empty() || morph.update_frames == 0 {
             return;
         }
         let mut packed = self.morph_uniforms.write();
-        self.pack_morph_uniforms(&self.prev_morph_target_influences, &mut packed);
+        self.pack_morph_uniforms(&morph.previous_influences, &mut packed);
     }
 
     /// Packs current author weights against an explicitly owned previous pose.
@@ -329,7 +342,7 @@ impl Mesh {
         let mut active_targets = ActiveMorphTargets::new();
 
         let active_memberships_match = collect_current_morph_targets(
-            &self.morph_target_influences,
+            self.morph_target_influences(),
             previous_weights,
             &mut active_targets,
         );
@@ -388,11 +401,16 @@ impl Mesh {
 
     /// Commits one successfully submitted morph-history step.
     pub fn commit_morph_history(&mut self) {
-        if self.morph_target_influences.is_empty() || self.morph_update_frames == 0 {
+        let Some(morph) = self.morph.as_mut() else {
+            return;
+        };
+        if self.morph_target_influences.is_empty() || morph.update_frames == 0 {
             return;
         }
-        self.morph_update_frames -= 1;
-        self.latch_previous_morph_weights();
+        morph.update_frames -= 1;
+        morph
+            .previous_influences
+            .clone_from(&self.morph_target_influences);
     }
 
     /// Packs and immediately commits morph history.
@@ -414,10 +432,14 @@ mod tests {
 
     use super::*;
 
-    fn morph_mesh(target_count: u32) -> Mesh {
+    fn rigid_mesh() -> Mesh {
         let geometry = GeometryHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001));
         let material = MaterialHandle::from(KeyData::from_ffi(0x0000_0001_0000_0002));
-        let mut mesh = Mesh::new(geometry, material);
+        Mesh::new(geometry, material)
+    }
+
+    fn morph_mesh(target_count: u32) -> Mesh {
+        let mut mesh = rigid_mesh();
         mesh.init_morph_targets(target_count, 17);
         mesh
     }
@@ -709,6 +731,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rigid_mesh_does_not_embed_or_initialize_the_morph_uniform() {
+        let mut mesh = rigid_mesh();
+
+        mesh.set_morph_target_influence(0, 1.0);
+        mesh.set_morph_target_influences(&[1.0]);
+        mesh.latch_previous_morph_weights();
+        mesh.prepare_morph_uniforms();
+        mesh.commit_morph_history();
+        let mut packed = MorphUniforms::default();
+        mesh.pack_morph_uniforms(&[], &mut packed);
+
+        assert!(mesh.morph.is_none());
+        assert_eq!(mesh.morph_revision(), 0);
+        assert_eq!(mesh.morph_generation(), 0);
+        assert!(mesh.morph_target_influences().is_empty());
+        assert!(!mesh.morph_uniforms.is_initialized());
+        assert_eq!(packed.count, 0);
+        assert_eq!(packed.prev_count, 0);
+    }
 
     #[test]
     fn initialized_morph_mesh_does_not_allocate_legacy_render_history() {
@@ -718,6 +760,90 @@ mod tests {
         mesh.pack_morph_uniforms(mesh.morph_target_influences(), &mut packed);
         assert_eq!(packed.vertex_count, 17);
         assert!(!mesh.morph_uniforms.is_initialized());
+    }
+
+    #[test]
+    fn empty_morph_reinitialization_preserves_reset_identity_without_legacy_materialization() {
+        let mut mesh = rigid_mesh();
+        mesh.init_morph_targets(0, 19);
+        assert_eq!((mesh.morph_revision(), mesh.morph_generation()), (1, 1));
+        mesh.set_morph_target_influence(0, 1.0);
+        mesh.set_morph_target_influences(&[1.0]);
+        assert_eq!(mesh.morph_revision(), 1);
+
+        mesh.init_morph_targets(2, 23);
+        assert_eq!((mesh.morph_revision(), mesh.morph_generation()), (2, 2));
+        mesh.set_morph_target_influence(1, 0.75);
+        let changed_revision = mesh.morph_revision();
+        mesh.set_morph_target_influence(1, 0.75);
+        mesh.set_morph_target_influence(2, 1.0);
+        mesh.set_morph_target_influences(&[0.0, 0.75]);
+        assert_eq!(mesh.morph_revision(), changed_revision);
+        mesh.commit_morph_history();
+        assert_eq!(
+            mesh.morph.as_ref().unwrap().previous_influences,
+            [0.0, 0.75]
+        );
+
+        mesh.init_morph_targets(0, 29);
+        assert_eq!(mesh.morph_revision(), changed_revision.wrapping_add(1));
+        assert_eq!(mesh.morph_generation(), 3);
+        assert!(mesh.morph.as_ref().unwrap().previous_influences.is_empty());
+        assert_eq!(mesh.morph.as_ref().unwrap().update_frames, 0);
+        let mut packed = MorphUniforms::default();
+        mesh.pack_morph_uniforms(&[], &mut packed);
+        assert_eq!(packed.vertex_count, 29);
+        assert_eq!(packed.count, 0);
+        assert_eq!(packed.prev_count, 0);
+        assert!(!mesh.morph_uniforms.is_initialized());
+
+        mesh.init_morph_targets(1, 31);
+        assert_eq!(mesh.morph_generation(), 4);
+        assert_eq!(mesh.morph_target_influences(), [0.0]);
+        assert!(!mesh.morph_uniforms.is_initialized());
+    }
+
+    #[test]
+    fn morph_state_clone_is_independent_and_keeps_legacy_uniform_lazy() {
+        let mut source = morph_mesh(2);
+        source.set_morph_target_influences(&[0.25, 0.75]);
+        source.commit_morph_history();
+        let mut cloned = source.clone();
+        assert_eq!(cloned.morph_revision(), source.morph_revision());
+        assert_eq!(cloned.morph_generation(), source.morph_generation());
+        assert!(!cloned.morph_uniforms.is_initialized());
+        cloned.set_morph_target_influence(1, 0.5);
+        cloned.commit_morph_history();
+        assert_eq!(source.morph_target_influences(), [0.25, 0.75]);
+        assert_eq!(
+            source.morph.as_ref().unwrap().previous_influences,
+            [0.25, 0.75]
+        );
+        assert_eq!(
+            cloned.morph.as_ref().unwrap().previous_influences,
+            [0.25, 0.5]
+        );
+        assert_eq!(
+            source.morph_revision().wrapping_add(1),
+            cloned.morph_revision()
+        );
+        assert!(!source.morph_uniforms.is_initialized());
+        assert!(!cloned.morph_uniforms.is_initialized());
+    }
+
+    #[test]
+    fn legacy_buffer_materialized_before_morph_initialization_is_reset_in_place() {
+        let mut mesh = rigid_mesh();
+        let uniform_id = mesh.morph_uniforms.id();
+        assert!(mesh.morph.is_none());
+        mesh.morph_uniforms_mut().count = 9;
+        mesh.init_morph_targets(1, 37);
+        assert_eq!(mesh.morph_uniforms.id(), uniform_id);
+        assert_eq!(mesh.morph_uniforms().vertex_count, 37);
+        assert_eq!(mesh.morph_uniforms().count, 0);
+        mesh.set_morph_target_influence(0, 0.5);
+        mesh.prepare_morph_uniforms();
+        assert_eq!(mesh.morph_uniforms().weights[0].x, 0.5);
     }
 
     #[test]
@@ -757,7 +883,7 @@ mod tests {
         mesh.init_morph_targets(1, 23);
 
         assert_eq!(mesh.morph_target_influences(), &[0.0]);
-        assert_eq!(mesh.morph_update_frames, 0);
+        assert_eq!(mesh.morph.as_ref().unwrap().update_frames, 0);
         let uniforms = mesh.morph_uniforms();
         assert_eq!(uniforms.vertex_count, 23);
         assert_eq!(uniforms.count, 0);

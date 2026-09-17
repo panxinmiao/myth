@@ -106,6 +106,14 @@ async fn fresh_asset_servers_restore_authored_scene_and_shared_resources() {
     let second_mesh = first.scene.mesh(first.node("mesh-b").unwrap()).unwrap();
     assert_eq!(first_mesh.geometry, second_mesh.geometry);
     assert_eq!(first_mesh.material, second_mesh.material);
+    for mesh in [first_mesh, second_mesh] {
+        assert_eq!(
+            mesh.morph_generation(),
+            0,
+            "rigid loads must not initialize Morph state"
+        );
+        assert!(!mesh.morph_uniforms.is_initialized());
+    }
     let initial_material = first.assets.materials.get(first_mesh.material).unwrap();
     let initial_uuid = initial_material.uuid();
     let first_node = first.scene.node(first.node("mesh-a").unwrap()).unwrap();

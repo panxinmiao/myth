@@ -106,7 +106,9 @@ impl LoadedScene {
                 mesh.cast_shadows = data.cast_shadows;
                 mesh.receive_shadows = data.receive_shadows;
                 mesh.render_order = data.render_order;
-                if let Some(geometry) = assets.geometries.get(mesh.geometry) {
+                if let Some(geometry) = assets.geometries.get(mesh.geometry)
+                    && geometry.has_morph_targets()
+                {
                     mesh.init_morph_targets(
                         geometry.morph_target_count(),
                         geometry.morph_vertex_count(),
@@ -221,7 +223,8 @@ pub fn capture_scene(
     #[cfg(feature = "3dgs")]
     if !bindings.assets.pending_gaussians.is_empty() {
         return Err(SceneIoError::Unsupported(
-            "new Gaussian resources must be written with save_to_file before a JSON-only snapshot".into(),
+            "new Gaussian resources must be written with save_to_file before a JSON-only snapshot"
+                .into(),
         ));
     }
     if !bindings.assets.pending_geometries.is_empty()
