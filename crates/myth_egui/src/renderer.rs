@@ -288,8 +288,11 @@ impl Renderer {
             });
 
         let fragment_entry = if output_color_format.is_srgb() {
-            log::warn!(
-                "Detected an sRGB-aware framebuffer {output_color_format:?}. egui prefers gamma-space targets such as Rgba8Unorm or Bgra8Unorm"
+            // Myth normally renders into an sRGB attachment. Its hardware
+            // encoding is paired with the shader's gamma-to-linear conversion,
+            // so this is a supported output path, not a startup warning.
+            log::debug!(
+                "Rendering egui to {output_color_format:?} with shader gamma-to-linear conversion"
             );
             "fs_main_linear_framebuffer"
         } else {

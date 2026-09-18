@@ -1,5 +1,6 @@
 //! User-local model connection preferences. This file contains addresses, model
-//! names, run budgets and environment variable names; credentials belong to the OS store.
+//! names, run budgets, preview image permissions and environment variable names;
+//! credentials belong to the OS store.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -155,7 +156,7 @@ fn decode(bytes: &[u8]) -> Result<ConnectionPreferences, String> {
         return Err("Unsupported or missing model connection settings version. Repair or move the file before saving; it was not changed.".into());
     }
     let preferences: ConnectionPreferences = serde_json::from_value(value)
-        .map_err(|_| "Model connection settings do not match the supported format. Only endpoint, model, run budget and API key environment variable names may be stored; repair or move the file before saving.".to_owned())?;
+        .map_err(|_| "Model connection settings do not match the supported format. Only endpoint, model, run budget, preview image permission and API key environment variable names may be stored; repair or move the file before saving.".to_owned())?;
     preferences.validate()?;
     Ok(preferences)
 }
@@ -311,6 +312,76 @@ mod tests {
     }
 
     #[test]
+    fn preview_image_permission_survives_reopening_when_enabled_or_disabled() {
+        for allow_images in [false, true] {
+            let directory = Directory::new();
+            let mut original = config("https://example.com/v1", "model");
+            original.allow_images = allow_images;
+
+            save_connection(&directory.path(), &original).unwrap();
+            let reopened = load(&directory.path()).unwrap();
+            assert_eq!(reopened.selected(), Some(&original));
+            assert_eq!(reopened.selected().unwrap().allow_images, allow_images);
+        }
+    }
+
+    #[test]
+    fn preview_image_permissions_are_saved_independently_for_each_endpoint() {
+        let directory = Directory::new();
+        let remote = config("https://example.com/v1", "remote-model");
+        let mut local = config("http://127.0.0.1:11434/v1", "local-model");
+        local.allow_images = true;
+
+        save_connection(&directory.path(), &remote).unwrap();
+        save_connection(&directory.path(), &local).unwrap();
+        let reopened = load(&directory.path()).unwrap();
+        assert_eq!(reopened.selected(), Some(&local));
+        assert!(!reopened.find(&remote.base_url).unwrap().allow_images);
+        assert!(reopened.find(&local.base_url).unwrap().allow_images);
+
+        save_connection(&directory.path(), reopened.find(&remote.base_url).unwrap()).unwrap();
+        let reopened = load(&directory.path()).unwrap();
+        assert_eq!(reopened.selected(), Some(&remote));
+        assert!(reopened.find(&local.base_url).unwrap().allow_images);
+    }
+
+    #[test]
+    fn disabling_saved_preview_image_permission_survives_reopening() {
+        let directory = Directory::new();
+        let mut original = config("https://example.com/v1", "model");
+        original.allow_images = true;
+        save_connection(&directory.path(), &original).unwrap();
+
+        let mut disabled = load(&directory.path()).unwrap().selected().unwrap().clone();
+        disabled.allow_images = false;
+        save_connection(&directory.path(), &disabled).unwrap();
+        let reopened = load(&directory.path()).unwrap();
+        assert_eq!(reopened.connections.len(), 1);
+        assert!(!reopened.selected().unwrap().allow_images);
+    }
+
+    #[test]
+    fn legacy_connections_default_preview_image_permission_to_disabled_without_rewriting() {
+        let directory = Directory::new();
+        let original = config("https://example.com/v1", "legacy-model");
+        let endpoint = normalize_endpoint(&original.base_url).unwrap();
+        let mut legacy_config = serde_json::to_value(&original).unwrap();
+        legacy_config.as_object_mut().unwrap().remove("allow_images");
+        let legacy = serde_json::json!({
+            "schema_version": CONNECTION_SCHEMA_VERSION,
+            "active_endpoint": &endpoint,
+            "connections": {endpoint: legacy_config}
+        });
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        directory.write(&legacy_bytes);
+
+        let reopened = load(&directory.path()).unwrap();
+        assert!(!reopened.selected().unwrap().allow_images);
+        assert_eq!(reopened.selected(), Some(&original));
+        assert_eq!(fs::read(directory.path()).unwrap(), legacy_bytes);
+    }
+
+    #[test]
     fn legacy_connections_load_default_budgets_then_persist_per_service_limits() {
         let directory = Directory::new();
         let original = config("https://example.com/v1", "legacy-model");
@@ -443,12 +514,13 @@ mod tests {
             serde_json::from_slice(&fs::read(directory.path()).unwrap()).unwrap();
         for connection in value["connections"].as_object().unwrap().values() {
             let fields = connection.as_object().unwrap();
-            assert_eq!(fields.len(), 4);
+            assert_eq!(fields.len(), 5);
             assert!(
                 fields.contains_key("base_url")
                     && fields.contains_key("model")
                     && fields.contains_key("api_key_env")
                     && fields.contains_key("run_budget")
+                    && fields.contains_key("allow_images")
             );
         }
         preferences

@@ -5,6 +5,7 @@ use super::{AssetDrag, AssetSelection, WorkspaceState, asset_card, grid_size};
 use crate::assets::characters::{self, CharacterEntry, MotionEntry};
 
 pub(super) fn draw_characters(ui: &mut egui::Ui, state: &mut WorkspaceState) -> bool {
+    content_installation_help(ui);
     ui.weak("Drag a character into the viewport, then choose an action in Motions.");
     let items: Vec<_> = characters::catalog()
         .characters
@@ -21,6 +22,7 @@ pub(super) fn draw_characters(ui: &mut egui::Ui, state: &mut WorkspaceState) -> 
 }
 
 pub(super) fn draw_motions(ui: &mut egui::Ui, state: &mut WorkspaceState) -> bool {
+    content_installation_help(ui);
     let catalog = characters::catalog();
     let categories: std::collections::BTreeSet<_> = catalog
         .motions
@@ -88,6 +90,21 @@ pub(super) fn draw_motions(ui: &mut egui::Ui, state: &mut WorkspaceState) -> boo
         .collect();
     ui.weak(format!("{} motions", items.len()));
     draw_cards(ui, state, "builtin_motions", &items)
+}
+
+fn content_installation_help(ui: &mut egui::Ui) {
+    ui.collapsing("Character content pack installation", |ui| {
+        ui.label("The catalog is included with the editor. Preview and scene creation require the separately installed character and motion GLBs.");
+        ui.label("Copy the original content pack from your licensed installation into one of these folders:");
+        for directory in characters::content_directories() {
+            ui.add(egui::Label::new(directory.display().to_string()).wrap());
+        }
+        ui.label("Keep the original filenames:");
+        for file in &characters::catalog().files {
+            ui.label(&file.file);
+        }
+        ui.weak("After copying the files, select the asset and click Retry preview. To use another folder, set MYTH_EDITOR_CHARACTER_LIBRARY before launching the editor.");
+    });
 }
 
 fn search_matches(search: &str, fields: impl IntoIterator<Item = impl AsRef<str>>) -> bool {

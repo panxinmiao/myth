@@ -270,6 +270,7 @@ mod tests {
         let mut saved = scope.clone();
         saved.base_url = "https://saved.example/v1".into();
         saved.model = "saved-model".into();
+        saved.allow_images = true;
         assert!(!install_result(&mut ui, &scope, restored(&saved)).unwrap());
         assert_eq!(ui.config, saved);
         assert_eq!(
@@ -279,5 +280,20 @@ mod tests {
         assert!(ui.session_key.resolve_for(&scope.base_url).is_none());
         assert!(ui.models_auto_refresh_at.is_none());
         assert!(!format!("{ui:?}").contains("fake-restored-key"));
+    }
+
+    #[test]
+    fn restoring_another_connection_replaces_its_image_permission() {
+        for allowed in [true, false] {
+            let mut ui = AgentUiState::default();
+            ui.config.allow_images = !allowed;
+            let scope = ui.config.clone();
+            let mut saved = scope.clone();
+            saved.base_url = "https://saved.example/v1".into();
+            saved.allow_images = allowed;
+            assert!(!install_result(&mut ui, &scope, restored(&saved)).unwrap());
+            assert_eq!(ui.config.allow_images, allowed);
+            assert!(ui.models_auto_refresh_at.is_none());
+        }
     }
 }

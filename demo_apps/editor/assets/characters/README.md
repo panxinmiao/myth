@@ -37,9 +37,18 @@ the selected motion. This is not a general-purpose humanoid retargeting claim.
 ## Installation
 
 Place all five unmodified GLBs directly in `assets/characters` beside the
-editor executable, or set `MYTH_EDITOR_CHARACTER_LIBRARY` to their containing
+editor executable. A macOS app bundle also looks in
+`Myth.app/Contents/Resources/assets/characters` before the executable's directory.
+Alternatively, set `MYTH_EDITOR_CHARACTER_LIBRARY` to the GLBs' containing
 directory before launching. If that environment variable is set, it selects
-the content directory. Source builds also look in this directory as a fallback.
+the content directory exclusively. Source builds also look in this directory
+as a fallback. Finder-launched apps may not inherit terminal environment
+variables, so use a default directory or launch from the configured terminal.
+
+The Characters / Motions installation help lists the actual search directories.
+Missing-content errors list the same locations. After copying the original
+files from your licensed installation, click **Retry preview** in the Asset
+inspector to clear the cached failure and load again without restarting.
 
 GLBs in this source directory are Git-ignored. Do not force-add purchased
 payload to the engine repository. The loader verifies byte lengths and SHA-256

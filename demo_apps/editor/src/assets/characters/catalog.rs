@@ -182,12 +182,30 @@ fn resolve_file(file: &str) -> Result<(PathBuf, String)> {
 
 fn resolve_content(content: &ContentFile, roots: &[PathBuf]) -> Result<(PathBuf, String)> {
     let file = &content.file;
-    let path = roots.iter().map(|root| root.join(file)).find(|path| path.is_file())
-        .ok_or_else(|| invalid(format!("Character content pack is not installed ({file}). Install your licensed GLBs in assets/characters beside the editor, or set MYTH_EDITOR_CHARACTER_LIBRARY. See the character library guide.")))?;
+    let path = roots
+        .iter()
+        .map(|root| root.join(file))
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            let searched = roots
+                .iter()
+                .map(|root| root.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            invalid(format!(
+                "Character content pack is not installed: {file}. \
+                The catalog is included with the editor, but its licensed GLB files must be installed separately.\n\
+                Searched directories:\n{searched}\n\
+                Copy the original GLBs into one of these directories, or set \
+                MYTH_EDITOR_CHARACTER_LIBRARY to their folder before launching. \
+                Then click Retry preview. See docs/editor-character-library.md."
+            ))
+        })?;
     let mut source = std::fs::File::open(&path)?;
     if source.metadata()?.len() != content.bytes {
         return Err(invalid(format!(
-            "{file} does not match the catalogued content pack (size)."
+            "{} does not match the catalogued content pack (size). Restore the original licensed GLB, then click Retry preview.",
+            path.display()
         )));
     }
     let mut hash = Sha256::new();
@@ -201,7 +219,8 @@ fn resolve_content(content: &ContentFile, roots: &[PathBuf]) -> Result<(PathBuf,
     }
     if format!("{:x}", hash.finalize()) != content.sha256 {
         return Err(invalid(format!(
-            "{file} does not match the catalogued content pack (SHA-256)."
+            "{} does not match the catalogued content pack (SHA-256). Restore the original licensed GLB, then click Retry preview.",
+            path.display()
         )));
     }
     Ok((std::path::absolute(path)?, content.sha256.clone()))

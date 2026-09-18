@@ -159,8 +159,9 @@ fn agent_preferences_load_legacy_defaults_and_roundtrip_without_touching_scene_f
             "model": expected_agent.model,
             "api_key_env": expected_agent.api_key_env,
             "run_budget": expected_agent.run_budget,
+            "allow_images": expected_agent.allow_images,
         }),
-        "agent preferences store connection settings, run budgets and the environment variable name only"
+        "agent preferences store connection settings, run budgets, image permission and the environment variable name only"
     );
     assert!(stored.get("api_key").is_none());
     assert!(stored.get("secret").is_none());

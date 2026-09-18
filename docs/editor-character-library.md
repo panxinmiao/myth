@@ -17,7 +17,11 @@ assets/characters/
   UAL2_Standard_RM.glb
 ```
 
-将这个 `assets` 目录放在 `myth_editor.exe` 旁边，或在启动编辑器前将环境变量 `MYTH_EDITOR_CHARACTER_LIBRARY` 设置为直接包含这五个 GLB 的目录。环境变量设置后，以该目录为准；它不是父级 `assets` 目录。源码运行也可以使用 `demo_apps/editor/assets/characters/`。
+Windows / Linux / macOS 的独立可执行文件：将这个 `assets` 目录放在 `myth_editor.exe` 或 `myth_editor` 旁边。macOS `.app` 安装包：内容目录为 `Myth.app/Contents/Resources/assets/characters/`。源码运行也可以使用 `demo_apps/editor/assets/characters/`。
+
+也可以在启动编辑器前将环境变量 `MYTH_EDITOR_CHARACTER_LIBRARY` 设置为直接包含这五个 GLB 的目录。环境变量设置后，以该目录为准；它不是父级 `assets` 目录。macOS 从 Finder 启动的应用不一定继承终端中设置的环境变量；这种情况下可将内容放入上述默认目录，或从已设置变量的终端启动编辑器。
+
+**Characters / Motions > Character content pack installation** 会列出当前编辑器实际查找的目录与文件名。文件缺失时，Asset 检查器也会显示具体查找路径。把原始内容包复制到新电脑后，点击 **Retry preview** 即可重新加载，无需重启编辑器。
 
 使用时会校验文件大小和 SHA-256，保证动作索引、骨架和绑定姿态对应目录记录。文件缺失或版本不匹配时，预览或应用会显示错误；不能通过给其他 GLB 改名来替代。原始文件不会在预览、应用或保存时被改写。源码仓库只包含目录元数据与功能代码，购买的 GLB 在 Git 中忽略；从源码构建后仍需自行安装内容包。
 

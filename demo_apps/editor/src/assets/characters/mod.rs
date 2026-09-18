@@ -6,7 +6,7 @@ pub mod usage;
 
 pub use catalog::{
     CharacterCatalog, CharacterEntry, ContentFile, MotionEntry, ResolvedMotion, catalog, character,
-    motion, resolve_character, resolve_motion,
+    content_directories, motion, resolve_character, resolve_motion,
 };
 
 #[derive(Clone, Debug)]

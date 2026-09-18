@@ -565,7 +565,7 @@ impl EditorApp {
             self.ui_state.agent.status = error;
             return;
         }
-        self.agent.images_allowed = self.ui_state.agent.allow_images;
+        self.agent.images_allowed = self.ui_state.agent.config.allow_images;
         let input = AgentRunInput {
             system_prompt: if continuing {
                 format!(

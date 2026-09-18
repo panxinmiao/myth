@@ -562,3 +562,4 @@ fn library_and_source_links_are_not_followed() {
     #[cfg(not(target_os = "macos"))]
     eprintln!("E06_LIBRARY_ALIAS_SKIPPED reason=requires_real_macos_system_aliases");
 }
+

@@ -19,8 +19,8 @@ Assistant 还可使用 **Project Resources → Assets** 的[项目素材库](edi
 1. 在 **Service** 中选择 **OpenRouter**、**OpenAI** 或 **DeepSeek**，编辑器自动填写接口地址。其他兼容服务和本机服务使用 **Custom / local**。
 2. 将密钥粘贴到 **API key**。输入稳定约 0.6 秒或离开密码框后，编辑器自动查询模型列表；也可以点击 **Refresh models**。查询过程不阻塞场景编辑，可用 **Cancel model query** 取消。
 3. 打开 **Available models**，按名称或 ID 搜索并选择模型。选择后使用服务返回的完整 ID；编辑器不会自动替您挑选或切换模型。
-4. 点击 **Save connection**，在本机记住该服务的地址、模型、环境变量名、运行限额和密码框中的密钥。下次启动恢复最后保存的连接，切换项目不会改变它。修改模型或连接参数后，再次点击此按钮更新保存值。
-5. 输入创作要求并点击 **Send**。需要视口观察时再勾选图片权限。
+4. 点击 **Save connection**，在本机记住该服务的地址、模型、环境变量名、运行限额、预览图发送权限和密码框中的密钥。下次启动恢复最后保存的连接，切换项目不会改变它。修改模型或连接参数后，再次点击此按钮更新保存值。
+5. 需要视口观察时勾选图片权限，然后输入创作要求并点击 **Send**。点击 **Save connection** 可记住该连接的图片权限，重启或重新选择已保存连接时恢复。
 
 | 设置 | 含义 |
 | --- | --- |
@@ -33,7 +33,7 @@ Assistant 还可使用 **Project Resources → Assets** 的[项目素材库](edi
 | Forget saved key | 删除当前地址的本机密钥并清空输入；保留服务配置和环境变量。若仍配置了环境变量，后续请求可以继续使用该变量。 |
 | Advanced connection → Key environment variable | 未填写会话密钥时，从编辑器进程环境读取的变量名称，例如 `OPENROUTER_API_KEY` 或 `OPENAI_API_KEY`。这里填写变量名，不填写密钥。修改后点击 Refresh models。无需鉴权的本地服务可将两处都留空。 |
 | Advanced connection → Manual model ID | 服务未实现模型列表接口、列表缺少别名或希望手动指定模型时使用。保留已有配置的模型 ID；查询失败不会自动替换它。 |
-| Allow this conversation to send viewport images | 允许本次 Send 发起的运行调用视口截图工具；所选模型需要支持图片输入。 |
+| Allow this connection to send viewport images | 允许该连接发起的运行调用视口截图工具；所选模型需要支持图片输入。随 Save connection 按服务保存，重启后恢复；新连接及缺少该字段的旧配置默认关闭。 |
 
 原生编辑器支持系统剪贴板：文本框获得焦点后可用 **Ctrl+V** 粘贴、**Ctrl+C** 复制、**Ctrl+X** 剪切（macOS 使用 Command）。密码框支持粘贴，但不将密码复制到剪贴板。输入会话密钥后即可 Send，无需重启编辑器。
 
@@ -62,6 +62,7 @@ HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密
       "base_url": "https://openrouter.ai/api/v1",
       "model": "填写服务提供的模型ID",
       "api_key_env": "OPENROUTER_API_KEY",
+      "allow_images": false,
       "run_budget": {
         "max_rounds": 40,
         "max_tool_calls": 256,

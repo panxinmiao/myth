@@ -299,10 +299,12 @@ impl AssetPreviewWorkspace {
         let mut selected_rendered = None;
         state.preview.texture = None;
         state.preview.status = None;
+        state.preview.failed = false;
         state.preview.key.clone_from(&selected_key);
         if let Some(key) = selected_key.as_ref() {
             if let Some(error) = self.failures.get(key) {
                 state.preview.status = Some(error.clone());
+                state.preview.failed = true;
             } else if let Some(scene) = self.scenes.get_mut(key) {
                 scene.used = self.clock;
                 if let Some(motion) = &mut scene.motion {
@@ -322,6 +324,7 @@ impl AssetPreviewWorkspace {
                     }
                     Err(error) => {
                         state.preview.status = Some(error.clone());
+                        state.preview.failed = true;
                         self.record_failure(key.clone(), error);
                     }
                 }
@@ -985,6 +988,31 @@ mod tests {
         assert!(workspace.failures.is_empty());
         assert!(workspace.scenes.is_empty());
         assert!(workspace.loading.is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_preview_reloads_a_cached_content_failure_without_restart() {
+        let selection = AssetSelection::Character("test-character".into());
+        let key = selection.key();
+        let mut workspace = AssetPreviewWorkspace::default();
+        workspace.record_failure(key.clone(), "Content pack is not installed".into());
+        let engine = myth::prelude::Engine::default();
+        let mut state = WorkspaceState {
+            selected: Some(selection),
+            ..Default::default()
+        };
+        state.preview.requested = true;
+        workspace.render(&engine.renderer, None, &mut state, &mut NoTextures);
+        assert!(state.preview.failed);
+        assert!(workspace.loading.is_none());
+
+        state.preview.reset = true;
+        state.preview.requested = true;
+        workspace.render(&engine.renderer, None, &mut state, &mut NoTextures);
+        assert!(!state.preview.failed);
+        assert!(!workspace.failures.contains_key(&key));
+        assert_eq!(workspace.loading.as_ref().unwrap().key, key);
+        assert_eq!(state.preview.status.as_deref(), Some("Loading asset preview…"));
     }
 
     #[expect(clippy::float_cmp, reason = "The power-of-two aspect fixture produces exactly representable dimensions.")]

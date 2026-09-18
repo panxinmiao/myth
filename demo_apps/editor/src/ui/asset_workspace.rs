@@ -133,6 +133,7 @@ pub(super) fn inspector(
     if state.asset_workspace.preview.key != selection_key {
         state.asset_workspace.preview.texture = None;
         state.asset_workspace.preview.status = None;
+        state.asset_workspace.preview.failed = false;
         state.asset_workspace.preview.motion_time = 0.0;
         state.asset_workspace.preview.motion_duration = 0.0;
         state.asset_workspace.preview.seek = None;

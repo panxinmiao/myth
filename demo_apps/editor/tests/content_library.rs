@@ -360,10 +360,11 @@ async fn imported_model_relink_updates_library_and_survives_project_relocation()
     let (opened, _) = workflow::open(moved.join("active.mythscene"))
         .await
         .unwrap();
+    let moved_source = std::fs::canonicalize(moved.join("Replacement.gltf")).unwrap();
     assert!(
         myth_editor::assets::reimport::imports(&opened.document)
             .iter()
-            .all(|import| { import.source == moved.join("Replacement.gltf") })
+            .all(|import| { same_file::is_same_file(&import.source, &moved_source).unwrap() })
     );
     let (placed, _) = content_library::place_model(opened, &key).await.unwrap();
     assert_eq!(

@@ -94,6 +94,7 @@ fn references_include_unsaved_document_saved_scene_and_retained_source() {
     context.current.document = &empty;
     let report = references(&project, &entry.id, &entry.revision, &context).unwrap();
     assert_eq!(report.usages.len(), 1);
+    let saved = crate::project::assets::ordinary_path(fs::canonicalize(saved).unwrap());
     assert_eq!(report.usages[0].scene.as_deref(), Some(saved.as_path()));
     // A meshless model source remains a dependency without any scene nodes.
     let mut retained = SceneDocument::new();

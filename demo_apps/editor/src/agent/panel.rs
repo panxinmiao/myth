@@ -29,7 +29,6 @@ pub struct AgentUiState {
     pub budget_stop: Option<String>,
     /// Original user request for an explicit continuation from current context.
     pub continuation_task: Option<String>,
-    pub allow_images: bool,
     pub proposal: Option<ProposalUi>,
     pub animation_inspection: Option<AnimationInspectionUi>,
     pub can_undo: bool,
@@ -86,7 +85,7 @@ impl AgentUiState {
         let model = self.selected_model()?;
         if model.tools == Some(false) {
             Some("This model does not support tool calling. Choose another model.")
-        } else if self.allow_images && model.vision == Some(false) {
+        } else if self.config.allow_images && model.vision == Some(false) {
             Some(
                 "This model does not accept images. Disable viewport images or choose a vision model.",
             )
@@ -448,6 +447,7 @@ fn connection_controls(
                     )
                     .changed()
                 {
+                    state.config.allow_images = false;
                     state.session_key.clear();
                     state.reset_models();
                     state.connection_status.clear();
@@ -566,9 +566,10 @@ fn connection_controls(
         });
     });
     ui.checkbox(
-        &mut state.allow_images,
-        "Allow this conversation to send viewport images (requires a vision model)",
-    );
+        &mut state.config.allow_images,
+        "Allow this connection to send viewport images (requires a vision model)",
+    )
+    .on_hover_text("Saved with Save connection and restored for this service when the editor reopens.");
     key_lost_focus
 }
 
@@ -654,7 +655,7 @@ fn capability_summary(model: &AvailableModel) -> String {
 fn model_capabilities(ui: &mut egui::Ui, state: &AgentUiState) {
     if let Some(model) = state.selected_model() {
         ui.small(capability_summary(model));
-        if model.tools.is_none() || (state.allow_images && model.vision.is_none()) {
+        if model.tools.is_none() || (state.config.allow_images && model.vision.is_none()) {
             ui.weak("The service did not report all required capabilities. Confirm tool calling and, when enabled, image support with your provider.");
         }
     } else if !state.config.model.trim().is_empty() {
@@ -1285,7 +1286,7 @@ mod tests {
                 .models
                 .push(available_model("test-model", "Test", tools, vision));
             harness.state.prompt = "Build a box".into();
-            harness.state.allow_images = images;
+            harness.state.config.allow_images = images;
             harness.settle();
             let commands = harness.click("Send");
             assert_eq!(matches!(commands.as_slice(), [AgentCommand::Send]), allowed);
@@ -1314,6 +1315,28 @@ mod tests {
         assert!(harness.click("Clear").is_empty());
         assert!(harness.state.session_key.resolve_for(SERVICE).is_none());
         assert!(harness.frame(10.0, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn viewport_image_checkbox_edits_the_configuration_saved_by_the_connection() {
+        let mut harness = ConnectionHarness::default();
+        harness.state.config.model = "test-model".into();
+        harness.settle();
+        assert!(harness.click("Model connection").is_empty());
+        assert!(harness.frame(1.0, Vec::new()).is_empty());
+        assert!(!harness.state.config.allow_images);
+        for allowed in [true, false] {
+            assert!(
+                harness
+                    .click("Allow this connection to send viewport images (requires a vision model)")
+                    .is_empty()
+            );
+            assert_eq!(harness.state.config.allow_images, allowed);
+            assert!(matches!(
+                harness.click("Save connection").as_slice(),
+                [AgentCommand::SaveConnection]
+            ));
+        }
     }
 
     #[test]
@@ -1414,7 +1437,7 @@ mod tests {
                     Some(true),
                 )),
                 6 => {
-                    harness.state.allow_images = true;
+                    harness.state.config.allow_images = true;
                     harness.state.models.push(available_model(
                         "test-model",
                         "Test",
@@ -1446,6 +1469,7 @@ mod tests {
         let mut saved = AgentConfig::default();
         ServicePreset::OpenRouter.apply(&mut saved);
         saved.model = "saved/model".into();
+        saved.allow_images = true;
         harness.state.saved_connections.push(saved.clone());
         *harness.state.session_key.edit_for(SERVICE) = TEST_KEY.into();
         harness.settle();

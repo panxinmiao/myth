@@ -3,6 +3,8 @@
 /debug
 /dist
 node_modules
+# macOS Finder folder metadata (at any directory depth).
+.DS_Store
 /.local-notes/
 # Purchased character/motion payloads are installed locally, not relicensed as code.
 /demo_apps/editor/assets/characters/*.glb

@@ -108,6 +108,8 @@ fn fs_main_linear_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
         let out_color_gamma_rgb = dither_interleaved(out_color_gamma.rgb, 256.0, in.position);
         out_color_gamma = vec4<f32>(out_color_gamma_rgb, out_color_gamma.a);
     }
+    // An sRGB render attachment expects linear shader output and encodes it
+    // back to sRGB on write. Alpha remains linear in either attachment format.
     let out_color_linear = linear_from_gamma_rgb(out_color_gamma.rgb);
     return vec4<f32>(out_color_linear, out_color_gamma.a);
 }

@@ -106,6 +106,7 @@ pub struct PreviewState {
     pub texture: Option<egui::TextureId>,
     pub key: Option<String>,
     pub status: Option<String>,
+    pub failed: bool,
     pub requested: bool,
     pub orbit_delta: egui::Vec2,
     pub zoom: f32,
@@ -123,6 +124,7 @@ impl Default for PreviewState {
             texture: None,
             key: None,
             status: None,
+            failed: false,
             requested: false,
             orbit_delta: egui::Vec2::ZERO,
             zoom: 0.0,
@@ -231,11 +233,16 @@ pub fn preview_widget(ui: &mut Ui, state: &mut PreviewState) {
     }
     response
         .on_hover_text("Drag to orbit · scroll to zoom. This preview does not change the scene.");
-    if ui.small_button("Reset preview camera").clicked() {
+    let reset_label = if state.failed {
+        "Retry preview"
+    } else {
+        "Reset preview camera"
+    };
+    if ui.small_button(reset_label).clicked() {
         state.reset = true;
     }
     if let Some(status) = &state.status {
-        ui.label(status);
+        ui.add(egui::Label::new(status).wrap());
     }
 }
 

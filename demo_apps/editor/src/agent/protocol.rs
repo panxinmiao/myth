@@ -79,6 +79,7 @@ impl ServicePreset {
         config.base_url = url.into();
         config.api_key_env = variable.into();
         config.model.clear();
+        config.allow_images = false;
     }
 }
 
@@ -141,6 +142,8 @@ pub struct AgentConfig {
     /// Empty for a local service that does not require authentication.
     pub api_key_env: String,
     pub run_budget: AgentRunBudget,
+    /// Permit viewport images for this saved connection. Older settings default to false.
+    pub allow_images: bool,
 }
 
 impl Default for AgentConfig {
@@ -150,6 +153,7 @@ impl Default for AgentConfig {
             model: String::new(),
             api_key_env: "OPENAI_API_KEY".into(),
             run_budget: AgentRunBudget::default(),
+            allow_images: false,
         }
     }
 }
@@ -224,6 +228,18 @@ impl AgentConfig {
 #[cfg(test)]
 mod connection_tests {
     use super::{AgentConfig, AgentRunBudget, ServicePreset};
+
+    #[test]
+    fn switching_to_an_unsaved_service_does_not_carry_image_permission() {
+        for preset in ServicePreset::ALL {
+            let mut config = AgentConfig {
+                allow_images: true,
+                ..AgentConfig::default()
+            };
+            preset.apply(&mut config);
+            assert!(!config.allow_images);
+        }
+    }
 
     #[test]
     fn run_budget_defaults_preserve_legacy_and_partial_preferences() {

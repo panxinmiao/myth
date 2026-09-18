@@ -206,12 +206,16 @@ fn resolved_source(base: &Path, uri: &str) -> Result<String> {
     #[cfg(windows)]
     let uri = uri.as_ref();
     let uri = myth_scene_io::resolve_asset_uri(&base, uri)?;
+    let source = crate::project::assets::normalize_absolute(
+        &crate::project::assets::ordinary_path(uri.into()),
+    );
+    // Sources loaded by Scene IO use canonical paths. Match them when the
+    // editor was opened through a system alias such as macOS /var -> /private/var.
+    // Missing source components remain lexical so dependency repair still works.
     Ok(
-        crate::project::assets::normalize_absolute(&crate::project::assets::ordinary_path(
-            uri.into(),
-        ))
-        .to_string_lossy()
-        .replace('\\', "/"),
+        crate::project::assets::canonicalize_existing_ancestor(source)
+            .to_string_lossy()
+            .replace('\\', "/"),
     )
 }
 
@@ -222,11 +226,86 @@ fn relative_source(uri: &str, base: &Path) -> Result<String> {
     let base = crate::project::assets::normalize_absolute(&crate::project::assets::ordinary_path(
         std::path::absolute(base)?,
     ));
+    let base = crate::project::assets::canonicalize_existing_ancestor(base);
     Ok(
         crate::project::assets::relative_source(Path::new(uri), &base)
             .to_string_lossy()
             .replace('\\', "/"),
     )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_path_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn new() -> Self {
+            // /tmp is a system alias on macOS even when TMPDIR already uses
+            // a canonical /private/var path.
+            let path = Path::new("/tmp")
+                .join(format!("myth-browser-paths-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            assert_eq!(self.0.parent(), Some(Path::new("/tmp")));
+            assert!(
+                self.0
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("myth-browser-paths-")
+            );
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn system_aliases_keep_missing_sources_and_new_scene_directories_relative() {
+        let directory = Directory::new();
+        let canonical = std::fs::canonicalize(&directory.0).unwrap();
+        assert_ne!(canonical, directory.0);
+        std::fs::create_dir(directory.0.join("assets")).unwrap();
+        std::fs::write(directory.0.join("assets/model.glb"), b"source").unwrap();
+        let new_base = directory.0.join("new/scenes");
+        assert!(!new_base.exists());
+        for source in ["assets/model.glb", "missing/nested/model.glb"] {
+            let resolved = resolved_source(&directory.0, source).unwrap();
+            assert_eq!(Path::new(&resolved), canonical.join(source));
+            assert!(resolved.ends_with("model.glb"));
+            assert_eq!(
+                relative_source(&resolved, &new_base).unwrap(),
+                format!("../../{source}")
+            );
+            assert_eq!(
+                resolved_source(&new_base, &format!("../../{source}")).unwrap(),
+                resolved
+            );
+        }
+    }
+
+    #[test]
+    fn ancestor_resolution_stops_at_non_directory_errors() {
+        let directory = Directory::new();
+        let file = directory.0.join("file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let invalid = file.join("missing.glb");
+        assert_eq!(crate::project::assets::canonicalize_existing_ancestor(invalid.clone()), invalid);
+    }
+
+    #[test]
+    fn remote_sources_are_not_rewritten() {
+        for uri in ["http://example.com/model.glb", "https://example.com/model.glb"] {
+            assert_eq!(resolved_source(Path::new("/tmp/missing"), uri).unwrap(), uri);
+            assert_eq!(relative_source(uri, Path::new("/tmp/missing")).unwrap(), uri);
+        }
+    }
 }
 
 /// Declared sources stay dependencies even after the final instance is removed.
@@ -258,7 +337,10 @@ pub fn synchronize_import_sources(document: &mut SceneDocument, base: &Path) -> 
             };
             let old = resolved_source(base, &source.to_string_lossy())?;
             if !same_uri(&current, &old) {
-                changes.push((old, current.clone()));
+                // Compare canonical locations, but relink using the locator
+                // actually stored in this import record. Older records can
+                // retain a system alias (e.g. /var instead of /private/var).
+                changes.push((source.to_string_lossy().into_owned(), current.clone()));
             }
         }
     }

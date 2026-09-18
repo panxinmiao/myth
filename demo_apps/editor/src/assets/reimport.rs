@@ -509,16 +509,16 @@ pub fn relink_sources(
     new_path: &Path,
     base: &Path,
 ) -> Result<()> {
-    let old = relink_source_key(base, Path::new(old_uri))?;
+    let old = source_path_key(base, Path::new(old_uri))?;
     let new = absolute_source(base, new_path)?;
     let mut imports = records(document)?;
     for record in imports.values_mut() {
-        if relink_source_key(base, &record.source)? == old {
+        if source_path_key(base, &record.source)? == old {
             record.source.clone_from(&new);
         }
         for asset in record.baseline.assets.values_mut() {
             asset.visit_uris_mut(&mut |uri| {
-                if relink_source_key(base, Path::new(uri)).is_ok_and(|path| path == old) {
+                if source_path_key(base, Path::new(uri)).is_ok_and(|path| path == old) {
                     *uri = new.to_string_lossy().replace('\\', "/");
                 }
             });
@@ -706,17 +706,6 @@ pub fn plan_from_import(
     Ok(plan)
 }
 
-fn relink_source_key(base: &Path, path: &Path) -> Result<String> {
-    let path = absolute_source(base, path)?;
-    let path = crate::project::assets::canonicalize_existing_ancestor(path);
-    let key = crate::project::assets::ordinary_path(path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    #[cfg(target_os = "windows")]
-    let key = key.to_lowercase();
-    Ok(key)
-}
-
 /// Reloading an unchanged source locator can still replace its mesh/texture
 /// bytes. Compare source identities as well as the normal authored-data guard.
 fn require_reimport_unlocked(
@@ -783,7 +772,7 @@ fn require_reimport_unlocked(
 
 fn source_path_key(base: &Path, path: &Path) -> Result<String> {
     let path = absolute_source(base, path)?;
-    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let path = crate::project::assets::canonicalize_existing_ancestor(path);
     let key = crate::project::assets::ordinary_path(path)
         .to_string_lossy()
         .replace('\\', "/");
