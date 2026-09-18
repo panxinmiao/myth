@@ -1,6 +1,6 @@
 # 角色与动作素材库
 
-**Asset Library > Characters / Motions** 提供可直接用于场景预演的人体角色和动作。用户与 Assistant 使用同一份目录，可以先选角色和动作，再设置站位、行进路径与相机镜头。
+**Asset Library > Built-in > Characters / Motions** 提供可直接用于场景预演的人体角色和动作。用户与 Assistant 使用同一份目录，可以先选角色和动作，再设置站位、行进路径与相机镜头。
 
 当前目录包含 **Mannequin M、Mannequin F** 两个角色，以及 UAL1、UAL2 两组各 43 个动作。每个动作保留 **In place** 与 **Root motion** 两种来源版本，共 172 个动作条目；两组都包含 T pose。类别覆盖行走、待机、手势、互动、工作、战斗、跨越和姿态。
 
@@ -27,7 +27,7 @@ Windows / Linux / macOS 的独立可执行文件：将这个 `assets` 目录放�
 
 ## 添加角色并选择动作
 
-1. 打开 **Window > Asset Library**，切换到 **Characters**。
+1. 打开 **Window > Asset Library**，将 **Source** 设为 **Built-in**，切换到 **Characters**。
 2. 选择角色，在右侧 **Asset** 检查器查看预览和尺寸。点击 **Add character to scene**，或将角色卡片拖入视口。
 3. 在场景层级中选中该角色或其子节点，然后切换到 **Motions**。按动作类别、运动模式筛选，也可以搜索 `walk`、`talking`、`ual2`、`行走` 等名称或标签。
 4. 选择动作，在独立预览中查看效果。使用 **Play preview / Pause preview**、**Restart preview** 和 **Time** 滑块播放或逐帧检查；拖动预览旋转镜头、滚轮缩放。这些操作不改变作者场景。

@@ -577,7 +577,7 @@ fn apply_operation(
             Ok(summary(
                 "set_ibl_texture",
                 vec![visual_settings::SCENE_SETTINGS_ID.into()],
-                "Set the stored IBL map from an existing 2D texture ID; preserve intensity and background",
+                "Set the stored IBL map from an existing environment asset; preserve intensity and background",
             ))
         }
         EditOperation::SetBackground { background } => {

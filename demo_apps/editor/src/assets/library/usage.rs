@@ -10,8 +10,9 @@ use myth_scene_io::{
     TextureDocument,
 };
 
-use super::{LibraryEntry, LibraryFacts, LibraryKind, ResolvedEntry};
+use super::{LibraryEntry, LibraryFacts, LibraryKind, ResolvedEntry, environment};
 use crate::scene::{session::EditorSession, workflow};
+use crate::ui::render_settings::{EnvironmentImportTarget, apply_environment_texture};
 
 #[derive(Clone, Debug)]
 pub struct ImportedAsset {
@@ -75,21 +76,8 @@ async fn instantiate_inner(
         }
         LibraryKind::Texture | LibraryKind::Environment => {
             let mut session = session;
-            let id = format!("library-texture-{}", uuid::Uuid::new_v4());
-            let uri = path.to_string_lossy().replace('\\', "/");
-            let texture = if entry.kind == LibraryKind::Environment {
-                TextureDocument::Hdr { uri }
-            } else {
-                TextureDocument::Image {
-                    uri,
-                    color_space: entry.color_space,
-                    mipmaps: true,
-                }
-            };
             let mut document = session.document.clone();
-            document
-                .assets
-                .insert(id.clone(), AssetDocument::Texture(texture));
+            let id = add_texture(&mut document, entry.clone(), path).await?;
             document.rebase_assets(&session.asset_base, &session.asset_base)?;
             let loaded = Box::pin(workflow::instantiate_document(
                 &document,
@@ -136,6 +124,160 @@ async fn instantiate_inner(
             ))
         }
     }
+}
+
+/// Resolve a reusable environment and bind it in one scene transaction. The
+/// source has already been verified/adopted into the project by the caller.
+pub fn apply_environment(
+    session: EditorSession,
+    resolved: ResolvedEntry,
+    target: EnvironmentImportTarget,
+) -> impl std::future::Future<Output = Result<(EditorSession, LoadedScene, ImportedAsset)>> + Send {
+    Box::pin(async move {
+        if resolved.entry.kind != LibraryKind::Environment {
+            return Err(invalid(
+                "choose an Environment asset, not an ordinary texture",
+            ));
+        }
+        // Fail sky conflicts before file loading or building any candidate state.
+        let mut settings = session.document.settings.clone();
+        apply_environment_texture(&mut settings, "validated-environment", target)?;
+        let mut document = session.document.clone();
+        let id = add_texture(&mut document, resolved.entry, resolved.path).await?;
+        apply_environment_texture(&mut document.settings, &id, target)?;
+        if let myth_scene_io::BackgroundDocument::Texture {
+            texture, mapping, ..
+        } = &mut document.settings.background
+            && texture == &id
+            && matches!(
+                target,
+                EnvironmentImportTarget::Background | EnvironmentImportTarget::Both
+            )
+        {
+            *mapping = if matches!(document.assets.get(&id), Some(AssetDocument::Texture(texture))
+                if texture.view_dimension() == wgpu::TextureViewDimension::Cube)
+            {
+                myth_scene_io::BackgroundMappingDocument::Cube
+            } else {
+                myth_scene_io::BackgroundMappingDocument::Equirectangular
+            };
+        }
+        document.rebase_assets(&session.asset_base, &session.asset_base)?;
+        let loaded = Box::pin(workflow::instantiate_document(
+            &document,
+            &session.asset_base,
+        ))
+        .await?;
+        let mut session = session;
+        session.apply_document("Apply library environment", document)?;
+        Ok((
+            session,
+            loaded,
+            ImportedAsset {
+                id,
+                kind: LibraryKind::Environment,
+            },
+        ))
+    })
+}
+
+async fn add_texture(
+    document: &mut SceneDocument,
+    entry: LibraryEntry,
+    path: std::path::PathBuf,
+) -> Result<String> {
+    if let Some(id) = environment::existing(document, &entry) {
+        if entry.kind == LibraryKind::Environment
+            && !environment::is_environment_asset(document, &id)
+        {
+            return Err(invalid(
+                "the existing environment binding no longer has a supported texture view",
+            ));
+        }
+        return Ok(id);
+    }
+    let id = format!("library-texture-{}", uuid::Uuid::new_v4());
+    let texture_entry = entry.clone();
+    let texture = tokio::task::spawn_blocking(move || texture_document(&texture_entry, &path))
+        .await
+        .map_err(|_| invalid("texture reader stopped"))??;
+    document
+        .assets
+        .insert(id.clone(), AssetDocument::Texture(texture));
+    environment::record(document, &id, &entry);
+    Ok(id)
+}
+
+/// Build a texture view for a verified library source. Native image metadata is
+/// read synchronously; callers on UI/async threads should use a blocking worker.
+pub fn texture_document(entry: &LibraryEntry, path: &Path) -> Result<TextureDocument> {
+    texture_document_with_size(entry, path).map(|(texture, _)| texture)
+}
+
+/// Native pixels are decoded once to infer both the view and preview aspect.
+/// Other formats retain their normal loader and report no decoded dimensions.
+pub fn texture_document_with_size(
+    entry: &LibraryEntry,
+    path: &Path,
+) -> Result<(TextureDocument, Option<(u32, u32)>)> {
+    let uri = path.to_string_lossy().replace('\\', "/");
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("myth-image"))
+    {
+        use myth::assets::native_image::{
+            MAX_NATIVE_IMAGE_BYTES, NativeTextureSettings, decode_image,
+        };
+        use myth::resources::{ImageDimension, ImageHandle, Texture};
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .map_err(invalid)?
+            .take(MAX_NATIVE_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(invalid)?;
+        let image = decode_image(&bytes).map_err(invalid)?;
+        let mut texture = match (image.dimension, image.depth) {
+            (ImageDimension::D2, 1) => {
+                Texture::new_2d(Some(&entry.metadata.name), ImageHandle::default())
+            }
+            (ImageDimension::D2, 6)
+                if image.width == image.height && entry.kind == LibraryKind::Environment =>
+            {
+                Texture::new_cube(Some(&entry.metadata.name), ImageHandle::default())
+            }
+            _ => {
+                return Err(invalid(
+                    "native environments require a 2D panorama or six square cubemap faces; ordinary textures require one 2D image",
+                ));
+            }
+        };
+        // Native image bytes deliberately carry no color-space semantics. The
+        // catalog preserves this when promoting an existing environment view.
+        texture.color_space = entry.color_space.into();
+        let settings = NativeTextureSettings::from_texture(&texture).map_err(invalid)?;
+        settings.validate_image(&image).map_err(invalid)?;
+        return Ok((
+            TextureDocument::Native {
+                uri,
+                image_id: uuid::Uuid::new_v4().to_string(),
+                texture_id: uuid::Uuid::new_v4().to_string(),
+                settings,
+            },
+            Some((image.width, image.height)),
+        ));
+    }
+    Ok((
+        if entry.kind == LibraryKind::Environment {
+            TextureDocument::Hdr { uri }
+        } else {
+            TextureDocument::Image {
+                uri,
+                color_space: entry.color_space,
+                mipmaps: true,
+            }
+        },
+        None,
+    ))
 }
 
 fn read_material_bundle(path: &Path) -> Result<SceneDocument> {

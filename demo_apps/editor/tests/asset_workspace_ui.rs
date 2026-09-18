@@ -282,6 +282,7 @@ fn project_asset_browser_keeps_empty_and_long_catalogs_stable_on_small_screens()
                                 files: Vec::new(),
                                 root_asset: None,
                                 facts: LibraryFacts::default(),
+                                origin: None,
                             },
                         );
                     }

@@ -42,7 +42,13 @@ pub(super) fn menu_bar(
         ui.add_space(8.0);
         ui.add_enabled_ui(!input.busy && !input.playing, |ui| {
             ui.menu_button("File", |ui| {
-                menu_item(ui, "Projects...", "", UiAction::ProjectManager(crate::project::manager::ManagerCommand::Show), actions);
+                menu_item(
+                    ui,
+                    "Projects...",
+                    "",
+                    UiAction::ProjectManager(crate::project::manager::ManagerCommand::Show),
+                    actions,
+                );
                 for (label, command) in [
                     (
                         "New project...",
@@ -127,59 +133,56 @@ pub(super) fn menu_bar(
                     UiAction::SaveAs,
                     actions,
                 );
-                menu_item(
-                    ui,
-                    "Import and apply color LUT...",
-                    "",
-                    UiAction::ImportLut,
-                    actions,
-                );
+                menu_item(ui, "Apply color LUT...", "", UiAction::ImportLut, actions);
                 ui.separator();
-                menu_item(
-                    ui,
-                    "Import glTF / GLB...",
-                    "",
-                    UiAction::ImportGltf,
-                    actions,
-                );
-                menu_item(
-                    ui,
-                    "Import 3D Gaussian...",
-                    "",
-                    UiAction::ImportGaussian(
-                        crate::assets::gaussian::import::GaussianImportFormat::Auto,
-                    ),
-                    actions,
-                );
-                menu_item(
-                    ui,
-                    "Import Memory Grove surfels...",
-                    "",
-                    UiAction::ImportGaussian(
-                        crate::assets::gaussian::import::GaussianImportFormat::MemoryGroveSurfels,
-                    ),
-                    actions,
-                );
-                menu_item(
-                    ui,
-                    "Import texture...",
-                    "",
-                    UiAction::ImportTexture {
-                        hdr: false,
-                        environment: false,
-                    },
-                    actions,
-                );
-                menu_item(
-                    ui,
-                    "Import HDR environment...",
-                    "",
-                    UiAction::ImportTexture {
-                        hdr: true,
-                        environment: true,
-                    },
-                    actions,
-                );
+                if ui.button("Import asset…").clicked() {
+                    state.asset_library.begin_import(
+                        crate::assets::library::LibraryKind::Model,
+                        myth_scene_io::TextureColorSpace::Srgb,
+                        None,
+                        None,
+                    );
+                    state.dock = DockTab::Library;
+                    ui.close();
+                }
+                ui.menu_button("Import to asset library", |ui| {
+                    menu_item(
+                        ui,
+                        "Model (glTF / GLB)...",
+                        "",
+                        UiAction::ImportGltf,
+                        actions,
+                    );
+                    menu_item(
+                        ui,
+                        "3D Gaussian...",
+                        "",
+                        UiAction::ImportGaussian(
+                            crate::assets::gaussian::import::GaussianImportFormat::Auto,
+                        ),
+                        actions,
+                    );
+                    menu_item(
+                        ui,
+                        "Texture...",
+                        "",
+                        UiAction::ImportTexture {
+                            hdr: false,
+                            environment: false,
+                        },
+                        actions,
+                    );
+                    menu_item(
+                        ui,
+                        "HDR environment...",
+                        "",
+                        UiAction::ImportTexture {
+                            hdr: true,
+                            environment: true,
+                        },
+                        actions,
+                    );
+                });
             });
             ui.menu_button("Edit", |ui| {
                 ui.add_enabled_ui(input.can_undo, |ui| {
@@ -212,7 +215,13 @@ pub(super) fn menu_bar(
                     ui.close();
                 }
             }
-            if ui.selectable_label(state.dock == DockTab::Animation && state.animation_sequence, "Animation sequences").clicked() {
+            if ui
+                .selectable_label(
+                    state.dock == DockTab::Animation && state.animation_sequence,
+                    "Animation sequences",
+                )
+                .clicked()
+            {
                 state.dock = DockTab::Animation;
                 state.animation_sequence = true;
                 ui.close();

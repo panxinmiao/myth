@@ -215,6 +215,8 @@ pub enum UiAction {
     NewShowcase(crate::demo_support::scenes::ShowcasePreset),
     ImportLut,
     ImportEnvironment(crate::ui::render_settings::EnvironmentImportTarget),
+    ChooseEnvironment(crate::ui::render_settings::EnvironmentImportTarget),
+    LocateLibraryAsset(String),
     Workbench(WorkbenchCommand),
     Sequence(crate::animation::sequence_panel::SequenceCommand),
     EditPose {

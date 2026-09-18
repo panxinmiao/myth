@@ -75,6 +75,20 @@ impl Intent {
 }
 
 enum TaskResult {
+    LocalLibraries(crate::assets::library::local::LocalLibraries),
+    LibraryImported {
+        root: PathBuf,
+        catalog: Box<crate::assets::library::LibraryCatalog>,
+        source: crate::assets::library::local::LibrarySource,
+        id: String,
+        notice: String,
+    },
+    AgentLibraryApply {
+        session: Box<EditorSession>,
+        loaded: Box<LoadedScene>,
+        label: String,
+        proposal_id: String,
+    },
     LibraryReferences {
         root: PathBuf,
         id: String,

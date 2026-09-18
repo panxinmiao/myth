@@ -176,7 +176,7 @@ pub fn run() -> myth::Result<()> {
     let mut monitor_generation = 0;
     let mut monitor_frames = 0;
 
-    for frame_index in 0..408 {
+    for frame_index in 0..480 {
         let playing = (4..56).contains(&frame_index)
             || (60..112).contains(&frame_index)
             || (392..400).contains(&frame_index);
@@ -734,6 +734,78 @@ pub fn run() -> myth::Result<()> {
             state.group_scope = Some("smoke-group".into());
             animation_display = None;
         }
+        if frame_index == 408 {
+            state = smoke_ui_state();
+            state.dock = DockTab::Library;
+            state.inspector = InspectorTab::Asset;
+            let (root, _) = project_library_fixture(&base);
+            let image = myth::resources::Image::new(
+                4,
+                2,
+                1,
+                myth::resources::ImageDimension::D2,
+                myth::resources::PixelFormat::Rgba8Unorm,
+                Some(vec![96; 4 * 2 * 4]),
+            );
+            let source = root.join("studio.myth-image");
+            std::fs::write(
+                &source,
+                myth::assets::native_image::encode_image(&image).unwrap(),
+            )
+            .unwrap();
+            let mut stage = crate::assets::library::stage_file(
+                &root,
+                &source,
+                crate::assets::library::LibraryKind::Environment,
+                crate::assets::library::AssetMetadata {
+                    name: "Soft studio environment".into(),
+                    collection: "Lighting/Studio".into(),
+                    ..Default::default()
+                },
+                TextureColorSpace::Linear,
+            )
+            .unwrap();
+            stage.entry.facts = pollster::block_on(crate::assets::library::usage::validate_import(
+                &stage.entry,
+                stage.path(),
+            ))
+            .unwrap();
+            let id = stage.entry.id.clone();
+            let catalog = stage.publish().unwrap();
+            let local = state
+                .asset_library
+                .locals
+                .register(&root, "Shared studio assets")
+                .unwrap();
+            state
+                .asset_library
+                .select_source(crate::assets::library::local::LibrarySource::Local(
+                    local.id,
+                ));
+            state.asset_library.root = Some(root.clone());
+            state.asset_library.catalog = Some(Arc::new(catalog));
+            state.asset_library.reveal_entry(&id);
+            let entry = state.asset_library.selected_entry().unwrap();
+            state.asset_workspace.selected = Some(
+                state
+                    .asset_library
+                    .asset_selection(&entry.id, &entry.revision),
+            );
+        }
+        if frame_index == 432 {
+            state
+                .asset_library
+                .choose_environment(crate::ui::render_settings::EnvironmentImportTarget::Both);
+            state.inspector = InspectorTab::Environment;
+        }
+        if frame_index == 456 {
+            state.asset_library.begin_import(
+                crate::assets::library::LibraryKind::Model,
+                TextureColorSpace::Srgb,
+                None,
+                None,
+            );
+        }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
@@ -1059,7 +1131,7 @@ pub fn run() -> myth::Result<()> {
         }
         if [
             3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223, 231, 247,
-            255, 267, 279, 283, 307, 331, 339, 363, 387, 391, 395, 399, 407,
+            255, 267, 279, 283, 307, 331, 339, 363, 387, 391, 395, 399, 407, 431, 455, 479,
         ]
         .contains(&frame_index)
         {
@@ -1094,6 +1166,9 @@ pub fn run() -> myth::Result<()> {
                 395 => "editor-sequence-preview.png",
                 399 => "editor-sequence-end.png",
                 407 => "editor-object-groups.png",
+                431 => "editor-local-asset-library.png",
+                455 => "editor-environment-library-picker.png",
+                479 => "editor-import-asset-dialog.png",
                 _ => "editor-agent-proposal.png",
             };
             if (199..=223).contains(&frame_index) {
@@ -1163,7 +1238,7 @@ pub fn run() -> myth::Result<()> {
         "camera monitor must render live scene views across editor frames"
     );
     assert_eq!(
-        screenshot_count, 31,
+        screenshot_count, 34,
         "all existing UI cases and the project library must render"
     );
     Ok(())

@@ -25,6 +25,9 @@ pub struct AgentUiState {
     pub events: Vec<String>,
     pub status: String,
     pub running: bool,
+    /// Applying an accepted candidate may copy dependencies before installation.
+    /// Keep its controls stable until that background operation finishes.
+    pub applying_proposal: bool,
     /// A completed run reached one of its configured limits.
     pub budget_stop: Option<String>,
     /// Original user request for an explicit continuation from current context.
@@ -120,7 +123,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AgentUiState) -> Vec<AgentCommand> {
     egui::ScrollArea::vertical()
         .id_salt("assistant_panel")
         .auto_shrink([false, false])
-        .show(ui, |ui| draw_contents(ui, state))
+        .show(ui, |ui| {
+            if state.applying_proposal {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.strong("Applying proposal…");
+                    ui.label("Preparing project assets. Review and conversation controls will be available when this finishes.");
+                });
+            }
+            ui.add_enabled_ui(!state.applying_proposal, |ui| draw_contents(ui, state)).inner
+        })
         .inner
 }
 
@@ -298,7 +310,8 @@ fn draw_contents(ui: &mut egui::Ui, state: &mut AgentUiState) -> Vec<AgentComman
 }
 
 fn can_send(state: &AgentUiState) -> bool {
-    !state.running
+    !state.applying_proposal
+        && !state.running
         && !state.connection_busy
         && !state.prompt.trim().is_empty()
         && state.config.validate_for_run().is_ok()
@@ -306,7 +319,8 @@ fn can_send(state: &AgentUiState) -> bool {
 }
 
 fn can_continue(state: &AgentUiState) -> bool {
-    !state.running
+    !state.applying_proposal
+        && !state.running
         && !state.connection_busy
         && state.continuation_task.is_some()
         && state.config.validate_for_run().is_ok()
@@ -569,7 +583,9 @@ fn connection_controls(
         &mut state.config.allow_images,
         "Allow this connection to send viewport images (requires a vision model)",
     )
-    .on_hover_text("Saved with Save connection and restored for this service when the editor reopens.");
+    .on_hover_text(
+        "Saved with Save connection and restored for this service when the editor reopens.",
+    );
     key_lost_focus
 }
 
@@ -673,6 +689,9 @@ fn poll_model_refresh(
     key_lost_focus: bool,
     commands: &mut Vec<AgentCommand>,
 ) {
+    if state.applying_proposal {
+        return;
+    }
     let Some(deadline) = state.models_auto_refresh_at else {
         return;
     };
@@ -1042,6 +1061,61 @@ mod tests {
     }
 
     #[test]
+    fn applying_proposal_keeps_review_read_only_until_background_completion() {
+        let mut harness = ConnectionHarness::default();
+        harness.state.config.model = "test-model".into();
+        harness.state.prompt = "Continue building the scene".into();
+        harness.state.continuation_task = Some("Build a scene".into());
+        harness.state.budget_stop = Some("Previous run reached its limit".into());
+        harness.state.can_undo = true;
+        harness.state.proposal = Some(ProposalUi {
+            label: "Imported scene assets".into(),
+            summary: "Add a model from a local library".into(),
+            ready: true,
+            objects: Vec::new(),
+        });
+        harness.state.applying_proposal = true;
+        harness.state.models_auto_refresh_at = Some(0.0);
+        let proposal = format!("{:?}", harness.state.proposal);
+        harness.settle();
+        assert!(
+            harness
+                .shapes
+                .iter()
+                .any(|shape| contains_text(&shape.shape, "Applying proposal…"))
+        );
+        assert!(!can_send(&harness.state));
+        assert!(!super::can_continue(&harness.state));
+        for label in [
+            "Apply proposal",
+            "Discard proposal",
+            "New conversation",
+            "Send",
+            "Continue task",
+            "Undo last applied proposal",
+        ] {
+            assert!(
+                harness.click(label).is_empty(),
+                "{label} must stay disabled during application"
+            );
+        }
+        assert!(harness.enter().is_empty());
+        assert_eq!(format!("{:?}", harness.state.proposal), proposal);
+        assert_eq!(harness.state.prompt, "Continue building the scene");
+        harness.state.applying_proposal = false;
+        harness.state.models_auto_refresh_at = None;
+        harness.settle();
+        assert!(matches!(
+            harness.click("Discard proposal").as_slice(),
+            [AgentCommand::Discard]
+        ));
+        assert!(matches!(
+            harness.click("Apply proposal").as_slice(),
+            [AgentCommand::Apply]
+        ));
+    }
+
+    #[test]
     fn animation_inspection_restores_during_loading_or_running_without_changing_proposal() {
         let proposal_state = |state: &AgentUiState| {
             state.proposal.as_ref().map(|proposal| {
@@ -1328,7 +1402,9 @@ mod tests {
         for allowed in [true, false] {
             assert!(
                 harness
-                    .click("Allow this connection to send viewport images (requires a vision model)")
+                    .click(
+                        "Allow this connection to send viewport images (requires a vision model)"
+                    )
                     .is_empty()
             );
             assert_eq!(harness.state.config.allow_images, allowed);

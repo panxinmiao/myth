@@ -148,16 +148,8 @@ impl AppHandler for EditorApp {
         if let WindowEvent::DroppedFile(path) = event {
             if path.is_dir() {
                 self.request(open_intent(path.clone()));
-            } else if path.extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
-            }) {
-                self.import(Some(path.clone()));
-            } else if crate::assets::gaussian::import::GaussianImportFormat::detect(path).is_some()
-            {
-                self.import_gaussian(
-                    Some(path.clone()),
-                    crate::assets::gaussian::import::GaussianImportFormat::Auto,
-                );
+            } else if let Some(kind) = super::asset_library::import_kind(path) {
+                self.begin_library_import(kind, Some(path.clone()), None);
             } else {
                 self.request(open_intent(path.clone()));
             }

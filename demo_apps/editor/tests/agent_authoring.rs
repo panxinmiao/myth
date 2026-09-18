@@ -296,6 +296,8 @@ async fn appearance_proposal_loads_saves_reopens_and_restores_in_one_undo() {
             squares: 4,
         }),
     );
+    // A previously bound scene resource remains valid after library classification is introduced.
+    document.settings.environment.texture = Some("existing-environment".into());
     let mut session = EditorSession::from_document(document, directory.0.clone(), None).unwrap();
     let original = session.document.clone();
     let prepared = authoring::prepare_builtin(

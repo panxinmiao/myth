@@ -10,7 +10,9 @@ Scene assistant 根据自然语言使用编辑器的结构化工具查询场景�
 
 镜头预演已接入底部 **Asset Library** 的 24 种分类白模：`list_greybox_library` 查询同一目录的尺寸、标签和创建 ID，`create_proxy` 组装原生可编辑节点。Shot 创建、更新、删除、查询继续复用候选审核；`frame_subject` 计算基础几何构图，`describe_shot` 检查实际包围范围的投影。局部请求可用 `scope` 限定既有节点与 clip，越界整批拒绝。Apply 后仍为一次 Undo，不自动保存或导出。使用与边界见[白模库与摄影构图](editor-greybox-photography.md)。
 
-Assistant 还可使用 **Project Resources → Assets** 的[项目素材库](editor-asset-library.md)：先用 `query_asset_library` 查询登记后的模型、3D Gaussian、材质、纹理和环境，再用 `prepare_use_library_asset` 按稳定 ID 与版本加入隔离候选。返回的新场景资源 ID 可继续用于材质应用、`assign_texture` 贴图绑定和环境设置。连续放置与修改沿用同一个 proposal，Apply 后一次 Undo。用户通过 **Assets → Import** 导入项目素材，或在 **Source files** 选中文件后点击 **Import to project**；单纯浏览源文件不会将它登记进项目素材库。
+Assistant 与用户共享 **Asset Library** 的[项目、本地及内置素材](editor-asset-library.md)。`query_asset_library` 默认查询项目，结果中的 `sources` 提供已登记的本地库与内置来源；继续查询时使用对应 `library_source`。项目或本地模型、3D Gaussian、材质、纹理和环境通过 `prepare_use_library_asset` 按精确来源、ID 与版本加入隔离候选，内置条目提供对应的白模或角色动作创建操作。环境可用 `environment_target` 明确应用到 IBL、背景或两者，并遵循与手工编辑相同的语义分类和程序天空限制。
+
+候选中返回的场景资源 ID 可继续用于材质、贴图和环境操作，多次修改沿用同一个 proposal。准备、预览或 Discard 本地素材候选不会写入项目库；**Apply proposal** 才复制所需资源及依赖，转换为项目引用。Apply 后一次 Undo 撤销场景修改，已经复制的项目素材保留。用户通过统一导入窗口选择项目或本地库，导入不自动放置对象；单纯浏览 Source files 也不会登记素材。
 
 ## 连接模型服务
 
@@ -99,7 +101,7 @@ Assistant 在连接区域之外显示当前 **Run limits** 摘要。展开同名
 
 ## 从描述到可保存的场景
 
-1. 打开项目中的场景，或创建一个空场景。若希望使用现有模型，先通过普通内容浏览器导入 GLB/glTF 或 3DGS，让它成为已知资产来源。
+1. 打开项目中的场景，或创建一个空场景。若希望使用现有模型，先通过 **Import asset…** 将 GLB/glTF 或 3DGS 导入项目库或本地库。助手可以通过 **Asset Library** 的同一目录发现和使用它们；导入本身不向场景放置对象。
 2. 在 Assistant 中描述目标，点击 **Send**，也可在输入框中按 **Ctrl+Enter**。
 3. 助手按需要读取节点、材质、资源来源、行为描述和几何包围盒，然后提交结构化修改。编辑器会验证候选文档并加载其资源。
 4. 候选加载成功后，视口和检查面板显示候选内容，Assistant 显示 **Candidate visible — not applied**。展开 **Changes** 查看修改摘要；可以从摘要、层级树或内容库选择对象和资产，在 Inspector 中检查候选参数。
@@ -206,13 +208,13 @@ Assistant 的 **Animation inspection** 区域显示时间、加载状态和动�
 
 包围盒是构图辅助信息，不是精确碰撞几何。蒙皮、Morph、3DGS 等内容的边界可能是近似值。LookAt 当前支持根相机或仅包含平移的父节点链；父链含旋转或缩放时会明确拒绝，避免错误转换坐标空间。
 
-纹理工具只接受当前场景资产表中的稳定 ID，不接受任意路径或 URL。先用编辑器导入资源，再让助手查询 `textures`。背景的外观参数与实际渲染 uniform 会同时更新；切换到渐变时将背景倍率设为 `1`，避免继承旧 HDR 背景的强度。纯色背景查询另外返回实际硬件清屏颜色。IBL 照明和背景显示分别设置。程序化天空生效时，本版拒绝替换背景或 IBL 贴图，需先在编辑器中关闭天空。环境光与 IBL 相互独立，将 IBL 强度设为零不会自动清空环境光。
+纹理编辑工具只接受当前场景资产表中的稳定 ID，不接受任意路径或 URL。新导入的资源先由 `query_asset_library` 查询，再用 `prepare_use_library_asset` 加入候选，之后使用返回的场景资源 ID 编辑；`textures` 查询只列出已加入场景的纹理。背景的外观参数与实际渲染 uniform 会同时更新；切换到渐变时将背景倍率设为 `1`，避免继承旧 HDR 背景的强度。纯色背景查询另外返回实际硬件清屏颜色。IBL 照明和背景显示分别设置。程序化天空生效时，单独替换背景或 IBL 贴图会被拒绝；使用库环境的 `environment_target: both` 可以一起替换天空，也可先在编辑器中关闭天空。环境光与 IBL 相互独立，将 IBL 强度设为零不会自动清空环境光。
 
 色调映射与 Bloom 修改保留 LUT、暗角、颗粒等高级设置。曝光使用乘数；Gamma 是艺术调整，`1` 表示不调整，应保留当前值，不能把显示器的 sRGB 转换值直接填入。后处理、FXAA、TAA 需要 High Fidelity 渲染路径；多重采样会使该视口的 SSGI/SSR 不生效，但不改写这些效果的场景开关。助手可以查询当前视口、编辑器相机 AA 继承设置和渲染路径；这些本机偏好不随场景候选修改。精确检查场景相机画质时，可要求助手使用该相机查看候选。
 
 本版尚未开放以下工具能力：
 
-- 程序化天空创作、立方体背景贴图、SSAO/SSGI/SSR 的编辑和高级后处理；这些已有设置会被保留，其中屏幕空间效果提供只读摘要。
+- 程序化天空创作、SSAO/SSGI/SSR 的编辑和高级后处理；这些已有设置会被保留，其中屏幕空间效果提供只读摘要。库中的 Cube 环境可应用到背景，但尚无六张独立图片的组装工具。
 - 项目渲染器参数、编辑器相机偏好和高级阴影参数的编辑。
 - 自定义 shader/材质参数、SSSS 注册表、GPU 灯光创作和任意组件扩展。
 - 已有对象重新设置父节点、任意复杂子树或 prefab override 复制。删除不会自动移除其他对象的引用；存在这些依赖时会拒绝操作。

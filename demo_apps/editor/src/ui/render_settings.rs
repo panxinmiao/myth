@@ -27,9 +27,12 @@ pub enum EnvironmentImportTarget {
     Both,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnvironmentAction {
     ImportHdr(EnvironmentImportTarget),
+    Choose(EnvironmentImportTarget),
+    Locate(String),
+    SaveToLibrary(String),
 }
 
 #[derive(Default, Debug)]
@@ -142,6 +145,16 @@ pub fn draw_environment(
     settings: &mut SceneSettingsDocument,
     assets: &BTreeMap<String, AssetDocument>,
 ) -> EnvironmentOutput {
+    draw_environment_with_metadata(ui, settings, assets, &BTreeMap::new())
+}
+
+#[allow(clippy::float_cmp)]
+pub fn draw_environment_with_metadata(
+    ui: &mut Ui,
+    settings: &mut SceneSettingsDocument,
+    assets: &BTreeMap<String, AssetDocument>,
+    metadata: &BTreeMap<String, serde_json::Value>,
+) -> EnvironmentOutput {
     let mut out = EnvironmentOutput::default();
     egui::CollapsingHeader::new("Ambient light")
         .default_open(true)
@@ -187,19 +200,18 @@ pub fn draw_environment(
             }
         });
         if sky {
-            ui.weak("Procedural sky supplies IBL and takes priority over the stored map. Change Background to use a texture, or import into both below.");
-            if let Some(id) = &settings.environment.texture {
-                ui.label("Stored map (inactive):"); texture_label(ui, id, assets);
-            }
+            ui.weak("Procedural sky supplies IBL. Choose an environment for both below to replace the sky, or change Background first.");
         }
         ui.add_enabled_ui(!sky, |ui| {
-            out.changed |= texture_choice(ui, "IBL map", &mut settings.environment.texture, assets, TexturePurpose::Environment, true);
-            if ui.button("Import HDR for IBL...").clicked() { out.actions.push(EnvironmentAction::ImportHdr(EnvironmentImportTarget::Ibl)); }
+            environment_card(ui, "IBL environment", settings.environment.texture.as_deref(), assets, metadata, EnvironmentImportTarget::Ibl, &mut out.actions);
         });
         if ui.add_enabled(settings.environment.texture.is_some(), egui::Button::new("Clear stored IBL map")).clicked() {
             settings.environment.texture = None; out.changed = true;
         }
-        if ui.button("Import HDR for IBL + background...").clicked() { out.actions.push(EnvironmentAction::ImportHdr(EnvironmentImportTarget::Both)); }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Choose for IBL + background...").clicked() { out.actions.push(EnvironmentAction::Choose(EnvironmentImportTarget::Both)); }
+            if ui.button("Import for both...").clicked() { out.actions.push(EnvironmentAction::ImportHdr(EnvironmentImportTarget::Both)); }
+        });
         egui::CollapsingHeader::new("Environment bake quality").show(ui, |ui| {
             out.changed |= resolution(ui, "Base cube size", &mut settings.environment.base_cube_size, &[64, 128, 256, 512, 1024, 2048]);
             out.changed |= resolution(ui, "Reflection map size", &mut settings.environment.pmrem_size, &[32, 64, 128, 256, 512, 1024]);
@@ -207,9 +219,16 @@ pub fn draw_environment(
         });
     });
     egui::CollapsingHeader::new("Background").default_open(true).show(ui, |ui| {
-        out.changed |= draw_background(ui, settings, assets);
+        out.changed |= draw_background(ui, settings, assets, metadata, &mut out.actions);
         let sky = matches!(settings.background, BackgroundDocument::Procedural { .. });
-        if ui.add_enabled(!sky, egui::Button::new("Import HDR for background only...")).on_disabled_hover_text("Procedural sky also supplies IBL. Import into both, or change the background first.").clicked() { out.actions.push(EnvironmentAction::ImportHdr(EnvironmentImportTarget::Background)); }
+        if !matches!(settings.background, BackgroundDocument::Texture { .. }) {
+            ui.add_enabled_ui(!sky, |ui| {
+                environment_card(ui, "Background environment", None, assets, metadata, EnvironmentImportTarget::Background, &mut out.actions);
+            });
+        } else if ui.button("Clear background environment").clicked() {
+            settings.background = BackgroundDocument::Color { color: settings.background_uniforms.color_top };
+            out.changed = true;
+        }
         ui.weak("Image and color backgrounds do not add lighting. Procedural sky also supplies IBL.");
     });
     out
@@ -219,6 +238,8 @@ fn draw_background(
     ui: &mut Ui,
     settings: &mut SceneSettingsDocument,
     assets: &BTreeMap<String, AssetDocument>,
+    metadata: &BTreeMap<String, serde_json::Value>,
+    actions: &mut Vec<EnvironmentAction>,
 ) -> bool {
     let old_mode = match settings.background {
         BackgroundDocument::Color { .. } => 0,
@@ -227,10 +248,6 @@ fn draw_background(
         BackgroundDocument::Procedural { .. } => 3,
     };
     let mut mode = old_mode;
-    let first_texture = assets
-        .iter()
-        .find(|(_, asset)| texture_eligible(asset, TexturePurpose::Environment))
-        .map(|(id, _)| id);
     egui::ComboBox::from_id_salt("background-kind")
         .selected_text(["Solid color", "Gradient", "Texture", "Procedural sky"][mode])
         .show_ui(ui, |ui| {
@@ -238,11 +255,17 @@ fn draw_background(
                 .into_iter()
                 .enumerate()
             {
-                ui.add_enabled_ui(index != 2 || first_texture.is_some(), |ui| {
+                ui.add_enabled_ui(index != 2 || old_mode != 3, |ui| {
                     ui.selectable_value(&mut mode, index, label);
                 });
             }
         });
+    if mode == 2 && old_mode != 2 {
+        actions.push(EnvironmentAction::Choose(
+            EnvironmentImportTarget::Background,
+        ));
+        mode = old_mode;
+    }
     let mut changed = mode != old_mode;
     if changed {
         settings.background = match mode {
@@ -253,15 +276,7 @@ fn draw_background(
                 top: settings.background_uniforms.color_top,
                 bottom: settings.background_uniforms.color_bottom,
             },
-            2 => {
-                let id = first_texture.expect("texture mode requires a suitable texture");
-                BackgroundDocument::Texture {
-                    texture: id.clone(),
-                    rotation: settings.background_uniforms.rotation,
-                    intensity: settings.background_uniforms.intensity,
-                    mapping: background_mapping(assets.get(id)),
-                }
-            }
+            2 => unreachable!("texture mode is chosen through the environment library"),
             _ => {
                 let mut scene = Scene::new();
                 scene
@@ -298,20 +313,15 @@ fn draw_background(
         BackgroundDocument::Texture {
             texture, mapping, ..
         } => {
-            let mut selected = Some(texture.clone());
-            if texture_choice(
+            environment_card(
                 ui,
-                "Background map",
-                &mut selected,
+                "Background environment",
+                Some(texture),
                 assets,
-                TexturePurpose::Environment,
-                false,
-            ) && let Some(selected) = selected
-            {
-                *mapping = background_mapping(assets.get(&selected));
-                *texture = selected;
-                changed = true;
-            }
+                metadata,
+                EnvironmentImportTarget::Background,
+                actions,
+            );
             let dimension = assets.get(texture).and_then(texture_dimension);
             let old = *mapping;
             egui::ComboBox::from_id_salt("background-mapping")
@@ -796,9 +806,7 @@ pub fn draw_postprocess(
                     TexturePurpose::Lut,
                     true,
                 );
-                ui.weak(
-                    "Color grading accepts external .cube/.bin LUTs and native 3D textures.",
-                );
+                ui.weak("Color grading accepts external .cube/.bin LUTs and native 3D textures.");
                 changed |= number(
                     ui,
                     "LUT contribution",
@@ -1099,14 +1107,6 @@ fn texture_eligible(asset: &AssetDocument, purpose: TexturePurpose) -> bool {
     )
 }
 
-fn background_mapping(asset: Option<&AssetDocument>) -> BackgroundMappingDocument {
-    if asset.and_then(texture_dimension) == Some(wgpu::TextureViewDimension::Cube) {
-        BackgroundMappingDocument::Cube
-    } else {
-        BackgroundMappingDocument::Equirectangular
-    }
-}
-
 fn texture_name<'a>(id: &'a str, assets: &'a BTreeMap<String, AssetDocument>) -> &'a str {
     match assets.get(id) {
         Some(AssetDocument::Texture(
@@ -1120,8 +1120,54 @@ fn texture_name<'a>(id: &'a str, assets: &'a BTreeMap<String, AssetDocument>) ->
     }
 }
 
-fn texture_label(ui: &mut Ui, id: &str, assets: &BTreeMap<String, AssetDocument>) {
-    display_name::label(ui, texture_name(id, assets)).on_hover_text(id);
+fn environment_card(
+    ui: &mut Ui,
+    label: &str,
+    id: Option<&str>,
+    assets: &BTreeMap<String, AssetDocument>,
+    metadata: &BTreeMap<String, serde_json::Value>,
+    target: EnvironmentImportTarget,
+    actions: &mut Vec<EnvironmentAction>,
+) {
+    ui.push_id(label, |ui| {
+        ui.group(|ui| {
+            ui.strong(label);
+            if let Some(id) = id {
+                if let Some(binding) = crate::assets::library::environment::binding(metadata, id) {
+                    display_name::label(ui, &binding.name).on_hover_text(id);
+                    ui.weak(if binding.origin.is_some() {
+                        "Project asset · from local library"
+                    } else {
+                        "Project asset"
+                    });
+                } else {
+                    display_name::label(ui, texture_name(id, assets)).on_hover_text(id);
+                    ui.weak("Scene resource · existing binding");
+                    if ui.button("Save environment to library...").clicked() {
+                        actions.push(EnvironmentAction::SaveToLibrary(id.into()));
+                    }
+                }
+                if !assets.contains_key(id) {
+                    ui.colored_label(egui::Color32::YELLOW, "Resource is missing");
+                }
+            } else {
+                ui.weak("No environment selected");
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Choose environment...").clicked() {
+                    actions.push(EnvironmentAction::Choose(target));
+                }
+                if ui.button("Import environment...").clicked() {
+                    actions.push(EnvironmentAction::ImportHdr(target));
+                }
+                if let Some(id) = id
+                    && ui.button("Locate").clicked()
+                {
+                    actions.push(EnvironmentAction::Locate(id.into()));
+                }
+            });
+        });
+    });
 }
 
 fn texture_choice(

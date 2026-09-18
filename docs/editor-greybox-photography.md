@@ -4,7 +4,7 @@
 
 ## 在编辑器中使用
 
-打开底部 **Asset Library**，或使用 **Window → Asset Library**。这里集中显示内置白模，可按类别筛选，用名称、用途或标签搜索，并切换 Grid / List。单击素材在右侧 **Asset Inspector** 查看独立预览、尺寸、描述和标签；拖动预览可环绕，滚轮可缩放，Reset preview camera 恢复取景。预览不改变当前场景。
+打开底部 **Asset Library**，或使用 **Window → Asset Library**，将 **Source** 设为 **Built-in** 后选择白模页。可按类别筛选，用名称、用途或标签搜索，并切换 Grid / List。单击素材在右侧 **Asset Inspector** 查看独立预览、尺寸、描述和标签；拖动预览可环绕，滚轮可缩放，Reset preview camera 恢复取景。预览不改变当前场景。
 
 | 类别 | 当前白模 |
 | --- | --- |

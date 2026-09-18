@@ -34,17 +34,19 @@
 
 当前渲染器有一个必须明确的限制：**程序化天空同时生成 IBL，并且优先于存储的 IBL 贴图。** 在这个模式下，清除贴图并不会关闭天空的 IBL；要关闭照明，应将 IBL intensity 设为零。界面会显示存储贴图处于未使用状态，禁止产生无效操作的单独导入按钮。
 
-HDR/EXR 的导入提供三个明确的应用范围：
+IBL 与纹理背景使用环境资源卡。**Choose environment…** 打开[素材库](editor-asset-library.md)中的环境筛选，可以切换项目、本地库与内置来源，选择、预览后明确应用。**Import environment…** 先将 HDR、EXR 或支持的原生环境图像导入所选库，导入完成后再应用，不会立即改变照明。三个应用范围分别为：
 
 | 操作 | 改动 |
 | --- | --- |
-| Import HDR for IBL | 替换 IBL 贴图，保留背景 |
-| Import HDR for background only | 替换背景纹理，保留纹理 IBL |
-| Import HDR for IBL + background | 同时替换 IBL 与背景；原程序天空会被 HDR 背景替换 |
+| Apply to IBL | 加载或复用环境资源并替换 IBL 贴图，保留背景 |
+| Apply to background | 替换背景纹理，保留纹理 IBL |
+| Apply to IBL + background | 同时替换 IBL 与背景；原程序天空会被环境贴图背景替换 |
 
-若当前使用程序天空，前两个范围都不可用：它们无法独立保留当前背景/天空照明。应选择同时应用，或先主动切换背景类型。导入保留已有 Ambient、IBL 强度、旋转和背景亮度，强度为零时需要主动调高。
+若当前使用程序天空，前两个范围都不可用：它们无法独立保留当前背景/天空照明。应选择同时应用，或先主动切换背景类型。应用保留已有 Ambient、IBL 强度、旋转和背景亮度，强度为零时需要主动调高。资源加载与绑定作为一次 Undo；撤销绑定保留项目中的素材副本。
 
-背景纹理的 Cube/Panorama/Screen backdrop 选择受纹理维度约束。IBL 资源列表接受 2D 和 Cube 纹理；颜色 LUT 接受原生 3D 纹理以及外部 `.cube/.bin` LUT，不接受普通 PNG/HDR。新增 LUT 需先完成加载和格式校验才应用；Scene IO v5 保存来源路径，另存为调整引用，不重写原文件。
+背景纹理的 Cube/Panorama/Screen backdrop 选择受纹理维度约束。环境选择器仅列出分类为 Environment 的资源，不枚举模型导入附带的所有纹理。环境支持 2D 全景及原生 `.myth-image` Cube 图像；目前没有六张独立图片的 Cube 导入向导。旧场景现有的有效绑定保留并标记为场景资源；通过 **Save environment to library…** 可复制 HDR／Native 来源，或将已有 CPU 像素的普通、内嵌和生成图像自动保存为独立原生环境。
+
+颜色 LUT 接受原生 3D 纹理以及外部 `.cube/.bin` LUT，不接受普通 PNG/HDR。这里 `.cube` 是调色 LUT，并不是立方体环境文件。新增 LUT 需先完成加载和格式校验才应用；Scene IO v5 保存来源路径，另存为调整引用，不重写原文件。
 
 程序天空提供太阳/月亮方向与强度、星空强度与旋转、月面/星空纹理，以及主要大气散射参数。方向修改后会单位化，零向量被拒绝；未修改时不会调整已有值。未暴露的行星尺寸和其他字段会原样保留。Play 中的 Day/Night SceneLogic 可以继续更新它所控制的天空参数。
 

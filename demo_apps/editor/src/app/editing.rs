@@ -308,7 +308,9 @@ impl EditorApp {
             | UiAction::InspectBehavior(_) => {
                 unreachable!("handled content command")
             }
-            UiAction::ImportGaussian(format) => self.import_gaussian(None, format),
+            UiAction::ImportGaussian(_) => {
+                self.begin_library_import(crate::assets::library::LibraryKind::Gaussian, None, None)
+            }
             UiAction::AddOrbit(camera) => {
                 let mut document = self.session.document.clone();
                 match myth_scene_io::create_orbit_camera_behavior(&document, &camera, None) {
@@ -348,9 +350,34 @@ impl EditorApp {
             UiAction::Open => self.request(Intent::Open(None)),
             UiAction::Save => self.save(false),
             UiAction::SaveAs => self.save(true),
-            UiAction::ImportGltf => self.import(None),
-            UiAction::ImportTexture { hdr, environment } => self.import_texture(hdr, environment),
-            UiAction::ImportEnvironment(target) => self.import_texture_target(true, Some(target)),
+            UiAction::ImportGltf => {
+                self.begin_library_import(crate::assets::library::LibraryKind::Model, None, None)
+            }
+            UiAction::ImportTexture {
+                hdr,
+                environment: _,
+            } => self.begin_library_import(
+                if hdr {
+                    crate::assets::library::LibraryKind::Environment
+                } else {
+                    crate::assets::library::LibraryKind::Texture
+                },
+                None,
+                None,
+            ),
+            UiAction::ImportEnvironment(target) => self.begin_library_import(
+                crate::assets::library::LibraryKind::Environment,
+                None,
+                Some(target),
+            ),
+            UiAction::ChooseEnvironment(target) => {
+                if !self.block_unapplied() {
+                    self.ui_state.asset_workspace.selected = None;
+                    self.ui_state.asset_library.choose_environment(target);
+                    self.ui_state.dock = crate::ui::DockTab::Library;
+                }
+            }
+            UiAction::LocateLibraryAsset(id) => self.locate_library_asset(&id),
             UiAction::PreviewMaterial(id) => self.start_material_preview(id),
             UiAction::CloseMaterialPreview => self.close_material_preview(),
             UiAction::AlignCameraToView(id) => {

@@ -71,6 +71,16 @@ pub struct LibraryFile {
     pub sha256: String,
 }
 
+/// The exact shared-library version copied into a project. Paths deliberately
+/// remain machine-local preferences and never become project dependencies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryOrigin {
+    pub library_id: String,
+    pub asset_id: String,
+    pub revision: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntry {
@@ -87,6 +97,9 @@ pub struct LibraryEntry {
     pub root_asset: Option<String>,
     #[serde(default)]
     pub facts: LibraryFacts,
+    // Omitting absent provenance preserves every pre-existing entry digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<LibraryOrigin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -294,6 +307,130 @@ pub fn stage_file(
         kind == LibraryKind::Model,
     )?;
     staged.entry.revision = revision(&staged.entry)?;
+    Ok(staged)
+}
+
+/// Promote an authored environment resource without rewriting its source file
+/// or adding another scene instance. Embedded/generated textures must first be
+/// exported to an owned native image so their complete data can be copied.
+pub fn stage_environment(
+    project_root: &Path,
+    document: &SceneDocument,
+    source_base: &Path,
+    asset_id: &str,
+    metadata: AssetMetadata,
+) -> Result<StagedEntry> {
+    if !super::environment::is_environment_asset(document, asset_id) {
+        return Err(error(
+            "Choose an environment resource before saving it to the library.",
+        ));
+    }
+    let (uri, color_space) = match document.assets.get(asset_id) {
+        Some(AssetDocument::Texture(myth_scene_io::TextureDocument::Hdr { uri })) => {
+            (uri, TextureColorSpace::Linear)
+        }
+        Some(AssetDocument::Texture(myth_scene_io::TextureDocument::Native {
+            uri,
+            settings,
+            ..
+        })) => {
+            let color_space = match settings.color_space {
+                myth::assets::native_image::NativeColorSpace::Srgb => TextureColorSpace::Srgb,
+                myth::assets::native_image::NativeColorSpace::Linear => TextureColorSpace::Linear,
+            };
+            (uri, color_space)
+        }
+        _ => {
+            return Err(error(
+                "This environment uses embedded or generated image data. Export it as an owned native image before saving it to the library.",
+            ));
+        }
+    };
+    if has_scheme(uri) {
+        return Err(error(
+            "Environment library imports require a local image file.",
+        ));
+    }
+    let path =
+        myth_scene_io::resolve_asset_uri(source_base, uri).map_err(|e| error(e.to_string()))?;
+    stage_file(
+        project_root,
+        Path::new(&path),
+        LibraryKind::Environment,
+        metadata,
+        color_space,
+    )
+}
+
+/// Snapshot CPU-resident environment pixels directly into an owned library
+/// stage. This promotes embedded/generated scene resources without temporary
+/// external files, changing the source image, or requiring the original model.
+pub fn stage_native_environment(
+    project_root: &Path,
+    image: &myth::resources::Image,
+    color_space: TextureColorSpace,
+    metadata: AssetMetadata,
+) -> Result<StagedEntry> {
+    validate_metadata(&metadata)?;
+    if image.dimension != myth::resources::ImageDimension::D2
+        || !(image.depth == 1 || (image.depth == 6 && image.width == image.height))
+    {
+        return Err(error(
+            "Environment snapshots require a 2D panorama or six square cubemap faces.",
+        ));
+    }
+    // The native codec checks bounded dimensions, resident tightly-packed
+    // pixels, metadata and the 512 MiB file limit before allocating its output.
+    let bytes = myth::assets::native_image::encode_image(image)
+        .map_err(|detail| error(format!("Could not snapshot this environment: {detail}")))?;
+    let mut staged = new_stage(
+        project_root,
+        LibraryKind::Environment,
+        metadata,
+        color_space,
+        "environment.myth-image".into(),
+        None,
+    )?;
+    write_generated(&mut staged, "environment.myth-image", &bytes)?;
+    staged.entry.revision = revision(&staged.entry)?;
+    Ok(staged)
+}
+
+/// Copy one verified, immutable entry with all its declared dependencies. The
+/// caller owns publication; no catalog changes are made while staging.
+pub(super) fn stage_adopted_entry(
+    project_root: &Path,
+    source_root: &Path,
+    entry: &LibraryEntry,
+    origin: LibraryOrigin,
+) -> Result<StagedEntry> {
+    validate_entry(entry)?;
+    regular_directory(source_root)?;
+    // Each copied member is compared with the already-verified source manifest
+    // below; hashing the complete source again would add an unnecessary pass
+    // over potentially multi-gigabyte models and splat data.
+    let mut staged = new_stage(
+        project_root,
+        entry.kind,
+        entry.metadata.clone(),
+        entry.color_space,
+        entry.source.clone(),
+        entry.root_asset.clone(),
+    )?;
+    for member in &entry.files {
+        copy_file(&mut staged, &source_root.join(&member.path), &member.path)?;
+        if staged.entry.files.last() != Some(member) {
+            return Err(error(
+                "A shared asset changed while copying; refresh and try again.",
+            ));
+        }
+    }
+    staged.entry.facts = entry.facts.clone();
+    staged.entry.origin = Some(origin);
+    staged.entry.files.sort_by(|a, b| a.path.cmp(&b.path));
+    staged.entry.revision = revision(&staged.entry)?;
+    validate_entry(&staged.entry)?;
+    verify_files(&staged.root, &staged.entry)?;
     Ok(staged)
 }
 
@@ -673,6 +810,7 @@ fn new_stage(
         files: Vec::new(),
         root_asset,
         facts: LibraryFacts::default(),
+        origin: None,
     };
     Ok(StagedEntry {
         entry,
@@ -1066,6 +1204,17 @@ pub(super) fn validate_entry(entry: &LibraryEntry) -> Result<()> {
         return Err(error("Asset ID must be a canonical UUID."));
     }
     validate_metadata(&entry.metadata)?;
+    if let Some(origin) = &entry.origin
+        && (uuid::Uuid::parse_str(&origin.library_id).is_err()
+            || origin.library_id.len() != 36
+            || uuid::Uuid::parse_str(&origin.asset_id).is_err()
+            || origin.asset_id.len() != 36
+            || !digest_valid(&origin.revision))
+    {
+        return Err(error(
+            "Asset origin requires library and asset UUIDs and an exact revision.",
+        ));
+    }
     if entry.files.is_empty() || entry.files.len() > MAX_FILES {
         return Err(error("Asset file manifest is empty or exceeds 4096 files."));
     }

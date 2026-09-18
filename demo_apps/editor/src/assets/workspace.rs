@@ -12,7 +12,15 @@ use egui::{Color32, Sense, Ui};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetSelection {
-    Project { id: String, revision: String },
+    Project {
+        id: String,
+        revision: String,
+    },
+    Local {
+        library: String,
+        id: String,
+        revision: String,
+    },
     Builtin(ProxyKind),
     Character(String),
     Motion(String),
@@ -24,6 +32,11 @@ impl AssetSelection {
     pub fn key(&self) -> String {
         match self {
             Self::Project { id, revision } => format!("project:{id}:{revision}"),
+            Self::Local {
+                library,
+                id,
+                revision,
+            } => format!("local:{library}:{id}:{revision}"),
             Self::Builtin(kind) => format!("builtin:{}", kind.id()),
             Self::Character(id) => format!("character:{id}"),
             Self::Motion(id) => format!("motion:{id}"),
@@ -583,5 +596,17 @@ mod tests {
         };
         assert_ne!(a.key(), b.key());
         assert_ne!(a.key(), AssetSelection::File("chair".into()).key());
+        let local = AssetSelection::Local {
+            library: "one".into(),
+            id: "chair".into(),
+            revision: "one".into(),
+        };
+        let other = AssetSelection::Local {
+            library: "two".into(),
+            id: "chair".into(),
+            revision: "one".into(),
+        };
+        assert_ne!(a.key(), local.key());
+        assert_ne!(local.key(), other.key());
     }
 }

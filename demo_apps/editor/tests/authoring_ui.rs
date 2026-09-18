@@ -1,16 +1,16 @@
 //! Exercise the actual editor panels and menu actions using egui pointer events.
 
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
-use myth_editor::demo_support::gpu_fields;
 use myth_editor::assets::gaussian::import::GaussianImportFormat;
+use myth_editor::demo_support::gpu_fields;
 use myth_editor::scene::session::AddKind;
+use myth_editor::scene::workflow;
 use myth_editor::ui;
 use myth_editor::ui::InspectorTab;
 use myth_editor::ui::UiAction;
 use myth_editor::ui::UiInput;
 use myth_editor::ui::UiOutput;
 use myth_editor::ui::UiState;
-use myth_editor::scene::workflow;
 use myth_scene_io::{AssetDocument, CameraDocument, MaterialDocument, NodeDocument, SceneDocument};
 
 struct Harness {
@@ -247,7 +247,7 @@ fn perspective_lighting_range_can_be_enabled_edited_saved_and_returned_to_auto()
 }
 
 #[test]
-fn file_menu_exposes_empty_scene_and_both_gaussian_import_paths() {
+fn file_menu_exposes_empty_scene_and_library_import_without_placing_assets() {
     let mut h = Harness::new();
     h.warm();
     h.open_menu("File");
@@ -259,23 +259,26 @@ fn file_menu_exposes_empty_scene_and_both_gaussian_import_paths() {
     );
     h.warm();
     h.open_menu("File");
+    h.open_menu("Import to asset library");
     assert!(
-        h.click_text("Import 3D Gaussian...")
+        h.click_text("3D Gaussian...")
             .actions
             .iter()
             .any(|action| matches!(action, UiAction::ImportGaussian(GaussianImportFormat::Auto)))
     );
     h.warm();
     h.open_menu("File");
+    let before = h.document.clone();
+    let output = h.click_text("Import asset…");
     assert!(
-        h.click_text("Import Memory Grove surfels...")
-            .actions
-            .iter()
-            .any(|action| matches!(
-                action,
-                UiAction::ImportGaussian(GaussianImportFormat::MemoryGroveSurfels)
-            ))
+        output.actions.is_empty(),
+        "opening import settings must not place or publish assets"
     );
+    h.warm();
+    assert!(h.has_text("Destination"));
+    assert!(h.has_text("Import asset"));
+    assert_eq!(h.state.dock, ui::DockTab::Library);
+    assert_eq!(h.document, before);
 }
 
 #[test]
@@ -348,7 +351,10 @@ fn dense_content_browser_does_not_expand_over_the_viewport_across_frames() {
         );
     }
     h.click_text("Tiles");
-    assert!(h.state.content.tiles, "the actual tile control must switch the resource browser");
+    assert!(
+        h.state.content.tiles,
+        "the actual tile control must switch the resource browser"
+    );
     for _ in 0..10 {
         assert!(
             h.frame(Vec::new()).viewport.height() > 400.0,

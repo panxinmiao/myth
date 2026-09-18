@@ -1,7 +1,7 @@
 //! UI composition. Panels return document commands for the application to execute.
 
-pub mod display_name;
 mod asset_workspace;
+pub mod display_name;
 mod fonts;
 mod hierarchy;
 mod inspector;
@@ -12,9 +12,9 @@ mod state;
 mod widgets;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod asset_workspace_tests;
+#[cfg(test)]
+mod tests;
 
 pub use crate::viewport::interaction::{TransformMode, TransformSpace};
 pub use state::{DockTab, InspectorTab, UiAction, UiInput, UiOutput, UiState};
@@ -53,8 +53,10 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
     let mut actions = Vec::new();
     state.asset_workspace.visible_assets.clear();
     state.asset_workspace.preview.requested = false;
-    if let Some(crate::assets::workspace::AssetSelection::Project { id, revision }) = &mut state.asset_workspace.selected
-        && let Some(catalog) = &state.asset_library.catalog {
+    if let Some(crate::assets::workspace::AssetSelection::Project { id, revision }) =
+        &mut state.asset_workspace.selected
+        && let Some(catalog) = &state.asset_library.project_catalog
+    {
         if let Some(entry) = catalog.entries.get(id) {
             revision.clone_from(&entry.revision);
         } else {
@@ -67,8 +69,20 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         state.asset_workspace.page = crate::assets::workspace::ProjectPage::Assets;
     }
     if std::mem::take(&mut state.previs.library.open) {
+        state
+            .asset_library
+            .select_source(crate::assets::library::local::LibrarySource::Builtin);
         state.dock = DockTab::Library;
     }
+    actions.extend(
+        crate::assets::library::panel::draw_import_dialog(
+            root_ui.ctx(),
+            &mut state.asset_library,
+            !input.busy && !input.playing,
+        )
+        .into_iter()
+        .map(UiAction::AssetLibrary),
+    );
     let previous_inspector = state.inspector;
     let editable = !input.busy && !input.playing;
     let quick_editable = editable && state.pending_panels().is_empty();
@@ -302,8 +316,9 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                 });
         });
 
-    let authoring_dock =
-        state.dock == DockTab::Animation && (state.animation_authoring || state.animation_sequence) && !input.playing;
+    let authoring_dock = state.dock == DockTab::Animation
+        && (state.animation_authoring || state.animation_sequence)
+        && !input.playing;
     let maximized = state.dock == DockTab::Animation && state.animation_maximized;
     let available_height = root_ui.available_height();
     let maximum_height = (available_height - 150.0).max(120.0);
@@ -381,7 +396,9 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         });
         ui.separator();
         match state.dock {
-            DockTab::Library => asset_workspace::builtin_library(ui, state),
+            DockTab::Library => {
+                asset_workspace::asset_library(ui, state, &input, editable, &mut actions)
+            }
             DockTab::Previs => actions.extend(
                 crate::previs::panel::draw(
                     ui,
@@ -417,35 +434,46 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                     // Share one wrapping toolbar so choosing the Sequence page
                     // does not take a track row away from the existing Clips UI.
                     if !state.animation_sequence {
-                    if ui
-                        .add_enabled_ui(!input.playing, |ui| {
-                            ui.selectable_label(
-                                state.animation_authoring && !input.playing,
-                                "Authoring",
+                        if ui
+                            .add_enabled_ui(!input.playing, |ui| {
+                                ui.selectable_label(
+                                    state.animation_authoring && !input.playing,
+                                    "Authoring",
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            state.animation_authoring = true;
+                        }
+                        if ui
+                            .selectable_label(
+                                !state.animation_authoring || input.playing,
+                                "Playback / startup",
                             )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        state.animation_authoring = true;
-                    }
-                    if ui
-                        .selectable_label(
-                            !state.animation_authoring || input.playing,
-                            "Playback / startup",
-                        )
-                        .clicked()
-                    {
-                        state.animation_authoring = false;
-                    }
+                            .clicked()
+                        {
+                            state.animation_authoring = false;
+                        }
                     }
                 });
                 if state.animation_sequence {
-                    let other_draft = state.pending_panels().iter().any(|panel| *panel != "Sequence");
-                    actions.extend(crate::animation::sequence_panel::draw(
-                        ui, &mut state.sequence, input.document, editable && !other_draft,
-                        input.busy || other_draft, input.playing,
-                    ).into_iter().map(UiAction::Sequence));
+                    let other_draft = state
+                        .pending_panels()
+                        .iter()
+                        .any(|panel| *panel != "Sequence");
+                    actions.extend(
+                        crate::animation::sequence_panel::draw(
+                            ui,
+                            &mut state.sequence,
+                            input.document,
+                            editable && !other_draft,
+                            input.busy || other_draft,
+                            input.playing,
+                        )
+                        .into_iter()
+                        .map(UiAction::Sequence),
+                    );
                 } else if state.animation_authoring && !input.playing {
                     let before = state.workbench.selection();
                     let commands = animation_workbench::draw(
@@ -655,8 +683,12 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             .into_iter()
             .map(UiAction::Previs),
     );
-    if let Some(command) = crate::project::manager::draw_manager(root_ui.ctx(), &mut state.project_manager,
-        state.project.catalog.project.as_ref(), editable) {
+    if let Some(command) = crate::project::manager::draw_manager(
+        root_ui.ctx(),
+        &mut state.project_manager,
+        state.project.catalog.project.as_ref(),
+        editable,
+    ) {
         actions.push(UiAction::ProjectManager(command));
     }
     actions.extend(
@@ -672,8 +704,11 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
     );
     let (response, overlay_blocked) = central.inner;
     let viewport_blocked = popup_was_open || overlay_blocked;
-    if editable && !viewport_blocked && let Some(payload) = response.dnd_release_payload::<crate::assets::workspace::AssetDrag>()
-        && let Some(action) = asset_workspace::drop_asset(&payload.0, state, &input) {
+    if editable
+        && !viewport_blocked
+        && let Some(payload) = response.dnd_release_payload::<crate::assets::workspace::AssetDrag>()
+        && let Some(action) = asset_workspace::drop_asset(&payload.0, state, &input)
+    {
         actions.push(action);
     }
     if let Some((animation, sequence, material, logic, keyframes, workbench)) = pending_panels {

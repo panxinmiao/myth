@@ -50,6 +50,7 @@ fn entry(kind: LibraryKind, source: &str) -> LibraryEntry {
         files: vec![],
         root_asset: None,
         facts: LibraryFacts::default(),
+        origin: None,
     }
 }
 
@@ -63,6 +64,199 @@ fn png(directory: &Directory) -> PathBuf {
         .save(&path)
         .unwrap();
     path
+}
+
+fn native_environment(directory: &Directory, cube: bool) -> PathBuf {
+    use myth::assets::native_image::encode_image;
+    use myth::resources::{Image, ImageDimension, PixelFormat};
+    let layers = if cube { 6 } else { 1 };
+    let image = Image::new(
+        2,
+        2,
+        layers,
+        ImageDimension::D2,
+        PixelFormat::Rgba8Unorm,
+        Some(vec![128; (2 * 2 * layers * 4) as usize]),
+    );
+    let path = directory.0.join("environment.myth-image");
+    std::fs::write(&path, encode_image(&image).unwrap()).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn native_environment_reuses_scene_asset_and_bindings_are_one_undo() {
+    for cube in [false, true] {
+        let directory = Directory::new();
+        let path = native_environment(&directory, cube);
+        let original_bytes = std::fs::read(&path).unwrap();
+        let source = entry(LibraryKind::Environment, "environment.myth-image");
+        let initial = empty_session(&directory);
+        let before = initial.document.clone();
+        let (mut applied, loaded, imported) = apply_environment(
+            initial,
+            ResolvedEntry {
+                entry: source.clone(),
+                path: path.clone(),
+            },
+            EnvironmentImportTarget::Both,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.document.assets.len(), 1);
+        assert_eq!(
+            applied.document.settings.environment.texture.as_deref(),
+            Some(imported.id.as_str())
+        );
+        let myth_scene_io::BackgroundDocument::Texture {
+            texture, mapping, ..
+        } = &applied.document.settings.background
+        else {
+            panic!("background");
+        };
+        assert_eq!(texture, &imported.id);
+        assert_eq!(
+            *mapping,
+            if cube {
+                myth_scene_io::BackgroundMappingDocument::Cube
+            } else {
+                myth_scene_io::BackgroundMappingDocument::Equirectangular
+            }
+        );
+        let binding =
+            environment::binding(&applied.document.editor_metadata, &imported.id).unwrap();
+        assert_eq!(binding.asset_id, source.id);
+        let handle = loaded.bindings.assets.textures[&imported.id];
+        assert_eq!(
+            loaded.assets.textures.get(handle).unwrap().view_dimension,
+            if cube {
+                wgpu::TextureViewDimension::Cube
+            } else {
+                wgpu::TextureViewDimension::D2
+            }
+        );
+        let saved = applied.document.clone();
+        assert!(applied.undo());
+        assert_eq!(applied.document, before);
+        assert!(!applied.undo());
+        assert!(applied.redo());
+        assert_eq!(applied.document, saved);
+        let (mut reused, _, second) = apply_environment(
+            applied,
+            ResolvedEntry {
+                entry: source.clone(),
+                path: path.clone(),
+            },
+            EnvironmentImportTarget::Ibl,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.id, imported.id);
+        assert_eq!(reused.document, saved);
+        assert!(reused.undo());
+        assert_eq!(
+            reused.document, before,
+            "reapplying the same map adds no history step"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+    }
+}
+
+#[tokio::test]
+async fn environment_apply_rejects_ordinary_assets_and_atomic_procedural_sky_conflicts() {
+    let directory = Directory::new();
+    let path = png(&directory);
+    let session = empty_session(&directory);
+    assert!(
+        apply_environment(
+            session.clone(),
+            ResolvedEntry {
+                entry: entry(LibraryKind::Texture, "surface.png"),
+                path
+            },
+            EnvironmentImportTarget::Ibl
+        )
+        .await
+        .is_err()
+    );
+    let mut runtime = myth::scene::Scene::new();
+    runtime
+        .background
+        .set_mode(myth::scene::BackgroundMode::Procedural(
+            myth::scene::ProceduralSkyParams::default(),
+        ));
+    let mut sky = session.document.clone();
+    sky.settings =
+        myth_scene_io::SceneSettingsDocument::capture(&runtime, |_| unreachable!()).unwrap();
+    let sky = EditorSession::from_document(sky, directory.0.clone(), None).unwrap();
+    let original = sky.document.clone();
+    for target in [
+        EnvironmentImportTarget::Ibl,
+        EnvironmentImportTarget::Background,
+    ] {
+        let result = apply_environment(
+            sky.clone(),
+            ResolvedEntry {
+                entry: entry(LibraryKind::Environment, "missing.hdr"),
+                path: directory.0.join("missing.hdr"),
+            },
+            target,
+        )
+        .await;
+        let error = result.err().expect("sky conflict").to_string();
+        assert!(error.contains("Procedural sky"), "{error}");
+        assert_eq!(sky.document, original);
+        assert!(!sky.can_undo());
+    }
+}
+
+#[tokio::test]
+async fn repeated_local_environment_proposal_reuses_adopted_project_identity() {
+    let directory = Directory::new();
+    let path = native_environment(&directory, true);
+    let mut shared = entry(LibraryKind::Environment, "environment.myth-image");
+    shared.origin = Some(crate::assets::library::LibraryOrigin {
+        library_id: uuid::Uuid::new_v4().to_string(),
+        asset_id: shared.id.clone(),
+        revision: shared.revision.clone(),
+    });
+    let mut adopted = shared.clone();
+    adopted.id = uuid::Uuid::new_v4().to_string();
+    adopted.revision = "project-owned-revision".into();
+    let (first, _, texture) = apply_environment(
+        empty_session(&directory),
+        ResolvedEntry {
+            entry: adopted,
+            path: path.clone(),
+        },
+        EnvironmentImportTarget::Both,
+    )
+    .await
+    .unwrap();
+    let before = first.document.clone();
+    let (second, _, reused) = apply_environment(
+        first,
+        ResolvedEntry {
+            entry: shared.clone(),
+            path: path.clone(),
+        },
+        EnvironmentImportTarget::Ibl,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reused.id, texture.id);
+    assert_eq!(second.document, before);
+    assert_eq!(second.document.assets.len(), 1);
+    let mut other_library = shared.clone();
+    other_library.origin.as_mut().unwrap().library_id = uuid::Uuid::new_v4().to_string();
+    assert!(
+        environment::existing(&second.document, &other_library).is_none(),
+        "bare source IDs never alias between libraries"
+    );
+    shared.origin.as_mut().unwrap().revision = "new-source-revision".into();
+    assert!(
+        environment::existing(&second.document, &shared).is_none(),
+        "a new source revision is a distinct resource"
+    );
 }
 
 #[tokio::test]

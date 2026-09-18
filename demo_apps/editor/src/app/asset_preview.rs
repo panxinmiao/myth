@@ -249,7 +249,8 @@ impl AssetPreviewWorkspace {
         let selected_key = selected.as_ref().map(AssetSelection::key);
         for (key, scene) in &mut self.scenes {
             if selected_key.as_ref() != Some(key)
-                && let Some(motion) = &mut scene.motion {
+                && let Some(motion) = &mut scene.motion
+            {
                 motion.suspend();
             }
         }
@@ -675,12 +676,76 @@ async fn load(selection: AssetSelection, root: Option<PathBuf>) -> LoadResult {
                 .map_err(|e| e.to_string())?;
             Ok(PreparedPreview::new(loaded, None, false, true))
         }
-        AssetSelection::Project { id, revision } => {
-            let root = root.ok_or("Open a project before previewing its assets")?;
+        selection @ (AssetSelection::Project { .. } | AssetSelection::Local { .. }) => {
+            let (root, id, revision) = match selection {
+                AssetSelection::Project { id, revision } => (
+                    root.ok_or("Open a project before previewing its assets")?,
+                    id,
+                    revision,
+                ),
+                AssetSelection::Local {
+                    library: library_id,
+                    id,
+                    revision,
+                } => {
+                    let local_root = tokio::task::spawn_blocking(move || {
+                        library::local::load_default()?
+                            .get(&library_id)
+                            .map(|local| local.root.clone())
+                            .ok_or_else(|| "Local library is no longer registered".to_owned())
+                    })
+                    .await
+                    .map_err(|error| error.to_string())??;
+                    (local_root, id, revision)
+                }
+                _ => unreachable!(),
+            };
             let resolved =
                 tokio::task::spawn_blocking(move || library::resolve_entry(&root, &id, &revision))
                     .await
                     .map_err(|e| e.to_string())??;
+            if matches!(
+                resolved.entry.kind,
+                LibraryKind::Environment | LibraryKind::Texture
+            ) && resolved
+                .path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("myth-image"))
+            {
+                let base = resolved
+                    .path
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .to_path_buf();
+                let kind = resolved.entry.kind;
+                let path = resolved.path.clone();
+                let color_space = resolved.entry.color_space;
+                let (recipe, size) = tokio::task::spawn_blocking(move || {
+                    library::usage::texture_document_with_size(&resolved.entry, &resolved.path)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+                let mut document = image_document(&path, kind, color_space, size.unwrap_or((1, 1)));
+                if recipe.view_dimension() == wgpu::TextureViewDimension::Cube
+                    && let BackgroundDocument::Texture { mapping, .. } =
+                        &mut document.settings.background
+                {
+                    *mapping = BackgroundMappingDocument::Cube;
+                }
+                document
+                    .assets
+                    .insert("preview-image".into(), AssetDocument::Texture(recipe));
+                let loaded = workflow::instantiate_document(&document, &base)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(PreparedPreview::new(
+                    loaded,
+                    (kind == LibraryKind::Environment).then(unit_bounds),
+                    kind == LibraryKind::Texture,
+                    false,
+                ));
+            }
             if resolved.entry.kind != LibraryKind::Material {
                 return load_file(
                     resolved.path,
@@ -1012,7 +1077,10 @@ mod tests {
         assert!(!state.preview.failed);
         assert!(!workspace.failures.contains_key(&key));
         assert_eq!(workspace.loading.as_ref().unwrap().key, key);
-        assert_eq!(state.preview.status.as_deref(), Some("Loading asset preview…"));
+        assert_eq!(
+            state.preview.status.as_deref(),
+            Some("Loading asset preview…")
+        );
     }
 
     #[expect(clippy::float_cmp, reason = "The power-of-two aspect fixture produces exactly representable dimensions.")]
@@ -1034,6 +1102,84 @@ mod tests {
         ));
         assert!(
             matches!(&document.assets["preview-geometry"], AssetDocument::Geometry(GeometryDocument::Plane { size }) if *size == [4.0, 2.0])
+        );
+    }
+
+    #[tokio::test]
+    async fn native_project_texture_preview_preserves_non_square_pixel_aspect() {
+        use myth::assets::native_image::encode_image;
+        use myth::resources::{ColorSpace, Image, ImageDimension, PixelFormat};
+
+        struct PreviewDirectory(PathBuf);
+        impl Drop for PreviewDirectory {
+            fn drop(&mut self) {
+                assert_eq!(self.0.parent(), Some(std::env::temp_dir().as_path()));
+                assert!(
+                    self.0
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("myth-native-preview-")
+                );
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = PreviewDirectory(
+            std::env::temp_dir().join(format!("myth-native-preview-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&directory.0).unwrap();
+        let source = directory.0.join("wide.myth-image");
+        let image = Image::new(
+            2,
+            1,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(vec![255, 0, 0, 255, 0, 255, 0, 255]),
+        );
+        std::fs::write(&source, encode_image(&image).unwrap()).unwrap();
+        let staged = library::stage_file(
+            &directory.0,
+            &source,
+            LibraryKind::Texture,
+            library::AssetMetadata {
+                name: "Wide native image".into(),
+                ..Default::default()
+            },
+            TextureColorSpace::Linear,
+        )
+        .unwrap();
+        let id = staged.entry.id.clone();
+        let entry = staged.publish().unwrap().entries.remove(&id).unwrap();
+        let preview = load(
+            AssetSelection::Project {
+                id,
+                revision: entry.revision,
+            },
+            Some(directory.0.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(preview.flat);
+        assert!(
+            preview.fixed_bounds.is_none(),
+            "framing must use the actual image plane"
+        );
+        let size = scene_bounds(&preview.loaded).size();
+        assert!(
+            (size.x / size.y - 2.0).abs() < 1.0e-6,
+            "a 2:1 native texture must not be stretched into a square: {size:?}"
+        );
+        let texture = preview.loaded.bindings.assets.textures["preview-image"];
+        assert_eq!(
+            preview
+                .loaded
+                .assets
+                .textures
+                .get(texture)
+                .unwrap()
+                .color_space,
+            ColorSpace::Linear
         );
     }
 

@@ -37,6 +37,7 @@ where
 pub enum BackgroundTextureMapping {
     Equirectangular,
     Planar,
+    Cube,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -296,10 +297,19 @@ pub(super) fn set_ibl_texture(
 ) -> Result<()> {
     if let Some(id) = &texture_id {
         require_nonprocedural(document)?;
-        require_texture_2d(document, id)?;
+        require_environment(document, id)?;
     }
     document.settings.environment.texture = texture_id;
     document.validate()
+}
+
+fn require_environment(document: &SceneDocument, id: &str) -> Result<()> {
+    if !crate::assets::library::environment::is_environment_asset(document, id) {
+        return Err(invalid(
+            "texture_id must identify an Environment asset (2D panorama or cubemap), or an existing legacy environment binding; ordinary textures and model dependencies are not environment maps",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn set_background(
@@ -330,7 +340,11 @@ pub(super) fn set_background(
             intensity,
             rotation_radians,
         } => {
-            require_texture_2d(document, &texture_id)?;
+            if mapping == BackgroundTextureMapping::Planar {
+                require_texture_2d(document, &texture_id)?;
+            } else {
+                require_environment(document, &texture_id)?;
+            }
             bounded(intensity, 0.0, 1.0e6, "background intensity")?;
             rotation(rotation_radians)?;
             document.settings.background = BackgroundDocument::Texture {
@@ -340,6 +354,7 @@ pub(super) fn set_background(
                         BackgroundMappingDocument::Equirectangular
                     }
                     BackgroundTextureMapping::Planar => BackgroundMappingDocument::Planar,
+                    BackgroundTextureMapping::Cube => BackgroundMappingDocument::Cube,
                 },
                 rotation: rotation_radians,
                 intensity,

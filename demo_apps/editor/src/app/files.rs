@@ -16,8 +16,10 @@ impl EditorApp {
     pub(super) fn request(&mut self, intent: Intent) {
         if let Intent::NewProject(template) = intent {
             self.project_manager_action(crate::project::manager::ManagerCommand::New(
-                template.map_or(crate::project::manager::ProjectTemplate::Basic3D,
-                    crate::project::manager::ProjectTemplate::Showcase),
+                template.map_or(
+                    crate::project::manager::ProjectTemplate::Basic3D,
+                    crate::project::manager::ProjectTemplate::Showcase,
+                ),
             ));
             return;
         }
@@ -68,8 +70,10 @@ impl EditorApp {
         match intent {
             Intent::NewProject(template) => {
                 self.project_manager_action(crate::project::manager::ManagerCommand::New(
-                    template.map_or(crate::project::manager::ProjectTemplate::Basic3D,
-                        crate::project::manager::ProjectTemplate::Showcase),
+                    template.map_or(
+                        crate::project::manager::ProjectTemplate::Basic3D,
+                        crate::project::manager::ProjectTemplate::Showcase,
+                    ),
                 ));
             }
             Intent::CreateProject(request) => {
@@ -79,7 +83,8 @@ impl EditorApp {
                 };
                 self.spawn(async move {
                     flush.await?;
-                    let install = Box::pin(project_workspace::create_from_request(request, renderer)).await?;
+                    let install =
+                        Box::pin(project_workspace::create_from_request(request, renderer)).await?;
                     Ok(TaskResult::Workspace {
                         install: Box::new(install),
                         saved: false,
@@ -378,11 +383,12 @@ impl EditorApp {
         use crate::assets::browser::Command;
         match command {
             Command::Project(command) => self.project_action(command),
-            Command::ImportModel => self.import(None),
-            Command::ImportGaussian => self.import_gaussian(
-                None,
-                crate::assets::gaussian::import::GaussianImportFormat::Auto,
-            ),
+            Command::ImportModel => {
+                self.begin_library_import(crate::assets::library::LibraryKind::Model, None, None)
+            }
+            Command::ImportGaussian => {
+                self.begin_library_import(crate::assets::library::LibraryKind::Gaussian, None, None)
+            }
             Command::SelectNode(node) => {
                 self.session.selected = Some(node);
                 self.ui_state.inspect_node();
@@ -446,93 +452,6 @@ impl EditorApp {
         }
     }
 
-    pub(super) fn import_gaussian(
-        &mut self,
-        path: Option<PathBuf>,
-        format: crate::assets::gaussian::import::GaussianImportFormat,
-    ) {
-        if self.block_unapplied()
-            || self.task.is_some()
-            || self.preview.is_some()
-            || self.modal.is_some()
-            || self.review.is_some()
-        {
-            return;
-        }
-        self.viewport.cancel(&mut self.loaded);
-        self.finish_inspector();
-        let session = self.session.clone();
-        self.spawn(async move {
-            let path = if let Some(path) = path {
-                path
-            } else {
-                let dialog = rfd::AsyncFileDialog::new().set_title("Import 3D Gaussian asset");
-                let dialog = if format
-                    == crate::assets::gaussian::import::GaussianImportFormat::MemoryGroveSurfels
-                {
-                    dialog.add_filter("Memory Grove surfels", &["surfels", "bin"])
-                } else {
-                    dialog.add_filter("3D Gaussian", &["ply", "mgs", "myth-gaussian", "surfels"])
-                };
-                let Some(file) = dialog.pick_file().await else {
-                    return Ok(TaskResult::Cancelled);
-                };
-                file.path().to_path_buf()
-            };
-            let (session, loaded) =
-                crate::assets::gaussian::import::import(session, path, format).await?;
-            Ok(TaskResult::Install {
-                session: Box::new(session),
-                loaded: Box::new(loaded),
-                saved: false,
-            })
-        });
-    }
-
-    pub(super) fn import(&mut self, path: Option<PathBuf>) {
-        if self.block_unapplied() {
-            return;
-        }
-        if self.task.is_some()
-            || self.preview.is_some()
-            || self.modal.is_some()
-            || self.review.is_some()
-        {
-            return;
-        }
-        self.viewport.cancel(&mut self.loaded);
-        self.finish_inspector();
-        let session = self.session.clone();
-        self.spawn(async move {
-            let path = if let Some(path) = path {
-                path
-            } else {
-                let Some(file) = rfd::AsyncFileDialog::new()
-                    .set_title("Import glTF model")
-                    .add_filter("glTF model", &["glb", "gltf"])
-                    .pick_file()
-                    .await
-                else {
-                    return Ok(TaskResult::Cancelled);
-                };
-                file.path().to_path_buf()
-            };
-            let (session, loaded) = workflow::import(session, path).await?;
-            Ok(TaskResult::Install {
-                session: Box::new(session),
-                loaded: Box::new(loaded),
-                saved: false,
-            })
-        });
-    }
-
-    pub(super) fn import_texture(&mut self, hdr: bool, environment: bool) {
-        self.import_texture_target(
-            hdr,
-            environment.then_some(crate::ui::render_settings::EnvironmentImportTarget::Both),
-        );
-    }
-
     pub(super) fn import_lut(&mut self) {
         let session = self.session.clone();
         self.spawn(async move {
@@ -546,41 +465,6 @@ impl EditorApp {
             };
             let (session, loaded) =
                 workflow::import_lut(session, file.path().to_path_buf()).await?;
-            Ok(TaskResult::Install {
-                session: Box::new(session),
-                loaded: Box::new(loaded),
-                saved: false,
-            })
-        });
-    }
-
-    pub(super) fn import_texture_target(
-        &mut self,
-        hdr: bool,
-        environment: Option<crate::ui::render_settings::EnvironmentImportTarget>,
-    ) {
-        let session = self.session.clone();
-        self.spawn(async move {
-            let dialog = rfd::AsyncFileDialog::new().set_title(if environment.is_some() {
-                "Import HDR environment"
-            } else {
-                "Import texture"
-            });
-            let dialog = if hdr {
-                dialog.add_filter("HDR image", &["hdr", "exr"])
-            } else {
-                dialog.add_filter("Image", &["png", "jpg", "jpeg", "webp"])
-            };
-            let Some(file) = dialog.pick_file().await else {
-                return Ok(TaskResult::Cancelled);
-            };
-            let (session, loaded) = workflow::import_texture_with_target(
-                session,
-                file.path().to_path_buf(),
-                hdr,
-                environment,
-            )
-            .await?;
             Ok(TaskResult::Install {
                 session: Box::new(session),
                 loaded: Box::new(loaded),

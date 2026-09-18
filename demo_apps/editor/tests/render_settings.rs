@@ -371,6 +371,98 @@ fn clear_ambient_button_emits_one_actual_document_change() {
 }
 
 #[test]
+fn choose_environment_opens_library_without_mutating_legacy_binding_or_listing_model_textures() {
+    let context = egui::Context::default();
+    let mut settings = SceneSettingsDocument::default();
+    settings.environment.texture = Some("legacy".into());
+    let original = settings.clone();
+    let assets = BTreeMap::from([
+        (
+            "legacy".into(),
+            AssetDocument::Texture(TextureDocument::Image {
+                uri: "legacy-studio.png".into(),
+                color_space: myth_scene_io::TextureColorSpace::Linear,
+                mipmaps: true,
+            }),
+        ),
+        (
+            "embedded".into(),
+            AssetDocument::Texture(TextureDocument::Gltf {
+                uri: "model-skin.glb".into(),
+                node_index: 0,
+                slot: "base_color".into(),
+            }),
+        ),
+    ]);
+    let mut position = None;
+    for frame in 0..3 {
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(650.0, 1600.0))),
+                time: Some(f64::from(frame) / 60.0),
+                ..Default::default()
+            },
+            |ui| {
+                let output = render_settings::draw_environment(ui, &mut settings, &assets);
+                assert!(!output.changed);
+                assert!(output.actions.is_empty());
+            },
+        );
+        let mut dependency = None;
+        let mut legacy = None;
+        for shape in &output.shapes {
+            find_text(
+                &shape.shape,
+                "Choose for IBL + background...",
+                &mut position,
+            );
+            find_text(&shape.shape, "model-skin.glb", &mut dependency);
+            find_text(&shape.shape, "legacy-studio.png", &mut legacy);
+        }
+        assert!(
+            dependency.is_none(),
+            "model textures are not environment choices"
+        );
+        assert!(legacy.is_some(), "current legacy binding is visible");
+    }
+    let position = position.expect("choose environment action");
+    let mut actions = Vec::new();
+    for (frame, pressed) in [(3, true), (4, false)] {
+        let _ = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(650.0, 1600.0))),
+                time: Some(f64::from(frame) / 60.0),
+                events: vec![
+                    Event::PointerMoved(position),
+                    Event::PointerButton {
+                        pos: position,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let output = render_settings::draw_environment(ui, &mut settings, &assets);
+                assert!(!output.changed);
+                actions.extend(output.actions);
+            },
+        );
+    }
+    assert_eq!(
+        actions,
+        [render_settings::EnvironmentAction::Choose(
+            EnvironmentImportTarget::Both
+        )]
+    );
+    assert_eq!(
+        settings, original,
+        "opening the selector never changes the scene"
+    );
+}
+
+#[test]
 fn color_popup_keeps_edits_open_and_requires_apply_or_cancel() {
     let mut ui = ColorHarness::default();
     let mut light = LightDocument::from_runtime(&Light::new_directional(

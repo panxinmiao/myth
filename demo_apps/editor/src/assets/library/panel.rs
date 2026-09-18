@@ -7,12 +7,19 @@ use std::sync::Arc;
 
 use myth_scene_io::TextureColorSpace;
 
+use super::local::{LibrarySource, LocalLibraries};
 use super::{AssetMetadata, LibraryCatalog, LibraryEntry, LibraryKind};
 use crate::ui::display_name::compact_name;
+use crate::ui::render_settings::EnvironmentImportTarget;
 
 #[derive(Clone, Debug, Default)]
 pub struct LibraryUiState {
     pub open: bool,
+    pub source: LibrarySource,
+    pub locals: LocalLibraries,
+    pub project_root: Option<PathBuf>,
+    pub project_catalog: Option<Arc<LibraryCatalog>>,
+    pub environment_target: Option<EnvironmentImportTarget>,
     pub catalog: Option<Arc<LibraryCatalog>>,
     pub root: Option<PathBuf>,
     pub error: Option<String>,
@@ -31,6 +38,8 @@ pub struct LibraryUiState {
     draft: Option<MetadataDraft>,
     scope: Option<PathBuf>,
     cache: Option<SearchCache>,
+    import: Option<ImportDraft>,
+    local_name: Option<(String, String)>,
     #[cfg(test)]
     use_rect: Option<egui::Rect>,
     #[cfg(test)]
@@ -57,11 +66,21 @@ pub struct AssetReferenceView {
 #[derive(Clone, Debug)]
 pub enum LibraryCommand {
     Refresh,
+    SelectSource(LibrarySource),
+    RegisterLocal,
+    UnregisterLocal(String),
+    RelocateLocal(String),
+    RenameLocal {
+        id: String,
+        name: String,
+    },
     Import {
+        source: LibrarySource,
         kind: LibraryKind,
         color_space: TextureColorSpace,
     },
     ImportPath {
+        source: LibrarySource,
         path: PathBuf,
         kind: LibraryKind,
         color_space: TextureColorSpace,
@@ -91,10 +110,18 @@ pub enum LibraryCommand {
         new: String,
     },
     Use {
+        source: LibrarySource,
         id: String,
         revision: String,
     },
+    UseEnvironment {
+        source: LibrarySource,
+        id: String,
+        revision: String,
+        target: EnvironmentImportTarget,
+    },
     ApplyToSelected {
+        source: LibrarySource,
         id: String,
         revision: String,
         node: String,
@@ -107,6 +134,17 @@ pub enum LibraryCommand {
     SaveMaterial {
         material: String,
     },
+    SaveEnvironment {
+        asset: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ImportDraft {
+    source: LibrarySource,
+    kind: LibraryKind,
+    color_space: TextureColorSpace,
+    path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -250,9 +288,128 @@ impl SearchCache {
 }
 
 impl LibraryUiState {
+    pub fn select_source(&mut self, source: LibrarySource) -> bool {
+        if self.source == source {
+            return true;
+        }
+        if self.has_pending_changes() {
+            self.notice = Some(
+                "Apply or discard the asset metadata draft before switching libraries.".into(),
+            );
+            return false;
+        }
+        self.source = source;
+        self.selected = None;
+        self.draft = None;
+        self.collection = None;
+        self.cache = None;
+        self.references = None;
+        self.trash_confirmation = None;
+        self.collection_rename = None;
+        self.trash_open = false;
+        self.trash = Arc::default();
+        self.error = None;
+        self.notice = None;
+        self.local_name = None;
+        true
+    }
+
+    pub fn choose_environment(&mut self, target: EnvironmentImportTarget) {
+        if self.has_pending_changes() {
+            self.notice =
+                Some("Apply or discard the metadata draft before choosing an environment.".into());
+            return;
+        }
+        self.environment_target = Some(target);
+        self.kind = Some(LibraryKind::Environment);
+        self.collection = None;
+        self.search.clear();
+        self.selected = None;
+        self.draft = None;
+    }
+
+    pub fn begin_import(
+        &mut self,
+        kind: LibraryKind,
+        color_space: TextureColorSpace,
+        path: Option<PathBuf>,
+        target: Option<EnvironmentImportTarget>,
+    ) {
+        if self.has_pending_changes() {
+            self.notice =
+                Some("Apply or discard the asset metadata draft before importing.".into());
+            return;
+        }
+        if let Some(target) = target {
+            self.choose_environment(target);
+        } else if self.environment_target.take().is_some() {
+            self.kind = None;
+        }
+        self.import = Some(ImportDraft {
+            source: LibrarySource::Project,
+            kind,
+            color_space,
+            path,
+        });
+    }
+
+    pub fn asset_selection(
+        &self,
+        id: &str,
+        revision: &str,
+    ) -> crate::assets::workspace::AssetSelection {
+        use crate::assets::workspace::AssetSelection;
+        match &self.source {
+            LibrarySource::Local(library) => AssetSelection::Local {
+                library: library.clone(),
+                id: id.into(),
+                revision: revision.into(),
+            },
+            LibrarySource::Project | LibrarySource::Builtin => AssetSelection::Project {
+                id: id.into(),
+                revision: revision.into(),
+            },
+        }
+    }
+
+    fn favorite_key(&self, id: &str) -> String {
+        match &self.source {
+            LibrarySource::Local(library) => format!("local:{library}:{id}"),
+            LibrarySource::Project | LibrarySource::Builtin => id.to_owned(),
+        }
+    }
+
     #[must_use]
     pub fn selected_entry(&self) -> Option<&LibraryEntry> {
         self.catalog.as_ref()?.entries.get(self.selected.as_ref()?)
+    }
+
+    /// Reveal an imported or referenced entry even when prior search/type
+    /// filters hid it. Call after installing the source's catalog and root.
+    pub fn reveal_entry(&mut self, id: &str) -> bool {
+        let Some(catalog) = self.catalog.clone() else {
+            return false;
+        };
+        let Some(kind) = catalog.entries.get(id).map(|entry| entry.kind) else {
+            return false;
+        };
+        if self.has_pending_changes() && self.selected.as_deref() != Some(id) {
+            return self.select_entry(id);
+        }
+        // Reconcile the root before selection so the next browser frame does
+        // not clear the revealed entry as part of switching source scopes.
+        self.refresh_cache(&catalog);
+        if !self.select_entry(id) {
+            return false;
+        }
+        self.search.clear();
+        self.collection = None;
+        if kind != LibraryKind::Environment {
+            self.environment_target = None;
+        }
+        self.kind = self.environment_target.map(|_| LibraryKind::Environment);
+        self.refresh_cache(&catalog);
+        true
     }
 
     pub fn has_pending_changes(&self) -> bool {
@@ -283,6 +440,9 @@ impl LibraryUiState {
     }
 
     fn refresh_cache(&mut self, catalog: &Arc<LibraryCatalog>) {
+        if self.environment_target.is_some() {
+            self.kind = Some(LibraryKind::Environment);
+        }
         if self.scope != self.root {
             self.scope.clone_from(&self.root);
             self.selected = None;
@@ -348,7 +508,209 @@ impl LibraryUiState {
     }
 }
 
-/// Docked project asset browser. The Inspector owns details; browsing does not
+fn source_name(source: &LibrarySource, locals: &LocalLibraries) -> String {
+    match source {
+        LibrarySource::Project => "Project".into(),
+        LibrarySource::Builtin => "Built-in".into(),
+        LibrarySource::Local(id) => locals.get(id).map_or_else(
+            || "Unavailable local library".into(),
+            |library| format!("Local / {}", library.name),
+        ),
+    }
+}
+
+/// Library origins are explicit; selecting a source never places an asset.
+pub fn draw_sources(ui: &mut egui::Ui, state: &mut LibraryUiState) -> Vec<LibraryCommand> {
+    let mut commands = Vec::new();
+    let mut source = state.source.clone();
+    let enabled = !state.busy && !state.has_pending_changes();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Source");
+        ui.add_enabled_ui(enabled, |ui| {
+            egui::ComboBox::from_id_salt("asset_library_source")
+                .width(210.0)
+                .selected_text(compact_name(&source_name(&source, &state.locals), 30))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut source, LibrarySource::Project, "Project");
+                    ui.selectable_value(&mut source, LibrarySource::Builtin, "Built-in");
+                    for library in &state.locals.libraries {
+                        ui.selectable_value(&mut source, LibrarySource::Local(library.id.clone()),
+                            compact_name(&format!("Local / {}", library.name), 40))
+                            .on_hover_text(library.root.display().to_string());
+                    }
+                });
+            ui.menu_button("Manage libraries", |ui| {
+                if ui.button("Add local library folder…").clicked() {
+                    commands.push(LibraryCommand::RegisterLocal);
+                    ui.close();
+                }
+                if let LibrarySource::Local(id) = &state.source {
+                    if ui.button("Rename local library…").clicked() {
+                        if let Some(library) = state.locals.get(id) {
+                            state.local_name = Some((id.clone(), library.name.clone()));
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Reconnect library folder…")
+                        .on_hover_text("Choose the library's current folder after moving it. Files are not moved or copied.")
+                        .clicked() {
+                        commands.push(LibraryCommand::RelocateLocal(id.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Remove from library list")
+                        .on_hover_text("Removes this registration. The library folder and its assets remain on disk.")
+                        .clicked() {
+                        commands.push(LibraryCommand::UnregisterLocal(id.clone()));
+                        ui.close();
+                    }
+                }
+            });
+        });
+    });
+    if source != state.source {
+        commands.push(LibraryCommand::SelectSource(source));
+    }
+    if let Some((id, name)) = &mut state.local_name {
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Library name");
+            ui.add(egui::TextEdit::singleline(name).desired_width(180.0));
+            if ui
+                .add_enabled(
+                    enabled && !name.trim().is_empty(),
+                    egui::Button::new("Save name"),
+                )
+                .clicked()
+            {
+                commands.push(LibraryCommand::RenameLocal {
+                    id: id.clone(),
+                    name: name.trim().into(),
+                });
+                close = true;
+            }
+            if ui.small_button("Cancel").clicked() {
+                close = true;
+            }
+        });
+        if close {
+            state.local_name = None;
+        }
+    }
+    if let Some(target) = state.environment_target {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!(
+                "Choose an environment for {}",
+                environment_target_label(target)
+            ));
+            if ui.small_button("Finish choosing").clicked() {
+                state.environment_target = None;
+                state.kind = None;
+            }
+        });
+    }
+    if state.has_pending_changes() {
+        ui.weak("Apply or discard the metadata draft before switching libraries.");
+    }
+    commands
+}
+
+pub fn draw_import_dialog(
+    ctx: &egui::Context,
+    state: &mut LibraryUiState,
+    editable: bool,
+) -> Vec<LibraryCommand> {
+    let Some(mut draft) = state.import.take() else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    let mut open = true;
+    let mut finished = false;
+    let enabled = editable && !state.busy && !state.has_pending_changes();
+    egui::Window::new("Import asset")
+        .id(egui::Id::new("library_import_dialog"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(440.0)
+        .max_width((ctx.content_rect().width() - 32.0).max(220.0))
+        .show(ctx, |ui| {
+            ui.label("Import reusable assets. Add or apply them to a scene from the library afterward.");
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.label("Destination");
+                egui::ComboBox::from_id_salt("library_import_destination")
+                    .width(260.0)
+                    .selected_text(compact_name(&source_name(&draft.source, &state.locals), 36))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.source, LibrarySource::Project, "Project (default)");
+                        for library in &state.locals.libraries {
+                            ui.selectable_value(&mut draft.source, LibrarySource::Local(library.id.clone()),
+                                compact_name(&format!("Local / {}", library.name), 40));
+                        }
+                    });
+                if ui.small_button("Add local library folder…").clicked() {
+                    commands.push(LibraryCommand::RegisterLocal);
+                }
+                ui.label("Asset type");
+                egui::ComboBox::from_id_salt("library_import_kind")
+                    .selected_text(kind_label(draft.kind))
+                    .show_ui(ui, |ui| {
+                        for kind in [LibraryKind::Model, LibraryKind::Gaussian, LibraryKind::Texture, LibraryKind::Environment] {
+                            ui.selectable_value(&mut draft.kind, kind, kind_label(kind));
+                        }
+                    });
+                if draft.kind == LibraryKind::Texture {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(&mut draft.color_space, TextureColorSpace::Srgb, "Color (sRGB)");
+                        ui.radio_value(&mut draft.color_space, TextureColorSpace::Linear, "Data (linear)");
+                    });
+                    ui.weak("Use linear for normals, roughness, metallic and masks.");
+                } else if draft.kind == LibraryKind::Environment {
+                    draft.color_space = TextureColorSpace::Linear;
+                    ui.weak("Panoramic HDR / EXR for lighting and backgrounds. Material textures use the Textures category.");
+                }
+                if let Some(path) = &draft.path {
+                    ui.add(egui::Label::new(path.display().to_string()).truncate())
+                        .on_hover_text(path.display().to_string());
+                }
+            });
+            let destination_available = match &draft.source {
+                LibrarySource::Project => state.project_root.is_some()
+                    || (state.source == LibrarySource::Project && state.root.is_some()),
+                LibrarySource::Local(id) => state.locals.get(id).is_some(),
+                LibrarySource::Builtin => false,
+            };
+            if !destination_available {
+                ui.weak("Create or open a project, or choose a registered local library.");
+            }
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                let label = if draft.path.is_some() { "Import to library" } else { "Choose file and import…" };
+                if ui.add_enabled(enabled && destination_available, egui::Button::new(label)).clicked() {
+                    commands.push(if let Some(path) = draft.path.clone() {
+                        LibraryCommand::ImportPath { source: draft.source.clone(), path, kind: draft.kind, color_space: draft.color_space }
+                    } else {
+                        LibraryCommand::Import { source: draft.source.clone(), kind: draft.kind, color_space: draft.color_space }
+                    });
+                    finished = true;
+                }
+                if ui.button("Cancel").clicked() { finished = true; }
+            });
+        });
+    if open && !finished {
+        state.import = Some(draft);
+    }
+    commands
+}
+
+fn environment_target_label(target: EnvironmentImportTarget) -> &'static str {
+    match target {
+        EnvironmentImportTarget::Ibl => "IBL",
+        EnvironmentImportTarget::Background => "background",
+        EnvironmentImportTarget::Both => "IBL and background",
+    }
+}
+
+/// Docked asset browser. The Inspector owns details; browsing does not
 /// import or instantiate anything. The legacy window remains an API adapter.
 pub fn draw_browser(
     ui: &mut egui::Ui,
@@ -358,21 +720,6 @@ pub fn draw_browser(
     selected_material: Option<&str>,
 ) -> Vec<LibraryCommand> {
     let mut commands = Vec::new();
-    if state.root.is_none() {
-        ui.heading("Project assets");
-        ui.label("Create or open a project to collect assets shared by its scenes.");
-        return commands;
-    }
-    let Some(catalog) = state.catalog.clone() else {
-        if let Some(error) = &state.error {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
-        } else {
-            ui.spinner();
-            ui.label("Reading project assets…");
-        }
-        return commands;
-    };
-    state.refresh_cache(&catalog);
     draw_toolbar(
         ui,
         state,
@@ -380,6 +727,23 @@ pub fn draw_browser(
         selected_material,
         &mut commands,
     );
+    if state.root.is_none() {
+        if let Some(error) = &state.error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+        ui.label("Create or open a project, or select a local library to collect reusable assets.");
+        return commands;
+    }
+    let Some(catalog) = state.catalog.clone() else {
+        if let Some(error) = &state.error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        } else {
+            ui.spinner();
+            ui.label("Reading library assets…");
+        }
+        return commands;
+    };
+    state.refresh_cache(&catalog);
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut workspace.tiles, true, "Grid");
         ui.selectable_value(&mut workspace.tiles, false, "List");
@@ -387,7 +751,7 @@ pub fn draw_browser(
     });
     ui.add(
         egui::TextEdit::singleline(&mut state.search)
-            .hint_text("Search project assets, descriptions or tags")
+            .hint_text("Search assets, descriptions or tags")
             .desired_width(f32::INFINITY),
     );
     if let Some(error) = &state.error {
@@ -419,16 +783,18 @@ pub fn draw_browser(
                     .id_salt("project_asset_navigation")
                     .show(ui, |ui| {
                         ui.strong("Asset types");
-                        ui.selectable_value(&mut state.kind, None, "All assets");
-                        for kind in [
-                            LibraryKind::Model,
-                            LibraryKind::Gaussian,
-                            LibraryKind::Material,
-                            LibraryKind::Texture,
-                            LibraryKind::Environment,
-                        ] {
-                            ui.selectable_value(&mut state.kind, Some(kind), kind_label(kind));
-                        }
+                        ui.add_enabled_ui(state.environment_target.is_none(), |ui| {
+                            ui.selectable_value(&mut state.kind, None, "All assets");
+                            for kind in [
+                                LibraryKind::Model,
+                                LibraryKind::Gaussian,
+                                LibraryKind::Material,
+                                LibraryKind::Texture,
+                                LibraryKind::Environment,
+                            ] {
+                                ui.selectable_value(&mut state.kind, Some(kind), kind_label(kind));
+                            }
+                        });
                         ui.separator();
                         ui.strong("Collections").on_hover_text(
                             "Logical groups; changing a collection does not move source files.",
@@ -480,7 +846,7 @@ fn draw_asset_cards(
     workspace: &mut crate::assets::workspace::WorkspaceState,
     catalog: &Arc<LibraryCatalog>,
 ) {
-    use crate::assets::workspace::{AssetDrag, AssetSelection, asset_card};
+    use crate::assets::workspace::{AssetDrag, asset_card};
     state.refresh_cache(catalog);
     let Some(cache) = &state.cache else {
         return;
@@ -488,15 +854,14 @@ fn draw_asset_cards(
     let filtered: Vec<_> = cache
         .filtered
         .iter()
-        .filter(|id| !workspace.favorites_only || workspace.favorites.contains(*id))
+        .filter(|id| {
+            !workspace.favorites_only || workspace.favorites.contains(&state.favorite_key(id))
+        })
         .cloned()
         .collect();
     if filtered.is_empty() {
-        ui.weak(if catalog.entries.is_empty() {
-            "Import files into the project to begin. Importing does not place objects in the scene."
-        } else {
-            "No matching assets. Change the filters or search."
-        });
+        ui.weak(if catalog.entries.is_empty() { "Import files into this library to begin. Importing does not place objects in the scene." }
+            else { "No matching assets. Change the filters or search." });
         return;
     }
     let columns = if workspace.tiles {
@@ -513,7 +878,7 @@ fn draw_asset_cards(
                 ui.horizontal(|ui| {
                     for id in filtered.iter().skip(row * columns).take(columns) {
                         let Some(entry) = catalog.entries.get(id) else { continue; };
-                        let selection = AssetSelection::Project { id: id.clone(), revision: entry.revision.clone() };
+                        let selection = state.asset_selection(id, &entry.revision);
                         let key = selection.key();
                         let response = asset_card(ui, width, workspace.tiles, &entry.metadata.name, entry.kind.label(),
                             workspace.selected.as_ref() == Some(&selection), workspace.thumbnails.get(&key).copied());
@@ -526,9 +891,10 @@ fn draw_asset_cards(
                         } else { response };
                         workspace.visible_assets.push(selection.clone());
                         response.context_menu(|ui| {
-                            let favorite = workspace.favorites.contains(id);
+                            let favorite_key = state.favorite_key(id);
+                            let favorite = workspace.favorites.contains(&favorite_key);
                             if ui.button(if favorite { "Remove favorite" } else { "Favorite" }).clicked() {
-                                if favorite { workspace.favorites.remove(id); } else { workspace.favorites.insert(id.clone()); }
+                                if favorite { workspace.favorites.remove(&favorite_key); } else { workspace.favorites.insert(favorite_key); }
                                 ui.close();
                             }
                             if ui.button("Inspect asset").clicked() { selected = Some((id.clone(), selection.clone())); ui.close(); }
@@ -599,7 +965,7 @@ pub fn draw(
         state.rendered_rows = 0;
         state.row_rects.clear();
     }
-    let shown = egui::Window::new("Project library")
+    let shown = egui::Window::new("Asset Library")
         .id(egui::Id::new("project_asset_library_window"))
         .open(&mut open)
         .resizable(true)
@@ -684,8 +1050,11 @@ fn draw_toolbar(
                     ("Data texture (linear)…", LibraryKind::Texture, TextureColorSpace::Linear),
                     ("HDR environment…", LibraryKind::Environment, TextureColorSpace::Linear),
                 ] {
+                    if state.environment_target.is_some() && kind != LibraryKind::Environment {
+                        continue;
+                    }
                     if ui.button(label).clicked() {
-                        commands.push(LibraryCommand::Import { kind, color_space });
+                        state.begin_import(kind, color_space, None, state.environment_target);
                         ui.close();
                     }
                 }
@@ -694,10 +1063,10 @@ fn draw_toolbar(
                 ui.weak("Textures are images. Save a scene material to reuse its settings and textures together.");
             });
         });
-        if ui.add_enabled(!state.busy, egui::Button::new("Refresh")).clicked() {
+        if ui.add_enabled(!state.busy && state.root.is_some(), egui::Button::new("Refresh")).clicked() {
             commands.push(LibraryCommand::Refresh);
         }
-        if ui.add_enabled(!state.busy, egui::Button::new("Asset trash")).clicked() {
+        if ui.add_enabled(!state.busy && state.root.is_some(), egui::Button::new("Asset trash")).clicked() {
             commands.push(LibraryCommand::ShowTrash);
         }
         if state.collection.is_some() && ui.add_enabled(can_mutate && !state.has_pending_changes(), egui::Button::new("Rename collection...")).clicked() {
@@ -705,7 +1074,7 @@ fn draw_toolbar(
             state.collection_rename = Some((old.clone(), old));
         }
         let save = ui.add_enabled(
-            can_mutate && !state.has_pending_changes() && selected_material.is_some(),
+            can_mutate && state.root.is_some() && !state.has_pending_changes() && selected_material.is_some(),
             egui::Button::new("Save selected material"),
         );
         if save.on_hover_text("Select a scene material or a mesh to save its material and texture dependencies as a reusable project asset.").clicked()
@@ -838,21 +1207,23 @@ fn draw_filters(ui: &mut egui::Ui, state: &mut LibraryUiState) {
 
 fn draw_category_filters(ui: &mut egui::Ui, state: &mut LibraryUiState) {
     ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt("project_library_kind")
-            .selected_text(state.kind.map_or("All types", kind_label))
-            .width(130.0)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.kind, None, "All types");
-                for kind in [
-                    LibraryKind::Model,
-                    LibraryKind::Gaussian,
-                    LibraryKind::Texture,
-                    LibraryKind::Environment,
-                    LibraryKind::Material,
-                ] {
-                    ui.selectable_value(&mut state.kind, Some(kind), kind_label(kind));
-                }
-            });
+        ui.add_enabled_ui(state.environment_target.is_none(), |ui| {
+            egui::ComboBox::from_id_salt("project_library_kind")
+                .selected_text(state.kind.map_or("All types", kind_label))
+                .width(130.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.kind, None, "All types");
+                    for kind in [
+                        LibraryKind::Model,
+                        LibraryKind::Gaussian,
+                        LibraryKind::Texture,
+                        LibraryKind::Environment,
+                        LibraryKind::Material,
+                    ] {
+                        ui.selectable_value(&mut state.kind, Some(kind), kind_label(kind));
+                    }
+                });
+        });
         egui::ComboBox::from_id_salt("project_library_collection")
             .selected_text(compact_name(
                 state.collection.as_deref().unwrap_or("All collections"),
@@ -1046,6 +1417,24 @@ fn draw_details(
                     entry.facts.nodes, entry.facts.materials
                 ));
             }
+            if entry.kind == LibraryKind::Environment {
+                let targets: &[EnvironmentImportTarget] = if let Some(target) = &state.environment_target {
+                    std::slice::from_ref(target)
+                } else {
+                    &[EnvironmentImportTarget::Ibl, EnvironmentImportTarget::Background, EnvironmentImportTarget::Both]
+                };
+                for &target in targets {
+                    let response = ui.add_enabled(can_mutate && !state.has_pending_changes(),
+                        egui::Button::new(format!("Apply to {}", environment_target_label(target))));
+                    #[cfg(test)]
+                    { state.use_rect = Some(response.rect); }
+                    if response.clicked() {
+                        commands.push(LibraryCommand::UseEnvironment {
+                            source: state.source.clone(), id: entry.id.clone(), revision: entry.revision.clone(), target,
+                        });
+                    }
+                }
+            } else {
             let use_label = match entry.kind {
                 LibraryKind::Model | LibraryKind::Gaussian => "Add to scene",
                 LibraryKind::Texture | LibraryKind::Environment | LibraryKind::Material => {
@@ -1059,15 +1448,17 @@ fn draw_details(
             }
             if response.clicked() {
                 commands.push(LibraryCommand::Use {
+                    source: state.source.clone(),
                     id: entry.id.clone(),
                     revision: entry.revision.clone(),
                 });
+            }
             }
             if entry.kind == LibraryKind::Material
                 && ui.add_enabled(can_mutate && !state.has_pending_changes() && state.apply_target.is_some(),
                     egui::Button::new("Apply to selected mesh")).on_disabled_hover_text("Select a mesh in the scene hierarchy first.").clicked()
                 && let Some(node) = &state.apply_target {
-                commands.push(LibraryCommand::ApplyToSelected { id: entry.id.clone(), revision: entry.revision.clone(), node: node.clone() });
+                commands.push(LibraryCommand::ApplyToSelected { source: state.source.clone(), id: entry.id.clone(), revision: entry.revision.clone(), node: node.clone() });
             }
             match entry.kind {
                 LibraryKind::Model | LibraryKind::Gaussian => {
@@ -1080,8 +1471,11 @@ fn draw_details(
                     ui.weak("Then assign the texture to a material slot in the Inspector.");
                 }
                 LibraryKind::Environment => {
-                    ui.weak("Then choose it in the scene's environment settings.");
+                    ui.weak("Applies this reusable environment to lighting, background, or both.");
                 }
+            }
+            if matches!(state.source, LibrarySource::Local(_)) {
+                ui.weak("Using this asset copies its dependencies into the project so it remains portable.");
             }
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!state.busy, egui::Button::new("Source references")).clicked() {
@@ -1223,6 +1617,7 @@ mod tests {
             color_space: TextureColorSpace::Srgb,
             files: Vec::new(),
             root_asset: None,
+            origin: None,
             facts: LibraryFacts {
                 bounds: Some([[0.0, 0.0, 0.0], [0.5, 1.0, 0.6]]),
                 nodes: 4,
@@ -1249,6 +1644,156 @@ mod tests {
             catalog: Some(catalog),
             ..LibraryUiState::default()
         }
+    }
+
+    #[test]
+    fn changing_library_rejects_an_unapplied_metadata_draft() {
+        let catalog = catalog([entry("chair", LibraryKind::Model, "Chair")]);
+        let mut state = state(Arc::clone(&catalog));
+        state.refresh_cache(&catalog);
+        state.draft.as_mut().unwrap().name = "Unapplied name".into();
+        assert!(!state.select_source(LibrarySource::Local("shared".into())));
+        assert_eq!(state.source, LibrarySource::Project);
+        assert_eq!(state.selected.as_deref(), Some("chair"));
+        assert_eq!(state.draft.as_ref().unwrap().name, "Unapplied name");
+        assert!(state.import.is_none());
+        state.begin_import(LibraryKind::Model, TextureColorSpace::Srgb, None, None);
+        assert!(state.import.is_none());
+    }
+
+    #[test]
+    fn environment_picker_keeps_its_role_filter_across_library_changes() {
+        let catalog = catalog([
+            entry("chair", LibraryKind::Model, "Chair"),
+            entry("albedo", LibraryKind::Texture, "Albedo"),
+            entry("sky", LibraryKind::Environment, "Sky"),
+        ]);
+        let mut state = state(Arc::clone(&catalog));
+        state.choose_environment(EnvironmentImportTarget::Ibl);
+        state.refresh_cache(&catalog);
+        assert_eq!(&*state.cache.as_ref().unwrap().filtered, &["sky"]);
+        assert!(state.select_source(LibrarySource::Local("shared".into())));
+        state.refresh_cache(&catalog);
+        assert_eq!(&*state.cache.as_ref().unwrap().filtered, &["sky"]);
+        assert_eq!(state.environment_target, Some(EnvironmentImportTarget::Ibl));
+        assert!(matches!(state.asset_selection("sky", "r1"),
+            crate::assets::workspace::AssetSelection::Local { library, id, revision }
+            if library == "shared" && id == "sky" && revision == "r1"));
+    }
+
+    #[test]
+    fn imports_default_to_project_even_when_browsing_a_local_library() {
+        let mut state = LibraryUiState {
+            source: LibrarySource::Local("shared".into()),
+            ..LibraryUiState::default()
+        };
+        state.begin_import(
+            LibraryKind::Environment,
+            TextureColorSpace::Linear,
+            Some(PathBuf::from("sky.hdr")),
+            Some(EnvironmentImportTarget::Both),
+        );
+        let draft = state.import.as_ref().unwrap();
+        assert_eq!(draft.source, LibrarySource::Project);
+        assert_eq!(draft.kind, LibraryKind::Environment);
+        assert_eq!(draft.path.as_deref(), Some(std::path::Path::new("sky.hdr")));
+        assert_eq!(
+            state.environment_target,
+            Some(EnvironmentImportTarget::Both)
+        );
+    }
+
+    #[test]
+    fn local_and_project_favorites_do_not_collide_for_the_same_asset_id() {
+        let mut state = LibraryUiState::default();
+        let project = state.favorite_key("chair");
+        state.source = LibrarySource::Local("first".into());
+        let first = state.favorite_key("chair");
+        state.source = LibrarySource::Local("second".into());
+        assert_ne!(project, first);
+        assert_ne!(first, state.favorite_key("chair"));
+    }
+
+    #[test]
+    fn an_independent_import_exits_the_previous_environment_picker() {
+        let mut state = LibraryUiState::default();
+        state.choose_environment(EnvironmentImportTarget::Ibl);
+        state.begin_import(LibraryKind::Model, TextureColorSpace::Srgb, None, None);
+        assert!(state.environment_target.is_none());
+        assert!(state.kind.is_none());
+        assert_eq!(state.import.as_ref().unwrap().kind, LibraryKind::Model);
+    }
+
+    #[test]
+    fn reveal_clears_filters_and_survives_a_changed_library_root() {
+        let catalog = catalog([
+            entry("chair", LibraryKind::Model, "Chair"),
+            entry("sky", LibraryKind::Environment, "Sky"),
+        ]);
+        let mut state = state(Arc::clone(&catalog));
+        state.refresh_cache(&catalog);
+        state.search = "no match".into();
+        state.collection = Some("Elsewhere".into());
+        state.choose_environment(EnvironmentImportTarget::Background);
+        state.search = "still no match".into();
+        state.root = Some("another-library".into());
+        assert!(state.reveal_entry("sky"));
+        assert_eq!(state.selected_entry().unwrap().id, "sky");
+        assert!(state.search.is_empty());
+        assert!(state.collection.is_none());
+        assert_eq!(
+            state.environment_target,
+            Some(EnvironmentImportTarget::Background)
+        );
+        state.refresh_cache(&catalog);
+        assert_eq!(state.selected_entry().unwrap().id, "sky");
+        assert!(state.reveal_entry("chair"));
+        assert_eq!(state.selected_entry().unwrap().id, "chair");
+        assert!(state.environment_target.is_none());
+        assert!(state.kind.is_none());
+    }
+
+    #[test]
+    fn reveal_preserves_a_different_asset_metadata_draft() {
+        let catalog = catalog([
+            entry("chair", LibraryKind::Model, "Chair"),
+            entry("sky", LibraryKind::Environment, "Sky"),
+        ]);
+        let mut state = state(Arc::clone(&catalog));
+        state.refresh_cache(&catalog);
+        state.draft.as_mut().unwrap().name = "Unapplied".into();
+        assert!(!state.reveal_entry("sky"));
+        assert_eq!(state.selected_entry().unwrap().id, "chair");
+        assert_eq!(state.draft.as_ref().unwrap().name, "Unapplied");
+    }
+
+    #[test]
+    fn library_configuration_error_is_visible_without_an_open_project() {
+        fn has_text(shape: &egui::Shape, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == expected,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, expected)),
+                _ => false,
+            }
+        }
+        let context = egui::Context::default();
+        let expected = "Local library settings could not be read.";
+        let mut state = LibraryUiState {
+            error: Some(expected.into()),
+            ..LibraryUiState::default()
+        };
+        let mut workspace = crate::assets::workspace::WorkspaceState::default();
+        let output = context.run_ui(egui::RawInput::default(), |root| {
+            egui::CentralPanel::default().show_inside(root, |ui| {
+                assert!(draw_browser(ui, &mut state, &mut workspace, true, None).is_empty());
+            });
+        });
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| has_text(&shape.shape, expected))
+        );
     }
 
     struct Harness {
@@ -1432,7 +1977,7 @@ mod tests {
                 let commands = harness.click(editable, button.center());
                 if editable && !busy {
                     assert!(
-                        matches!(commands.as_slice(), [LibraryCommand::Use { id, revision }]
+                        matches!(commands.as_slice(), [LibraryCommand::Use { id, revision, .. }]
                         if id == "chair" && revision == "revision-chair")
                     );
                 } else {
@@ -1440,6 +1985,31 @@ mod tests {
                 }
                 assert_eq!(harness.state.catalog.as_deref(), Some(&before));
             }
+        }
+    }
+
+    #[test]
+    fn environment_picker_applies_the_selected_library_source_and_target() {
+        for target in [
+            EnvironmentImportTarget::Ibl,
+            EnvironmentImportTarget::Background,
+            EnvironmentImportTarget::Both,
+        ] {
+            let mut state = state(catalog([entry("sky", LibraryKind::Environment, "Sky")]));
+            state.source = LibrarySource::Local("shared".into());
+            state.choose_environment(target);
+            let mut harness = Harness::new(state, 1440.0);
+            harness.settle(true);
+            let button = harness
+                .state
+                .use_rect
+                .expect("environment action is visible");
+            let commands = harness.click(true, button.center());
+            assert!(
+                matches!(commands.as_slice(), [LibraryCommand::UseEnvironment {
+                source: LibrarySource::Local(library), id, revision, target: chosen,
+            }] if library == "shared" && id == "sky" && revision == "revision-sky" && *chosen == target)
+            );
         }
     }
 

@@ -12,7 +12,9 @@ fn environment_tab_edits_scene_and_routes_import_without_changing_node_selection
     use crate::ui::render_settings::EnvironmentImportTarget;
     fn text_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
         match shape {
-            egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + text.galley.size() * 0.5),
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
             egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_position(shape, label)),
             _ => None,
         }
@@ -21,45 +23,83 @@ fn environment_tab_edits_scene_and_routes_import_without_changing_node_selection
     let source = &session.document;
     for (label, target) in [
         ("Clear ambient", None),
-        ("Import HDR for IBL...", Some(EnvironmentImportTarget::Ibl)),
-        ("Import HDR for IBL + background...", Some(EnvironmentImportTarget::Both)),
+        ("Import environment...", Some(EnvironmentImportTarget::Ibl)),
+        ("Import for both...", Some(EnvironmentImportTarget::Both)),
         ("Environment", None),
         ("Render", None),
     ] {
         let context = egui::Context::default();
         let close_preview = matches!(label, "Environment" | "Render");
         let mut state = UiState {
-            inspector: if close_preview { InspectorTab::Object } else { InspectorTab::Environment },
+            inspector: if close_preview {
+                InspectorTab::Object
+            } else {
+                InspectorTab::Environment
+            },
             material_preview: close_preview.then(|| "preview-material".into()),
             ..Default::default()
         };
         let mut actions = Vec::new();
         let mut frame = |events| {
-            context.run_ui(egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1100.0))),
-                events,
-                ..Default::default()
-            }, |root| {
-                actions.extend(draw(root, &mut state, UiInput {
-                    document: source, selection: session.selected.as_deref(), path: None,
-                    dirty: false, busy: false, playing: false, can_undo: false,
-                    can_redo: false, error: None, preview: None,
-                }).actions);
-            })
+            context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 1100.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    actions.extend(
+                        draw(
+                            root,
+                            &mut state,
+                            UiInput {
+                                document: source,
+                                selection: session.selected.as_deref(),
+                                path: None,
+                                dirty: false,
+                                busy: false,
+                                playing: false,
+                                can_undo: false,
+                                can_redo: false,
+                                error: None,
+                                preview: None,
+                            },
+                        )
+                        .actions,
+                    );
+                },
+            )
         };
         frame(Vec::new());
         let output = frame(Vec::new());
-        let pos = output.shapes.iter().find_map(|shape| text_position(&shape.shape, label)).expect(label);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| text_position(&shape.shape, label))
+            .expect(label);
         for pressed in [true, false] {
-            frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-            }]);
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
         }
-        assert_eq!(actions.len(), 1, "one scene operation, no selection changes: {label}");
+        assert_eq!(
+            actions.len(),
+            1,
+            "one scene operation, no selection changes: {label}"
+        );
         match (&actions[0], target) {
             (UiAction::CloseMaterialPreview, None) if close_preview => (),
             (UiAction::ImportEnvironment(actual), Some(expected)) => assert_eq!(*actual, expected),
-            (UiAction::ReplaceDocument {document, ..}, None) => {
+            (UiAction::ReplaceDocument { document, .. }, None) => {
                 let mut expected = source.clone();
                 expected.settings.environment.ambient = [0.0; 3];
                 assert_eq!(**document, expected);
@@ -122,12 +162,7 @@ fn busy_old_document_does_not_reset_candidate_panel_selection_or_drafts() {
         behavior_json_value,
     };
 
-    fn frame(
-        context: &egui::Context,
-        state: &mut UiState,
-        document: &SceneDocument,
-        busy: bool,
-    ) {
+    fn frame(context: &egui::Context, state: &mut UiState, document: &SceneDocument, busy: bool) {
         let _ = context.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -231,9 +266,7 @@ fn ready_candidate_allows_behavior_selection_across_busy_frames_without_writes()
             egui::Shape::Text(text) if text.galley.text() == label => {
                 Some(text.pos + text.galley.size() * 0.5)
             }
-            egui::Shape::Vec(shapes) => {
-                shapes.iter().find_map(|shape| text_position(shape, label))
-            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_position(shape, label)),
             _ => None,
         }
     }
@@ -333,8 +366,7 @@ fn ready_candidate_allows_behavior_selection_across_busy_frames_without_writes()
             .shapes
             .iter()
             .find_map(|shape| {
-                text_position(&shape.shape, label)
-                    .filter(|point| shape.clip_rect.contains(*point))
+                text_position(&shape.shape, label).filter(|point| shape.clip_rect.contains(*point))
             })
             .unwrap_or_else(|| panic!("visible behavior widget: {label}"));
         for pressed in [true, false] {

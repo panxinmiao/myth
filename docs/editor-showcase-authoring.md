@@ -16,17 +16,17 @@
 ## 1. 通用工作流程
 
 1. 使用 **File → New project...** 打开向导，填写显示名、父目录并选择 **Empty** 模板。默认自动创建子目录，创建前可修改 Folder name 并确认 Final project path；Basic 3D 和六个 Showcase 模板也在同一向导中。已有项目通过 **Open project folder...** 选择根目录。如果只需要单个场景，也可用 **File → New empty scene**，稍后再保存。
-2. 在 **Project Resources → Assets → Import** 导入下表中的原始模型，再从素材卡片的 **Asset Inspector → Add to scene** 或拖入视口放置。**File → Import glTF / GLB...** 和 **Current scene resources → Import → glTF / GLB...** 仍会直接导入当前场景；它们不会自动把外部模型复制登记到项目素材库。各项路径相对仓库根目录。
-3. 项目素材可以反复 **Add to scene**；通过 File 直接导入的源模型，也可在 **Project Resources → Current scene resources** 的 Models 分类中选择，再用 **Place in scene** 重复放置。每次放置获得独立的场景节点、动画绑定和骨骼绑定。源模型条目在删除全部实例后仍保留。
+2. 使用 **File → Import asset…** 或 **Asset Library → Import…** 导入下表中的原始模型，在统一窗口中选择项目或本地库。导入后从素材卡片的 **Asset Inspector → Add to scene** 或拖入视口放置；导入本身不会创建场景对象。各项路径相对仓库根目录。
+3. 库素材可以反复 **Add to scene**；已有源模型也可在 **Project Resources → Current scene resources** 的 Models 分类中选择，再用 **Place in scene** 重复放置。每次放置获得独立的场景节点、动画绑定和骨骼绑定。源模型条目在删除全部实例后仍保留。
 4. 创建相机、灯光和所需组件。相机、灯光和材质的修改只影响当前场景文档；Play 的运行时变更不自动覆盖编辑状态。
-5. 在 **Environment** 中导入 HDR、设置 IBL 强度和背景，在 **Scene rendering** 中设置色调映射、Bloom、SSAO 和 SSSS。
+5. 在 **Environment** 中导入 HDR 入库，再选择并应用到 IBL 或背景，设置各自强度。在 **Scene rendering** 中设置色调映射、Bloom、SSAO 和 SSSS。
 6. 对有导入动画的模型，在 Animation 面板选择模型的 action，启用 **Enabled at startup**，确认 player 也处于启用状态。Play Scene 才会从该启动策略播放；拖动时间轴只是在编辑动画。
 7. 设置场景主相机，并选择场景相机预览。需要鼠标导航时，在该相机 Inspector 中点击 **Add Orbit controller**，然后到 Scene Logic 设置 Target、距离和角度限制。
 8. 保存场景，关闭后重开，再用内部 Play Scene 和独立项目预览分别检查。普通新项目宿主只含标准行为和项目代码；自定义行为及 GPU 渲染扩展需要项目显式接入。修改 Rust 后重新 Build，再启动新的预览会话。
 
 文中的内部 Play 对应工具栏 **Viewport preview**，独立预览对应 **Play project**。先完成一个基础场景，再用 **Project → Scenes → Duplicate active...** 创建光照变体；工程内 Save As 更新当前场景条目的路径，不会同时保留两个场景条目。
 
-项目使用根目录中的固定 `project.myth-project.json`，Save project 自动管理该文件；场景默认位于 `scenes/`，原生资源保存在各场景旁的 `.assets/`。可以先把源模型、HDR 等放入项目 `assets/` 再导入，或继续使用外部源；导入不会自动复制外部文件。普通项目首次创建 Rust Behavior 或初始化 Run settings 模板时生成 `code/`。目录及代码开发说明见[项目目录指南](editor-projects.md)。
+项目使用根目录中的固定 `project.myth-project.json`，Save project 自动管理该文件；场景默认位于 `scenes/`，原生资源保存在各场景旁的 `.assets/`。统一导入会复制素材及受支持的依赖；使用本地库素材时也会把所选版本复制入项目。普通项目首次创建 Rust Behavior 或初始化 Run settings 模板时生成 `code/`。目录及代码开发说明见[项目目录指南](editor-projects.md)。
 
 SceneLogic 默认新建目录仅包含标准通用类型。已有演示和旧 GPU 组件通过兼容层及通用 schema 表单继续查看、编辑、保存；要在普通项目中创建相应类型，应在项目代码中注册它，再 **Build / refresh behaviors** 导入类型目录。需要渲染扩展的组件还须接入宿主适配器，类型目录本身不包含可执行代码。演示项目模板显式接入这些依赖，编辑器不会重写已有用户项目。
 
@@ -41,7 +41,7 @@ SceneLogic 默认新建目录仅包含标准通用类型。已有演示和旧 GP
 
 ### 素材、场景资源与文件浏览
 
-- **Project Resources → Assets** 保存项目自己的可复用素材，支持集合、搜索、收藏和独立预览；**Asset Library** 提供内置白模。选择素材在右侧 Asset Inspector 操作，预览不会改变作者场景。
+- **Project Resources → Assets** 与 **Asset Library → Project** 使用同一份项目素材目录；Asset Library 还提供本地共享库与 Built-in 内置白模。选择素材在右侧 Asset Inspector 操作，预览不会改变作者场景。
 - **Project Resources → Current scene resources** 显示当前场景已登记的源模型、Gaussian、材质、纹理、几何体和 SSS profile。材质显示作者名称，导入的 Gaussian 保留原始名称。
 - **Type / Source / Collection** 分别按类型、当前资源来源、逻辑集合分类。选择条目后填写 `Characters/Heroes` 等集合名并点击 **Move**；这是可撤销的元数据编辑，不移动磁盘文件。
 - **Project Resources → Source files** 按真实目录显示项目源文件。选择模型、Gaussian、图片或 HDR 后，可在 Inspector 使用 **Import to project**；场景文件可以双击打开。托管素材载荷及原生侧车默认隐藏，需要时开启 Show support files。LUT 通过 File 或 Render 面板应用，几何体、原生图片、原生动画等支持文件通过包含它们的场景使用。
@@ -204,9 +204,9 @@ Sun 位置 `(7,12,5)`、目标 `(0,2,0)`、Rotation `(-63.435,32.051,46.704)`；
 
 ## 6. Memory Grove：独立 Gaussian 源与行为
 
-1. 导入 `memory_grove.glb`。再通过 **File → Import 3D Gaussian...** 导入 `memory_grove/canopy.surfels`。这是第二个独立资产，不包含在 GLB 中。
-2. `.surfels` 是具有 `MGROVE1` 文件头的专用叶片表面格式。编辑器使用原始解码器生成39,600个 surfel，转为无损 `.myth-gaussian`，不经 PLY 转换。若同格式文件改名为 `.bin`，必须使用 **Import Memory Grove surfels...** 显式选择格式；普通 `.bin` 不会被猜测为 Gaussian。
-3. 导入同时创建一个 Gaussian 节点。Native lighting 自动使用 Max density plane；材质 Roughness `0.68`、Metalness `0`、Baked radiance `0`、Direct strength `1`、IBL strength `0.55`、Ambient strength `1`，Cast / Receive shadows 开启。源数据是已知线性反照率，因此不能当作已经烘焙光照的扫描照片。
+1. 导入并放置 `memory_grove.glb`。再通过 **File → Import asset…** 选择 **3D Gaussian**，导入 `memory_grove/canopy.surfels` 入库。这是第二个独立资产，不包含在 GLB 中。
+2. `.surfels` 是具有 `MGROVE1` 文件头的专用叶片表面格式。编辑器使用原始解码器生成39,600个 surfel，转为无损 `.myth-gaussian`，不经 PLY 转换。入库时保留 `.surfels` 后缀；普通 `.bin` 不会被猜测为 Gaussian。
+3. 对该库条目点击 **Add to scene** 创建 Gaussian 节点。Native lighting 自动使用 Max density plane；材质 Roughness `0.68`、Metalness `0`、Baked radiance `0`、Direct strength `1`、IBL strength `0.55`、Ambient strength `1`，Cast / Receive shadows 开启。源数据是已知线性反照率，因此不能当作已经烘焙光照的扫描照片。
 4. 创建相机、Key、Rim 和环境，按下列参数配置。Gaussian 与模型均保持原始坐标，先完成同一构图再调整整体布局。
 5. 若需原始动态效果，项目代码应注册 **Memory Grove / Canopy and light** 并 Build 导入类型目录，再到 SceneLogic 创建实例，Owner 为 Scene、阶段为 After animation。绑定下列引用，再 Add instance。普通项目默认目录不提供此演示类型；已有演示实例可通过通用表单编辑。
 
@@ -232,7 +232,7 @@ Key 的完整位置公式是 `(sin(-0.55) × 7.5, 8, cos(-0.55) × 7.5)`。环�
 
 行为启用时，原生材质、阴影、Reveal 等受该行为管理的字段会显示管理提示。编辑静态 Gaussian 时可先停用行为。初始导入展示完整叶片；行为参数的动态效果在 Play 中评估。
 
-保存后，Native Gaussian 进入场景旁的 `<场景文件名>.assets` 目录。直接导入 `.myth-gaussian` 同样保留不可变数据快照；`.surfels` 先无损转换为该格式。删除原文件或临时导入缓存不会影响已保存场景加载；原路径仅作为导入溯源保留，**Current scene resources** 的悬停信息区分 Current source 和 Imported from。直接导入场景的普通 PLY、MGS 则保留外部源引用，MGS 的关联资源必须和原流文件一起可用。
+保存后，Native Gaussian 进入场景旁的 `<场景文件名>.assets` 目录。`.myth-gaussian` 同样保留不可变数据快照；`.surfels` 先无损转换为该格式。已保存的原生场景不依赖临时转换文件，库源副本继续保留。**Current scene resources** 的悬停信息区分 Current source 和 Imported from。PLY、MGS 使用项目库中的来源；旧场景仍可能直接引用外部文件，应检查依赖并保持相关资源可用。
 
 参考：[Grove rig](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/scenes/memory_grove/rig.rs)、[Grove behavior](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/src/editor_support/grove.rs)、[Scene IO 用户文档](zh/guide/scene-io.md)。
 
@@ -268,4 +268,4 @@ Sun 位置 `(5,13,8)`、目标 `(0,2,-3)`、Rotation `(-45,17.818,17.014)`。阴
 2. **GPU 内容暂由代码制作。** 编辑器不提供固定布局菜单或任意 GPU 行为的可视化创作。当前兼容的 Grid/Volume/Lumen 实现仍受单个 GPU producer 的限制，不生成逐灯阴影；它们可与普通 CPU 灯光共存。这是这些代码实现的边界，不是编辑器组件类型体系。
 3. **Showcase 的所有快捷键和前端控件尚未变成通用输入事件图。** Orbit、导入动画、已登记行为和场景配置可以组合；原 Viewer 的数字键切换整套灯光、Prism 的 D/V/F、Grove 的 A/P 等仍不能仅靠通用可视化事件映射完整重建。需要这种运行时交互时，应编写项目 Rust 行为并启动独立 Preview。Lantern 行为已包含 G/L，不代表其他 Viewer 快捷键自动存在。独立预览窗口目前仍可在镜头黑边区域触发鼠标导航，操作速度也按窗口尺寸计算；后续应统一为编辑器视口已经使用的镜头画面输入范围。
 4. **相机镜头切换与场景资源预设不是同一件事。** 可以创建多个相机与多个场景；通用运行时快捷键调度、相机过渡和按场景包围盒自动拟合裁剪范围仍需继续抽象。
-5. **项目素材导入不等于完整项目打包。** Assets → Import 会复制该素材及支持的依赖；File 直接导入的 GLB、图片、HDR、PLY、MGS 仍按原有规则引用外部文件，本地生成的原生资源在 Save 时落 sidecar。移动项目时还需检查并携带其他外部依赖，必要时修复引用；编辑器当前没有一键项目打包入口。
+5. **素材导入不等于完整项目打包。** File、素材库和文件拖放都通过统一流程复制选定素材及支持的依赖，本地生成的原生资源在 Save 时落 sidecar。旧场景、演示模板或自定义代码仍可能引用其他外部文件。移动项目时还需检查这些依赖，必要时修复引用；编辑器当前没有一键项目打包入口。

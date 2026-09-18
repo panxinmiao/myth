@@ -1,6 +1,182 @@
 use super::*;
 use myth_scene_io::{TextureDocument, TextureSlotDocument};
 
+#[test]
+fn scene_environment_promotion_stages_owned_bytes_without_mutating_the_scene() {
+    let test = TestDirectory::new();
+    let project = test.directory("project");
+    let source = test.directory("source");
+    fs::write(source.join("sky.hdr"), b"hdr image bytes").unwrap();
+    fs::write(source.join("sky.myth-image"), b"native cube image bytes").unwrap();
+    let mut scene = SceneDocument::new();
+    scene.assets.insert(
+        "hdr".into(),
+        AssetDocument::Texture(TextureDocument::Hdr {
+            uri: "sky.hdr".into(),
+        }),
+    );
+    let texture =
+        myth::resources::Texture::new_cube(Some("Sky"), myth::resources::ImageHandle::default());
+    let settings =
+        myth::assets::native_image::NativeTextureSettings::from_texture(&texture).unwrap();
+    scene.assets.insert(
+        "cube".into(),
+        AssetDocument::Texture(TextureDocument::Native {
+            uri: "sky.myth-image".into(),
+            image_id: "image".into(),
+            texture_id: "texture".into(),
+            settings,
+        }),
+    );
+    scene.settings.environment.texture = Some("cube".into());
+    let original = scene.clone();
+    for id in ["hdr", "cube"] {
+        let staged = stage_environment(&project, &scene, &source, id, metadata("Sky")).unwrap();
+        assert_eq!(staged.entry.kind, LibraryKind::Environment);
+        assert_eq!(
+            staged.entry.color_space,
+            if id == "hdr" {
+                TextureColorSpace::Linear
+            } else {
+                TextureColorSpace::Srgb
+            }
+        );
+        assert!(staged.path().is_file());
+        assert!(read_catalog(&project).unwrap().entries.is_empty());
+        assert_eq!(scene, original);
+    }
+    assert_eq!(
+        fs::read(source.join("sky.hdr")).unwrap(),
+        b"hdr image bytes"
+    );
+    assert_eq!(
+        fs::read(source.join("sky.myth-image")).unwrap(),
+        b"native cube image bytes"
+    );
+}
+
+#[test]
+fn scene_environment_promotion_rejects_unclassified_or_embedded_resources() {
+    let test = TestDirectory::new();
+    let mut scene = SceneDocument::new();
+    scene.assets.insert(
+        "embedded".into(),
+        AssetDocument::Texture(TextureDocument::Gltf {
+            uri: "model.glb".into(),
+            node_index: 0,
+            slot: "base_color".into(),
+        }),
+    );
+    assert!(stage_environment(&test.0, &scene, &test.0, "embedded", metadata("Sky")).is_err());
+    scene.settings.environment.texture = Some("embedded".into());
+    assert!(
+        stage_environment(&test.0, &scene, &test.0, "embedded", metadata("Sky"))
+            .err()
+            .unwrap()
+            .contains("owned native image")
+    );
+    assert!(!test.0.join("assets").exists());
+}
+
+#[test]
+fn native_environment_snapshots_round_trip_panorama_and_cube_pixels() {
+    use myth::resources::{Image, ImageDimension, PixelFormat};
+    let test = TestDirectory::new();
+    for (name, width, height, layers) in [("panorama", 4, 2, 1), ("cube", 2, 2, 6)] {
+        let project = test.directory(name);
+        let pixels: Vec<u8> = (0..width * height * layers * 4).map(|n| n as u8).collect();
+        let image = Image::new(
+            width,
+            height,
+            layers,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(pixels.clone()),
+        );
+        let staged =
+            stage_native_environment(&project, &image, TextureColorSpace::Srgb, metadata(name))
+                .unwrap();
+        assert_eq!(staged.entry.kind, LibraryKind::Environment);
+        assert_eq!(staged.entry.source, "environment.myth-image");
+        assert_eq!(staged.entry.color_space, TextureColorSpace::Srgb);
+        assert_eq!(staged.entry.files.len(), 1);
+        assert_eq!(image.data().unwrap().as_ref(), pixels.as_slice());
+        assert!(read_catalog(&project).unwrap().entries.is_empty());
+        let id = staged.entry.id.clone();
+        let catalog = staged.publish().unwrap();
+        let published = resolve_entry(&project, &id, &catalog.entries[&id].revision).unwrap();
+        let decoded =
+            myth::assets::native_image::decode_image(&fs::read(published.path).unwrap()).unwrap();
+        assert_eq!(
+            (decoded.width, decoded.height, decoded.depth),
+            (width, height, layers)
+        );
+        assert_eq!(decoded.dimension, ImageDimension::D2);
+        assert_eq!(decoded.format, PixelFormat::Rgba8Unorm);
+        assert_eq!(decoded.data().unwrap().as_ref(), pixels.as_slice());
+    }
+}
+
+#[test]
+fn unsupported_or_unavailable_environment_pixels_leave_no_staging_files() {
+    use myth::resources::{Image, ImageDimension, PixelFormat};
+    let test = TestDirectory::new();
+    for image in [
+        Image::new(
+            2,
+            2,
+            2,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(vec![0; 32]),
+        ),
+        Image::new(
+            4,
+            2,
+            6,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(vec![0; 192]),
+        ),
+        Image::new(
+            2,
+            2,
+            1,
+            ImageDimension::D3,
+            PixelFormat::Rgba8Unorm,
+            Some(vec![0; 16]),
+        ),
+        Image::new(2, 2, 1, ImageDimension::D2, PixelFormat::Rgba8Unorm, None),
+        Image::new(
+            2,
+            2,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(vec![0; 8]),
+        ),
+        Image::new(
+            20_000,
+            20_000,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            None,
+        ),
+    ] {
+        assert!(
+            stage_native_environment(
+                &test.0,
+                &image,
+                TextureColorSpace::Linear,
+                metadata("Environment")
+            )
+            .is_err()
+        );
+        assert!(!test.0.join("assets").exists());
+    }
+}
+
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {

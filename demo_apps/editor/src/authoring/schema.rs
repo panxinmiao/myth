@@ -489,7 +489,7 @@ fn background_schema() -> Value {
     json!({"anyOf":[
         tagged("mode","color",vec![("color",vector(4,unit()))],&[]),
         tagged("mode","gradient",vec![("top",vector(4,unit())),("bottom",vector(4,unit()))],&[]),
-        tagged("mode","texture",vec![("texture_id",text()),("mapping",enumeration(&["equirectangular","planar"])),("intensity",range(0.0,1.0e6)),("rotation_radians",rotation_radians_schema())],&[])
+        tagged("mode","texture",vec![("texture_id",text()),("mapping",enumeration(&["equirectangular","planar","cube"])),("intensity",range(0.0,1.0e6)),("rotation_radians",rotation_radians_schema())],&[])
     ]})
 }
 
@@ -544,13 +544,13 @@ fn visual_operation_schemas() -> Vec<Value> {
             "set_ibl_texture",
             vec![("texture_id", optional(text()))],
             &[],
-            "Bind an existing 2D texture ID from query kind textures, or explicit null to clear the stored map. Preserve IBL intensity/rotation and background. Paths, cubemaps, arrays and LUTs are rejected. Disable procedural sky in the editor before assigning a map.",
+            "Bind an existing Environment asset ID (2D panorama or cubemap), or explicit null to clear the stored map. Preserve IBL intensity/rotation and background. Ordinary textures, model image dependencies, paths, arrays and LUTs are rejected; existing legacy environment bindings remain valid. Disable procedural sky before assigning a map.",
         ),
         operation(
             "set_background",
             vec![("background", reference("background"))],
             &[],
-            "Set a solid/gradient background or existing 2D texture and synchronize rendered values. Gradient sets background intensity to 1 so the specified linear colors are not multiplied by a previous HDR gain; solid color preserves its inactive intensity. Preserve IBL and unrelated settings. Texture mapping is equirectangular or planar; this tool does not disable/edit an active procedural sky.",
+            "Set a solid/gradient background or existing environment and synchronize rendered values. Gradient sets background intensity to 1 so the specified linear colors are not multiplied by a previous HDR gain; solid color preserves its inactive intensity. Preserve IBL and unrelated settings. Equirectangular and cube mappings require Environment assets; planar accepts ordinary 2D backdrops. This tool does not disable/edit an active procedural sky.",
         ),
         operation(
             "set_tone_mapping",
@@ -633,7 +633,7 @@ pub fn capabilities() -> CapabilityCatalog {
             "No file access, source-code execution, import, GPU-light authoring, arbitrary JSON replacement or reparenting of existing objects. Deletion retains shared assets and rejects dangling references.".into(),
             "Material editing supports selected standard parameters and validated 2D texture slots, and affects all asset users. Make a material unique to edit one mesh independently; custom parameter schemas and material type conversion are unsupported.".into(),
             "Light kind conversion and advanced shadow editing are not exposed by this API.".into(),
-            "Appearance tools accept only existing 2D texture IDs. Procedural sky, cubemap assignment, LUT/lens-effect editing, SSSS registries and SSAO/SSGI/SSR editing are not exposed. Disable active procedural sky in the editor before replacing its map or background.".into(),
+            "IBL and panorama/cubemap backgrounds require existing Environment assets; planar backdrops accept ordinary 2D textures. Procedural sky, LUT/lens-effect editing, SSSS registries and SSAO/SSGI/SSR editing are not exposed. Disable active procedural sky in the editor before replacing its map or background.".into(),
             "Scene camera AA is authored scene data; editor camera overrides and renderer/device preferences are separate. Tools allow only guaranteed MSAA counts 1/4. High Fidelity is required for post-processing/FXAA/TAA; MSAA above one sample prevents SSGI/SSR for that view.".into(),
             "TRS key tools reject shared clips, ambiguous tracks and CubicSpline; Morph and skeletal track authoring are not exposed.".into(),
             "Behavior metadata validates configuration; project-specific behavior execution still requires the compiled project preview host.".into(),

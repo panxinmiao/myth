@@ -1,6 +1,7 @@
 //! Asset provenance and selection are shared by the dock and its inspector.
 
 use super::{InspectorTab, UiAction, UiInput, UiState};
+use crate::assets::library::local::LibrarySource;
 use crate::assets::library::panel::{self, LibraryCommand};
 use crate::assets::workspace::{self, AssetSelection, ProjectPage};
 use crate::project::panel::ProjectCommand;
@@ -26,6 +27,20 @@ pub(super) fn project_resources(
     let before = state.asset_workspace.selected.clone();
     match state.asset_workspace.page {
         ProjectPage::Assets => {
+            if state.asset_library.source != LibrarySource::Project {
+                if state.asset_library.has_pending_changes() {
+                    ui.weak("Apply or discard the library metadata draft before browsing project assets.");
+                    if ui.button("Return to Asset Library").clicked() {
+                        state.dock = super::state::DockTab::Library;
+                    }
+                } else {
+                    actions.push(UiAction::AssetLibrary(LibraryCommand::SelectSource(
+                        LibrarySource::Project,
+                    )));
+                    ui.weak("Opening project assets…");
+                }
+                return;
+            }
             let material = state
                 .selected_asset
                 .as_deref()
@@ -107,6 +122,79 @@ pub(super) fn project_resources(
     }
 }
 
+pub(super) fn asset_library(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    input: &UiInput<'_>,
+    editable: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    actions.extend(
+        panel::draw_sources(ui, &mut state.asset_library)
+            .into_iter()
+            .map(UiAction::AssetLibrary),
+    );
+    ui.separator();
+    if state.asset_library.source == LibrarySource::Builtin {
+        if ui
+            .add_enabled(
+                editable && !state.asset_library.busy && !state.asset_library.has_pending_changes(),
+                egui::Button::new("Import asset…"),
+            )
+            .clicked()
+        {
+            let environment = state.asset_library.environment_target;
+            state.asset_library.begin_import(
+                if environment.is_some() {
+                    crate::assets::library::LibraryKind::Environment
+                } else {
+                    crate::assets::library::LibraryKind::Model
+                },
+                myth_scene_io::TextureColorSpace::Srgb,
+                None,
+                environment,
+            );
+        }
+        if state.asset_library.environment_target.is_some() {
+            ui.weak("No built-in environment maps. Choose Project or a local library, or import an environment.");
+        } else {
+            builtin_library(ui, state);
+        }
+    } else {
+        let before = state.asset_workspace.selected.clone();
+        let material = state
+            .selected_asset
+            .as_deref()
+            .filter(|id| {
+                matches!(
+                    input.document.assets.get(*id),
+                    Some(myth_scene_io::AssetDocument::Material(_))
+                )
+            })
+            .or_else(|| {
+                input
+                    .selection
+                    .and_then(|id| input.document.nodes.iter().find(|node| node.id == id))
+                    .and_then(|node| node.mesh.as_ref())
+                    .map(|mesh| mesh.material.as_str())
+            });
+        actions.extend(
+            panel::draw_browser(
+                ui,
+                &mut state.asset_library,
+                &mut state.asset_workspace,
+                editable,
+                material,
+            )
+            .into_iter()
+            .map(UiAction::AssetLibrary),
+        );
+        if state.asset_workspace.selected != before {
+            state.inspector = InspectorTab::Asset;
+        }
+    }
+}
+
 pub(super) fn builtin_library(ui: &mut egui::Ui, state: &mut UiState) {
     ui.add_enabled_ui(!state.asset_library.has_pending_changes(), |ui| {
         if workspace::draw_builtin(ui, &mut state.asset_workspace) {
@@ -139,15 +227,26 @@ pub(super) fn inspector(
         state.asset_workspace.preview.seek = None;
     }
     match state.asset_workspace.selected.clone() {
-        Some(AssetSelection::Project { ref id, .. }) => {
+        Some(AssetSelection::Project { ref id, .. } | AssetSelection::Local { ref id, .. }) => {
+            let expected_source = match state.asset_workspace.selected.as_ref() {
+                Some(AssetSelection::Local { library, .. }) => {
+                    LibrarySource::Local(library.clone())
+                }
+                _ => LibrarySource::Project,
+            };
             if state
                 .asset_library
                 .selected_entry()
                 .is_none_or(|entry| entry.id != *id)
+                || state.asset_library.source != expected_source
             {
-                ui.weak("Select an asset in Project Resources.");
+                ui.weak("Select an asset in its library to inspect it.");
                 return;
             }
+            ui.weak(match expected_source {
+                LibrarySource::Local(_) => "Local library asset",
+                _ => "Project asset",
+            });
             workspace::preview_widget(ui, &mut state.asset_workspace.preview);
             ui.separator();
             actions.extend(
@@ -217,7 +316,7 @@ pub(super) fn inspector(
                 };
                 if let Some(kind) = kind {
                     for (label, color_space) in [
-                        ("Import to project", myth_scene_io::TextureColorSpace::Srgb),
+                        ("Import to library…", myth_scene_io::TextureColorSpace::Srgb),
                         (
                             "Import as data texture (linear)",
                             myth_scene_io::TextureColorSpace::Linear,
@@ -230,16 +329,18 @@ pub(super) fn inspector(
                         }
                         if ui
                             .add_enabled(
-                                editable && state.asset_library.root.is_some(),
+                                editable && !state.asset_library.has_pending_changes(),
                                 egui::Button::new(label),
                             )
                             .clicked()
                         {
-                            actions.push(UiAction::AssetLibrary(LibraryCommand::ImportPath {
-                                path: path.clone(),
+                            state.asset_library.begin_import(
                                 kind,
                                 color_space,
-                            }));
+                                Some(path.clone()),
+                                None,
+                            );
+                            state.dock = super::state::DockTab::Library;
                         }
                     }
                 }
@@ -258,11 +359,30 @@ pub(super) fn drop_asset(
     input: &UiInput<'_>,
 ) -> Option<UiAction> {
     match selection {
-        AssetSelection::Project { id, revision } => {
+        AssetSelection::Project { id, revision } | AssetSelection::Local { id, revision, .. } => {
             use crate::assets::library::LibraryKind;
-            let entry = state.asset_library.catalog.as_ref()?.entries.get(id)?;
+            let source = match selection {
+                AssetSelection::Local { library, .. } => LibrarySource::Local(library.clone()),
+                _ => LibrarySource::Project,
+            };
+            let catalog = if source == LibrarySource::Project {
+                state.asset_library.project_catalog.as_ref().or_else(|| {
+                    (state.asset_library.source == source)
+                        .then_some(state.asset_library.catalog.as_ref())
+                        .flatten()
+                })?
+            } else if state.asset_library.source == source {
+                state.asset_library.catalog.as_ref()?
+            } else {
+                return None;
+            };
+            let entry = catalog.entries.get(id)?;
+            if entry.revision != *revision {
+                return None;
+            }
             let command = match entry.kind {
                 LibraryKind::Model | LibraryKind::Gaussian => LibraryCommand::Use {
+                    source,
                     id: id.clone(),
                     revision: revision.clone(),
                 },
@@ -275,6 +395,7 @@ pub(super) fn drop_asset(
                             .find(|node| node.id == id && node.mesh.is_some())
                     })?;
                     LibraryCommand::ApplyToSelected {
+                        source,
                         id: id.clone(),
                         revision: revision.clone(),
                         node: node.id.clone(),

@@ -349,17 +349,35 @@ impl EditorApp {
             return;
         }
         let result = pollster::block_on(self.task.take().expect("finished task"));
+        let was_applying_proposal = std::mem::take(&mut self.ui_state.agent.applying_proposal);
         match result {
-            Ok(Ok(TaskResult::LibraryReferences { root, id, revision, report, confirm_trash })) => {
+            Ok(Ok(TaskResult::LibraryReferences {
+                root,
+                id,
+                revision,
+                report,
+                confirm_trash,
+            })) => {
                 if self.ui_state.asset_library.root.as_ref() == Some(&root) {
                     self.ui_state.asset_library.notice = Some(report.summary());
-                    self.ui_state.asset_library.trash_confirmation = if confirm_trash && report.is_clear()
-                        && self.ui_state.asset_library.selected_entry().is_some_and(|entry| entry.id == id && entry.revision == revision) {
+                    self.ui_state.asset_library.trash_confirmation = if confirm_trash
+                        && report.is_clear()
+                        && self
+                            .ui_state
+                            .asset_library
+                            .selected_entry()
+                            .is_some_and(|entry| entry.id == id && entry.revision == revision)
+                    {
                         Some((id.clone(), revision.clone()))
-                    } else { None };
-                    self.ui_state.asset_library.references = Some(crate::assets::library::panel::AssetReferenceView {
-                        id, revision, report: Arc::new(report),
-                    });
+                    } else {
+                        None
+                    };
+                    self.ui_state.asset_library.references =
+                        Some(crate::assets::library::panel::AssetReferenceView {
+                            id,
+                            revision,
+                            report: Arc::new(report),
+                        });
                 }
             }
             Ok(Ok(TaskResult::LibraryTrash { root, records })) => {
@@ -373,21 +391,67 @@ impl EditorApp {
                 catalog,
                 notice,
             })) => {
-                if self
-                    .project
+                self.accept_library_catalog(&root, *catalog);
+                self.ui_state.asset_library.references = None;
+                self.ui_state.asset_library.trash_confirmation = None;
+                self.ui_state.asset_library.error = None;
+                self.ui_state.asset_library.notice = Some(notice.clone());
+                self.ui_state.record_event(notice);
+                self.project_needs_refresh = true;
+                self.asset_preview.invalidate(&mut self.ui_pass);
+            }
+            Ok(Ok(TaskResult::LibraryImported {
+                root,
+                catalog,
+                source,
+                id,
+                notice,
+            })) => {
+                self.accept_library_catalog(&root, *catalog);
+                self.ui_state.asset_library.select_source(source);
+                self.update_library_source();
+                self.ui_state.asset_library.reveal_entry(&id);
+                if let Some(entry) = self
+                    .ui_state
+                    .asset_library
+                    .catalog
                     .as_ref()
-                    .is_some_and(|project| project.root() == root)
+                    .and_then(|catalog| catalog.entries.get(&id))
                 {
-                    self.ui_state.asset_library.trash = Arc::new(self.ui_state.asset_library.trash.iter()
-                        .filter(|record| !catalog.entries.contains_key(&record.entry.id)).cloned().collect());
-                    self.ui_state.asset_library.references = None;
-                    self.ui_state.asset_library.trash_confirmation = None;
-                    self.ui_state.asset_library.catalog = Some(Arc::new(*catalog));
-                    self.ui_state.asset_library.error = None;
-                    self.ui_state.asset_library.notice = Some(notice.clone());
-                    self.ui_state.record_event(notice);
-                    self.project_needs_refresh = true;
+                    self.ui_state.asset_workspace.selected = Some(
+                        self.ui_state
+                            .asset_library
+                            .asset_selection(&entry.id, &entry.revision),
+                    );
                 }
+                self.ui_state.dock = crate::ui::DockTab::Library;
+                self.ui_state.inspector = crate::ui::InspectorTab::Asset;
+                self.ui_state.asset_library.notice = Some(notice.clone());
+                self.ui_state.record_event(notice);
+                self.project_needs_refresh = true;
+                self.asset_preview.invalidate(&mut self.ui_pass);
+            }
+            Ok(Ok(TaskResult::LocalLibraries(locals))) => {
+                self.ui_state.asset_library.locals = locals;
+                if let crate::assets::library::local::LibrarySource::Local(id) =
+                    &self.ui_state.asset_library.source
+                    && self.ui_state.asset_library.locals.get(id).is_none()
+                {
+                    self.ui_state
+                        .asset_library
+                        .select_source(crate::assets::library::local::LibrarySource::Project);
+                }
+                self.update_library_source();
+                self.refresh_asset_library();
+            }
+            Ok(Ok(TaskResult::AgentLibraryApply {
+                session,
+                loaded,
+                label,
+                proposal_id,
+            })) => {
+                self.complete_library_proposal(*session, *loaded, label, proposal_id);
+                self.refresh_asset_library();
             }
             Ok(Ok(TaskResult::LibraryUse {
                 session,
@@ -405,6 +469,10 @@ impl EditorApp {
                     self.ui_state.inspector = crate::ui::InspectorTab::Material;
                     self.ui_state.dock = crate::ui::DockTab::Assets;
                 }
+                if asset.kind == crate::assets::library::LibraryKind::Environment {
+                    self.ui_state.inspector = crate::ui::InspectorTab::Environment;
+                }
+                self.refresh_asset_library();
                 self.ui_state.asset_library.notice = Some("Added to the scene. Undo removes this use; the shared library entry is retained.".into());
             }
             Ok(Ok(TaskResult::Workspace { install, saved })) => {
@@ -592,7 +660,9 @@ impl EditorApp {
                         .as_deref()
                         .and_then(|path| catalog_scene_for_path(project, path))
                 });
-                if !saved { self.ui_state.project_manager.installed(); }
+                if !saved {
+                    self.ui_state.project_manager.installed();
+                }
                 self.install_scene(*session, *loaded, saved);
             }
             Ok(Ok(TaskResult::Preview { loaded, controller })) => {
@@ -628,10 +698,18 @@ impl EditorApp {
             Ok(Err(error)) => {
                 self.error = Some(error.to_string());
                 self.after_save = None;
+                if was_applying_proposal {
+                    self.ui_state.agent.status = "Application failed; the authoring scene and proposal were retained. See the error and try again.".into();
+                }
             }
             Err(error) => {
                 self.error = Some(format!("Editor task failed: {error}"));
                 self.after_save = None;
+                if was_applying_proposal {
+                    self.ui_state.agent.status =
+                        "Application stopped; the authoring scene and proposal were retained."
+                            .into();
+                }
             }
         }
     }

@@ -26,9 +26,8 @@ fn session() -> EditorSession {
     document.active_camera = Some("camera".into());
     document.assets.insert(
         "map".into(),
-        AssetDocument::Texture(TextureDocument::Checkerboard {
-            size: 16,
-            squares: 4,
+        AssetDocument::Texture(TextureDocument::Hdr {
+            uri: "private/scene.hdr".into(),
         }),
     );
     document.assets.insert(
@@ -76,6 +75,68 @@ fn native_texture(dimension: wgpu::TextureViewDimension) -> AssetDocument {
         texture_id: "cube-view".into(),
         settings,
     })
+}
+
+#[test]
+fn environment_bindings_accept_classified_cube_and_preserve_legacy_but_reject_model_textures() {
+    use crate::assets::library::{
+        AssetMetadata, LibraryEntry, LibraryFacts, LibraryKind, environment,
+    };
+    let mut scene = session().document;
+    scene.assets.insert(
+        "cube".into(),
+        native_texture(wgpu::TextureViewDimension::Cube),
+    );
+    environment::record(
+        &mut scene,
+        "cube",
+        &LibraryEntry {
+            id: "environment-entry".into(),
+            revision: "pinned-revision".into(),
+            kind: LibraryKind::Environment,
+            metadata: AssetMetadata {
+                name: "Studio".into(),
+                ..Default::default()
+            },
+            source: "studio.myth-image".into(),
+            color_space: myth_scene_io::TextureColorSpace::Linear,
+            files: vec![],
+            root_asset: None,
+            facts: LibraryFacts::default(),
+            origin: None,
+        },
+    );
+    super::visual_settings::set_ibl_texture(&mut scene, Some("cube".into())).unwrap();
+    super::visual_settings::set_background(
+        &mut scene,
+        super::visual_settings::BackgroundParameters::Texture {
+            texture_id: "cube".into(),
+            mapping: super::visual_settings::BackgroundTextureMapping::Cube,
+            intensity: 1.0,
+            rotation_radians: 0.0,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        scene.settings.background,
+        BackgroundDocument::Texture {
+            mapping: BackgroundMappingDocument::Cube,
+            ..
+        }
+    ));
+    scene.assets.insert(
+        "embedded".into(),
+        AssetDocument::Texture(TextureDocument::Gltf {
+            uri: "model.glb".into(),
+            node_index: 0,
+            slot: "map".into(),
+        }),
+    );
+    let before = scene.clone();
+    assert!(super::visual_settings::set_ibl_texture(&mut scene, Some("embedded".into())).is_err());
+    assert_eq!(scene, before);
+    scene.settings.environment.texture = Some("embedded".into());
+    super::visual_settings::set_ibl_texture(&mut scene, Some("embedded".into())).unwrap();
 }
 
 #[test]
@@ -503,7 +564,7 @@ fn appearance_wire_contract_requires_explicit_clear_and_rejects_extra_fields() {
         json!({"op":"set_ibl_texture"}),
         json!({"op":"set_ibl_texture","texture_id":"map","uri":"new.hdr"}),
         json!({"op":"set_bloom","parameters":{"enabled":true,"strength":1,"radius":0.4,"max_mip_levels":4}}),
-        json!({"op":"set_background","background":{"mode":"texture","texture_id":"map","mapping":"cube","intensity":1,"rotation_radians":0}}),
+        json!({"op":"set_background","background":{"mode":"texture","texture_id":"map","mapping":"cube_array","intensity":1,"rotation_radians":0}}),
         json!({"op":"set_camera_aa","node":{"type":"id","id":"camera"},"anti_aliasing":{"mode":"none","samples":4}}),
         json!({"op":"set_camera_aa","node":{"type":"id","id":"camera"},"anti_aliasing":{"mode":"none","quality":"high"}}),
         json!({"op":"set_camera_aa","node":{"type":"id","id":"camera"},"anti_aliasing":{"mode":"fxaa","quality":"high","samples":4}}),

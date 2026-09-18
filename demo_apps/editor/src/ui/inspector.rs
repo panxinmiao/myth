@@ -1,5 +1,18 @@
 //! Object, pose, material and scene inspection.
 
+use super::hierarchy::node_kind;
+use super::state::UiAction;
+use super::state::UiInput;
+use super::widgets::ACCENT;
+use super::widgets::MUTED;
+use super::widgets::asset_description;
+use super::widgets::color3_editor;
+use super::widgets::color4_editor;
+use super::widgets::number_editor;
+use super::widgets::vec3_editor;
+use crate::animation::pose::PoseSession;
+use crate::scene::node_policy::PolicyIndex;
+use crate::ui::display_name;
 use egui::RichText;
 use egui::Ui;
 use glam::EulerRot;
@@ -8,19 +21,6 @@ use myth_scene_io::AssetDocument;
 use myth_scene_io::MaterialDocument;
 use myth_scene_io::ProjectionDocument;
 use myth_scene_io::SceneDocument;
-use crate::animation::pose::PoseSession;
-use crate::scene::node_policy::PolicyIndex;
-use crate::ui::display_name;
-use super::state::UiInput;
-use super::state::UiAction;
-use super::hierarchy::node_kind;
-use super::widgets::vec3_editor;
-use super::widgets::number_editor;
-use super::widgets::color3_editor;
-use super::widgets::color4_editor;
-use super::widgets::asset_description;
-use super::widgets::ACCENT;
-use super::widgets::MUTED;
 
 pub(super) fn pose_inspector(
     ui: &mut Ui,
@@ -31,7 +31,8 @@ pub(super) fn pose_inspector(
 ) {
     ui.label(format!("Animation pose at {:.3} s", pose.time));
     ui.weak("Adjust the pose, then Capture TRS in Animation. Scene defaults stay unchanged.");
-    let Some(node) = selected.and_then(|id| document.nodes.iter().find(|node| node.id == id)) else {
+    let Some(node) = selected.and_then(|id| document.nodes.iter().find(|node| node.id == id))
+    else {
         ui.weak("Select an object or camera to pose.");
         return;
     };
@@ -45,14 +46,23 @@ pub(super) fn pose_inspector(
         let (x, y, z) = Quat::from_array(transform.rotation).to_euler(EulerRot::XYZ);
         let mut angles = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
         if vec3_editor(ui, "Rotation (degrees)", &mut angles, 0.5) {
-            transform.rotation = Quat::from_euler(EulerRot::XYZ,
-                angles[0].to_radians(), angles[1].to_radians(), angles[2].to_radians()).normalize().to_array();
+            transform.rotation = Quat::from_euler(
+                EulerRot::XYZ,
+                angles[0].to_radians(),
+                angles[1].to_radians(),
+                angles[2].to_radians(),
+            )
+            .normalize()
+            .to_array();
             changed = true;
         }
         changed |= vec3_editor(ui, "Scale", &mut transform.scale, 0.01);
     });
     if changed {
-        actions.push(UiAction::EditPose { node: node.id.clone(), transform });
+        actions.push(UiAction::EditPose {
+            node: node.id.clone(),
+            transform,
+        });
     }
     if node.camera.is_some() {
         ui.weak("Capture editor view records this camera's position and rotation at the cursor.");
@@ -61,19 +71,41 @@ pub(super) fn pose_inspector(
 
 /// Keep lock navigation outside disabled authoring controls so a locked node
 /// remains inspectable and its owning lock can always be located.
-pub(super) fn node_lock_notice(ui: &mut Ui, input: &UiInput<'_>, editable: bool, actions: &mut Vec<UiAction>) {
-    let Some(id) = input.selection else { return; };
+pub(super) fn node_lock_notice(
+    ui: &mut Ui,
+    input: &UiInput<'_>,
+    editable: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(id) = input.selection else {
+        return;
+    };
     let Ok(policy) = PolicyIndex::new(input.document) else {
         ui.weak("Node policy could not be read; editing is disabled.");
         return;
     };
-    let label = |source: &str| input.document.nodes.iter().find(|node| node.id == source)
-        .and_then(|node| node.name.as_deref()).unwrap_or(source).to_owned();
+    let label = |source: &str| {
+        input
+            .document
+            .nodes
+            .iter()
+            .find(|node| node.id == source)
+            .and_then(|node| node.name.as_deref())
+            .unwrap_or(source)
+            .to_owned()
+    };
     if let Some(source) = policy.lock_source(id) {
         ui.colored_label(ACCENT, format!("Editing locked by {}", label(source)));
         ui.weak("This object is read-only. Selection and framing remain available.");
-        if source == id && ui.add_enabled(editable, egui::Button::new("Unlock")).clicked() {
-            actions.push(UiAction::SetNodeLocked { node: id.into(), locked: false });
+        if source == id
+            && ui
+                .add_enabled(editable, egui::Button::new("Unlock"))
+                .clicked()
+        {
+            actions.push(UiAction::SetNodeLocked {
+                node: id.into(),
+                locked: false,
+            });
         }
         if source != id && ui.button("Select locking ancestor").clicked() {
             actions.push(UiAction::Select(Some(source.into())));
@@ -88,15 +120,35 @@ pub(super) fn node_lock_notice(ui: &mut Ui, input: &UiInput<'_>, editable: bool,
     }
 }
 
-pub(super) fn node_scope_notice(ui: &mut Ui, input: &UiInput<'_>, scope: Option<&str>, actions: &mut Vec<UiAction>) -> bool {
-    let Some(id) = input.selection else { return true; };
-    let Ok(policy) = PolicyIndex::new(input.document) else { return false; };
+pub(super) fn node_scope_notice(
+    ui: &mut Ui,
+    input: &UiInput<'_>,
+    scope: Option<&str>,
+    actions: &mut Vec<UiAction>,
+) -> bool {
+    let Some(id) = input.selection else {
+        return true;
+    };
+    let Ok(policy) = PolicyIndex::new(input.document) else {
+        return false;
+    };
     let target = policy.selection_target(id, scope);
-    if target == id { return true; }
-    let name = input.document.nodes.iter().find(|node| node.id == target)
-        .and_then(|node| node.name.as_deref()).unwrap_or(&target);
-    ui.weak(format!("Part of group {name}. Enter the group to edit its members."));
-    if ui.button("Enter group").clicked() { actions.push(UiAction::EnterGroup(target)); }
+    if target == id {
+        return true;
+    }
+    let name = input
+        .document
+        .nodes
+        .iter()
+        .find(|node| node.id == target)
+        .and_then(|node| node.name.as_deref())
+        .unwrap_or(&target);
+    ui.weak(format!(
+        "Part of group {name}. Enter the group to edit its members."
+    ));
+    if ui.button("Enter group").clicked() {
+        actions.push(UiAction::EnterGroup(target));
+    }
     ui.separator();
     false
 }
@@ -111,8 +163,12 @@ pub(super) fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAc
     };
     let mut node = input.document.nodes[index].clone();
     let policy = PolicyIndex::new(input.document).ok();
-    let unlocked = policy.as_ref().is_some_and(|policy| policy.lock_source(&node.id).is_none());
-    let transform_unlocked = policy.as_ref().is_some_and(|policy| policy.transform_lock_source(&node.id).is_none());
+    let unlocked = policy
+        .as_ref()
+        .is_some_and(|policy| policy.lock_source(&node.id).is_none());
+    let transform_unlocked = policy
+        .as_ref()
+        .is_some_and(|policy| policy.transform_lock_source(&node.id).is_none());
     let mut changed = false;
     let mut active_camera = false;
     let mut edited_material = None;
@@ -412,21 +468,55 @@ pub(super) fn material_inspector(ui: &mut Ui, material: &mut MaterialDocument) -
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum SceneSettingsSection { All, Environment, Rendering }
+pub(super) enum SceneSettingsSection {
+    All,
+    Environment,
+    Rendering,
+}
 
-pub(super) fn scene_inspector(ui: &mut Ui, source: &SceneDocument, actions: &mut Vec<UiAction>, section: SceneSettingsSection) {
+pub(super) fn scene_inspector(
+    ui: &mut Ui,
+    source: &SceneDocument,
+    actions: &mut Vec<UiAction>,
+    section: SceneSettingsSection,
+) {
     let mut settings = source.settings.clone();
     let mut changed = false;
-    if matches!(section, SceneSettingsSection::All | SceneSettingsSection::Environment) {
+    if matches!(
+        section,
+        SceneSettingsSection::All | SceneSettingsSection::Environment
+    ) {
         ui.strong("ENVIRONMENT");
-        let output = crate::ui::render_settings::draw_environment(ui, &mut settings, &source.assets);
+        let output = crate::ui::render_settings::draw_environment_with_metadata(
+            ui,
+            &mut settings,
+            &source.assets,
+            &source.editor_metadata,
+        );
         changed |= output.changed;
         for action in output.actions {
-            let crate::ui::render_settings::EnvironmentAction::ImportHdr(target) = action;
-            actions.push(UiAction::ImportEnvironment(target));
+            actions.push(match action {
+                crate::ui::render_settings::EnvironmentAction::ImportHdr(target) => {
+                    UiAction::ImportEnvironment(target)
+                }
+                crate::ui::render_settings::EnvironmentAction::Choose(target) => {
+                    UiAction::ChooseEnvironment(target)
+                }
+                crate::ui::render_settings::EnvironmentAction::Locate(id) => {
+                    UiAction::LocateLibraryAsset(id)
+                }
+                crate::ui::render_settings::EnvironmentAction::SaveToLibrary(asset) => {
+                    UiAction::AssetLibrary(
+                        crate::assets::library::panel::LibraryCommand::SaveEnvironment { asset },
+                    )
+                }
+            });
         }
     }
-    if matches!(section, SceneSettingsSection::All | SceneSettingsSection::Rendering) {
+    if matches!(
+        section,
+        SceneSettingsSection::All | SceneSettingsSection::Rendering
+    ) {
         ui.separator();
         ui.strong("SCENE RENDER SETTINGS");
         if ui.button("Import and apply color LUT...").clicked() {
