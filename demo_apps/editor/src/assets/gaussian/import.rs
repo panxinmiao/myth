@@ -185,6 +185,7 @@ fn append_instance(document: &mut SceneDocument, asset_id: &str) -> Result<NodeI
     node.gaussian = Some(component);
     document.nodes.push(node);
     document.roots.push(id.clone());
+    crate::scene::node_policy::set_select_as_unit(document, &id, true)?;
     document.validate()?;
     Ok(id)
 }

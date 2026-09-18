@@ -146,6 +146,102 @@ fn animate(document: &mut SceneDocument, targets: &[(&str, AnimationProperty)]) 
 }
 
 #[test]
+fn reimport_rejects_locked_root_ancestor_or_part_without_touching_document() {
+    for lock in [ROOT, "model/node/0", "outside-parent"] {
+        let fixture = Fixture::new();
+        let mut current = imported(&["A", "B"]);
+        fixture.record(&mut current);
+        if lock == "outside-parent" {
+            let mut parent = NodeDocument::new(lock);
+            parent.children.push(ROOT.into());
+            current.nodes.push(parent);
+            current.roots = vec![lock.into()];
+        }
+        myth_editor::scene::node_policy::set_locked(&mut current, lock, true).unwrap();
+        let before = current.clone();
+        let error =
+            reimport::plan_from_import(&current, ROOT, &imported(&["A", "B"]), &fixture.directory)
+                .unwrap_err();
+        assert!(error.to_string().contains(lock));
+        assert_eq!(current, before);
+    }
+}
+
+fn add_locked_source_user(document: &mut SceneDocument, uri: &str) {
+    document.assets.insert(
+        "locked-geometry".into(),
+        AssetDocument::Geometry(GeometryDocument::GltfPrimitive {
+            uri: uri.into(),
+            node_index: 0,
+        }),
+    );
+    document.assets.insert(
+        "locked-material".into(),
+        AssetDocument::Material(MaterialDocument::physical([1.0; 4], 0.5, 0.0)),
+    );
+    let mut node = NodeDocument::new("locked-other");
+    node.mesh = Some(MeshDocument::new("locked-geometry", "locked-material"));
+    document.nodes.push(node);
+    document.roots.push("locked-other".into());
+    myth_editor::scene::node_policy::set_locked(document, "locked-other", true).unwrap();
+}
+
+#[test]
+fn reimport_blocks_shared_source_and_sidecars_but_allows_unrelated_locked_sources() {
+    let fixture = Fixture::new();
+    let incoming = imported(&["A", "B"]);
+    let mut current = incoming.clone();
+    fixture.record(&mut current);
+    add_locked_source_user(&mut current, "./model.gltf");
+    let error =
+        reimport::plan_from_import(&current, ROOT, &incoming, &fixture.directory).unwrap_err();
+    assert!(error.to_string().contains("locked-geometry"));
+
+    // Distinct glTF files can still consume the same buffer or image file.
+    std::fs::write(&fixture.source, br#"{"buffers":[{"uri":"shared.bin"}]}"#).unwrap();
+    std::fs::write(fixture.directory.join("shared.bin"), [1_u8, 2, 3]).unwrap();
+    std::fs::write(
+        fixture.directory.join("other.gltf"),
+        br#"{"buffers":[{"uri":"./shared.bin"}]}"#,
+    )
+    .unwrap();
+    current.assets.insert(
+        "locked-geometry".into(),
+        AssetDocument::Geometry(GeometryDocument::GltfPrimitive {
+            uri: "./other.gltf".into(),
+            node_index: 0,
+        }),
+    );
+    assert!(reimport::plan_from_import(&current, ROOT, &incoming, &fixture.directory).is_err());
+
+    // An unrelated locked resource retains its URI spelling and remains usable.
+    std::fs::write(
+        fixture.directory.join("other.gltf"),
+        br#"{"buffers":[{"uri":"https://example.invalid/unrelated.bin"}]}"#,
+    )
+    .unwrap();
+    let original = current.assets["locked-geometry"].clone();
+    let plan = fixture.plan(&current, &incoming);
+    assert!(plan.can_apply(), "{:?}", plan.conflicts);
+    let candidate = plan.apply(&current).unwrap();
+    assert_eq!(candidate.assets["locked-geometry"], original);
+    assert!(
+        myth_editor::scene::node_policy::PolicyIndex::new(&candidate)
+            .unwrap()
+            .flags("locked-other")
+            .locked
+    );
+
+    // A source shared only after review must also be rejected at Apply.
+    std::fs::write(
+        fixture.directory.join("other.gltf"),
+        br#"{"buffers":[{"uri":"shared.bin"}]}"#,
+    )
+    .unwrap();
+    assert!(plan.apply(&current).is_err());
+}
+
+#[test]
 fn source_indices_reorder_without_rebinding_and_field_overrides_survive() {
     let fixture = Fixture::new();
     let mut current = imported(&["A", "B"]);

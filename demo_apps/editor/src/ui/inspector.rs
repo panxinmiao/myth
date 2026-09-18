@@ -9,6 +9,7 @@ use myth_scene_io::MaterialDocument;
 use myth_scene_io::ProjectionDocument;
 use myth_scene_io::SceneDocument;
 use crate::animation::pose::PoseSession;
+use crate::scene::node_policy::PolicyIndex;
 use crate::ui::display_name;
 use super::state::UiInput;
 use super::state::UiAction;
@@ -37,7 +38,9 @@ pub(super) fn pose_inspector(
     display_name::label(ui, node.name.as_deref().unwrap_or(&node.id));
     let mut transform = node.transform.clone();
     let mut changed = false;
-    ui.add_enabled_ui(!pose.playing, |ui| {
+    let transform_unlocked = PolicyIndex::new(document)
+        .is_ok_and(|policy| policy.transform_lock_source(&node.id).is_none());
+    ui.add_enabled_ui(!pose.playing && transform_unlocked, |ui| {
         changed |= vec3_editor(ui, "Position", &mut transform.translation, 0.05);
         let (x, y, z) = Quat::from_array(transform.rotation).to_euler(EulerRot::XYZ);
         let mut angles = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
@@ -56,6 +59,48 @@ pub(super) fn pose_inspector(
     }
 }
 
+/// Keep lock navigation outside disabled authoring controls so a locked node
+/// remains inspectable and its owning lock can always be located.
+pub(super) fn node_lock_notice(ui: &mut Ui, input: &UiInput<'_>, editable: bool, actions: &mut Vec<UiAction>) {
+    let Some(id) = input.selection else { return; };
+    let Ok(policy) = PolicyIndex::new(input.document) else {
+        ui.weak("Node policy could not be read; editing is disabled.");
+        return;
+    };
+    let label = |source: &str| input.document.nodes.iter().find(|node| node.id == source)
+        .and_then(|node| node.name.as_deref()).unwrap_or(source).to_owned();
+    if let Some(source) = policy.lock_source(id) {
+        ui.colored_label(ACCENT, format!("Editing locked by {}", label(source)));
+        ui.weak("This object is read-only. Selection and framing remain available.");
+        if source == id && ui.add_enabled(editable, egui::Button::new("Unlock")).clicked() {
+            actions.push(UiAction::SetNodeLocked { node: id.into(), locked: false });
+        }
+        if source != id && ui.button("Select locking ancestor").clicked() {
+            actions.push(UiAction::Select(Some(source.into())));
+        }
+        ui.separator();
+    } else if let Some(source) = policy.transform_lock_source(id) {
+        ui.weak(format!("Transform locked by descendant {}", label(source)));
+        if ui.small_button("Select locked descendant").clicked() {
+            actions.push(UiAction::Select(Some(source.into())));
+        }
+        ui.separator();
+    }
+}
+
+pub(super) fn node_scope_notice(ui: &mut Ui, input: &UiInput<'_>, scope: Option<&str>, actions: &mut Vec<UiAction>) -> bool {
+    let Some(id) = input.selection else { return true; };
+    let Ok(policy) = PolicyIndex::new(input.document) else { return false; };
+    let target = policy.selection_target(id, scope);
+    if target == id { return true; }
+    let name = input.document.nodes.iter().find(|node| node.id == target)
+        .and_then(|node| node.name.as_deref()).unwrap_or(&target);
+    ui.weak(format!("Part of group {name}. Enter the group to edit its members."));
+    if ui.button("Enter group").clicked() { actions.push(UiAction::EnterGroup(target)); }
+    ui.separator();
+    false
+}
+
 pub(super) fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAction>) {
     let Some(index) = input
         .selection
@@ -65,10 +110,14 @@ pub(super) fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAc
         return;
     };
     let mut node = input.document.nodes[index].clone();
+    let policy = PolicyIndex::new(input.document).ok();
+    let unlocked = policy.as_ref().is_some_and(|policy| policy.lock_source(&node.id).is_none());
+    let transform_unlocked = policy.as_ref().is_some_and(|policy| policy.transform_lock_source(&node.id).is_none());
     let mut changed = false;
     let mut active_camera = false;
     let mut edited_material = None;
     ui.push_id(node.id.clone(), |ui| {
+        if !unlocked { ui.disable(); }
         let mut name = node.name.clone().unwrap_or_default();
         ui.weak(node_kind(&node));
         if ui
@@ -82,10 +131,11 @@ pub(super) fn inspector(ui: &mut Ui, input: &UiInput<'_>, actions: &mut Vec<UiAc
             node.name = (!name.is_empty()).then_some(name);
             changed = true;
         }
-        changed |= ui.checkbox(&mut node.visible, "Visible").changed();
+        changed |= ui.add_enabled(transform_unlocked, egui::Checkbox::new(&mut node.visible, "Visible")).changed();
         egui::CollapsingHeader::new("Transform")
             .default_open(true)
             .show(ui, |ui| {
+                if !transform_unlocked { ui.disable(); }
                 changed |= vec3_editor(ui, "Position", &mut node.transform.translation, 0.05);
                 let (x, y, z) = Quat::from_array(node.transform.rotation).to_euler(EulerRot::XYZ);
                 let mut angles = [x.to_degrees(), y.to_degrees(), z.to_degrees()];

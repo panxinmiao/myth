@@ -4,6 +4,8 @@ Scene assistant 根据自然语言使用编辑器的结构化工具查询场景�
 
 当前版本适合搭建展示场景、调整对象布局和标准材质、布置灯光与镜头、制作对象或相机的 TRS 动画，以及设置环境照明、背景和基本后处理。它是一个有明确能力范围的创作助手，暂不覆盖编辑器的全部功能。
 
+助手遵循[整体选择与编辑锁](editor-object-groups.md)：查询节点返回整体根节点、自身锁及继承锁来源。“移动人物／柜子”默认操作整体，明确的零件编辑保留零件 ID。受锁保护的修改会被拒绝，助手不会自动解锁；候选准备与最终 Apply 都检查这些约束。
+
 人体动作可以进一步排成[场景动画序列](editor-sequences.md)：`query_sequences` 查询排期，`prepare_sequence` 创建／修改序列，或把“走到桌边后待机”生成可编辑的位移、行走和待机过渡轨道。`preview_sequence` 按场景时间检查，随后可查询姿态及截图；原有 `preview_animation` 继续用于单片段试听。Sequence Shot 使用同一求值规则，避免各自播放动作导致到达后仍循环行走。
 
 镜头预演已接入底部 **Asset Library** 的 24 种分类白模：`list_greybox_library` 查询同一目录的尺寸、标签和创建 ID，`create_proxy` 组装原生可编辑节点。Shot 创建、更新、删除、查询继续复用候选审核；`frame_subject` 计算基础几何构图，`describe_shot` 检查实际包围范围的投影。局部请求可用 `scope` 限定既有节点与 clip，越界整批拒绝。Apply 后仍为一次 Undo，不自动保存或导出。使用与边界见[白模库与摄影构图](editor-greybox-photography.md)。

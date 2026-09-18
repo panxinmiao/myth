@@ -160,6 +160,11 @@ async fn mgs_import_preserves_stream_source_and_survives_save_open() {
         .await
         .unwrap();
     assert_eq!(instances.document.nodes.len(), 2);
+    let policy = myth_editor::scene::node_policy::PolicyIndex::new(&instances.document).unwrap();
+    for node in &instances.document.nodes {
+        assert!(policy.flags(&node.id).select_as_unit);
+        assert!(!policy.flags(&node.id).locked);
+    }
     assert_eq!(std::fs::read(source).unwrap(), before);
 }
 

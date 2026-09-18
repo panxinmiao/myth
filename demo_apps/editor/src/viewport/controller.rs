@@ -117,6 +117,11 @@ pub struct Viewport {
     show_cameras: bool,
     show_lights: bool,
     camera_path: Option<std::sync::Arc<super::camera_path::CameraMotionPath>>,
+    node_policy: Option<crate::scene::node_policy::PolicyIndex>,
+    node_policy_error: Option<String>,
+    policy_revision: Option<u64>,
+    next_policy_revision: Option<u64>,
+    group_scope: Option<String>,
 }
 
 impl Default for Viewport {
@@ -152,11 +157,68 @@ impl Default for Viewport {
             show_cameras: true,
             show_lights: true,
             camera_path: None,
+            node_policy: None,
+            node_policy_error: None,
+            policy_revision: None,
+            next_policy_revision: None,
+            group_scope: None,
         }
     }
 }
 
 impl Viewport {
+    /// The desktop host supplies the authored revision to reuse the selection
+    /// index across idle frames. Callers without revisions get a fresh index.
+    pub fn set_authoring_context(&mut self, revision: u64, group_scope: Option<&str>) {
+        self.next_policy_revision = Some(revision);
+        self.group_scope = group_scope.map(str::to_owned);
+    }
+
+    /// Candidate documents have no authored revision. Do not cache their policy
+    /// under the live session's revision, including on return to that session.
+    pub fn set_temporary_authoring_context(&mut self, group_scope: Option<&str>) {
+        self.next_policy_revision = None;
+        self.group_scope = group_scope.map(str::to_owned);
+    }
+
+    pub fn invalidate_node_policy(&mut self) {
+        self.policy_revision = None;
+    }
+
+    fn refresh_node_policy(&mut self, document: &SceneDocument) {
+        let revision = self.next_policy_revision.take();
+        if revision.is_some() && revision == self.policy_revision {
+            return;
+        }
+        self.policy_revision = revision;
+        self.node_policy = None;
+        self.node_policy_error = None;
+        if document
+            .editor_metadata
+            .contains_key(crate::scene::node_policy::METADATA_KEY)
+        {
+            match crate::scene::node_policy::PolicyIndex::new(document) {
+                Ok(policy) => self.node_policy = Some(policy),
+                Err(error) => self.node_policy_error = Some(error.to_string()),
+            }
+        }
+    }
+
+    fn can_transform(&self, node: &str) -> bool {
+        self.node_policy_error.is_none()
+            && self.node_policy.as_ref().is_none_or(|policy| {
+                policy.transform_lock_source(node).is_none()
+                    && policy.selection_target(node, self.group_scope.as_deref()) == node
+            })
+    }
+
+    fn selection_target(&self, node: String) -> String {
+        self.node_policy.as_ref().map_or_else(
+            || node.clone(),
+            |policy| policy.selection_target(&node, self.group_scope.as_deref()),
+        )
+    }
+
     /// Presentation preferences are independent of the authored scene and its
     /// camera. Play and material previews temporarily hide all editing helpers.
     pub fn set_helper_visibility(&mut self, visible: bool, grid: bool, bounds: bool) {
@@ -350,6 +412,7 @@ impl Viewport {
         interactive: bool,
     ) -> ViewportOutput {
         let mut output = ViewportOutput::default();
+        self.refresh_node_policy(document);
         let input = ctx.input(|input| {
             (
                 input.pointer.clone(),
@@ -397,6 +460,7 @@ impl Viewport {
         self.refresh_camera(rect, physical_size, pixels_per_point);
         let invalid_drag = self.drag.as_ref().is_some_and(|drag| {
             selected != Some(drag.node.as_str())
+                || !self.can_transform(&drag.node)
                 || drag.scene_id != loaded.scene.id()
                 || Some(drag.view) != self.view
         });
@@ -767,16 +831,14 @@ impl Viewport {
                     .as_ref()
                     .is_none_or(|mesh| helper.ray_distance <= mesh.distance + 0.001)
             {
-                output.selection = Some(Some(helper.node));
+                output.selection = Some(Some(self.selection_target(helper.node)));
                 return;
             }
         }
         output.selection = Some(hit.hit.and_then(|hit| {
-            loaded
-                .bindings
-                .nodes
-                .iter()
-                .find_map(|(id, &handle)| (handle == hit.node).then(|| id.clone()))
+            loaded.bindings.nodes.iter().find_map(|(id, &handle)| {
+                (handle == hit.node).then(|| self.selection_target(id.clone()))
+            })
         }));
         if !hit.limitations.is_empty() {
             output.status = Some(
@@ -796,7 +858,7 @@ impl Viewport {
         if self.drag.is_some() {
             return;
         }
-        self.gizmo = selected.and_then(|id| {
+        self.gizmo = selected.filter(|id| self.can_transform(id)).and_then(|id| {
             let handle = loaded.node(id)?;
             let transform =
                 strict_gizmo_transform(Mat4::from(loaded.scene.world_transform(handle)?))?;
@@ -1133,6 +1195,141 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    async fn grouped_harness() -> NavigationHarness {
+        let mut harness = NavigationHarness::new().await;
+        let child = harness.box_id();
+        let mut inner = myth_scene_io::NodeDocument::new("inner-group");
+        inner.children.push(child.clone());
+        let mut outer = myth_scene_io::NodeDocument::new("outer-group");
+        outer.children.push(inner.id.clone());
+        harness.document.roots.retain(|id| id != &child);
+        harness.document.roots.push(outer.id.clone());
+        harness.document.nodes.extend([inner, outer]);
+        for id in ["inner-group", "outer-group"] {
+            crate::scene::node_policy::set_select_as_unit(&mut harness.document, id, true).unwrap();
+        }
+        harness.loaded = crate::scene::workflow::instantiate_document(
+            &harness.document,
+            std::path::Path::new("."),
+        )
+        .await
+        .unwrap();
+        harness.step(vec![]);
+        harness
+    }
+
+    #[tokio::test]
+    async fn viewport_picks_whole_groups_and_enters_nested_scopes_without_mutating_nodes() {
+        let mut harness = grouped_harness().await;
+        let before = harness.document.clone();
+        for (scope, expected) in [
+            (None, "outer-group".into()),
+            (Some("outer-group"), "inner-group".into()),
+            (Some("inner-group"), harness.box_id()),
+        ] {
+            harness.viewport.set_authoring_context(1, scope);
+            harness.step(vec![]);
+            let point = harness.box_point();
+            harness.step(vec![
+                egui::Event::PointerMoved(point),
+                button_at(point, PointerButton::Primary, true),
+            ]);
+            let picked = harness.step(vec![button_at(point, PointerButton::Primary, false)]);
+            assert_eq!(picked.selection, Some(Some(expected)));
+        }
+        assert_eq!(harness.loaded.snapshot().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn locked_groups_remain_pickable_but_have_no_gizmo_even_inside_the_group() {
+        let mut harness = grouped_harness().await;
+        crate::scene::node_policy::set_locked(&mut harness.document, "outer-group", true).unwrap();
+        harness
+            .viewport
+            .set_authoring_context(2, Some("inner-group"));
+        let child = harness.box_id();
+        harness.selected = Some(child.clone());
+        harness.step(vec![]);
+        assert!(harness.viewport.gizmo.is_none());
+        let point = harness.box_point();
+        harness.step(vec![
+            egui::Event::PointerMoved(point),
+            button_at(point, PointerButton::Primary, true),
+        ]);
+        let picked = harness.step(vec![button_at(point, PointerButton::Primary, false)]);
+        assert_eq!(picked.selection, Some(Some(child.clone())));
+        assert!(picked.transform.is_none());
+        // A locked descendant also protects a parent's transform.
+        crate::scene::node_policy::set_locked(&mut harness.document, "outer-group", false).unwrap();
+        crate::scene::node_policy::set_locked(&mut harness.document, &child, true).unwrap();
+        harness.selected = Some("outer-group".into());
+        harness.step(vec![]);
+        assert!(harness.viewport.gizmo.is_none());
+        crate::scene::node_policy::set_locked(&mut harness.document, &child, false).unwrap();
+        harness.step(vec![]);
+        assert!(harness.viewport.gizmo.is_some());
+    }
+
+    #[tokio::test]
+    async fn group_and_lock_revision_changes_refresh_the_cached_viewport_policy() {
+        let mut harness = grouped_harness().await;
+        let child = harness.box_id();
+        harness.selected = Some(child.clone());
+        harness.viewport.set_authoring_context(10, None);
+        harness.step(vec![]);
+        assert!(
+            harness.viewport.gizmo.is_none(),
+            "closed group member is not manipulated"
+        );
+        harness
+            .viewport
+            .set_authoring_context(10, Some("inner-group"));
+        harness.step(vec![]);
+        assert!(
+            harness.viewport.gizmo.is_some(),
+            "scope changes need no authored revision"
+        );
+        crate::scene::node_policy::set_locked(&mut harness.document, &child, true).unwrap();
+        harness
+            .viewport
+            .set_authoring_context(11, Some("inner-group"));
+        harness.step(vec![]);
+        assert!(
+            harness.viewport.gizmo.is_none(),
+            "new lock revision invalidates cached policy"
+        );
+    }
+
+    #[tokio::test]
+    async fn temporary_candidate_and_replaced_scene_do_not_reuse_live_selection_policy() {
+        let mut harness = grouped_harness().await;
+        let child = harness.box_id();
+        harness.selected = Some(child);
+        harness.viewport.set_authoring_context(0, None);
+        harness.step(vec![]);
+        assert!(harness.viewport.gizmo.is_none());
+        let grouped_metadata = harness.document.editor_metadata.clone();
+        harness.document.editor_metadata.clear();
+        harness.viewport.set_temporary_authoring_context(None);
+        harness.step(vec![]);
+        assert!(harness.viewport.gizmo.is_some());
+        harness.document.editor_metadata = grouped_metadata;
+        harness.viewport.set_authoring_context(0, None);
+        harness.step(vec![]);
+        assert!(
+            harness.viewport.gizmo.is_none(),
+            "discard restores live group boundary"
+        );
+        harness.document.editor_metadata.clear();
+        harness.viewport.invalidate_node_policy();
+        harness.viewport.set_authoring_context(0, None);
+        harness.step(vec![]);
+        assert!(
+            harness.viewport.gizmo.is_some(),
+            "another scene can also start at revision zero"
+        );
     }
 
     #[tokio::test]

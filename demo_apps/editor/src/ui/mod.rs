@@ -241,7 +241,9 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                                 });
                             }
                             InspectorTab::Object => {
-                                ui.add_enabled_ui(quick_editable, |ui| {
+                                let scope_editable = inspector::node_scope_notice(ui, &input, state.group_scope.as_deref(), &mut actions);
+                                inspector::node_lock_notice(ui, &input, quick_editable && scope_editable, &mut actions);
+                                ui.add_enabled_ui(quick_editable && scope_editable, |ui| {
                                     if let (Some(pose), Some(document)) = (&state.pose, &state.pose_document) {
                                         pose_inspector(ui, document, input.selection, pose, &mut actions);
                                     } else {

@@ -183,6 +183,9 @@ async fn repeated_model_instances_have_distinct_nodes_clips_and_bindings_with_on
     assert_eq!(second.document.nodes.len(), first_ids.len() * 2);
     assert_eq!(second.document.animation.clips.len(), 2);
     assert_eq!(second.document.animation.players.len(), 2);
+    let policy = crate::scene::node_policy::PolicyIndex::new(&second.document).unwrap();
+    assert!(policy.flags(&first_asset.id).select_as_unit);
+    assert!(policy.flags(&second_asset.id).select_as_unit);
     let second_ids: BTreeSet<_> = second
         .document
         .nodes

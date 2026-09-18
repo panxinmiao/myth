@@ -320,6 +320,7 @@ pub fn add_proxy(
     }
     candidate.roots.push(root_id.clone());
     candidate.nodes.push(root);
+    crate::scene::node_policy::set_select_as_unit(&mut candidate, &root_id, true)?;
     candidate.validate()?;
     Ok((candidate, root_id))
 }
@@ -402,7 +403,11 @@ mod tests {
             let (second, second_id) = add_proxy(&first, kind, [-2.0, 0.0, 3.0]).unwrap();
             assert_ne!(first_id, second_id);
             assert_eq!(second.assets, assets_before);
-            assert_eq!(second.editor_metadata, original.editor_metadata);
+            assert_eq!(
+                second.editor_metadata["unrelated"],
+                original.editor_metadata["unrelated"]
+            );
+            let policy = crate::scene::node_policy::PolicyIndex::new(&second).unwrap();
             for (id, expected_position) in
                 [(first_id, [2.0, 0.0, -3.0]), (second_id, [-2.0, 0.0, 3.0])]
             {
@@ -412,6 +417,12 @@ mod tests {
                     expected_position.map(f32::to_bits)
                 );
                 assert!(!root.children.is_empty());
+                assert!(policy.flags(&id).select_as_unit);
+                assert!(!policy.flags(&id).locked);
+                assert!(root.children.iter().all(|child| {
+                    policy.selection_target(child, None) == id
+                        && !policy.flags(child).select_as_unit
+                }));
                 assert!(second.roots.contains(&id));
                 assert!(
                     root.children

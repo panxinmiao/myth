@@ -266,6 +266,12 @@ async fn installed_characters_motion_isolation_undo_and_native_roundtrip() {
         .unwrap();
     assert_eq!(first.document.animation.clips.len(), 1);
     assert_eq!(first.document.animation.players.len(), 1);
+    assert!(
+        crate::scene::node_policy::PolicyIndex::new(&first.document)
+            .unwrap()
+            .flags(&female.root_id)
+            .select_as_unit
+    );
     let first_document = first.document.clone();
     let female_action = first.document.animation.players[&female.root_id].clone();
     let (mut second, _, male) = add_character(first, "mannequin_m", Some(&motion.id))

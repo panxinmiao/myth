@@ -716,6 +716,7 @@ pub async fn add_character(
             &root,
         )
         .await?;
+    crate::scene::node_policy::set_select_as_unit(&mut document, &root, true)?;
     let node = document
         .nodes
         .iter_mut()

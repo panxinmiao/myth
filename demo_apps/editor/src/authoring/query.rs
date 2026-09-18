@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::previs::document as previs;
+use crate::scene::node_policy::PolicyIndex;
 use myth_scene_io::{AssetDocument, Result, SceneDocument};
 
 use super::operations::invalid;
@@ -99,9 +100,14 @@ pub fn query(document: &SceneDocument, request: &QueryRequest) -> Result<QueryPa
     candidates.truncate(usize::from(request.limit));
     let next_after_id =
         has_more.then(|| candidates.last().expect("positive page limit").0.to_owned());
+    let policy = if request.kind == QueryKind::Nodes {
+        Some(PolicyIndex::new(document)?)
+    } else {
+        None
+    };
     let items = candidates
         .into_iter()
-        .map(|(id, _)| summarize(document, request.kind, id, shots.as_ref()))
+        .map(|(id, _)| summarize(document, request.kind, id, shots.as_ref(), policy.as_ref()))
         .collect();
     Ok(QueryPage {
         kind: request.kind,
@@ -120,6 +126,7 @@ fn summarize(
     kind: QueryKind,
     id: &str,
     shots: Option<&previs::PrevisDocument>,
+    policy: Option<&PolicyIndex>,
 ) -> QueryItem {
     match kind {
         QueryKind::Shots => {
@@ -138,6 +145,9 @@ fn summarize(
             }
         }
         QueryKind::Nodes => {
+            let policy = policy.expect("node query policy was decoded");
+            let flags = policy.flags(id);
+            let group_root = policy.selection_target(id, None);
             let node = document
                 .nodes
                 .iter()
@@ -178,6 +188,11 @@ fn summarize(
                 visible: node.visible,
                 components,
                 material: node.mesh.as_ref().map(|mesh| mesh.material.clone()),
+                select_as_unit: flags.select_as_unit,
+                locked: flags.locked,
+                group_root: (group_root != id || flags.select_as_unit).then_some(group_root),
+                effective_lock_source: policy.lock_source(id).map(str::to_owned),
+                transform_lock_source: policy.transform_lock_source(id).map(str::to_owned),
             }
         }
         QueryKind::Assets => {

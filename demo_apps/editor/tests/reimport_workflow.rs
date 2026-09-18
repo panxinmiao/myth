@@ -2,8 +2,8 @@
 use std::path::PathBuf;
 
 use myth_editor::assets::browser as content_library;
-use myth_editor::scene::recovery;
 use myth_editor::assets::reimport;
+use myth_editor::scene::recovery;
 use myth_editor::scene::session::EditorSession;
 use myth_editor::scene::workflow;
 use myth_scene_io::SceneDocument;
@@ -44,6 +44,12 @@ async fn imported(directory: &Directory) -> EditorSession {
     let empty =
         EditorSession::from_document(SceneDocument::new(), directory.0.clone(), None).unwrap();
     let (session, loaded) = workflow::import(empty, directory.source()).await.unwrap();
+    assert!(
+        myth_editor::scene::node_policy::PolicyIndex::new(&session.document)
+            .unwrap()
+            .flags(session.selected.as_deref().unwrap())
+            .select_as_unit
+    );
     assert_eq!(
         loaded.bindings.editor_metadata,
         session.document.editor_metadata
@@ -168,6 +174,8 @@ async fn save_as_reopen_reimport_retains_ids_overrides_and_one_undo_step() {
     assert_independent_sequence_plays(&session.document, &session.asset_base).await;
     let root = session.selected.clone().unwrap();
     let mut authored = session.document.clone();
+    // An explicit opt-out must survive Save/Open and structural reimport.
+    myth_editor::scene::node_policy::set_select_as_unit(&mut authored, &root, false).unwrap();
     let wheel = authored
         .nodes
         .iter_mut()
@@ -207,6 +215,12 @@ async fn save_as_reopen_reimport_retains_ids_overrides_and_one_undo_step() {
     assert_eq!(candidate.animation.sequences, original_schedule);
     assert_eq!(candidate.animation.active_sequence, original_active);
     assert_independent_sequence_plays(&candidate, &reopened.asset_base).await;
+    assert!(
+        !myth_editor::scene::node_policy::PolicyIndex::new(&candidate)
+            .unwrap()
+            .flags(&root)
+            .select_as_unit
+    );
     let wheel = candidate
         .nodes
         .iter()
@@ -267,6 +281,22 @@ async fn recovery_and_relink_keep_baseline_available_without_rewriting_sources()
     assert!(plan.can_apply(), "{:?}", plan.conflicts);
     assert!(loaded.is_some());
     assert_eq!(std::fs::read_to_string(new_source).unwrap(), UPDATED);
+}
+
+#[tokio::test]
+async fn locked_reimport_is_rejected_before_loading_the_source() {
+    let directory = Directory::new();
+    let mut session = imported(&directory).await;
+    let root = session.selected.clone().unwrap();
+    session.set_node_locked(&root, true).unwrap();
+    let before = session.document.clone();
+    std::fs::write(directory.source(), b"broken glTF").unwrap();
+    let error = workflow::prepare_reimport(&session, &root)
+        .await
+        .err()
+        .expect("locked reimport is rejected");
+    assert!(error.to_string().contains("editing lock"));
+    assert_eq!(session.document, before);
 }
 
 #[tokio::test]

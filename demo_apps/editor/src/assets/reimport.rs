@@ -76,6 +76,7 @@ pub struct ReimportPlan {
     original: SceneDocument,
     candidate: Option<SceneDocument>,
     source_fingerprint: String,
+    asset_base: PathBuf,
 }
 
 impl ReimportPlan {
@@ -113,6 +114,7 @@ impl ReimportPlan {
         if !self.can_apply() {
             return Err(invalid("resolve reimport conflicts before applying"));
         }
+        require_reimport_unlocked(current, &self.root, &self.source, &self.asset_base)?;
         if source_fingerprint(&self.source)? != self.source_fingerprint {
             return Err(invalid("source files changed after this reimport review"));
         }
@@ -532,6 +534,7 @@ pub async fn prepare(document: &SceneDocument, root: &str, base: &Path) -> Resul
     let record = records(document)?.remove(root).ok_or_else(|| {
         invalid("this import has no baseline; import it again to enable structural reimport")
     })?;
+    require_reimport_unlocked(document, root, &record.source, base)?;
     if let Some(reason) = record.unsupported_reason {
         return Err(invalid(reason));
     }
@@ -566,6 +569,7 @@ pub fn plan_from_import(
     let record = all_records.get(root).cloned().ok_or_else(|| {
         invalid("this import has no baseline; legacy imports cannot be matched by indices")
     })?;
+    require_reimport_unlocked(current, root, &record.source, base)?;
     let mut plan = ReimportPlan {
         root: root.into(),
         source: record.source.clone(),
@@ -581,6 +585,7 @@ pub fn plan_from_import(
         original: current.clone(),
         candidate: None,
         source_fingerprint: source_fingerprint(&record.source)?,
+        asset_base: base.to_path_buf(),
     };
     if let Some(reason) = &record.unsupported_reason {
         plan.conflicts.push(reason.clone());
@@ -677,7 +682,26 @@ pub fn plan_from_import(
         all_records.insert(root.into(), next_record);
         store_records(&mut candidate, &all_records)?;
         candidate.rebase_assets(base, base)?;
-        plan.candidate = Some(candidate);
+        // URI normalization must not turn an unrelated locked resource into an
+        // authored edit. Keep its original spelling when its value did not change.
+        for id in crate::scene::node_policy::protected_asset_ids(current)? {
+            if !plan.changed_assets.contains(&id)
+                && let Some(asset) = current.assets.get(&id)
+            {
+                candidate.assets.insert(id, asset.clone());
+            }
+        }
+        // Normalize removed-node policy records and apply the same lock guard
+        // as the eventual transaction before exposing or loading a candidate.
+        let mut validated = crate::scene::session::EditorSession::from_document(
+            current.clone(),
+            base.to_path_buf(),
+            None,
+        )?;
+        match validated.apply_document("Reimport model structure", candidate) {
+            Ok(_) => plan.candidate = Some(validated.document),
+            Err(error) => plan.conflicts.push(error.to_string()),
+        }
     }
     Ok(plan)
 }
@@ -691,6 +715,108 @@ fn relink_source_key(base: &Path, path: &Path) -> Result<String> {
     #[cfg(target_os = "windows")]
     let key = key.to_lowercase();
     Ok(key)
+}
+
+/// Reloading an unchanged source locator can still replace its mesh/texture
+/// bytes. Compare source identities as well as the normal authored-data guard.
+fn require_reimport_unlocked(
+    document: &SceneDocument,
+    root: &str,
+    source: &Path,
+    base: &Path,
+) -> Result<()> {
+    let policy = crate::scene::node_policy::PolicyIndex::new(document)?;
+    if let Some(lock) = policy.transform_lock_source(root) {
+        return Err(invalid(format!(
+            "cannot reimport '{root}': editing lock on '{lock}' protects this hierarchy"
+        )));
+    }
+    let protected = crate::scene::node_policy::protected_asset_ids(document)?;
+    if protected.is_empty() {
+        return Ok(());
+    }
+    let sources = source_path_keys(base, source)?;
+    for id in protected {
+        let Some(asset) = document.assets.get(&id) else {
+            continue;
+        };
+        let expand_gltf = matches!(
+            asset,
+            AssetDocument::Geometry(myth_scene_io::GeometryDocument::GltfPrimitive { .. })
+                | AssetDocument::Material(MaterialDocument::Gltf { .. })
+                | AssetDocument::Texture(myth_scene_io::TextureDocument::Gltf { .. })
+        );
+        let mut paths = BTreeSet::new();
+        let mut error = None;
+        asset.clone().visit_uris_mut(&mut |uri| {
+            if uri.contains("://") || uri.starts_with("data:") {
+                return;
+            }
+            match absolute_source(base, Path::new(uri)) {
+                Ok(path) => {
+                    paths.insert(path);
+                }
+                Err(failure) => {
+                    error = Some(failure);
+                }
+            }
+        });
+        if let Some(error) = error {
+            return Err(error);
+        }
+        for path in paths {
+            let mut keys = BTreeSet::from([source_path_key(base, &path)?]);
+            // Other imported instances may refer to another glTF file while
+            // sharing one of the same local buffer/image sidecars.
+            if expand_gltf && path.is_file() {
+                keys.extend(source_path_keys(base, &path)?);
+            }
+            if !keys.is_disjoint(&sources) {
+                return Err(invalid(format!(
+                    "cannot reload this source: shared asset '{id}' is used by a locked node; unlock its owner before reimporting"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn source_path_key(base: &Path, path: &Path) -> Result<String> {
+    let path = absolute_source(base, path)?;
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let key = crate::project::assets::ordinary_path(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    #[cfg(target_os = "windows")]
+    let key = key.to_lowercase();
+    Ok(key)
+}
+
+fn source_path_keys(base: &Path, path: &Path) -> Result<BTreeSet<String>> {
+    let path = absolute_source(base, path)?;
+    let bytes = std::fs::read(&path)?;
+    let mut keys = BTreeSet::from([source_path_key(base, &path)?]);
+    if let Some(json) = source_json(&bytes) {
+        for kind in ["buffers", "images"] {
+            for entry in json
+                .get(kind)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(uri) = entry.get("uri").and_then(Value::as_str)
+                    && !uri.starts_with("data:")
+                    && !uri.contains("://")
+                {
+                    keys.insert(source_path_key(
+                        path.parent().unwrap_or(base),
+                        Path::new(uri),
+                    )?);
+                }
+            }
+        }
+    }
+    Ok(keys)
 }
 
 fn absolute_source(base: &Path, source: &Path) -> Result<PathBuf> {
@@ -839,11 +965,21 @@ fn source_layout_signature(path: &Path) -> Result<Option<String>> {
 
 fn source_fingerprint(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path)?;
-    let json = source_json(&bytes);
     let mut hash = Sha256::new();
     hash.update(&bytes);
+    for uri in source_sidecars(&bytes)? {
+        let sidecar = std::fs::read(path.parent().unwrap_or(Path::new(".")).join(&uri))?;
+        hash.update((uri.len() as u64).to_le_bytes());
+        hash.update(uri.as_bytes());
+        hash.update((sidecar.len() as u64).to_le_bytes());
+        hash.update(sidecar);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn source_sidecars(bytes: &[u8]) -> Result<BTreeSet<String>> {
     let mut sources = BTreeSet::new();
-    if let Some(json) = json {
+    if let Some(json) = source_json(bytes) {
         for kind in ["buffers", "images"] {
             if let Some(entries) = json.get(kind).and_then(Value::as_array) {
                 for entry in entries {
@@ -862,14 +998,7 @@ fn source_fingerprint(path: &Path) -> Result<String> {
             }
         }
     }
-    for uri in sources {
-        let sidecar = std::fs::read(path.parent().unwrap_or(Path::new(".")).join(&uri))?;
-        hash.update((uri.len() as u64).to_le_bytes());
-        hash.update(uri.as_bytes());
-        hash.update((sidecar.len() as u64).to_le_bytes());
-        hash.update(sidecar);
-    }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(sources)
 }
 
 fn visit_material_refs(material: &mut MaterialDocument, visitor: &mut impl FnMut(&mut String)) {

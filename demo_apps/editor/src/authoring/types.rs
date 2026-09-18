@@ -395,6 +395,16 @@ pub enum QueryItem {
         visible: bool,
         components: Vec<String>,
         material: Option<String>,
+        /// This node is an authored whole-object selection root.
+        select_as_unit: bool,
+        /// Own lock; inherited protection is described by the source IDs.
+        locked: bool,
+        /// Outermost whole-object root in the default scene selection scope.
+        group_root: Option<String>,
+        /// Own or ancestor lock preventing edits to this node.
+        effective_lock_source: Option<String>,
+        /// A protecting lock, including a descendant affected by a parent transform.
+        transform_lock_source: Option<String>,
     },
     Asset {
         id: String,

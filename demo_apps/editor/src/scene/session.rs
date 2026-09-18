@@ -14,6 +14,8 @@ use myth::scene_io::{
     SceneIoError,
 };
 
+use super::node_policy::{self, PolicyIndex};
+
 const HISTORY_LIMIT: usize = 64;
 static DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -121,6 +123,7 @@ impl EditorSession {
         path: Option<PathBuf>,
     ) -> Result<Self> {
         document.validate()?;
+        PolicyIndex::new(&document)?;
         let saved_document = path.as_ref().map(|_| document.clone());
         Ok(Self {
             document,
@@ -210,11 +213,22 @@ impl EditorSession {
     }
 
     /// Validate before replacing anything; invalid edits leave history untouched.
-    pub fn apply_document(&mut self, label: &str, mut document: SceneDocument) -> Result<bool> {
+    pub fn apply_document(&mut self, label: &str, document: SceneDocument) -> Result<bool> {
+        self.apply_document_with_unlock(label, document, None)
+    }
+
+    fn apply_document_with_unlock(
+        &mut self,
+        label: &str,
+        mut document: SceneDocument,
+        unlock: Option<&str>,
+    ) -> Result<bool> {
         self.require_idle_edit()?;
         sync_edited_rest_transforms(&self.document, &mut document);
         crate::assets::reimport::prune_missing_imports(&mut document)?;
+        node_policy::prune_missing_nodes(&mut document)?;
         document.validate()?;
+        node_policy::validate_edit(&self.document, &document, unlock)?;
         if document == self.document {
             return Ok(false);
         }
@@ -224,6 +238,39 @@ impl EditorSession {
         self.retain_valid_selection();
         self.push_undo(label, before);
         Ok(true)
+    }
+
+    /// A selection marker changes no parent, child or runtime component.
+    pub fn set_select_as_unit(&mut self, id: &str, value: bool) -> Result<bool> {
+        self.require_idle_edit()?;
+        let mut document = self.document.clone();
+        node_policy::set_select_as_unit(&mut document, id, value)?;
+        self.apply_document(
+            if value {
+                "Select as whole"
+            } else {
+                "Stop selecting as whole"
+            },
+            document,
+        )
+    }
+
+    /// Only this dedicated command can remove an existing authored lock. A
+    /// child's own flag cannot override an inherited parent lock.
+    pub fn set_node_locked(&mut self, id: &str, value: bool) -> Result<bool> {
+        self.require_idle_edit()?;
+        PolicyIndex::new(&self.document)?.require_own_lock_edit(id)?;
+        let mut document = self.document.clone();
+        node_policy::set_locked(&mut document, id, value)?;
+        self.apply_document_with_unlock(
+            if value {
+                "Lock editing"
+            } else {
+                "Unlock editing"
+            },
+            document,
+            (!value).then_some(id),
+        )
     }
 
     /// Begin a drag or text edit. Intermediate document changes are not commands.
@@ -245,7 +292,18 @@ impl EditorSession {
         }
         sync_edited_rest_transforms(&self.document, &mut document);
         crate::assets::reimport::prune_missing_imports(&mut document)?;
+        node_policy::prune_missing_nodes(&mut document)?;
         document.validate()?;
+        node_policy::validate_edit(
+            &self
+                .edit_start
+                .as_ref()
+                .expect("checked active edit")
+                .document,
+            &document,
+            None,
+        )?;
+        node_policy::validate_edit(&self.document, &document, None)?;
         if document == self.document {
             return Ok(false);
         }
@@ -262,7 +320,9 @@ impl EditorSession {
         };
         sync_edited_rest_transforms(&before.document, &mut self.document);
         if let Err(error) = crate::assets::reimport::prune_missing_imports(&mut self.document)
+            .and_then(|()| node_policy::prune_missing_nodes(&mut self.document))
             .and_then(|()| self.document.validate())
+            .and_then(|()| node_policy::validate_edit(&before.document, &self.document, None))
         {
             self.restore(before);
             return Err(error);
@@ -325,6 +385,7 @@ impl EditorSession {
     ) -> Result<()> {
         self.require_idle_edit()?;
         rebased_document.validate()?;
+        PolicyIndex::new(&rebased_document)?;
         let mut undo = self.undo.clone();
         let mut redo = self.redo.clone();
         if self.asset_base != asset_base {
@@ -515,6 +576,7 @@ impl EditorSession {
                 .unwrap();
             document.roots.insert(index + 1, new_root.clone());
         }
+        node_policy::copy_flags(&mut document, &mapping)?;
         self.apply_document("Duplicate subtree", document)?;
         self.selected = Some(new_root.clone());
         Ok(Some(new_root))
@@ -528,8 +590,11 @@ impl EditorSession {
             return Ok(false);
         };
         if crate::assets::characters::usage::scene_characters(&self.document)?
-            .iter().any(|instance| instance.root_id == selected) {
-            let document = crate::assets::characters::usage::remove_character(&self.document, &selected)?;
+            .iter()
+            .any(|instance| instance.root_id == selected)
+        {
+            let document =
+                crate::assets::characters::usage::remove_character(&self.document, &selected)?;
             return self.apply_document("Delete character", document);
         }
         self.document.validate()?;

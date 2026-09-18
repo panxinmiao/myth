@@ -331,6 +331,14 @@ impl AppHandler for EditorApp {
             ) {
                 self.action(action, false);
             }
+            for action in group_shortcuts(
+                &ctx,
+                viewport_shortcuts && self.preview.is_none(),
+                self.session.selected.as_deref(),
+                self.ui_state.group_scope.as_deref(),
+            ) {
+                self.action(action, false);
+            }
         }
         self.loaded.assets.process_loading_events();
         if let Some(candidate) = &mut self.agent_preview {
@@ -442,6 +450,15 @@ impl AppHandler for EditorApp {
                 .then(|| self.ui_state.camera_path.path.clone())
                 .flatten(),
         );
+        if self.agent.document().is_some() {
+            self.viewport
+                .set_temporary_authoring_context(self.ui_state.group_scope.as_deref());
+        } else {
+            self.viewport.set_authoring_context(
+                self.session.revision(),
+                self.ui_state.group_scope.as_deref(),
+            );
+        }
         let view = self.viewport.update(
             visible,
             selected,
@@ -484,6 +501,12 @@ impl AppHandler for EditorApp {
             && self.review.is_none()
         {
             if let Some(selection) = view.selection {
+                if let (Some(id), Some(scope)) = (&selection, &self.ui_state.group_scope)
+                    && crate::scene::node_policy::PolicyIndex::new(&self.session.document)
+                        .is_ok_and(|policy| !policy.is_descendant_or_self(id, scope))
+                {
+                    self.ui_state.group_scope = None;
+                }
                 self.session.selected = selection;
                 self.ui_state.inspect_node();
             }
@@ -705,6 +728,31 @@ pub(super) fn shortcuts(
             if input.consume_key(Modifiers::NONE, Key::R) {
                 state.mode = TransformMode::Scale;
             }
+        }
+    });
+    actions
+}
+
+/// Group navigation belongs to the viewport; text and timeline widgets retain
+/// their own Enter/Escape behavior. Hierarchy rows handle their focused keys.
+pub(super) fn group_shortcuts(
+    ctx: &egui::Context,
+    viewport_active: bool,
+    selected: Option<&str>,
+    scope: Option<&str>,
+) -> Vec<UiAction> {
+    if !viewport_active || ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
+        return Vec::new();
+    }
+    let mut actions = Vec::new();
+    ctx.input_mut(|input| {
+        if let Some(id) = selected
+            && input.consume_key(Modifiers::NONE, Key::Enter)
+        {
+            actions.push(UiAction::EnterGroup(id.to_owned()));
+        }
+        if scope.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
+            actions.push(UiAction::ExitGroup);
         }
     });
     actions

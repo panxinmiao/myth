@@ -381,6 +381,119 @@ fn query_pages_are_stable_and_exclude_dense_animation_and_metadata() {
 }
 
 #[test]
+fn grouped_nodes_report_root_and_explicit_part_edits_keep_their_target() {
+    let empty = session();
+    let prepared = proposal(
+        &empty,
+        json!([
+            create("cabinet", "empty"),
+            {"op":"create_node","alias":"door","kind":"empty","name":"Door","parent":alias("cabinet")}
+        ]),
+    );
+    let cabinet = prepared.created_ids["cabinet"].clone();
+    let door = prepared.created_ids["door"].clone();
+    let mut document = prepared.document;
+    crate::scene::node_policy::set_select_as_unit(&mut document, &cabinet, true).unwrap();
+    let session = EditorSession::from_document(document, std::env::temp_dir(), None).unwrap();
+    let result = query(
+        &session.document,
+        &QueryRequest {
+            kind: QueryKind::Nodes,
+            ids: vec![cabinet.clone(), door.clone()],
+            after_id: None,
+            limit: 25,
+            search: None,
+        },
+    )
+    .unwrap();
+    for item in result.items {
+        let QueryItem::Node {
+            id,
+            group_root,
+            select_as_unit,
+            locked,
+            effective_lock_source,
+            transform_lock_source,
+            ..
+        } = item
+        else {
+            panic!("expected node query");
+        };
+        assert_eq!(group_root.as_deref(), Some(cabinet.as_str()));
+        assert_eq!(select_as_unit, id == cabinet);
+        assert!(!locked);
+        assert!(effective_lock_source.is_none());
+        assert!(transform_lock_source.is_none());
+    }
+
+    let moved = proposal(
+        &session,
+        json!([{"op":"set_transform","node":id(&door),"local":{"translation":[1,2,3],"rotation":[0,0,0,1],"scale":[1,1,1]}}]),
+    );
+    assert_eq!(
+        moved.document.nodes.iter().find(|node| node.id == cabinet),
+        session
+            .document
+            .nodes
+            .iter()
+            .find(|node| node.id == cabinet)
+    );
+    assert_eq!(moved.summary[0].targets, vec![door.clone()]);
+    let deleted = proposal(&session, json!([{"op":"delete_node","node":id(&door)}]));
+    assert!(deleted.document.nodes.iter().any(|node| node.id == cabinet));
+    assert!(!deleted.document.nodes.iter().any(|node| node.id == door));
+    assert_eq!(session.document.nodes.len(), 2);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn node_queries_explain_inherited_locks_and_preparation_cannot_bypass_them() {
+    let mut document = SceneDocument::new();
+    let mut parent = myth_scene_io::NodeDocument::new("cabinet");
+    parent.children.push("door".into());
+    let mut child = myth_scene_io::NodeDocument::new("door");
+    child.children.push("handle".into());
+    document.nodes = vec![parent, child, myth_scene_io::NodeDocument::new("handle")];
+    document.roots.push("cabinet".into());
+    crate::scene::node_policy::set_select_as_unit(&mut document, "cabinet", true).unwrap();
+    crate::scene::node_policy::set_locked(&mut document, "door", true).unwrap();
+    let session = EditorSession::from_document(document, std::env::temp_dir(), None).unwrap();
+    let before = session.document.clone();
+    let page = query(
+        &session.document,
+        &QueryRequest {
+            kind: QueryKind::Nodes,
+            ids: vec![],
+            after_id: None,
+            limit: 25,
+            search: None,
+        },
+    )
+    .unwrap();
+    let value = serde_json::to_value(page).unwrap();
+    for item in value["items"].as_array().unwrap() {
+        assert_eq!(item["group_root"], "cabinet");
+        assert_eq!(item["locked"], item["id"] == "door");
+        assert_eq!(item["transform_lock_source"], "door");
+        if item["id"] == "cabinet" {
+            assert!(item["effective_lock_source"].is_null());
+        } else {
+            assert_eq!(item["effective_lock_source"], "door");
+        }
+    }
+    for operation in [
+        json!({"op":"set_transform","node":id("cabinet"),"local":{"translation":[1,0,0],"rotation":[0,0,0,1],"scale":[1,1,1]}}),
+        json!({"op":"set_transform","node":id("handle"),"local":{"translation":[1,0,0],"rotation":[0,0,0,1],"scale":[1,1,1]}}),
+        json!({"op":"rename_node","node":id("handle"),"name":"Edited handle"}),
+        json!({"op":"delete_node","node":id("cabinet")}),
+    ] {
+        assert!(prepare_builtin(&session, request(&session, json!([operation]))).is_err());
+        assert_eq!(session.document, before);
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
 fn wire_contract_rejects_unknown_fields_and_bounded_work() {
     let session = session();
     let mut wire = serde_json::to_value(request(&session, json!([create("box", "box")]))).unwrap();

@@ -224,7 +224,7 @@ pub fn edit_request_schema() -> Value {
                 ("local", reference("transform")),
             ],
             &[],
-            "Replace local TRS. Position uses scene units and rotation is a unit XYZW quaternion.",
+            "Replace local TRS on exactly the supplied node ID. For whole-object placement use the queried group_root; only target a child when the user explicitly requested part editing. Position uses scene units and rotation is a unit XYZW quaternion. A transform_lock_source blocks changes, including parent transforms that would move a locked descendant.",
         ),
         operation(
             "rename_node",
@@ -236,7 +236,7 @@ pub fn edit_request_schema() -> Value {
             "delete_node",
             vec![("node", reference("entity_ref"))],
             &[],
-            "Delete a subtree and its node-owned behaviors while retaining shared assets. Any remaining animation, skin or external behavior reference blocks deletion.",
+            "Delete exactly the supplied subtree and its node-owned behaviors while retaining shared assets. For a whole-object request use the queried group_root. Locks on that subtree and any remaining animation, skin or external behavior reference block deletion. Never unlock to bypass a rejection.",
         ),
         operation(
             "create_material",
@@ -608,7 +608,7 @@ pub fn query_request_schema() -> Value {
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema["title"] = json!("Myth editor authoring query request v1");
     schema["description"] = json!(
-        "Stable-ID summaries. shots returns bounded Shot metadata plus reference_diagnostics, empty when the scene camera and actions resolve; broken references are retained for repair. Malformed/unknown-version Shot metadata is reported as an error, never replaced. scene_settings returns one item, ID scene-settings, with authored environment/background/tone/bloom/AA and read-only screen-space effects. textures lists existing texture IDs, basenames, dimensions and supported uses without URIs or pixels."
+        "Stable-ID summaries. nodes includes select_as_unit and locked (own flags), group_root (default whole-object selection root), effective_lock_source (self/ancestor protection), and transform_lock_source (also includes a protected descendant affected by parent movement). Source IDs are null when unblocked. Use group_root for whole-object requests, preserving explicit part IDs for part edits. shots returns bounded Shot metadata plus reference_diagnostics, empty when the scene camera and actions resolve; broken references are retained for repair. Malformed/unknown-version metadata is reported as an error, never replaced. scene_settings returns one item, ID scene-settings, with authored environment/background/tone/bloom/AA and read-only screen-space effects. textures lists existing texture IDs, basenames, dimensions and supported uses without URIs or pixels."
     );
     schema
 }
@@ -622,6 +622,8 @@ pub fn capabilities() -> CapabilityCatalog {
         conventions: vec![
             "Transforms are local TRS; quaternions are unit XYZW; distances use scene units; angles use radians; animation time uses seconds; colors use linear values.".into(),
             "References use stable document IDs or unique aliases from earlier create operations in the same request; display names are never identifiers.".into(),
+            "For whole-object requests such as moving a character or cabinet, query nodes and target group_root when present. Explicit node IDs are never silently remapped: edit a child only for an explicit part-edit request. Selection grouping does not merge geometry, skeletons, materials or animation.".into(),
+            "Node locks are inherited. Query effective_lock_source and transform_lock_source before proposing changes; a locked descendant also blocks parent movement and subtree deletion. Locked objects remain queryable. Explain the protecting node ID and ask the user to unlock it in the editor only if they want the edit; never automatically unlock or bypass protection.".into(),
             "Names and labels are bounded by UTF-8 byte length; schema structural checks are followed by authoritative scene and semantic validation.".into(),
             "A prepared proposal does not mutate the active scene or save files. Runtime loading, project/scene identity, pending draft checks and final revision checks belong to the application.".into(),
             "Query scene_settings before appearance edits and textures before assigning maps. Background edits synchronize rendered uniforms; basic appearance edits retain advanced fields. Exposure is a multiplier, not EV.".into(),

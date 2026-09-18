@@ -33,6 +33,7 @@ function sidebarEn() {
       collapsed: true,
       items: [
         { text: '项目管理', link: '/editor-projects' },
+        { text: '整体选择与编辑锁', link: '/editor-object-groups' },
         { text: '项目素材库', link: '/editor-asset-library' },
         { text: '角色与动作素材库', link: '/editor-character-library' },
         { text: '场景动画编排', link: '/editor-sequences' },
@@ -91,6 +92,7 @@ function sidebarZh() {
       collapsed: true,
       items: [
         { text: '项目管理', link: '/editor-projects' },
+        { text: '整体选择与编辑锁', link: '/editor-object-groups' },
         { text: '项目素材库', link: '/editor-asset-library' },
         { text: '角色与动作素材库', link: '/editor-character-library' },
         { text: '场景动画编排', link: '/editor-sequences' },

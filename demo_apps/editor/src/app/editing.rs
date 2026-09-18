@@ -20,6 +20,48 @@ use myth::scene_io::Result as IoResult;
 use std::time::Instant;
 
 impl EditorApp {
+    fn allow_group_member_edit(&mut self, node: &str) -> bool {
+        let result = crate::scene::node_policy::PolicyIndex::new(&self.session.document)
+            .map_err(|error| error.to_string())
+            .and_then(|policy| {
+                let group = policy.selection_target(node, self.ui_state.group_scope.as_deref());
+                if group != node {
+                    return Err(format!("Enter group '{group}' to edit its members."));
+                }
+                Ok(())
+            });
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.error = Some(error);
+                false
+            }
+        }
+    }
+
+    fn allow_transform_edit(&mut self, node: &str) -> bool {
+        if !self.allow_group_member_edit(node) {
+            return false;
+        }
+        let result = crate::scene::node_policy::PolicyIndex::new(&self.session.document)
+            .map_err(|error| error.to_string())
+            .and_then(|policy| {
+                if let Some(owner) = policy.transform_lock_source(node) {
+                    return Err(format!(
+                        "Editing is locked by '{owner}'. Unlock it in the hierarchy first."
+                    ));
+                }
+                Ok(())
+            });
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.error = Some(error);
+                false
+            }
+        }
+    }
+
     pub(super) fn stop_viewport_preview(&mut self) {
         if let Some(mut preview) = self.preview.take() {
             preview.scene.shutdown_behaviors(&Input::default());
@@ -47,6 +89,10 @@ impl EditorApp {
         }
         self.end_pose();
         self.viewport.cancel(&mut self.loaded);
+        self.viewport.invalidate_node_policy();
+        if !saved && !session.can_undo() {
+            self.ui_state.group_scope = None;
+        }
         self.session = session;
         self.reset_source_watch();
         self.invalidate_project_dependencies();
@@ -174,6 +220,9 @@ impl EditorApp {
             return;
         }
         if let UiAction::EditPose { node, transform } = action {
+            if !self.allow_transform_edit(&node) {
+                return;
+            }
             if let Some(pose) = &mut self.pose {
                 pose.session.playing = false;
                 if let Err(error) =
@@ -227,6 +276,8 @@ impl EditorApp {
                 | UiAction::PreviewMaterial(_)
                 | UiAction::AlignCameraToView(_)
                 | UiAction::ReplaceDocument { .. }
+                | UiAction::SetSelectAsUnit { .. }
+                | UiAction::SetNodeLocked { .. }
         ) && self.block_unapplied()
         {
             return;
@@ -241,6 +292,8 @@ impl EditorApp {
                     | UiAction::FrameSelected
                     | UiAction::Preview(_)
                     | UiAction::Select(_)
+                    | UiAction::EnterGroup(_)
+                    | UiAction::ExitGroup
             )
         {
             return;
@@ -249,7 +302,10 @@ impl EditorApp {
             UiAction::Sequence(_) => unreachable!("handled sequence command"),
             UiAction::Previs(_) => unreachable!("handled shot command"),
             UiAction::Agent(_) => unreachable!("handled assistant command"),
-            UiAction::Content(_) | UiAction::AssetLibrary(_) | UiAction::Character(_) | UiAction::InspectBehavior(_) => {
+            UiAction::Content(_)
+            | UiAction::AssetLibrary(_)
+            | UiAction::Character(_)
+            | UiAction::InspectBehavior(_) => {
                 unreachable!("handled content command")
             }
             UiAction::ImportGaussian(format) => self.import_gaussian(None, format),
@@ -274,7 +330,9 @@ impl EditorApp {
             UiAction::Workbench(_) | UiAction::EditPose { .. } => {
                 unreachable!("handled pose command")
             }
-            UiAction::Project(_) | UiAction::ProjectManager(_) => unreachable!("handled project command"),
+            UiAction::Project(_) | UiAction::ProjectManager(_) => {
+                unreachable!("handled project command")
+            }
             UiAction::New => self.request(if self.project.is_some() {
                 Intent::NewProjectScene
             } else {
@@ -296,6 +354,9 @@ impl EditorApp {
             UiAction::PreviewMaterial(id) => self.start_material_preview(id),
             UiAction::CloseMaterialPreview => self.close_material_preview(),
             UiAction::AlignCameraToView(id) => {
+                if !self.allow_transform_edit(&id) {
+                    return;
+                }
                 if self.pose.is_some() {
                     self.align_pose_camera(&id);
                     return;
@@ -323,8 +384,40 @@ impl EditorApp {
                 }
             }
             UiAction::Select(selection) => {
+                if let (Some(id), Some(scope)) = (&selection, &self.ui_state.group_scope)
+                    && crate::scene::node_policy::PolicyIndex::new(&self.session.document)
+                        .is_ok_and(|policy| !policy.is_descendant_or_self(id, scope))
+                {
+                    self.ui_state.group_scope = None;
+                }
                 self.session.selected = selection;
                 self.ui_state.inspect_node();
+            }
+            UiAction::SetSelectAsUnit { node, enabled } => {
+                self.edit(|session| session.set_select_as_unit(&node, enabled).map(|_| ()));
+            }
+            UiAction::SetNodeLocked { node, locked } => {
+                self.edit(|session| session.set_node_locked(&node, locked).map(|_| ()));
+            }
+            UiAction::EnterGroup(node) => {
+                if let Ok(policy) =
+                    crate::scene::node_policy::PolicyIndex::new(&self.session.document)
+                    && policy.flags(&node).select_as_unit
+                {
+                    self.ui_state.group_scope = Some(node.clone());
+                    self.session.selected = Some(node);
+                    self.ui_state.inspect_node();
+                }
+            }
+            UiAction::ExitGroup => {
+                if let Some(scope) = self.ui_state.group_scope.take() {
+                    self.ui_state.group_scope =
+                        crate::scene::node_policy::PolicyIndex::new(&self.session.document)
+                            .ok()
+                            .and_then(|policy| policy.parent_group(&scope).map(str::to_owned));
+                    self.session.selected = Some(scope);
+                    self.ui_state.inspect_node();
+                }
             }
             UiAction::FrameSelected => self.frame_selected(),
             UiAction::PlayStop => {
@@ -356,8 +449,18 @@ impl EditorApp {
                 }
             }
             UiAction::Add(kind) => self.edit(|session| session.add(kind).map(|_| ())),
-            UiAction::Delete => self.edit(|session| session.delete_selected().map(|_| ())),
-            UiAction::Duplicate => self.edit(|session| session.duplicate_selected().map(|_| ())),
+            UiAction::Delete | UiAction::Duplicate => {
+                if let Some(node) = self.session.selected.clone()
+                    && !self.allow_group_member_edit(&node)
+                {
+                    return;
+                }
+                if matches!(action, UiAction::Delete) {
+                    self.edit(|session| session.delete_selected().map(|_| ()));
+                } else {
+                    self.edit(|session| session.duplicate_selected().map(|_| ()));
+                }
+            }
             UiAction::Undo => self.edit(|session| {
                 session.undo();
                 Ok(())
@@ -448,6 +551,9 @@ impl EditorApp {
     }
 
     pub(super) fn align_pose_camera(&mut self, target: &str) {
+        if !self.allow_transform_edit(target) {
+            return;
+        }
         let Some(pose) = &mut self.pose else {
             return;
         };
@@ -481,6 +587,9 @@ impl EditorApp {
         channels: crate::animation::authoring::TrsChannels,
         from_view: bool,
     ) {
+        if !self.allow_transform_edit(target) {
+            return;
+        }
         let Some(pose) = &self.pose else {
             return;
         };
@@ -647,18 +756,14 @@ impl EditorApp {
         let mut candidate = self.session.clone();
         match edit(&mut candidate) {
             Ok(()) => {
-                if self.pose.is_some() {
-                    self.install_animation_candidate(candidate);
-                } else {
-                    self.install_candidate(candidate);
-                }
+                self.install_candidate(candidate);
             }
             Err(error) => self.error = Some(error.to_string()),
         }
     }
 
     pub(super) fn install_candidate(&mut self, candidate: EditorSession) {
-        if only_shots_changed(&self.session.document, &candidate.document) {
+        if only_editor_metadata_changed(&self.session.document, &candidate.document) {
             self.loaded
                 .bindings
                 .editor_metadata
@@ -666,6 +771,11 @@ impl EditorApp {
             if let Some(pose) = &mut self.pose {
                 pose.loaded
                     .bindings
+                    .editor_metadata
+                    .clone_from(&candidate.document.editor_metadata);
+            }
+            if let Some(document) = &mut self.ui_state.pose_document {
+                std::sync::Arc::make_mut(document)
                     .editor_metadata
                     .clone_from(&candidate.document.editor_metadata);
             }
@@ -745,7 +855,7 @@ pub(super) fn install_authoring_runtime(
     after: &myth_scene_io::SceneDocument,
     loaded: &mut LoadedScene,
 ) -> AuthoringRuntimeInstall {
-    if only_shots_changed(before, after) {
+    if only_editor_metadata_changed(before, after) {
         loaded
             .bindings
             .editor_metadata
@@ -769,21 +879,33 @@ pub(super) fn install_authoring_runtime(
     }
 }
 
-fn only_shots_changed(
+fn only_editor_metadata_changed(
     before: &myth_scene_io::SceneDocument,
     after: &myth_scene_io::SceneDocument,
 ) -> bool {
-    let key = crate::previs::document::METADATA_KEY;
-    if before.editor_metadata.get(key) == after.editor_metadata.get(key) {
-        return false;
-    }
-    let mut normalized = before.clone();
-    if let Some(value) = after.editor_metadata.get(key) {
-        normalized.editor_metadata.insert(key.into(), value.clone());
-    } else {
-        normalized.editor_metadata.remove(key);
-    }
-    normalized == *after
+    let keys = [
+        crate::previs::document::METADATA_KEY,
+        crate::scene::node_policy::METADATA_KEY,
+    ];
+    before.editor_metadata != after.editor_metadata
+        && before.format == after.format
+        && before.version == after.version
+        && before.nodes == after.nodes
+        && before.roots == after.roots
+        && before.assets == after.assets
+        && before.active_camera == after.active_camera
+        && before.settings == after.settings
+        && before.animation == after.animation
+        && before.behaviors == after.behaviors
+        && before.world_markers == after.world_markers
+        && before
+            .editor_metadata
+            .iter()
+            .filter(|(key, _)| !keys.contains(&key.as_str()))
+            .eq(after
+                .editor_metadata
+                .iter()
+                .filter(|(key, _)| !keys.contains(&key.as_str())))
 }
 
 pub(super) fn pose_after_animation_edit(

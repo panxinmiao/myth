@@ -176,10 +176,10 @@ pub fn run() -> myth::Result<()> {
     let mut monitor_generation = 0;
     let mut monitor_frames = 0;
 
-    for frame_index in 0..400 {
+    for frame_index in 0..408 {
         let playing = (4..56).contains(&frame_index)
             || (60..112).contains(&frame_index)
-            || frame_index >= 392;
+            || (392..400).contains(&frame_index);
         if frame_index == 4 {
             loaded = pollster::block_on(workflow::instantiate_preview(
                 &session.document,
@@ -703,6 +703,37 @@ pub fn run() -> myth::Result<()> {
                     playing: false,
                 });
         }
+        if frame_index == 400 {
+            let mut document = session.document.clone();
+            let members: Vec<_> = document
+                .nodes
+                .iter()
+                .filter(|node| matches!(node.name.as_deref(), Some("Box" | "Sphere")))
+                .map(|node| node.id.clone())
+                .collect();
+            let mut root = myth_scene_io::NodeDocument::new("smoke-group");
+            root.name = Some("Protected set".into());
+            root.children = members.clone();
+            document.roots.retain(|id| !members.contains(id));
+            document.roots.push(root.id.clone());
+            document.nodes.push(root);
+            crate::scene::node_policy::set_select_as_unit(&mut document, "smoke-group", true)
+                .unwrap();
+            crate::scene::node_policy::set_locked(&mut document, "smoke-group", true).unwrap();
+            session
+                .apply_document("Prepare protected group smoke scene", document)
+                .unwrap();
+            session.selected = members.first().cloned();
+            loaded = pollster::block_on(workflow::instantiate_document(
+                &session.document,
+                &session.asset_base,
+            ))
+            .unwrap();
+            viewport = Viewport::default();
+            state = smoke_ui_state();
+            state.group_scope = Some("smoke-group".into());
+            animation_display = None;
+        }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
@@ -832,6 +863,7 @@ pub fn run() -> myth::Result<()> {
                 .then(|| state.camera_path.path.clone())
                 .flatten(),
         );
+        viewport.set_authoring_context(session.revision(), state.group_scope.as_deref());
         viewport.update(
             &mut loaded,
             if playing {
@@ -1027,7 +1059,7 @@ pub fn run() -> myth::Result<()> {
         }
         if [
             3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223, 231, 247,
-            255, 267, 279, 283, 307, 331, 339, 363, 387, 391, 395, 399,
+            255, 267, 279, 283, 307, 331, 339, 363, 387, 391, 395, 399, 407,
         ]
         .contains(&frame_index)
         {
@@ -1061,6 +1093,7 @@ pub fn run() -> myth::Result<()> {
                 391 => "editor-sequence.png",
                 395 => "editor-sequence-preview.png",
                 399 => "editor-sequence-end.png",
+                407 => "editor-object-groups.png",
                 _ => "editor-agent-proposal.png",
             };
             if (199..=223).contains(&frame_index) {
@@ -1130,7 +1163,7 @@ pub fn run() -> myth::Result<()> {
         "camera monitor must render live scene views across editor frames"
     );
     assert_eq!(
-        screenshot_count, 30,
+        screenshot_count, 31,
         "all existing UI cases and the project library must render"
     );
     Ok(())

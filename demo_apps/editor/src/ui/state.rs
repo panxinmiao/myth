@@ -53,6 +53,9 @@ pub struct UiState {
     pub mode: TransformMode,
     pub space: TransformSpace,
     pub(super) hierarchy_search: String,
+    /// The explicitly entered group; expanding the hierarchy never changes this.
+    pub group_scope: Option<String>,
+    pub(super) hierarchy_revealed_scope: Option<String>,
     pub content: crate::assets::browser::BrowserState,
     pub asset_library: crate::assets::library::panel::LibraryUiState,
     pub asset_workspace: crate::assets::workspace::WorkspaceState,
@@ -158,6 +161,12 @@ impl UiState {
     }
 
     pub fn reconcile(&mut self, document: &SceneDocument) {
+        if self.group_scope.as_deref().is_some_and(|id| {
+            !crate::scene::node_policy::PolicyIndex::new(document)
+                .is_ok_and(|policy| policy.flags(id).select_as_unit)
+        }) {
+            self.group_scope = None;
+        }
         self.material.reconcile(document);
         self.animation.reconcile(document);
         self.logic.reconcile(document);
@@ -229,6 +238,16 @@ pub enum UiAction {
     AlignCameraToView(String),
     Add(AddKind),
     Select(Option<NodeId>),
+    SetSelectAsUnit {
+        node: String,
+        enabled: bool,
+    },
+    SetNodeLocked {
+        node: String,
+        locked: bool,
+    },
+    EnterGroup(String),
+    ExitGroup,
     ReplaceDocument {
         label: String,
         document: Box<SceneDocument>,

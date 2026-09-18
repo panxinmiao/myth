@@ -119,6 +119,7 @@ pub async fn import(
             &id,
         )
         .await?;
+    crate::scene::node_policy::set_select_as_unit(&mut document, &id, true)?;
     let mut loaded = instantiate_document(&document, &session.asset_base).await?;
     resolve_inspector_assets(&mut document, &mut loaded)?;
     crate::assets::reimport::record_import(&mut document, &id, &path, &session.asset_base)?;
