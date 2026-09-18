@@ -1,12 +1,11 @@
 //! Sequence drafts and transport commands. Sampling belongs to the isolated
 //! preview; a draft becomes a scene change only through an explicit Apply.
 
-use myth_scene_io::{
-    AnimationSequenceDocument, SceneDocument, SequenceSectionDocument, SequenceTrackDocument,
-};
+use myth_scene_io::{AnimationSequenceDocument, SceneDocument};
 
 use crate::ui::display_name;
 
+mod controls;
 mod timeline;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +54,7 @@ pub struct SequenceUiState {
     section: Option<String>,
     add_player: Option<String>,
     add_action: Option<String>,
+    action_filter: String,
     time: f32,
     pixels_per_second: f32,
     error: Option<String>,
@@ -74,6 +74,7 @@ impl Default for SequenceUiState {
             section: None,
             add_player: None,
             add_action: None,
+            action_filter: String::new(),
             time: 0.0,
             pixels_per_second: 80.0,
             error: None,
@@ -216,6 +217,38 @@ impl SequenceUiState {
             })
         }
     }
+
+    fn delete_selected_section(&mut self) {
+        let Some(track) = self.draft.as_mut().and_then(|draft| {
+            draft
+                .sequence
+                .tracks
+                .iter_mut()
+                .find(|track| self.track.as_ref() == Some(&track.id))
+        }) else {
+            return;
+        };
+        let Some(index) = track
+            .sections
+            .iter()
+            .position(|section| self.section.as_ref() == Some(&section.id))
+        else {
+            return;
+        };
+        let removed = track.sections.remove(index);
+        // Remove only transitions connected to this instance. Other sections
+        // keep their timing; deleting an instance never deletes its source.
+        for section in &mut track.sections {
+            if section.start < removed.start && section.end > removed.start {
+                section.fade_out = 0.0;
+            }
+            if section.start > removed.start && section.start < removed.end {
+                section.fade_in = 0.0;
+            }
+        }
+        self.section = None;
+        self.error = None;
+    }
 }
 
 pub fn draw(
@@ -235,11 +268,12 @@ pub fn draw(
     let mut commands = Vec::new();
     let pending = state.has_pending_changes();
     let before = state.draft.clone();
+    let selected_before = state.section.clone();
     let conflict = pending && state.saved(document) != state.source;
     let mut can_preview = false;
     // Reserve room for the ruler and track rows even when narrow docks wrap
     // their controls. The timeline keeps its own independent scroll position.
-    let controls_height = (ui.available_height() - 100.0).max(60.0);
+    let controls_height = (ui.available_height() - 130.0).max(40.0);
     let controls_width = ui.available_width();
     egui::ScrollArea::both()
         .id_salt("sequence_controls")
@@ -298,6 +332,7 @@ pub fn draw(
                 expected_revision: state.revision,
             });
         }
+        controls::draw_sequence_settings(ui, state, editable);
         if ui
             .add_enabled(
                 editable && pending && !conflict,
@@ -324,22 +359,6 @@ pub fn draw(
         ui.weak("Create a sequence to arrange character actions, camera moves and other animations on one timeline.");
         return;
     }
-    ui.add_enabled_ui(editable, |ui| {
-        let draft = state.draft.as_mut().expect("shown draft");
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Name");
-            ui.add(egui::TextEdit::singleline(&mut draft.sequence.name).desired_width(160.0));
-            ui.add(
-                egui::DragValue::new(&mut draft.sequence.duration)
-                    .range(0.001..=86400.0)
-                    .speed(0.1)
-                    .prefix("Duration ")
-                    .suffix(" s"),
-            );
-            ui.checkbox(&mut draft.sequence.looping, "Loop sequence");
-            ui.checkbox(&mut draft.active, "Active in Play Scene");
-        });
-    });
     let pending = state.has_pending_changes();
     let matched_preview = state
         .preview
@@ -406,8 +425,7 @@ pub fn draw(
                 .show_value(false),
         );
     });
-    draw_track_tools(ui, state, document, editable);
-    draw_section_tools(ui, state, document, editable);
+    controls::draw_track_tools(ui, state, document, editable);
     if conflict {
         ui.colored_label(
             egui::Color32::LIGHT_RED,
@@ -426,7 +444,11 @@ pub fn draw(
         );
     }
         });
-    if let Some(time) = timeline::draw(ui, state, editable, can_preview)
+    // Selection actions stay outside the scrolling settings, close to the
+    // timeline, even in a short dock or while inspecting a long animation.
+    controls::draw_section_tools(ui, state, document, editable);
+    let focus_timeline = selected_before != state.section;
+    if let Some(time) = timeline::draw(ui, state, editable, can_preview, focus_timeline)
         && let Some(command) = state.seek_command(time)
     {
         commands.push(command);
@@ -435,190 +457,6 @@ pub fn draw(
         state.error = None;
     }
     commands
-}
-
-fn draw_track_tools(
-    ui: &mut egui::Ui,
-    state: &mut SequenceUiState,
-    document: &SceneDocument,
-    editable: bool,
-) {
-    ui.add_enabled_ui(editable, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let selected_player_name = state.add_player.as_deref().map_or("Choose player", |id| player_name(document, id)).to_owned();
-            display_name::combo_box(ui, "sequence_add_player", &selected_player_name, |ui| {
-                for id in document.animation.players.keys() {
-                    let name = player_name(document, id);
-                    display_name::selectable_value(ui, &mut state.add_player, Some(id.clone()), id, name);
-                }
-            });
-            if ui.add_enabled(state.add_player.as_ref().is_some_and(|id| document.animation.players.contains_key(id)), egui::Button::new("Add track")).clicked() {
-                let id = format!("track-{}", uuid::Uuid::new_v4());
-                let player = state.add_player.clone().expect("chosen player");
-                let name = player_name(document, &player).to_owned();
-                state.draft.as_mut().expect("shown draft").sequence.tracks.push(SequenceTrackDocument { id: id.clone(), name, player, sections: vec![] });
-                state.track = Some(id);
-                state.section = None;
-            }
-            let draft = state.draft.as_mut().expect("shown draft");
-            if let Some(track) = draft.sequence.tracks.iter_mut().find(|track| state.track.as_ref() == Some(&track.id)) {
-                ui.label("Track");
-                ui.add(egui::TextEdit::singleline(&mut track.name).desired_width(120.0));
-                if ui.button("Delete track").clicked() {
-                    let id = track.id.clone();
-                    draft.sequence.tracks.retain(|track| track.id != id);
-                    state.track = draft.sequence.tracks.first().map(|track| track.id.clone());
-                    state.section = None;
-                    return;
-                }
-                let player = document.animation.players.get(&track.player);
-                if !state.add_action.as_ref().is_some_and(|action| player.is_some_and(|player| player.actions.contains_key(action))) {
-                    state.add_action = player.and_then(|player| player.actions.keys().next()).cloned();
-                }
-                let action_name = state.add_action.as_deref().unwrap_or("Choose action").to_owned();
-                display_name::combo_box(ui, "sequence_add_action", &action_name, |ui| {
-                    if let Some(player) = player {
-                        for action in player.actions.keys() { display_name::selectable_value(ui, &mut state.add_action, Some(action.clone()), action, action); }
-                    }
-                });
-                let selected_clip = state.add_action.as_ref().and_then(|action| player.and_then(|player| player.actions.get(action)))
-                    .and_then(|action| document.animation.clips.get(&action.clip));
-                if ui.add_enabled(selected_clip.is_some_and(|clip| clip.duration > 0.0), egui::Button::new("Add section"))
-                    .on_disabled_hover_text("Choose an action with a positive clip duration. Extend a still-pose clip before placing it in a sequence.").clicked() {
-                    let action = state.add_action.clone().expect("chosen action");
-                    let clip = player.and_then(|player| player.actions.get(&action)).and_then(|action| document.animation.clips.get(&action.clip));
-                    if let Some(clip) = clip {
-                        let start = track.sections.iter().map(|section| section.end).fold(0.0_f32, f32::max);
-                        let end = start + clip.duration;
-                        let id = format!("section-{}", uuid::Uuid::new_v4());
-                        track.sections.push(SequenceSectionDocument { id: id.clone(), action, start, end, source_start: 0.0,
-                            source_end: None, speed: 1.0, looping: false, fade_in: 0.0, fade_out: 0.0 });
-                        draft.sequence.duration = draft.sequence.duration.max(end);
-                        state.section = Some(id);
-                    }
-                }
-            }
-        });
-    });
-}
-
-fn player_name<'a>(document: &'a SceneDocument, id: &'a str) -> &'a str {
-    document
-        .nodes
-        .iter()
-        .find(|node| node.id == id)
-        .and_then(|node| node.name.as_deref())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(id)
-}
-
-fn draw_section_tools(
-    ui: &mut egui::Ui,
-    state: &mut SequenceUiState,
-    document: &SceneDocument,
-    editable: bool,
-) {
-    let Some(track) = state.draft.as_mut().and_then(|draft| {
-        draft
-            .sequence
-            .tracks
-            .iter_mut()
-            .find(|track| state.track.as_ref() == Some(&track.id))
-    }) else {
-        return;
-    };
-    let Some(section) = track
-        .sections
-        .iter_mut()
-        .find(|section| state.section.as_ref() == Some(&section.id))
-    else {
-        return;
-    };
-    let mut remove = false;
-    ui.add_enabled_ui(editable, |ui| {
-        egui::ScrollArea::horizontal()
-            .id_salt("sequence_section_tools")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Section");
-                    let name = section.action.clone();
-                    display_name::combo_box(ui, "sequence_section_action", &name, |ui| {
-                        if let Some(player) = document.animation.players.get(&track.player) {
-                            for action in player.actions.keys() {
-                                display_name::selectable_value(
-                                    ui,
-                                    &mut section.action,
-                                    action.clone(),
-                                    action,
-                                    action,
-                                );
-                            }
-                        }
-                    });
-                    for (label, value) in [
-                        ("Start ", &mut section.start),
-                        ("End ", &mut section.end),
-                        ("Source start ", &mut section.source_start),
-                    ] {
-                        ui.add(
-                            egui::DragValue::new(value)
-                                .range(0.0..=86400.0)
-                                .speed(0.05)
-                                .prefix(label)
-                                .suffix(" s"),
-                        );
-                    }
-                    let mut source_end = section.source_end.is_some();
-                    if ui.checkbox(&mut source_end, "Source end").changed() {
-                        section.source_end = source_end.then(|| {
-                            document
-                                .animation
-                                .players
-                                .get(&track.player)
-                                .and_then(|player| player.actions.get(&section.action))
-                                .and_then(|action| document.animation.clips.get(&action.clip))
-                                .map_or(section.source_start + 1.0, |clip| clip.duration)
-                        });
-                    }
-                    if let Some(end) = &mut section.source_end {
-                        ui.add(
-                            egui::DragValue::new(end)
-                                .range(0.0..=86400.0)
-                                .speed(0.05)
-                                .suffix(" s"),
-                        );
-                    }
-                    ui.add(
-                        egui::DragValue::new(&mut section.speed)
-                            .range(0.001..=100.0)
-                            .speed(0.05)
-                            .prefix("Speed ")
-                            .suffix("×"),
-                    );
-                    ui.checkbox(&mut section.looping, "Loop section");
-                    for (label, value) in [
-                        ("Fade in ", &mut section.fade_in),
-                        ("Fade out ", &mut section.fade_out),
-                    ] {
-                        ui.add(
-                            egui::DragValue::new(value)
-                                .range(0.0..=86400.0)
-                                .speed(0.05)
-                                .prefix(label)
-                                .suffix(" s"),
-                        );
-                    }
-                    remove = ui.button("Delete section").clicked();
-                });
-            });
-    });
-    if remove {
-        track
-            .sections
-            .retain(|section| state.section.as_ref() != Some(&section.id));
-        state.section = None;
-    }
 }
 
 #[cfg(test)]

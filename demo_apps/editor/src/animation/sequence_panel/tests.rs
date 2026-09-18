@@ -2,9 +2,10 @@ use super::*;
 use myth_scene_io::{
     AnimationActionDocument, AnimationClipDocument, AnimationInterpolation,
     AnimationPlayerDocument, AnimationProperty, AnimationTrackDocument, AnimationValues,
-    NodeDocument,
+    NodeDocument, SequenceSectionDocument, SequenceTrackDocument,
 };
 
+mod deletion;
 mod playback;
 
 fn fixture() -> SceneDocument {
@@ -164,6 +165,7 @@ struct Harness {
     playing: bool,
     height: f32,
     content_overflow: egui::Vec2,
+    external_controls: bool,
 }
 
 impl Harness {
@@ -181,6 +183,7 @@ impl Harness {
             playing: false,
             height: 680.0,
             content_overflow: egui::Vec2::ZERO,
+            external_controls: false,
         }
     }
 
@@ -205,6 +208,14 @@ impl Harness {
                     .max_size(maximum)
                     .constrain_to(self.screen.shrink(4.0))
                     .show(&self.context, |ui| {
+                        if self.external_controls {
+                            let outside = ui.button("Scene object");
+                            if outside.clicked() {
+                                outside.request_focus();
+                            }
+                            let mut text = String::new();
+                            ui.add(egui::TextEdit::singleline(&mut text).hint_text("Object name"));
+                        }
                         let available = ui.available_rect_before_wrap();
                         let commands = draw(
                             ui,
@@ -214,7 +225,10 @@ impl Harness {
                             false,
                             self.playing,
                         );
-                        (commands, (ui.min_rect().max - available.max).max(egui::Vec2::ZERO))
+                        (
+                            commands,
+                            (ui.min_rect().max - available.max).max(egui::Vec2::ZERO),
+                        )
                     })
                     .unwrap();
                 if first.is_none() {
@@ -238,6 +252,10 @@ impl Harness {
     }
 
     fn text_position(&self, label: &str) -> Option<egui::Pos2> {
+        self.text_position_below(label, f32::NEG_INFINITY)
+    }
+
+    fn text_position_below(&self, label: &str, min_y: f32) -> Option<egui::Pos2> {
         fn position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
             match shape {
                 egui::Shape::Text(text) if text.galley.text() == label => {
@@ -248,7 +266,8 @@ impl Harness {
             }
         }
         self.shapes.iter().find_map(|shape| {
-            position(&shape.shape, label).filter(|pos| shape.clip_rect.contains(*pos))
+            position(&shape.shape, label)
+                .filter(|pos| pos.y >= min_y && shape.clip_rect.contains(*pos))
         })
     }
 
@@ -256,6 +275,10 @@ impl Harness {
         let pos = self
             .text_position(label)
             .unwrap_or_else(|| panic!("visible {label}"));
+        self.click_at(pos)
+    }
+
+    fn click_at(&mut self, pos: egui::Pos2) -> Vec<SequenceCommand> {
         let mut commands = Vec::new();
         for pressed in [true, false] {
             commands.extend(self.frame(vec![
@@ -331,7 +354,7 @@ fn new_tracks_and_sections_remain_a_draft_until_explicit_apply() {
 
 #[test]
 fn compact_dock_keeps_track_rows_visible_when_controls_wrap() {
-    for width in [360.0, 640.0, 1400.0] {
+    for width in [360.0, 640.0, 1050.0, 1400.0] {
         let mut harness = Harness::new(width);
         // Allow for dock tabs above the sequence panel within a 330px dock.
         harness.height = 270.0;
@@ -343,8 +366,26 @@ fn compact_dock_keeps_track_rows_visible_when_controls_wrap() {
             harness.frame(vec![]);
         }
         assert!((harness.rect.size() - before.size()).abs().max_elem() <= 1.0);
-        assert!(harness.content_overflow.max_elem() <= 1.0,
-            "controls cannot exceed the requested content area at {width}px: {:?}", harness.content_overflow);
+        assert!(
+            harness.content_overflow.max_elem() <= 1.0,
+            "controls cannot exceed the requested content area at {width}px: {:?}",
+            harness.content_overflow
+        );
+        assert!(
+            harness.text_position("Delete section").is_some(),
+            "delete stays visible at {width}px"
+        );
+        assert!(
+            harness.text_position("Section settings").is_some(),
+            "settings stay visible at {width}px"
+        );
+        if width >= 1050.0 {
+            assert!(
+                harness.text_position("Add section").is_some(),
+                "source animation and append controls visible at normal dock width"
+            );
+            assert!(harness.text_position("How to add animations").is_some());
+        }
         assert!(
             harness.text_position("Actor").is_some(),
             "actor row visible at {width}px"
@@ -354,6 +395,208 @@ fn compact_dock_keeps_track_rows_visible_when_controls_wrap() {
             "camera row visible at {width}px"
         );
     }
+}
+
+fn delete_event() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Delete,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[test]
+fn focused_timeline_consumes_delete_even_after_selection_is_removed() {
+    let mut harness = Harness::new(1300.0);
+    harness.warm();
+    harness.click("Walk");
+    assert_eq!(harness.state.section.as_deref(), Some("walk"));
+    harness.frame(vec![delete_event()]);
+    assert!(harness.state.section.is_none());
+    assert_eq!(
+        harness.state.draft.as_ref().unwrap().sequence.tracks[0]
+            .sections
+            .len(),
+        1
+    );
+    assert!(
+        !harness
+            .context
+            .input(|input| input.key_pressed(egui::Key::Delete)),
+        "must not leak to scene deletion"
+    );
+    harness.frame(vec![delete_event()]);
+    assert!(
+        !harness
+            .context
+            .input(|input| input.key_pressed(egui::Key::Delete)),
+        "repeat Delete with no selection is still owned by timeline"
+    );
+    assert_eq!(
+        harness.document.animation.sequences["sequence-a"].tracks[0]
+            .sections
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn delete_in_text_fields_and_outside_timeline_does_not_remove_sections() {
+    let mut harness = Harness::new(1300.0);
+    harness.external_controls = true;
+    harness.warm();
+    harness.click("Walk");
+    harness.click("Object name");
+    assert!(harness.context.text_edit_focused());
+    harness.frame(vec![delete_event()]);
+    assert!(!harness.state.has_pending_changes());
+    harness.click("Walk");
+    harness.click("Scene object");
+    harness.frame(vec![delete_event()]);
+    assert!(
+        harness
+            .context
+            .input(|input| input.key_pressed(egui::Key::Delete)),
+        "scene shortcut remains available outside timeline"
+    );
+    assert!(!harness.state.has_pending_changes());
+}
+
+#[test]
+fn read_only_timeline_consumes_delete_without_editing() {
+    let mut harness = Harness::new(1300.0);
+    harness.playing = true;
+    harness.warm();
+    harness.click("Walk");
+    harness.frame(vec![delete_event()]);
+    assert!(!harness.state.has_pending_changes());
+    assert!(
+        !harness
+            .context
+            .input(|input| input.key_pressed(egui::Key::Delete))
+    );
+}
+
+#[test]
+fn visible_section_delete_only_changes_draft_and_can_be_reverted() {
+    let mut harness = Harness::new(640.0);
+    harness.height = 270.0;
+    harness.warm();
+    harness.click("Walk");
+    harness.frame(vec![]);
+    harness.click("Delete section");
+    assert!(harness.state.has_pending_changes());
+    assert!(harness.state.section.is_none());
+    assert_eq!(
+        harness.state.draft.as_ref().unwrap().sequence.tracks[0]
+            .sections
+            .len(),
+        1
+    );
+    harness.warm();
+    harness.frame(vec![delete_event()]);
+    assert!(
+        !harness
+            .context
+            .input(|input| input.key_pressed(egui::Key::Delete)),
+        "toolbar delete returns focus to timeline"
+    );
+    harness.click("Revert");
+    assert!(!harness.state.has_pending_changes());
+}
+
+#[test]
+fn choosing_a_specific_bound_animation_appends_that_action() {
+    let mut harness = Harness::new(1300.0);
+    harness.warm();
+    harness.click("Run");
+    harness.frame(vec![]);
+    harness.click("Search animations");
+    harness.frame(vec![egui::Event::Text("walk".into())]);
+    harness.frame(vec![]);
+    assert_eq!(harness.state.action_filter, "walk");
+    assert!(harness.text_position("Run · 2.00 s").is_none());
+    assert!(
+        harness.text_position("Camera move · 2.00 s").is_none(),
+        "other objects' actions are not offered"
+    );
+    harness.click("Walk · 2.00 s");
+    harness.warm();
+    harness.click("Add section");
+    let draft = harness.state.draft.as_ref().unwrap();
+    let added = draft.sequence.tracks[0].sections.last().unwrap();
+    assert_eq!(added.action, "Walk");
+    assert_eq!(
+        (added.start, added.end, draft.sequence.duration),
+        (120.0, 122.0, 122.0)
+    );
+    assert_eq!(harness.state.section.as_ref(), Some(&added.id));
+    assert_eq!(harness.document.animation.clips.len(), 3);
+}
+
+#[test]
+fn section_settings_stay_open_while_editing_basic_and_advanced_properties() {
+    let mut harness = Harness::new(640.0);
+    harness.height = 270.0;
+    harness.warm();
+    harness.click("Walk");
+    harness.frame(vec![]);
+    harness.click("Section settings");
+    harness.frame(vec![]);
+    harness.click("Loop section");
+    harness.frame(vec![]);
+    assert!(harness.state.draft.as_ref().unwrap().sequence.tracks[0].sections[0].looping);
+    assert!(
+        harness.text_position("Source animation").is_some(),
+        "editing must not dismiss settings"
+    );
+    harness.click("Source range, speed and transitions");
+    harness.warm();
+    harness.click("Source end");
+    harness.frame(vec![]);
+    assert_eq!(
+        harness.state.draft.as_ref().unwrap().sequence.tracks[0].sections[0].source_end,
+        Some(2.0)
+    );
+    assert!(harness.text_position("Source animation").is_some());
+    assert_eq!(
+        harness.document.animation.sequences["sequence-a"].tracks[0].sections[0].source_end,
+        None
+    );
+}
+
+#[test]
+fn section_context_menu_deletes_the_right_clicked_instance() {
+    let mut harness = Harness::new(1300.0);
+    harness.warm();
+    let pos = harness.text_position("Walk").unwrap();
+    for pressed in [true, false] {
+        harness.frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    harness.frame(vec![]);
+    // Both the fixed toolbar and context menu use this action label. Pick the
+    // popup instance by its y position near the clicked section.
+    let delete = harness
+        .text_position_below("Delete section", pos.y)
+        .expect("context menu Delete section");
+    harness.click_at(delete);
+    assert!(harness.state.section.is_none());
+    assert_eq!(
+        harness.state.draft.as_ref().unwrap().sequence.tracks[0]
+            .sections
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -368,7 +611,12 @@ fn compact_sequence_rows_have_horizontal_scroll_without_growing_the_window() {
         for _ in 0..20 {
             assert!(harness.frame(vec![]).is_empty());
             assert!((harness.rect.size() - before.size()).abs().max_elem() <= 1.0);
-            assert!(harness.screen.expand(1.0).contains_rect(harness.rect), "{width}px: window {:?}, screen {:?}", harness.rect, harness.screen);
+            assert!(
+                harness.screen.expand(1.0).contains_rect(harness.rect),
+                "{width}px: window {:?}, screen {:?}",
+                harness.rect,
+                harness.screen
+            );
         }
         assert!(
             harness.text_position("Run").is_none(),
