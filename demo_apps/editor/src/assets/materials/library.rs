@@ -12,10 +12,10 @@ use myth_scene_io::{
     TextureSlotDocument, ToneMappingDocumentMode, TransformDocument,
 };
 
-use crate::ui::display_name;
 use crate::assets::materials::editor as material_editor;
 use crate::assets::materials::editor::MaterialCommand;
 use crate::assets::materials::editor::MaterialKind;
+use crate::ui::display_name;
 
 pub use crate::assets::materials::editor::rename_material;
 
@@ -215,11 +215,14 @@ pub fn draw(
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(editable, |ui| {
                 if ui
-                    .add_enabled(sphere_preview_unavailable(document, id).is_none(), egui::Button::new("Preview sphere"))
-                    .on_disabled_hover_text(sphere_preview_unavailable(document, id).unwrap_or_default())
-                    .on_hover_text(
-                        "Render this applied material on an isolated sphere in the viewport",
+                    .add_enabled(
+                        sphere_preview_unavailable(document, id).is_none(),
+                        egui::Button::new("Open workbench"),
                     )
+                    .on_disabled_hover_text(
+                        sphere_preview_unavailable(document, id).unwrap_or_default(),
+                    )
+                    .on_hover_text("Edit and preview material drafts in an independent workbench")
                     .clicked()
                 {
                     commands.push(MaterialCommand::PreviewMaterial(id.into()));
@@ -364,14 +367,24 @@ fn material_dependencies(material: &MaterialDocument, required: &mut BTreeSet<St
 
 /// Some registered shaders require their authored geometry and have no sphere sample.
 #[must_use]
-pub fn sphere_preview_unavailable(document: &SceneDocument, material_id: &str) -> Option<&'static str> {
-    let Some(AssetDocument::Material(material)) = document.assets.get(material_id) else { return None };
+pub fn sphere_preview_unavailable(
+    document: &SceneDocument,
+    material_id: &str,
+) -> Option<&'static str> {
+    let Some(AssetDocument::Material(material)) = document.assets.get(material_id) else {
+        return None;
+    };
     let material = match material {
-        MaterialDocument::Gltf { overrides: Some(material), .. } => material.as_ref(),
+        MaterialDocument::Gltf {
+            overrides: Some(material),
+            ..
+        } => material.as_ref(),
         material => material,
     };
     if crate::demo_support::requires_emitter_geometry(material) {
-        Some("This material requires GPU light emitter geometry. Use Viewport preview to inspect it in the scene.")
+        Some(
+            "This material requires GPU light emitter geometry. Use Viewport preview to inspect it in the scene.",
+        )
     } else {
         None
     }
@@ -395,19 +408,46 @@ fn pose_towards(position: Vec3, target: Vec3) -> Result<TransformDocument> {
 /// Only material dependencies and an optional scene environment are copied;
 /// animation, logic, source-layout metadata and authored nodes are excluded.
 pub fn preview_document(document: &SceneDocument, material_id: &str) -> Result<SceneDocument> {
-    if let Some(reason) = sphere_preview_unavailable(document, material_id) {
-        return Err(invalid(reason));
-    }
     let Some(AssetDocument::Material(material)) = document.assets.get(material_id) else {
         return Err(invalid(
             "select a scene material before opening its preview",
         ));
     };
+    preview_document_with_material(document, material_id, material)
+}
+
+/// Preview a draft without cloning or changing the author's scene. Only the
+/// draft's dependency closure is copied into the isolated sample document.
+pub fn preview_document_with_material(
+    document: &SceneDocument,
+    material_id: &str,
+    material: &MaterialDocument,
+) -> Result<SceneDocument> {
+    preview_document_with_options(document, material_id, material, true)
+}
+
+pub fn preview_document_with_options(
+    document: &SceneDocument,
+    material_id: &str,
+    material: &MaterialDocument,
+    include_environment: bool,
+) -> Result<SceneDocument> {
+    if let Some(reason) = sphere_preview_unavailable(document, material_id) {
+        return Err(invalid(reason));
+    }
     let mut preview = SceneDocument::new();
     let mut required = BTreeSet::from([material_id.to_owned()]);
     material_dependencies(material, &mut required);
-    required.extend(document.settings.environment.texture.iter().cloned());
+    if include_environment {
+        required.extend(document.settings.environment.texture.iter().cloned());
+    }
     for id in required {
+        if id == material_id {
+            preview
+                .assets
+                .insert(id, AssetDocument::Material(material.clone()));
+            continue;
+        }
         let asset = document
             .assets
             .get(&id)
@@ -469,11 +509,13 @@ pub fn preview_document(document: &SceneDocument, material_id: &str) -> Result<S
     }
     preview.roots = preview.nodes.iter().map(|node| node.id.clone()).collect();
     preview.active_camera = Some(PREVIEW_CAMERA.into());
-    preview
-        .settings
-        .environment
-        .texture
-        .clone_from(&document.settings.environment.texture);
+    if include_environment {
+        preview
+            .settings
+            .environment
+            .texture
+            .clone_from(&document.settings.environment.texture);
+    }
     preview.settings.environment.rotation = document.settings.environment.rotation;
     preview.settings.environment.intensity = 1.0;
     preview.settings.environment.ambient = [0.04; 3];
@@ -595,10 +637,10 @@ mod tests {
         document.nodes.clear();
         document.roots.clear();
         document.behaviors.push(BehaviorDocument {
-        id: "material_assets-behavior-1".into(),
-        owner: myth_scene_io::BehaviorOwner::default(),
-        enabled: true,
-        phase: myth_scene_io::BehaviorPhase::default(),
+            id: "material_assets-behavior-1".into(),
+            owner: myth_scene_io::BehaviorOwner::default(),
+            enabled: true,
+            phase: myth_scene_io::BehaviorPhase::default(),
             type_id: "test.material-consumer".into(),
             version: 1,
             params: serde_json::json!({}),
@@ -774,9 +816,10 @@ mod tests {
     async fn preview_instantiates_real_geometry_and_material_without_mutating_authoring() {
         let document = scene();
         let original = document.clone();
-        let authoring = crate::scene::workflow::instantiate_document(&document, &std::env::temp_dir())
-            .await
-            .unwrap();
+        let authoring =
+            crate::scene::workflow::instantiate_document(&document, &std::env::temp_dir())
+                .await
+                .unwrap();
         let mut preview = instantiate_preview(&document, "shared", &std::env::temp_dir())
             .await
             .unwrap();

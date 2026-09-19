@@ -4,6 +4,8 @@ Myth Editor 是位于 `demo_apps/editor` 的独立桌面应用，与引擎共享
 
 当前支持标准项目目录与多场景编辑，以及对象/相机动画制作、灯光环境和渲染配置、SSS 资产、材质球预览、场景镜头预览和 Grid 深度遮挡。六个 Showcase 均提供内置演示工程，共 17 个场景变体，支持保存、重载及两种预览模式。项目资源浏览、依赖诊断、恢复历史和带审查的模型结构重新导入继续使用同一套编辑事务。应用面向原生桌面运行，基础界面使用英文；系统安装了支持的 CJK 字体时，场景名称和助手对话自动使用中文字体回退。
 
+**Materials → Open workbench** 提供[材质工作台](../../docs/editor-materials.md)：独立预览未应用的草稿，选择球体、盒体或平面样本，从项目/本地库绑定贴图，并保存可复用材质。预览保留场景主视口，Apply 和贴图绑定均沿用场景 Undo。
+
 底部 **Assistant** 提供[场景创作助手](../../docs/editor-agent.md)：连接 OpenRouter、OpenAI、DeepSeek 预设或自定义兼容服务，通过可查询、可验证的操作创建候选场景，支持实际视口观察、继续调整、整批应用和撤销。粘贴会话 API Key 后自动查询模型，可搜索选择并检查工具调用、图片输入能力；高级设置保留环境变量与手动模型 ID。接入方式、已开放操作及限制均见该指南。
 
 底部 **Previs** 提供[镜头预演工作区](../../docs/editor-previs.md)：Shot 引用场景相机和动画，支持帧范围、FPS、输出尺寸、单帧预览及可取消的 MP4 导出，随场景保存并沿用 Undo。**Asset Library** 提供 24 种按人物、建筑、家具和道具分类的内置白模，支持搜索、网格/列表浏览和 Inspector 预览；也可从 **Window > Asset Library** 打开。Assistant 使用同一目录组装场景，通过 `frame_subject` 构图、`describe_shot` 检查投影，并以 `scope` 校验局部修改。详见[白模库与摄影构图](../../docs/editor-greybox-photography.md)及[来源与许可](third_party/blockout/README.md)。视频导出需 PATH 中的 `ffmpeg`（libx264）和 `ffprobe`，只采样选定动画，不执行 SceneLogic/Behavior。

@@ -10,6 +10,7 @@ mod characters;
 mod editing;
 mod files;
 mod lifecycle;
+mod material_textures;
 mod previs;
 mod project;
 mod sequence;
@@ -222,6 +223,8 @@ pub struct EditorApp {
     camera_monitor: camera_monitor::CameraMonitorWorkspace,
     asset_library: asset_library::LibraryWorkspace,
     asset_preview: asset_preview::AssetPreviewWorkspace,
+    material_workbench_preview: asset_preview::material::MaterialDraftPreview,
+    material_workbench_source: Option<(myth_scene_io::SceneDocument, PathBuf)>,
     task: Option<JoinHandle<IoResult<TaskResult>>>,
     project_task: Option<JoinHandle<IoResult<ProjectScan>>>,
     project_needs_refresh: bool,

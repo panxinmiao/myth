@@ -245,6 +245,10 @@ impl EditorApp {
             self.asset_library_action(command);
             return;
         }
+        if let UiAction::MaterialTexture(command) = action {
+            self.handle_material_texture(command);
+            return;
+        }
         if let UiAction::Character(command) = action {
             self.character_action(command);
             return;
@@ -273,7 +277,6 @@ impl EditorApp {
                 | UiAction::ImportEnvironment(_)
                 | UiAction::ImportLut
                 | UiAction::NewShowcase(_)
-                | UiAction::PreviewMaterial(_)
                 | UiAction::AlignCameraToView(_)
                 | UiAction::ReplaceDocument { .. }
                 | UiAction::SetSelectAsUnit { .. }
@@ -304,6 +307,7 @@ impl EditorApp {
             UiAction::Agent(_) => unreachable!("handled assistant command"),
             UiAction::Content(_)
             | UiAction::AssetLibrary(_)
+            | UiAction::MaterialTexture(_)
             | UiAction::Character(_)
             | UiAction::InspectBehavior(_) => {
                 unreachable!("handled content command")
@@ -378,7 +382,7 @@ impl EditorApp {
                 }
             }
             UiAction::LocateLibraryAsset(id) => self.locate_library_asset(&id),
-            UiAction::PreviewMaterial(id) => self.start_material_preview(id),
+            UiAction::PreviewMaterial(id) => self.ui_state.material_workbench.open_material(id),
             UiAction::CloseMaterialPreview => self.close_material_preview(),
             UiAction::AlignCameraToView(id) => {
                 if !self.allow_transform_edit(&id) {

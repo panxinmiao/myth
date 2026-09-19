@@ -59,7 +59,7 @@ pub(super) fn color_space(texture: &TextureDocument) -> Option<TextureColorSpace
     })
 }
 
-pub(super) fn validate_texture(
+pub(crate) fn validate_texture(
     document: &SceneDocument,
     id: &str,
     slot: MaterialTextureSlot,

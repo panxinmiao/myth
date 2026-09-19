@@ -333,10 +333,45 @@ pub fn edit_request_schema() -> Value {
                 ("node_refs", refs()),
                 ("asset_refs", refs()),
                 ("enabled", json!({"type":"boolean"})),
-                ("phase", optional(phase)),
+                ("phase", optional(phase.clone())),
             ],
             &["params", "phase"],
             "Attach a type/version from the current creation catalog. Missing/null params use descriptor defaults. Supplied params are complete and must pass the descriptor. This does not execute native code.",
+        ),
+        operation(
+            "update_behavior",
+            vec![
+                ("behavior", reference("entity_ref")),
+                ("owner", reference("owner")),
+                ("params", reference("json_value")),
+                ("node_refs", refs()),
+                ("asset_refs", refs()),
+                ("enabled", json!({"type":"boolean"})),
+                ("phase", phase),
+            ],
+            &[],
+            "Read get_behavior and the exact type schema first. Replace the complete editable configuration, retaining instance ID, type, version and authored initial state. Empty reference maps clear optional references; required references must remain. Requires current type/version metadata. No code execution or live-state capture.",
+        ),
+        operation(
+            "duplicate_behavior",
+            vec![("behavior", reference("entity_ref")), ("alias", alias())],
+            &[],
+            "Copy one behavior after its source with a fresh instance ID, preserving parameters/state/owner/references and forcing disabled. The alias can address the copy in later operations. Unknown types retain their data; configuration edits require a registered schema.",
+        ),
+        operation(
+            "remove_behavior",
+            vec![("behavior", reference("entity_ref"))],
+            &[],
+            "Remove one behavior instance by its stable ID or a prior alias. Does not delete source code, registered types or other instances. Unknown implementations can be removed.",
+        ),
+        operation(
+            "reorder_behavior",
+            vec![
+                ("behavior", reference("entity_ref")),
+                ("direction", enumeration(&["earlier", "later"])),
+            ],
+            &[],
+            "Swap with the adjacent instance in document order. BeforeAnimation still runs before AfterAnimation. Both affected behaviors must be unlocked; moving beyond an edge is rejected.",
         ),
         operation(
             "create_trs_clip",
@@ -618,7 +653,7 @@ pub fn capabilities() -> CapabilityCatalog {
     CapabilityCatalog {
         api_version: AUTHORING_API_VERSION,
         description: "CPU-only, typed scene editing proposals. Query stable IDs, prepare a complete candidate, then let the editor validate its current revision and install it as one Undo transaction.".into(),
-        limits: BTreeMap::from([("operations_per_request".into(),MAX_OPERATIONS),("query_page_items".into(),usize::from(MAX_QUERY_LIMIT)),("shots_per_scene".into(),crate::previs::document::MAX_SHOTS),("actions_per_shot".into(),crate::animation::inspection::MAX_INSPECTION_ACTIONS)]),
+        limits: BTreeMap::from([("operations_per_request".into(),MAX_OPERATIONS),("query_page_items".into(),usize::from(MAX_QUERY_LIMIT)),("shots_per_scene".into(),crate::previs::document::MAX_SHOTS),("actions_per_shot".into(),crate::animation::inspection::MAX_INSPECTION_ACTIONS),("behavior_bytes".into(),super::MAX_BEHAVIOR_BYTES)]),
         conventions: vec![
             "Transforms are local TRS; quaternions are unit XYZW; distances use scene units; angles use radians; animation time uses seconds; colors use linear values.".into(),
             "References use stable document IDs or unique aliases from earlier create operations in the same request; display names are never identifiers.".into(),
@@ -628,6 +663,7 @@ pub fn capabilities() -> CapabilityCatalog {
             "A prepared proposal does not mutate the active scene or save files. Runtime loading, project/scene identity, pending draft checks and final revision checks belong to the application.".into(),
             "Query scene_settings before appearance edits and textures before assigning maps. Background edits synchronize rendered uniforms; basic appearance edits retain advanced fields. Exposure is a multiplier, not EV.".into(),
             "Shots reference existing scene cameras and either a sequence ID (actions empty) or exact animation player/action keys. frame/fps means scene time for sequences and clip time for legacy actions, with inclusive start and exclusive end. Proxy and Shot edits share the existing one-Undo transaction and never save files.".into(),
+            "Use query_scene behaviors for instance IDs, get_behavior for bounded authored parameters/initial state/references, and list_behavior_types for the exact schema. Behavior updates replace all editable configuration while retaining identity/type/version/initial state. Copies start disabled; phase takes priority over document order. All behavior changes obey node and shared-asset locks.".into(),
         ],
         limitations: vec![
             "No file access, source-code execution, import, GPU-light authoring, arbitrary JSON replacement or reparenting of existing objects. Deletion retains shared assets and rejects dangling references.".into(),
@@ -636,7 +672,7 @@ pub fn capabilities() -> CapabilityCatalog {
             "IBL and panorama/cubemap backgrounds require existing Environment assets; planar backdrops accept ordinary 2D textures. Procedural sky, LUT/lens-effect editing, SSSS registries and SSAO/SSGI/SSR editing are not exposed. Disable active procedural sky in the editor before replacing its map or background.".into(),
             "Scene camera AA is authored scene data; editor camera overrides and renderer/device preferences are separate. Tools allow only guaranteed MSAA counts 1/4. High Fidelity is required for post-processing/FXAA/TAA; MSAA above one sample prevents SSGI/SSR for that view.".into(),
             "TRS key tools reject shared clips, ambiguous tracks and CubicSpline; Morph and skeletal track authoring are not exposed.".into(),
-            "Behavior metadata validates configuration; project-specific behavior execution still requires the compiled project preview host.".into(),
+            "Behavior metadata validates configuration; project-specific behavior execution still requires the compiled project preview host. Behavior inspection/configuration is limited to 64 KiB; opaque oversized data is rejected rather than truncated. Tools do not author Rust code or edit/capture runtime state; unknown types can be inspected, copied disabled, reordered or removed, but configuration edits require matching schema metadata.".into(),
             "Shot authoring is static previs metadata: no SceneLogic/Behaviors/simulation, photographic planning semantics, file access, preview rendering or export tools. Deleting a referenced camera retains its Shot with a diagnostic. Query shots to repair or remove stale references; unknown metadata versions cannot be overwritten.".into(),
         ],
         edit_request_schema: edit_request_schema(), query_request_schema: query_request_schema(),

@@ -190,6 +190,7 @@ Use frame_subject to fit native greybox subjects with the saved Shot width/heigh
 For instructions such as 'only change this camera', pass prepare_scene_edit scope with exact existing node_ids and clip_ids; it rejects unrelated authored changes. Do not silently drop a requested scope to bypass an error. \
 For delayed motion use an explicit hold key before movement (e.g. camera keys at 0,6,8 seconds), and inspect actual bindings before changing an endpoint. \
 Prefer existing assets and registered behaviors; arbitrary code, shell, downloads and file writes are unavailable. \
+For behaviors query instance IDs, then get_behavior and list_behavior_types before editing. update_behavior replaces the complete editable configuration and reference maps while preserving identity, type/version and authored initial state. Use the operation's owner/entity_ref schema rather than copying the document owner wire format. Copies start disabled; reorder changes document order but phase takes priority. Unknown implementations may be copied disabled, reordered or removed, but configuration edits require the exact registered descriptor. Never infer project Rust execution from static or sampled screenshots. \
 For lighting and image quality, query scene_settings and textures first. Texture references must use listed texture IDs, never paths. \
 Inspect existing lights, ambient, effective IBL, emissive materials and exposure together before adding light. Intensity uses engine-relative values, not calibrated lux/candela: directional has no distance falloff; point/spot use inverse-square falloff with a range cutoff; rectangle intensity is radiance-like and its area affects illumination. Range is not brightness. \
 For a new meter-scale neutral previs setup without a lighting brief, start conservatively: one directional around 1, ambient around 0.02 per linear RGB channel, exposure 1, and no added IBL unless an existing map is needed. These are starting examples, not limits; preserve existing art direction and do not reset unrelated settings. Avoid stacking starter-scene fill, a bright IBL and several strong lights. \
@@ -1193,6 +1194,22 @@ impl EditorApp {
                     "camera":node.camera,"light":node.light,"mesh":node.mesh,"children":node.children.iter().take(100).collect::<Vec<_>>(),"children_total":node.children.len()}),
                 )
             }
+            "get_behavior" => {
+                if args
+                    .as_object()
+                    .is_none_or(|fields| fields.len() != 1 || !fields.contains_key("id"))
+                {
+                    return Err(
+                        "get_behavior requires only the stable behavior instance id.".into(),
+                    );
+                }
+                authoring::inspect_behavior(
+                    self.agent_document(),
+                    self.ui_state.behavior_catalog(),
+                    required_string(&args, "id")?,
+                )
+                .map_err(|error| error.to_string())
+            }
             "get_material" => {
                 let id = required_string(&args, "id")?;
                 match self.agent_document().assets.get(id) {
@@ -1580,6 +1597,11 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         tool(
             "get_node_properties",
             "Read authored local TRS, light, camera and mesh properties of a node. For an animation sample's runtime pose use get_animation_pose.",
+            id.clone(),
+        ),
+        tool(
+            "get_behavior",
+            "Read one behavior instance's complete authored configuration and initial state, its document order, schema availability and lock diagnostic (64 KiB maximum). Query behavior IDs first, then fetch its exact type schema before update_behavior. This does not observe a running host or execute code.",
             id.clone(),
         ),
         tool(

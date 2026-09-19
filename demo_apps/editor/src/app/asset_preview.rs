@@ -24,6 +24,7 @@ use crate::assets::library::{self, LibraryKind};
 use crate::assets::workspace::{AssetSelection, WorkspaceState};
 use crate::scene::{session::EditorSession, workflow};
 
+pub(super) mod material;
 mod motion;
 
 const IMAGE_SIDE: u32 = 320;

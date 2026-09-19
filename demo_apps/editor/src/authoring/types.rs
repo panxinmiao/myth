@@ -93,6 +93,13 @@ pub enum OwnerRef {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum BehaviorOrder {
+    Earlier,
+    Later,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TrsChannel {
     Translation,
     Rotation,
@@ -264,6 +271,28 @@ pub enum EditOperation {
         asset_refs: BTreeMap<String, EntityRef>,
         enabled: bool,
         phase: Option<BehaviorPhase>,
+    },
+    /// Complete editable configuration; identity, codec version and initial
+    /// state are retained. Requires an exact current type descriptor.
+    UpdateBehavior {
+        behavior: EntityRef,
+        owner: OwnerRef,
+        params: serde_json::Value,
+        node_refs: BTreeMap<String, EntityRef>,
+        asset_refs: BTreeMap<String, EntityRef>,
+        enabled: bool,
+        phase: BehaviorPhase,
+    },
+    DuplicateBehavior {
+        behavior: EntityRef,
+        alias: String,
+    },
+    RemoveBehavior {
+        behavior: EntityRef,
+    },
+    ReorderBehavior {
+        behavior: EntityRef,
+        direction: BehaviorOrder,
     },
     /// Creates a single-node clip/action with an initial key at zero.
     CreateTrsClip {

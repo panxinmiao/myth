@@ -53,6 +53,23 @@ fn clone_smoke_ui_state(state: &UiState) -> Box<UiState> {
     Box::new(state.clone())
 }
 
+struct MaterialPreviewTextures<'a>(&'a mut Renderer);
+
+impl super::asset_preview::TextureRegistry for MaterialPreviewTextures<'_> {
+    fn register_native_texture(
+        &mut self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        filter: wgpu::FilterMode,
+    ) -> egui::TextureId {
+        self.0.register_native_texture(device, view, filter)
+    }
+
+    fn free_native_texture(&mut self, id: egui::TextureId) {
+        self.0.free_texture(&id);
+    }
+}
+
 /// An opt-in GPU smoke test, using the same document, panels and viewport as
 /// the desktop application. The first three submitted frames warm up layout,
 /// fonts and scene pipelines for each panel configuration before PNG capture.
@@ -175,8 +192,12 @@ pub fn run() -> myth::Result<()> {
     let mut monitor_texture = None;
     let mut monitor_generation = 0;
     let mut monitor_frames = 0;
+    let mut material_preview = super::asset_preview::material::MaterialDraftPreview::default();
+    let mut material_source = None;
+    let mut material_main_scene = None;
+    let mut material_authoring = None;
 
-    for frame_index in 0..480 {
+    for frame_index in 0..520 {
         let playing = (4..56).contains(&frame_index)
             || (60..112).contains(&frame_index)
             || (392..400).contains(&frame_index);
@@ -806,6 +827,35 @@ pub fn run() -> myth::Result<()> {
                 None,
             );
         }
+        if frame_index == 480 {
+            let material = session
+                .document
+                .assets
+                .iter()
+                .find(|(_, asset)| {
+                    matches!(
+                        asset,
+                        AssetDocument::Material(
+                            myth_scene_io::MaterialDocument::Unlit(_)
+                                | myth_scene_io::MaterialDocument::Phong(_)
+                                | myth_scene_io::MaterialDocument::Physical(_)
+                        )
+                    )
+                })
+                .map(|(id, _)| id.clone())
+                .expect("smoke scene has a built-in material");
+            state = smoke_ui_state();
+            state.inspector = InspectorTab::Material;
+            state.material_workbench.open_material(material);
+            animation_display = None;
+            material_main_scene = Some((loaded.scene.id(), loaded.assets.clone()));
+            material_authoring = Some(session.document.clone());
+        }
+        if frame_index >= 480 {
+            // Let the real asynchronous debounce/loader progress while the
+            // floating workbench settles; do not replace the main LoadedScene.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let preview = playing.then(|| controller.status(&loaded));
         state.project.reviewing = reimport_review.is_some() || cleanup_review.is_some();
         engine.update(1.0 / 60.0);
@@ -865,6 +915,30 @@ pub fn run() -> myth::Result<()> {
         );
         let (next_state, ui_output) = first_pass.expect("editor UI produced a pass");
         state = next_state;
+        if frame_index >= 480 {
+            if state.material_workbench.document != material_source {
+                material_source.clone_from(&state.material_workbench.document);
+                if let Some(document) = &material_source {
+                    material_preview.submit(document.clone(), session.asset_base.clone());
+                }
+            }
+            material_preview.render(
+                &engine.renderer,
+                &mut state.material_workbench.preview,
+                &mut MaterialPreviewTextures(&mut ui_renderer),
+            );
+            assert!(
+                state.material_workbench.error.is_none()
+                    && !state.material_workbench.preview.failed,
+                "material workbench preview: {:?} {:?}",
+                state.material_workbench.error,
+                state.material_workbench.preview.status
+            );
+            let (scene_id, assets) = material_main_scene.as_ref().unwrap();
+            assert_eq!(loaded.scene.id(), *scene_id);
+            assert!(loaded.assets.same_namespace(assets));
+            assert_eq!(Some(&session.document), material_authoring.as_ref());
+        }
         assert!(
             ui_output.actions.is_empty(),
             "idle UI must not edit the document"
@@ -1131,7 +1205,7 @@ pub fn run() -> myth::Result<()> {
         }
         if [
             3, 7, 55, 59, 107, 111, 115, 119, 123, 127, 147, 167, 171, 175, 199, 223, 231, 247,
-            255, 267, 279, 283, 307, 331, 339, 363, 387, 391, 395, 399, 407, 431, 455, 479,
+            255, 267, 279, 283, 307, 331, 339, 363, 387, 391, 395, 399, 407, 431, 455, 479, 519,
         ]
         .contains(&frame_index)
         {
@@ -1169,6 +1243,7 @@ pub fn run() -> myth::Result<()> {
                 431 => "editor-local-asset-library.png",
                 455 => "editor-environment-library-picker.png",
                 479 => "editor-import-asset-dialog.png",
+                519 => "editor-material-workbench.png",
                 _ => "editor-agent-proposal.png",
             };
             if (199..=223).contains(&frame_index) {
@@ -1216,10 +1291,21 @@ pub fn run() -> myth::Result<()> {
                     "project wizard fits screen: {window:?}"
                 );
             }
+            if frame_index == 519 {
+                assert!(state.material_workbench.open);
+                assert!(state.material_workbench.preview.texture.is_some());
+                assert!(state.material_workbench.preview.status.is_none());
+                assert!(state.pending_panels().is_empty());
+            }
             save_frame(&mut engine, &base, final_viewport, name)?;
             screenshot_count += 1;
         }
     }
+    material_preview.clear(
+        &mut state.material_workbench.preview,
+        &mut MaterialPreviewTextures(&mut ui_renderer),
+    );
+    assert!(state.material_workbench.preview.texture.is_none());
     assert!(
         assistant_observed,
         "Assistant GPU capture must complete without consuming the render camera twice"
@@ -1238,7 +1324,7 @@ pub fn run() -> myth::Result<()> {
         "camera monitor must render live scene views across editor frames"
     );
     assert_eq!(
-        screenshot_count, 34,
+        screenshot_count, 35,
         "all existing UI cases and the project library must render"
     );
     Ok(())

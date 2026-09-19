@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myth_scene_io::{
-    AssetDocument, BehaviorAssetReference, BehaviorCatalog, BehaviorOwner, MaterialDocument,
-    NodeDocument, Result, SceneDocument, SceneIoError,
+    AssetDocument, BehaviorAssetReference, BehaviorCatalog, BehaviorDocument, BehaviorOwner,
+    BehaviorTypeDescriptor, MaterialDocument, NodeDocument, Result, SceneDocument, SceneIoError,
 };
 
 use crate::animation::authoring as animation;
@@ -11,9 +11,9 @@ use crate::previs::{document as previs, proxies};
 use crate::scene::session::{AddKind, EditorSession};
 
 use super::types::{
-    CameraProjection, EditOperation, EditRequest, EditSummary, EntityRef, LightParameters,
-    MAX_OPERATIONS, NodeKind, OwnerRef, PreparedEdit, ShotParameters, StandardMaterialParameters,
-    TrsChannel, TrsKeyValue,
+    BehaviorOrder, CameraProjection, EditOperation, EditRequest, EditSummary, EntityRef,
+    LightParameters, MAX_OPERATIONS, NodeKind, OwnerRef, PreparedEdit, ShotParameters,
+    StandardMaterialParameters, TrsChannel, TrsKeyValue,
 };
 use super::visual_settings;
 
@@ -697,6 +697,8 @@ fn apply_operation(
                 );
             }
             descriptor.validate_document(&behavior)?;
+            super::behaviors::bounded_value(&behavior)?;
+            super::behaviors::require_unlocked(document, &behavior)?;
             let id = behavior.id.clone();
             document.behaviors.push(behavior);
             aliases.insert(alias, (EntityKind::Behavior, id.clone()));
@@ -704,6 +706,124 @@ fn apply_operation(
                 "attach_behavior",
                 vec![id],
                 format!("Attach registered behavior '{type_id}' v{version}"),
+            ))
+        }
+        EditOperation::UpdateBehavior {
+            behavior,
+            owner,
+            params,
+            node_refs,
+            asset_refs,
+            enabled,
+            phase,
+        } => {
+            let id = resolve(&behavior, aliases, EntityKind::Behavior)?;
+            let original = behavior_by_id(document, &id)?;
+            super::behaviors::require_unlocked(document, original)?;
+            super::behaviors::bounded_value(original)?;
+            let descriptor = catalog.types.iter().find(|descriptor| {
+                descriptor.type_id == original.type_id && descriptor.version == original.version
+            }).ok_or_else(|| invalid("behavior configuration editing requires its exact type/version in the current catalog; Build / refresh behaviors first"))?;
+            let mut updated = original.clone();
+            updated.owner = match owner {
+                OwnerRef::Scene => BehaviorOwner::Scene,
+                OwnerRef::Node { node } => BehaviorOwner::Node(node_id(document, &node, aliases)?),
+            };
+            updated.params = params;
+            updated.enabled = enabled;
+            updated.phase = phase;
+            replace_behavior_references(
+                document,
+                aliases,
+                descriptor,
+                &mut updated,
+                node_refs,
+                asset_refs,
+            )?;
+            descriptor.validate_document(&updated)?;
+            super::behaviors::require_unlocked(document, &updated)?;
+            super::behaviors::bounded_value(&updated)?;
+            *document = crate::behavior::editor::edit_behavior(
+                document,
+                &id,
+                &serde_json::to_string(&updated)?,
+                catalog,
+            )?;
+            // The form helper normalizes known codec state as well as params.
+            // This tool only edits configuration: retain the authored state
+            // exactly, including its original JSON number representation.
+            document
+                .behaviors
+                .iter_mut()
+                .find(|value| value.id == id)
+                .expect("updated behavior")
+                .state = updated.state;
+            Ok(summary(
+                "update_behavior",
+                vec![id],
+                "Update authored behavior configuration, retaining identity and initial state",
+            ))
+        }
+        EditOperation::DuplicateBehavior { behavior, alias } => {
+            check_alias(aliases, &alias)?;
+            let id = resolve(&behavior, aliases, EntityKind::Behavior)?;
+            let original = behavior_by_id(document, &id)?;
+            super::behaviors::require_unlocked(document, original)?;
+            super::behaviors::bounded_value(original)?;
+            let index = document
+                .behaviors
+                .iter()
+                .position(|value| value.id == id)
+                .expect("resolved behavior");
+            *document = crate::behavior::editor::duplicate_behavior(document, &id)?;
+            super::behaviors::bounded_value(&document.behaviors[index + 1])?;
+            let copy = document.behaviors[index + 1].id.clone();
+            aliases.insert(alias, (EntityKind::Behavior, copy.clone()));
+            Ok(summary(
+                "duplicate_behavior",
+                vec![id, copy],
+                "Create a disabled behavior copy with a fresh instance ID",
+            ))
+        }
+        EditOperation::RemoveBehavior { behavior } => {
+            let id = resolve(&behavior, aliases, EntityKind::Behavior)?;
+            super::behaviors::require_unlocked(document, behavior_by_id(document, &id)?)?;
+            *document = crate::behavior::editor::remove_behavior(document, &id)?;
+            Ok(summary(
+                "remove_behavior",
+                vec![id],
+                "Remove only this behavior instance; retain its Rust type and source",
+            ))
+        }
+        EditOperation::ReorderBehavior {
+            behavior,
+            direction,
+        } => {
+            let id = resolve(&behavior, aliases, EntityKind::Behavior)?;
+            let original = behavior_by_id(document, &id)?;
+            super::behaviors::require_unlocked(document, original)?;
+            let index = document
+                .behaviors
+                .iter()
+                .position(|value| value.id == id)
+                .expect("resolved behavior");
+            let (step, neighbor) = match direction {
+                BehaviorOrder::Earlier => (-1, index.checked_sub(1)),
+                BehaviorOrder::Later => (
+                    1,
+                    index
+                        .checked_add(1)
+                        .filter(|&value| value < document.behaviors.len()),
+                ),
+            };
+            if let Some(neighbor) = neighbor {
+                super::behaviors::require_unlocked(document, &document.behaviors[neighbor])?;
+            }
+            *document = crate::behavior::editor::reorder_behavior(document, &id, step)?;
+            Ok(summary(
+                "reorder_behavior",
+                vec![id],
+                "Move one place in document order; execution phase still takes priority",
             ))
         }
         EditOperation::CreateTrsClip {
@@ -854,6 +974,58 @@ fn apply_operation(
             ))
         }
     }
+}
+
+fn behavior_by_id<'a>(document: &'a SceneDocument, id: &str) -> Result<&'a BehaviorDocument> {
+    document
+        .behaviors
+        .iter()
+        .find(|behavior| behavior.id == id)
+        .ok_or_else(|| invalid(format!("behavior instance '{id}' does not exist")))
+}
+
+fn replace_behavior_references(
+    document: &SceneDocument,
+    aliases: &Aliases,
+    descriptor: &BehaviorTypeDescriptor,
+    behavior: &mut BehaviorDocument,
+    node_refs: BTreeMap<String, EntityRef>,
+    asset_refs: BTreeMap<String, EntityRef>,
+) -> Result<()> {
+    behavior.node_refs.clear();
+    behavior.asset_refs.clear();
+    for (name, reference) in node_refs {
+        if !descriptor.node_refs.iter().any(|field| field.name == name) {
+            return Err(invalid(format!(
+                "undeclared behavior node reference '{name}'"
+            )));
+        }
+        behavior
+            .node_refs
+            .insert(name, node_id(document, &reference, aliases)?);
+    }
+    for (name, reference) in asset_refs {
+        let field = descriptor
+            .asset_refs
+            .iter()
+            .find(|field| field.name == name)
+            .ok_or_else(|| invalid(format!("undeclared behavior asset reference '{name}'")))?;
+        let id = match &reference {
+            EntityRef::Id { id } => id.clone(),
+            EntityRef::Alias { .. } => resolve(&reference, aliases, EntityKind::Material)?,
+        };
+        if !document.assets.contains_key(&id) {
+            return Err(invalid(format!("asset '{id}' does not exist")));
+        }
+        behavior.asset_refs.insert(
+            name,
+            BehaviorAssetReference {
+                asset: id,
+                kind: field.kind,
+            },
+        );
+    }
+    Ok(())
 }
 
 impl From<NodeKind> for AddKind {

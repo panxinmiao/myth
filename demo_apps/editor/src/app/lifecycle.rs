@@ -83,6 +83,9 @@ impl AppHandler for EditorApp {
             camera_monitor: super::camera_monitor::CameraMonitorWorkspace::default(),
             asset_library: super::asset_library::LibraryWorkspace::default(),
             asset_preview: super::asset_preview::AssetPreviewWorkspace::default(),
+            material_workbench_preview:
+                super::asset_preview::material::MaterialDraftPreview::default(),
+            material_workbench_source: None,
             task: None,
             project_task: None,
             project_needs_refresh: true,
@@ -165,6 +168,9 @@ impl AppHandler for EditorApp {
         self.poll_previs();
         self.poll_task();
         self.poll_asset_library();
+        if self.ui_state.material_workbench.open {
+            self.sync_material_texture_picker();
+        }
         self.poll_project_runtime();
         self.poll_agent(engine);
         self.background_work();
@@ -559,6 +565,36 @@ impl AppHandler for EditorApp {
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
         use myth::renderer::graph::core::{GraphBlackboard, HookStage};
+        let workbench = &mut self.ui_state.material_workbench;
+        if workbench.open
+            && let Some(document) = &workbench.document
+        {
+            if self
+                .material_workbench_source
+                .as_ref()
+                .is_none_or(|(source, base)| source != document || base != &self.session.asset_base)
+            {
+                self.material_workbench_preview
+                    .submit(document.clone(), self.session.asset_base.clone());
+                self.material_workbench_source =
+                    Some((document.clone(), self.session.asset_base.clone()));
+            }
+            self.material_workbench_preview.render(
+                &engine.renderer,
+                &mut workbench.preview,
+                &mut self.ui_pass,
+            );
+        } else if self.material_workbench_source.take().is_some() {
+            self.material_workbench_preview
+                .clear(&mut workbench.preview, &mut self.ui_pass);
+        } else {
+            workbench.preview.requested = false;
+            self.material_workbench_preview.render(
+                &engine.renderer,
+                &mut workbench.preview,
+                &mut self.ui_pass,
+            );
+        }
         self.asset_preview.render(
             &engine.renderer,
             self.project

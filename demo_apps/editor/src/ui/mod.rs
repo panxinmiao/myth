@@ -5,6 +5,7 @@ pub mod display_name;
 mod fonts;
 mod hierarchy;
 mod inspector;
+mod material_workbench;
 mod menus;
 pub mod render_settings;
 pub mod review;
@@ -266,6 +267,13 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                                 });
                             },
                             InspectorTab::Material => {
+                                if state.material_workbench.open {
+                                    ui.weak("Material properties are open in the Material workbench.");
+                                    if ui.button("Return to Inspector").clicked() {
+                                        state.material_workbench.open = false;
+                                    }
+                                    return;
+                                }
                                 if let Some((id, asset)) = state.selected_asset.as_ref().and_then(|id| input.document.assets.get(id).map(|asset| (id, asset)))
                                     && !matches!(asset, AssetDocument::Material(_) | AssetDocument::Texture(_) | AssetDocument::SssProfile(_)) {
                                     let (kind, source) = asset_description(asset);
@@ -702,6 +710,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         .into_iter()
         .map(UiAction::BehaviorCode),
     );
+    material_workbench::draw(root_ui.ctx(), state, &input, &mut actions);
     let (response, overlay_blocked) = central.inner;
     let viewport_blocked = popup_was_open || overlay_blocked;
     if editable

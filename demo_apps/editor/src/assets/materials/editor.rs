@@ -71,6 +71,39 @@ struct AssetDraft {
 
 impl MaterialUiState {
     #[must_use]
+    pub fn asset_has_draft(&self, id: &str) -> bool {
+        self.drafts
+            .get(id)
+            .is_some_and(|draft| draft.source != draft.edited)
+    }
+    /// Read the current draft for an isolated preview; this never applies it.
+    pub fn preview_document(
+        &self,
+        document: &SceneDocument,
+        id: &str,
+        include_environment: bool,
+    ) -> Result<SceneDocument> {
+        let source = document
+            .assets
+            .get(id)
+            .ok_or_else(|| invalid("Material no longer exists"))?;
+        let asset = self
+            .drafts
+            .get(id)
+            .filter(|draft| &draft.source == source)
+            .map_or(source, |draft| &draft.edited);
+        let AssetDocument::Material(material) = asset else {
+            return Err(invalid("Select a material to preview"));
+        };
+        crate::assets::materials::library::preview_document_with_options(
+            document,
+            id,
+            material,
+            include_environment,
+        )
+    }
+
+    #[must_use]
     pub fn has_pending_changes(&self) -> bool {
         self.drafts
             .values()
@@ -361,6 +394,85 @@ pub fn draw_with_permissions(
     editable: bool,
     structural_editable: bool,
 ) -> Vec<MaterialCommand> {
+    draw_panel(
+        ui,
+        state,
+        document,
+        selected_node,
+        selected_asset,
+        editable,
+        structural_editable,
+        true,
+    )
+}
+
+/// Always-visible workbench actions share the Inspector's actual draft.
+pub fn draw_draft_actions(
+    ui: &mut Ui,
+    state: &mut MaterialUiState,
+    document: &SceneDocument,
+    id: &str,
+    editable: bool,
+) -> Vec<MaterialCommand> {
+    state.reconcile(document);
+    let changed = state.asset_has_draft(id);
+    let mut apply = false;
+    let mut revert = false;
+    ui.horizontal_wrapped(|ui| {
+        apply = ui
+            .add_enabled(editable && changed, egui::Button::new("Apply changes"))
+            .clicked();
+        revert = ui
+            .add_enabled(editable && changed, egui::Button::new("Revert draft"))
+            .clicked();
+    });
+    let mut commands = Vec::new();
+    if let Some(draft) = state.drafts.get_mut(id) {
+        if revert {
+            draft.edited = draft.source.clone();
+        }
+        if apply {
+            let mut candidate = document.clone();
+            candidate.assets.insert(id.into(), draft.edited.clone());
+            let result = candidate.validate().map(|()| candidate);
+            queue_result(state, &mut commands, result, "Edit material");
+        }
+    }
+    commands
+}
+
+pub fn draw_in_workbench(
+    ui: &mut Ui,
+    state: &mut MaterialUiState,
+    document: &SceneDocument,
+    selected_node: Option<&str>,
+    selected_asset: Option<&str>,
+    editable: bool,
+    structural_editable: bool,
+) -> Vec<MaterialCommand> {
+    draw_panel(
+        ui,
+        state,
+        document,
+        selected_node,
+        selected_asset,
+        editable,
+        structural_editable,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Two presentations share one draft editor.
+fn draw_panel(
+    ui: &mut Ui,
+    state: &mut MaterialUiState,
+    document: &SceneDocument,
+    selected_node: Option<&str>,
+    selected_asset: Option<&str>,
+    editable: bool,
+    structural_editable: bool,
+    show_workbench_entry: bool,
+) -> Vec<MaterialCommand> {
     state.reconcile(document);
     let mut commands = Vec::new();
     let pending = state.has_pending_changes();
@@ -454,7 +566,11 @@ pub fn draw_with_permissions(
     {
         ui.separator();
         commands.extend(crate::assets::materials::sss_profiles::draw_inspector(
-            ui, &mut state.profiles, document, id, editable,
+            ui,
+            &mut state.profiles,
+            document,
+            id,
+            editable,
         ));
     } else if let Some(id) = selected_asset
         && let Some(AssetDocument::Texture(texture)) = document.assets.get(id)
@@ -488,13 +604,22 @@ pub fn draw_with_permissions(
             .filter(|node| node.mesh.as_ref().is_some_and(|mesh| mesh.material == id))
             .count();
         ui.weak(format!("Shared by {uses} mesh instance(s)"));
+        if show_workbench_entry {
+            let unavailable =
+                crate::assets::materials::library::sphere_preview_unavailable(document, id);
+            if ui
+                .add_enabled(
+                    editable && unavailable.is_none(),
+                    egui::Button::new("Open workbench"),
+                )
+                .on_disabled_hover_text(unavailable.unwrap_or_default())
+                .clicked()
+            {
+                commands.push(MaterialCommand::PreviewMaterial(id.into()));
+            }
+        }
         ui.add_enabled_ui(structural_editable && !pending, |ui| {
             ui.horizontal(|ui| {
-                let unavailable = crate::assets::materials::library::sphere_preview_unavailable(document, id);
-                if ui.add_enabled(unavailable.is_none(), egui::Button::new("Preview sphere"))
-                    .on_disabled_hover_text(unavailable.unwrap_or_default()).clicked() {
-                    commands.push(MaterialCommand::PreviewMaterial(id.into()));
-                }
                 if ui.button("Duplicate asset").clicked() {
                     queue_new(
                         state,
@@ -586,11 +711,7 @@ fn edit_asset(
     applied
 }
 
-fn material_inspector(
-    ui: &mut Ui,
-    material: &mut MaterialDocument,
-    document: &SceneDocument,
-) {
+fn material_inspector(ui: &mut Ui, material: &mut MaterialDocument, document: &SceneDocument) {
     let assets = &document.assets;
     match material {
         MaterialDocument::Unlit(value) => {
@@ -1034,11 +1155,14 @@ fn asset_label(assets: &BTreeMap<String, AssetDocument>, id: &str) -> String {
 }
 
 fn is_material_texture(asset: &AssetDocument) -> bool {
-    let AssetDocument::Texture(texture) = asset else { return false; };
+    let AssetDocument::Texture(texture) = asset else {
+        return false;
+    };
     match texture {
         TextureDocument::Lut { .. } => false,
         TextureDocument::Native { settings, .. } => {
-            wgpu::TextureViewDimension::from(settings.view_dimension) == wgpu::TextureViewDimension::D2
+            wgpu::TextureViewDimension::from(settings.view_dimension)
+                == wgpu::TextureViewDimension::D2
         }
         _ => true,
     }
@@ -1214,6 +1338,52 @@ fn vector2(ui: &mut Ui, label: &str, value: &mut [f32; 2]) {
 mod tests {
     use super::*;
     use myth_scene_io::{GeometryDocument, MeshDocument, NodeDocument};
+
+    #[test]
+    fn draft_preview_uses_draft_dependencies_without_applying_to_shared_scene() {
+        let mut session = crate::scene::session::EditorSession::from_document(
+            shared_scene(),
+            std::env::temp_dir(),
+            None,
+        )
+        .unwrap();
+        let before = session.document.clone();
+        let candidate = assign_texture(&before, "material", "map", Some("texture")).unwrap();
+        let edited = candidate.assets["material"].clone();
+        let mut state = MaterialUiState::default();
+        state.drafts.insert(
+            "material".into(),
+            AssetDraft {
+                source: before.assets["material"].clone(),
+                edited: edited.clone(),
+            },
+        );
+        let preview = state.preview_document(&before, "material", false).unwrap();
+        assert_eq!(preview.assets["material"], edited);
+        assert!(preview.assets.contains_key("texture"));
+        assert!(!preview.nodes.iter().any(|node| node.id == "first"));
+        assert!(state.has_pending_changes());
+        assert_eq!(session.document, before);
+        assert!(!session.can_undo());
+        session.apply_document("Edit material", candidate).unwrap();
+        state.reconcile(&session.document);
+        assert!(!state.has_pending_changes());
+        assert_eq!(
+            state
+                .preview_document(&session.document, "material", false)
+                .unwrap(),
+            preview
+        );
+        assert!(session.undo());
+        state.reconcile(&session.document);
+        assert_eq!(session.document, before);
+        assert_ne!(
+            state
+                .preview_document(&session.document, "material", false)
+                .unwrap(),
+            preview
+        );
+    }
 
     fn shared_scene() -> SceneDocument {
         let mut scene = SceneDocument::new();

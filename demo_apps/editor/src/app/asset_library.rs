@@ -444,7 +444,9 @@ impl EditorApp {
             | LibraryCommand::Use { source, .. }
             | LibraryCommand::ApplyToSelected { source, .. }
             | LibraryCommand::UseEnvironment { source, .. } => source.clone(),
-            LibraryCommand::SaveEnvironment { .. } => LibrarySource::Project,
+            LibraryCommand::SaveEnvironment { .. } | LibraryCommand::SaveMaterial { .. } => {
+                LibrarySource::Project
+            }
             _ => self.ui_state.asset_library.source.clone(),
         };
         let root = match self.library_root(&source) {
