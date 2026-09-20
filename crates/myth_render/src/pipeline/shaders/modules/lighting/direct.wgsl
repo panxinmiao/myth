@@ -21,6 +21,51 @@ fn evaluate_direct_light(
     }
 }
 
+fn evaluate_local_direct_light(
+    light_index: u32,
+    geometry: GeometricContext,
+    material: SurfaceContext,
+    reflected_light: ptr<function, ReflectedLight>,
+    receive_shadows: bool,
+) {
+    let light_type = st_local_lights[light_index].light_type;
+    if (light_type > 2u) {
+        evaluate_direct_light(st_local_lights[light_index], geometry, material, reflected_light, receive_shadows);
+        return;
+    }
+
+    // Field loads avoid copying the full light record, including its shadow
+    // matrix arrays, before knowing whether this light affects the fragment.
+    let light = PunctualLight(
+        st_local_lights[light_index].color,
+        st_local_lights[light_index].intensity,
+        st_local_lights[light_index].position,
+        st_local_lights[light_index].range,
+        st_local_lights[light_index].direction,
+        st_local_lights[light_index].decay,
+        st_local_lights[light_index].inner_cone_cos,
+        st_local_lights[light_index].outer_cone_cos,
+        light_type,
+        st_local_lights[light_index].flags,
+    );
+    let punctual_light = get_punctual_light_info(light, geometry);
+    if (!punctual_light.visible) {
+        return;
+    }
+
+    $$ if HAS_SHADOWS and RECEIVE_SHADOWS
+    if (receive_shadows && (
+        (light_type == 1u && st_local_lights[light_index].point_shadow_index >= 0)
+        || st_local_lights[light_index].shadow_layer_index >= 0
+    )) {
+        evaluate_direct_light(st_local_lights[light_index], geometry, material, reflected_light, receive_shadows);
+        return;
+    }
+    $$ endif
+
+    RE_Direct(punctual_light, geometry, material, reflected_light);
+}
+
 fn evaluate_direct_lights(
     geometry: GeometricContext,
     material: SurfaceContext,
@@ -66,7 +111,7 @@ fn evaluate_direct_lights(
             continue;
         }
 
-        evaluate_direct_light(st_local_lights[light_index], geometry, material, reflected_light, receive_shadows);
+        evaluate_local_direct_light(light_index, geometry, material, reflected_light, receive_shadows);
     }
     $$ else
     for (var i = 0u; i < u_environment.directional_light_count; i ++ ) {
@@ -74,7 +119,7 @@ fn evaluate_direct_lights(
     }
 
     for (var i = 0u; i < u_local_light_buffer_metadata.total_light_count; i ++ ) {
-        evaluate_direct_light(st_local_lights[i], geometry, material, reflected_light, receive_shadows);
+        evaluate_local_direct_light(i, geometry, material, reflected_light, receive_shadows);
     }
     $$ endif
 }

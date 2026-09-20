@@ -65,7 +65,22 @@ fn sample_celestial_light_transmittance(
 }
 $$ endif
 
-fn get_light_info( light: Struct_lights, geometry: GeometricContext ) -> IncidentLight {
+// The attenuation path does not need shadow matrices or area-light data.
+// Keep it separate so dense unshadowed light loops can load only these fields.
+struct PunctualLight {
+    color: vec3<f32>,
+    intensity: f32,
+    position: vec3<f32>,
+    range: f32,
+    direction: vec3<f32>,
+    decay: f32,
+    inner_cone_cos: f32,
+    outer_cone_cos: f32,
+    light_type: u32,
+    flags: u32,
+};
+
+fn get_punctual_light_info( light: PunctualLight, geometry: GeometricContext ) -> IncidentLight {
     let light_type = light.light_type;
     var light_info: IncidentLight;
 
@@ -109,6 +124,21 @@ fn get_light_info( light: Struct_lights, geometry: GeometricContext ) -> Inciden
     $$ endif
 
     return light_info;
+}
+
+fn get_light_info( light: Struct_lights, geometry: GeometricContext ) -> IncidentLight {
+    return get_punctual_light_info(PunctualLight(
+        light.color,
+        light.intensity,
+        light.position,
+        light.range,
+        light.direction,
+        light.decay,
+        light.inner_cone_cos,
+        light.outer_cone_cos,
+        light.light_type,
+        light.flags,
+    ), geometry);
 }
 
 fn evaluate_light_visibility(
