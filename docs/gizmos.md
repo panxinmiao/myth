@@ -30,7 +30,7 @@ never enter temporal history. Native/WASM share geometry and interaction.
 
 ## Minimal drawing
 
-```rust,no_run
+```rust
 use myth::gizmos::HelperBatch;
 use myth::math::{Mat4, Vec3, Vec4};
 

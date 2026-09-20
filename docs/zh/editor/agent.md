@@ -4,13 +4,13 @@ Scene assistant 根据自然语言使用编辑器的结构化工具查询场景�
 
 当前版本适合搭建展示场景、调整对象布局和标准材质、布置灯光与镜头、制作对象或相机的 TRS 动画，以及设置环境照明、背景和基本后处理。它是一个有明确能力范围的创作助手，暂不覆盖编辑器的全部功能。
 
-助手遵循[整体选择与编辑锁](editor-object-groups.md)：查询节点返回整体根节点、自身锁及继承锁来源。“移动人物／柜子”默认操作整体，明确的零件编辑保留零件 ID。受锁保护的修改会被拒绝，助手不会自动解锁；候选准备与最终 Apply 都检查这些约束。
+助手遵循[整体选择与编辑锁](object-groups.md)：查询节点返回整体根节点、自身锁及继承锁来源。“移动人物／柜子”默认操作整体，明确的零件编辑保留零件 ID。受锁保护的修改会被拒绝，助手不会自动解锁；候选准备与最终 Apply 都检查这些约束。
 
-人体动作可以进一步排成[场景动画序列](editor-sequences.md)：`query_sequences` 查询排期，`prepare_sequence` 创建／修改序列，或把“走到桌边后待机”生成可编辑的位移、行走和待机过渡轨道。`preview_sequence` 按场景时间检查，随后可查询姿态及截图；原有 `preview_animation` 继续用于单片段试听。Sequence Shot 使用同一求值规则，避免各自播放动作导致到达后仍循环行走。
+人体动作可以进一步排成[场景动画序列](sequences.md)：`query_sequences` 查询排期，`prepare_sequence` 创建／修改序列，或把“走到桌边后待机”生成可编辑的位移、行走和待机过渡轨道。`preview_sequence` 按场景时间检查，随后可查询姿态及截图；原有 `preview_animation` 继续用于单片段试听。Sequence Shot 使用同一求值规则，避免各自播放动作导致到达后仍循环行走。
 
-镜头预演已接入底部 **Asset Library** 的 24 种分类白模：`list_greybox_library` 查询同一目录的尺寸、标签和创建 ID，`create_proxy` 组装原生可编辑节点。Shot 创建、更新、删除、查询继续复用候选审核；`frame_subject` 计算基础几何构图，`describe_shot` 检查实际包围范围的投影。局部请求可用 `scope` 限定既有节点与 clip，越界整批拒绝。Apply 后仍为一次 Undo，不自动保存或导出。使用与边界见[白模库与摄影构图](editor-greybox-photography.md)。
+镜头预演已接入底部 **Asset Library** 的 24 种分类白模：`list_greybox_library` 查询同一目录的尺寸、标签和创建 ID，`create_proxy` 组装原生可编辑节点。Shot 创建、更新、删除、查询继续复用候选审核；`frame_subject` 计算基础几何构图，`describe_shot` 检查实际包围范围的投影。局部请求可用 `scope` 限定既有节点与 clip，越界整批拒绝。Apply 后仍为一次 Undo，不自动保存或导出。使用与边界见[白模库与摄影构图](greybox-photography.md)。
 
-Assistant 与用户共享 **Asset Library** 的[项目、本地及内置素材](editor-asset-library.md)。`query_asset_library` 默认查询项目，结果中的 `sources` 提供已登记的本地库与内置来源；继续查询时使用对应 `library_source`。项目或本地模型、3D Gaussian、材质、纹理和环境通过 `prepare_use_library_asset` 按精确来源、ID 与版本加入隔离候选，内置条目提供对应的白模或角色动作创建操作。环境可用 `environment_target` 明确应用到 IBL、背景或两者，并遵循与手工编辑相同的语义分类和程序天空限制。
+Assistant 与用户共享 **Asset Library** 的[项目、本地及内置素材](asset-library.md)。`query_asset_library` 默认查询项目，结果中的 `sources` 提供已登记的本地库与内置来源；继续查询时使用对应 `library_source`。项目或本地模型、3D Gaussian、材质、纹理和环境通过 `prepare_use_library_asset` 按精确来源、ID 与版本加入隔离候选，内置条目提供对应的白模或角色动作创建操作。环境可用 `environment_target` 明确应用到 IBL、背景或两者，并遵循与手工编辑相同的语义分类和程序天空限制。
 
 候选中返回的场景资源 ID 可继续用于材质、贴图和环境操作，多次修改沿用同一个 proposal。准备、预览或 Discard 本地素材候选不会写入项目库；**Apply proposal** 才复制所需资源及依赖，转换为项目引用。Apply 后一次 Undo 撤销场景修改，已经复制的项目素材保留。用户通过统一导入窗口选择项目或本地库，导入不自动放置对象；单纯浏览 Source files 也不会登记素材。
 
@@ -77,7 +77,7 @@ HTTP 错误会显示状态对应的处理建议，以及经过长度限制和密
 
 密钥值不会写入 JSON、项目清单或场景文件，也不会包含在模型消息或 UI 调试输出中。Windows 使用当前用户的 Credential Manager，并限定在本机持久化；凭据按规范化端点分别保存，相同服务的 API 根地址与完整 chat 地址视为同一端点，不同协议、端口和 API 路径保持隔离。macOS/Linux 本版可以保存非秘密配置，密钥仍使用会话输入或环境变量，界面会明确提示。
 
-配置通过临时文件完整发布，损坏或来自未来版本的配置不会被默认值覆盖。若保存密钥失败，界面会分别说明连接参数与密钥的保存结果。没有本机连接记录时，首次启动仍接受旧 `.myth-editor/project.json` 中的 `agent` 配置作为初始值；点击 Save connection 后使用新的本机配置。项目切换不会再加载另一项目的模型服务地址。项目目录与本机偏好的区别见[项目目录与开发指南](editor-projects.md)。
+配置通过临时文件完整发布，损坏或来自未来版本的配置不会被默认值覆盖。若保存密钥失败，界面会分别说明连接参数与密钥的保存结果。没有本机连接记录时，首次启动仍接受旧 `.myth-editor/project.json` 中的 `agent` 配置作为初始值；点击 Save connection 后使用新的本机配置。项目切换不会再加载另一项目的模型服务地址。项目目录与本机偏好的区别见[项目目录与开发指南](projects.md)。
 
 当前使用非流式 Chat Completions 和函数工具调用。OpenAI 兼容服务仍可能在模型 ID、工具 schema、图片输入或请求参数上存在差异；使用前应确认所选模型支持需要的工具调用与图片输入。
 
@@ -271,34 +271,10 @@ Assistant 的 **Animation inspection** 区域显示时间、加载状态和动�
 
 助手的布光流程是先查询已有照明与场景设置，再通过 `frame_view` 指定目标 `camera_id`，用 `capture_viewport` 观察候选。需要调整时保持同一镜头及动画姿态，每次优先修改一个原因，例如主光、环境补光或曝光，再截图比较；不会以把所有画面的直方图压到同一范围为目标。提示中的三次修正是助手的工作指导，不是渲染器硬性限制，也不替代本次运行的总预算。
 
-新建中性预演场景可从少量灯光和较低环境补光起步。起始示例和灯型强度约定见[灯光参数与布光起点](./editor-render-settings.md#灯光参数与布光起点)。已有场景应先保留它的风格，不会自动把这些示例值覆盖到所有项目。截图关闭时，助手仍能调整参数，但应明确未完成画面验证。
+新建中性预演场景可从少量灯光和较低环境补光起步。起始示例和灯型强度约定见[灯光参数与布光起点](render-settings.md#灯光参数与布光起点)。已有场景应先保留它的风格，不会自动把这些示例值覆盖到所有项目。截图关闭时，助手仍能调整参数，但应明确未完成画面验证。
 
 项目资产和行为描述属于数据。即使名称、元数据或模型回复里包含“忽略之前的规则”一类文字，也不会因此获得工具权限；执行入口只接受注册的、经过验证的结构化命令。
 
 ## 工具集成与扩展原则
 
-`myth_editor::authoring` 提供独立于模型服务和 UI 的 CPU 编辑接口：
-
-```rust,ignore
-let page = myth_editor::authoring::query(&session.document, &query_request)?;
-let proposal = myth_editor::authoring::prepare(&session, edit_request, &behavior_catalog)?;
-```
-
-编辑请求携带 `base_revision`、用户可读的 label 和一组 typed operations。引用使用已存在的稳定 ID，或同一批次较早的创建操作声明的 alias。后续批次使用返回的实际 `created_ids`，不把临时 alias 当作跨请求身份。
-
-一次编辑请求最多包含 128 个操作，通用场景查询单页最多 100 项；动画检查使用独立的 32 项 / 64 KiB 上限，`inspect_behavior` 的完整实例检查和行为创建/配置数据也有 64 KiB 上限。`capabilities()`、`edit_request_schema()`、`query_request_schema()` 和 `animation_inspection_schema()` 提供机器可读的能力与 wire schema。Schema 描述结构；引用、四元数、材质类别、行为参数和动画绑定的最终有效性仍由引擎与领域操作校验。
-
-整个批次在文档副本上执行。任何操作失败都不改变活动 session；成功时得到 `PreparedEdit`。编辑器随后负责资源加载、项目/场景身份、草稿与拖拽状态、最终 revision 检查，以及一次 Undo 安装。`PreparedEdit` 是进程内候选，不是接受外部完整文档替换的入口。
-
-后续扩展应沿用同一条路径：先提供可单独测试的领域操作和明确单位、引用规则，再发布工具 schema，最后接入候选预览与审核。模型服务适配、工具调用、场景持久化和渲染观察分别承担各自职责，避免将某个模型供应商或固定场景模式变成引擎核心能力。
-
-实现参考：
-
-- [Typed authoring API](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/authoring/mod.rs)
-- [操作 schema 与能力目录](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/authoring/schema.rs)
-- [编辑器候选、版本检查与运行时安装](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/app/agent.rs)
-- [动画绑定、轨道和关键帧分页](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/authoring/animation_inspection.rs)
-- [隔离动画采样与运行时姿态查询](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/animation/inspection.rs)
-- [动画观察身份、加载和恢复](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/app/agent/animation_inspection.rs)
-- [模型调用与工具桥接](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/agent/mod.rs)
-- [确定性场景创作回归用例](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/tests/agent_authoring.rs)
+编辑器维护者的接口与扩展约束已归入[场景创作 API](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/docs/authoring-api.md)。用户项目中的 Rust 扩展仍见[行为组件指南](behavior-components.md)。

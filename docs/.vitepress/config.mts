@@ -26,19 +26,53 @@ function isGalleryLink(url: string) {
   return /(?:^|\/)gallery(?:\/index)?\/?$/.test(path)
 }
 
+function sidebarEditor() {
+  return [
+    {
+      text: '开始使用',
+      items: [
+        { text: '编辑器概览', link: '/zh/editor/' },
+        { text: '快速开始', link: '/zh/editor/quick-start' },
+        { text: '项目目录与多场景', link: '/zh/editor/projects' },
+        { text: '视口、相机与快捷键', link: '/zh/editor/viewport' },
+        { text: '编辑、保存与当前边界', link: '/zh/editor/editing-saving' },
+      ]
+    },
+    {
+      text: '场景创作',
+      items: [
+        { text: '整体选择与编辑锁', link: '/zh/editor/object-groups' },
+        { text: '素材库与项目资源', link: '/zh/editor/asset-library' },
+        { text: '资源诊断、重新导入与恢复', link: '/zh/editor/resources-recovery' },
+        { text: '材质工作台', link: '/zh/editor/materials' },
+        { text: '灯光、环境与渲染设置', link: '/zh/editor/render-settings' },
+        { text: '角色与动作素材库', link: '/zh/editor/character-library' },
+        { text: '动画、录帧与关键帧', link: '/zh/editor/animation' },
+        { text: '场景动画编排', link: '/zh/editor/sequences' },
+        { text: '镜头预演与视频导出', link: '/zh/editor/previs' },
+        { text: '白模库与摄影构图', link: '/zh/editor/greybox-photography' },
+        { text: '场景创作助手', link: '/zh/editor/agent' },
+      ]
+    },
+    {
+      text: '项目扩展与示例',
+      items: [
+        { text: 'Rust 行为与项目运行', link: '/zh/editor/behavior-components' },
+        { text: '演示工程', link: '/zh/editor/showcase-projects' },
+        { text: 'Showcase 制作参考', link: '/zh/editor/showcase-authoring' },
+      ]
+    },
+  ]
+}
+
 function sidebarEn() {
   return [
     {
-      text: 'Editor (中文指南)',
+      text: 'Editor (Chinese guides)',
       collapsed: true,
       items: [
-        { text: '项目管理', link: '/editor-projects' },
-        { text: '整体选择与编辑锁', link: '/editor-object-groups' },
-        { text: '项目素材库', link: '/editor-asset-library' },
-        { text: '材质工作台', link: '/editor-materials' },
-        { text: '角色与动作素材库', link: '/editor-character-library' },
-        { text: '场景动画编排', link: '/editor-sequences' },
-        { text: '场景创作助手', link: '/editor-agent' },
+        { text: 'Overview · 中文', link: '/zh/editor/' },
+        { text: 'Quick start · 中文', link: '/zh/editor/quick-start' },
       ]
     },
     {
@@ -92,13 +126,8 @@ function sidebarZh() {
       text: '编辑器',
       collapsed: true,
       items: [
-        { text: '项目管理', link: '/editor-projects' },
-        { text: '整体选择与编辑锁', link: '/editor-object-groups' },
-        { text: '项目素材库', link: '/editor-asset-library' },
-        { text: '材质工作台', link: '/editor-materials' },
-        { text: '角色与动作素材库', link: '/editor-character-library' },
-        { text: '场景动画编排', link: '/editor-sequences' },
-        { text: '场景创作助手', link: '/editor-agent' },
+        { text: '概览与全部指南', link: '/zh/editor/' },
+        { text: '快速开始', link: '/zh/editor/quick-start' },
       ]
     },
     {
@@ -238,6 +267,7 @@ function getEnThemeConfig() {
       { text: 'Architecture', link: '/architecture/rendering-pipeline', activeMatch: '/architecture/' },
       { text: 'Advanced', link: '/advanced/pbr-materials', activeMatch: '/advanced/' },
       { text: 'Articles', link: '/articles/', activeMatch: '/articles/' },
+      { text: 'Editor (中文)', link: '/zh/editor/' },
       { text: 'Myth Gaussian', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/' },
       { text: 'Gallery', link: '/gallery/', target: '_self' },
       {
@@ -294,6 +324,7 @@ function getZhThemeConfig() {
       { text: '架构', link: '/zh/architecture/rendering-pipeline', activeMatch: '/zh/architecture/' },
       { text: '进阶', link: '/zh/advanced/pbr-materials', activeMatch: '/zh/advanced/' },
       { text: '文章', link: '/zh/articles/', activeMatch: '/zh/articles/' },
+      { text: '编辑器', link: '/zh/editor/', activeMatch: '/zh/editor/' },
       { text: 'Myth Gaussian', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/zh/' },
       { text: 'Gallery', link: '/gallery/', target: '_self' },
       {
@@ -307,6 +338,7 @@ function getZhThemeConfig() {
     ],
     sidebar: {
       '/zh/articles/': sidebarArticlesZh(),
+      '/zh/editor/': sidebarEditor(),
       '/zh/': sidebarZh()
     },
     outline: { label: '本页大纲', level: [2, 3] as [number, number] },

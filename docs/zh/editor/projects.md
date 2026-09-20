@@ -45,7 +45,7 @@ MyProject/
 | `scenes/` | 默认场景目录。清单可登记项目目录内的其他场景路径；每份场景保持独立作者状态。 |
 | `<场景文件名>.assets/` | 场景 Save 生成的原生几何、图片、动画和 Gaussian 等二进制数据。它是场景内容，应随场景保存和迁移，不是可随意删除的构建缓存。 |
 | `assets/` | 共享源模型、纹理、HDR、LUT 等的推荐位置。子目录由用户按内容需要组织；新模板只创建 `assets/` 本身。 |
-| `assets/library/` | [项目素材库](editor-asset-library.md)管理的索引与文件副本。多个场景和 Assistant 共享，随项目迁移；属于项目内容，不是缓存。 |
+| `assets/library/` | [项目素材库](asset-library.md)管理的索引与文件副本。多个场景和 Assistant 共享，随项目迁移；属于项目内容，不是缓存。 |
 | `code/` | 可选 Rust 应用。普通项目首次创建 Behavior 或初始化 Rust 模板时生成；已有代码可通过 Run settings 绑定。 |
 | `.myth-editor/` | 编辑器本地偏好、恢复快照、临时预览和默认构建产物。新项目的 `.gitignore` 排除此目录，也排除 `code/target/`。 |
 | `README.md`、`.gitignore` | 新建项目自带的使用说明与版本管理默认规则。打开旧项目不会补写或覆盖已有文件。 |
@@ -120,7 +120,7 @@ myth_preview = { path = "D:/myth-engine/demo_apps/editor/crates/preview" }
 
 本地库的注册目录、显示名和可用状态属于用户配置，不存入项目。搬迁项目时需带上 `assets/library/` 中已经采用的副本，无需同时搬迁本地库注册配置。旧场景及手工编写的资源仍可能引用项目外路径，应使用 Dependencies 检查；统一素材导入不会自动迁移所有历史引用。
 
-程序化资源、编辑过的密集动画和原生 Gaussian 等按 Scene IO 规则保存为场景 sidecar；资源详情见[Scene IO 指南](zh/guide/scene-io.md)。资产浏览器的 Collection 是逻辑分类，调整集合不会移动磁盘文件。
+程序化资源、编辑过的密集动画和原生 Gaussian 等按 Scene IO 规则保存为场景 sidecar；资源详情见[Scene IO 指南](../guide/scene-io.md)。资产浏览器的 Collection 是逻辑分类，调整集合不会移动磁盘文件。
 
 迁移项目时应携带整个项目目录，保持场景和 sidecar 的相对位置，同时携带或修复仍在目录外的源资源。检查 **Project Tools > Dependencies**，必要时通过 **Replace path...** 修复引用，再确认 Cargo 的 SDK 依赖路径。仅复制项目目录不能保证一个原本依赖外部文件的工程可独立运行，也不会生成独立发布包或可执行程序。
 
@@ -158,4 +158,4 @@ cargo run -j 1 -p myth_editor --example showcase_projects
 
 新生成项目均使用 `project.myth-project.json`。示例遇到已有可识别项目时打开验证，不覆盖修改；可以通过命令后附加 `-- "D:/MyProjects/Example"` 更换输出位置，其中 `showcase_projects` 将该位置作为六个项目的父目录。
 
-编辑器内 **File > Create demo project** 使用同样标准目录，自动提供场景与 `code/` 宿主。演示资源仍来自仓库中的 GLB/HDR 等源文件，项目生成不自动把它们归档至 `assets/`。效果与参数见[Showcase 对照](editor-showcase-projects.md)和[制作参考](editor-showcase-authoring.md)。
+编辑器内 **File > Create demo project** 使用同样标准目录，自动提供场景与 `code/` 宿主。演示资源仍来自仓库中的 GLB/HDR 等源文件，项目生成不自动把它们归档至 `assets/`。效果与参数见[Showcase 对照](showcase-projects.md)和[制作参考](showcase-authoring.md)。

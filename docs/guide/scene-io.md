@@ -188,7 +188,7 @@ Built-in Unlit, Phong and Physical material values are stored directly. SSS prof
 
 Custom Rust materials and SceneLogic require application codecs. Scenes record their type, version, parameters, optional state and logical references. The loading application still needs the corresponding implementation; files do not contain automatically executable Rust code or arbitrary closures.
 
-```rust,ignore
+```rust
 let registries = SceneRegistries { materials, behaviors };
 let mut loaded = document.instantiate_with_registries(".", &registries).await?;
 loaded.save_to_file("scene.myth-scene.json")?;
@@ -207,7 +207,7 @@ The sample format stores raw little-endian f32, without quantization or curve si
 
 `SceneDocument` still contains complete editable arrays. `to_json()` and `from_json()` are pure inline conversions with no file access; a disk description containing sample references instead uses `SceneFileDocument`:
 
-```rust,ignore
+```rust
 let description = SceneFileDocument::read_from_file("scene.myth-scene.json")?;
 let animation_files = description.animation_sources(); // clip ID -> URI/hash/length
 let document = description.hydrate(std::path::Path::new("."))?;
@@ -217,7 +217,7 @@ let document = description.hydrate(std::path::Path::new("."))?;
 
 Both document and loaded-scene saves default to native samples. To request an inline file explicitly:
 
-```rust,ignore
+```rust
 loaded.save_to_file_with_options("inline.myth-scene.json", &SceneSaveOptions {
     animation_storage: AnimationStorage::Inline,
 })?;
@@ -298,4 +298,4 @@ Scene format v8 adds `animation.sequences` and `animation.active_sequence`. Each
 
 Crossfades require two overlapping consecutive sections on the same track, with matching target properties and fade durations equal to the overlap. Tracks cannot compete for the same node property. Final sections cannot fade out without a following crossfade. A positive source range is required; zero-duration pose clips cannot be scheduled in this version. Sequences are limited to 24 hours, 256 tracks, 4,096 sections and one million section-to-source-track bindings; a scene can contain up to 128 sequences.
 
-The file stores the authored active sequence, not its current cursor or paused state. Versions v1–v7 load with no sequences; readers reject sequence content mislabeled as an older scene version. See [Animation sequences in the editor](../editor-sequences.md) for authoring and Agent workflows.
+The file stores the authored active sequence, not its current cursor or paused state. Versions v1–v7 load with no sequences; readers reject sequence content mislabeled as an older scene version. See [Animation sequences in the editor](../zh/editor/sequences.md) for authoring and Agent workflows.

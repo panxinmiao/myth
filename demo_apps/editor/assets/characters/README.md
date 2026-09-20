@@ -55,5 +55,5 @@ payload to the engine repository. The loader verifies byte lengths and SHA-256
 before use, so replacing the files with another export requires a separately
 audited catalog/profile update.
 
-See the [character library user guide](../../../../docs/editor-character-library.md)
+See the [character library user guide](../../../../docs/zh/editor/character-library.md)
 for browsing, preview, scene creation, root-motion semantics and Assistant use.

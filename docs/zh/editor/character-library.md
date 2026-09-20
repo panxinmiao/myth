@@ -69,7 +69,7 @@ Windows / Linux / macOS 的独立可执行文件：将这个 `assets` 目录放�
 
 角色节点、蒙皮、所选动作、播放参数和实例身份随场景保存。动作使用现有 Scene IO 的原生动画存储；不会把整套动作目录展开复制进每个角色。重新打开场景后，可以继续对库创建的角色应用其他动作。
 
-模型几何仍有来源资源依赖。保存场景不会自动把购买的整个内容包打包进项目，也不会赋予第三方素材新的分发许可。迁移前通过 **Project Tools > Dependencies** 检查实际依赖，保留来源文件及有效路径；仅复制场景文件不等于复制所有资源。进一步说明见[场景保存与资源管理](zh/guide/scene-io.md)和[项目目录指南](editor-projects.md)。
+模型几何仍有来源资源依赖。保存场景不会自动把购买的整个内容包打包进项目，也不会赋予第三方素材新的分发许可。迁移前通过 **Project Tools > Dependencies** 检查实际依赖，保留来源文件及有效路径；仅复制场景文件不等于复制所有资源。进一步说明见[场景保存与资源管理](../guide/scene-io.md)和[项目目录指南](projects.md)。
 
 ## 让 Assistant 使用角色与动作
 
@@ -83,10 +83,10 @@ Windows / Linux / macOS 的独立可执行文件：将这个 `assets` 目录放�
 
 Assistant 先通过 `query_character_library` 查询角色、动作类别、标签、时长和运动模式，使用返回的精确 ID。随后通过 `prepare_character` 的 `add` 或 `apply_motion` 在隔离候选中创建角色或绑定动作；已有候选可以继续加入站位、相机和动画修改。`query_scene`、`inspect_animation` 与 `preview_animation` 用于检查实例、轨道和动作效果。
 
-需要“走到桌前后停止并待机”等完整表演时，使用[场景动画编排](editor-sequences.md)。Assistant 的 `prepare_sequence` 可以生成带减速和 Walk→Idle 过渡的可编辑序列；通过 `preview_sequence` 检查场景时间，并让 Shot 引用该序列。
+需要“走到桌前后停止并待机”等完整表演时，使用[场景动画编排](sequences.md)。Assistant 的 `prepare_sequence` 可以生成带减速和 Walk→Idle 过渡的可编辑序列；通过 `preview_sequence` 检查场景时间，并让 Shot 引用该序列。
 
-在单片段试听中，仍可同时选择同一个 player 下的骨骼动作和外层路线。一次最多选择 16 个 action；所选动作不能重复，也不能同时驱动同一节点的同一动画属性。这种试听不执行序列排期。Shot 的帧率、时间范围和输出设置见[场景预演指南](editor-previs.md)。
+在单片段试听中，仍可同时选择同一个 player 下的骨骼动作和外层路线。一次最多选择 16 个 action；所选动作不能重复，也不能同时驱动同一节点的同一动画属性。这种试听不执行序列排期。Shot 的帧率、时间范围和输出设置见[场景预演指南](previs.md)。
 
-候选准备好后，由用户在 Assistant 面板审核并 **Apply proposal**；同一候选中的修改一起应用，一次 Undo 可撤销。Discard 不改变作者场景。查询和准备工具只使用登记的角色、动作 ID，不接受模型自行填写文件路径或从网络下载购买内容。完整候选工作流见[场景创作助手指南](editor-agent.md)。
+候选准备好后，由用户在 Assistant 面板审核并 **Apply proposal**；同一候选中的修改一起应用，一次 Undo 可撤销。Discard 不改变作者场景。查询和准备工具只使用登记的角色、动作 ID，不接受模型自行填写文件路径或从网络下载购买内容。完整候选工作流见[场景创作助手指南](agent.md)。
 
-要管理自己的其他模型、Gaussian、材质或贴图，请使用[项目素材库](editor-asset-library.md)。普通模型导入仍保留其自带动画能力，和本库的已知骨架动作绑定是不同入口。
+要管理自己的其他模型、Gaussian、材质或贴图，请使用[项目素材库](asset-library.md)。普通模型导入仍保留其自带动画能力，和本库的已知骨架动作绑定是不同入口。

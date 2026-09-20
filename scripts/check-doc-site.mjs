@@ -27,6 +27,7 @@ const contentSections = [
   'advanced',
   'architecture',
   'articles',
+  'editor',
   'guide',
   'reference',
   'releases',

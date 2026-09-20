@@ -25,7 +25,7 @@
 
 每个演示项目均自动生成 `code/Cargo.toml`、`code/src/main.rs` 和 `code/src/behaviors.rs`。宿主显式注册 Showcase 行为与自定义材质；保留 `behaviors::run` 提供的渲染扩展，Lumen Tides 的 GPU 光源才能参与渲染。编辑器生成的新行为模块与原注册文件分开存放。
 
-以后通过 **Open project folder...** 打开整个项目目录；**Save project** 更新当前目录内的清单。新建准备失败时保留当前作者会话，目标目录可重试。现有项目只打开，不覆盖重建。标准结构、旧清单兼容及搬迁规则见[项目目录指南](editor-projects.md)。
+以后通过 **Open project folder...** 打开整个项目目录；**Save project** 更新当前目录内的清单。新建准备失败时保留当前作者会话，目标目录可重试。现有项目只打开，不覆盖重建。标准结构、旧清单兼容及搬迁规则见[项目目录指南](projects.md)。
 
 ## 重点对照
 
@@ -57,4 +57,4 @@ cargo run -p myth_editor --release --example showcase_projects
 
 桌面演示工程使用桌面质量配置；浏览器版的触摸交互、页面按钮、设备自动降级和媒体偏好不作为场景内容复制。演示源码通过 SDK 路径依赖构建，复制到另一台机器后需要配置可用的 Myth SDK 与 Rust 工具链。
 
-各示例的源资源、参数与通用制作边界见 [Showcase 制作能力与参数参考](editor-showcase-authoring.md)。
+各示例的源资源、参数与通用制作边界见 [Showcase 制作能力与参数参考](showcase-authoring.md)。

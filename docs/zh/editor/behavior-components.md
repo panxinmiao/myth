@@ -30,7 +30,7 @@ $env:CARGO_INCREMENTAL = '0'
 cargo run -j 1 -p myth_editor --example behavior_project
 ```
 
-默认输出项目目录 `target/behavior-project/`，内部清单为 `project.myth-project.json`；参数 `-- "D:/MyBehaviorProject"` 可指定目录。在 **Open project folder...** 中选择这个目录，再按上述 Build / Play 流程验证。已有项目只会打开，不会被模板覆盖；旧清单文件仍可兼容读取。目录职责、资源移动和版本控制约定见[项目目录指南](editor-projects.md)。
+默认输出项目目录 `target/behavior-project/`，内部清单为 `project.myth-project.json`；参数 `-- "D:/MyBehaviorProject"` 可指定目录。在 **Open project folder...** 中选择这个目录，再按上述 Build / Play 流程验证。已有项目只会打开，不会被模板覆盖；旧清单文件仍可兼容读取。目录职责、资源移动和版本控制约定见[项目目录指南](projects.md)。
 
 ### 绑定已有 Rust 工程
 
@@ -115,7 +115,7 @@ Follow Camera 的 owner 必须具有 Camera 组件，target 必须是另一个�
 
 配置更新完整替换 owner、参数、引用、启用状态和执行阶段，保留实例 ID、类型、版本与原始初始 state。复制保留数据并生成新 ID，默认禁用；删除只删除实例。排序与面板一致，执行阶段仍优先。缺失实现可读取、复制为禁用状态、排序或删除，但不能通过助手修改其配置。对象锁、引用和共享资产的保护同样适用，整批应用产生一条 Undo。
 
-这条路径不会修改源码，也不会捕捉或改写运行时 state。候选画面和动画采样不会执行项目 Rust，必须应用后通过 **Play project** 验证；内置行为可以用 **Viewport preview** 检查。工具操作与边界详见 [Scene assistant](./editor-agent.md#检查与修改行为实例)。
+这条路径不会修改源码，也不会捕捉或改写运行时 state。候选画面和动画采样不会执行项目 Rust，必须应用后通过 **Play project** 验证；内置行为可以用 **Viewport preview** 检查。工具操作与边界详见 [Scene assistant](agent.md#检查与修改行为实例)。
 
 ## 场景里的实例数据
 
@@ -197,17 +197,10 @@ registries.behaviors.set_source(
 
 返回错误或可展开的 panic 会停用该实例并记录 id、类型、回调阶段和消息，其他实例继续。错误前的修改和排队请求不回滚。原生 abort、死循环或资源耗尽无法靠 callback 错误边界恢复；项目宿主与编辑器分进程，Stop 会先请求退出，超时终止宿主。运行日志在 Run settings 中查看。
 
+
 ## 验收清单与边界
 
-- 为两个对象分别添加同类型实例，改变其中一个参数；保存重开后 id 与参数应独立。
-- 禁用一个实例再 Play，确认它不执行且仍可保存；重新启用后运行。
-- 为目标制作平移动画、启用动作启动项，给相机添加 Follow Camera，确认 AfterAnimation 读取本帧姿态。
-- 加入项目类型但不构建：场景仍能打开和保存，Viewport preview 提示跳过；Build 后 Play project 完整运行。
-- 修改场景但不保存后 Play project，确认预览使用最新已 Apply 值；Stop 后未保存标记与作者状态仍在。
-- 改坏 Rust 代码后 Build，确认错误出现在日志，作者场景不被替换；修复后重新 Build / Play。
-- 正常暂停、单步、继续和停止；修改源码再次构建，无需重启编辑器。
-
-当前未提供运行中热重载、宿主画面嵌入编辑器、项目全局脚本、跨场景切换、脚本语言 VM、SaveGame 或执行时间预算。
+编辑器维护者的回归步骤见[行为组件验收](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/docs/testing.md#行为组件验收)。当前未提供运行中热重载、宿主画面嵌入编辑器、项目全局脚本、跨场景切换、脚本语言 VM、SaveGame 或执行时间预算。
 
 ## 带 GPU 扩展的项目
 

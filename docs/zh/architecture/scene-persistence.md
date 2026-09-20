@@ -162,7 +162,7 @@ GPU 分配、世界矩阵等派生数据、预处理环境贴图、脏标记和�
 
 `SceneRegistries` 包含 `materials` 与 `behaviors` 两个注册表。应用注册自定义材质编解码器和行为编解码器后，使用：
 
-```rust,ignore
+```rust
 let registries = SceneRegistries { materials, behaviors };
 let mut loaded = document.instantiate_with_registries(".", &registries).await?;
 loaded.save_to_file("scene.myth-scene.json")?;

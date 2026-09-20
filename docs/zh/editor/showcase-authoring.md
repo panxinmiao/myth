@@ -26,7 +26,7 @@
 
 文中的内部 Play 对应工具栏 **Viewport preview**，独立预览对应 **Play project**。先完成一个基础场景，再用 **Project → Scenes → Duplicate active...** 创建光照变体；工程内 Save As 更新当前场景条目的路径，不会同时保留两个场景条目。
 
-项目使用根目录中的固定 `project.myth-project.json`，Save project 自动管理该文件；场景默认位于 `scenes/`，原生资源保存在各场景旁的 `.assets/`。统一导入会复制素材及受支持的依赖；使用本地库素材时也会把所选版本复制入项目。普通项目首次创建 Rust Behavior 或初始化 Run settings 模板时生成 `code/`。目录及代码开发说明见[项目目录指南](editor-projects.md)。
+项目使用根目录中的固定 `project.myth-project.json`，Save project 自动管理该文件；场景默认位于 `scenes/`，原生资源保存在各场景旁的 `.assets/`。统一导入会复制素材及受支持的依赖；使用本地库素材时也会把所选版本复制入项目。普通项目首次创建 Rust Behavior 或初始化 Run settings 模板时生成 `code/`。目录及代码开发说明见[项目目录指南](projects.md)。
 
 SceneLogic 默认新建目录仅包含标准通用类型。已有演示和旧 GPU 组件通过兼容层及通用 schema 表单继续查看、编辑、保存；要在普通项目中创建相应类型，应在项目代码中注册它，再 **Build / refresh behaviors** 导入类型目录。需要渲染扩展的组件还须接入宿主适配器，类型目录本身不包含可执行代码。演示项目模板显式接入这些依赖，编辑器不会重写已有用户项目。
 
@@ -234,7 +234,7 @@ Key 的完整位置公式是 `(sin(-0.55) × 7.5, 8, cos(-0.55) × 7.5)`。环�
 
 保存后，Native Gaussian 进入场景旁的 `<场景文件名>.assets` 目录。`.myth-gaussian` 同样保留不可变数据快照；`.surfels` 先无损转换为该格式。已保存的原生场景不依赖临时转换文件，库源副本继续保留。**Current scene resources** 的悬停信息区分 Current source 和 Imported from。PLY、MGS 使用项目库中的来源；旧场景仍可能直接引用外部文件，应检查依赖并保持相关资源可用。
 
-参考：[Grove rig](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/scenes/memory_grove/rig.rs)、[Grove behavior](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/src/editor_support/grove.rs)、[Scene IO 用户文档](zh/guide/scene-io.md)。
+参考：[Grove rig](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/scenes/memory_grove/rig.rs)、[Grove behavior](https://github.com/panxinmiao/myth/blob/main/demo_apps/showcase/src/editor_support/grove.rs)、[Scene IO 用户文档](../guide/scene-io.md)。
 
 ## 7. Lumen Tides：代码 GPU 光场与场景布置
 

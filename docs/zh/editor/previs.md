@@ -51,7 +51,7 @@ frame = start_frame + index,  0 <= index < frame_count
 
 每个请求建立独立 headless `Engine`，在隔离场景中解析 Shot 的相机和动画引用。采样时间由帧号计算，不以实时播放增量、UI 帧率或编码耗时推进。
 
-选中 **Sequence** 时，按 `frame / fps` 对场景序列求值，遵循各片段的排期、裁剪、速度、循环和交叉过渡。这与场景播放对序列控制属性的规则一致。超出总时长的取帧保持序列末态；即使序列配置循环，显式取帧仍定位到末端，循环只用于实时推进。编排说明见[场景动画编排](editor-sequences.md)。
+选中 **Sequence** 时，按 `frame / fps` 对场景序列求值，遵循各片段的排期、裁剪、速度、循环和交叉过渡。这与场景播放对序列控制属性的规则一致。超出总时长的取帧保持序列末态；即使序列配置循环，显式取帧仍定位到末端，循环只用于实时推进。编排说明见[场景动画编排](sequences.md)。
 
 未选 Sequence 时，继续使用动画检查器的片段试听规则：每个已选 action 在 `min(frame / fps, clip_duration)` 求值，越过片段末端保持末帧；采样临时使用完整权重和正常速度，不继承作者播放会话的 enabled、paused、start_time、time_scale、weight 或循环状态。未列入 Shot 的 action 不混入输出；Sequence 和 actions 都为空时保留作者姿态。原有 action 文档参数保持不变。
 
@@ -87,7 +87,7 @@ frame = start_frame + index,  0 <= index < frame_count
 
 底部 **Asset Library** 提供 24 种人物、建筑、家具和道具白模。选择卡片在 **Asset Inspector** 中查看预览，再使用 **Add to scene** 或拖入场景视口创建实例。项目导入的模型、Gaussian 和材质位于 **Project Resources → Assets**。GUI 与 Assistant 使用同一份白模目录；基础几何可以通过 `frame_subject` 构图，用 `describe_shot` 检查投影。局部编辑可用 `scope` 限定允许改变的节点和动画。
 
-使用方法和支持范围见[白模库与摄影构图](editor-greybox-photography.md)。Assistant 可以准备白模、相机、动画和 Shot 候选；离屏预览与视频导出仍由 GUI 发起。
+使用方法和支持范围见[白模库与摄影构图](greybox-photography.md)。Assistant 可以准备白模、相机、动画和 Shot 候选；离屏预览与视频导出仍由 GUI 发起。
 
 ## 编辑时取景与相机监视器
 
@@ -105,7 +105,7 @@ frame = start_frame + index,  0 <= index < frame_count
 
 ## 相关文档
 
-- [场景助手](editor-agent.md)
-- [项目目录](editor-projects.md)
-- [场景持久化](zh/architecture/scene-persistence.md)
+- [场景助手](agent.md)
+- [项目目录](projects.md)
+- [场景持久化](../architecture/scene-persistence.md)
 - [白模来源与许可](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/third_party/blockout/README.md)

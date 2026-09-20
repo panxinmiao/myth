@@ -198,7 +198,7 @@ fn resolve_content(content: &ContentFile, roots: &[PathBuf]) -> Result<(PathBuf,
                 Searched directories:\n{searched}\n\
                 Copy the original GLBs into one of these directories, or set \
                 MYTH_EDITOR_CHARACTER_LIBRARY to their folder before launching. \
-                Then click Retry preview. See docs/editor-character-library.md."
+                Then click Retry preview. See docs/zh/editor/character-library.md."
             ))
         })?;
     let mut source = std::fs::File::open(&path)?;

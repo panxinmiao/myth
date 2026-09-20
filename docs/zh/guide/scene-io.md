@@ -172,7 +172,7 @@ GPU 内容由应用代码创建。以 [`myth_editor_gpu_lights`](https://github.
 
 自定义 Rust 材质和 SceneLogic 需要应用提供 codec。场景记录类型、版本、参数、可选状态和逻辑引用；执行它的应用仍需要注册对应实现。文件不会包含可自动执行的 Rust 代码或任意闭包。
 
-```rust,ignore
+```rust
 let registries = SceneRegistries { materials, behaviors };
 let mut loaded = document.instantiate_with_registries(".", &registries).await?;
 loaded.save_to_file("scene.myth-scene.json")?;
@@ -198,7 +198,7 @@ let reopened = SceneDocument::load_from_file_with_registries(
 
 需要编辑尚未安装实现的场景时，使用 `document.instantiate_for_editing(base, &registries)`。未知类型或版本的原始行为文档按 ID 保留，缺失诊断位于 `LoadedScene::behavior_diagnostics`，这些组件不会执行；后续快照和保存不会丢弃它们。`instantiate_with_registries`、严格文件加载和项目宿主仍要求实际注册的 codec，缺失实现时拒绝启动。仅导入类型目录只能生成编辑表单，不能代替可执行实现；自定义材质的加载仍按原有严格规则处理。
 
-读取 v2–v5 旧行为时，加载器按原数组位置生成确定性的 `legacy/behavior/{index}`，默认所有者为 Scene、启用为 true、执行阶段为 BeforeAnimation；v1 原本没有行为。保存为当前版本后显式记录这些 ID，重排实例不改变身份。v6 升级到当前版本时保留已有 ID、所有者、启用状态和执行阶段，不重新生成旧版身份。场景格式升级不会自动升级自定义 codec 的数据版本；codec 迁移需应用显式提供。编辑器操作、Rust 项目宿主、生命周期及完整数据契约参见[行为组件与项目 Rust 逻辑](../../behavior-components.md)。
+读取 v2–v5 旧行为时，加载器按原数组位置生成确定性的 `legacy/behavior/{index}`，默认所有者为 Scene、启用为 true、执行阶段为 BeforeAnimation；v1 原本没有行为。保存为当前版本后显式记录这些 ID，重排实例不改变身份。v6 升级到当前版本时保留已有 ID、所有者、启用状态和执行阶段，不重新生成旧版身份。场景格式升级不会自动升级自定义 codec 的数据版本；codec 迁移需应用显式提供。编辑器操作、Rust 项目宿主、生命周期及完整数据契约参见[行为组件与项目 Rust 逻辑](../editor/behavior-components.md)。
 
 ## 动画文件与大型场景
 
@@ -208,7 +208,7 @@ let reopened = SceneDocument::load_from_file_with_registries(
 
 `SceneDocument` 在内存中仍包含全部可编辑数组。`to_json()` / `from_json()` 只进行内联文档转换，不执行文件 I/O；包含样本引用的磁盘描述应使用 `SceneFileDocument`：
 
-```rust,ignore
+```rust
 let description = SceneFileDocument::read_from_file("scene.myth-scene.json")?;
 let animation_files = description.animation_sources(); // 片段 ID -> URI/哈希/长度
 let document = description.hydrate(std::path::Path::new("."))?;
@@ -218,7 +218,7 @@ let document = description.hydrate(std::path::Path::new("."))?;
 
 文档和运行时场景的标准保存均默认外置动画。如需显式内联文件：
 
-```rust,ignore
+```rust
 loaded.save_to_file_with_options("inline.myth-scene.json", &SceneSaveOptions {
     animation_storage: AnimationStorage::Inline,
 })?;
@@ -299,4 +299,4 @@ GPU 历史、事件队列、流式页面驻留、渲染器设备配置、GUI 布
 
 交叉淡化仅允许同一轨道相邻两片段重叠，目标属性集合须相同，两侧淡化时长须等于重叠时长。不同轨道不能竞争同一节点属性；末片段不能在没有后续交叉淡化时单独淡出。源片段裁剪区间必须为正，首版不能编排零时长姿态片段。每个序列最多 24 小时、256 轨道、4,096 片段及一百万个片段到源轨道绑定；每个场景最多 128 个序列。
 
-文件保存作者指定的活动序列，不保存当前游标或暂停状态。v1–v7 文件加载后没有序列；读取器拒绝将序列内容标记为旧场景版本。编辑器与 Agent 的使用流程参见[动画序列](../../editor-sequences.md)。
+文件保存作者指定的活动序列，不保存当前游标或暂停状态。v1–v7 文件加载后没有序列；读取器拒绝将序列内容标记为旧场景版本。编辑器与 Agent 的使用流程参见[动画序列](../editor/sequences.md)。
