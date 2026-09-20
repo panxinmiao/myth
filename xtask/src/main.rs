@@ -1309,7 +1309,12 @@ mod tests {
             let apps = collect_demo_apps(&root, &metadata, &config, &repo_url).unwrap();
             assert!(apps.iter().any(|app| app.id == "showcase"));
             assert!(apps.iter().any(|app| app.id == "gltf_viewer"));
-            assert!(apps.iter().all(|app| app.package_name != "myth_editor"));
+            assert!(apps.iter().all(|app| {
+                !matches!(
+                    app.package_name.as_str(),
+                    "myth_editor" | "myth_preview" | "myth_editor_gpu_lights"
+                )
+            }));
         }
 
         // Invalid gallery metadata must still report the offending package.
