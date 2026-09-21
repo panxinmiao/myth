@@ -24,11 +24,13 @@ distribution. Use release builds for comparisons.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--resolution` | `1080p` | `1080p`, `4k`, or `WIDTHxHEIGHT` for a smoke run |
-| `--path` | `both` | `static`, `yaw`, or both in separate engine instances |
+| `--path` | `both` | `static`, `yaw`, both in separate engine instances, or Cornell-only `moving-light` |
 | `--frames` | `180` | Number of measured frames |
 | `--warmup` | `120` | Path warmup after deterministic asset preparation |
 | `--tag` | `baseline` | Output prefix; letters, digits, underscores and hyphens |
 | `--output` | `target/screen-space-bench` | Artifact directory |
+| `--ssgi-luma-phi` | unchanged | Cornell-only diagnostic override, applied after the Ultra preset |
+| `--capture-series` | `0` | Save this many consecutive diagnostic PNGs after the timed run (maximum 512) |
 
 The renderer must support both timestamp queries and encoder timestamps.
 Unsupported hardware exits with an explicit error and produces no GPU result;
@@ -38,8 +40,11 @@ is a **build-time** environment variable, as in the interactive examples.
 ## Scene and timing contract
 
 - The examples' interactive update callbacks are not called. Moving lights and
-  props remain at their authored constructor transforms. This isolates camera
-  motion without changing the example's scene or materials.
+  props remain at their authored constructor transforms for `static` and `yaw`.
+  This isolates camera motion without changing the example's scene or materials.
+  Cornell's optional `moving-light` path instead uses the same light-position
+  function as its interactive update, with fixed `1/60` time steps and a frozen
+  camera. The animation starts at time `1/60` on the first path-warmup frame.
 - The static path keeps the authored camera pose. Yaw rotates the camera around
   its fixed position by `6° * sin(2π * step / 180)`, relative to its authored
   rotation. Engine time advances by exactly `1/60` second per frame.
@@ -87,6 +92,35 @@ Each case emits:
 The run requires all requested GPU samples and zero timestamp drops/map errors.
 These checks, actual submitted frames and readable images validate the harness;
 no source-text or implementation-mirroring tests are used.
+
+## SSGI image diagnostics
+
+The optional series is captured **after** all timed frames and their drain
+frame, with timestamp sampling disabled. Its readback/PNG costs are not part of
+the reported distributions. A sibling `.series/` directory contains the PNGs
+and `frames.csv` mapping each image to renderer frame, path step and animation
+time. The default benchmark does not perform these extra renders or readbacks.
+For a quick 64-frame image diagnostic at the same sampling phases:
+
+```powershell
+cargo run --release --example ssgi_cornell --features rdg_bench_support -- --headless-bench --resolution 1080p --path static --frames 1 --warmup 120 --capture-series 64 --ssgi-luma-phi 4 --tag diagnostic
+python examples/common/analyze_ssgi_series.py target/screen-space-bench/diagnostic-ssgi_cornell-1920x1080-static.series
+```
+
+The analysis script requires NumPy and Pillow. It reports fixed Cornell shadow
+interior regions and a lit-wall control: mean display luminance, 11×11 spatial
+high-pass RMS, per-pixel temporal standard deviation, and frame-difference RMS.
+Results use displayed RGB byte values, not HDR radiance; spatial residuals also
+include real shading detail and are not a ground-truth error measure. Record
+mean brightness alongside noise to avoid calling a darker result a denoising
+improvement. Only a frozen camera **and** light make the temporal statistic a
+direct stability comparison. Fixed screen-space regions can cross silhouettes
+during yaw or moving-light runs: those reports mix real scene changes with
+noise and must not be described as pure temporal-noise measurements. Use those
+PNG sequences to inspect motion, or reproject and mask geometry before making
+stronger motion-quality claims. One timed frame in this diagnostic command is
+also insufficient for a performance conclusion; use the normal cost protocol
+for performance measurements.
 
 ## Reference run: `6b3fd418`
 

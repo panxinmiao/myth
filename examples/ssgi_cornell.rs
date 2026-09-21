@@ -16,6 +16,14 @@ const ASSET_PATH: &str = match option_env!("MYTH_ASSET_PATH") {
     None => "examples/assets/",
 };
 
+fn light_position(time: f32) -> Vec3 {
+    Vec3::new(
+        time.cos() * 0.55,
+        5.1 + (time * 1.6).sin() * 0.16,
+        time.sin() * 0.75,
+    )
+}
+
 fn next_quality(current: SsgiQuality) -> SsgiQuality {
     let presets = SsgiQuality::all();
     let index = presets
@@ -215,11 +223,7 @@ impl AppHandler for SsgiCornellDemo {
             camera.debug_view.mode = next_debug_mode(camera.debug_view.mode);
         }
 
-        let light_pos = Vec3::new(
-            self.time.cos() * 0.55,
-            5.1 + (self.time * 1.6).sin() * 0.16,
-            self.time.sin() * 0.75,
-        );
+        let light_pos = light_position(self.time);
         scene
             .edit_node(self.light_node)
             .set_position(light_pos.x, light_pos.y, light_pos.z);
@@ -270,8 +274,20 @@ mod screen_space_bench;
 fn main() -> myth::Result<()> {
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     if screen_space_bench::requested() {
-        return screen_space_bench::run("ssgi_cornell", SsgiCornellDemo::create)
-            .map_err(|error| myth::Error::General(format!("{error:#}")));
+        return screen_space_bench::run_with_scene_update(
+            "ssgi_cornell",
+            SsgiCornellDemo::create,
+            |engine, demo, time| {
+                let light_pos = light_position(time);
+                engine
+                    .scene_manager
+                    .active_scene_mut()
+                    .unwrap()
+                    .edit_node(demo.light_node)
+                    .set_position(light_pos.x, light_pos.y, light_pos.z);
+            },
+        )
+        .map_err(|error| myth::Error::General(format!("{error:#}")));
     }
     App::new()
         .with_settings(RendererSettings {

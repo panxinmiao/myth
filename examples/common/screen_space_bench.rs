@@ -35,6 +35,8 @@ struct Options {
     paths: Vec<&'static str>,
     tag: String,
     output: PathBuf,
+    ssgi_luma_phi: Option<f32>,
+    capture_series: usize,
 }
 
 impl Options {
@@ -47,6 +49,8 @@ impl Options {
             paths: vec!["static", "yaw"],
             tag: "baseline".into(),
             output: PathBuf::from("target/screen-space-bench"),
+            ssgi_luma_phi: None,
+            capture_series: 0,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -77,17 +81,30 @@ impl Options {
                 "--warmup" => options.warmup = value.parse()?,
                 "--tag" => options.tag = value,
                 "--output" => options.output = value.into(),
+                "--ssgi-luma-phi" => options.ssgi_luma_phi = Some(value.parse()?),
+                "--capture-series" => options.capture_series = value.parse()?,
                 "--path" => {
                     options.paths = match value.as_str() {
                         "static" => vec!["static"],
                         "yaw" => vec!["yaw"],
+                        "moving-light" => vec!["moving-light"],
                         "both" => vec!["static", "yaw"],
-                        _ => bail!("expected --path static, yaw or both"),
+                        _ => bail!("expected --path static, yaw, moving-light or both"),
                     }
                 }
                 _ => bail!("unknown benchmark option {arg}"),
             }
         }
+        ensure!(
+            options
+                .ssgi_luma_phi
+                .is_none_or(|v| v.is_finite() && v > 0.0),
+            "SSGI luma phi must be finite and positive"
+        );
+        ensure!(
+            options.capture_series <= 512,
+            "diagnostic series is limited to 512 frames"
+        );
         ensure!(
             options.frames > 0 && options.warmup > 0,
             "frame counts must be nonzero"
@@ -261,6 +278,7 @@ fn distribution(values: impl IntoIterator<Item = f64>) -> Value {
 fn run_case<T>(
     example: &str,
     create_scene: &impl Fn(&mut Engine) -> T,
+    update_scene: &impl Fn(&mut Engine, &mut T, f32),
     options: &Options,
     path: &str,
 ) -> Result<()> {
@@ -286,7 +304,7 @@ fn run_case<T>(
         "BENCH {example} {}x{} {path}, adapter={adapter_json}",
         options.width, options.height
     );
-    let _demo = create_scene(&mut engine);
+    let mut demo = create_scene(&mut engine);
     let scene = engine
         .scene_manager
         .active_scene()
@@ -299,7 +317,6 @@ fn run_case<T>(
         matches!(camera.aa_mode, AntiAliasingMode::TAA_FXAA(..)),
         "example must use TAA + FXAA"
     );
-    let settings = json!({"aa": format!("{:?}", camera.aa_mode), "ssr": format!("{:?}", scene.ssr), "ssgi": format!("{:?}", scene.ssgi)});
     match example {
         // The showroom starts from Ultra, then customizes thickness to 0.01;
         // the setter correctly changes its UI quality label to Custom.
@@ -323,10 +340,31 @@ fn run_case<T>(
         ),
         _ => unreachable!(),
     }
+    ensure!(
+        example == "ssgi_cornell" || (options.ssgi_luma_phi.is_none() && path != "moving-light"),
+        "SSGI/light diagnostics require the Cornell example"
+    );
+    if let Some(phi) = options.ssgi_luma_phi {
+        engine
+            .scene_manager
+            .active_scene_mut()
+            .unwrap()
+            .ssgi
+            .set_luma_phi(phi);
+    }
+    let scene = engine.scene_manager.active_scene().unwrap();
+    let (_, camera) = scene.main_camera_bundle().unwrap();
+    let settings = json!({"aa": format!("{:?}", camera.aa_mode), "ssr": format!("{:?}", scene.ssr), "ssgi": format!("{:?}", scene.ssgi)});
+    let mut render = |engine: &mut Engine, path: &str, step: usize| {
+        if path == "moving-light" {
+            update_scene(engine, &mut demo, (step + 1) as f32 * DT);
+        }
+        render_frame(engine, base_rotation, path, step)
+    };
     let ready_started = Instant::now();
     let mut loading_frames = 0;
     loop {
-        render_frame(&mut engine, base_rotation, "static", 0)?;
+        render(&mut engine, "static", 0)?;
         loading_frames += 1;
         if assets_ready(&engine)? {
             break;
@@ -343,10 +381,10 @@ fn run_case<T>(
         "asset preparation exceeded deterministic startup budget"
     );
     while engine.frame_count() < ASSET_SETTLE_FRAMES {
-        render_frame(&mut engine, base_rotation, "static", 0)?;
+        render(&mut engine, "static", 0)?;
     }
     for step in 0..options.warmup {
-        render_frame(&mut engine, base_rotation, path, step)?;
+        render(&mut engine, path, step)?;
     }
     let live_passes = verify_passes(&engine, example)?;
     println!(
@@ -360,7 +398,7 @@ fn run_case<T>(
     let mut cpu = BTreeMap::new();
     let mut gpu = BTreeMap::new();
     for index in 0..options.frames {
-        let sample = render_frame(&mut engine, base_rotation, path, options.warmup + index)?;
+        let sample = render(&mut engine, path, options.warmup + index)?;
         ensure!(
             verify_passes(&engine, example)? == live_passes,
             "live pass set changed during sampling"
@@ -373,12 +411,7 @@ fn run_case<T>(
     // Polling happens at begin_frame. One unsampled drain frame recovers the
     // last completed timestamp without adding it to the measured frame set.
     engine.renderer.set_rdg_gpu_timing_sample_interval(0);
-    render_frame(
-        &mut engine,
-        base_rotation,
-        path,
-        options.warmup + options.frames,
-    )?;
+    render(&mut engine, path, options.warmup + options.frames)?;
     if let Some(sample) = engine.renderer.latest_rdg_gpu_timings() {
         gpu.insert(sample.renderer_frame(), sample.clone());
     }
@@ -481,7 +514,8 @@ fn run_case<T>(
         "gpu_scope": "unified RDG encoder upload-prefix through final live pass; excludes queue-owned uploads, timestamp readback, image readback and presentation",
         "cpu_scope": "camera + Engine::update + render_active_scene; Submit phase includes encoder finish and queue submission; completion wait excluded",
         "synchronization": "one frame in flight, GPU completion wait after each CPU interval; cost baseline, not interactive throughput",
-        "scene_animation": "frozen at authored constructor transforms; interactive update is not invoked",
+        "scene_animation": if path == "moving-light" { "authored point-light animation at fixed 1/60 seconds; camera frozen" } else { "frozen at authored constructor transforms; interactive update is not invoked" },
+        "diagnostic_ssgi_luma_phi": options.ssgi_luma_phi,
         "camera": {"dt_seconds": DT, "yaw_amplitude_degrees": YAW_AMPLITUDE_DEGREES, "yaw_period_frames": YAW_PERIOD_FRAMES, "first_sample_step": options.warmup},
         "loading_frames": loading_frames, "asset_settle_frames": ASSET_SETTLE_FRAMES, "warmup_frames": options.warmup, "requested_samples": options.frames, "received_samples": gpu.len(),
         "missing_samples": missing, "dropped_samples": drops, "map_errors": errors,
@@ -512,14 +546,63 @@ fn run_case<T>(
         drops == 0 && errors == 0,
         "timestamp loss/error: see saved report"
     );
+    // Diagnostic readbacks are deliberately after every timed frame. They must
+    // never be interpreted as throughput or included in the cost distributions.
+    if options.capture_series > 0 {
+        let directory = prefix.with_extension("series");
+        std::fs::create_dir_all(&directory)?;
+        let mut frames = BufWriter::new(File::create(directory.join("frames.csv"))?);
+        writeln!(
+            frames,
+            "capture_index,renderer_frame,camera_step,scene_time_seconds"
+        )?;
+        for index in 0..options.capture_series {
+            let step = options.warmup + options.frames + 1 + index;
+            let sample = render(&mut engine, path, step)?;
+            ensure!(
+                verify_passes(&engine, example)? == live_passes,
+                "diagnostic pass set changed"
+            );
+            image::save_buffer(
+                directory.join(format!("frame-{index:04}.png")),
+                &engine.readback_pixels()?,
+                options.width,
+                options.height,
+                image::ColorType::Rgba8,
+            )?;
+            writeln!(
+                frames,
+                "{index},{},{step},{:.9}",
+                sample.frame,
+                (step + 1) as f32 * DT
+            )?;
+        }
+        frames.flush()?;
+        println!(
+            "SERIES {} frames: {}",
+            options.capture_series,
+            directory.display()
+        );
+    }
     Ok(())
 }
 
+// The shared module is compiled separately by each example. Cornell uses the
+// animation callback; the showroom uses this simpler entry point.
+#[allow(dead_code)]
 pub fn run<T>(example: &str, create_scene: impl Fn(&mut Engine) -> T) -> Result<()> {
+    run_with_scene_update(example, create_scene, |_, _, _| {})
+}
+
+pub fn run_with_scene_update<T>(
+    example: &str,
+    create_scene: impl Fn(&mut Engine) -> T,
+    update_scene: impl Fn(&mut Engine, &mut T, f32),
+) -> Result<()> {
     let options = Options::parse()?;
     std::fs::create_dir_all(&options.output)?;
     for path in &options.paths {
-        run_case(example, &create_scene, &options, path)?;
+        run_case(example, &create_scene, &update_scene, &options, path)?;
     }
     Ok(())
 }
