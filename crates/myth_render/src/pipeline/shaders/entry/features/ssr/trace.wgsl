@@ -1,6 +1,7 @@
 {$ include 'core/full_screen_vertex' $}
 {$ include 'modules/raymarch/hiz_traversal' $}
 {$ include 'modules/raymarch/frustum_clip' $}
+{$ include 'entry/features/ssr/shading_normal' $}
 
 {{ struct_definitions }}
 {{ binding_code }}
@@ -39,6 +40,9 @@ $$ endif
 @group(1) @binding(10) var s_blue_noise: sampler;
 @group(1) @binding(11) var t_velocity: texture_2d<f32>;
 @group(1) @binding(12) var t_history_meta: texture_2d<f32>;
+@group(1) @binding(13) var t_specular_or_normal: texture_2d<f32>;
+@group(1) @binding(14) var t_indirect_specular: texture_2d<f32>;
+@group(1) @binding(15) var t_history_virtual_depth: texture_2d<f32>;
 
 {$ include 'entry/features/ssr/parallax' $}
 
@@ -246,9 +250,19 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
         return out;
     }
 
+    let world_shading_normal = ssr_load_world_shading_normal(t_specular_or_normal,
+        t_indirect_specular, full_res_coord);
+    if (world_shading_normal.w < 0.5) {
+        $$ if SSR_TRACE_DIAGNOSTICS is defined
+        out.debug_data = vec4<f32>(0.0, 0.0, 0.0, TRACE_STAGE_NORMAL_REJECT);
+        $$ endif
+        return out;
+    }
+
     // Depth and normals live on the jittered raster grid. Strip jitter once.
     let view_pos = reconstruct_view_position(surface_uv, depth);
-    let view_normal = unpack_view_normal(normal_packed);
+    let geometry_normal = unpack_view_normal(normal_packed);
+    let view_normal = normalize((u_render_state.view_matrix * vec4<f32>(world_shading_normal.xyz, 0.0)).xyz);
     let view_dir = surface_view_direction(view_pos);
     let noise = get_blue_noise(pixel, u_ssr.frame_params.x).rg;
     let half_vector = sample_visible_ggx_half_vector(
@@ -260,7 +274,7 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
     let ray_dir = normalize(reflect(-view_dir, half_vector));
 
     let ndotr = dot(view_normal, ray_dir);
-    if (ndotr <= 1e-4) {
+    if (ndotr <= 1e-4 || dot(geometry_normal, ray_dir) <= 1e-4) {
         $$ if SSR_TRACE_DIAGNOSTICS is defined
         out.debug_data = vec4<f32>(0.0, 0.0, 0.0, TRACE_STAGE_DIRECTION_REJECT);
         $$ endif
@@ -282,7 +296,7 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
     }
 
     let trace_start_distance = max(u_ssr.ray_params.w, 0.01);
-    let clipped_ray = ssr_biased_trace_segment(view_pos, view_normal, ray_dir,
+    let clipped_ray = ssr_biased_trace_segment(view_pos, geometry_normal, ray_dir,
         trace_start_distance, u_ssr.ray_params.y);
     if (!clipped_ray.valid) {
         $$ if SSR_TRACE_DIAGNOSTICS is defined
@@ -389,14 +403,15 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
     let final_radiance = hit_color * brdf_weight;
     out.reflection = vec4<f32>(final_radiance, confidence);
     if (roughness < 0.3) {
-        let world_normal = normalize(transpose(mat3x3<f32>(u_render_state.view_matrix[0].xyz,
-            u_render_state.view_matrix[1].xyz, u_render_state.view_matrix[2].xyz)) * view_normal);
+        let world_geometry_normal = normalize(transpose(mat3x3<f32>(u_render_state.view_matrix[0].xyz,
+            u_render_state.view_matrix[1].xyz, u_render_state.view_matrix[2].xyz)) * geometry_normal);
         let hit_coord = clamp(vec2<i32>(trace.uv * u_ssr.full_resolution.xy), vec2<i32>(0),
             vec2<i32>(u_ssr.full_resolution.xy) - vec2<i32>(1));
         let receiver_motion = textureLoad(t_velocity, full_res_coord, 0);
-        let previous_normal = ssr_previous_receiver_normal(t_history_meta, surface_uv, receiver_motion, roughness);
-        out.parallax = ssr_virtual_motion(surface_uv, depth, world_normal, previous_normal, trace.uv, hit_depth,
-            receiver_motion, textureLoad(t_velocity, hit_coord, 0));
+        let previous_normals = ssr_previous_receiver_normals(t_history_meta, t_history_virtual_depth,
+            surface_uv, receiver_motion, roughness);
+        out.parallax = ssr_virtual_motion(surface_uv, depth, world_shading_normal.xyz, previous_normals.shading, trace.uv, hit_depth,
+            receiver_motion, textureLoad(t_velocity, hit_coord, 0), world_geometry_normal, previous_normals.geometry);
     }
     $$ if SSR_TRACE_DIAGNOSTICS is defined
     out.debug_data = vec4<f32>(

@@ -105,7 +105,7 @@ fn execute_with_camera(
     uniforms.full_resolution = glam::Vec4::new(5.0, 3.0, 0.2, 1.0 / 3.0);
     uniforms.projection_inverse = state.unjittered_projection_inverse;
     uniforms.previous_view_projection_inverse = state.prev_unjittered_view_projection.inverse();
-    if body.contains("ssr_previous_receiver_normal(") {
+    if body.contains("ssr_previous_receiver_normals(") {
         uniforms.frame_params.w = 1;
     }
     let global = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -178,7 +178,8 @@ fn execute_with_camera(
     let sampled_history = body.contains("sample_valid_history(");
     let sampled_upsample = body.contains("sample_reflection(");
     let sampled_reactivity = body.contains("reflection_reactivity(");
-    let sampled_receiver_normal = body.contains("ssr_previous_receiver_normal(");
+    let sampled_receiver_normal = body.contains("ssr_previous_receiver_normals(");
+    let sampled_shading_normal = body.contains("ssr_load_world_shading_normal(");
     let mut views = Vec::new();
     let mut depth_view = None;
     if sampled_history {
@@ -186,6 +187,8 @@ fn execute_with_camera(
         let metadata = color(3, 2, vec![[0.5, 0.5, 11.0_f32.log2(), 0.2]; 6]);
         views.push((1, history.create_view(&Default::default())));
         views.push((4, metadata.create_view(&Default::default())));
+        let virtual_data = color(3, 2, vec![[3.0, 0.5, 0.5, 1.0]; 6]);
+        views.push((11, virtual_data.create_view(&Default::default())));
     }
     if sampled_receiver_normal {
         let normal =
@@ -197,10 +200,38 @@ fn execute_with_camera(
             if stage == "trace" { 12 } else { 4 },
             metadata.create_view(&Default::default()),
         ));
+        // Geometric and shading normals deliberately differ: a normal-mapped
+        // receiver must recover both without treating the shading plane as depth.
+        let virtual_data = color(3, 2, vec![[3.0, 0.5, 0.5, 1.0]; 6]);
+        views.push((
+            if stage == "trace" { 15 } else { 11 },
+            virtual_data.create_view(&Default::default()),
+        ));
     }
     if sampled_upsample {
         let reflection = color(3, 2, vec![[5.0, 1.0, 0.0, 1.0]; 6]);
         views.push((1, reflection.create_view(&Default::default())));
+    }
+    if sampled_upsample || sampled_shading_normal || sampled_reactivity {
+        let mut specular = vec![[0.5, 0.5, 0.0, 0.5]; 15];
+        let mut indirect = vec![[0.0, 0.0, 0.0, 0.5]; 15];
+        if sampled_shading_normal {
+            specular[1] = [1.0, 0.5, 0.0, 1.0];
+            specular[2] = [2.0, 2.0, 0.0, 2.0];
+            indirect[2][3] = 2.0;
+            specular[3][3] = 0.0;
+            indirect[3][3] = 0.0;
+        }
+        let specular = color(5, 3, specular);
+        let indirect = color(5, 3, indirect);
+        let bindings = match stage {
+            "trace" => (13, 14),
+            "temporal" => (12, 13),
+            "merge" => (11, 3),
+            _ => unreachable!(),
+        };
+        views.push((bindings.0, specular.create_view(&Default::default())));
+        views.push((bindings.1, indirect.create_view(&Default::default())));
     }
     if sampled_upsample || sampled_reactivity {
         let normals = color(5, 3, vec![[0.5, 0.5, 1.0, 1.0]; 15]);
@@ -374,12 +405,16 @@ fn ssr_gpu_history_sampling_has_no_static_half_pixel_drift_and_rejects_other_sur
         r"
         let uv = full_res_coord_to_uv(resolve_full_res_coord(vec2<i32>(1, 1)));
         let history_uv = full_uv_to_reflection_uv(uv, vec2<u32>(3, 2));
-        let hit = sample_valid_history(vec3<f32>(0.0, 0.0, 1.0), 10.0, 0.0, 0.2, history_uv);
+        let hit = sample_valid_history(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0), 10.0, 0.0, 0.2, history_uv);
         result[0] = vec4<f32>(hit.color, select(0.0, 1.0, hit.valid));
-        let different_normal = sample_valid_history(vec3<f32>(0.0, 1.0, 0.0), 10.0, 0.0, 0.2, history_uv);
+        let different_normal = sample_valid_history(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), 10.0, 0.0, 0.2, history_uv);
         result[1] = vec4<f32>(different_normal.color, select(0.0, 1.0, different_normal.valid));
-        let different_depth = sample_valid_history(vec3<f32>(0.0, 0.0, 1.0), 20.0, 0.0, 0.2, history_uv);
+        let different_depth = sample_valid_history(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0), 20.0, 0.0, 0.2, history_uv);
         result[2] = vec4<f32>(different_depth.color, select(0.0, 1.0, different_depth.valid));
+        // The mesh, depth, motion and roughness are unchanged; only the normal
+        // map has animated. Geometric-only history previously accepted this.
+        let animated_normal = sample_valid_history(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), 10.0, 0.0, 0.2, history_uv);
+        result[3] = vec4<f32>(animated_normal.color, select(0.0, 1.0, animated_normal.valid));
     ",
         false,
         Some(9),
@@ -387,6 +422,7 @@ fn ssr_gpu_history_sampling_has_no_static_half_pixel_drift_and_rejects_other_sur
     near(&result[0], &[5.0, 0.0, 0.0, 1.0]);
     near(&result[1], &[0.0; 4]);
     near(&result[2], &[0.0; 4]);
+    near(&result[3], &[0.0; 4]);
 }
 
 #[test]
@@ -394,15 +430,18 @@ fn ssr_gpu_bilateral_upsample_rejects_unrelated_geometry_without_fallback() {
     let result = execute(
         "merge",
         r"
-        result[0] = sample_reflection(vec2<f32>(0.5), 1.0, vec3<f32>(0.0, 0.0, 1.0));
+        result[0] = sample_reflection(vec2<f32>(0.5), 1.0, vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0));
         result[1] = sample_reflection(vec2<f32>(0.5),
-            projection_depth_to_view_depth(u_ssr.projection_inverse, 0.5), vec3<f32>(0.0, 0.0, 1.0));
+            projection_depth_to_view_depth(u_ssr.projection_inverse, 0.5), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0));
+        result[2] = sample_reflection(vec2<f32>(0.5),
+            projection_depth_to_view_depth(u_ssr.projection_inverse, 0.5), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0));
     ",
         false,
         Some(8),
     );
     near(&result[0], &[0.0; 4]);
     near(&result[1], &[5.0, 1.0, 0.0, 1.0]);
+    near(&result[2], &[0.0; 4]);
 }
 
 #[test]
@@ -423,16 +462,16 @@ fn ssr_gpu_taa_reactivity_protects_filled_misses_and_half_resolution_edges() {
         // A filled trace miss and a nearest representative from another
         // surface both retain a real reflection contribution after merge.
         result[0] = vec4<f32>(
-            reflection_reactivity(vec2<f32>(0.5), depth, normal, 0.05, delta, merged),
-            reflection_reactivity(vec2<f32>(0.5), depth, vec3<f32>(0.0, 1.0, 0.0), 0.05, delta, merged),
-            reflection_reactivity(vec2<f32>(0.5), depth * 0.5, normal, 0.05, delta, merged),
+            reflection_reactivity(vec2<f32>(0.5), depth, normal, normal, 0.05, delta, merged),
+            reflection_reactivity(vec2<f32>(0.5), depth, vec3<f32>(0.0, 1.0, 0.0), normal, 0.05, delta, merged),
+            reflection_reactivity(vec2<f32>(0.5), depth * 0.5, normal, normal, 0.05, delta, merged),
             0.0);
         // No lighting change, a rough material, and matching static mirror /
         // surface motion must each preserve ordinary TAA accumulation.
         result[1] = vec4<f32>(
-            reflection_reactivity(vec2<f32>(0.5), depth, normal, 0.05, vec3<f32>(0.0), merged),
-            reflection_reactivity(vec2<f32>(0.5), depth, normal, 0.3, delta, merged),
-            reflection_reactivity(vec2<f32>(0.9, 0.8), depth, normal, 0.05, delta, merged),
+            reflection_reactivity(vec2<f32>(0.5), depth, normal, normal, 0.05, vec3<f32>(0.0), merged),
+            reflection_reactivity(vec2<f32>(0.5), depth, normal, normal, 0.3, delta, merged),
+            reflection_reactivity(vec2<f32>(0.9, 0.8), depth, normal, normal, 0.05, delta, merged),
             0.0);
         ",
         true,
@@ -564,24 +603,26 @@ fn ssr_gpu_virtual_image_tracks_camera_hit_and_receiver_motion() {
                 ..Default::default()
             };
             let call = format!(
-                "ssr_virtual_motion({}, {:.9}, vec3<f32>(0.0, 1.0, 0.0), {}, {}, {:.9}, {}, {})",
+                "ssr_virtual_motion({}, {:.9}, vec3<f32>(0.0, 1.0, 0.0), {}, {}, {:.9}, {}, {}, vec3<f32>(0.0,1.0,0.0), {})",
                 v2(raw_receiver_uv),
                 receiver_depth,
                 v4(previous_normal.extend(1.0)),
                 v2(raw_hit_uv),
                 hit_depth,
                 v4(receiver_motion),
-                v4(hit_motion)
+                v4(hit_motion),
+                v4(previous_normal.extend(1.0))
             );
             let invalid_call = format!(
-                "ssr_virtual_motion({}, {:.9}, vec3<f32>(0.0, 1.0, 0.0), {}, {}, {:.9}, {}, {})",
+                "ssr_virtual_motion({}, {:.9}, vec3<f32>(0.0, 1.0, 0.0), {}, {}, {:.9}, {}, {}, vec3<f32>(0.0,1.0,0.0), {})",
                 v2(raw_receiver_uv),
                 receiver_depth,
                 v4(previous_normal.extend(1.0)),
                 v2(raw_hit_uv),
                 hit_depth,
                 v4(receiver_motion),
-                v4(hit_motion.with_w(0.0))
+                v4(hit_motion.with_w(0.0)),
+                v4(previous_normal.extend(1.0))
             );
             let body = format!(
                 "result[0] = {call};\nresult[1] = vec4<f32>(ssr_previous_plane_depth({}, {}, {}), 0.0, 0.0, 1.0);\nresult[2] = {invalid_call};\nresult[3] = vec4<f32>(f32(ssr_invalid_glossy_history(0.05, 1.0, result[2].w)), f32(ssr_invalid_glossy_history(0.05, 0.0, 0.0)), f32(ssr_invalid_glossy_history(0.4, 1.0, 0.0)), 0.0);",
@@ -614,15 +655,242 @@ fn ssr_gpu_virtual_image_tracks_camera_hit_and_receiver_motion() {
 }
 
 #[test]
+fn ssr_gpu_tilted_shading_plane_motion_matches_reflection_law() {
+    use glam::{DVec2, DVec3, Mat4, Vec2, Vec3};
+
+    // Independent geometric oracle: shoot a camera ray through a trial point
+    // on y=0, reflect it, intersect the horizontal plane through the emitter,
+    // and solve the two lateral miss distances by finite-difference Newton.
+    // This does not use the production quadratic or its virtual-image formula.
+    fn receiver(camera: DVec3, hit: DVec3, normal: DVec3) -> DVec3 {
+        let residual = |point: DVec2| {
+            let p = DVec3::new(point.x, 0.0, point.y);
+            let incoming = (p - camera).normalize();
+            let outgoing = incoming - 2.0 * incoming.dot(normal) * normal;
+            let reached = p + outgoing * (hit.y / outgoing.y);
+            DVec2::new(reached.x - hit.x, reached.z - hit.z)
+        };
+        let mut point = DVec2::new(hit.x * 0.5, 2.0);
+        for _ in 0..30 {
+            let error = residual(point);
+            if error.length() < 1e-11 {
+                break;
+            }
+            let step = 1e-5;
+            let dx = (residual(point + DVec2::X * step) - residual(point - DVec2::X * step))
+                / (2.0 * step);
+            let dz = (residual(point + DVec2::Y * step) - residual(point - DVec2::Y * step))
+                / (2.0 * step);
+            let determinant = dx.x * dz.y - dz.x * dx.y;
+            assert!(determinant.abs() > 1e-8);
+            point -= DVec2::new(
+                dz.y * error.x - dz.x * error.y,
+                dx.x * error.y - dx.y * error.x,
+            ) / determinant;
+        }
+        assert!(residual(point).length() < 1e-9);
+        DVec3::new(point.x, 0.0, point.y)
+    }
+    fn project(vp: Mat4, point: Vec3) -> (Vec2, f32) {
+        let clip = vp * point.extend(1.0);
+        (
+            clip.truncate().truncate() / clip.w * Vec2::new(0.5, -0.5) + Vec2::splat(0.5),
+            clip.z / clip.w,
+        )
+    }
+    fn v2(v: Vec2) -> String {
+        format!("vec2<f32>({:.9},{:.9})", v.x, v.y)
+    }
+    fn v3(v: Vec3) -> String {
+        format!("vec3<f32>({:.9},{:.9},{:.9})", v.x, v.y, v.z)
+    }
+
+    let current_camera = Vec3::new(0.4, 3.0, 6.0);
+    let previous_camera = Vec3::new(-0.3, 2.7, 6.3);
+    let target = Vec3::new(0.0, 0.3, 0.0);
+    let shading = Vec3::new(0.28, 1.0, 0.15).normalize();
+    let hit = Vec3::new(0.8, 1.4, -0.2);
+    let current_receiver = receiver(
+        current_camera.as_dvec3(),
+        hit.as_dvec3(),
+        shading.as_dvec3(),
+    )
+    .as_vec3();
+    let previous_receiver = receiver(
+        previous_camera.as_dvec3(),
+        hit.as_dvec3(),
+        shading.as_dvec3(),
+    )
+    .as_vec3();
+    let view = Mat4::look_at_rh(current_camera, target, Vec3::Y);
+    let previous_view = Mat4::look_at_rh(previous_camera, target, Vec3::Y);
+    let projection = Mat4::perspective_infinite_reverse_rh(0.85, 1.5, 0.1);
+    let vp = projection * view;
+    let previous_vp = projection * previous_view;
+    let (surface_uv, surface_depth) = project(vp, current_receiver);
+    let (hit_uv, hit_depth) = project(vp, hit);
+    let (previous_surface_uv, previous_surface_depth) = project(previous_vp, current_receiver);
+    let (previous_hit_uv, previous_hit_depth) = project(previous_vp, hit);
+    let expected = surface_uv - project(previous_vp, previous_receiver).0;
+    let state = RenderStateUniforms {
+        view_matrix: view,
+        unjittered_projection_matrix: projection,
+        unjittered_projection_inverse: projection.inverse(),
+        unjittered_view_projection: vp,
+        unjittered_view_projection_inverse: vp.inverse(),
+        prev_unjittered_view_projection: previous_vp,
+        prev_unjittered_projection_inverse: projection.inverse(),
+        ..Default::default()
+    };
+    let body = format!(
+        r"
+        result[0] = ssr_virtual_motion({}, {:.9}, {}, vec4<f32>({},1.0), {}, {:.9},
+            vec4<f32>({}, {:.9},1.0), vec4<f32>({}, {:.9},1.0),
+            vec3<f32>(0.0,1.0,0.0), vec4<f32>(0.0,1.0,0.0,1.0));
+        let naive = ssr_mirror_point({}, {}, {});
+        let a = u_render_state.unjittered_view_projection * vec4<f32>(naive,1.0);
+        let b = u_render_state.prev_unjittered_view_projection * vec4<f32>(naive,1.0);
+        result[1] = vec4<f32>((a.xy/a.w-b.xy/b.w)*vec2<f32>(0.5,-0.5),0.0,1.0);
+    ",
+        v2(surface_uv),
+        surface_depth,
+        v3(shading),
+        v3(shading),
+        v2(hit_uv),
+        hit_depth,
+        v2(surface_uv - previous_surface_uv),
+        previous_surface_depth,
+        v2(hit_uv - previous_hit_uv),
+        previous_hit_depth,
+        v3(hit),
+        v3(current_receiver),
+        v3(shading)
+    );
+    let result = execute_with_camera("trace", &body, true, Some(8), Some(state));
+    let pixels = Vec2::new(1920.0, 1080.0);
+    let error = ((Vec2::new(result[0][0], result[0][1]) - expected) * pixels).length();
+    let old_error = ((Vec2::new(result[1][0], result[1][1]) - expected) * pixels).length();
+    eprintln!(
+        "tilted shading reflection motion: current={error:.6}px old virtual image={old_error:.6}px"
+    );
+    assert!(
+        old_error > 1.0,
+        "fixture must demonstrate the old geometric gap"
+    );
+    assert!(
+        error < 0.02,
+        "moving-camera reflection disagrees with ray-shooting oracle: {error}px"
+    );
+}
+
+#[test]
+fn ssr_gpu_planar_receiver_solves_equal_paths_orthographic_and_invalid_surfaces() {
+    use glam::{Mat4, Vec3};
+    fn v3(v: Vec3) -> String {
+        format!("vec3<f32>({:.9},{:.9},{:.9})", v.x, v.y, v.z)
+    }
+    let plane = Vec3::new(1.0, 0.2, -0.5);
+    let rotation = Mat4::from_rotation_z(0.2);
+    let geometry = rotation.transform_vector3(Vec3::Y);
+    let camera = plane + rotation.transform_vector3(Vec3::new(0.3, 3.0, 6.0));
+    let view = Mat4::look_at_rh(camera, plane, geometry);
+    let mut max_law_residual = 0.0_f32;
+    for projection in [
+        Mat4::perspective_infinite_reverse_rh(0.85, 1.5, 0.1),
+        Mat4::perspective_rh(0.85, 1.5, 100.0, 0.1),
+        Mat4::orthographic_rh(-4.0, 4.0, -3.0, 3.0, 100.0, 0.1),
+    ] {
+        for local_shading in [
+            Vec3::Y,
+            Vec3::new(1e-5, 1.0, 0.0).normalize(),
+            Vec3::new(0.28, 1.0, 0.15).normalize(),
+        ] {
+            let shading = rotation.transform_vector3(local_shading);
+            // Start with a known physical receiver point and construct hits by
+            // reflecting its camera ray. Equal camera/hit path lengths make
+            // lambda=1, where direct inversion of I+lambda*R is singular.
+            let incoming = (plane - camera).normalize();
+            let outgoing = incoming - 2.0 * incoming.dot(shading) * shading;
+            assert!(outgoing.dot(geometry) > 0.0);
+            let distance = camera.distance(plane);
+            let mut body = String::new();
+            for (index, ratio) in [1.0, 1.00001, 4.0].into_iter().enumerate() {
+                let hit = plane + outgoing * distance * ratio;
+                body.push_str(&format!("result[{index}] = ssr_planar_reflection_point({}, {}, {}, {}, u_render_state.unjittered_view_projection_inverse);\n",
+                    v3(hit), v3(plane), v3(geometry), v3(shading)));
+            }
+            body.push_str(&format!("result[3] = ssr_planar_reflection_point({}, {}, {}, {}, u_render_state.unjittered_view_projection_inverse);",
+                v3(plane - geometry), v3(plane), v3(geometry), v3(shading)));
+            let vp = projection * view;
+            let state = RenderStateUniforms {
+                view_matrix: view,
+                unjittered_view_projection_inverse: vp.inverse(),
+                ..Default::default()
+            };
+            let results = execute_with_camera("trace", &body, true, None, Some(state));
+            for (result, ratio) in results[..3].iter().zip([1.0, 1.00001, 4.0]) {
+                near(result, &[plane.x, plane.y, plane.z, 1.0]);
+                let point = Vec3::new(result[0], result[1], result[2]);
+                let hit = plane + outgoing * distance * ratio;
+                let actual_incoming = if projection.w_axis.w == 1.0 {
+                    incoming
+                } else {
+                    (point - camera).normalize()
+                };
+                let expected_outgoing =
+                    actual_incoming - 2.0 * actual_incoming.dot(shading) * shading;
+                let residual = (expected_outgoing - (hit - point).normalize()).length();
+                max_law_residual = max_law_residual.max(residual);
+                assert!(
+                    residual < 2e-5,
+                    "reflection-law directional residual {residual}"
+                );
+            }
+            near(&results[3], &[0.0; 4]);
+        }
+    }
+    let projection = Mat4::perspective_infinite_reverse_rh(0.85, 1.5, 0.1);
+    let state = RenderStateUniforms {
+        unjittered_view_projection_inverse: (projection * view).inverse(),
+        ..Default::default()
+    };
+    let tangent = rotation.transform_vector3(Vec3::X);
+    let body = format!(
+        r"
+        result[0] = ssr_planar_reflection_point({}, {}, {}, {}, u_render_state.unjittered_view_projection_inverse);
+        result[1] = ssr_planar_reflection_point({}, {}, {}, {}, u_render_state.unjittered_view_projection_inverse);
+        result[2] = ssr_planar_reflection_point({}, {}, {}, {}, u_render_state.unjittered_view_projection_inverse);
+    ",
+        v3(plane + geometry),
+        v3(plane),
+        v3(geometry),
+        v3(tangent),
+        v3(plane - geometry),
+        v3(plane),
+        v3(-geometry),
+        v3(-geometry),
+        v3(plane + geometry),
+        v3(plane),
+        v3(geometry),
+        v3((tangent + geometry * 5e-5).normalize())
+    );
+    let results = execute_with_camera("trace", &body, true, None, Some(state));
+    near(&results[0], &[0.0; 4]);
+    near(&results[1], &[0.0; 4]);
+    near(&results[2], &[0.0; 4]);
+    eprintln!("planar reflection maximum ray-law directional residual: {max_law_residual:.9}");
+}
+
+#[test]
 fn ssr_gpu_recovers_rotated_previous_receiver_normal_only_on_valid_geometry() {
     let body = r"
         let motion = vec4<f32>(-0.14, -0.15, 0.02, 1.0);
-        result[0] = ssr_previous_receiver_normal(t_history_meta, vec2<f32>(0.5), motion, 0.2);
-        result[1] = ssr_previous_receiver_normal(t_history_meta, vec2<f32>(0.5),
-            vec4<f32>(motion.xy, 0.01, 1.0), 0.2);
-        result[2] = ssr_previous_receiver_normal(t_history_meta, vec2<f32>(0.5), motion, 0.8);
-        result[3] = ssr_previous_receiver_normal(t_history_meta, vec2<f32>(0.5),
-            vec4<f32>(motion.xyz, 0.0), 0.2);
+        result[0] = ssr_previous_receiver_normals(t_history_meta, t_history_virtual_depth, vec2<f32>(0.5), motion, 0.2).geometry;
+        result[1] = ssr_previous_receiver_normals(t_history_meta, t_history_virtual_depth, vec2<f32>(0.5),
+            vec4<f32>(motion.xy, 0.01, 1.0), 0.2).geometry;
+        result[2] = ssr_previous_receiver_normals(t_history_meta, t_history_virtual_depth, vec2<f32>(0.5), motion, 0.8).geometry;
+        result[3] = ssr_previous_receiver_normals(t_history_meta, t_history_virtual_depth, vec2<f32>(0.5),
+            vec4<f32>(motion.xyz, 0.0), 0.2).geometry;
     ";
     for (stage, uniform_binding) in [("trace", 8), ("temporal", 9)] {
         let values = execute(stage, body, true, Some(uniform_binding));
@@ -645,6 +913,44 @@ fn ssr_gpu_recovers_rotated_previous_receiver_normal_only_on_valid_geometry() {
             );
         }
     }
+}
+
+#[test]
+fn ssr_gpu_shading_normal_uses_distinct_half_channels_and_rejects_invalid_data() {
+    let result = execute(
+        "trace",
+        r"
+        result[0] = ssr_load_world_shading_normal(t_specular_or_normal, t_indirect_specular, vec2<i32>(0, 0));
+        result[1] = ssr_load_world_shading_normal(t_specular_or_normal, t_indirect_specular, vec2<i32>(1, 0));
+        result[2] = ssr_load_world_shading_normal(t_specular_or_normal, t_indirect_specular, vec2<i32>(2, 0));
+        result[3] = ssr_load_world_shading_normal(t_specular_or_normal, t_indirect_specular, vec2<i32>(3, 0));
+    ",
+        false,
+        None,
+    );
+    near(&result[0], &[0.0, 0.0, 1.0, 1.0]);
+    near(&result[1], &[1.0, 0.0, 0.0, 1.0]);
+    near(&result[2], &[0.0; 4]);
+    near(&result[3], &[0.0, 0.0, -1.0, 1.0]);
+}
+
+#[test]
+fn ssr_gpu_recovers_shading_orientation_independently_of_receiver_geometry() {
+    let result = execute(
+        "trace",
+        r"
+        let previous = ssr_previous_receiver_normals(t_history_meta, t_history_virtual_depth,
+            vec2<f32>(0.5), vec4<f32>(-0.14, -0.15, 0.02, 1.0), 0.2);
+        result[0] = previous.geometry;
+        result[1] = previous.shading;
+        result[2] = vec4<f32>(ssr_mirror_point(vec3<f32>(1.0, 2.0, 3.0), vec3<f32>(0.0), previous.shading.xyz), 1.0);
+    ",
+        true,
+        Some(8),
+    );
+    assert!(result[0][0] < -0.01 && result[0][1] > 0.99);
+    near(&result[1], &[0.0, 0.0, 1.0, 1.0]);
+    near(&result[2], &[1.0, 2.0, -3.0, 1.0]);
 }
 
 #[test]

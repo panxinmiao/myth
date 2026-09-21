@@ -1,4 +1,5 @@
 {$ include 'modules/depth' $}
+{$ include 'entry/features/ssr/shading_normal' $}
 {$ include 'core/full_screen_vertex' $}
 
 {{ struct_definitions }}
@@ -17,13 +18,15 @@
 @group(1) @binding(9) var<uniform> u_ssr: SsrUniforms;
 @group(1) @binding(10) var t_raw_parallax: texture_2d<f32>;
 @group(1) @binding(11) var t_history_virtual_depth: texture_2d<f32>;
+@group(1) @binding(12) var t_specular_or_normal: texture_2d<f32>;
+@group(1) @binding(13) var t_indirect_specular: texture_2d<f32>;
 
 {$ include 'entry/features/ssr/parallax' $}
 
 struct TemporalOutput {
     @location(0) reflection: vec4<f32>,
     @location(1) history_meta: vec4<f32>,
-    @location(2) virtual_depth: f32,
+    @location(2) virtual_depth: vec4<f32>,
 };
 
 struct HistorySample {
@@ -137,6 +140,7 @@ fn clip_towards_aabb_center(
 
 fn sample_valid_history(
     validation_world_normal: vec3<f32>,
+    shading_normal: vec3<f32>,
     expected_prev_linear: f32,
     depth_quantization_tolerance: f32,
     current_roughness: f32,
@@ -159,12 +163,14 @@ fn sample_valid_history(
         for (var x: i32 = 0; x <= 1; x++) {
             let coord = clamp(base_coord + vec2<i32>(x, y), vec2<i32>(0, 0), max_coord);
             let hist_meta = textureLoad(t_history_meta, coord, 0);
+            let hist_shading = textureLoad(t_history_virtual_depth, coord, 0);
 
             let hist_normal = oct_decode(hist_meta.xy);
             let hist_linear = exp2(hist_meta.z) - 1.0;
             let hist_roughness = hist_meta.w;
 
-            if (dot(validation_world_normal, hist_normal) < normal_threshold
+            if (!ssr_shading_history_matches(shading_normal, hist_shading, current_roughness)
+                || dot(validation_world_normal, hist_normal) < normal_threshold
                 || abs(expected_prev_linear - hist_linear)
                     > depth_threshold * max(expected_prev_linear, 1.0) + depth_quantization_tolerance
                 || abs(current_roughness - hist_roughness) > u_ssr.reprojection_params.w) {
@@ -195,7 +201,7 @@ fn sample_valid_history(
 
 fn sample_parallax_history(
     previous_uv: vec2<f32>, previous_plane: vec3<f32>, normal: vec3<f32>,
-    roughness: f32, expected_virtual_log: f32,
+    shading_normal: vec3<f32>, roughness: f32, expected_virtual_log: f32,
 ) -> HistorySample {
     if (any(previous_uv < vec2<f32>(0.0)) || any(previous_uv > vec2<f32>(1.0))) {
         return HistorySample(vec3<f32>(0.0), 0.0, false);
@@ -213,11 +219,13 @@ fn sample_parallax_history(
             let coord = base + vec2<i32>(x, y);
             if (any(coord < vec2<i32>(0)) || any(coord >= extent)) { continue; }
             let history_data = textureLoad(t_history_meta, coord, 0);
-            let virtual_log = textureLoad(t_history_virtual_depth, coord, 0).r;
+            let history_virtual = textureLoad(t_history_virtual_depth, coord, 0);
+            let virtual_log = history_virtual.r;
             let surface_uv = full_res_coord_to_uv(resolve_full_res_coord(coord));
             let expected_depth = ssr_previous_plane_depth(surface_uv, previous_plane, normal);
             let actual_depth = exp2(history_data.z) - 1.0;
             if (expected_depth <= 0.0 || virtual_log <= 0.0
+                || !ssr_shading_history_matches(shading_normal, history_virtual, roughness)
                 || abs(virtual_log - expected_virtual_log) > max(0.035, roughness * 0.2)
                 || dot(normal, oct_decode(history_data.xy)) < max(u_ssr.reprojection_params.y, 0.995)
                 || abs(history_data.w - roughness) > u_ssr.reprojection_params.w
@@ -242,7 +250,7 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
     var out: TemporalOutput;
     out.reflection = vec4<f32>(0.0);
     out.history_meta = vec4<f32>(0.0);
-    out.virtual_depth = 0.0;
+    out.virtual_depth = vec4<f32>(0.0);
 
     let pixel = vec2<i32>(in.position.xy);
     let raw_extent = vec2<i32>(textureDimensions(t_raw_reflection));
@@ -264,9 +272,15 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
         return out;
     }
 
+    let current_shading = ssr_load_world_shading_normal(t_specular_or_normal,
+        t_indirect_specular, full_res_coord);
+    if (current_shading.w < 0.5) { return out; }
+
     let current_raw = get_safe_raw_reflection(pixel, raw_extent);
     let parallax = textureLoad(t_raw_parallax, pixel, 0);
-    out.virtual_depth = parallax.z;
+    // Shading orientation remains useful on a trace miss: the next frame may
+    // recover this receiver even though it has no current virtual hit depth.
+    out.virtual_depth = vec4<f32>(parallax.z, normal_oct_encode(current_shading.xyz), 1.0);
 
     var moment1 = vec3<f32>(0.0);
     var moment2 = vec3<f32>(0.0);
@@ -314,6 +328,7 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
             && history_uv.y >= 0.0 && history_uv.y <= 1.0) {
             var history = sample_valid_history(
                 current_normal,
+                current_shading.xyz,
                 expected_previous_depth,
                 projection_depth_quantization_tolerance(
                     u_render_state.prev_unjittered_projection_inverse, motion.z),
@@ -331,12 +346,13 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
             if (current_roughness < 0.3 && parallax.w > 0.0) {
                 let virtual_uv = surface_uv - parallax.xy;
                 let previous_plane = ssr_previous_world_position(surface_uv, motion);
-                let previous_normal = ssr_previous_receiver_normal(t_history_meta,
-                    surface_uv, motion, current_roughness);
+                let previous_normals = ssr_previous_receiver_normals(t_history_meta,
+                    t_history_virtual_depth, surface_uv, motion, current_roughness);
                 var mirror_history = HistorySample(vec3<f32>(0.0), 0.0, false);
-                if (previous_normal.w > 0.5) {
+                if (previous_normals.geometry.w > 0.5 && previous_normals.shading.w > 0.5) {
                     mirror_history = sample_parallax_history(virtual_uv, previous_plane,
-                        previous_normal.xyz, current_roughness, parallax.w);
+                        previous_normals.geometry.xyz, previous_normals.shading.xyz,
+                        current_roughness, parallax.w);
                 }
                 let mirror_weight = 1.0 - smoothstep(0.1, 0.3, current_roughness);
                 if (mirror_history.valid) {

@@ -358,3 +358,64 @@ SSGI reprojection/variance/filter tests, SSR continuous-frustum-clipping tests,
 and the Hi-Z odd-viewport last-row regression. These synthetic checks establish
 the specific correctness fixes; complete example performance is recorded
 separately by the screen-space benchmark.
+
+## SSR material normals and receiver geometry
+
+SSR now traces and evaluates the base reflection lobe using the evaluated PBR
+shading normal, including its normal map. The geometric prepass normal still
+controls ray-origin bias, the receiver depth plane and occlusion validation.
+The two octahedral world-normal coordinates occupy the existing total-specular
+and indirect-specular HDR alpha channels. RGB lighting, the SSS specular bus,
+and the five-target/32-byte opaque attachment layout retain their contracts.
+Generic materials that do not supply a PBR reflection write an invalid normal.
+
+Temporal history retains both geometric and shading orientation. Surface
+history rejects changed material normals; reflection history validates its
+previous shading orientation independently of the receiver's geometric plane.
+Spatial filtering and half-resolution reconstruction also compare shading
+normals to avoid mixing reflections across a normal-map boundary.
+
+The third SSR history texture now stores virtual depth, two shading-normal
+coordinates and validity in RGBA16Float. Compared with its old R16Float format,
+the two history banks add 6 bytes per trace pixel per bank: about 5.93 MiB at
+half-resolution 1080p, or 23.73 MiB at half-resolution 4K. No additional opaque
+MRT is allocated. SSR and SSGI continue to use the existing capability gate
+that disables them while MSAA is active; returning to single-sample rendering
+rebuilds their material outputs and temporal state.
+
+When shading and geometry normals differ, mirroring the hit around the shading
+plane through the current receiver predicts the wrong camera motion: that
+plane's offset changes as the reflection moves across the real surface. The
+glossy path now solves for the specular receiver on the geometric plane in both
+frames, then constructs each virtual point there. Perspective cameras use a
+stable scalar quadratic solution; orthographic cameras intersect the reflected
+parallel direction with the plane. Numerically aligned normals use the simpler
+mirror construction. Invalid or nearly tangent configurations reject history.
+
+An independent double-precision ray-shooting oracle exposes a 4.3393-pixel
+motion error in the old construction at a 1080p projection. The production GPU
+helper now differs from that oracle by 0.000131 pixels in the same case. Further
+GPU cases cover finite/infinite perspective, orthographic projection, rotated
+planes, equal path lengths, near alignment and invalid surfaces. This is exact
+for the local planar, constant-normal mirror model; curved surfaces, rapidly
+varying normal maps and stochastic rough reflections still use a local
+approximation guarded by history validation.
+
+The actual PBR renderer regression uses a centered emitter and oppositely
+tilted normal maps. At 192 pixels, the reflected horizontal centroids change
+from an identical 96.01 for all maps before the fix to approximately
+103.27 / 95.81 / 88.60 for negative / flat / positive tilt. It also covers TAA
+and returning from MSAA. Existing camera-motion tests continue to pass: the
+640-pixel yaw residual step RMS is 0.1940 pixels, versus 0.1981 after the prior
+stability correction. These values measure the controlled fixtures, rather
+than predicting every scene's appearance.
+
+Verification passed 679 renderer library tests and eight regular headless
+integration tests. This includes the normal-map cases, SSR yaw/orbit,
+CPU/GPU rendering with SSR/SSSS/TAA attachment transitions, temporal feature
+changes, MASK depth, and transparent coverage after TAA. Full-scene GPU cost
+and the independent Feature-ID optimization are documented in
+[`screen-space-benchmark.md`](screen-space-benchmark.md).
+The renderer also passed `cargo check` with `3dgs,debug_view,rdg_bench_support`;
+changed Rust files passed rustfmt. Independent review found no blocking contract
+issue in the PBR carriers, SSS/shadow consumers or history publication.

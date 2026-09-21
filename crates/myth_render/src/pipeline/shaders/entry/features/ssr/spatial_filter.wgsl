@@ -1,4 +1,5 @@
 {$ include 'modules/depth' $}
+{$ include 'entry/features/ssr/shading_normal' $}
 {$ include 'entry/features/ssr/surface' $}
 {$ include 'core/full_screen_vertex' $}
 
@@ -11,6 +12,8 @@
 @group(0) @binding(4) var s_linear: sampler;
 @group(0) @binding(5) var s_point: sampler;
 @group(0) @binding(6) var<uniform> u_ssr: SsrUniforms;
+@group(0) @binding(7) var t_specular_or_normal: texture_2d<f32>;
+@group(0) @binding(8) var t_indirect_specular: texture_2d<f32>;
 
 fn saturate(v: f32) -> f32 {
     return clamp(v, 0.0, 1.0);
@@ -66,6 +69,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (roughness > u_ssr.shading_params.x) {
         return vec4<f32>(0.0);
     }
+    let center_shading = ssr_load_world_shading_normal(t_specular_or_normal,
+        t_indirect_specular, center_surface.coord);
+    if (center_shading.w < 0.5) { return vec4<f32>(0.0); }
 
     let blur_factor = clamp(roughness / max(u_ssr.shading_params.x, 1e-4), 0.0, 1.0);
     if (blur_factor <= 0.05) {
@@ -109,12 +115,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
             let sample_linear = linearize_depth(sample_depth);
             let sample_normal = unpack_view_normal(sample_normal_packed);
+            let sample_shading = ssr_load_world_shading_normal(t_specular_or_normal,
+                t_indirect_specular, sample_surface.coord);
+            if (sample_shading.w < 0.5) { continue; }
             let depth_delta = center_linear - sample_linear;
             let depth_weight = exp(-(depth_delta * depth_delta) / (2.0 * depth_sigma * depth_sigma));
             let normal_weight = pow(saturate(dot(center_normal, sample_normal)), normal_power);
+            let shading_weight = pow(saturate(dot(center_shading.xyz, sample_shading.xyz)), normal_power);
             let luma_weight = exp(-abs(center_luma - perceptual_luma(sample.rgb)) / luma_phi);
             let spatial_weight = 1.0 / f32(abs(x) + abs(y) + 1);
-            let weight = spatial_weight * depth_weight * normal_weight * luma_weight;
+            let weight = spatial_weight * depth_weight * normal_weight * shading_weight * luma_weight;
 
             color_sum += sample.rgb * weight;
             confidence_sum += sample.a * weight;

@@ -1,4 +1,5 @@
 {$ include 'modules/depth' $}
+{$ include 'entry/features/ssr/shading_normal' $}
 {$ include 'entry/features/ssr/surface' $}
 {$ include 'core/full_screen_vertex' $}
 
@@ -17,6 +18,7 @@
 @group(1) @binding(8) var<uniform> u_ssr: SsrUniforms;
 @group(1) @binding(9) var t_raw_parallax: texture_2d<f32>;
 @group(1) @binding(10) var t_velocity: texture_2d<f32>;
+@group(1) @binding(11) var t_specular_or_normal: texture_2d<f32>;
 
 fn saturate(v: f32) -> f32 {
     return clamp(v, 0.0, 1.0);
@@ -43,7 +45,8 @@ fn sample_reflection_surface(pixel: vec2<i32>) -> SurfaceSample {
     return sample_surface_coord(resolve_full_res_coord(pixel));
 }
 
-fn sample_reflection(full_uv: vec2<f32>, full_linear: f32, full_normal: vec3<f32>) -> vec4<f32> {
+fn sample_reflection(full_uv: vec2<f32>, full_linear: f32, full_normal: vec3<f32>,
+    full_shading: vec3<f32>) -> vec4<f32> {
     let reflection_extent = vec2<i32>(textureDimensions(t_clean_reflection));
     let full_extent = vec2<i32>(i32(u_ssr.full_resolution.x), i32(u_ssr.full_resolution.y));
     if (all(reflection_extent == full_extent)) {
@@ -78,6 +81,9 @@ fn sample_reflection(full_uv: vec2<f32>, full_linear: f32, full_normal: vec3<f32
 
             let sample_linear = linearize_depth(sample_depth);
             let sample_normal = unpack_view_normal(sample_normal_packed);
+            let sample_shading = ssr_load_world_shading_normal(t_specular_or_normal,
+                t_indirect_specular, sample_surface.coord);
+            if (sample_shading.w < 0.5) { continue; }
             let bilinear_weight_x = select(1.0 - frac.x, frac.x, x == 1);
             let bilinear_weight_y = select(1.0 - frac.y, frac.y, y == 1);
             let spatial_weight = bilinear_weight_x * bilinear_weight_y;
@@ -89,7 +95,8 @@ fn sample_reflection(full_uv: vec2<f32>, full_linear: f32, full_normal: vec3<f32
                 saturate(dot(full_normal, sample_normal)),
                 u_ssr.shading_params.z
             );
-            let weight = spatial_weight * depth_weight * normal_weight;
+            let shading_weight = pow(saturate(dot(full_shading, sample_shading.xyz)), u_ssr.shading_params.z);
+            let weight = spatial_weight * depth_weight * normal_weight * shading_weight;
 
             color_sum += sample_reflection.rgb * weight;
             confidence_sum += sample_reflection.a * weight;
@@ -116,7 +123,7 @@ fn merge_environment_reflection(scene: vec3<f32>, environment: vec3<f32>,
 // the already denoised reflection moves differently. Alpha carries this mask
 // only across the adjacent SSR merge -> TAA edge; TAA restores alpha to one.
 fn reflection_reactivity(uv: vec2<f32>, full_depth: f32, full_normal: vec3<f32>,
-    roughness: f32, reflection_delta: vec3<f32>, merged: vec3<f32>) -> f32 {
+    full_shading: vec3<f32>, roughness: f32, reflection_delta: vec3<f32>, merged: vec3<f32>) -> f32 {
     let mirror_weight = 1.0 - smoothstep(0.1, 0.3, roughness);
     if (mirror_weight <= 0.0) { return 0.0; }
     let luminance = vec3<f32>(0.2126, 0.7152, 0.0722);
@@ -127,7 +134,10 @@ fn reflection_reactivity(uv: vec2<f32>, full_depth: f32, full_normal: vec3<f32>,
     let coord = clamp(vec2<i32>(full_uv_to_reflection_uv(uv, extent) * vec2<f32>(extent)),
         vec2<i32>(0), vec2<i32>(extent) - vec2<i32>(1));
     let representative = sample_reflection_surface(coord);
+    let representative_shading = ssr_load_world_shading_normal(t_specular_or_normal,
+        t_indirect_specular, representative.coord);
     if (representative.depth <= 0.0 || representative.normal_packed.a < 0.5
+        || representative_shading.w < 0.5 || dot(full_shading, representative_shading.xyz) < 0.9
         || dot(full_normal, unpack_view_normal(representative.normal_packed)) < 0.9
         || abs(linearize_depth(representative.depth) - full_depth) > max(0.01, full_depth * 0.05)) {
         // Bilateral upsampling can use a different, valid representative.
@@ -159,7 +169,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let view_normal = unpack_view_normal(normal_packed);
-    let reflection = sample_reflection(in.uv, linearize_depth(depth), view_normal);
+    let shading = ssr_load_world_shading_normal(t_specular_or_normal,
+        t_indirect_specular, surface.coord);
+    if (shading.w < 0.5) { return scene_color; }
+    let reflection = sample_reflection(in.uv, linearize_depth(depth), view_normal, shading.xyz);
     if (reflection.a <= 1e-4) {
         return scene_color;
     }
@@ -181,7 +194,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let merged = merge_environment_reflection(scene_color.rgb, base_specular, ssr_specular, blend);
     var alpha = scene_color.a;
     if (write_reactivity) {
-        alpha = reflection_reactivity(in.uv, linearize_depth(depth), view_normal, roughness,
+        alpha = reflection_reactivity(in.uv, linearize_depth(depth), view_normal, shading.xyz, roughness,
             (ssr_specular - base_specular) * blend, merged);
     }
     return vec4<f32>(merged, alpha);

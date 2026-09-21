@@ -12,6 +12,10 @@
 // is appended after the optional specular MRT.
 // which fills extra MRT targets with safe default values.
 
+$$ if HAS_MRT_REFLECTION_DATA is defined
+{$ include 'modules/normal_encoding' $}
+$$ endif
+
 struct FragmentOutput {
     @location(0) color: vec4<f32>,
 $$ if HAS_MRT_SPECULAR_DATA is defined
@@ -42,8 +46,11 @@ $$ if HAS_MRT_MATERIAL_DATA is defined
     out.material_data = vec4<f32>(main_color.rgb, 1.0);
 $$ endif
 $$ if HAS_MRT_REFLECTION_DATA is defined
+    // Outside the normal oct domain: custom/unlit material defaults cannot
+    // accidentally claim a valid reflection direction.
+    out.specular_data.a = 2.0;
     out.reflectance_data = vec4<f32>(0.0);
-    out.indirect_specular_data = vec4<f32>(0.0);
+    out.indirect_specular_data = vec4<f32>(0.0, 0.0, 0.0, 2.0);
 $$ endif
     return out;
 }

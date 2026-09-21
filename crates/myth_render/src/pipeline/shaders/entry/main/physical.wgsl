@@ -448,11 +448,16 @@ fn fs_main(
     $$ endif
 
     $$ if HAS_MRT_REFLECTION_DATA is defined
+    // SSR replaces the base lobe, so it follows the evaluated base normal map
+    // rather than the independent clearcoat normal or the depth surface plane.
+    // Each coordinate occupies its own binary16 channel; RGB remains HDR data.
+    let reflection_normal = normal_oct_encode(normal);
+    out.specular_data.a = reflection_normal.x;
     // Evaluated IOR/specular maps and layer attenuation, independent of lighting.
     out.reflectance_data = vec4<f32>(material.specular_color * base_layer_attenuation,
         material.specular_f90 * base_layer_attenuation);
     out.indirect_specular_data = vec4<f32>(
-        clamp(replaceable_specular, vec3<f32>(0.0), vec3<f32>(65000.0)), 0.0);
+        clamp(replaceable_specular, vec3<f32>(0.0), vec3<f32>(65000.0)), reflection_normal.y);
     $$ endif
     return out;
 }
