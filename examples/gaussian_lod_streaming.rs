@@ -2,7 +2,6 @@
 //! name = "MGS Native LOD Streaming"
 //! category = "Gaussian Splatting"
 //! description = "Native MGS Page/Region streaming with progressive LOD, honest pipeline telemetry, and optional cinematic effects."
-//! instructions = "Choose an MGS source (or an SSOG compatibility source), inspect the live pipeline, press R to replay the optional Cinematic Effect, and H to hide the UI."
 //! order = 530
 //! features = ["3dgs", "3dgs-sog"]
 //!

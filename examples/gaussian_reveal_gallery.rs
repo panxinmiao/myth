@@ -2,7 +2,6 @@
 //! name = "3DGS Reveal Gallery"
 //! category = "Gaussian Splatting"
 //! description = "Format-agnostic Radial, dual-wave, and grid Reveal playback for MGS, PLY, NPZ, SPZ, SOG, and Streamed SOG assets."
-//! instructions = "Open a Gaussian asset, select Reveal profile 1/2/3, press R to replay, and H to hide the UI."
 //! order = 535
 //! features = ["3dgs-npz", "3dgs-spz", "3dgs-sog"]
 //!
