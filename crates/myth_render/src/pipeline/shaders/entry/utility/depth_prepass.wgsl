@@ -167,12 +167,12 @@ $$ if OUTPUT_NORMAL
 struct FragmentOutput {
     @location(0) normal: vec4<f32>,
 
-    $$ if USE_SCREEN_SPACE_FEATURES
+    $$ if OUTPUT_FEATURE_ID is defined
     @location(1) feature_id: vec2<u32>,
     $$ endif
 
     $$ if HAS_VELOCITY_TARGET is defined
-        $$ if USE_SCREEN_SPACE_FEATURES
+        $$ if OUTPUT_FEATURE_ID is defined
     @location(2) velocity: vec4<f32>,
         $$ else
     @location(1) velocity: vec4<f32>,
@@ -195,7 +195,7 @@ fn fs_main(varyings: VertexOutput) -> FragmentOutput {
     out.normal = vec4<f32>(0.5, 0.5, 1.0, 1.0);
     $$ endif
 
-    $$ if USE_SCREEN_SPACE_FEATURES
+    $$ if OUTPUT_FEATURE_ID is defined
     out.feature_id = vec2<u32>(u_material.sss_id, u_material.ssr_id);
     $$ endif
 

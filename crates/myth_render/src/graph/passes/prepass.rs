@@ -58,7 +58,7 @@ pub struct PrepassOutputs {
     pub scene_depth: TextureNodeId,
     /// View-space normals (if screen-space effects require them).
     pub scene_normals: Option<TextureNodeId>,
-    /// Feature-ID colour attachment (if SSS/SSR require it).
+    /// Feature-ID colour attachment for screen-space subsurface scattering.
     pub feature_id: Option<TextureNodeId>,
     /// Screen-space velocity buffer for TAA reprojection (`None` when
     /// TAA is not active). Format: `Rgba16Float`; ZW carry previous depth/validity.

@@ -42,12 +42,19 @@ fn setup(mode: GpuDrivenMode) -> Engine {
     geometry.set_indices(&[0, 1, 2, 0, 2, 3]);
     geometry.compute_bounding_volume();
     let geometry = engine.assets.geometries.add(geometry);
+    let sss_id = engine
+        .assets
+        .sss_registry
+        .write()
+        .add(&myth::resources::SssProfile::new(Vec3::ONE, 0.05))
+        .unwrap();
     let material = engine.assets.materials.add(
         PhysicalMaterial::new(Vec4::new(0.8, 0.25, 0.1, 1.0))
             .with_metalness(1.0)
             .with_roughness(0.45)
             .with_clearcoat(0.4, 0.25)
-            .with_sheen(Vec3::new(0.15, 0.05, 0.02), 0.5),
+            .with_sheen(Vec3::new(0.15, 0.05, 0.02), 0.5)
+            .with_sss_id(sss_id),
     );
     let scene = engine.scene_manager.create_active();
     // One shared geometry/material cohort reaches Auto's GPU threshold without
@@ -142,11 +149,48 @@ fn assert_backend(engine: &Engine, mode: GpuDrivenMode) {
 
 #[test]
 fn dense_gpu_opaque_ssr_ssgi_taa_matches_cpu_readback() {
+    // After the original temporal sequence, exercise actual prepass attachment
+    // transitions. For this pure metal, SSSS must consume the nonzero feature ID
+    // and restore sharp specular; skipping that path makes the readback black.
+    let transitions = [
+        (true, false, false),
+        (true, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, true, true),
+        (false, false, true),
+    ];
     let mut reference = Vec::new();
     for mode in [GpuDrivenMode::Off, GpuDrivenMode::Auto] {
         let mut engine = setup(mode);
-        for frame in 0..12 {
+        for frame in 0..12 + transitions.len() * 3 {
+            if frame >= 12 && (frame - 12) % 3 == 0 {
+                let (ssr, ssss, taa) = transitions[(frame - 12) / 3];
+                let scene = engine.scene_manager.active_scene_mut().unwrap();
+                scene.ssgi.set_enabled(false);
+                scene.ssr.set_enabled(ssr);
+                scene.ssss.set_enabled(ssss);
+                let camera = scene.active_camera.unwrap();
+                scene.camera_mut(camera).unwrap().set_aa_mode(if taa {
+                    AntiAliasingMode::TAA(TaaSettings {
+                        feedback_weight: 0.9,
+                        sharpen_intensity: 0.0,
+                    })
+                } else {
+                    AntiAliasingMode::None
+                });
+            }
             let pixels = render(&mut engine);
+            #[cfg(feature = "rdg_bench_support")]
+            if frame >= 12 {
+                let resources = engine.renderer.latest_rdg_resource_names().unwrap();
+                let (_, ssss, _) = transitions[(frame - 12) / 3];
+                assert_eq!(
+                    resources.contains(&"Feature_ID"),
+                    ssss,
+                    "frame {frame}: only SSSS consumes the feature-ID attachment"
+                );
+            }
             if mode == GpuDrivenMode::Off {
                 reference.push(pixels);
             } else {

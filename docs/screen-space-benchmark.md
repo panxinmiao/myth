@@ -134,6 +134,50 @@ prefer alternating old/new executables, and inspect distributions rather than
 one minimum or one median. CPU timings can require an otherwise idle-machine
 repeat before making a small-cost claim.
 
+## Isolated Feature-ID attachment comparison
+
+The unused SSR-only `Feature_ID` attachment was measured separately from the
+normal-map and ray-traversal changes. The candidate was built from the same
+isolated `6b3fd418` tree with only the following production changes: request
+Feature-ID for SSSS, keep normals explicitly requested by SSR, and gate the
+prepass's Feature-ID output/velocity location on `OUTPUT_FEATURE_ID`. The scene,
+harness and other renderer/shader code match the frozen baseline.
+
+Each resolution/path ran old→new and then new→old, for 16 runs with 180 samples
+each. Team GPU tests and compilation were paused during timing. Every run
+received all samples, with lag one and zero timestamp errors/drops. The exact
+source patch, manifest, binary hash, run script and paired results are stored in
+`target/screen-space-bench/feature-id-only/`; individual reports use
+`feature-id-r1-old`, `feature-id-r1-new`, `feature-id-r2-new` and
+`feature-id-r2-old` tags.
+
+| Showroom case | Prepass old median (ms) | Prepass new median (ms) | Paired prepass reduction, two rounds |
+| --- | ---: | ---: | ---: |
+| 1080p static | 0.116736 | 0.084992 | 27.83% / 27.83% |
+| 1080p yaw | 0.113664 | 0.081920 | 28.07% / 27.93% |
+| 4K static | 0.431104 | 0.313344 | 27.21% / 27.19% |
+| 4K yaw | 0.418816 / 0.419840 | 0.303104 | 27.75% / 28.02% |
+
+The smaller prepass cost repeats in both orders: about **0.032 ms at 1080p** and
+**0.116–0.118 ms at 4K**. Matched renderer-frame full-encoder reduction medians
+range from **−0.97% to +1.16%**, with inconsistent direction at 1080p; this does
+not establish a stable whole-frame speedup. CPU/Submit distributions also vary
+between runs and do not establish a CPU improvement. Removing the attachment
+eliminates a nominal 2 bytes/pixel output (3.955 MiB at 1080p, 15.820 MiB at 4K);
+these are descriptor sizes, not measured resident VRAM or guaranteed pool-peak
+savings.
+
+All four second-round old/new PNG pairs match exactly. First-round static
+images differ in only 17 RGB channels at 1080p and 58 at 4K, by one byte value.
+The first 1080p yaw pair has maximum channel difference 18 and mean absolute
+difference 0.003226 on the 0–255 scale. That difference also occurs between the
+candidate's own repeated runs; both 4K yaw old/new pairs match exactly while
+repeating either executable changes some channels by up to 12. Thus fixed
+camera/frame phases do not guarantee bitwise-identical final temporal images
+across processes. These observations do not show a repeatable image change
+caused by removing Feature-ID; the repeat-image comparison is retained alongside
+the timing artifacts rather than hiding the nonzero first-round differences.
+
 ## Memory limitation
 
 This baseline has no GPU memory/VRAM telemetry. JSON reports explicitly mark
