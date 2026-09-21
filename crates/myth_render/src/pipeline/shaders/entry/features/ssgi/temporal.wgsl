@@ -44,10 +44,6 @@ fn luminance(color: vec3<f32>) -> f32 {
     return dot(max(color, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-fn perceptual_luma(color: vec3<f32>) -> f32 {
-    return log2(1.0 + luminance(color));
-}
-
 fn sign_not_zero(v: f32) -> f32 {
     return select(-1.0, 1.0, v >= 0.0);
 }
@@ -213,7 +209,7 @@ fn ssgi_short_history_variance(raw_pixel: vec2<i32>, raw_extent: vec2<i32>,
                 || depth_delta > u_ssgi.reprojection_params.z * max(current_linear, 1.0)) {
                 continue;
             }
-            let sample_luma = perceptual_luma(get_safe_raw_color(sample_coord, raw_extent).rgb);
+            let sample_luma = luminance(get_safe_raw_color(sample_coord, raw_extent).rgb);
             let weight = exp(-0.5 * f32(x * x + y * y));
             luma_m1 += sample_luma * weight;
             luma_m2 += sample_luma * sample_luma * weight;
@@ -264,7 +260,9 @@ fn ssgi_resolve_temporal(in: VertexOutput) -> TemporalOutput {
     let mean = moment1 / 9.0;
     let variance = max(moment2 / 9.0 - mean * mean, vec3<f32>(0.0));
     let std_dev = sqrt(variance);
-    let current_luma = perceptual_luma(current_raw.rgb);
+    // RGB is accumulated linearly, so its luminance moments must use the same
+    // domain. Moments of log(raw) underestimate sparse bright-sample noise.
+    let current_luma = luminance(current_raw.rgb);
     let current_moments = vec2<f32>(current_luma, current_luma * current_luma);
     var accumulated_moments = current_moments;
 
@@ -320,7 +318,10 @@ fn ssgi_resolve_temporal(in: VertexOutput) -> TemporalOutput {
         filtered_variance = max(filtered_variance,
             spatial_variance * short_history / max(indirect.a, 1.0));
     }
-    out.history_meta = vec4<f32>(oct_encode(current_normal), log2(1.0 + current_linear), filtered_variance);
+    // Metadata is RGBA16F even though the moments are RG32F. Saturate only
+    // uncertainty when a custom firefly limit permits very bright samples.
+    out.history_meta = vec4<f32>(oct_encode(current_normal), log2(1.0 + current_linear),
+        min(filtered_variance, 65504.0));
     out.moments = accumulated_moments;
     return out;
 }

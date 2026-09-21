@@ -30,7 +30,9 @@ fn ssgi_input_variance(pixel: vec2<i32>) -> f32 {
 }
 
 fn ssgi_filtered_variance(weighted_variance: f32, weight_sum: f32) -> f32 {
-    return weighted_variance / max(weight_sum * weight_sum, 1e-8);
+    // Variance attachments are R16F; finite saturation avoids Inf * zero
+    // during a later level when a custom firefly limit is disabled.
+    return min(weighted_variance / max(weight_sum * weight_sum, 1e-8), 65504.0);
 }
 
 fn saturate(v: f32) -> f32 {
@@ -52,9 +54,8 @@ fn half_pixel_to_uv(half_pixel: vec2<u32>) -> vec2<f32> {
 
 {$ include 'entry/features/ssgi/sampling' $}
 
-fn perceptual_luma(color: vec3<f32>) -> f32 {
-    let clamped = max(color, vec3<f32>(0.0));
-    return log2(1.0 + dot(clamped, vec3<f32>(0.2126, 0.7152, 0.0722)));
+fn luminance(color: vec3<f32>) -> f32 {
+    return dot(max(color, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
 fn ssgi_atrous_filter(in: VertexOutput) -> AtrousOutput {
@@ -74,7 +75,7 @@ fn ssgi_atrous_filter(in: VertexOutput) -> AtrousOutput {
 
     let center_linear = linearize_depth(center_depth);
     let center_normal = unpack_view_normal(center_normal_packed);
-    let center_luma = perceptual_luma(center.rgb);
+    let center_luma = luminance(center.rgb);
     let spatial_variance = ssgi_input_variance(vec2<i32>(center_pixel));
     let variance_sigma = sqrt(spatial_variance);
     let estimated_variance = max(variance_sigma, 1e-3);
@@ -125,7 +126,7 @@ fn ssgi_atrous_filter(in: VertexOutput) -> AtrousOutput {
                 u_ssgi.lighting_params.z
             );
 
-            let sample_luma = perceptual_luma(sample_indirect.rgb);
+            let sample_luma = luminance(sample_indirect.rgb);
             let luma_delta = abs(center_luma - sample_luma);
             let luma_weight = exp(-luma_delta / max(luma_phi, 1e-4));
             let spatial_weight = KERNEL_WEIGHTS[u32(abs(x))] * KERNEL_WEIGHTS[u32(abs(y))];

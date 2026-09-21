@@ -11,6 +11,9 @@ use wgpu::util::DeviceExt;
 #[path = "ssgi_raw_shader_tests.rs"]
 mod raw;
 
+#[path = "ssgi_denoise_shader_tests.rs"]
+mod denoise;
+
 #[test]
 fn ssgi_reprojection_validates_previous_depth_world_normal_and_sampling_phase() {
     let gpu = pollster::block_on(SharedTestContext::new_headless(
@@ -329,7 +332,7 @@ fn cs_contract() {
         (values[15] - 1.0 / (0.88_f32.powi(2) / 8.0 + 0.12_f32.powi(2))).abs() < 1e-5,
         "history grows across camera rotation, forward motion and phase change"
     );
-    let luma = (1.0_f32 + 2.0 * 0.2126 + 0.7152 + 0.5 * 0.0722).log2();
+    let luma = 2.0 * 0.2126 + 0.7152 + 0.5 * 0.0722;
     assert!((values[16] - 0.12 * luma).abs() < 1e-5);
     assert!((values[17] - 0.12 * luma * luma).abs() < 1e-5);
     assert!(
