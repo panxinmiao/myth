@@ -330,3 +330,31 @@ headless integration tests, including SSR yaw/orbit contour motion, temporal
 feature transitions, CPU/GPU submission parity, alpha-mask depth and post-TAA
 transparent coverage. The optional TAA benchmark was run separately twice;
 the longer SSR image diagnostic remains available for targeted investigation.
+
+## SSGI continuous reach and shared Hi-Z hit refinement
+
+SSGI now shares SSR's homogeneous frustum clipping. A ray's visible segment
+is retained when its requested endpoint leaves the screen, including the
+jittered border and perspective/orthographic near and far planes. Lighting
+uses the continuous intersection for bilinear radiance sampling; depth and
+normal validation still use the discrete hit texel.
+
+The shared Hi-Z refinement also validates its final right endpoint. Previously,
+five midpoint probes could all precede a valid intersection in the last 1/32
+of the candidate interval. That discarded the hit. A candidate ending in a
+depth hole or outside the thickness allowance is rejected using its own depth,
+and traversal continues so it can reach a later valid surface.
+
+A GPU regression renders the production SSGI raw fragment entry point against
+analytic planes and a linear radiance ramp. Before this change, extending the
+same ray from 1.84 to 1.88 or 40 world units erased a visible hit. A 41-position
+subpixel sweep also showed texel-sized color steps and one missed intersection.
+After the fix all 41 positions hit, maximum radiance error is 0.03072 pixels
+and maximum step is 0.09375 pixels (the intended motion is 0.05 pixels).
+The depth-hole fixture remains empty; a further plane behind the hole is found.
+
+Validation on 2026-09-22 passed the raw SSGI behavioral regression, existing
+SSGI reprojection/variance/filter tests, SSR continuous-frustum-clipping tests,
+and the Hi-Z odd-viewport last-row regression. These synthetic checks establish
+the specific correctness fixes; complete example performance is recorded
+separately by the screen-space benchmark.

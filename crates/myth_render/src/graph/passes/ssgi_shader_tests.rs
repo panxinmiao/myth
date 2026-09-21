@@ -8,6 +8,9 @@ use myth_resources::ssgi::SsgiSettings;
 use myth_resources::uniforms::RenderStateUniforms;
 use wgpu::util::DeviceExt;
 
+#[path = "ssgi_raw_shader_tests.rs"]
+mod raw;
+
 #[test]
 fn ssgi_reprojection_validates_previous_depth_world_normal_and_sampling_phase() {
     let gpu = pollster::block_on(SharedTestContext::new_headless(

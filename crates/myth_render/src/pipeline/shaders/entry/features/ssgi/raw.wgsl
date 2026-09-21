@@ -1,5 +1,6 @@
 {$ include 'core/full_screen_vertex' $}
 {$ include 'modules/raymarch/hiz_traversal' $}
+{$ include 'modules/raymarch/frustum_clip' $}
 
 {{ struct_definitions }}
 {{ binding_code }}
@@ -128,24 +129,24 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let max_distance = u_ssgi.ray_params.y;
     let thickness = u_ssgi.ray_params.z;
     let trace_start_distance = max(u_ssgi.ray_params.w, 0.01);
-    let trace_start = view_pos + ray_dir * trace_start_distance;
+    if (max_distance <= trace_start_distance) {
+        return vec4<f32>(fallback, 1.0);
+    }
+    let clipped_ray = clip_view_ray_to_frustum(
+        view_pos + ray_dir * trace_start_distance,
+        view_pos + ray_dir * max_distance,
+        u_render_state.unjittered_projection_matrix, u_render_state.jitter);
+    if (!clipped_ray.valid) {
+        return vec4<f32>(fallback, 1.0);
+    }
+    let trace_start = clipped_ray.start;
+    let ray_end = clipped_ray.end;
     let trace_start_projected = project_view_position(trace_start);
-    if (!trace_start_projected.valid) {
-        return vec4<f32>(fallback, 1.0);
-    }
-
-    var trace_distance = max_distance;
-    var ray_end = view_pos + ray_dir * trace_distance;
-    var ray_end_projected = project_view_position(ray_end);
-    for (var retry: u32 = 0u; retry < 4u && !ray_end_projected.valid; retry++) {
-        trace_distance *= 0.5;
-        ray_end = view_pos + ray_dir * trace_distance;
-        ray_end_projected = project_view_position(ray_end);
-    }
-
-    if (!ray_end_projected.valid) {
-        return vec4<f32>(fallback, 1.0);
-    }
+    let ray_end_projected = project_view_position(ray_end);
+    // The segment is already inside the actual raster frustum. Clamp endpoint
+    // roundoff only; testing the unjittered bounds would discard its border.
+    let trace_start_uv = clamp(trace_start_projected.jittered_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let ray_end_uv = clamp(ray_end_projected.jittered_uv, vec2<f32>(0.0), vec2<f32>(1.0));
 
     let clip_start = project_unjittered_clip(trace_start);
     let clip_end = project_unjittered_clip(ray_end);
@@ -156,8 +157,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let trace = trace_screen_space_ray_hiz(
         HiZTraceSegment(
-            trace_start_projected.jittered_uv * u_ssgi.full_resolution.xy,
-            ray_end_projected.jittered_uv * u_ssgi.full_resolution.xy,
+            trace_start_uv * u_ssgi.full_resolution.xy,
+            ray_end_uv * u_ssgi.full_resolution.xy,
             q0,
             q1,
             k0,
@@ -217,8 +218,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
-    let hit_unjittered_uv = jittered_to_unjittered_uv(trace.uv);
-    let source_color = max(textureSampleLevel(t_source_color, s_linear, trace.uv, 0.0).rgb,
+    // Geometry validation uses the hit texel above, while radiance follows the
+    // continuous ray intersection so a smooth source does not step by texels.
+    let hit_unjittered_uv = jittered_to_unjittered_uv(trace.ray_uv);
+    let source_color = max(textureSampleLevel(t_source_color, s_linear, trace.ray_uv, 0.0).rgb,
         vec3<f32>(0.0)) * edge_vignette(hit_unjittered_uv);
 
     // Cosine-weighted hemisphere sampling already accounts for the receiving

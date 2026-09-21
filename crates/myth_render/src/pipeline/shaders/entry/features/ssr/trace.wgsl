@@ -1,5 +1,6 @@
 {$ include 'core/full_screen_vertex' $}
 {$ include 'modules/raymarch/hiz_traversal' $}
+{$ include 'modules/raymarch/frustum_clip' $}
 
 {{ struct_definitions }}
 {{ binding_code }}
@@ -126,45 +127,11 @@ fn project_view_position(view_pos: vec3<f32>) -> ProjectedSample {
     return ProjectedSample(unjittered_uv, jittered_uv, in_bounds);
 }
 
-// Clip a view-space segment against the actual jittered depth/color raster.
-// Homogeneous clipping preserves a straight ray through perspective and avoids
-// snapping the ray's reach to powers of two when its endpoint leaves the screen.
-struct SsrViewSegment {
-    start: vec3<f32>,
-    end: vec3<f32>,
-    valid: bool,
-};
+alias SsrViewSegment = ViewRaySegment;
 
 fn clip_ssr_ray_to_frustum(start: vec3<f32>, end: vec3<f32>) -> SsrViewSegment {
-    let start_clip = project_unjittered_clip(start);
-    let end_clip = project_unjittered_clip(end);
-    let jitter = u_render_state.jitter;
-    let planes = array<vec4<f32>, 6>(
-        vec4<f32>(1.0, 0.0, 0.0, 1.0 + jitter.x),
-        vec4<f32>(-1.0, 0.0, 0.0, 1.0 - jitter.x),
-        vec4<f32>(0.0, 1.0, 0.0, 1.0 + jitter.y),
-        vec4<f32>(0.0, -1.0, 0.0, 1.0 - jitter.y),
-        vec4<f32>(0.0, 0.0, -1.0, 1.0), // reverse-Z near: z <= w
-        vec4<f32>(0.0, 0.0, 1.0, 0.0),  // reverse-Z far: z >= 0
-    );
-    var enter = 0.0;
-    var exit = 1.0;
-    for (var i = 0u; i < 6u; i++) {
-        let first = dot(start_clip, planes[i]);
-        let last = dot(end_clip, planes[i]);
-        if (first < 0.0 && last < 0.0) {
-            return SsrViewSegment(start, end, false);
-        }
-        if (first < 0.0) {
-            enter = max(enter, -first / (last - first));
-        } else if (last < 0.0) {
-            exit = min(exit, -first / (last - first));
-        }
-    }
-    if (enter >= exit) {
-        return SsrViewSegment(start, end, false);
-    }
-    return SsrViewSegment(mix(start, end, enter), mix(start, end, exit), true);
+    return clip_view_ray_to_frustum(start, end,
+        u_render_state.unjittered_projection_matrix, u_render_state.jitter);
 }
 
 fn ssr_biased_trace_segment(surface: vec3<f32>, normal: vec3<f32>, direction: vec3<f32>,

@@ -91,12 +91,6 @@ fn hiz_refine_hit(
 
     var left = start_t;
     var right = end_t;
-    var found = false;
-    var hit_uv = vec2<f32>(0.0);
-    var hit_ray_uv = vec2<f32>(0.0);
-    var hit_view_pos = vec3<f32>(0.0);
-    var hit_depth = 0.0;
-    var hit_scene_depth = 0.0;
 
     for (var refine = 0u; refine < 5u; refine++) {
         let mid = 0.5 * (left + right);
@@ -115,20 +109,25 @@ fn hiz_refine_hit(
             left = mid;
         } else {
             right = mid;
-            hit_uv = (vec2<f32>(coord) + vec2<f32>(0.5)) / config.screen_size;
-            hit_ray_uv = hiz_ray_pixel(segment, mid) / config.screen_size;
-            hit_view_pos = hiz_ray_view_position(segment, mid);
-            hit_depth = ray_depth;
-            hit_scene_depth = scene_depth;
-            found = true;
         }
     }
 
-    if (!found) {
+    // The crossing may lie beyond every tested midpoint. Preserve the final
+    // right endpoint, but validate its own texel: the candidate cell's depth
+    // cannot establish a hit after crossing a silhouette or an empty texel.
+    let ray_pixel = hiz_ray_pixel(segment, right);
+    let coord = clamp(vec2<i32>(clamp(ray_pixel, vec2<f32>(0.0), max_coord)),
+        vec2<i32>(0), max_coord_i);
+    let scene_depth = textureLoad(depth_texture, coord, 0);
+    let scene_linear = projection_depth_to_view_depth(config.inverse_projection, scene_depth);
+    let ray_depth = hiz_ray_linear_depth(segment, right, config.near_plane);
+    if (scene_depth <= 0.0 || ray_depth < scene_linear
+        || ray_depth > scene_linear + hiz_scaled_thickness(config, scene_linear)) {
         return hiz_trace_miss(iteration_count);
     }
-
-    return RaymarchResult(true, hit_uv, hit_ray_uv, hit_view_pos, hit_depth, hit_scene_depth, iteration_count);
+    return RaymarchResult(true, (vec2<f32>(coord) + vec2<f32>(0.5)) / config.screen_size,
+        ray_pixel / config.screen_size, hiz_ray_view_position(segment, right),
+        ray_depth, scene_depth, iteration_count);
 }
 
 fn trace_screen_space_ray_hiz(
@@ -190,7 +189,7 @@ fn trace_screen_space_ray_hiz(
                     continue;
                 }
 
-                return hiz_refine_hit(
+                let refined = hiz_refine_hit(
                     segment,
                     config,
                     depth_texture,
@@ -198,6 +197,13 @@ fn trace_screen_space_ray_hiz(
                     boundary_t,
                     iter + 1u,
                 );
+                if (refined.hit) {
+                    return refined;
+                }
+                // A candidate interval can cross into background or a different
+                // surface. Keep searching for later valid geometry on the ray.
+                current_t = boundary_t;
+                continue;
             }
 
             current_mip -= 1u;
