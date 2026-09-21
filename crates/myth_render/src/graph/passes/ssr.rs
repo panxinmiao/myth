@@ -35,7 +35,7 @@ const SSR_RUNTIME_HISTORY_MASK: u32 = SSR_HISTORY_FLAG_VALID | SSR_HISTORY_FLAG_
 
 fn ssr_trace_resolution(width: u32, height: u32, half_resolution: bool) -> (u32, u32) {
     if half_resolution {
-        ((width / 2).max(1), (height / 2).max(1))
+        (width.div_ceil(2).max(1), height.div_ceil(2).max(1))
     } else {
         (width.max(1), height.max(1))
     }
@@ -185,6 +185,7 @@ impl SsrFeature {
             1.0 / size.0.max(1) as f32,
             1.0 / size.1.max(1) as f32,
         );
+        uniforms.projection_inverse = camera.unjittered_projection.inverse();
         // Sampling advances with this history domain, even when cameras alternate.
         uniforms.frame_params.x = temporal_serial as u32;
         uniforms.temporal_params.z = camera.near.max(0.0001);
@@ -255,6 +256,8 @@ impl SsrFeature {
         velocity: TextureNodeId,
         material_mrt: TextureNodeId,
         specular_mrt: TextureNodeId,
+        reflectance_mrt: TextureNodeId,
+        indirect_specular_mrt: TextureNodeId,
     ) -> SsrOutputs {
         let raw_feature = &mut self.raw;
         let temporal_feature = &mut self.temporal;
@@ -296,7 +299,10 @@ impl SsrFeature {
                     builder.read_texture(current_color);
                     builder.read_texture(scene_hiz);
                     builder.read_texture(material_mrt);
+                    // Keep the fixed opaque MRT layout live for trace-only debug roots too.
                     builder.read_texture(specular_mrt);
+                    builder.read_texture(reflectance_mrt);
+                    builder.read_texture(indirect_specular_mrt);
 
                     let uniforms_buffer = builder.create_buffer("SSR_Uniforms", uniforms_desc);
                     let output_reflection = builder.create_texture("SSR_Raw_Reflection", raw_desc);
@@ -314,7 +320,7 @@ impl SsrFeature {
                         source_color: current_color,
                         scene_hiz,
                         material_mrt,
-                        specular_mrt,
+                        reflectance_mrt,
                         uniforms: uniforms_buffer,
                         output_reflection,
                         output_diagnostic,
@@ -406,7 +412,7 @@ impl SsrFeature {
                 builder.read_texture(current_color);
                 builder.read_texture(clean_reflection);
                 builder.read_texture(material_mrt);
-                builder.read_texture(specular_mrt);
+                builder.read_texture(indirect_specular_mrt);
                 builder.read_texture(scene_depth);
                 builder.read_texture(scene_normals);
                 builder.read_buffer(uniforms_buffer);
@@ -418,7 +424,7 @@ impl SsrFeature {
                     current_color,
                     clean_reflection,
                     material_mrt,
-                    specular_mrt,
+                    indirect_specular_mrt,
                     scene_depth,
                     scene_normals,
                     uniforms: uniforms_buffer,
@@ -925,7 +931,7 @@ struct SsrTraceNode<'a> {
     source_color: TextureNodeId,
     scene_hiz: TextureNodeId,
     material_mrt: TextureNodeId,
-    specular_mrt: TextureNodeId,
+    reflectance_mrt: TextureNodeId,
     uniforms: BufferNodeId,
     output_reflection: TextureNodeId,
     output_diagnostic: Option<TextureNodeId>,
@@ -957,7 +963,7 @@ impl<'a> PassNode<'a> for SsrTraceNode<'a> {
                 .bind_texture(2, self.source_color)
                 .bind_texture(3, self.scene_hiz)
                 .bind_texture(4, self.material_mrt)
-                .bind_texture(5, self.specular_mrt)
+                .bind_texture(5, self.reflectance_mrt)
                 .bind_common_sampler(6, CommonSampler::LinearClamp)
                 .bind_common_sampler(7, CommonSampler::NearestClamp)
                 .bind_buffer(8, self.uniforms)
@@ -1131,7 +1137,7 @@ struct SsrMergeNode<'a> {
     current_color: TextureNodeId,
     clean_reflection: TextureNodeId,
     material_mrt: TextureNodeId,
-    specular_mrt: TextureNodeId,
+    indirect_specular_mrt: TextureNodeId,
     scene_depth: TextureNodeId,
     scene_normals: TextureNodeId,
     uniforms: BufferNodeId,
@@ -1150,7 +1156,7 @@ impl<'a> PassNode<'a> for SsrMergeNode<'a> {
                 0 => self.current_color,
                 1 => self.clean_reflection,
                 2 => self.material_mrt,
-                3 => self.specular_mrt,
+                3 => self.indirect_specular_mrt,
                 4 => self.scene_depth,
                 5 => self.scene_normals,
                 6 => CommonSampler::LinearClamp,
@@ -1336,7 +1342,7 @@ mod tests {
                 2,
                 (1921, 1080),
             );
-            assert_eq!(odd_resize.trace_resolution, (960, 540));
+            assert_eq!(odd_resize.trace_resolution, (961, 540));
             assert!(!odd_resize.history.valid);
         }
 
@@ -1488,7 +1494,7 @@ mod tests {
             };
             let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
             let outputs = feature.add_to_graph(
-                &mut ctx, snapshot, color, depth, data, data, data, data, data,
+                &mut ctx, snapshot, color, depth, data, data, data, data, data, data, data,
             );
             let root = match demand {
                 #[cfg(feature = "debug_view")]

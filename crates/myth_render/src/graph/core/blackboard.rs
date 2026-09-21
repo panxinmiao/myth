@@ -59,6 +59,9 @@ pub struct GraphBlackboard {
     /// does not restore an older ID after the hook stage.
     pub scene_depth: Option<TextureNodeId>,
     /// Reverse-Z Hi-Z pyramid storing the maximum depth per mip texel.
+    /// The base texture may be padded beyond the viewport to preserve complete
+    /// power-of-two cells. Integer pixel/mip coordinates stay unchanged;
+    /// normalized viewport UVs need a viewport / texture-extent scale.
     ///
     /// The engine publishes this only when it was built from the exact logical
     /// version in `scene_depth`. A hook that replaces `scene_depth` is likewise
@@ -111,6 +114,17 @@ pub enum HookStage {
     /// capture branch is wired earlier and therefore does not include passes
     /// injected at this stage.
     AfterPostProcess,
+}
+
+/// Depth coverage requested by a custom pass. Existing hooks default to
+/// `OutputGrid` so their post-TAA occlusion stays compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HookDepthRequirement {
+    /// The hook does not read scene depth. It can avoid post-TAA depth work.
+    None,
+    /// Scene depth matching the unjittered output grid after TAA.
+    #[default]
+    OutputGrid,
 }
 
 /// A one-shot, builder-time callback that injects passes into one frame's

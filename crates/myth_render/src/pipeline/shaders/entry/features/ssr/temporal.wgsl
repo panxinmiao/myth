@@ -1,3 +1,4 @@
+{$ include 'modules/depth' $}
 {$ include 'core/full_screen_vertex' $}
 
 {{ struct_definitions }}
@@ -43,6 +44,12 @@ fn unpack_view_normal(packed: vec4<f32>) -> vec3<f32> {
     return normalize(select(vec3<f32>(0.0, 0.0, 1.0), raw, dot(raw, raw) > 1e-5));
 }
 
+fn world_space_normal(view_normal: vec3<f32>) -> vec3<f32> {
+    let view_to_world = transpose(mat3x3<f32>(u_render_state.view_matrix[0].xyz,
+        u_render_state.view_matrix[1].xyz, u_render_state.view_matrix[2].xyz));
+    return normalize(view_to_world * view_normal);
+}
+
 fn sign_not_zero(v: f32) -> f32 {
     return select(-1.0, 1.0, v >= 0.0);
 }
@@ -75,7 +82,7 @@ fn oct_decode(encoded: vec2<f32>) -> vec3<f32> {
 }
 
 fn linearize_depth(z: f32) -> f32 {
-    return u_ssr.temporal_params.z / max(z, 0.0001);
+    return projection_depth_to_view_depth(u_ssr.projection_inverse, z);
 }
 
 fn jitter_uv_offset() -> vec2<f32> {
@@ -90,36 +97,7 @@ fn jitter_history_uv(uv: vec2<f32>) -> vec2<f32> {
     return uv + prev_jitter_uv_offset() - jitter_uv_offset();
 }
 
-fn resolve_full_res_coord(pixel: vec2<i32>) -> vec2<i32> {
-    let full_extent = vec2<i32>(i32(u_ssr.full_resolution.x), i32(u_ssr.full_resolution.y));
-    let scale = select(vec2<i32>(1, 1), vec2<i32>(2, 2), u_ssr.denoise_params.y != 0u);
-    return clamp(pixel * scale, vec2<i32>(0, 0), full_extent - vec2<i32>(1, 1));
-}
-
-fn full_res_coord_to_uv(coord: vec2<i32>) -> vec2<f32> {
-    return (vec2<f32>(coord) + vec2<f32>(0.5, 0.5)) / u_ssr.full_resolution.xy;
-}
-
-fn sample_dilated_velocity(full_res_coord: vec2<i32>) -> vec2<f32> {
-    let full_extent = vec2<i32>(i32(u_ssr.full_resolution.x), i32(u_ssr.full_resolution.y));
-    let max_coord = full_extent - vec2<i32>(1, 1);
-
-    var closest_depth = textureLoad(t_depth, clamp(full_res_coord, vec2<i32>(0, 0), max_coord), 0);
-    var closest_coord = clamp(full_res_coord, vec2<i32>(0, 0), max_coord);
-
-    for (var y: i32 = -1; y <= 1; y++) {
-        for (var x: i32 = -1; x <= 1; x++) {
-            let coord = clamp(full_res_coord + vec2<i32>(x, y), vec2<i32>(0, 0), max_coord);
-            let depth = textureLoad(t_depth, coord, 0);
-            if (depth > closest_depth) {
-                closest_depth = depth;
-                closest_coord = coord;
-            }
-        }
-    }
-
-    return textureLoad(t_velocity, closest_coord, 0).rg;
-}
+{$ include 'entry/features/ssr/surface' $}
 
 fn get_safe_raw_reflection(pixel: vec2<i32>, extent: vec2<i32>) -> vec4<f32> {
     let coord = clamp(pixel, vec2<i32>(0, 0), extent - vec2<i32>(1, 1));
@@ -155,6 +133,7 @@ fn clip_towards_aabb_center(
 fn sample_valid_history(
     validation_world_normal: vec3<f32>,
     expected_prev_linear: f32,
+    depth_quantization_tolerance: f32,
     current_roughness: f32,
     history_uv: vec2<f32>,
 ) -> HistorySample {
@@ -177,12 +156,12 @@ fn sample_valid_history(
             let hist_meta = textureLoad(t_history_meta, coord, 0);
 
             let hist_normal = oct_decode(hist_meta.xy);
-            let hist_linear = hist_meta.z;
+            let hist_linear = exp2(hist_meta.z) - 1.0;
             let hist_roughness = hist_meta.w;
 
             if (dot(validation_world_normal, hist_normal) < normal_threshold
                 || abs(expected_prev_linear - hist_linear)
-                    > depth_threshold * max(expected_prev_linear, 1.0)
+                    > depth_threshold * max(expected_prev_linear, 1.0) + depth_quantization_tolerance
                 || abs(current_roughness - hist_roughness) > u_ssr.reprojection_params.w) {
                 continue;
             }
@@ -227,9 +206,9 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
 
     let current_material = textureLoad(t_material_data, full_res_coord, 0);
     let current_roughness = current_material.a;
-    let current_normal = unpack_view_normal(current_normal_packed);
+    let current_normal = world_space_normal(unpack_view_normal(current_normal_packed));
     let current_linear = linearize_depth(current_depth);
-    out.history_meta = vec4<f32>(oct_encode(current_normal), current_linear, current_roughness);
+    out.history_meta = vec4<f32>(oct_encode(current_normal), log2(1.0 + current_linear), current_roughness);
 
     if (current_roughness > u_ssr.shading_params.x) {
         return out;
@@ -273,13 +252,19 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
     var accepted_history = false;
 
     if (!camera_cut && (u_ssr.frame_params.w & 1u) != 0u) {
-        let velocity = sample_dilated_velocity(full_res_coord);
-        let history_uv = jitter_history_uv(surface_uv - velocity);
-        if (history_uv.x >= 0.0 && history_uv.x <= 1.0
+        // Motion/depth/normal must describe the same representative surface.
+        let motion = textureLoad(t_velocity, full_res_coord, 0);
+        let previous_surface_uv = jitter_history_uv(surface_uv - motion.xy);
+        let history_uv = full_uv_to_reflection_uv(previous_surface_uv, textureDimensions(t_history_reflection));
+        let expected_previous_depth = projection_depth_to_view_depth(
+            u_render_state.prev_unjittered_projection_inverse, motion.z);
+        if (motion.w > 0.5 && motion.z > 0.0 && expected_previous_depth > 0.0 && history_uv.x >= 0.0 && history_uv.x <= 1.0
             && history_uv.y >= 0.0 && history_uv.y <= 1.0) {
             let history = sample_valid_history(
                 current_normal,
-                current_linear,
+                expected_previous_depth,
+                projection_depth_quantization_tolerance(
+                    u_render_state.prev_unjittered_projection_inverse, motion.z),
                 current_roughness,
                 history_uv,
             );

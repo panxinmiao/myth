@@ -146,3 +146,35 @@ fn unlit_non_mask_shader_variants_validate_without_a_gpu() {
         }
     }
 }
+
+#[test]
+fn ssr_material_outputs_validate_for_base_and_layered_materials() {
+    for material in ["physical", "phong", "unlit"] {
+        for layered in [false, true] {
+            let mut options = coverage_options(material, None, false);
+            for name in [
+                "HDR",
+                "HAS_MRT_SPECULAR_DATA",
+                "HAS_MRT_MATERIAL_DATA",
+                "HAS_MRT_REFLECTION_DATA",
+            ] {
+                options.add_define(name, "1");
+            }
+            if layered && material == "physical" {
+                for name in ["USE_SHEEN", "USE_CLEARCOAT", "USE_IOR", "USE_SPECULAR"] {
+                    options.add_define(name, "1");
+                }
+            }
+            let source =
+                ShaderGenerator::generate_shader(&format!("entry/main/{material}"), &options);
+            let module = wgpu::naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        }
+    }
+}

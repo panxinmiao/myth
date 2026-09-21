@@ -1,16 +1,19 @@
 {$ include 'core/full_screen_vertex' $}
+{$ include 'modules/depth' $}
 
 {{ struct_definitions }}
+{{ binding_code }}
+{{ scene_lighting_structs }}
 
-@group(0) @binding(0) var t_raw_indirect: texture_2d<f32>;
-@group(0) @binding(1) var t_history_indirect: texture_2d<f32>;
-@group(0) @binding(2) var t_depth: texture_depth_2d;
-@group(0) @binding(3) var t_normal: texture_2d<f32>;
-@group(0) @binding(4) var t_history_meta: texture_2d<f32>;
-@group(0) @binding(5) var t_velocity: texture_2d<f32>;
-@group(0) @binding(6) var s_linear: sampler;
-@group(0) @binding(7) var s_point: sampler;
-@group(0) @binding(8) var<uniform> u_ssgi: SsgiUniforms;
+@group(1) @binding(0) var t_raw_indirect: texture_2d<f32>;
+@group(1) @binding(1) var t_history_indirect: texture_2d<f32>;
+@group(1) @binding(2) var t_depth: texture_depth_2d;
+@group(1) @binding(3) var t_normal: texture_2d<f32>;
+@group(1) @binding(4) var t_history_meta: texture_2d<f32>;
+@group(1) @binding(5) var t_velocity: texture_2d<f32>;
+@group(1) @binding(6) var s_linear: sampler;
+@group(1) @binding(7) var s_point: sampler;
+@group(1) @binding(8) var<uniform> u_ssgi: SsgiUniforms;
 
 struct TemporalOutput {
     @location(0) indirect: vec4<f32>,
@@ -26,6 +29,12 @@ struct HistorySample {
 fn unpack_view_normal(packed: vec4<f32>) -> vec3<f32> {
     let raw = packed.xyz * 2.0 - 1.0;
     return normalize(select(vec3<f32>(0.0, 0.0, 1.0), raw, dot(raw, raw) > 1e-5));
+}
+
+fn ssgi_view_to_world_normal(normal: vec3<f32>) -> vec3<f32> {
+    let view_rotation = mat3x3<f32>(u_render_state.view_matrix[0].xyz,
+        u_render_state.view_matrix[1].xyz, u_render_state.view_matrix[2].xyz);
+    return normalize(transpose(view_rotation) * normal);
 }
 
 fn luminance(color: vec3<f32>) -> f32 {
@@ -68,7 +77,7 @@ fn oct_decode(encoded: vec2<f32>) -> vec3<f32> {
 }
 
 fn linearize_depth(z: f32) -> f32 {
-    return u_ssgi.temporal_params.z / max(z, 0.0001);
+    return projection_depth_to_view_depth(u_render_state.unjittered_projection_inverse, z);
 }
 
 fn get_safe_raw_color(pixel: vec2<i32>, extent: vec2<i32>) -> vec4<f32> {
@@ -106,11 +115,12 @@ fn clip_towards_aabb_center(
 fn sample_valid_history(
     current_normal: vec3<f32>,
     current_linear: f32,
-    history_uv: vec2<f32>,
+    motion_depth_tolerance: f32,
+    history_pixel: vec2<f32>,
 ) -> HistorySample {
     let history_extent = vec2<i32>(textureDimensions(t_history_indirect));
     let max_coord = history_extent - vec2<i32>(1, 1);
-    let sample_pos = history_uv * vec2<f32>(history_extent) - vec2<f32>(0.5, 0.5);
+    let sample_pos = history_pixel;
     let base_coord = vec2<i32>(floor(sample_pos));
     let frac = fract(sample_pos);
 
@@ -123,10 +133,12 @@ fn sample_valid_history(
             let coord = clamp(base_coord + vec2<i32>(x, y), vec2<i32>(0, 0), max_coord);
             let hist_meta = textureLoad(t_history_meta, coord, 0);
             let hist_normal = oct_decode(hist_meta.xy);
-            let hist_linear = hist_meta.z;
+            // Log depth avoids overflowing the half-float metadata at far range.
+            let hist_linear = exp2(hist_meta.z) - 1.0;
 
             if (dot(current_normal, hist_normal) < u_ssgi.reprojection_params.y
-                || abs(current_linear - hist_linear) > u_ssgi.reprojection_params.z * max(current_linear, 1.0)) {
+                || abs(current_linear - hist_linear) > motion_depth_tolerance
+                    + u_ssgi.reprojection_params.z * max(current_linear, 1.0)) {
                 continue;
             }
 
@@ -152,21 +164,9 @@ fn sample_valid_history(
     return HistorySample(color_sum / weight_sum, history_len_sum / weight_sum, true);
 }
 
-fn resolve_full_uv(half_pixel: vec2<u32>) -> vec2<f32> {
-    if (u_ssgi.frame_params.z == 0u) {
-        return (vec2<f32>(half_pixel) + vec2<f32>(0.5, 0.5)) * u_ssgi.half_resolution.zw;
-    }
+{$ include 'entry/features/ssgi/sampling' $}
 
-    let frame = u_ssgi.frame_params.x;
-    let base = vec2<f32>(half_pixel * 2u);
-    let offset_x = f32((frame & 1u) ^ ((frame & 2u) >> 1u));
-    let offset_y = f32((frame & 2u) >> 1u);
-    let offset = vec2<f32>(offset_x + 0.5, offset_y + 0.5);
-    return (base + offset) * u_ssgi.full_resolution.zw;
-}
-
-@fragment
-fn fs_main(in: VertexOutput) -> TemporalOutput {
+fn ssgi_resolve_temporal(in: VertexOutput) -> TemporalOutput {
     var out: TemporalOutput;
     out.indirect = vec4<f32>(0.0);
     out.history_meta = vec4<f32>(0.0);
@@ -182,7 +182,7 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
         return out;
     }
 
-    let current_normal = unpack_view_normal(current_normal_packed);
+    let current_normal = ssgi_view_to_world_normal(unpack_view_normal(current_normal_packed));
     let current_linear = linearize_depth(current_depth);
     let camera_cut = (u_ssgi.frame_params.w & 4u) != 0u;
 
@@ -221,11 +221,23 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
     var accepted_history = false;
 
     if (!camera_cut && (u_ssgi.frame_params.w & 1u) != 0u) {
-        let velocity = textureSampleLevel(t_velocity, s_point, full_uv, 0.0).rg;
-        let history_uv = in.uv - velocity;
-
-        if (history_uv.x >= 0.0 && history_uv.x <= 1.0 && history_uv.y >= 0.0 && history_uv.y <= 1.0) {
-            let history = sample_valid_history(current_normal, current_linear, history_uv);
+        // Velocity.xy is unjittered UV motion; z predicts this surface's
+        // previous NDC depth, and w rejects newly visible/invalid motion.
+        let motion = textureSampleLevel(t_velocity, s_point, full_uv, 0.0);
+        let previous_full_uv = full_uv - motion.xy
+            + (u_render_state.prev_jitter - u_render_state.jitter) * vec2<f32>(0.5, -0.5);
+        let history_pixel = ssgi_full_uv_to_half_pixel(previous_full_uv, u_ssgi.frame_params.x - 1u);
+        if (motion.w > 0.5 && motion.z > 0.0 && motion.z <= 1.0
+            && all(previous_full_uv >= vec2<f32>(0.0)) && all(previous_full_uv <= vec2<f32>(1.0))) {
+            let expected_previous_linear = projection_depth_to_view_depth(
+                u_render_state.prev_unjittered_projection_inverse, motion.z);
+            // Motion NDC is stored in RGBA16F, including values rounded to one.
+            // Convert its neighboring representable depths through the previous
+            // projection before comparing view-space distance (also for ortho).
+            let quantization_tolerance = projection_depth_quantization_tolerance(
+                u_render_state.prev_unjittered_projection_inverse, motion.z);
+            let history = sample_valid_history(current_normal, expected_previous_linear,
+                quantization_tolerance, history_pixel);
             if (history.valid) {
                 let current_weight = max(u_ssgi.reprojection_params.x, 1.0 / (history.history_len + 1.0));
                 let dynamic_gamma = u_ssgi.temporal_params.x * mix(2.0, 1.0, clamp(current_weight, 0.0, 1.0));
@@ -245,6 +257,11 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
     }
 
     out.indirect = indirect;
-    out.history_meta = vec4<f32>(oct_encode(current_normal), current_linear, spatial_variance);
+    out.history_meta = vec4<f32>(oct_encode(current_normal), log2(1.0 + current_linear), spatial_variance);
     return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> TemporalOutput {
+    return ssgi_resolve_temporal(in);
 }

@@ -9,9 +9,8 @@ const SSGI_MAX_STEPS: u32 = {{ ssgi_max_steps }}u;
 
 @group(1) @binding(0) var t_depth: texture_depth_2d;
 @group(1) @binding(1) var t_normal: texture_2d<f32>;
-@group(1) @binding(2) var t_source_history: texture_2d<f32>;
+@group(1) @binding(2) var t_source_color: texture_2d<f32>;
 @group(1) @binding(3) var t_hiz: texture_2d<f32>;
-@group(1) @binding(4) var t_pmrem: texture_cube<f32>;
 @group(1) @binding(5) var s_linear: sampler;
 @group(1) @binding(6) var s_point: sampler;
 @group(1) @binding(7) var<uniform> u_ssgi: SsgiUniforms;
@@ -40,7 +39,7 @@ fn unpack_view_normal(packed: vec4<f32>) -> vec3<f32> {
 }
 
 fn depth_to_linear(z: f32) -> f32 {
-    return u_render_state.camera_near / max(z, 0.0001);
+    return projection_depth_to_view_depth(u_render_state.unjittered_projection_inverse, z);
 }
 
 fn jitter_uv_offset() -> vec2<f32> {
@@ -55,21 +54,7 @@ fn unjittered_to_jittered_uv(uv: vec2<f32>) -> vec2<f32> {
     return uv + jitter_uv_offset();
 }
 
-fn resolve_full_uv(half_pixel: vec2<u32>) -> vec2<f32> {
-    if (u_ssgi.frame_params.z == 0u) {
-        return (vec2<f32>(half_pixel) + vec2<f32>(0.5, 0.5)) * u_ssgi.half_resolution.zw;
-    }
-
-    let frame = u_ssgi.frame_params.x;
-    let base = vec2<f32>(half_pixel * 2u);
-
-    // generate a 4-frame 2x2 traversal pattern (similar to Quincunx sampling)
-    let offset_x = f32((frame & 1u) ^ ((frame & 2u) >> 1u));
-    let offset_y = f32((frame & 2u) >> 1u);
-    
-    let offset = vec2<f32>(offset_x + 0.5, offset_y + 0.5);
-    return (base + offset) * u_ssgi.full_resolution.zw;
-}
+{$ include 'entry/features/ssgi/sampling' $}
 
 fn reconstruct_view_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
@@ -112,27 +97,6 @@ fn cosine_hemisphere(rnd: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
 }
 
-fn sample_environment(view_dir: vec3<f32>) -> vec3<f32> {
-    let view_rot = mat3x3<f32>(
-        u_render_state.view_matrix[0].xyz,
-        u_render_state.view_matrix[1].xyz,
-        u_render_state.view_matrix[2].xyz
-    );
-    var world_dir = normalize(transpose(view_rot) * view_dir);
-
-    let s = sin(u_environment.env_map_rotation);
-    let c = cos(u_environment.env_map_rotation);
-    world_dir = vec3<f32>(
-        world_dir.x * c - world_dir.z * s,
-        world_dir.y,
-        world_dir.x * s + world_dir.z * c
-    );
-
-    let mip_level = u_environment.env_map_max_mip_level * 0.5;
-    let env = textureSampleLevel(t_pmrem, s_linear, world_dir, mip_level).rgb;
-    return env * u_environment.env_map_intensity + u_environment.ambient_light;
-}
-
 fn edge_vignette(uv: vec2<f32>) -> f32 {
     let fade_start = clamp(u_ssgi.merge_params.z, 0.0, 0.999);
     let fade_end = max(u_ssgi.merge_params.w, fade_start + 1e-3);
@@ -158,8 +122,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let ray_dir = normalize(make_tangent_basis(view_normal) * cosine_hemisphere(random));
 
-    let history_available = (u_ssgi.frame_params.w & 2u) != 0u && (u_ssgi.frame_params.w & 4u) == 0u;
-    let fallback = sample_environment(ray_dir) * u_ssgi.lighting_params.x;
+    // Base shading already includes environment illumination. Screen misses
+    // contribute no additional bounce; only on-screen incident radiance is added.
+    let fallback = vec3<f32>(0.0);
     let max_distance = u_ssgi.ray_params.y;
     let thickness = u_ssgi.ray_params.z;
     let trace_start_distance = max(u_ssgi.ray_params.w, 0.01);
@@ -201,6 +166,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         HiZTraceConfig(
             u_ssgi.full_resolution.xy,
             u_render_state.camera_near,
+            u_render_state.unjittered_projection_inverse,
             u_ssgi.ray_params.z,
             u_ssgi.lighting_params.y,
             textureNumLevels(t_hiz) - 1u,
@@ -252,14 +218,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let hit_unjittered_uv = jittered_to_unjittered_uv(trace.uv);
-    var source_color = fallback;
-    if (history_available) {
-        let history_color = textureSampleLevel(t_source_history, s_linear, trace.uv, 0.0).rgb;
-        source_color = mix(fallback, history_color, edge_vignette(hit_unjittered_uv));
-    }
+    let source_color = max(textureSampleLevel(t_source_color, s_linear, trace.uv, 0.0).rgb,
+        vec3<f32>(0.0)) * edge_vignette(hit_unjittered_uv);
 
-    let hit_view_pos = reconstruct_view_position(trace.uv, hit_depth);
-    let travel = length(hit_view_pos - view_pos);
-    let attenuation = 1.0 / (1.0 + travel * travel * 0.25);
-    return vec4<f32>(source_color * bounce_visibility * attenuation, 1.0);
+    // Cosine-weighted hemisphere sampling already accounts for the receiving
+    // cosine/PDF. Radiance does not attenuate with the distance to the hit.
+    return vec4<f32>(source_color, 1.0);
 }

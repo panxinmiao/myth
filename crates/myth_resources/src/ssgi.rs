@@ -55,7 +55,7 @@ pub struct SsgiUniforms {
     pub ray_params: Vec4,
     /// (history_alpha, normal_rejection, depth_rejection, blur_depth_sigma)
     pub reprojection_params: Vec4,
-    /// (fallback_env_weight, hiz_mip_bias, spatial_normal_power, luma_phi)
+    /// (reserved_legacy_env_weight, hiz_mip_bias, spatial_normal_power, luma_phi)
     pub lighting_params: Vec4,
     /// (neighborhood_clamp_gamma, firefly_luma_limit, camera_near, reserved)
     pub temporal_params: Vec4,
@@ -218,6 +218,8 @@ impl SsgiSettings {
         self.uniforms.read().reprojection_params.w
     }
 
+    /// Legacy compatibility setting. Screen misses contribute zero indirect light;
+    /// environment illumination is already present in the base shading.
     pub fn set_fallback_env_weight(&mut self, weight: f32) {
         self.mark_custom();
         self.uniforms.write().lighting_params.x = weight.clamp(0.0, 1.0);
@@ -378,8 +380,8 @@ impl SsgiSettings {
     }
 
     pub fn update_resolution(&mut self, width: u32, height: u32) {
-        let half_w = (width / 2).max(1);
-        let half_h = (height / 2).max(1);
+        let half_w = width.max(1).div_ceil(2);
+        let half_h = height.max(1).div_ceil(2);
         let full = Vec4::new(
             width as f32,
             height as f32,

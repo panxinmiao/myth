@@ -9,5 +9,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let coord = vec2<i32>(gid.xy);
-    textureStore(t_hiz_out, coord, vec4<f32>(textureLoad(t_depth, coord, 0), 0.0, 0.0, 0.0));
+    let viewport = textureDimensions(t_depth);
+    var depth = 0.0;
+    if (all(gid.xy < viewport)) {
+        depth = textureLoad(t_depth, coord, 0);
+    }
+    textureStore(t_hiz_out, coord, vec4<f32>(depth, 0.0, 0.0, 0.0));
 }

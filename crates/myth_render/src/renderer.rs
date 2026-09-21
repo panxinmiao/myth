@@ -9091,4 +9091,97 @@ mod tests {
             .expect("textured multi-bin CpuDirect readback failed");
         assert_eq!(gpu_pixels, cpu_pixels);
     }
+    #[test]
+    fn taa_depth_is_demand_driven_and_cas_isolates_history() {
+        use crate::graph::core::HookDepthRequirement;
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let camera = make_taa_camera();
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+        let state = renderer.context.as_ref().unwrap();
+        assert!(execution_contains_pass(state, "TAA_Resolve"));
+        assert!(!graph_contains_pass(state, "Transparent_Pass"));
+        assert!(!graph_contains_pass(state, "Post_TAA_Depth_Prepass"));
+        assert!(
+            state
+                .graph_storage
+                .resources
+                .iter()
+                .all(|r| r.name != "TAA_Resolved"),
+            "CAS already allocates an isolated output, so no full-size TAA copy is needed"
+        );
+
+        renderer
+            .begin_frame(&mut scene, camera, &assets, FrameTime::default())
+            .unwrap()
+            .add_custom_pass_with_depth(
+                HookStage::BeforePostProcess,
+                HookDepthRequirement::None,
+                |_, cursor| cursor,
+            )
+            .render();
+        assert!(!graph_contains_pass(
+            renderer.context.as_ref().unwrap(),
+            "Post_TAA_Depth_Prepass"
+        ));
+
+        let mut unsharpened = camera;
+        unsharpened.aa_mode = AntiAliasingMode::TAA(myth_resources::TaaSettings {
+            sharpen_intensity: 0.0,
+            ..Default::default()
+        });
+        render_frame(&mut renderer, &mut scene, unsharpened, &assets, 2);
+        assert!(
+            renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .graph_storage
+                .resources
+                .iter()
+                .any(|r| r.name == "TAA_Resolved"),
+            "without CAS, retain isolation before possible in-place writers"
+        );
+
+        // Legacy hooks retain the output-grid contract even if their callback
+        // happens not to use it this frame.
+        renderer
+            .begin_frame(&mut scene, camera, &assets, FrameTime::default())
+            .unwrap()
+            .add_custom_pass(HookStage::BeforePostProcess, |_, cursor| cursor)
+            .render();
+        assert!(graph_contains_pass(
+            renderer.context.as_ref().unwrap(),
+            "Post_TAA_Depth_Prepass"
+        ));
+
+        let mut batch = helper_test_batch();
+        batch.depth_mode = myth_gizmos::HelperDepthMode::Scene;
+        scene.replace_helper_batches(vec![batch]);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 3);
+        assert!(execution_contains_pass(
+            renderer.context.as_ref().unwrap(),
+            "Post_TAA_Depth_Prepass"
+        ));
+    }
+
+    #[test]
+    fn empty_transparent_msaa_keeps_the_final_resolve() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene
+            .background
+            .set_mode(BackgroundMode::Color(Vec4::new(0.1, 0.3, 0.6, 1.0)));
+        let mut camera = make_camera();
+        camera.aa_mode = AntiAliasingMode::msaa_fxaa();
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+        assert!(execution_contains_pass(
+            renderer.context.as_ref().unwrap(),
+            "Transparent_Pass"
+        ));
+        let pixels = renderer.readback_pixels().unwrap();
+        assert!(pixels.chunks_exact(4).any(|pixel| pixel[2] > pixel[0]));
+    }
 }

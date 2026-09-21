@@ -17,9 +17,8 @@ use crate::core::gpu::{CommonSampler, GlobalStateKey, Tracked};
 use crate::graph::composer::GraphBuilderContext;
 use crate::graph::core::persistent::TEMPORAL_DOMAIN_TTL_FRAMES;
 use crate::graph::core::{
-    BufferDesc, BufferNodeId, ExecuteContext, HistoryPlan, HistoryRegistry, HistorySetId,
-    HistoryTextureRef, PassNode, PrepareContext, RenderTargetOps, TemporalDomainKey, TextureDesc,
-    TextureNodeId,
+    BufferDesc, BufferNodeId, ExecuteContext, HistoryPlan, HistoryRegistry, HistorySetId, PassNode,
+    PrepareContext, RenderTargetOps, TemporalDomainKey, TextureDesc, TextureNodeId,
 };
 use crate::pipeline::{
     ColorTargetKey, FullscreenPipelineKey, RenderPipelineId, ShaderCompilationOptions, ShaderSource,
@@ -32,9 +31,8 @@ use myth_scene::camera::RenderCamera;
 const SSGI_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const MAX_ATROUS_PASSES: usize = 4;
 const HISTORY_FLAG_INDIRECT_VALID: u32 = 1 << 0;
-const HISTORY_FLAG_SOURCE_VALID: u32 = 1 << 1;
 const HISTORY_FLAG_CAMERA_CUT: u32 = 1 << 2;
-const HISTORY_VALID_MASK: u32 = HISTORY_FLAG_INDIRECT_VALID | HISTORY_FLAG_SOURCE_VALID;
+const HISTORY_VALID_MASK: u32 = HISTORY_FLAG_INDIRECT_VALID;
 const HISTORY_RUNTIME_MASK: u32 = HISTORY_VALID_MASK | HISTORY_FLAG_CAMERA_CUT;
 const SSGI_ATROUS_PASS_NAMES: [&str; MAX_ATROUS_PASSES] = [
     "SSGI_ATrous_Step_1",
@@ -48,6 +46,10 @@ const SSGI_ATROUS_OUTPUT_NAMES: [&str; MAX_ATROUS_PASSES] = [
     "SSGI_ATrous_Step_4_Output",
     "SSGI_ATrous_Step_8_Output",
 ];
+
+#[cfg(test)]
+#[path = "ssgi_shader_tests.rs"]
+mod shader_tests;
 
 fn blue_noise_view_dimension() -> wgpu::TextureViewDimension {
     if cfg!(feature = "advanced_noise") {
@@ -71,12 +73,10 @@ pub struct SsgiOutputs {
 pub struct SsgiSnapshot {
     uniforms: SsgiUniforms,
     indirect_history: HistoryPlan<2>,
-    source_history: HistoryPlan<1>,
     full_resolution: (u32, u32),
     half_resolution: (u32, u32),
     max_steps: u32,
     atrous_pass_count: usize,
-    taa_history: Option<HistoryTextureRef>,
     global_state_key: GlobalStateKey,
 }
 
@@ -107,8 +107,8 @@ struct SsgiMergeFeature {
 #[derive(Debug, Clone, Copy)]
 struct SsgiHistoryDomain {
     indirect_set_id: HistorySetId,
-    source_set_id: HistorySetId,
     full_resolution: (u32, u32),
+    checkerboard_enabled: bool,
     last_planned_frame: u64,
 }
 
@@ -138,9 +138,8 @@ impl SsgiFeature {
         }
     }
 
-    /// Capture a lightweight snapshot and plan both independently-published
-    /// history sets. No WGPU object is created and the scene-owned CPU buffer
-    /// is never mutated.
+    /// Capture a lightweight snapshot and plan the indirect history set. No
+    /// WGPU object is created and the scene-owned CPU buffer is never mutated.
     #[allow(clippy::too_many_arguments)]
     pub fn extract(
         &mut self,
@@ -151,11 +150,11 @@ impl SsgiFeature {
         renderer_frame: u64,
         source_uniforms: &CpuBuffer<SsgiUniforms>,
         size: (u32, u32),
-        _frame_index: u32,
-        taa_history: Option<HistoryTextureRef>,
         global_state_key: GlobalStateKey,
     ) -> SsgiSnapshot {
         let key = TemporalDomainKey::new(scene_id, camera.camera_id);
+        let mut uniforms = *source_uniforms.read();
+        let checkerboard_enabled = uniforms.frame_params.z != 0;
         if self.histories.get(&key).is_some_and(|domain| {
             renderer_frame.saturating_sub(domain.last_planned_frame) > TEMPORAL_DOMAIN_TTL_FRAMES
         }) {
@@ -164,49 +163,37 @@ impl SsgiFeature {
                 .remove(&key)
                 .expect("expired SSGI history domain must exist");
             let indirect_removed = histories.remove_set(expired.indirect_set_id);
-            let source_removed = histories.remove_set(expired.source_set_id);
-            debug_assert!(
-                indirect_removed && source_removed,
-                "SSGI history domain lost a registry set"
-            );
+            debug_assert!(indirect_removed, "SSGI history domain lost a registry set");
         }
 
-        let (indirect_set_id, source_set_id, full_resolution_changed) =
+        let (indirect_set_id, full_resolution_changed) =
             if let Some(domain) = self.histories.get_mut(&key) {
-                let changed = domain.full_resolution != size;
+                let changed = domain.full_resolution != size
+                    || domain.checkerboard_enabled != checkerboard_enabled;
                 domain.full_resolution = size;
+                domain.checkerboard_enabled = checkerboard_enabled;
                 domain.last_planned_frame = renderer_frame;
-                (domain.indirect_set_id, domain.source_set_id, changed)
+                (domain.indirect_set_id, changed)
             } else {
                 let indirect_set_id = histories.create_set();
-                let source_set_id = histories.create_set();
                 self.histories.insert(
                     key,
                     SsgiHistoryDomain {
                         indirect_set_id,
-                        source_set_id,
                         full_resolution: size,
+                        checkerboard_enabled,
                         last_planned_frame: renderer_frame,
                     },
                 );
-                (indirect_set_id, source_set_id, false)
+                (indirect_set_id, false)
             };
 
         let full_resolution = (size.0.max(1), size.1.max(1));
-        let half_resolution = (
-            (full_resolution.0 / 2).max(1),
-            (full_resolution.1 / 2).max(1),
-        );
+        let half_resolution = (full_resolution.0.div_ceil(2), full_resolution.1.div_ceil(2));
         let indirect_desc = TextureDesc::new_2d(
             half_resolution.0,
             half_resolution.1,
             SSGI_TEXTURE_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let source_desc = TextureDesc::new_2d(
-            full_resolution.0,
-            full_resolution.1,
-            HDR_TEXTURE_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let reset = camera.camera_cut != 0 || full_resolution_changed;
@@ -216,10 +203,6 @@ impl SsgiFeature {
             temporal_serial,
             reset,
         );
-        let source_history =
-            histories.plan_set(source_set_id, [source_desc], temporal_serial, reset);
-
-        let mut uniforms = *source_uniforms.read();
         uniforms.full_resolution = glam::Vec4::new(
             full_resolution.0 as f32,
             full_resolution.1 as f32,
@@ -239,9 +222,6 @@ impl SsgiFeature {
         if indirect_history.valid {
             uniforms.frame_params.w |= HISTORY_FLAG_INDIRECT_VALID;
         }
-        if source_history.valid {
-            uniforms.frame_params.w |= HISTORY_FLAG_SOURCE_VALID;
-        }
         if camera.camera_cut != 0 {
             uniforms.frame_params.w |= HISTORY_FLAG_CAMERA_CUT;
         }
@@ -249,13 +229,11 @@ impl SsgiFeature {
         SsgiSnapshot {
             uniforms,
             indirect_history,
-            source_history,
             full_resolution,
             half_resolution,
             max_steps: uniforms.frame_params.y,
             atrous_pass_count: uniforms.denoise_params.x.clamp(1, MAX_ATROUS_PASSES as u32)
                 as usize,
-            taa_history: source_history.valid.then_some(taa_history).flatten(),
             global_state_key,
         }
     }
@@ -271,11 +249,7 @@ impl SsgiFeature {
             let live = current_frame.saturating_sub(domain.last_planned_frame) <= ttl;
             if !live {
                 let indirect_removed = histories.remove_set(domain.indirect_set_id);
-                let source_removed = histories.remove_set(domain.source_set_id);
-                debug_assert!(
-                    indirect_removed && source_removed,
-                    "SSGI history domain lost a registry set"
-                );
+                debug_assert!(indirect_removed, "SSGI history domain lost a registry set");
             }
             live
         });
@@ -283,8 +257,8 @@ impl SsgiFeature {
     }
 
     /// Emit Raw → Temporal → A-Trous → Merge. Temporal renders directly into
-    /// the next indirect/meta bank and Merge writes both its isolated transient
-    /// output and the next source-history bank as identical MRT attachments.
+    /// the next indirect/meta bank. Rays sample this frame's pre-SSGI color,
+    /// so no full-resolution source history or lighting feedback is needed.
     #[allow(clippy::too_many_arguments)]
     pub fn add_to_graph<'a>(
         &'a mut self,
@@ -296,7 +270,6 @@ impl SsgiFeature {
         scene_normals: TextureNodeId,
         velocity: TextureNodeId,
         material_mrt: TextureNodeId,
-        pmrem_texture: Option<TextureNodeId>,
     ) -> SsgiOutputs {
         let raw_feature = &mut self.raw;
         let temporal_feature = &mut self.temporal;
@@ -320,20 +293,6 @@ impl SsgiFeature {
                 "SSGI_History_Meta_Next",
                 snapshot.indirect_history.next[1],
             );
-            let previous_source = if let Some(taa_history) = snapshot.taa_history {
-                ctx.graph
-                    .import_persistent_texture("TAA_History_Color_Previous", taa_history)
-            } else {
-                ctx.graph.import_persistent_texture(
-                    "SSGI_History_Source_Previous",
-                    snapshot.source_history.previous[0],
-                )
-            };
-            let next_source = ctx.graph.import_persistent_texture(
-                "SSGI_History_Source_Next",
-                snapshot.source_history.next[0],
-            );
-
             let uniforms_desc = BufferDesc::new(
                 size_of::<SsgiUniforms>() as u64,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -350,10 +309,7 @@ impl SsgiFeature {
                 builder.read_texture(scene_depth);
                 builder.read_texture(scene_hiz);
                 builder.read_texture(scene_normals);
-                builder.read_texture(previous_source);
-                if let Some(pmrem_texture) = pmrem_texture {
-                    builder.read_texture(pmrem_texture);
-                }
+                builder.read_texture(current_color);
 
                 let uniforms_buffer = builder.create_buffer("SSGI_Uniforms", uniforms_desc);
                 let output = builder.create_texture("SSGI_Raw_Indirect", half_desc);
@@ -365,8 +321,7 @@ impl SsgiFeature {
                     scene_depth,
                     scene_hiz,
                     scene_normals,
-                    source_history: previous_source,
-                    pmrem_texture,
+                    source_color: current_color,
                     uniforms: uniforms_buffer,
                     output_tex: output,
                     pipeline_id: None,
@@ -376,6 +331,7 @@ impl SsgiFeature {
             });
 
             ctx.graph.add_pass("SSGI_Temporal", |builder| {
+                builder.demand_global_state(snapshot.global_state_key);
                 builder.read_texture(raw_indirect);
                 builder.read_texture(previous_indirect);
                 builder.read_texture(scene_depth);
@@ -387,6 +343,7 @@ impl SsgiFeature {
                 builder.write_texture(next_meta);
 
                 let node = SsgiTemporalNode {
+                    global_state_key: snapshot.global_state_key,
                     feature: temporal_feature,
                     raw_indirect,
                     indirect_history: previous_indirect,
@@ -417,6 +374,7 @@ impl SsgiFeature {
                 clean_indirect =
                     ctx.graph
                         .add_pass(SSGI_ATROUS_PASS_NAMES[pass_index], |builder| {
+                            builder.demand_global_state(snapshot.global_state_key);
                             builder.read_texture(input);
                             builder.read_texture(scene_depth);
                             builder.read_texture(scene_normals);
@@ -426,6 +384,7 @@ impl SsgiFeature {
                             let output = builder
                                 .create_texture(SSGI_ATROUS_OUTPUT_NAMES[pass_index], half_desc);
                             let node = SsgiAtrousNode {
+                                global_state_key: snapshot.global_state_key,
                                 feature,
                                 step_size: 1 << pass_index,
                                 input_indirect: input,
@@ -450,16 +409,17 @@ impl SsgiFeature {
                     | wgpu::TextureUsages::COPY_SRC,
             );
             let merged_color = ctx.graph.add_pass("SSGI_Merge", |builder| {
+                builder.demand_global_state(snapshot.global_state_key);
                 builder.read_texture(current_color);
                 builder.read_texture(clean_indirect);
                 builder.read_texture(material_mrt);
                 builder.read_texture(scene_depth);
                 builder.read_texture(scene_normals);
                 builder.read_buffer(uniforms_buffer);
-                builder.write_texture(next_source);
 
                 let output = builder.create_texture("SSGI_Merged_Color", merged_desc);
                 let node = SsgiMergeNode {
+                    global_state_key: snapshot.global_state_key,
                     feature: merge_feature,
                     current_color,
                     clean_indirect,
@@ -468,14 +428,11 @@ impl SsgiFeature {
                     scene_normals,
                     uniforms: uniforms_buffer,
                     output_tex: output,
-                    output_source: next_source,
                     pipeline_id: None,
                     bind_group: None,
                 };
                 (node, output)
             });
-            ctx.graph
-                .register_history_commit(snapshot.source_history.commit, &[next_source]);
 
             SsgiOutputs {
                 merged_color,
@@ -558,12 +515,16 @@ impl SsgiRawFeature {
 }
 
 impl SsgiTemporalFeature {
-    fn ensure_resources(&mut self, ctx: &mut PrepareContext<'_>) {
+    fn ensure_resources(&mut self, ctx: &mut PrepareContext<'_>, global_state_key: GlobalStateKey) {
         if self.pipeline_id.is_some() && self.layout.is_some() {
             return;
         }
 
-        let options = local_shader_options();
+        let global_state = ctx
+            .global_states
+            .get(global_state_key)
+            .expect("SSGI global binding state must exist before RDG prepare");
+        let options = global_shader_options(global_state.binding_wgsl.as_str());
         let (module, shader_hash) = ctx.shader_manager.get_or_compile(
             ctx.device,
             ShaderSource::File("entry/features/ssgi/temporal"),
@@ -578,7 +539,7 @@ impl SsgiTemporalFeature {
             None,
         );
         let pipeline_id = if let Some(id) = ctx.pipeline_cache.get_fullscreen_pipeline_id(&key) {
-            self.layout = Some(ctx.pipeline_cache.get_tracked_layout(id, 0).clone());
+            self.layout = Some(ctx.pipeline_cache.get_tracked_layout(id, 1).clone());
             id
         } else {
             let layout = create_temporal_layout(ctx.device);
@@ -586,7 +547,7 @@ impl SsgiTemporalFeature {
                 ctx.device
                     .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("SSGI Temporal Pipeline Layout"),
-                        bind_group_layouts: &[Some(&layout)],
+                        bind_group_layouts: &[Some(&global_state.layout), Some(&layout)],
                         immediate_size: 0,
                     });
             let id = ctx.pipeline_cache.get_or_create_fullscreen(
@@ -596,8 +557,7 @@ impl SsgiTemporalFeature {
                 &key,
                 "SSGI Temporal Pipeline",
             );
-            ctx.pipeline_cache
-                .register_render_layouts(id, smallvec::smallvec![layout.clone()]);
+            register_global_and_local_layouts(ctx, id, global_state, layout.clone());
             self.layout = Some(layout);
             id
         };
@@ -617,12 +577,21 @@ impl SsgiTemporalFeature {
 }
 
 impl SsgiAtrousFeature {
-    fn ensure_resources(&mut self, ctx: &mut PrepareContext<'_>, step_size: u32) {
+    fn ensure_resources(
+        &mut self,
+        ctx: &mut PrepareContext<'_>,
+        global_state_key: GlobalStateKey,
+        step_size: u32,
+    ) {
         if self.pipeline_id.is_some() && self.layout.is_some() {
             return;
         }
 
-        let options = local_shader_options();
+        let global_state = ctx
+            .global_states
+            .get(global_state_key)
+            .expect("SSGI global binding state must exist before RDG prepare");
+        let options = global_shader_options(global_state.binding_wgsl.as_str());
         let (module, shader_hash) = ctx.shader_manager.get_or_compile(
             ctx.device,
             ShaderSource::File("entry/features/ssgi/atrous_blur"),
@@ -640,7 +609,7 @@ impl SsgiAtrousFeature {
         )
         .with_compilation_options(&compilation_options);
         let pipeline_id = if let Some(id) = ctx.pipeline_cache.get_fullscreen_pipeline_id(&key) {
-            self.layout = Some(ctx.pipeline_cache.get_tracked_layout(id, 0).clone());
+            self.layout = Some(ctx.pipeline_cache.get_tracked_layout(id, 1).clone());
             id
         } else {
             let layout = create_atrous_layout(ctx.device);
@@ -648,7 +617,7 @@ impl SsgiAtrousFeature {
                 ctx.device
                     .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("SSGI A-Trous Pipeline Layout"),
-                        bind_group_layouts: &[Some(&layout)],
+                        bind_group_layouts: &[Some(&global_state.layout), Some(&layout)],
                         immediate_size: 0,
                     });
             let id = ctx.pipeline_cache.get_or_create_fullscreen_with_options(
@@ -659,8 +628,7 @@ impl SsgiAtrousFeature {
                 &compilation_options,
                 "SSGI A-Trous Pipeline",
             );
-            ctx.pipeline_cache
-                .register_render_layouts(id, smallvec::smallvec![layout.clone()]);
+            register_global_and_local_layouts(ctx, id, global_state, layout.clone());
             self.layout = Some(layout);
             id
         };
@@ -680,12 +648,16 @@ impl SsgiAtrousFeature {
 }
 
 impl SsgiMergeFeature {
-    fn ensure_resources(&mut self, ctx: &mut PrepareContext<'_>) {
+    fn ensure_resources(&mut self, ctx: &mut PrepareContext<'_>, global_state_key: GlobalStateKey) {
         if self.pipeline_id.is_some() && self.layout.is_some() {
             return;
         }
 
-        let options = local_shader_options();
+        let global_state = ctx
+            .global_states
+            .get(global_state_key)
+            .expect("SSGI global binding state must exist before RDG prepare");
+        let options = global_shader_options(global_state.binding_wgsl.as_str());
         let (module, shader_hash) = ctx.shader_manager.get_or_compile(
             ctx.device,
             ShaderSource::File("entry/features/ssgi/merge"),
@@ -693,14 +665,11 @@ impl SsgiMergeFeature {
         );
         let key = FullscreenPipelineKey::fullscreen(
             shader_hash,
-            smallvec::smallvec![
-                color_target(HDR_TEXTURE_FORMAT),
-                color_target(HDR_TEXTURE_FORMAT),
-            ],
+            smallvec::smallvec![color_target(HDR_TEXTURE_FORMAT)],
             None,
         );
         let pipeline_id = if let Some(id) = ctx.pipeline_cache.get_fullscreen_pipeline_id(&key) {
-            self.layout = Some(ctx.pipeline_cache.get_tracked_layout(id, 0).clone());
+            self.layout = Some(ctx.pipeline_cache.get_tracked_layout(id, 1).clone());
             id
         } else {
             let layout = create_merge_layout(ctx.device);
@@ -708,7 +677,7 @@ impl SsgiMergeFeature {
                 ctx.device
                     .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("SSGI Merge Pipeline Layout"),
-                        bind_group_layouts: &[Some(&layout)],
+                        bind_group_layouts: &[Some(&global_state.layout), Some(&layout)],
                         immediate_size: 0,
                     });
             let id = ctx.pipeline_cache.get_or_create_fullscreen(
@@ -718,8 +687,7 @@ impl SsgiMergeFeature {
                 &key,
                 "SSGI Merge Pipeline",
             );
-            ctx.pipeline_cache
-                .register_render_layouts(id, smallvec::smallvec![layout.clone()]);
+            register_global_and_local_layouts(ctx, id, global_state, layout.clone());
             self.layout = Some(layout);
             id
         };
@@ -799,13 +767,6 @@ fn create_raw_layout(device: &wgpu::Device) -> Tracked<wgpu::BindGroupLayout> {
                     3,
                     fragment,
                     wgpu::TextureSampleType::Float { filterable: false },
-                ),
-                texture(
-                    4,
-                    fragment,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                    wgpu::TextureViewDimension::Cube,
-                    false,
                 ),
                 sampler(5, fragment, wgpu::SamplerBindingType::Filtering),
                 sampler(6, fragment, wgpu::SamplerBindingType::NonFiltering),
@@ -936,8 +897,7 @@ struct SsgiRawNode<'a> {
     scene_depth: TextureNodeId,
     scene_hiz: TextureNodeId,
     scene_normals: TextureNodeId,
-    source_history: TextureNodeId,
-    pmrem_texture: Option<TextureNodeId>,
+    source_color: TextureNodeId,
     uniforms: BufferNodeId,
     output_tex: TextureNodeId,
     pipeline_id: Option<RenderPipelineId>,
@@ -954,18 +914,12 @@ impl<'a> PassNode<'a> for SsgiRawNode<'a> {
         let layout = self.feature.layout().clone();
         let blue_noise_view = ctx.system_textures.blue_noise.clone();
         let blue_noise_sampler = ctx.system_textures.blue_noise_sampler.clone();
-        let black_cube = ctx.system_textures.black_cube.clone();
         let builder = ctx
             .build_bind_group(&layout, Some("SSGI Raw BG"))
             .bind_texture(0, self.scene_depth)
             .bind_texture(1, self.scene_normals)
-            .bind_texture(2, self.source_history)
+            .bind_texture(2, self.source_color)
             .bind_texture(3, self.scene_hiz);
-        let builder = if let Some(pmrem_texture) = self.pmrem_texture {
-            builder.bind_texture(4, pmrem_texture)
-        } else {
-            builder.bind_tracked_texture_view(4, &black_cube)
-        };
         self.bind_group = Some(
             builder
                 .bind_common_sampler(5, CommonSampler::LinearClamp)
@@ -1007,6 +961,7 @@ impl<'a> PassNode<'a> for SsgiRawNode<'a> {
 
 struct SsgiTemporalNode<'a> {
     feature: &'a mut SsgiTemporalFeature,
+    global_state_key: GlobalStateKey,
     raw_indirect: TextureNodeId,
     indirect_history: TextureNodeId,
     scene_depth: TextureNodeId,
@@ -1022,7 +977,7 @@ struct SsgiTemporalNode<'a> {
 
 impl<'a> PassNode<'a> for SsgiTemporalNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
-        self.feature.ensure_resources(ctx);
+        self.feature.ensure_resources(ctx, self.global_state_key);
         self.pipeline_id = Some(self.feature.pipeline_id());
         let layout = self.feature.layout().clone();
         self.bind_group = Some(
@@ -1059,6 +1014,11 @@ impl<'a> PassNode<'a> for SsgiTemporalNode<'a> {
         );
         pass.set_bind_group(
             0,
+            ctx.global_bind_group.expect("SSGI global state missing"),
+            &[],
+        );
+        pass.set_bind_group(
+            1,
             ctx.resolve_prepared_bind_group(self.bind_group.expect("SSGI temporal BG missing")),
             &[],
         );
@@ -1068,6 +1028,7 @@ impl<'a> PassNode<'a> for SsgiTemporalNode<'a> {
 
 struct SsgiAtrousNode<'a> {
     feature: &'a mut SsgiAtrousFeature,
+    global_state_key: GlobalStateKey,
     step_size: u32,
     input_indirect: TextureNodeId,
     scene_depth: TextureNodeId,
@@ -1081,7 +1042,8 @@ struct SsgiAtrousNode<'a> {
 
 impl<'a> PassNode<'a> for SsgiAtrousNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
-        self.feature.ensure_resources(ctx, self.step_size);
+        self.feature
+            .ensure_resources(ctx, self.global_state_key, self.step_size);
         self.pipeline_id = Some(self.feature.pipeline_id());
         let layout = self.feature.layout().clone();
         self.bind_group = Some(
@@ -1113,6 +1075,11 @@ impl<'a> PassNode<'a> for SsgiAtrousNode<'a> {
         );
         pass.set_bind_group(
             0,
+            ctx.global_bind_group.expect("SSGI global state missing"),
+            &[],
+        );
+        pass.set_bind_group(
+            1,
             ctx.resolve_prepared_bind_group(self.bind_group.expect("SSGI A-Trous BG missing")),
             &[],
         );
@@ -1122,6 +1089,7 @@ impl<'a> PassNode<'a> for SsgiAtrousNode<'a> {
 
 struct SsgiMergeNode<'a> {
     feature: &'a mut SsgiMergeFeature,
+    global_state_key: GlobalStateKey,
     current_color: TextureNodeId,
     clean_indirect: TextureNodeId,
     material_mrt: TextureNodeId,
@@ -1129,14 +1097,13 @@ struct SsgiMergeNode<'a> {
     scene_normals: TextureNodeId,
     uniforms: BufferNodeId,
     output_tex: TextureNodeId,
-    output_source: TextureNodeId,
     pipeline_id: Option<RenderPipelineId>,
     bind_group: Option<PreparedBindGroupId>,
 }
 
 impl<'a> PassNode<'a> for SsgiMergeNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
-        self.feature.ensure_resources(ctx);
+        self.feature.ensure_resources(ctx, self.global_state_key);
         self.pipeline_id = Some(self.feature.pipeline_id());
         let layout = self.feature.layout().clone();
         self.bind_group = Some(
@@ -1154,10 +1121,8 @@ impl<'a> PassNode<'a> for SsgiMergeNode<'a> {
     }
 
     fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
-        let attachments = [
-            ctx.get_color_attachment(self.output_tex, RenderTargetOps::DontCare, None),
-            ctx.get_color_attachment(self.output_source, RenderTargetOps::DontCare, None),
-        ];
+        let attachments =
+            [ctx.get_color_attachment(self.output_tex, RenderTargetOps::DontCare, None)];
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("SSGI Merge Pass"),
             color_attachments: &attachments,
@@ -1170,6 +1135,11 @@ impl<'a> PassNode<'a> for SsgiMergeNode<'a> {
         );
         pass.set_bind_group(
             0,
+            ctx.global_bind_group.expect("SSGI global state missing"),
+            &[],
+        );
+        pass.set_bind_group(
+            1,
             ctx.resolve_prepared_bind_group(self.bind_group.expect("SSGI merge BG missing")),
             &[],
         );
@@ -1186,6 +1156,63 @@ mod tests {
     use myth_scene::camera::Camera;
 
     const CUSTOM_RUNTIME_BIT: u32 = 1 << 7;
+
+    #[test]
+    fn ssgi_shaders_validate_with_shared_camera_contract() {
+        use crate::pipeline::shader_gen::ShaderGenerator;
+        use myth_resources::uniforms::RenderStateUniforms;
+
+        let binding_code = format!(
+            "{}\n@group(0) @binding(0) var<uniform> u_render_state: RenderStateUniforms;",
+            RenderStateUniforms::wgsl_struct_def("RenderStateUniforms"),
+        );
+        let mut options = global_shader_options(&binding_code);
+        options.inject_code("ssgi_max_steps", "16");
+        for stage in ["raw", "temporal", "atrous_blur", "merge"] {
+            let source =
+                ShaderGenerator::generate_shader(&format!("entry/features/ssgi/{stage}"), &options);
+            let module = wgpu::naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|error| panic!("{stage}: {}", error.emit_to_string(&source)));
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{stage}: {}", error.emit_to_string(&source)));
+        }
+    }
+
+    #[test]
+    fn sampling_serial_is_per_view_and_failed_attempts_reuse_phase() {
+        let mut feature = SsgiFeature::new();
+        let mut histories = HistoryRegistry::new();
+        let settings = SsgiSettings::default();
+        let camera = camera();
+        let first = feature.extract(
+            &mut histories,
+            1,
+            &camera,
+            7,
+            100,
+            &settings.uniforms,
+            (1919, 1079),
+            GlobalStateKey::new(1, 1),
+        );
+        let retry = feature.extract(
+            &mut histories,
+            1,
+            &camera,
+            7,
+            104,
+            &settings.uniforms,
+            (1919, 1079),
+            GlobalStateKey::new(1, 1),
+        );
+        assert_eq!(first.uniforms.frame_params.x, 7);
+        assert_eq!(retry.uniforms.frame_params.x, 7);
+        assert_eq!(first.half_resolution, (960, 540));
+        assert!(!retry.indirect_history.valid);
+    }
 
     fn camera() -> RenderCamera {
         let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
@@ -1211,8 +1238,6 @@ mod tests {
             serial,
             &settings.uniforms,
             size,
-            serial as u32,
-            None,
             GlobalStateKey::new(1, 1),
         )
     }
@@ -1221,10 +1246,6 @@ mod tests {
         assert!(histories.commit(
             snapshot.indirect_history.commit,
             &snapshot.indirect_history.next.map(|texture| texture.id),
-        ));
-        assert!(histories.commit(
-            snapshot.source_history.commit,
-            &snapshot.source_history.next.map(|texture| texture.id),
         ));
     }
 
@@ -1246,7 +1267,6 @@ mod tests {
             (1920, 1080),
         );
         assert!(!first.indirect_history.valid);
-        assert!(!first.source_history.valid);
         assert_eq!(first.uniforms.frame_params.w, CUSTOM_RUNTIME_BIT);
         assert_eq!(
             bytemuck::bytes_of(&*settings.uniforms.read()),
@@ -1263,10 +1283,9 @@ mod tests {
             (1920, 1080),
         );
         assert!(second.indirect_history.valid);
-        assert!(second.source_history.valid);
         assert_eq!(
             second.uniforms.frame_params.w,
-            CUSTOM_RUNTIME_BIT | HISTORY_FLAG_INDIRECT_VALID | HISTORY_FLAG_SOURCE_VALID,
+            CUSTOM_RUNTIME_BIT | HISTORY_FLAG_INDIRECT_VALID,
         );
         assert_eq!(
             bytemuck::bytes_of(&*settings.uniforms.read()),
@@ -1275,62 +1294,28 @@ mod tests {
     }
 
     #[test]
-    fn taa_source_requires_committed_ssgi_source_history() {
+    fn switching_checkerboard_mode_invalidates_the_previous_sampling_grid() {
         let mut feature = SsgiFeature::new();
         let mut histories = HistoryRegistry::new();
-        let settings = SsgiSettings::default();
+        let mut settings = SsgiSettings::default();
         let camera = camera();
-        let taa_set = histories.create_set();
-        let taa_plan = histories.plan_set(
-            taa_set,
-            [TextureDesc::new_2d(
-                1280,
-                720,
-                HDR_TEXTURE_FORMAT,
-                wgpu::TextureUsages::TEXTURE_BINDING,
-            )],
-            1,
-            false,
-        );
-        let taa_previous = taa_plan.previous[0];
+        let first = extract(&mut feature, &mut histories, &settings, &camera, 1, (17, 9));
+        commit_histories(&mut histories, &first);
 
-        let first = feature.extract(
-            &mut histories,
-            1,
-            &camera,
-            1,
-            1,
-            &settings.uniforms,
-            (1280, 720),
-            1,
-            Some(taa_previous),
-            GlobalStateKey::new(1, 1),
-        );
-        assert!(first.taa_history.is_none());
-        assert!(histories.commit(
-            first.source_history.commit,
-            &first.source_history.next.map(|texture| texture.id),
-        ));
+        settings.set_checkerboard_enabled(true);
+        let changed = extract(&mut feature, &mut histories, &settings, &camera, 2, (17, 9));
+        assert!(!changed.indirect_history.valid);
+        commit_histories(&mut histories, &changed);
+        let stable = extract(&mut feature, &mut histories, &settings, &camera, 3, (17, 9));
+        assert!(stable.indirect_history.valid);
 
-        let second = feature.extract(
-            &mut histories,
-            1,
-            &camera,
-            2,
-            2,
-            &settings.uniforms,
-            (1280, 720),
-            2,
-            Some(taa_previous),
-            GlobalStateKey::new(1, 1),
-        );
-        assert!(!second.indirect_history.valid);
-        assert!(second.source_history.valid);
-        assert_eq!(second.taa_history, Some(taa_previous));
+        settings.set_checkerboard_enabled(false);
+        let changed_back = extract(&mut feature, &mut histories, &settings, &camera, 4, (17, 9));
+        assert!(!changed_back.indirect_history.valid);
     }
 
     #[test]
-    fn both_histories_reset_for_full_extent_cut_and_expired_domain() {
+    fn indirect_history_resets_for_full_extent_cut_and_expired_domain() {
         let mut feature = SsgiFeature::new();
         let mut histories = HistoryRegistry::new();
         let settings = SsgiSettings::default();
@@ -1352,11 +1337,10 @@ mod tests {
             &settings,
             &camera,
             2,
-            (1280, 721),
+            (1279, 720),
         );
         assert_eq!(first.half_resolution, resized.half_resolution);
         assert!(!resized.indirect_history.valid);
-        assert!(!resized.source_history.valid);
         commit_histories(&mut histories, &resized);
 
         camera.camera_cut = 1;
@@ -1366,10 +1350,9 @@ mod tests {
             &settings,
             &camera,
             3,
-            (1280, 721),
+            (1279, 720),
         );
         assert!(!cut.indirect_history.valid);
-        assert!(!cut.source_history.valid);
         assert_ne!(cut.uniforms.frame_params.w & HISTORY_FLAG_CAMERA_CUT, 0);
 
         camera.camera_cut = 0;
@@ -1379,17 +1362,12 @@ mod tests {
             &settings,
             &camera,
             TEMPORAL_DOMAIN_TTL_FRAMES + 4,
-            (1280, 721),
+            (1279, 720),
         );
         assert!(!expired.indirect_history.valid);
-        assert!(!expired.source_history.valid);
         assert_ne!(
             expired.indirect_history.commit.set_id,
             cut.indirect_history.commit.set_id,
-        );
-        assert_ne!(
-            expired.source_history.commit.set_id,
-            cut.source_history.commit.set_id,
         );
         assert_eq!(
             feature.garbage_collect(&mut histories, TEMPORAL_DOMAIN_TTL_FRAMES + 7, 2),
@@ -1435,7 +1413,7 @@ mod tests {
                 "raw",
                 RootDemand::Raw,
                 &["SSGI_Raw", "SSGI_Test_Root"][..],
-                (false, false),
+                false,
             ),
             (
                 "clean",
@@ -1448,7 +1426,7 @@ mod tests {
                     "SSGI_ATrous_Step_4",
                     "SSGI_Test_Root",
                 ][..],
-                (true, false),
+                true,
             ),
             (
                 "merged",
@@ -1462,7 +1440,7 @@ mod tests {
                     "SSGI_Merge",
                     "SSGI_Test_Root",
                 ][..],
-                (true, true),
+                true,
             ),
         ];
 
@@ -1507,9 +1485,8 @@ mod tests {
                 hdr_format: HDR_TEXTURE_FORMAT,
             };
             let mut ctx = GraphBuilderContext::new(&mut graph, &config, 0);
-            let outputs = feature.add_to_graph(
-                &mut ctx, snapshot, color, depth, hiz, data, data, data, None,
-            );
+            let outputs =
+                feature.add_to_graph(&mut ctx, snapshot, color, depth, hiz, data, data, data);
             let root = match demand {
                 RootDemand::Raw => outputs.raw_indirect,
                 RootDemand::Clean => outputs.clean_indirect,
@@ -1535,15 +1512,8 @@ mod tests {
                 2,
                 false,
             );
-            let source = histories.plan_set(
-                snapshot.source_history.commit.set_id,
-                snapshot.source_history.next.map(|texture| texture.desc),
-                2,
-                false,
-            );
             assert_eq!(
-                (indirect.valid, source.valid),
-                expected_validity,
+                indirect.valid, expected_validity,
                 "{name} root history publication",
             );
 
@@ -1585,14 +1555,11 @@ mod tests {
                     global_frame,
                     &settings.uniforms,
                     (1280, 720),
-                    global_frame as u32,
-                    None,
                     GlobalStateKey::new(1, scene_id),
                 );
                 assert_eq!(snapshot.uniforms.frame_params.x, serial as u32);
                 sampled_phases[index] |= 1 << (snapshot.uniforms.frame_params.x & 3);
                 assert_eq!(snapshot.indirect_history.valid, serial > 1);
-                assert_eq!(snapshot.source_history.valid, serial > 1);
                 if let Some(previous) = previous[index] {
                     assert_eq!(snapshot.indirect_history.previous[0].id, previous);
                 }

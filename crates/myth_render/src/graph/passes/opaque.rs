@@ -51,6 +51,8 @@ pub struct OpaqueOutputs {
     pub specular_mrt: Option<TextureNodeId>,
     /// Resolved shared material texture (`None` when not enabled).
     pub material_mrt: Option<TextureNodeId>,
+    pub reflectance_mrt: Option<TextureNodeId>,
+    pub indirect_specular_mrt: Option<TextureNodeId>,
 }
 
 // ─── Feature ───────────────────────────────────────────────────────────
@@ -82,6 +84,7 @@ impl OpaqueFeature {
         clear_color: wgpu::Color,
         needs_specular_data: bool,
         needs_material_data: bool,
+        needs_reflection_data: bool,
         ssao_tex: Option<TextureNodeId>,
         shadow_tex: Option<TextureNodeId>,
         shadow_cube_tex: Option<TextureNodeId>,
@@ -202,6 +205,40 @@ impl OpaqueFeature {
                 (None, None)
             };
 
+            // Preserve the total-specular SSS bus; SSR replaces only the base
+            // environment lobe. The five MRTs fit the portable 32-byte budget.
+            let mut reflection_target = |name, format| {
+                if !needs_reflection_data {
+                    return (None, None);
+                }
+                let desc = TextureDesc::new_2d(
+                    fc.width,
+                    fc.height,
+                    format,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                );
+                let single = builder.create_texture(name, desc);
+                if is_msaa {
+                    let desc = TextureDesc::new(
+                        fc.width,
+                        fc.height,
+                        1,
+                        1,
+                        fc.msaa_samples,
+                        wgpu::TextureDimension::D2,
+                        format,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    );
+                    (Some(builder.create_texture(name, desc)), Some(single))
+                } else {
+                    (Some(single), None)
+                }
+            };
+            let (reflectance_tex, reflectance_resolved) =
+                reflection_target("Reflectance_MRT", wgpu::TextureFormat::Rgba8Unorm);
+            let (indirect_specular_tex, indirect_specular_resolved) =
+                reflection_target("Indirect_Specular_MRT", HDR_TEXTURE_FORMAT);
+
             // ── Read dependencies ──────────────────────────────────────
             if let Some(ssao) = ssao_tex {
                 builder.read_texture(ssao);
@@ -253,6 +290,10 @@ impl OpaqueFeature {
                 specular_resolved,
                 material_tex,
                 material_resolved,
+                reflectance_tex,
+                reflectance_resolved,
+                indirect_specular_tex,
+                indirect_specular_resolved,
                 scene_lighting,
                 scene_submission,
             );
@@ -268,6 +309,8 @@ impl OpaqueFeature {
                     active_depth: depth_target,
                     specular_mrt,
                     material_mrt,
+                    reflectance_mrt: reflectance_resolved.or(reflectance_tex),
+                    indirect_specular_mrt: indirect_specular_resolved.or(indirect_specular_tex),
                 },
             )
         })
@@ -291,6 +334,10 @@ pub struct OpaquePassNode {
     pub specular_resolve_target: Option<TextureNodeId>,
     pub material_tex: Option<TextureNodeId>,
     pub material_resolve_target: Option<TextureNodeId>,
+    pub reflectance_tex: Option<TextureNodeId>,
+    pub reflectance_resolve_target: Option<TextureNodeId>,
+    pub indirect_specular_tex: Option<TextureNodeId>,
+    pub indirect_specular_resolve_target: Option<TextureNodeId>,
 
     // ─── Push Parameters ───────────────────────────────────────────
     pub clear_color: wgpu::Color,
@@ -321,6 +368,10 @@ impl OpaquePassNode {
         specular_resolve_target: Option<TextureNodeId>,
         material_tex: Option<TextureNodeId>,
         material_resolve_target: Option<TextureNodeId>,
+        reflectance_tex: Option<TextureNodeId>,
+        reflectance_resolve_target: Option<TextureNodeId>,
+        indirect_specular_tex: Option<TextureNodeId>,
+        indirect_specular_resolve_target: Option<TextureNodeId>,
         scene_lighting: ClusteredScreenBindings,
         scene_submission: SceneSubmissionPlanId,
     ) -> Self {
@@ -331,6 +382,10 @@ impl OpaquePassNode {
             specular_resolve_target,
             material_tex,
             material_resolve_target,
+            reflectance_tex,
+            reflectance_resolve_target,
+            indirect_specular_tex,
+            indirect_specular_resolve_target,
             clear_color,
             needs_specular_data,
             needs_material_data,
@@ -364,7 +419,7 @@ impl<'a> PassNode<'a> for OpaquePassNode {
 
         // ── Color attachments (auto-deduced LoadOp / StoreOp) ───────────
         let mut color_attachments: smallvec::SmallVec<
-            [Option<wgpu::RenderPassColorAttachment>; 3],
+            [Option<wgpu::RenderPassColorAttachment>; 5],
         > = smallvec::smallvec![ctx.get_color_attachment(
             self.color_target,
             RenderTargetOps::Clear(self.clear_color),
@@ -392,6 +447,22 @@ impl<'a> PassNode<'a> for OpaquePassNode {
             )
         {
             color_attachments.push(Some(att));
+        }
+
+        for (target, resolve) in [
+            (self.reflectance_tex, self.reflectance_resolve_target),
+            (
+                self.indirect_specular_tex,
+                self.indirect_specular_resolve_target,
+            ),
+        ] {
+            if let Some(target) = target {
+                color_attachments.push(ctx.get_color_attachment(
+                    target,
+                    RenderTargetOps::Clear(wgpu::Color::TRANSPARENT),
+                    resolve,
+                ));
+            }
         }
 
         // ── Depth/stencil attachment (auto-deduced ops) ─────────────────

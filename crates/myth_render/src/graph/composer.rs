@@ -82,14 +82,14 @@ use crate::graph::core::scene_submission::{
 use crate::graph::core::{
     BufferDesc, BufferNodeId, CustomPassHook, ExecuteContext, FrameArena,
     GlobalStateMaterializationFailure, GlobalStateSources, GraphBlackboard, HistoryRegistry,
-    HookStage, PersistentBufferRegistry, PersistentBufferResolver, PrepareContext,
-    RdgCommandEncodingFailure, RdgComposerAttemptGuard, RdgDiagnosticsRecorder, RdgFramePhase,
-    RdgGpuDrivenFailure, RdgGpuDrivenPolicySnapshot, RdgPostSubmitPublicationFailure,
-    RdgQueueWrites, RdgRenderTargetKind, RdgRenderWorldRebuildReason,
-    RdgResourceMaterializationFailure, RdgSceneSubmissionBackend, RdgSceneSubmissionFamily,
-    RdgSceneSubmissionSelectionReason, RenderGraph, SceneBufferMaterializationFailure,
-    SceneBufferSources, SceneDrawPrepareContext, TextureDesc, TextureNodeId, TransientPool,
-    ViewResolver,
+    HookDepthRequirement, HookStage, PersistentBufferRegistry, PersistentBufferResolver,
+    PrepareContext, RdgCommandEncodingFailure, RdgComposerAttemptGuard, RdgDiagnosticsRecorder,
+    RdgFramePhase, RdgGpuDrivenFailure, RdgGpuDrivenPolicySnapshot,
+    RdgPostSubmitPublicationFailure, RdgQueueWrites, RdgRenderTargetKind,
+    RdgRenderWorldRebuildReason, RdgResourceMaterializationFailure, RdgSceneSubmissionBackend,
+    RdgSceneSubmissionFamily, RdgSceneSubmissionSelectionReason, RenderGraph,
+    SceneBufferMaterializationFailure, SceneBufferSources, SceneDrawPrepareContext, TextureDesc,
+    TextureNodeId, TransientPool, ViewResolver,
 };
 use crate::graph::extracted::SceneFeatures;
 use crate::graph::frame::{RenderLists, ShadowLightInstance};
@@ -474,7 +474,7 @@ pub struct FrameComposer<'a> {
     gpu_local_light_hook: Option<
         Box<dyn for<'g> FnMut(&mut GraphBuilderContext<'a, 'g>) -> Option<GpuLightBuffers> + 'a>,
     >,
-    hooks: smallvec::SmallVec<[(HookStage, Option<CustomPassHook<'a>>); 4]>,
+    hooks: smallvec::SmallVec<[(HookStage, HookDepthRequirement, Option<CustomPassHook<'a>>); 4]>,
     #[cfg(test)]
     forced_surface_acquisition_failure: Option<RdgSurfaceAcquireFailure>,
     // Declared last so hook captures and every other Composer field are
@@ -1098,11 +1098,25 @@ impl<'a> FrameComposer<'a> {
     /// ```
     #[inline]
     #[must_use]
-    pub fn add_custom_pass<F>(mut self, stage: HookStage, hook: F) -> Self
+    pub fn add_custom_pass<F>(self, stage: HookStage, hook: F) -> Self
     where
         F: FnOnce(&mut RenderGraph<'a>, GraphBlackboard) -> GraphBlackboard + 'a,
     {
-        self.hooks.push((stage, Some(Box::new(hook))));
+        self.add_custom_pass_with_depth(stage, HookDepthRequirement::OutputGrid, hook)
+    }
+
+    /// Color-only and UI hooks can request `None` to avoid post-TAA depth work.
+    #[must_use]
+    pub fn add_custom_pass_with_depth<F>(
+        mut self,
+        stage: HookStage,
+        depth: HookDepthRequirement,
+        hook: F,
+    ) -> Self
+    where
+        F: FnOnce(&mut RenderGraph<'a>, GraphBlackboard) -> GraphBlackboard + 'a,
+    {
+        self.hooks.push((stage, depth, Some(Box::new(hook))));
         self
     }
 
@@ -1943,8 +1957,6 @@ impl<'a> FrameComposer<'a> {
             None
         };
 
-        let taa_history =
-            taa_snapshot.and_then(crate::graph::passes::taa::TaaSnapshot::previous_color);
         let ssgi_snapshot = ssgi_enabled.then(|| {
             self.ctx.ssgi_pass.extract(
                 self.ctx.history_registry,
@@ -1954,8 +1966,6 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.resource_manager.frame_index(),
                 &self.ctx.scene.ssgi.uniforms,
                 (self.frame_config.width, self.frame_config.height),
-                self.ctx.frame_time.frame_count as u32,
-                taa_history,
                 GlobalStateKey::new(self.ctx.render_state.id, self.ctx.extracted_scene.scene_id),
             )
         });
@@ -1969,7 +1979,7 @@ impl<'a> FrameComposer<'a> {
                 &self.ctx.scene.ssr.uniforms,
                 (self.frame_config.width, self.frame_config.height),
                 self.ctx.resource_manager.frame_index(),
-                self.ctx.frame_time.frame_count as u32,
+                self.ctx.render_state.temporal_serial() as u32,
                 ssr_trace_diagnostics,
                 GlobalStateKey::new(self.ctx.render_state.id, self.ctx.extracted_scene.scene_id),
             )
@@ -2403,6 +2413,34 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.scene.world_marker_batches(),
                 &world_marker_batch_visibility,
             );
+            let helper_needs_depth = self.ctx.show_helpers
+                && self.ctx.scene.helper_batches().iter().any(|batch| {
+                    batch.enabled
+                        && batch.depth_mode == myth_gizmos::HelperDepthMode::Scene
+                        && !batch.primitives.is_empty()
+                });
+            let hook_needs_depth = self
+                .hooks
+                .iter()
+                .any(|(_, depth, _)| *depth == HookDepthRequirement::OutputGrid);
+            #[cfg(feature = "3dgs")]
+            let gaussian_needs_depth = gaussian_snapshot.is_some();
+            #[cfg(not(feature = "3dgs"))]
+            let gaussian_needs_depth = false;
+            #[cfg(feature = "debug_view")]
+            let debug_needs_depth = matches!(
+                self.ctx.camera.debug_view.mode,
+                myth_scene::camera::DebugViewMode::Depth
+            );
+            #[cfg(not(feature = "debug_view"))]
+            let debug_needs_depth = false;
+            let needs_post_taa_depth = taa_enabled
+                && (!self.ctx.render_lists.transparent.is_empty()
+                    || !world_marker_layout.is_empty()
+                    || helper_needs_depth
+                    || hook_needs_depth
+                    || gaussian_needs_depth
+                    || debug_needs_depth);
             // Register every lazy material import before its draw consumers.
             // The import store coordinates repeated exact snapshots into one
             // optional Mipmap SSA chain; each canonical submission receives only
@@ -2549,7 +2587,7 @@ impl<'a> FrameComposer<'a> {
             // layers use an unjittered projection. Re-rasterize opaque depth in
             // that grid, reusing the GPU cull streams and CPU complement. A
             // shifted depth lookup cannot reconstruct silhouette coverage.
-            let gpu_post_taa_depth_submission = if taa_enabled {
+            let gpu_post_taa_depth_submission = if needs_post_taa_depth {
                 gpu_scene_topology.as_ref().and_then(|(patched, culled)| {
                     let culled = culled.as_ref()?;
                     let key = SceneSubmissionKey::Prepass {
@@ -2717,11 +2755,6 @@ impl<'a> FrameComposer<'a> {
                     }
                 }
             });
-
-            // SSGI samples the actual scene PMREM. If IBL recomputes it this
-            // frame, reading the same graph resource creates the dependency;
-            // without an environment, Raw prepare binds the system black cube.
-            let ssgi_pmrem = env_dependency_pmrem;
 
             let mut diagnostic_shadow_submissions = None;
             let shadow_atlas_extra_usage = {
@@ -2985,6 +3018,7 @@ impl<'a> FrameComposer<'a> {
                             self.ctx.extracted_scene.background.clear_color(),
                             ssss_enabled || ssr_enabled,
                             ssgi_enabled || ssr_enabled,
+                            ssr_enabled,
                             ssao_output,
                             shadow_output.shadow_2d,
                             shadow_output.shadow_cube,
@@ -3087,7 +3121,6 @@ impl<'a> FrameComposer<'a> {
                                 opaque_out
                                     .material_mrt
                                     .expect("SSGI requires opaque material MRT"),
-                                ssgi_pmrem,
                             );
 
                             #[cfg(feature = "debug_view")]
@@ -3118,6 +3151,12 @@ impl<'a> FrameComposer<'a> {
                                 opaque_out
                                     .specular_mrt
                                     .expect("SSR requires opaque specular MRT"),
+                                opaque_out
+                                    .reflectance_mrt
+                                    .expect("SSR requires reflectance MRT"),
+                                opaque_out
+                                    .indirect_specular_mrt
+                                    .expect("SSR requires indirect specular MRT"),
                             );
 
                             #[cfg(feature = "debug_view")]
@@ -3138,7 +3177,9 @@ impl<'a> FrameComposer<'a> {
                             c.with_group("TAA_System", |c| {
                                 active_color = self.ctx.taa_pass.add_to_graph(
                                     c,
-                                    taa_snapshot.expect("TAA snapshot missing"),
+                                    taa_snapshot
+                                        .expect("TAA snapshot missing")
+                                        .with_cas_output(cas_enabled),
                                     active_color,
                                     velocity,
                                     scene_depth,
@@ -3162,25 +3203,28 @@ impl<'a> FrameComposer<'a> {
                                 }
                             });
 
-                            let depth_submission =
-                                gpu_post_taa_depth_submission.unwrap_or_else(|| {
-                                    c.graph
-                                        .reserve_scene_submission(SceneSubmissionKey::Prepass {
-                                            unjittered: true,
-                                            needs_normal: false,
-                                            needs_feature_id: false,
-                                            needs_velocity: false,
-                                        })
-                                });
-                            let depth_snapshot = self
-                                .ctx
-                                .post_taa_depth_prepass
-                                .extract_unjittered_depth(global_state_key);
-                            active_depth = self
-                                .ctx
-                                .post_taa_depth_prepass
-                                .add_to_graph(c, depth_submission, depth_snapshot)
-                                .scene_depth;
+                            if needs_post_taa_depth {
+                                let depth_submission = gpu_post_taa_depth_submission
+                                    .unwrap_or_else(|| {
+                                        c.graph.reserve_scene_submission(
+                                            SceneSubmissionKey::Prepass {
+                                                unjittered: true,
+                                                needs_normal: false,
+                                                needs_feature_id: false,
+                                                needs_velocity: false,
+                                            },
+                                        )
+                                    });
+                                let depth_snapshot = self
+                                    .ctx
+                                    .post_taa_depth_prepass
+                                    .extract_unjittered_depth(global_state_key);
+                                active_depth = self
+                                    .ctx
+                                    .post_taa_depth_prepass
+                                    .add_to_graph(c, depth_submission, depth_snapshot)
+                                    .scene_depth;
+                            }
                         }
 
                         // Gaussian's opaque-depth samples must use the same
@@ -3270,6 +3314,7 @@ impl<'a> FrameComposer<'a> {
                                 shadow_output.shadow_2d,
                                 shadow_output.shadow_cube,
                                 scene_lighting,
+                                !self.ctx.render_lists.transparent.is_empty(),
                                 self.ctx.render_lists.transparent_writes_depth,
                             );
                         active_color = transparent_outputs.color;
@@ -3305,7 +3350,7 @@ impl<'a> FrameComposer<'a> {
                     atmosphere_bake_params,
                     surface_out,
                 };
-                for (stage, hook_opt) in &mut self.hooks {
+                for (stage, _, hook_opt) in &mut self.hooks {
                     if *stage == HookStage::BeforePostProcess
                         && let Some(hook) = hook_opt.take()
                     {
@@ -3578,7 +3623,7 @@ impl<'a> FrameComposer<'a> {
                     atmosphere_bake_params,
                     surface_out,
                 };
-                for (stage, hook_opt) in &mut self.hooks {
+                for (stage, _, hook_opt) in &mut self.hooks {
                     if *stage == HookStage::BeforePostProcess
                         && let Some(hook) = hook_opt.take()
                     {
@@ -3672,7 +3717,7 @@ impl<'a> FrameComposer<'a> {
 
             // ── After-Post-Process Hooks (UI, debug overlays) ──────────────
             {
-                for (stage, hook_opt) in &mut self.hooks {
+                for (stage, _, hook_opt) in &mut self.hooks {
                     if *stage == HookStage::AfterPostProcess
                         && let Some(hook) = hook_opt.take()
                     {

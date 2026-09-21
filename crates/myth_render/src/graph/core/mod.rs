@@ -26,7 +26,7 @@ pub use allocator::{SubViewKey, TransientPool};
 pub use arena::FrameArena;
 pub use asset_texture::AssetTextureImportId;
 pub(crate) use asset_texture::AssetTextureResolver;
-pub use blackboard::{CustomPassHook, GraphBlackboard, HookStage};
+pub use blackboard::{CustomPassHook, GraphBlackboard, HookDepthRequirement, HookStage};
 pub use builder::PassBuilder;
 pub(crate) use context::SceneDrawPrepareContext;
 pub use context::{

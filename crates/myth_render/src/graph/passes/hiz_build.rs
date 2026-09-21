@@ -48,10 +48,11 @@ impl HiZFeature {
         ctx: &mut GraphBuilderContext<'a, '_>,
         scene_depth: TextureNodeId,
     ) -> TextureNodeId {
-        let mip_count = hiz_mip_count(ctx.frame_config.width, ctx.frame_config.height);
+        let (width, height, mip_count) =
+            hiz_extent(ctx.frame_config.width, ctx.frame_config.height);
         let desc = TextureDesc::new(
-            ctx.frame_config.width,
-            ctx.frame_config.height,
+            width,
+            height,
             1,
             mip_count,
             1,
@@ -64,15 +65,11 @@ impl HiZFeature {
             builder.read_texture(scene_depth);
             let hiz_texture = builder.create_texture("Scene_HiZ", desc);
 
-            let mut width = ctx.frame_config.width;
-            let mut height = ctx.frame_config.height;
             let mut mip_states = Vec::with_capacity(mip_count.saturating_sub(1) as usize);
             for mip_level in 1..mip_count {
-                width = width.div_ceil(2);
-                height = height.div_ceil(2);
                 mip_states.push(HiZMipState {
                     mip_level,
-                    target_size: (width.max(1), height.max(1)),
+                    target_size: ((width >> mip_level).max(1), (height >> mip_level).max(1)),
                     bind_group: None,
                 });
             }
@@ -336,9 +333,30 @@ fn hiz_mip_count(width: u32, height: u32) -> u32 {
     mip_count
 }
 
+/// Each hierarchy cell covers exactly `2^mip` original viewport pixels.
+/// Padding to the largest cell preserves this mapping even when a viewport
+/// dimension is odd; native mip sizes round down and would otherwise drop its
+/// final row/column. Padding is empty reverse-Z depth, never duplicated geometry.
+fn hiz_extent(width: u32, height: u32) -> (u32, u32, u32) {
+    let mip_count = hiz_mip_count(width, height);
+    let cell_size = 1 << (mip_count - 1);
+    // Native mip dimensions clamp to one. A narrow axis only needs padding to
+    // its own next power of two, not to a cell sized for the other axis.
+    let pad_axis = |dimension: u32| {
+        let dimension = dimension.max(1);
+        let alignment = cell_size.min(dimension.next_power_of_two());
+        dimension.div_ceil(alignment) * alignment
+    };
+    (pad_axis(width), pad_axis(height), mip_count)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "hiz_build_tests.rs"]
+mod gpu_tests;
+
 #[cfg(test)]
 mod tests {
-    use super::hiz_mip_count;
+    use super::{hiz_extent, hiz_mip_count};
 
     #[test]
     fn extends_mip_chain_until_minimum_size() {
@@ -347,5 +365,36 @@ mod tests {
         assert_eq!(hiz_mip_count(64, 32), 3);
         assert_eq!(hiz_mip_count(1920, 1080), 8);
         assert_eq!(hiz_mip_count(3840, 2160), 9);
+    }
+
+    #[test]
+    fn viewport_edges_remain_inside_every_native_mip() {
+        for (width, height) in [
+            (1, 1),
+            (17, 13),
+            (1920, 1080),
+            (1919, 1079),
+            (3840, 2160),
+            (1, 16384),
+            (16384, 1),
+            (17, 16384),
+        ] {
+            let (padded_width, padded_height, levels) = hiz_extent(width, height);
+            for level in 0..levels {
+                assert!(((width - 1) >> level) < (padded_width >> level).max(1));
+                assert!(((height - 1) >> level) < (padded_height >> level).max(1));
+                assert_eq!(
+                    padded_width % (1 << level).min(padded_width.next_power_of_two()),
+                    0
+                );
+                assert_eq!(
+                    padded_height % (1 << level).min(padded_height.next_power_of_two()),
+                    0
+                );
+            }
+        }
+        assert_eq!(hiz_extent(1920, 1080), (1920, 1152, 8));
+        assert_eq!(hiz_extent(1, 16384), (1, 16384, 11));
+        assert_eq!(hiz_extent(16384, 17), (16384, 32, 11));
     }
 }

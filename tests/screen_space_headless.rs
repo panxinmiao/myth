@@ -95,7 +95,7 @@ fn temporal_screen_space_pipeline_survives_runtime_transitions() {
         .with_metalness(0.0);
     let box_mat = PhysicalMaterial::new(Vec4::new(0.85, 0.3, 0.22, 1.0))
         .with_roughness(0.14)
-        .with_metalness(0.92);
+        .with_metalness(1.0);
 
     let floor_node = scene.spawn_box(6.0, 0.2, 6.0, floor, &engine.assets);
     scene.edit_node(floor_node).set_position(0.0, -1.2, 0.0);
@@ -196,6 +196,26 @@ fn temporal_screen_space_pipeline_survives_runtime_transitions() {
     );
     render_submitted_frame(&mut engine, "re-enabled warm frame");
     assert_readback(&mut engine, width, height, "re-enabled temporal pipeline");
+
+    // Exercise the projection contract and ceil reduced grids together.
+    {
+        let scene = engine.scene_manager.active_scene_mut().unwrap();
+        let mut camera = Camera::new_orthographic(3.0, width as f32 / height as f32, 0.1, 100.0);
+        camera.set_aa_mode(AntiAliasingMode::taa());
+        let id = scene.add_camera(camera);
+        scene
+            .edit_node(id)
+            .set_position(0.0, 1.4, 4.5)
+            .look_at(Vec3::new(0.0, -0.2, 0.0));
+        scene.active_camera = Some(id);
+    }
+    for frame in 0..5 {
+        render_submitted_frame(
+            &mut engine,
+            &format!("orthographic checkerboard phase {frame}"),
+        );
+    }
+    assert_readback(&mut engine, width, height, "orthographic temporal pipeline");
 }
 
 #[test]

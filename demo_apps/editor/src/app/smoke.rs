@@ -10,7 +10,7 @@ use myth::prelude::Engine;
 use myth::renderer::graph::core::context::ExecuteContext;
 use myth::renderer::graph::core::node::PassNode;
 use myth::renderer::graph::core::types::{RenderTargetOps, TextureNodeId};
-use myth::renderer::graph::core::{GraphBlackboard, HookStage};
+use myth::renderer::graph::core::{GraphBlackboard, HookDepthRequirement, HookStage};
 use myth_egui::{Renderer, RendererOptions, ScreenDescriptor};
 use myth_scene_io::{
     AssetDocument, BehaviorDocument, CameraDocument, DayNightCycleParams, DayNightCycleState,
@@ -1132,25 +1132,29 @@ pub fn run() -> myth::Result<()> {
             )
             .expect("headless editor frame composition");
         composer
-            .add_custom_pass(HookStage::AfterPostProcess, |graph, blackboard| {
-                let surface_out = graph.add_pass("Editor smoke UI", |builder| {
-                    let target =
-                        builder.mutate_texture(blackboard.surface_out, "Editor smoke surface");
-                    (
-                        CaptureUiNode {
-                            renderer: &ui_renderer,
-                            primitives: &primitives,
-                            screen: &screen,
+            .add_custom_pass_with_depth(
+                HookStage::AfterPostProcess,
+                HookDepthRequirement::None,
+                |graph, blackboard| {
+                    let surface_out = graph.add_pass("Editor smoke UI", |builder| {
+                        let target =
+                            builder.mutate_texture(blackboard.surface_out, "Editor smoke surface");
+                        (
+                            CaptureUiNode {
+                                renderer: &ui_renderer,
+                                primitives: &primitives,
+                                screen: &screen,
+                                target,
+                            },
                             target,
-                        },
-                        target,
-                    )
-                });
-                GraphBlackboard {
-                    surface_out,
-                    ..blackboard
-                }
-            })
+                        )
+                    });
+                    GraphBlackboard {
+                        surface_out,
+                        ..blackboard
+                    }
+                },
+            )
             .render();
         drop(published);
         if let Some(id) = assistant_capture

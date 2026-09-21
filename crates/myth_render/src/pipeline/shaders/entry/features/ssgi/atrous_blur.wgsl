@@ -1,16 +1,19 @@
 {$ include 'core/full_screen_vertex' $}
+{$ include 'modules/depth' $}
 
 {{ struct_definitions }}
+{{ binding_code }}
+{{ scene_lighting_structs }}
 
 override SSGI_ATROUS_STEP_SIZE: u32 = 1u;
 
-@group(0) @binding(0) var t_indirect: texture_2d<f32>;
-@group(0) @binding(1) var t_depth: texture_depth_2d;
-@group(0) @binding(2) var t_normal: texture_2d<f32>;
-@group(0) @binding(3) var t_variance_meta: texture_2d<f32>;
-@group(0) @binding(4) var s_linear: sampler;
-@group(0) @binding(5) var s_point: sampler;
-@group(0) @binding(6) var<uniform> u_ssgi: SsgiUniforms;
+@group(1) @binding(0) var t_indirect: texture_2d<f32>;
+@group(1) @binding(1) var t_depth: texture_depth_2d;
+@group(1) @binding(2) var t_normal: texture_2d<f32>;
+@group(1) @binding(3) var t_variance_meta: texture_2d<f32>;
+@group(1) @binding(4) var s_linear: sampler;
+@group(1) @binding(5) var s_point: sampler;
+@group(1) @binding(6) var<uniform> u_ssgi: SsgiUniforms;
 
 const KERNEL_WEIGHTS: array<f32, 2> = array<f32, 2>(0.5, 0.25);
 
@@ -24,25 +27,14 @@ fn unpack_view_normal(packed: vec4<f32>) -> vec3<f32> {
 }
 
 fn linearize_depth(z: f32) -> f32 {
-    return u_ssgi.temporal_params.z / max(z, 0.0001);
+    return projection_depth_to_view_depth(u_render_state.unjittered_projection_inverse, z);
 }
 
 fn half_pixel_to_uv(half_pixel: vec2<u32>) -> vec2<f32> {
     return (vec2<f32>(half_pixel) + vec2<f32>(0.5, 0.5)) * u_ssgi.half_resolution.zw;
 }
 
-fn resolve_full_uv(half_pixel: vec2<u32>) -> vec2<f32> {
-    if (u_ssgi.frame_params.z == 0u) {
-        return half_pixel_to_uv(half_pixel);
-    }
-
-    let frame = u_ssgi.frame_params.x;
-    let base = vec2<f32>(half_pixel * 2u);
-    let offset_x = f32((frame & 1u) ^ ((frame & 2u) >> 1u));
-    let offset_y = f32((frame & 2u) >> 1u);
-    let offset = vec2<f32>(offset_x + 0.5, offset_y + 0.5);
-    return (base + offset) * u_ssgi.full_resolution.zw;
-}
+{$ include 'entry/features/ssgi/sampling' $}
 
 fn perceptual_luma(color: vec3<f32>) -> f32 {
     let clamped = max(color, vec3<f32>(0.0));

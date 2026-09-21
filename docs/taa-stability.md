@@ -32,7 +32,7 @@ the extra pass cannot lose thin objects at viewport edges.
 
 ## Color and coverage
 
-History remains linear HDR for SSGI. Catmull-Rom reconstruction runs in HDR and
+History remains linear HDR. Catmull-Rom reconstruction runs in HDR and
 is bounded by the sampled range before compression. Compression, inversion and
 the half-float output share a finite domain through 65504. The YCoCg clip uses
 positive divisors, including constant black and grayscale neighborhoods.
@@ -92,3 +92,21 @@ late-layer and post-process depth; the earlier jittered Hi-Z is not published
 alongside that replacement. History color and depth retain their existing commit
 and isolation rules. Measure the complete frame on representative scenes before
 claiming a performance improvement.
+
+
+## Follow-up: shared screen-space contracts
+
+See [screen-space stability](screen-space-stability.md) for SSR/SSGI material,
+projection, reduced-resolution sampling and Hi-Z conventions.
+
+Post-TAA depth is now requested by visible transparency, laid-out markers,
+Gaussian rendering, scene-depth helpers, depth debug views, or custom hooks.
+Single-sample empty transparency returns the original handles; empty MSAA
+transparency retains its final resolve. Existing `add_custom_pass` hooks keep
+output-grid depth. Color-only hooks may use `add_custom_pass_with_depth` with
+`HookDepthRequirement::None` and must not sample scene depth.
+
+With CAS enabled, TAA returns its clean history to CAS as a read-only input.
+CAS writes a separate output, removing the intermediate full-size color copy.
+Without CAS the isolation copy remains, protecting history from late in-place
+writes. Depth archival and successful-submit publication are unchanged.

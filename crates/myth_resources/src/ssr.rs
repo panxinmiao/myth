@@ -3,7 +3,7 @@
 //! This module stores both the scene-level enable state and the per-frame GPU
 //! tuning parameters used by the renderer.
 
-use glam::{UVec4, Vec4};
+use glam::{Mat4, UVec4, Vec4};
 
 use myth_macros::gpu_struct;
 
@@ -40,6 +40,8 @@ impl SsrQuality {
 
 #[gpu_struct(crate_path = "crate")]
 pub struct SsrUniforms {
+    /// Current inverse projection for metric depth (perspective and orthographic).
+    pub projection_inverse: Mat4,
     /// (width, height, inv_width, inv_height)
     pub full_resolution: Vec4,
     /// (intensity, max_distance, thickness, trace_start_bias)
@@ -72,6 +74,7 @@ pub struct SsrSettings {
 impl Default for SsrSettings {
     fn default() -> Self {
         let uniforms = SsrUniforms {
+            projection_inverse: Mat4::IDENTITY,
             full_resolution: Vec4::new(1.0, 1.0, 1.0, 1.0),
             ray_params: Vec4::new(1.0, 16.0, 0.15, 0.05),
             reprojection_params: Vec4::new(0.10, 0.86, 0.12, 0.14),

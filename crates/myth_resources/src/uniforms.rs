@@ -324,6 +324,10 @@ pub struct RenderStateUniforms {
     pub unjittered_view_projection_inverse: Mat4,
     #[default(Mat4::IDENTITY)]
     pub prev_unjittered_view_projection: Mat4,
+    /// Inverse projection from the last successfully submitted camera frame.
+    /// Motion.z belongs to this projection, including orthographic cameras.
+    #[default(Mat4::IDENTITY)]
+    pub prev_unjittered_projection_inverse: Mat4,
 
     pub camera_position: Vec3,
     #[default(0.1)]

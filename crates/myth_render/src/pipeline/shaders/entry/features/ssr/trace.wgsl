@@ -26,7 +26,7 @@ $$ endif
 @group(1) @binding(2) var t_scene_color: texture_2d<f32>;
 @group(1) @binding(3) var t_hiz: texture_2d<f32>;
 @group(1) @binding(4) var t_material_data: texture_2d<f32>;
-@group(1) @binding(5) var t_specular_data: texture_2d<f32>;
+@group(1) @binding(5) var t_reflectance_data: texture_2d<f32>;
 @group(1) @binding(6) var s_linear: sampler;
 @group(1) @binding(7) var s_point: sampler;
 @group(1) @binding(8) var<uniform> u_ssr: SsrUniforms;
@@ -60,9 +60,9 @@ fn luminance(color: vec3<f32>) -> f32 {
     return dot(max(color, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-fn fresnel_schlick(f0: vec3<f32>, dot_vh: f32) -> vec3<f32> {
+fn fresnel_schlick(f0: vec3<f32>, f90: f32, dot_vh: f32) -> vec3<f32> {
     let x = pow(1.0 - saturate(dot_vh), 5.0);
-    return f0 + (vec3<f32>(1.0) - f0) * x;
+    return f0 + (vec3<f32>(f90) - f0) * x;
 }
 
 fn unpack_view_normal(packed: vec4<f32>) -> vec3<f32> {
@@ -71,7 +71,7 @@ fn unpack_view_normal(packed: vec4<f32>) -> vec3<f32> {
 }
 
 fn depth_to_linear(z: f32) -> f32 {
-    return u_ssr.temporal_params.z / max(z, 0.0001);
+    return projection_depth_to_view_depth(u_ssr.projection_inverse, z);
 }
 
 fn jitter_uv_offset() -> vec2<f32> {
@@ -86,19 +86,7 @@ fn unjittered_to_jittered_uv(uv: vec2<f32>) -> vec2<f32> {
     return uv + jitter_uv_offset();
 }
 
-fn resolve_full_res_coord(pixel: vec2<u32>) -> vec2<i32> {
-    let full_extent = vec2<i32>(i32(u_ssr.full_resolution.x), i32(u_ssr.full_resolution.y));
-    let scale = select(vec2<i32>(1, 1), vec2<i32>(2, 2), u_ssr.denoise_params.y != 0u);
-    return clamp(
-        vec2<i32>(pixel) * scale,
-        vec2<i32>(0, 0),
-        full_extent - vec2<i32>(1, 1)
-    );
-}
-
-fn full_res_coord_to_uv(coord: vec2<i32>) -> vec2<f32> {
-    return (vec2<f32>(coord) + vec2<f32>(0.5, 0.5)) / u_ssr.full_resolution.xy;
-}
+{$ include 'entry/features/ssr/surface' $}
 
 fn reconstruct_view_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     let unjittered_uv = jittered_to_unjittered_uv(uv);
@@ -131,6 +119,11 @@ fn project_view_position(view_pos: vec3<f32>) -> ProjectedSample {
         && jittered_uv.x >= 0.0 && jittered_uv.x <= 1.0
         && jittered_uv.y >= 0.0 && jittered_uv.y <= 1.0;
     return ProjectedSample(unjittered_uv, jittered_uv, in_bounds);
+}
+
+fn surface_view_direction(view_pos: vec3<f32>) -> vec3<f32> {
+    return select(normalize(-view_pos), vec3<f32>(0.0, 0.0, 1.0),
+        u_render_state.unjittered_projection_matrix[3][3] != 0.0);
 }
 
 fn make_tangent_basis(normal: vec3<f32>) -> mat3x3<f32> {
@@ -209,7 +202,7 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
     $$ endif
 
     let pixel = vec2<u32>(in.position.xy);
-    let full_res_coord = resolve_full_res_coord(pixel);
+    let full_res_coord = resolve_full_res_coord(vec2<i32>(pixel));
     let surface_uv = full_res_coord_to_uv(full_res_coord);
     let depth = textureLoad(t_depth, full_res_coord, 0);
     let normal_packed = textureLoad(t_normal, full_res_coord, 0);
@@ -221,20 +214,19 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
     }
 
     let material_data = textureLoad(t_material_data, full_res_coord, 0);
-    let specular_data = textureLoad(t_specular_data, full_res_coord, 0);
+    let reflectance_data = textureLoad(t_reflectance_data, full_res_coord, 0);
     let roughness = material_data.a;
-    if (roughness > u_ssr.shading_params.x || luminance(specular_data.rgb) <= 1e-4) {
+    if (roughness > u_ssr.shading_params.x || max(luminance(reflectance_data.rgb), reflectance_data.a) <= 1e-4) {
         $$ if SSR_TRACE_DIAGNOSTICS is defined
         out.debug_data = vec4<f32>(0.0, 0.0, 0.0, TRACE_STAGE_MATERIAL_REJECT);
         $$ endif
         return out;
     }
 
-    // surface_uv is the unjittered pixel-centre UV; pass the jittered form so the
-    // internal jitter-stripping inside reconstruct_view_position cancels cleanly.
-    let view_pos = reconstruct_view_position(unjittered_to_jittered_uv(surface_uv), depth);
+    // Depth and normals live on the jittered raster grid. Strip jitter once.
+    let view_pos = reconstruct_view_position(surface_uv, depth);
     let view_normal = unpack_view_normal(normal_packed);
-    let view_dir = normalize(-view_pos);
+    let view_dir = surface_view_direction(view_pos);
     let noise = get_blue_noise(pixel, u_ssr.frame_params.x).rg;
     let half_vector = sample_visible_ggx_half_vector(
         noise,
@@ -311,6 +303,7 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
         HiZTraceConfig(
             u_ssr.full_resolution.xy,
             u_ssr.temporal_params.z,
+            u_render_state.unjittered_projection_inverse,
             u_ssr.ray_params.z,
             u_ssr.shading_params.y,
             textureNumLevels(t_hiz) - 1u,
@@ -368,23 +361,13 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
     $$ endif
 
     let hit_color = textureSampleLevel(t_scene_color, s_linear, trace.uv, 0.0).rgb;
-    let metalness = specular_data.a;
-    // material_data.rgb stores diffuse_color = baseColor * (1 - metalness), not the
-    // raw baseColor. Feeding it straight into the F0 mix collapses the reflectance of
-    // metals toward zero (mix(0.04, baseColor*(1-m), m) -> 0 as m -> 1), which makes
-    // reflections on dark metallic surfaces vanish. Recover baseColor first.
-    let base_color = clamp(
-        material_data.rgb / max(1.0 - metalness, 1e-3),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0)
-    );
-    let f0 = mix(vec3<f32>(0.04), base_color, metalness);
+    let f0 = reflectance_data.rgb;
     let v_dot_h = saturate(dot(view_dir, half_vector));
     let alpha = max(roughness * roughness, 0.001);
     let g1_v = smith_ggx_g1(saturate(dot(view_normal, view_dir)), alpha);
     let g1_l = smith_ggx_g1(saturate(dot(view_normal, ray_dir)), alpha);
     let g2 = g1_v * g1_l;
-    let brdf_weight = fresnel_schlick(f0, v_dot_h) * (g2 / max(g1_v, 1e-4));
+    let brdf_weight = fresnel_schlick(f0, reflectance_data.a, v_dot_h) * (g2 / max(g1_v, 1e-4));
     let final_radiance = hit_color * brdf_weight;
     out.reflection = vec4<f32>(final_radiance, confidence);
     $$ if SSR_TRACE_DIAGNOSTICS is defined

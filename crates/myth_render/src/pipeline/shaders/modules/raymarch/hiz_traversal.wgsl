@@ -1,3 +1,5 @@
+{$ include 'modules/depth' $}
+
 struct HiZTraceSegment {
     pixel_start: vec2<f32>,
     pixel_end: vec2<f32>,
@@ -10,6 +12,7 @@ struct HiZTraceSegment {
 struct HiZTraceConfig {
     screen_size: vec2<f32>,
     near_plane: f32,
+    inverse_projection: mat4x4<f32>,
     thickness: f32,
     mip_bias: f32,
     max_mip: u32,
@@ -27,10 +30,6 @@ struct RaymarchResult {
 
 fn hiz_trace_miss(iteration_count: u32) -> RaymarchResult {
     return RaymarchResult(false, vec2<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0, iteration_count);
-}
-
-fn hiz_depth_to_linear(near_plane: f32, depth: f32) -> f32 {
-    return near_plane / max(depth, 0.0001);
 }
 
 fn hiz_ray_pixel(segment: HiZTraceSegment, t: f32) -> vec2<f32> {
@@ -107,7 +106,7 @@ fn hiz_refine_hit(
             continue;
         }
 
-        let scene_linear = hiz_depth_to_linear(config.near_plane, scene_depth);
+        let scene_linear = projection_depth_to_view_depth(config.inverse_projection, scene_depth);
         if (ray_depth < scene_linear) {
             left = mid;
         } else {
@@ -140,7 +139,6 @@ fn trace_screen_space_ray_hiz(
     }
 
     let span_safe = max(pixel_span, 1.0);
-    let max_coord = max(config.screen_size - vec2<f32>(1.0), vec2<f32>(0.0));
     var current_mip = u32(clamp(
         floor(log2(span_safe)) + config.mip_bias,
         0.0,
@@ -156,19 +154,13 @@ fn trace_screen_space_ray_hiz(
         }
 
         let pixel = hiz_ray_pixel(segment, current_t);
-        if (pixel.x < 0.0 || pixel.x > max_coord.x || pixel.y < 0.0 || pixel.y > max_coord.y) {
+        if (any(pixel < vec2<f32>(0.0)) || any(pixel >= config.screen_size)) {
             return hiz_trace_miss(iter);
         }
 
-        // let cell_size = exp2(f32(current_mip));
+        // The hierarchy's padded base makes every cell exactly 2^mip viewport
+        // pixels wide, including the last row/column of odd-sized viewports.
         let cell_size = f32(1u << current_mip);
-        // let mip_dims = vec2<i32>(textureDimensions(hiz_texture, i32(current_mip)));
-        // let cell = clamp(
-        //     vec2<i32>(floor(pixel / cell_size)),
-        //     vec2<i32>(0),
-        //     mip_dims - vec2<i32>(1),
-        // );
-
         let cell = vec2<i32>(pixel) >> vec2<u32>(current_mip);
 
         let boundary_epsilon = hiz_boundary_epsilon_t(span_safe, cell_size);
@@ -182,7 +174,7 @@ fn trace_screen_space_ray_hiz(
         let ray_max_depth = max(current_depth, boundary_depth);
 
         let cell_depth = textureLoad(hiz_texture, cell, i32(current_mip)).r;
-        let cell_linear = hiz_depth_to_linear(config.near_plane, cell_depth);
+        let cell_linear = projection_depth_to_view_depth(config.inverse_projection, cell_depth);
         let hit_candidate = cell_depth > 0.0 && ray_max_depth >= cell_linear;
 
         if (hit_candidate) {

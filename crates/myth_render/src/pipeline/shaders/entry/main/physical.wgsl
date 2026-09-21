@@ -380,6 +380,8 @@ fn fs_main(
 
     var out_diffuse = total_diffuse;
     var out_specular = total_specular;
+    var replaceable_specular = reflected_light.indirect_specular;
+    var base_layer_attenuation = 1.0;
 
     // Emissive
     var emissive_color = u_material.emissive.rgb * u_material.emissive_intensity;
@@ -393,6 +395,8 @@ fn fs_main(
         let sheen_energy_comp = 1.0 - 0.157 * max(material.sheen_color.r, max(material.sheen_color.g, material.sheen_color.b));
         out_diffuse *= sheen_energy_comp;
         out_specular *= sheen_energy_comp;
+        replaceable_specular *= sheen_energy_comp;
+        base_layer_attenuation *= sheen_energy_comp;
         out_specular += (sheen_specular_direct + sheen_specular_indirect);
     $$ endif
 
@@ -403,6 +407,8 @@ fn fs_main(
         let clearcoat_attenuation = 1.0 - material.clearcoat * fcc;
         out_diffuse *= clearcoat_attenuation;
         out_specular *= clearcoat_attenuation;
+        replaceable_specular *= clearcoat_attenuation;
+        base_layer_attenuation *= clearcoat_attenuation.x;
         out_specular += (clearcoat_specular_direct + clearcoat_specular_indirect) * material.clearcoat;
     $$ endif
 
@@ -441,5 +447,12 @@ fn fs_main(
     out.material_data = vec4<f32>(material.diffuse_color, material.roughness);
     $$ endif
 
+    $$ if HAS_MRT_REFLECTION_DATA is defined
+    // Evaluated IOR/specular maps and layer attenuation, independent of lighting.
+    out.reflectance_data = vec4<f32>(material.specular_color * base_layer_attenuation,
+        material.specular_f90 * base_layer_attenuation);
+    out.indirect_specular_data = vec4<f32>(
+        clamp(replaceable_specular, vec3<f32>(0.0), vec3<f32>(65000.0)), 0.0);
+    $$ endif
     return out;
 }

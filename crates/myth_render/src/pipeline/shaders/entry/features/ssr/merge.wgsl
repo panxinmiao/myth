@@ -1,3 +1,5 @@
+{$ include 'modules/depth' $}
+{$ include 'entry/features/ssr/surface' $}
 {$ include 'core/full_screen_vertex' $}
 
 {{ struct_definitions }}
@@ -7,7 +9,7 @@
 @group(1) @binding(0) var t_scene_color: texture_2d<f32>;
 @group(1) @binding(1) var t_clean_reflection: texture_2d<f32>;
 @group(1) @binding(2) var t_material_data: texture_2d<f32>;
-@group(1) @binding(3) var t_specular_data: texture_2d<f32>;
+@group(1) @binding(3) var t_indirect_specular: texture_2d<f32>;
 @group(1) @binding(4) var t_depth: texture_depth_2d;
 @group(1) @binding(5) var t_normal: texture_2d<f32>;
 @group(1) @binding(6) var s_linear: sampler;
@@ -24,66 +26,19 @@ fn unpack_view_normal(packed: vec4<f32>) -> vec3<f32> {
 }
 
 fn linearize_depth(z: f32) -> f32 {
-    return u_ssr.temporal_params.z / max(z, 0.0001);
+    return projection_depth_to_view_depth(u_ssr.projection_inverse, z);
 }
 
 struct SurfaceSample {
     depth: f32,
     normal_packed: vec4<f32>,
+    coord: vec2<i32>,
 };
-
-fn sample_surface_nearest(uv: vec2<f32>) -> SurfaceSample {
-    return SurfaceSample(
-        textureSampleLevel(t_depth, s_point, uv, 0u),
-        textureSampleLevel(t_normal, s_point, uv, 0.0)
-    );
+fn sample_surface_coord(coord: vec2<i32>) -> SurfaceSample {
+    return SurfaceSample(textureLoad(t_depth, coord, 0), textureLoad(t_normal, coord, 0), coord);
 }
-
-fn sample_surface_conservative(uv: vec2<f32>) -> SurfaceSample {
-    let reflection_extent = vec2<i32>(textureDimensions(t_clean_reflection));
-    let full_extent = vec2<i32>(i32(u_ssr.full_resolution.x), i32(u_ssr.full_resolution.y));
-    if (all(reflection_extent == full_extent)) {
-        return sample_surface_nearest(uv);
-    }
-
-    let full_extent_f = vec2<f32>(full_extent);
-    let full_pixel = uv * full_extent_f - vec2<f32>(0.5, 0.5);
-    let base_coord = clamp(
-        vec2<i32>(floor(full_pixel)),
-        vec2<i32>(0, 0),
-        full_extent - vec2<i32>(2, 2)
-    );
-
-    var best_depth = -1.0;
-    var best_normal = vec4<f32>(0.0);
-    for (var y: i32 = 0; y <= 1; y++) {
-        for (var x: i32 = 0; x <= 1; x++) {
-            let coord = base_coord + vec2<i32>(x, y);
-            let depth = textureLoad(t_depth, coord, 0);
-            let normal = textureLoad(t_normal, coord, 0);
-            if (normal.a < 0.5 || depth <= 0.0) {
-                continue;
-            }
-
-            if (depth > best_depth) {
-                best_depth = depth;
-                best_normal = normal;
-            }
-        }
-    }
-
-    if (best_depth <= 0.0) {
-        return sample_surface_nearest(uv);
-    }
-
-    return SurfaceSample(best_depth, best_normal);
-}
-
-fn reconstruct_view_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let view_pos = u_render_state.projection_inverse * ndc;
-    let safe_w = max(abs(view_pos.w), 1e-6) * sign(view_pos.w + 1e-6);
-    return view_pos.xyz / safe_w;
+fn sample_reflection_surface(pixel: vec2<i32>) -> SurfaceSample {
+    return sample_surface_coord(resolve_full_res_coord(pixel));
 }
 
 fn sample_reflection(full_uv: vec2<f32>, full_linear: f32, full_normal: vec3<f32>) -> vec4<f32> {
@@ -94,7 +49,8 @@ fn sample_reflection(full_uv: vec2<f32>, full_linear: f32, full_normal: vec3<f32
     }
 
     let max_coord = reflection_extent - vec2<i32>(1, 1);
-    let reflection_pos = full_uv * vec2<f32>(reflection_extent) - vec2<f32>(0.5, 0.5);
+    let reflection_pos = full_uv_to_reflection_uv(full_uv, vec2<u32>(reflection_extent))
+        * vec2<f32>(reflection_extent) - vec2<f32>(0.5);
     let base_coord = vec2<i32>(floor(reflection_pos));
     let frac = fract(reflection_pos);
     let depth_sigma = max(u_ssr.reprojection_params.z * max(full_linear, 1.0), 1e-3);
@@ -111,9 +67,7 @@ fn sample_reflection(full_uv: vec2<f32>, full_linear: f32, full_normal: vec3<f32
                 continue;
             }
 
-            let sample_uv = (vec2<f32>(sample_coord) + vec2<f32>(0.5, 0.5))
-                / vec2<f32>(reflection_extent);
-            let sample_surface = sample_surface_conservative(sample_uv);
+            let sample_surface = sample_reflection_surface(sample_coord);
             let sample_depth = sample_surface.depth;
             let sample_normal_packed = sample_surface.normal_packed;
             if (sample_depth <= 0.0 || sample_normal_packed.a < 0.5) {
@@ -142,7 +96,7 @@ fn sample_reflection(full_uv: vec2<f32>, full_linear: f32, full_normal: vec3<f32
     }
 
     if (weight_sum <= 1e-4) {
-        return textureSampleLevel(t_clean_reflection, s_linear, full_uv, 0.0);
+        return vec4<f32>(0.0);
     }
 
     return vec4<f32>(
@@ -151,10 +105,15 @@ fn sample_reflection(full_uv: vec2<f32>, full_linear: f32, full_normal: vec3<f32
     );
 }
 
+fn merge_environment_reflection(scene: vec3<f32>, environment: vec3<f32>,
+    reflection: vec3<f32>, blend: f32) -> vec3<f32> {
+    return max(scene + (reflection - environment) * blend, vec3<f32>(0.0));
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let scene_color = textureSampleLevel(t_scene_color, s_point, in.uv, 0.0);
-    let surface = sample_surface_conservative(in.uv);
+    let surface = sample_surface_coord(vec2<i32>(in.position.xy));
     let depth = surface.depth;
     let normal_packed = surface.normal_packed;
     if (depth <= 0.0 || normal_packed.a < 0.5) {
@@ -168,7 +127,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let material_data = textureSampleLevel(t_material_data, s_point, in.uv, 0.0);
-    let specular_data = textureSampleLevel(t_specular_data, s_point, in.uv, 0.0);
+    let specular_data = textureSampleLevel(t_indirect_specular, s_point, in.uv, 0.0);
     let roughness = material_data.a;
     if (roughness > u_ssr.shading_params.x) {
         return scene_color;
@@ -178,10 +137,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         u_ssr.shading_params.x,
         roughness
     );
-    let blend = reflection.a * roughness_weight;
+    let blend = saturate(reflection.a * roughness_weight * u_ssr.ray_params.x);
     let base_specular = specular_data.rgb;
     let ssr_specular = reflection.rgb;
-    let base_color = max(scene_color.rgb - base_specular, vec3<f32>(0.0));
-    let merged_specular = mix(base_specular, ssr_specular, vec3<f32>(blend));
-    return vec4<f32>(base_color + merged_specular, scene_color.a);
+    return vec4<f32>(merge_environment_reflection(
+        scene_color.rgb, base_specular, ssr_specular, blend), scene_color.a);
 }

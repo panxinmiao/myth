@@ -617,7 +617,7 @@ impl AppHandler for GltfViewer {
     }
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
-        use myth::renderer::graph::core::{GraphBlackboard, HookStage};
+        use myth::renderer::graph::core::{GraphBlackboard, HookDepthRequirement, HookStage};
         let Some(composer) = engine.compose_frame() else {
             return;
         };
@@ -631,21 +631,25 @@ impl AppHandler for GltfViewer {
             let ui_pass_ref = &mut self.ui_pass;
 
             composer
-                .add_custom_pass(HookStage::AfterPostProcess, move |rdg, bb| {
-                    let new_surface = rdg.add_pass("UI_Pass", |builder| {
-                        let out = builder.mutate_texture(bb.surface_out, "Surface_With_UI");
-                        let node = UiPassNode {
-                            pass: ui_pass_ref,
-                            target_tex: out,
-                        };
-                        (node, out)
-                    });
+                .add_custom_pass_with_depth(
+                    HookStage::AfterPostProcess,
+                    HookDepthRequirement::None,
+                    move |rdg, bb| {
+                        let new_surface = rdg.add_pass("UI_Pass", |builder| {
+                            let out = builder.mutate_texture(bb.surface_out, "Surface_With_UI");
+                            let node = UiPassNode {
+                                pass: ui_pass_ref,
+                                target_tex: out,
+                            };
+                            (node, out)
+                        });
 
-                    GraphBlackboard {
-                        surface_out: new_surface,
-                        ..bb
-                    }
-                })
+                        GraphBlackboard {
+                            surface_out: new_surface,
+                            ..bb
+                        }
+                    },
+                )
                 .render();
         } else {
             composer.render();

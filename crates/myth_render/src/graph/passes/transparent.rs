@@ -111,6 +111,7 @@ impl TransparentFeature {
             shadow_cube_tex,
             scene_lighting,
             true,
+            true,
         )
     }
 
@@ -131,9 +132,19 @@ impl TransparentFeature {
         shadow_tex: Option<TextureNodeId>,
         shadow_cube_tex: Option<TextureNodeId>,
         scene_lighting: ClusteredScreenBindings,
+        has_draws: bool,
         transparent_writes_depth: bool,
     ) -> TransparentOutputs {
         let fc = ctx.frame_config;
+        // With MSAA this pass still owns the final resolve, even without draws.
+        // Single-sample empty passes must not keep an otherwise unused depth
+        // producer alive through a redundant color SSA mutation.
+        if !has_draws && fc.msaa_samples == 1 {
+            return TransparentOutputs {
+                color: color_target,
+                active_depth: depth_target,
+            };
+        }
         let scene_submission = ctx
             .graph
             .reserve_scene_submission(SceneSubmissionKey::Transparent);
@@ -378,6 +389,7 @@ mod tests {
             None,
             None,
             ClusteredScreenBindings::default(),
+            true,
             writes_depth,
         )
     }

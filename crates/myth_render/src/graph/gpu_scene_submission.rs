@@ -878,6 +878,13 @@ fn prepare_gpu_scene_main_pipeline(
         && extracted_scene
             .scene_variants
             .intersects(SceneFeatures::USE_SSGI | SceneFeatures::USE_SSR);
+    let has_reflection_data_mrt = has_material_data_mrt
+        && extracted_scene
+            .scene_variants
+            .contains(SceneFeatures::USE_SSR);
+    if has_reflection_data_mrt {
+        options.add_define("HAS_MRT_REFLECTION_DATA", "1");
+    }
     if has_specular_data_mrt {
         options.add_define("HAS_MRT_SPECULAR_DATA", "1");
     }
@@ -927,6 +934,15 @@ fn prepare_gpu_scene_main_pipeline(
             blend: None,
             write_mask: wgpu::ColorWrites::ALL,
         }));
+    }
+    if has_reflection_data_mrt {
+        for format in [wgpu::TextureFormat::Rgba8Unorm, crate::HDR_TEXTURE_FORMAT] {
+            color_targets.push(ColorTargetKey::from(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }));
+        }
     }
     let screen_layout = if use_clustered_shading {
         &system_textures.screen_layout_clustered

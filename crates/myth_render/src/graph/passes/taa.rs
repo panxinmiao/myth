@@ -29,11 +29,19 @@ pub struct TaaSnapshot {
     params: [f32; 40],
     history: HistoryPlan<2>,
     extent: wgpu::Extent3d,
+    copy_output: bool,
 }
 
 impl TaaSnapshot {
+    /// CAS reads history and writes a fresh texture, providing isolation itself.
+    /// All other callers retain the safe copied output by default.
+    pub(crate) fn with_cas_output(mut self, cas_enabled: bool) -> Self {
+        self.copy_output = !cas_enabled;
+        self
+    }
+
     /// Capture the same committed camera history used to generate motion.
-    /// Matrices are kept local to TAA; color history remains linear HDR for SSGI.
+    /// Matrices are kept local to TAA; color history remains linear HDR.
     pub(crate) fn with_camera_history(
         mut self,
         camera: &RenderCamera,
@@ -68,7 +76,7 @@ impl TaaSnapshot {
     }
 
     /// Previous-frame color history for temporal consumers that execute before
-    /// TAA in the current frame (currently SSGI).
+    /// TAA in the current frame. Consumers must account for the resolved grid.
     #[must_use]
     pub fn previous_color(self) -> Option<HistoryTextureRef> {
         self.history.valid.then_some(self.history.previous[0])
@@ -188,6 +196,7 @@ impl TaaFeature {
             params,
             history,
             extent,
+            copy_output: true,
         }
         .with_camera_history(
             camera,
@@ -217,8 +226,8 @@ impl TaaFeature {
         before - self.histories.len()
     }
 
-    /// Resolve into the next persistent color bank, then copy its clean result
-    /// to an isolated transient output before any downstream work. The same
+    /// Resolve into the next persistent color bank, then isolate its clean
+    /// result with a transient copy (or the following CAS output). The same
     /// node archives scene depth, so later in-place transparent/composite
     /// passes cannot pollute history and color/depth publish atomically.
     pub fn add_to_graph<'a>(
@@ -251,18 +260,20 @@ impl TaaFeature {
             builder.read_texture(history_depth);
             builder.write_texture(next_color);
             builder.write_texture(next_depth);
-            let resolved_color = builder.create_texture(
-                "TAA_Resolved",
-                TextureDesc::new_2d(
-                    snapshot.extent.width,
-                    snapshot.extent.height,
-                    HDR_TEXTURE_FORMAT,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC
-                        | wgpu::TextureUsages::COPY_DST,
-                ),
-            );
+            let resolved_color = snapshot.copy_output.then(|| {
+                builder.create_texture(
+                    "TAA_Resolved",
+                    TextureDesc::new_2d(
+                        snapshot.extent.width,
+                        snapshot.extent.height,
+                        HDR_TEXTURE_FORMAT,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::COPY_DST,
+                    ),
+                )
+            });
             let params_buffer = builder.create_buffer(
                 "TAA_Params",
                 BufferDesc::new(
@@ -287,7 +298,7 @@ impl TaaFeature {
                 pipeline_id: None,
                 bind_group: None,
             };
-            (node, resolved_color)
+            (node, resolved_color.unwrap_or(next_color))
         });
         ctx.graph
             .register_history_commit(snapshot.history.commit, &[next_color, next_depth]);
@@ -398,7 +409,7 @@ struct TaaPassNode<'a> {
     velocity: TextureNodeId,
     scene_depth: TextureNodeId,
     history_depth: TextureNodeId,
-    resolved_color: TextureNodeId,
+    resolved_color: Option<TextureNodeId>,
     output_color_history: TextureNodeId,
     output_depth: TextureNodeId,
     params_buffer: BufferNodeId,
@@ -450,21 +461,23 @@ impl<'a> PassNode<'a> for TaaPassNode<'a> {
             pass.draw(0..3, 0..1);
         }
 
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: ctx.get_texture(self.output_color_history),
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: ctx.get_texture(self.resolved_color),
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            self.extent,
-        );
+        if let Some(resolved_color) = self.resolved_color {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: ctx.get_texture(self.output_color_history),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: ctx.get_texture(resolved_color),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                self.extent,
+            );
+        }
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: ctx.get_texture(self.scene_depth),

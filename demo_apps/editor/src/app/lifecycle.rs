@@ -564,7 +564,7 @@ impl AppHandler for EditorApp {
     }
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
-        use myth::renderer::graph::core::{GraphBlackboard, HookStage};
+        use myth::renderer::graph::core::{GraphBlackboard, HookDepthRequirement, HookStage};
         let workbench = &mut self.ui_state.material_workbench;
         if workbench.open
             && let Some(document) = &workbench.document
@@ -678,22 +678,27 @@ impl AppHandler for EditorApp {
             .resolve_textures(composer.device(), composer.resource_manager());
         let ui_pass = &mut self.ui_pass;
         composer
-            .add_custom_pass(HookStage::AfterPostProcess, move |graph, blackboard| {
-                let surface_out = graph.add_pass("Editor UI", |builder| {
-                    let target = builder.mutate_texture(blackboard.surface_out, "Editor surface");
-                    (
-                        UiPassNode {
-                            pass: ui_pass,
-                            target_tex: target,
-                        },
-                        target,
-                    )
-                });
-                GraphBlackboard {
-                    surface_out,
-                    ..blackboard
-                }
-            })
+            .add_custom_pass_with_depth(
+                HookStage::AfterPostProcess,
+                HookDepthRequirement::None,
+                move |graph, blackboard| {
+                    let surface_out = graph.add_pass("Editor UI", |builder| {
+                        let target =
+                            builder.mutate_texture(blackboard.surface_out, "Editor surface");
+                        (
+                            UiPassNode {
+                                pass: ui_pass,
+                                target_tex: target,
+                            },
+                            target,
+                        )
+                    });
+                    GraphBlackboard {
+                        surface_out,
+                        ..blackboard
+                    }
+                },
+            )
             .render();
     }
 }

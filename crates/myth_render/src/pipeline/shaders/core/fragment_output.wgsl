@@ -22,6 +22,10 @@ $$ if HAS_MRT_MATERIAL_DATA is defined and HAS_MRT_SPECULAR_DATA is defined
 $$ elif HAS_MRT_MATERIAL_DATA is defined
     @location(1) material_data: vec4<f32>,
 $$ endif
+$$ if HAS_MRT_REFLECTION_DATA is defined
+    @location(3) reflectance_data: vec4<f32>,
+    @location(4) indirect_specular_data: vec4<f32>,
+$$ endif
 };
 
 /// Packs a single main color into a valid `FragmentOutput`.
@@ -36,6 +40,10 @@ $$ if HAS_MRT_SPECULAR_DATA is defined
 $$ endif
 $$ if HAS_MRT_MATERIAL_DATA is defined
     out.material_data = vec4<f32>(main_color.rgb, 1.0);
+$$ endif
+$$ if HAS_MRT_REFLECTION_DATA is defined
+    out.reflectance_data = vec4<f32>(0.0);
+    out.indirect_specular_data = vec4<f32>(0.0);
 $$ endif
     return out;
 }

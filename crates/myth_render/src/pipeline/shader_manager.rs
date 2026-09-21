@@ -37,6 +37,10 @@ mod taa_shader_tests;
 #[path = "material_coverage_tests.rs"]
 mod material_coverage_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "ssr_shader_tests.rs"]
+mod ssr_shader_tests;
+
 #[derive(RustEmbed)]
 #[folder = "src/pipeline/shaders"]
 struct ShaderAssets;

@@ -80,6 +80,7 @@ struct TemporalViewState {
     view_projection: glam::Mat4,
     jitter: glam::Vec2,
     unjittered_view_projection: glam::Mat4,
+    unjittered_projection_inverse: glam::Mat4,
     serial: u64,
     last_used_frame: u64,
 }
@@ -195,6 +196,9 @@ impl RenderState {
         });
 
         let unjittered_projection_inverse = camera.unjittered_projection.inverse();
+        let prev_projection_inverse = continuous.map_or(unjittered_projection_inverse, |state| {
+            state.unjittered_projection_inverse
+        });
         let unjittered_vp = camera.unjittered_projection * camera.view_matrix;
         let focal_x = (camera.projection_matrix.x_axis.x * viewport_size.0 as f32 * 0.5).abs();
         let focal_y = (camera.projection_matrix.y_axis.y * viewport_size.1 as f32 * 0.5).abs();
@@ -211,6 +215,7 @@ impl RenderState {
         u.unjittered_view_projection = unjittered_vp;
         u.unjittered_view_projection_inverse = unjittered_vp.inverse();
         u.prev_unjittered_view_projection = prev_unjittered_vp;
+        u.prev_unjittered_projection_inverse = prev_projection_inverse;
         u.camera_position = camera.position.into();
         u.viewport = glam::Vec2::new(viewport_size.0 as f32, viewport_size.1 as f32);
         u.focal = glam::Vec2::new(focal_x, focal_y);
@@ -231,6 +236,7 @@ impl RenderState {
                 view_projection: camera.view_projection_matrix,
                 jitter: camera.jitter,
                 unjittered_view_projection: unjittered_vp,
+                unjittered_projection_inverse,
                 serial: temporal_serial,
                 last_used_frame: renderer_frame,
             },
@@ -404,5 +410,39 @@ mod tests {
             first.view_projection_matrix
         );
         assert_eq!(state.temporal_serial(), 2);
+    }
+    #[test]
+    fn previous_projection_tracks_submitted_view_not_abandoned_attempts() {
+        let mut state = RenderState::new();
+        let mut first = camera(81);
+        first.unjittered_projection = glam::Mat4::perspective_infinite_reverse_rh(0.8, 1.4, 0.2);
+        submit(&mut state, 7, &first, 1);
+        let mut changed = first;
+        changed.unjittered_projection =
+            glam::Mat4::orthographic_rh(-2.0, 2.0, -1.0, 1.0, 50.0, 0.3);
+        state.update(7, &changed, frame_time(), 2, (64, 64));
+        assert_eq!(
+            state.uniforms.read().prev_unjittered_projection_inverse,
+            first.unjittered_projection.inverse()
+        );
+        // No mark_submitted: a failed/abandoned render must not become history.
+        state.update(7, &changed, frame_time(), 3, (64, 64));
+        assert_eq!(
+            state.uniforms.read().prev_unjittered_projection_inverse,
+            first.unjittered_projection.inverse()
+        );
+        state.mark_submitted();
+        state.settle_submission();
+        state.update(7, &first, frame_time(), 4, (64, 64));
+        assert_eq!(
+            state.uniforms.read().prev_unjittered_projection_inverse,
+            changed.unjittered_projection.inverse()
+        );
+        first.camera_cut = 1;
+        state.update(7, &first, frame_time(), 5, (64, 64));
+        assert_eq!(
+            state.uniforms.read().prev_unjittered_projection_inverse,
+            first.unjittered_projection.inverse()
+        );
     }
 }
