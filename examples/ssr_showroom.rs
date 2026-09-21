@@ -117,8 +117,8 @@ impl SsrShowroomDemo {
     }
 }
 
-impl AppHandler for SsrShowroomDemo {
-    fn init(engine: &mut Engine, _window: &dyn Window) -> Self {
+impl SsrShowroomDemo {
+    fn create(engine: &mut Engine) -> Self {
         let box_geo = engine
             .assets
             .geometries
@@ -422,6 +422,12 @@ impl AppHandler for SsrShowroomDemo {
             time: 0.0,
         }
     }
+}
+
+impl AppHandler for SsrShowroomDemo {
+    fn init(engine: &mut Engine, _window: &dyn Window) -> Self {
+        Self::create(engine)
+    }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
@@ -518,8 +524,17 @@ impl AppHandler for SsrShowroomDemo {
     }
 }
 
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+#[path = "common/screen_space_bench.rs"]
+mod screen_space_bench;
+
 #[myth::main]
 fn main() -> myth::Result<()> {
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    if screen_space_bench::requested() {
+        return screen_space_bench::run("ssr_showroom", SsrShowroomDemo::create)
+            .map_err(|error| myth::Error::General(format!("{error:#}")));
+    }
     App::new()
         .with_settings(RendererSettings {
             vsync: false,

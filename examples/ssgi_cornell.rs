@@ -61,8 +61,8 @@ struct SsgiCornellDemo {
     time: f32,
 }
 
-impl AppHandler for SsgiCornellDemo {
-    fn init(engine: &mut Engine, _window: &dyn Window) -> Self {
+impl SsgiCornellDemo {
+    fn create(engine: &mut Engine) -> Self {
         let scene = engine.scene_manager.create_active();
 
         let env_texture = engine.assets.load_texture(
@@ -177,6 +177,12 @@ impl AppHandler for SsgiCornellDemo {
             time: 0.0,
         }
     }
+}
+
+impl AppHandler for SsgiCornellDemo {
+    fn init(engine: &mut Engine, _window: &dyn Window) -> Self {
+        Self::create(engine)
+    }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
@@ -256,8 +262,17 @@ impl AppHandler for SsgiCornellDemo {
     }
 }
 
+#[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+#[path = "common/screen_space_bench.rs"]
+mod screen_space_bench;
+
 #[myth::main]
 fn main() -> myth::Result<()> {
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    if screen_space_bench::requested() {
+        return screen_space_bench::run("ssgi_cornell", SsgiCornellDemo::create)
+            .map_err(|error| myth::Error::General(format!("{error:#}")));
+    }
     App::new()
         .with_settings(RendererSettings {
             vsync: false,
