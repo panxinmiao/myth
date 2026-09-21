@@ -124,3 +124,43 @@ renderer compiled with `3dgs,debug_view,rdg_bench_support`. After removing an
 unsuccessful performance experiment, all eleven SSGI checks and both runtime
 screen-space integration tests passed again. Independent review found no
 blocking issue in the statistical domain or geometric rejection.
+
+## Performance follow-up
+
+The retained optimization uses the hit depth already loaded and validated by
+Hi-Z, instead of sampling the same depth texel again in SSGI Raw. It changes no
+ray, thickness, normal, sampling or denoising rule and adds no allocation.
+
+The quality-corrected executable with sigma scale 4 was frozen as A. B contains
+only depth reuse relative to that behavior. Each resolution was measured in
+both AB and BA order on the same GeForce GTX 1080 Ti / Vulkan setup as the
+earlier cost report, with 120 warmup and 180 measured frames. All eight runs
+received 180/180 samples, lag one and zero timestamp drops or readback errors.
+Columns below report pass/encoder medians and the reduction measured from
+matched renderer-frame pairs; these are serialized headless costs, not FPS.
+
+| Resolution / order | Raw A → B (ms) | Paired Raw reduction | Full encoder A → B (ms) | Paired encoder reduction |
+| --- | ---: | ---: | ---: | ---: |
+| 1080p AB | 0.96768 → 0.95642 | 1.28% | 4.49638 → 4.47488 | 0.16% |
+| 1080p BA | 0.97280 → 0.96051 | 1.36% | 4.51584 → 4.50458 | 0.11% |
+| 4K AB | 3.84717 → 3.72531 | 3.18% | 17.46637 → 17.33427 | 0.66% |
+| 4K BA | 3.87072 → 3.74784 | 3.15% | 17.51450 → 17.42643 | 0.70% |
+
+Raw saves about 0.011–0.012 ms at 1080p and 0.122–0.123 ms at 4K. The complete
+frame benefit is small, particularly at 1080p; no CPU improvement is claimed.
+Every A/B final PNG and every same-version repeat matches byte for byte.
+Manifests, paired distributions and captures are in
+`target/ssgi-noise-diagnostics/raw-only-candidate/`.
+
+An earlier experiment omitted the final spatial level's unused variance output
+and neighbouring variance loads. Despite doing less work, that level was
+6.8–7.8% slower on this adapter in both run orders. The additional pipeline
+variants and attachment changes were removed; they are not part of the shipped
+fix. Its rejected measurements remain under `final-candidate/` for comparison.
+
+The larger remaining targets are Raw tracing and the first spatial level.
+Potential independent experiments include reusing colour/depth/normal tiles in
+the first filter level, and packing intermediate variance into otherwise unused
+colour alpha while preserving zero-variance validity. These require measured
+quality and performance comparisons; the failed final-level experiment shows
+why fewer loads or attachments alone are not sufficient evidence of a speedup.

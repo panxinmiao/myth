@@ -442,3 +442,9 @@ yaw/orbit, SSR/SSSS attachment transitions and TAA coverage. Normal-map reflecti
 centroids and the controlled yaw residual remained unchanged. The optional
 renderer feature combination also passed compilation. Complete-scene A/B costs
 and final-image comparisons are recorded in the benchmark document above.
+
+The subsequent Cornell shadow-noise investigation corrected SSGI's mixed
+linear/logarithmic variance domain and recalibrated its spatial thresholds.
+See [`ssgi-noise-followup.md`](ssgi-noise-followup.md) for the old-branch
+comparison, production GPU statistical regression, remaining low-frequency
+variation and independently measured depth-reuse optimization.

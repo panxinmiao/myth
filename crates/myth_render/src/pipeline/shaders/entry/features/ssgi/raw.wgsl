@@ -181,7 +181,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(fallback, 1.0);
     }
 
-    let hit_depth = textureSampleLevel(t_depth, s_point, trace.uv, 0u);
+    // Hi-Z already loaded and validated this representative texel's depth.
+    let hit_depth = trace.scene_depth;
     if (hit_depth <= 0.0) {
         return vec4<f32>(fallback, 1.0);
     }
