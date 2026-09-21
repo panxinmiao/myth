@@ -77,12 +77,9 @@ fn ssgi_atrous_filter(in: VertexOutput) -> AtrousOutput {
     let center_normal = unpack_view_normal(center_normal_packed);
     let center_luma = luminance(center.rgb);
     let spatial_variance = ssgi_input_variance(vec2<i32>(center_pixel));
-    let variance_sigma = sqrt(spatial_variance);
-    let estimated_variance = max(variance_sigma, 1e-3);
     let step_size = i32(max(SSGI_ATROUS_STEP_SIZE, 1u));
     let half_extent = vec2<i32>(i32(u_ssgi.half_resolution.x), i32(u_ssgi.half_resolution.y));
     let depth_sigma = max(u_ssgi.reprojection_params.w * max(center_linear, 1.0), 1e-3);
-    let luma_phi = max(u_ssgi.lighting_params.w * estimated_variance, 1e-3);
     let center_weight = KERNEL_WEIGHTS[0] * KERNEL_WEIGHTS[0];
 
     var color_sum = center.rgb * center_weight;
@@ -128,13 +125,24 @@ fn ssgi_atrous_filter(in: VertexOutput) -> AtrousOutput {
 
             let sample_luma = luminance(sample_indirect.rgb);
             let luma_delta = abs(center_luma - sample_luma);
-            let luma_weight = exp(-luma_delta / max(luma_phi, 1e-4));
+            let sample_variance = ssgi_input_variance(sample_half);
+            // Compare a difference against both estimates' uncertainty. A
+            // low-variance dark center must not reject a noisy bright neighbour
+            // solely because its own recent rays missed the light.
+            let luma_phi = max(u_ssgi.lighting_params.w
+                * max(sqrt(spatial_variance + sample_variance), 1e-3), 1e-3);
+            // The first level feeds the next frame's history. Selecting rays
+            // by noisy luminance here repeatedly rejects rare bright samples
+            // and biases indirect light dark. Use geometry-only weights for
+            // this small feedback kernel; later levels retain luminance edges.
+            let luma_weight = select(exp(-luma_delta / max(luma_phi, 1e-4)),
+                1.0, SSGI_ATROUS_STEP_SIZE == 1u);
             let spatial_weight = KERNEL_WEIGHTS[u32(abs(x))] * KERNEL_WEIGHTS[u32(abs(y))];
             let weight = spatial_weight * depth_weight * normal_weight * luma_weight;
 
             color_sum += sample_indirect.rgb * weight;
             weight_sum += weight;
-            variance_sum += ssgi_input_variance(sample_half) * weight * weight;
+            variance_sum += sample_variance * weight * weight;
         }
     }
 

@@ -265,9 +265,10 @@ impl SsgiFeature {
         before - self.histories.len()
     }
 
-    /// Emit Raw → Temporal → A-Trous → Merge. Temporal renders directly into
-    /// the next indirect/meta/moments bank. Rays sample this frame's pre-SSGI color,
-    /// so no full-resolution source history or lighting feedback is needed.
+    /// Emit Raw → Temporal → A-Trous → Merge. The first spatial level feeds the
+    /// next indirect bank; Temporal writes its unfiltered metadata and moments.
+    /// Rays sample this frame's pre-SSGI color, so no full-resolution source
+    /// history or recursive lighting feedback is needed.
     #[allow(clippy::too_many_arguments)]
     pub fn add_to_graph<'a>(
         &'a mut self,
@@ -347,7 +348,7 @@ impl SsgiFeature {
                 (node, (output, uniforms_buffer))
             });
 
-            ctx.graph.add_pass("SSGI_Temporal", |builder| {
+            let temporal_indirect = ctx.graph.add_pass("SSGI_Temporal", |builder| {
                 builder.demand_global_state(snapshot.global_state_key);
                 builder.read_texture(raw_indirect);
                 builder.read_texture(previous_indirect);
@@ -357,9 +358,9 @@ impl SsgiFeature {
                 builder.read_texture(previous_moments);
                 builder.read_texture(velocity);
                 builder.read_buffer(uniforms_buffer);
-                builder.write_texture(next_indirect);
                 builder.write_texture(next_meta);
                 builder.write_texture(next_moments);
+                let output = builder.create_texture("SSGI_Temporal_Indirect", half_desc);
 
                 let node = SsgiTemporalNode {
                     global_state_key: snapshot.global_state_key,
@@ -372,20 +373,16 @@ impl SsgiFeature {
                     history_moments: previous_moments,
                     velocity,
                     uniforms: uniforms_buffer,
-                    output_indirect: next_indirect,
+                    output_indirect: output,
                     output_meta: next_meta,
                     output_moments: next_moments,
                     pipeline_id: None,
                     bind_group: None,
                 };
-                (node, ())
+                (node, output)
             });
-            ctx.graph.register_history_commit(
-                snapshot.indirect_history.commit,
-                &[next_indirect, next_meta, next_moments],
-            );
 
-            let mut clean_indirect = next_indirect;
+            let mut clean_indirect = temporal_indirect;
             let mut clean_variance = next_meta;
             let variance_desc = TextureDesc::new_2d(
                 snapshot.half_resolution.0,
@@ -410,8 +407,17 @@ impl SsgiFeature {
                             builder.read_texture(input_variance);
                             builder.read_buffer(uniforms_buffer);
 
-                            let output = builder
-                                .create_texture(SSGI_ATROUS_OUTPUT_NAMES[pass_index], half_desc);
+                            let output = if pass_index == 0 {
+                                // Reuse only the first spatial level in the next
+                                // frame, limiting repeated spatial diffusion.
+                                // Its alpha retains the center's temporal count;
+                                // neighbors do not invent independent samples.
+                                builder.write_texture(next_indirect);
+                                next_indirect
+                            } else {
+                                builder
+                                    .create_texture(SSGI_ATROUS_OUTPUT_NAMES[pass_index], half_desc)
+                            };
                             let output_variance =
                                 builder.create_texture("SSGI_ATrous_Variance", variance_desc);
                             let node = SsgiAtrousNode {
@@ -431,6 +437,13 @@ impl SsgiFeature {
                             (node, (output, output_variance))
                         });
             }
+            // Retain raw-light statistics for clipping and spatial thresholds;
+            // they are not the exact variance of spatially filtered history.
+            // Publish color together with its geometry and temporal moments.
+            ctx.graph.register_history_commit(
+                snapshot.indirect_history.commit,
+                &[next_indirect, next_meta, next_moments],
+            );
 
             let merged_desc = TextureDesc::new_2d(
                 snapshot.full_resolution.0,

@@ -290,7 +290,23 @@ fn ssgi_resolve_temporal(in: VertexOutput) -> TemporalOutput {
             if (history.valid) {
                 let current_weight = max(u_ssgi.reprojection_params.x, 1.0 / (history.history_len + 1.0));
                 let dynamic_gamma = u_ssgi.temporal_params.x * mix(2.0, 1.0, clamp(current_weight, 0.0, 1.0));
-                let box_extent = max(std_dev * dynamic_gamma, vec3<f32>(1e-4));
+                // A single frame's sparse ray neighbourhood may contain only
+                // misses. That is not evidence that valid indirect light has
+                // vanished. Keep the raw temporal uncertainty (not variance
+                // of its mean) as a floor for the clipping envelope, in the
+                // history colour's chromaticity. Spatially uniform constant
+                // signals still have zero uncertainty and respond immediately.
+                let history_luma = luminance(history.color);
+                // The first spatial level also contributes neighbouring rays
+                // to history. Its mean can differ from this pixel's raw moments;
+                // include that difference in the uncertainty around history.
+                let history_mean_delta = history_luma - history.moments.x;
+                let history_sigma = sqrt(max(history.moments.y
+                    - history.moments.x * history.moments.x, 0.0)
+                    + history_mean_delta * history_mean_delta);
+                let history_chroma = history.color / max(history_luma, 1e-4);
+                let clip_sigma = max(std_dev, history_chroma * history_sigma);
+                let box_extent = max(clip_sigma * dynamic_gamma, vec3<f32>(1e-4));
                 let clipped_history = clip_towards_aabb_center(history.color, mean, box_extent);
                 indirect = vec4<f32>(
                     mix(clipped_history, current_raw.rgb, current_weight),

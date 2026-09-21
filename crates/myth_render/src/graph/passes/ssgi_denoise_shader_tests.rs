@@ -4,8 +4,159 @@ use super::*;
 
 #[test]
 fn ssgi_sparse_lighting_variance_matches_the_accumulated_signal() {
+    let samples = render_sparse_lighting(
+        SparseSignal::StratifiedQuarter,
+        SparseLightingTail::Continuous,
+        false,
+    );
+    let sample = &samples[0];
+    let effective_count = (2.0 - 0.16) / 0.16;
+    let expected_variance = 8.0_f64.powi(2) * 0.25 * 0.75 / effective_count;
+    assert!(
+        (sample.mean - 2.0).abs() < 0.08,
+        "temporal mean must preserve expected incident radiance: {sample:?}"
+    );
+    assert!(
+        (sample.variance / expected_variance - 1.0).abs() < 0.2,
+        "output must retain the independently predicted Monte Carlo variance: {sample:?}"
+    );
+    assert!(
+        (sample.estimated_variance / sample.variance - 1.0).abs() < 0.25,
+        "variance must describe the accumulated linear signal, not log-transformed raw samples: {sample:?}"
+    );
+    assert!(
+        (sample.filtered_mean - sample.mean).abs() < 0.12,
+        "denoising must not hide noise by reducing mean light: {sample:?}"
+    );
+    assert!(
+        sample.filtered_variance < sample.variance * 0.4,
+        "same-surface stochastic lighting should be spatially denoised: {sample:?}"
+    );
+    assert!(
+        sample.opposite_surface_error < 0.01,
+        "opposite-facing surface must not receive the noisy surface's radiance: {sample:?}"
+    );
+}
+
+#[test]
+fn ssgi_independent_sparse_hits_preserve_light_and_release_extinguished_history() {
+    // A 5% visible emitter is frequently absent from all nine current samples.
+    // Those misses do not invalidate the independently known expected radiance.
+    // Unlike the stratified fixture, no neighbourhood is guaranteed a bright hit.
+    let samples = render_sparse_lighting(
+        SparseSignal::IndependentTwentieth,
+        SparseLightingTail::Extinguish(32),
+        false,
+    );
+    let lit = &samples[0];
+    assert!(
+        (lit.mean - 0.4).abs() < 0.04,
+        "valid sparse-light history must preserve expected radiance despite all-miss neighbourhoods: {lit:?}"
+    );
+    assert!(
+        (lit.estimated_variance / lit.variance - 1.0).abs() < 0.25,
+        "history uncertainty must describe the actual sparse-light estimate: {lit:?}"
+    );
+    let dark = &samples[1];
+    assert!(
+        dark.mean < 0.004 && dark.filtered_mean < 0.004,
+        "extinguished illumination must fall below 1% of its former mean within 32 frames: {dark:?}"
+    );
+    for sample in &samples {
+        assert!(
+            sample.opposite_surface_error < 0.01,
+            "opposite-facing constant light must remain isolated: {sample:?}"
+        );
+    }
+}
+
+#[test]
+fn ssgi_spatial_feedback_preserves_sparse_light_without_persistent_ghosts() {
+    let samples = render_sparse_lighting(
+        SparseSignal::IndependentTwentieth,
+        SparseLightingTail::Extinguish(32),
+        true,
+    );
+    let lit = &samples[0];
+    assert!(
+        (lit.mean - 0.4).abs() < 0.04 && (lit.filtered_mean - 0.4).abs() < 0.04,
+        "repeated spatial feedback must preserve the independently known mean radiance: {lit:?}"
+    );
+    let unfiltered_variance = 8.0_f64.powi(2) * 0.05 * 0.95 / ((2.0 - 0.16) / 0.16);
+    assert!(
+        lit.filtered_variance < unfiltered_variance * 0.1,
+        "spatially accumulated sparse light must suppress the input's Monte Carlo noise: {lit:?}"
+    );
+    let dark = &samples[1];
+    assert!(
+        dark.mean < 0.004 && dark.filtered_mean < 0.004,
+        "spatial feedback must release extinguished light within 32 frames: {dark:?}"
+    );
+    for sample in &samples {
+        assert!(
+            sample.opposite_surface_error < 0.01,
+            "repeated spatial feedback must not cross the opposing-normal boundary: {sample:?}"
+        );
+    }
+}
+
+#[test]
+fn ssgi_spatial_feedback_rejects_history_of_an_occluding_surface() {
+    let samples = render_sparse_lighting(
+        SparseSignal::IndependentTwentieth,
+        SparseLightingTail::Disocclude,
+        true,
+    );
+    assert!(
+        samples[0].filtered_mean > 0.1,
+        "the old surface must contain accumulated light before disocclusion"
+    );
+    let revealed = &samples[1];
+    assert!(
+        revealed.mean < 1e-6 && revealed.filtered_mean < 1e-6,
+        "a newly revealed dark surface must immediately reject the old surface's filtered history: {revealed:?}"
+    );
+    assert!(
+        revealed.opposite_surface_error < 0.01,
+        "the adjacent unchanged surface must retain its lighting: {revealed:?}"
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SparseSignal {
+    StratifiedQuarter,
+    IndependentTwentieth,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SparseLightingTail {
+    Continuous,
+    Extinguish(u32),
+    Disocclude,
+}
+
+#[derive(Debug)]
+struct SparseLightingStatistics {
+    mean: f64,
+    variance: f64,
+    estimated_variance: f64,
+    filtered_mean: f64,
+    filtered_variance: f64,
+    opposite_surface_error: f64,
+}
+
+fn render_sparse_lighting(
+    signal: SparseSignal,
+    tail: SparseLightingTail,
+    spatial_feedback: bool,
+) -> Vec<SparseLightingStatistics> {
     const SIZE: u32 = 64;
     const FRAMES: u32 = 100;
+    let dark_frames = match tail {
+        SparseLightingTail::Continuous => 0,
+        SparseLightingTail::Extinguish(frames) => frames,
+        SparseLightingTail::Disocclude => 1,
+    };
     let gpu = pollster::block_on(SharedTestContext::new_headless(
         &RendererInitConfig::default(),
         &RendererSettings::default(),
@@ -264,46 +415,49 @@ fn ssgi_sparse_lighting_variance_matches_the_accumulated_signal() {
             })
         })
         .collect();
-    let final_bank = ((FRAMES - 1) & 1) as usize;
-    let spatial_groups: Vec<_> = (0..4)
-        .map(|i| {
-            let (color, variance) = if i == 0 {
-                (&bank_views[final_bank][0], &bank_views[final_bank][1])
-            } else {
-                (&filtered_views[i - 1][0], &filtered_views[i - 1][1])
-            };
-            let textures = [
-                (0, color),
-                (1, &depth_view),
-                (2, &normal_view),
-                (3, variance),
-            ];
-            let mut entries: Vec<_> = textures
-                .iter()
-                .map(|&(binding, view)| wgpu::BindGroupEntry {
-                    binding,
-                    resource: wgpu::BindingResource::TextureView(view),
+    let spatial_groups: Vec<Vec<_>> = (0..2)
+        .map(|final_bank| {
+            (0..4)
+                .map(|i| {
+                    let (color, variance) = if i == 0 {
+                        (&bank_views[final_bank][0], &bank_views[final_bank][1])
+                    } else {
+                        (&filtered_views[i - 1][0], &filtered_views[i - 1][1])
+                    };
+                    let textures = [
+                        (0, color),
+                        (1, &depth_view),
+                        (2, &normal_view),
+                        (3, variance),
+                    ];
+                    let mut entries: Vec<_> = textures
+                        .iter()
+                        .map(|&(binding, view)| wgpu::BindGroupEntry {
+                            binding,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        })
+                        .collect();
+                    entries.extend([
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&linear),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Sampler(&point),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: params.as_entire_binding(),
+                        },
+                    ]);
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &spatial_layout,
+                        entries: &entries,
+                    })
                 })
-                .collect();
-            entries.extend([
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&linear),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&point),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: params.as_entire_binding(),
-                },
-            ]);
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &spatial_layout,
-                entries: &entries,
-            })
+                .collect()
         })
         .collect();
     let mut clear = device.create_command_encoder(&Default::default());
@@ -348,17 +502,59 @@ fn ssgi_sparse_lighting_variance_matches_the_accumulated_signal() {
         pass.set_bind_group(1, local, &[]);
         pass.draw(0..3, 0..1);
     };
+    const IMAGE_BYTES: u64 = (SIZE * SIZE * 8) as u64;
+    let sample_count = 1 + usize::from(dark_frames > 0);
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: IMAGE_BYTES * 3 * sample_count as u64,
+        mapped_at_creation: false,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+    });
     let mut rng = 0x836e_918du32;
-    for frame in 0..FRAMES {
+    let mut next_random = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng
+    };
+    let mut sample_index = 0;
+    for frame in 0..FRAMES + dark_frames {
+        if frame == FRAMES && matches!(tail, SparseLightingTail::Disocclude) {
+            // The newly visible surface was at depth 8 in the previous view,
+            // while the old occluder's metadata records depth 4. Current depth
+            // and normals remain valid, so rejection must use previous geometry.
+            let motion_pixels: Vec<_> = (0..SIZE * 2)
+                .flat_map(|_| {
+                    (0..SIZE * 2).map(|x| {
+                        let previous_depth = if x < SIZE * 3 / 2 { 0.0125 } else { 0.025 };
+                        [0.0, 0.0, previous_depth, 1.0]
+                    })
+                })
+                .collect();
+            upload(&motion, &motion_pixels);
+        }
         let mut pixels = vec![[0.0, 0.0, 0.0, 1.0]; (SIZE * SIZE) as usize];
-        for by in 0..SIZE / 2 {
-            for bx in 0..SIZE * 3 / 8 {
-                rng ^= rng << 13;
-                rng ^= rng >> 17;
-                rng ^= rng << 5;
-                let x = bx * 2 + (rng & 1);
-                let y = by * 2 + ((rng >> 1) & 1);
-                pixels[(y * SIZE + x) as usize] = [8.0, 8.0, 8.0, 1.0];
+        if frame < FRAMES {
+            match signal {
+                SparseSignal::StratifiedQuarter => {
+                    for by in 0..SIZE / 2 {
+                        for bx in 0..SIZE * 3 / 8 {
+                            let random = next_random();
+                            let x = bx * 2 + (random & 1);
+                            let y = by * 2 + ((random >> 1) & 1);
+                            pixels[(y * SIZE + x) as usize] = [8.0, 8.0, 8.0, 1.0];
+                        }
+                    }
+                }
+                SparseSignal::IndependentTwentieth => {
+                    for y in 0..SIZE {
+                        for x in 0..SIZE * 3 / 4 {
+                            if next_random() < u32::MAX / 20 {
+                                pixels[(y * SIZE + x) as usize] = [8.0, 8.0, 8.0, 1.0];
+                            }
+                        }
+                    }
+                }
             }
         }
         for y in 0..SIZE {
@@ -379,46 +575,57 @@ fn ssgi_sparse_lighting_variance_matches_the_accumulated_signal() {
             &temporal_groups[1 - destination],
             &bank_views[destination],
         );
+        if spatial_feedback {
+            draw(
+                &mut encoder,
+                &spatial[0],
+                &spatial_groups[destination][0],
+                &filtered_views[0],
+            );
+            // The production graph renders the first spatial level directly
+            // into the next color history. Copying here reuses the same test
+            // attachments while retaining temporal-only control experiments.
+            encoder.copy_texture_to_texture(
+                filtered[0][0].as_image_copy(),
+                banks[destination][0].as_image_copy(),
+                filtered[0][0].size(),
+            );
+        }
+        if frame + 1 == FRAMES || frame + 1 == FRAMES + dark_frames {
+            // A feedback frame already executed level one exactly once.
+            for i in usize::from(spatial_feedback)..4 {
+                draw(
+                    &mut encoder,
+                    &spatial[i],
+                    &spatial_groups[destination][i],
+                    &filtered_views[i],
+                );
+            }
+            for (i, texture) in [
+                &banks[destination][0],
+                &banks[destination][1],
+                &filtered[3][0],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                encoder.copy_texture_to_buffer(
+                    texture.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: (sample_index * 3 + i) as u64 * IMAGE_BYTES,
+                            bytes_per_row: Some(SIZE * 8),
+                            rows_per_image: Some(SIZE),
+                        },
+                    },
+                    texture.size(),
+                );
+            }
+            sample_index += 1;
+        }
         gpu.queue.submit([encoder.finish()]);
     }
-    let mut encoder = device.create_command_encoder(&Default::default());
-    for i in 0..4 {
-        draw(
-            &mut encoder,
-            &spatial[i],
-            &spatial_groups[i],
-            &filtered_views[i],
-        );
-    }
-    const IMAGE_BYTES: u64 = (SIZE * SIZE * 8) as u64;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: IMAGE_BYTES * 3,
-        mapped_at_creation: false,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-    });
-    for (i, texture) in [
-        &banks[final_bank][0],
-        &banks[final_bank][1],
-        &filtered[3][0],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: i as u64 * IMAGE_BYTES,
-                    bytes_per_row: Some(SIZE * 8),
-                    rows_per_image: Some(SIZE),
-                },
-            },
-            texture.size(),
-        );
-    }
-    gpu.queue.submit([encoder.finish()]);
     let (sender, receiver) = std::sync::mpsc::channel();
     readback
         .slice(..)
@@ -428,61 +635,52 @@ fn ssgi_sparse_lighting_variance_matches_the_accumulated_signal() {
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     receiver.recv().unwrap().unwrap();
     let mapped = readback.slice(..).get_mapped_range();
-    let value = |image: usize, x: u32, y: u32, channel: usize| {
-        let offset = image * IMAGE_BYTES as usize + ((y * SIZE + x) as usize * 4 + channel) * 2;
+    let value = |sample: usize, image: usize, x: u32, y: u32, channel: usize| {
+        let offset = (sample * 3 + image) * IMAGE_BYTES as usize
+            + ((y * SIZE + x) as usize * 4 + channel) * 2;
         half::f16::from_bits(u16::from_le_bytes([mapped[offset], mapped[offset + 1]])).to_f32()
             as f64
     };
     let pixels: Vec<_> = (4..SIZE - 4)
         .flat_map(|y| (4..SIZE * 3 / 4 - 4).map(move |x| (x, y)))
         .collect();
-    let statistics = |image: usize, channel: usize| {
+    let statistics = |sample: usize, image: usize, channel: usize| {
         let mean = pixels
             .iter()
-            .map(|&(x, y)| value(image, x, y, channel))
+            .map(|&(x, y)| value(sample, image, x, y, channel))
             .sum::<f64>()
             / pixels.len() as f64;
         let variance = pixels
             .iter()
-            .map(|&(x, y)| (value(image, x, y, channel) - mean).powi(2))
+            .map(|&(x, y)| (value(sample, image, x, y, channel) - mean).powi(2))
             .sum::<f64>()
             / pixels.len() as f64;
         (mean, variance)
     };
-    let (mean, variance) = statistics(0, 0);
-    let (estimated, _) = statistics(1, 3);
-    let (filtered_mean, filtered_variance) = statistics(2, 0);
-    let effective_count = (2.0 - 0.16) / 0.16;
-    let expected_variance = 8.0_f64.powi(2) * 0.25 * 0.75 / effective_count;
-    eprintln!(
-        "SSGI sparse lighting: mean {mean:.5}, variance {variance:.5}, estimate {estimated:.5}, filtered mean {filtered_mean:.5}, variance {filtered_variance:.5}"
-    );
-    assert!(
-        (mean - 2.0).abs() < 0.08,
-        "temporal mean must preserve expected incident radiance"
-    );
-    assert!(
-        (variance / expected_variance - 1.0).abs() < 0.2,
-        "output must retain the independently predicted Monte Carlo variance"
-    );
-    assert!(
-        (estimated / variance - 1.0).abs() < 0.25,
-        "variance must describe the accumulated linear signal, not log-transformed raw samples"
-    );
-    assert!(
-        (filtered_mean - mean).abs() < 0.12,
-        "denoising must not hide noise by reducing mean light"
-    );
-    assert!(
-        filtered_variance < variance * 0.4,
-        "same-surface stochastic lighting should be spatially denoised"
-    );
-    for y in 4..SIZE - 4 {
-        for x in SIZE * 3 / 4..SIZE {
-            assert!(
-                (value(2, x, y, 0) - 6.0).abs() < 0.01,
-                "opposite-facing surface must not receive the noisy surface's radiance"
+    (0..sample_count)
+        .map(|sample| {
+            let (mean, variance) = statistics(sample, 0, 0);
+            let (estimated_variance, _) = statistics(sample, 1, 3);
+            let (filtered_mean, filtered_variance) = statistics(sample, 2, 0);
+            let mut opposite_surface_error = 0.0_f64;
+            for y in 4..SIZE - 4 {
+                for x in SIZE * 3 / 4..SIZE {
+                    opposite_surface_error =
+                        opposite_surface_error.max((value(sample, 2, x, y, 0) - 6.0).abs());
+                }
+            }
+            let result = SparseLightingStatistics {
+                mean,
+                variance,
+                estimated_variance,
+                filtered_mean,
+                filtered_variance,
+                opposite_surface_error,
+            };
+            eprintln!(
+                "SSGI {signal:?} tail {tail:?} feedback {spatial_feedback} snapshot {sample}: {result:?}"
             );
-        }
-    }
+            result
+        })
+        .collect()
 }

@@ -164,3 +164,9 @@ the first filter level, and packing intermediate variance into otherwise unused
 colour alpha while preserving zero-variance validity. These require measured
 quality and performance comparisons; the failed final-level experiment shows
 why fewer loads or attachments alone are not sufficient evidence of a speedup.
+
+The subsequent [SSGI temporal stability follow-up](ssgi-temporal-stability.md)
+investigates the remaining shadow flicker, including sparse-sample history
+clipping, first-level spatial feedback, both-pixel filter uncertainty, and
+comparison with the old branch. Its measured temporal improvement does not
+yet match the old branch's absolute stability.
