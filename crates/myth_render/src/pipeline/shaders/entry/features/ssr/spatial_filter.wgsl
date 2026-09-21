@@ -12,8 +12,7 @@
 @group(0) @binding(4) var s_linear: sampler;
 @group(0) @binding(5) var s_point: sampler;
 @group(0) @binding(6) var<uniform> u_ssr: SsrUniforms;
-@group(0) @binding(7) var t_specular_or_normal: texture_2d<f32>;
-@group(0) @binding(8) var t_indirect_specular: texture_2d<f32>;
+@group(0) @binding(7) var t_current_shading: texture_2d<f32>;
 
 fn saturate(v: f32) -> f32 {
     return clamp(v, 0.0, 1.0);
@@ -69,8 +68,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (roughness > u_ssr.shading_params.x) {
         return vec4<f32>(0.0);
     }
-    let center_shading = ssr_load_world_shading_normal(t_specular_or_normal,
-        t_indirect_specular, center_surface.coord);
+    let center_shading = ssr_cached_world_shading_normal(textureLoad(t_current_shading, center_pixel, 0));
     if (center_shading.w < 0.5) { return vec4<f32>(0.0); }
 
     let blur_factor = clamp(roughness / max(u_ssr.shading_params.x, 1e-4), 0.0, 1.0);
@@ -115,8 +113,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
             let sample_linear = linearize_depth(sample_depth);
             let sample_normal = unpack_view_normal(sample_normal_packed);
-            let sample_shading = ssr_load_world_shading_normal(t_specular_or_normal,
-                t_indirect_specular, sample_surface.coord);
+            let sample_shading = ssr_cached_world_shading_normal(textureLoad(t_current_shading, sample_pixel, 0));
             if (sample_shading.w < 0.5) { continue; }
             let depth_delta = center_linear - sample_linear;
             let depth_weight = exp(-(depth_delta * depth_delta) / (2.0 * depth_sigma * depth_sigma));

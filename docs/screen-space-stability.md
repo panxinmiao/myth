@@ -419,3 +419,26 @@ and the independent Feature-ID optimization are documented in
 The renderer also passed `cargo check` with `3dgs,debug_view,rdg_bench_support`;
 changed Rust files passed rustfmt. Independent review found no blocking contract
 issue in the PBR carriers, SSS/shadow consumers or history publication.
+
+## Reusing current SSR shading data
+
+The temporal pass copies the original two binary16 normal coordinates into its
+existing current-frame history output. Spatial filtering and the neighbouring
+samples used by merge now read this local trace-resolution cache, replacing two
+full-resolution HDR texture loads per sample with one cache load. Merge still
+uses the actual full-resolution material normal for its centre pixel. The
+representative pixel, validity check and normal decoding remain consistent
+across these passes; no texture, render pass or allocation is added.
+
+Trace also computes the three scalar BRDF cosines before Hi-Z traversal, so the
+later BRDF evaluation no longer needs the half-vector and view/normal vectors
+to remain live across the traversal. The inputs, sampling sequence and quality
+settings are unchanged; the benchmark reports the measured pass cost rather
+than assuming a particular driver register allocation.
+
+The cache change passed the existing 16 SSR GPU checks and all eight regular
+headless integration tests, including actual normal-map rendering, camera
+yaw/orbit, SSR/SSSS attachment transitions and TAA coverage. Normal-map reflection
+centroids and the controlled yaw residual remained unchanged. The optional
+renderer feature combination also passed compilation. Complete-scene A/B costs
+and final-image comparisons are recorded in the benchmark document above.

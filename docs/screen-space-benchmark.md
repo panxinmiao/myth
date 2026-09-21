@@ -178,6 +178,160 @@ across processes. These observations do not show a repeatable image change
 caused by removing Feature-ID; the repeat-image comparison is retained alongside
 the timing artifacts rather than hiding the nonzero first-round differences.
 
+## Quality follow-up cost: `46ea2c78`
+
+The complete correctness/quality changes through `46ea2c78` were measured with
+the same eight cases, hardware, settings and frame phases. This revision includes
+the ray-traversal corrections, evaluated SSR shading normals and their history
+checks, and the Feature-ID cleanup. It is not a pure performance variant.
+Every case received 180/180 samples, lag one, with zero missing samples,
+timestamp drops or map errors. Artifacts use the `final-46ea2c78` prefix.
+
+| Actual example | Resolution / path | `6b3fd418` GPU median (ms) | `46ea2c78` GPU median (ms) | Change |
+| --- | --- | ---: | ---: | ---: |
+| SSR showroom | 1080p static | 11.529 | 13.245 | +14.89% |
+| SSR showroom | 1080p yaw | 10.819 | 12.527 | +15.79% |
+| SSR showroom | 4K static | 49.420 | 57.052 | +15.44% |
+| SSR showroom | 4K yaw | 45.647 | 52.651 | +15.34% |
+| SSGI Cornell | 1080p static | 4.292 | 4.383 | +2.12% |
+| SSGI Cornell | 1080p yaw | 4.325 | 4.426 | +2.32% |
+| SSGI Cornell | 4K static | 16.420 | 17.011 | +3.60% |
+| SSGI Cornell | 4K yaw | 16.553 | 17.200 | +3.91% |
+
+The quality changes have a measurable GPU cost on this adapter. The table below
+shows SSR pass-median changes in milliseconds, rather than attributing all of
+the increase to tracing. Differences between pass medians do not sum exactly to
+the difference between complete-frame medians.
+
+| Pass | 1080p static | 1080p yaw | 4K static | 4K yaw |
+| --- | ---: | ---: | ---: | ---: |
+| Prepass | −0.032 | −0.031 | −0.120 | −0.115 |
+| Opaque | +0.002 | +0.003 | +0.014 | +0.033 |
+| SSR Trace | +1.017 | +1.066 | +4.769 | +4.473 |
+| SSR Temporal | +0.134 | +0.129 | +0.540 | +0.530 |
+| SSR Resolve | +0.484 | +0.435 | +1.929 | +1.817 |
+| SSR Merge | +0.055 | +0.056 | +0.226 | +0.233 |
+| TAA Resolve | −0.005 | −0.014 | −0.013 | −0.027 |
+
+Trace is the largest increment, but spatial Resolve is also substantial: its
+static cost changes from 0.345 to 0.829 ms at 1080p and from 1.366 to 3.295 ms at
+4K. Opaque and TAA remain close to their prior costs. In Cornell, almost all of
+the increment is in SSGI Raw: +0.113–0.117 ms at 1080p and +0.632–0.641 ms at 4K.
+The isolated Feature-ID prepass saving remains visible, but it does not offset
+the additional SSR work. This result motivates optimizing the added work while
+preserving its quality contract; it must not be described as an overall speedup.
+Full CPU/Submit distributions and all pass medians remain in the JSON/CSV
+reports; CPU comparisons do not establish a stable improvement.
+
+Additional 1080p static replays distinguish behavior changes from process
+repeatability. Repeating the `46ea2c78` SSR executable changes only 14 pixels by
+one channel value (mean absolute RGB difference 0.00000225 on the 0–255 scale),
+whereas old→new differs by 0.10310 on average. Both the old and new Cornell
+executables reproduce their respective images exactly; old→new differs by
+2.81913 on average. The cross-version images therefore change beyond the
+observed within-version noise. They are behavior/quality comparisons, not
+pixel-equivalent performance optimizations. The repeated images and comparison
+statistics are retained in `final-candidate/image-repeat-comparison.json`.
+
+The measured executables were built in a fresh, independent
+`target/final-candidate-build` directory and frozen under
+`target/screen-space-bench/final-candidate/`. Every current SSR/SSGI shader,
+physical output shader and normal-encoding helper was matched against the
+embedded executable bytes, allowing only LF/CRLF normalization. The source hash
+manifest corresponds to committed `46ea2c78`.
+
+An earlier build sharing a Cargo target directory with the isolated old source
+tree reused an old renderer library. The embedded-shader check caught this
+before any measurement; that executable was rejected and has no timing result.
+Use separate Cargo target directories for different source roots. The rejected
+build diagnosis is retained in the manifest directory; the frozen original and
+Feature-ID executables separately passed their expected-source checks.
+
+## Follow-up SSR optimization against `46ea2c78`
+
+The next variant reuses the current frame's shading-normal cache in SSR Spatial
+and Merge, and computes three BRDF cosine scalars before Trace traversal instead
+of retaining their input vectors through that traversal. It adds no texture or
+pass. The comparison uses the frozen `46ea2c78` executable as A and the optimized
+executable as B, with both AB and BA orders for every SSR case. Each execution
+again has 120 warmup frames and 180 measured frames. All 16 executions received
+180/180 samples, lag one, and zero missing samples, drops or map errors.
+SSGI was unchanged by this optimization and was not remeasured.
+
+The table shows complete encoder medians, followed by the median reduction
+computed from matched renderer-frame pairs. This is GPU timestamp data from
+the serialized headless workload described above, not an interactive FPS claim.
+
+| SSR showroom case | Order | `46ea2c78` median (ms) | Optimized median (ms) | Paired reduction |
+| --- | --- | ---: | ---: | ---: |
+| 1080p static | AB | 13.306 | 12.026 | 9.59% |
+| 1080p static | BA | 13.281 | 11.992 | 9.68% |
+| 1080p yaw | AB | 12.496 | 11.334 | 9.30% |
+| 1080p yaw | BA | 12.510 | 11.334 | 9.47% |
+| 4K static | AB | 57.085 | 51.656 | 9.45% |
+| 4K static | BA | 57.074 | 51.702 | 9.37% |
+| 4K yaw | AB | 52.594 | 47.447 | 9.48% |
+| 4K yaw | BA | 52.411 | 47.334 | 9.66% |
+
+Both targeted passes improve in both orders. Trace's matched-frame reduction
+medians range from 10.03% to 11.42%, and spatial Resolve's from 36.33% to 37.38%.
+Representative AB pass medians are below. Temporal changes are small; Merge's
+paired reduction is approximately 1.4–2.0%. CPU frame and Submit distributions
+do not establish a CPU improvement and remain in the reports.
+
+| SSR showroom case | Trace A → B (ms) | Spatial Resolve A → B (ms) | Merge A → B (ms) |
+| --- | ---: | ---: | ---: |
+| 1080p static | 8.247 → 7.397 | 0.838 → 0.527 | 0.218 → 0.215 |
+| 1080p yaw | 7.764 → 6.896 | 0.768 → 0.490 | 0.213 → 0.209 |
+| 4K static | 39.425 → 35.422 | 3.336 → 2.089 | 0.854 → 0.837 |
+| 4K yaw | 35.555 → 31.832 | 3.092 → 1.959 | 0.835 → 0.817 |
+
+These improvements recover most of the SSR quality changes' cost, but the
+result remains more expensive than the original `6b3fd418` reference. Comparing
+the optimized medians from both orders against that earlier baseline gives:
+
+| SSR showroom case | Original `6b3fd418` (ms) | Optimized range (ms) | Remaining cost over original |
+| --- | ---: | ---: | ---: |
+| 1080p static | 11.529 | 11.992–12.026 | +4.01–4.31% |
+| 1080p yaw | 10.819 | 11.334 | +4.76% |
+| 4K static | 49.420 | 51.656–51.702 | +4.52–4.62% |
+| 4K yaw | 45.647 | 47.334–47.447 | +3.70–3.94% |
+
+This last comparison is a net quality/performance reference across revisions,
+not an interleaved isolated optimization result. SSGI retains the +2.12–3.91%
+cost recorded in the preceding section.
+
+Images are not bitwise equivalent across the optimization. All four optimized
+cases reproduce their respective final PNG exactly in both runs. The old
+executable also reproduces the 1080p yaw and 4K static cases exactly; its 1080p
+static repeat changes 14 pixels by one channel value, and its 4K yaw repeat has
+mean absolute RGB difference 0.002540 and maximum 10. Cross-version differences
+remain small but repeat beyond this noise in the other cases:
+
+| Case | Cross-version mean absolute RGB difference (0–255) | Changed pixels | Pixels with a channel difference > 1 | Maximum channel difference |
+| --- | ---: | ---: | ---: | ---: |
+| 1080p static | 0.001017–0.001019 | 0.203–0.204% | 210 | 22 |
+| 1080p yaw | 0.005572 | 1.465% | 300 | 17 |
+| 4K static | 0.000876 | 0.186% | 601 | 19 |
+| 4K yaw | 0.001181–0.003462 | 0.265–0.917% | 575–676 | 27 |
+
+Most changed pixels differ by only one channel value. Inspection of complete
+1080p static and yaw images showed no visible overall reflection-contour shift.
+The evidence supports small reproducible numerical/image changes, not strict
+pixel equivalence; these final-frame comparisons alone do not isolate their
+cause or establish a new temporal-motion bound.
+
+The optimized executable was built from the actual repository using its
+exclusive `target/final-candidate-build` cache. Ten complete SSR/physical/normal
+WGSL sources were matched against its embedded bytes, including the cache and
+BRDF-scalar changes, and the frozen `46ea2c78` executable hash was rechecked.
+The optimized binary SHA256 is
+`B3026E0BD09EB9FDE7387418029AD2E7123A63F9DC5575AB86239F496F0F2FF0`.
+Its source hashes and patch, timing logs, paired distributions, and image
+repeatability report are retained under
+`target/screen-space-bench/optimized-candidate/`; raw artifacts use
+`optimized-r1-{old,new}` and `optimized-r2-{old,new}` prefixes.
+
 ## Memory limitation
 
 This baseline has no GPU memory/VRAM telemetry. JSON reports explicitly mark

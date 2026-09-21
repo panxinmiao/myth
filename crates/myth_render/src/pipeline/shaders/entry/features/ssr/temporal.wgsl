@@ -272,15 +272,18 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
         return out;
     }
 
-    let current_shading = ssr_load_world_shading_normal(t_specular_or_normal,
+    let current_shading_oct = ssr_load_world_shading_oct(t_specular_or_normal,
         t_indirect_specular, full_res_coord);
+    let current_shading = ssr_decode_world_shading_normal(current_shading_oct);
     if (current_shading.w < 0.5) { return out; }
 
     let current_raw = get_safe_raw_reflection(pixel, raw_extent);
     let parallax = textureLoad(t_raw_parallax, pixel, 0);
     // Shading orientation remains useful on a trace miss: the next frame may
     // recover this receiver even though it has no current virtual hit depth.
-    out.virtual_depth = vec4<f32>(parallax.z, normal_oct_encode(current_shading.xyz), 1.0);
+    // Copy the original MRT coordinates exactly, avoiding redundant encoding
+    // before writing the same binary16 values to the current-frame cache.
+    out.virtual_depth = vec4<f32>(parallax.z, current_shading_oct, 1.0);
 
     var moment1 = vec3<f32>(0.0);
     var moment2 = vec3<f32>(0.0);

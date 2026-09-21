@@ -437,8 +437,7 @@ impl SsrFeature {
                     | wgpu::TextureUsages::COPY_SRC,
             );
             let clean_reflection = ctx.graph.add_pass("SSR_Resolve", |builder| {
-                builder.read_texture(specular_mrt);
-                builder.read_texture(indirect_specular_mrt);
+                builder.read_texture(next_virtual_depth);
                 builder.read_texture(next_reflection);
                 builder.read_texture(scene_depth);
                 builder.read_texture(scene_normals);
@@ -449,8 +448,7 @@ impl SsrFeature {
                 let node = SsrSpatialNode {
                     feature: spatial_feature,
                     input_reflection: next_reflection,
-                    specular_mrt,
-                    indirect_specular_mrt,
+                    current_shading: next_virtual_depth,
                     scene_depth,
                     scene_normals,
                     material_mrt,
@@ -472,6 +470,7 @@ impl SsrFeature {
             );
             let merged_color = ctx.graph.add_pass("SSR_Merge", |builder| {
                 builder.read_texture(specular_mrt);
+                builder.read_texture(next_virtual_depth);
                 builder.demand_global_state(snapshot.global_state_key);
                 builder.read_texture(current_color);
                 builder.read_texture(clean_reflection);
@@ -489,6 +488,7 @@ impl SsrFeature {
                     global_state_key: snapshot.global_state_key,
                     current_color,
                     specular_mrt,
+                    current_shading: next_virtual_depth,
                     clean_reflection,
                     raw_parallax,
                     velocity,
@@ -999,11 +999,6 @@ fn create_spatial_layout(device: &wgpu::Device) -> Tracked<wgpu::BindGroupLayout
                     fragment,
                     wgpu::TextureSampleType::Float { filterable: true },
                 ),
-                texture_2d(
-                    8,
-                    fragment,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                ),
             ],
         }),
     )
@@ -1056,6 +1051,11 @@ fn create_merge_layout(device: &wgpu::Device) -> Tracked<wgpu::BindGroupLayout> 
                 ),
                 texture_2d(
                     11,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                ),
+                texture_2d(
+                    12,
                     fragment,
                     wgpu::TextureSampleType::Float { filterable: true },
                 ),
@@ -1250,8 +1250,7 @@ impl<'a> PassNode<'a> for SsrTemporalNode<'a> {
 }
 
 struct SsrSpatialNode<'a> {
-    specular_mrt: TextureNodeId,
-    indirect_specular_mrt: TextureNodeId,
+    current_shading: TextureNodeId,
     feature: &'a mut SsrSpatialFeature,
     input_reflection: TextureNodeId,
     scene_depth: TextureNodeId,
@@ -1277,8 +1276,7 @@ impl<'a> PassNode<'a> for SsrSpatialNode<'a> {
                 4 => CommonSampler::LinearClamp,
                 5 => CommonSampler::NearestClamp,
                 6 => self.uniforms,
-                7 => self.specular_mrt,
-                8 => self.indirect_specular_mrt,
+                7 => self.current_shading,
             ]),
         );
     }
@@ -1305,6 +1303,7 @@ impl<'a> PassNode<'a> for SsrSpatialNode<'a> {
 }
 
 struct SsrMergeNode<'a> {
+    current_shading: TextureNodeId,
     specular_mrt: TextureNodeId,
     feature: &'a mut SsrMergeFeature,
     global_state_key: GlobalStateKey,
@@ -1341,6 +1340,7 @@ impl<'a> PassNode<'a> for SsrMergeNode<'a> {
                 9 => self.raw_parallax,
                 10 => self.velocity,
                 11 => self.specular_mrt,
+                12 => self.current_shading,
             ]),
         );
     }

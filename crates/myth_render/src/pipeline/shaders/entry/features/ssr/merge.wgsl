@@ -19,6 +19,7 @@
 @group(1) @binding(9) var t_raw_parallax: texture_2d<f32>;
 @group(1) @binding(10) var t_velocity: texture_2d<f32>;
 @group(1) @binding(11) var t_specular_or_normal: texture_2d<f32>;
+@group(1) @binding(12) var t_current_shading: texture_2d<f32>;
 
 fn saturate(v: f32) -> f32 {
     return clamp(v, 0.0, 1.0);
@@ -81,8 +82,7 @@ fn sample_reflection(full_uv: vec2<f32>, full_linear: f32, full_normal: vec3<f32
 
             let sample_linear = linearize_depth(sample_depth);
             let sample_normal = unpack_view_normal(sample_normal_packed);
-            let sample_shading = ssr_load_world_shading_normal(t_specular_or_normal,
-                t_indirect_specular, sample_surface.coord);
+            let sample_shading = ssr_cached_world_shading_normal(textureLoad(t_current_shading, sample_coord, 0));
             if (sample_shading.w < 0.5) { continue; }
             let bilinear_weight_x = select(1.0 - frac.x, frac.x, x == 1);
             let bilinear_weight_y = select(1.0 - frac.y, frac.y, y == 1);
@@ -134,8 +134,7 @@ fn reflection_reactivity(uv: vec2<f32>, full_depth: f32, full_normal: vec3<f32>,
     let coord = clamp(vec2<i32>(full_uv_to_reflection_uv(uv, extent) * vec2<f32>(extent)),
         vec2<i32>(0), vec2<i32>(extent) - vec2<i32>(1));
     let representative = sample_reflection_surface(coord);
-    let representative_shading = ssr_load_world_shading_normal(t_specular_or_normal,
-        t_indirect_specular, representative.coord);
+    let representative_shading = ssr_cached_world_shading_normal(textureLoad(t_current_shading, coord, 0));
     if (representative.depth <= 0.0 || representative.normal_packed.a < 0.5
         || representative_shading.w < 0.5 || dot(full_shading, representative_shading.xyz) < 0.9
         || dot(full_normal, unpack_view_normal(representative.normal_packed)) < 0.9

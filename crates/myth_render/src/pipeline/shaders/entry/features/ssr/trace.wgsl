@@ -295,6 +295,11 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
         return out;
     }
 
+    // Retain only the three BRDF cosines across the long Hi-Z traversal. The
+    // sampled half-vector and view-space shading/view directions can die here.
+    let brdf_v_dot_h = saturate(dot(view_dir, half_vector));
+    let brdf_n_dot_v = saturate(dot(view_normal, view_dir));
+    let brdf_n_dot_l = saturate(ndotr);
     let trace_start_distance = max(u_ssr.ray_params.w, 0.01);
     let clipped_ray = ssr_biased_trace_segment(view_pos, geometry_normal, ray_dir,
         trace_start_distance, u_ssr.ray_params.y);
@@ -394,12 +399,11 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
     // subpixel intersection or bilinear filtering degenerates into point taps.
     let hit_color = textureSampleLevel(t_scene_color, s_linear, trace.ray_uv, 0.0).rgb;
     let f0 = reflectance_data.rgb;
-    let v_dot_h = saturate(dot(view_dir, half_vector));
     let alpha = max(roughness * roughness, 0.001);
-    let g1_v = smith_ggx_g1(saturate(dot(view_normal, view_dir)), alpha);
-    let g1_l = smith_ggx_g1(saturate(dot(view_normal, ray_dir)), alpha);
+    let g1_v = smith_ggx_g1(brdf_n_dot_v, alpha);
+    let g1_l = smith_ggx_g1(brdf_n_dot_l, alpha);
     let g2 = g1_v * g1_l;
-    let brdf_weight = fresnel_schlick(f0, reflectance_data.a, v_dot_h) * (g2 / max(g1_v, 1e-4));
+    let brdf_weight = fresnel_schlick(f0, reflectance_data.a, brdf_v_dot_h) * (g2 / max(g1_v, 1e-4));
     let final_radiance = hit_color * brdf_weight;
     out.reflection = vec4<f32>(final_radiance, confidence);
     if (roughness < 0.3) {

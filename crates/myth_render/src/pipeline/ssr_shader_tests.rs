@@ -212,16 +212,14 @@ fn execute_with_camera(
         let reflection = color(3, 2, vec![[5.0, 1.0, 0.0, 1.0]; 6]);
         views.push((1, reflection.create_view(&Default::default())));
     }
-    if sampled_upsample || sampled_shading_normal || sampled_reactivity {
+    if sampled_shading_normal {
         let mut specular = vec![[0.5, 0.5, 0.0, 0.5]; 15];
         let mut indirect = vec![[0.0, 0.0, 0.0, 0.5]; 15];
-        if sampled_shading_normal {
-            specular[1] = [1.0, 0.5, 0.0, 1.0];
-            specular[2] = [2.0, 2.0, 0.0, 2.0];
-            indirect[2][3] = 2.0;
-            specular[3][3] = 0.0;
-            indirect[3][3] = 0.0;
-        }
+        specular[1] = [1.0, 0.5, 0.0, 1.0];
+        specular[2] = [2.0, 2.0, 0.0, 2.0];
+        indirect[2][3] = 2.0;
+        specular[3][3] = 0.0;
+        indirect[3][3] = 0.0;
         let specular = color(5, 3, specular);
         let indirect = color(5, 3, indirect);
         let bindings = match stage {
@@ -234,6 +232,8 @@ fn execute_with_camera(
         views.push((bindings.1, indirect.create_view(&Default::default())));
     }
     if sampled_upsample || sampled_reactivity {
+        let cache = color(3, 2, vec![[0.0, 0.5, 0.5, 1.0]; 6]);
+        views.push((12, cache.create_view(&Default::default())));
         let normals = color(5, 3, vec![[0.5, 0.5, 1.0, 1.0]; 15]);
         let depth = texture(5, 3, wgpu::TextureFormat::Depth32Float);
         depth_view = Some(depth.create_view(&Default::default()));
