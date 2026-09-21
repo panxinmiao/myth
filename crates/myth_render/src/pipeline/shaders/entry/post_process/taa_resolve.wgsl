@@ -24,7 +24,7 @@ struct TaaParams {
     feedback_weight: f32,
     camera_near: f32,
     camera_cut: f32,
-    reproject_sky: f32,
+    flags: f32, // bit 0: world sky; bit 1: SSR reactivity in current color alpha
     jitter: vec4<f32>, // current and previous NDC offsets
     previous_inverse_view_projection: mat4x4<f32>,
     sky_reprojection: mat4x4<f32>,
@@ -200,6 +200,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let center_depth = textureLoad(t_scene_depth, center_coord, 0);
     var closest_depth = center_depth; // ties preserve the center surface
     var closest_coord = center_coord;
+    let current_sample = textureLoad(t_current_color, center_coord, 0);
+    let raw_hdr = clamp(current_sample.rgb, vec3<f32>(0.0), vec3<f32>(HDR_MAX));
+    let neighborhood_center = rgb_to_ycocg(tonemap_per_channel(raw_hdr));
+    var moment1 = vec3<f32>(0.0);
+    var moment2 = vec3<f32>(0.0);
+    var reactivity = saturate(current_sample.a);
 
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -208,6 +214,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             if (d > closest_depth) {
                 closest_depth = d;
                 closest_coord = coord;
+            }
+            if (x != 0 || y != 0) {
+                let sample_color = textureLoad(t_current_color, coord, 0);
+                reactivity = max(reactivity, saturate(sample_color.a));
+                let delta = rgb_to_ycocg(tonemap_per_channel(sample_color.rgb)) - neighborhood_center;
+                moment1 += delta;
+                moment2 += delta * delta;
             }
         }
     }
@@ -220,7 +233,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // ════════════════════════════════════════════════════════════════════
 
     var history_uv = uv - velocity;
-    let current_hdr = clamp(textureLoad(t_current_color, center_coord, 0).rgb, vec3<f32>(0.0), vec3<f32>(HDR_MAX));
+    var current_hdr = raw_hdr;
+    if ((u32(u_params.flags) & 2u) != 0u && reactivity > 0.0) {
+        // Reflection history cannot follow receiver motion. When it is reduced,
+        // reconstruct current color at the FIXED output location; otherwise the
+        // raw raster's Halton offset becomes visible as whole-image movement.
+        // Positive raster jitter must be added to the lookup to undo that shift.
+        let current_uv = uv + u_params.jitter.xy * vec2<f32>(0.5, -0.5);
+        let reconstructed = clamp(textureSampleLevel(t_current_color, s_linear, current_uv, 0.0).rgb,
+            vec3<f32>(0.0), vec3<f32>(HDR_MAX));
+        current_hdr = mix(raw_hdr, reconstructed, reactivity);
+    }
 
     if (u_params.camera_cut > 0.5) {
         return vec4<f32>(current_hdr, 1.0);
@@ -228,7 +251,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     if (center_depth == 0.0) {
         history_uv = uv;
-        if (u_params.reproject_sky > 0.5) {
+        if ((u32(u_params.flags) & 1u) != 0u) {
             let previous = u_params.sky_reprojection * vec4<f32>(
                 uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 1.0, 1.0);
             if (previous.w <= 0.000001) { return vec4<f32>(current_hdr, 1.0); }
@@ -269,24 +292,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Accumulate offsets from the center rather than near-one tonemapped HDR
     // values. This keeps a constant bright neighbourhood exactly constant;
     // small summation errors would otherwise be amplified by inverse tonemap.
-    let cc = rgb_to_ycocg(current_color);
-    var moment1 = vec3<f32>(0.0);
-    var moment2 = vec3<f32>(0.0);
-
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            if (x == 0 && y == 0) { continue; }
-            let offset = vec2<f32>(f32(x), f32(y)) * texel_size;
-            let s_hdr = textureSampleLevel(t_current_color, s_nearest, uv + offset, 0.0).rgb;
-            let s = rgb_to_ycocg(tonemap_per_channel(s_hdr));
-            let delta = s - cc;
-            moment1 += delta;
-            moment2 += delta * delta;
-        }
-    }
-
+    // The same 3x3 color loads used with velocity dilation above provide the
+    // clipping bounds and the dilated reflection mask, without another gather.
     let mean_delta = moment1 / 9.0;
-    let mean = cc + mean_delta;
+    let mean = neighborhood_center + mean_delta;
     let variance = sqrt(max(moment2 / 9.0 - mean_delta * mean_delta, vec3<f32>(0.0)));
     let aabb_extent = variance * VARIANCE_CLIP_GAMMA;
 
@@ -306,7 +315,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let feedback_weight = saturate(u_params.feedback_weight);
     let base_weight = mix(feedback_weight, min(feedback_weight, 0.8), saturate(speed * 0.1));
 
-    let resolved_tm = current_color + (clipped_history - current_color) * base_weight;
+    let history_weight = base_weight * select(1.0, 1.0 - 0.95 * reactivity,
+        (u32(u_params.flags) & 2u) != 0u);
+    let resolved_tm = current_color + (clipped_history - current_color) * history_weight;
 
     // ════════════════════════════════════════════════════════════════════
     // 7. Inverse Tonemap → HDR output

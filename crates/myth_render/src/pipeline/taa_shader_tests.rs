@@ -560,6 +560,68 @@ fn taa_gpu_history_depth_lookup_applies_current_and_previous_jitter() {
 }
 
 #[test]
+fn taa_gpu_reflection_reactivity_is_opt_in_dilated_and_restores_alpha() {
+    let mut fixture = Fixture::uniform(3, 3, [0.0; 3]);
+    fixture.current[4] = [0.25, 0.25, 0.25, 0.0];
+    fixture.current[5..].fill([1.0, 1.0, 1.0, 0.0]);
+    for pixel in &mut fixture.current {
+        pixel[3] = 0.0;
+    }
+    fixture.history.fill([0.75, 0.75, 0.75, 1.0]);
+    let baseline = fixture.resolve("fs_main")[4];
+    assert!(baseline[0] > 0.3, "fixture must accumulate history");
+
+    // Alpha from unrelated color producers must not alter ordinary TAA.
+    fixture.current[5][3] = 1.0;
+    assert_rgb_close(fixture.resolve("fs_main")[4], baseline, 0.0);
+    fixture.params[3] = 2.0;
+    let reactive = fixture.resolve("fs_main")[4];
+    assert!(
+        (reactive[0] - 0.25).abs() < (baseline[0] - 0.25).abs() * 0.1,
+        "adjacent reflection mask failed to suppress receiver history: {reactive:?} vs {baseline:?}"
+    );
+    assert_eq!(reactive[3], 1.0);
+
+    fixture.current[5][3] = 0.0;
+    assert_rgb_close(fixture.resolve("fs_main")[4], baseline, 0.0);
+    fixture.current[4][3] = 0.75;
+    fixture.params[2] = 1.0;
+    assert_rgb_close(fixture.resolve("fs_main")[4], [0.25, 0.25, 0.25, 1.0], 0.0);
+}
+
+#[test]
+fn taa_gpu_reactive_current_color_reconstructs_the_fixed_grid_across_jitter() {
+    let mut fixture = Fixture::uniform(5, 5, [0.0; 3]);
+    fixture.params[0] = 0.0; // Isolate reconstruction from temporal smoothing.
+    let expected = 0.875;
+    for cut in [0.0, 1.0] {
+        fixture.params[2] = cut;
+        for (x, y) in [(-0.375, 0.25), (0.125, -0.375), (0.375, 0.125)] {
+            fixture.params[4] = 2.0 * x / 5.0;
+            fixture.params[5] = -2.0 * y / 5.0;
+            // Analytic linear image rasterized on a jittered camera grid.
+            // Its value at fixed output pixel (2, 2) is always 0.875.
+            for iy in 0..5 {
+                for ix in 0..5 {
+                    let value = 0.5 + (ix as f32 - x) * 0.125 + (iy as f32 - y) * 0.0625;
+                    fixture.current[iy * 5 + ix] = [value, value, value, 1.0];
+                }
+            }
+            fixture.params[3] = 2.0;
+            assert_rgb_close(
+                fixture.resolve("fs_main")[12],
+                [expected, expected, expected, 1.0],
+                0.001,
+            );
+
+            // Other color producers retain the existing TAA sampling contract.
+            fixture.params[3] = 0.0;
+            assert_rgb_close(fixture.resolve("fs_main")[12], fixture.current[12], 0.001);
+        }
+    }
+}
+
+#[test]
 fn taa_gpu_background_rejects_geometry_and_reprojects_world_sky() {
     let mut fixture = Fixture::uniform(5, 3, [0.0; 3]);
     fixture.current[7] = [0.25, 0.25, 0.25, 1.0];

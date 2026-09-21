@@ -224,6 +224,17 @@ fn hiz_gpu_preserves_odd_viewport_edges_and_traces_last_row() {
     result[{levels}u] = vec4<f32>(select(0.0, 1.0, hit.hit), hit.uv, hit.scene_depth);
     result[{levels}u + 1u] = vec4<f32>(textureLoad(t_hiz,
         vec2<i32>({pad_x}, {pad_y}), 0).r);
+    // Move a continuous hit inside one depth texel. Geometry must keep the
+    // same representative, while radiance must move by the subpixel amount.
+    let subpixel_a = HiZTraceSegment(vec2<f32>(1.1, {height}.0 - 0.5),
+        vec2<f32>(3.1, {height}.0 - 0.5), segment.q0, segment.q1, 1.0, 1.0);
+    let subpixel_b = HiZTraceSegment(vec2<f32>(1.2, {height}.0 - 0.5),
+        vec2<f32>(3.2, {height}.0 - 0.5), segment.q0, segment.q1, 1.0, 1.0);
+    let hit_a = hiz_refine_hit(subpixel_a, config, t_depth, 0.0, 1.0, 1u);
+    let hit_b = hiz_refine_hit(subpixel_b, config, t_depth, 0.0, 1.0, 1u);
+    result[{levels}u + 2u] = vec4<f32>(hit_a.uv.x, hit_b.uv.x, hit_a.ray_uv.x, hit_b.ray_uv.x);
+    result[{levels}u + 3u] = vec4<f32>(hit_a.ray_uv.y, hit_b.ray_uv.y,
+        select(0.0, 1.0, hit_a.hit), select(0.0, 1.0, hit_b.hit));
 }}",
             last_x = width - 1,
             last_y = height - 1,
@@ -233,7 +244,7 @@ fn hiz_gpu_preserves_odd_viewport_edges_and_traces_last_row() {
         );
         let diagnostic = compute(device, &module(device, "hiz_diagnostic_contract", &source));
         let hierarchy_view = hierarchy.create_view(&Default::default());
-        let size = u64::from(levels + 2) * 16;
+        let size = u64::from(levels + 4) * 16;
         // Both camera types exercise the exact same production traversal.
         let mut outputs = Vec::new();
         for projection in [
@@ -308,6 +319,17 @@ fn hiz_gpu_preserves_odd_viewport_edges_and_traces_last_row() {
                     ],
                     "{width}x{height} mip {level}"
                 );
+            }
+            if width > 4 {
+                let hit_uvs = values[levels as usize + 2];
+                let ray_uvs_y = values[levels as usize + 3];
+                assert_eq!(hit_uvs[0], hit_uvs[1], "same geometry representative");
+                assert!(
+                    ((hit_uvs[3] - hit_uvs[2]) * width as f32 - 0.1).abs() < 1e-4,
+                    "radiance hit snapped to depth texel: {hit_uvs:?}"
+                );
+                assert!((ray_uvs_y[0] - (height as f32 - 0.5) / height as f32).abs() < 1e-6);
+                assert_eq!(&ray_uvs_y[2..], &[1.0, 1.0]);
             }
             let hit = values[levels as usize];
             if width > 1 {

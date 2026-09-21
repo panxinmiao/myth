@@ -17,6 +17,22 @@ override SSGI_ATROUS_STEP_SIZE: u32 = 1u;
 
 const KERNEL_WEIGHTS: array<f32, 2> = array<f32, 2>(0.5, 0.25);
 
+struct AtrousOutput {
+    @location(0) indirect: vec4<f32>,
+    @location(1) variance: f32,
+};
+
+fn ssgi_input_variance(pixel: vec2<i32>) -> f32 {
+    let value = textureLoad(t_variance_meta, pixel, 0);
+    // The first level reads temporal metadata; later levels read the variance
+    // propagated by the preceding spatial filter, never the unfiltered value.
+    return max(select(value.r, value.a, SSGI_ATROUS_STEP_SIZE == 1u), 0.0);
+}
+
+fn ssgi_filtered_variance(weighted_variance: f32, weight_sum: f32) -> f32 {
+    return weighted_variance / max(weight_sum * weight_sum, 1e-8);
+}
+
 fn saturate(v: f32) -> f32 {
     return clamp(v, 0.0, 1.0);
 }
@@ -41,26 +57,25 @@ fn perceptual_luma(color: vec3<f32>) -> f32 {
     return log2(1.0 + dot(clamped, vec3<f32>(0.2126, 0.7152, 0.0722)));
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn ssgi_atrous_filter(in: VertexOutput) -> AtrousOutput {
     let center_pixel = vec2<u32>(in.position.xy);
     let center_half_uv = half_pixel_to_uv(center_pixel);
     let center = textureSampleLevel(t_indirect, s_linear, center_half_uv, 0.0);
     if (center.a <= 0.0) {
-        return vec4<f32>(0.0);
+        return AtrousOutput(vec4<f32>(0.0), 0.0);
     }
 
     let center_full_uv = resolve_full_uv(center_pixel);
     let center_depth = textureSampleLevel(t_depth, s_point, center_full_uv, 0u);
     let center_normal_packed = textureSampleLevel(t_normal, s_point, center_full_uv, 0.0);
     if (center_depth <= 0.0 || center_normal_packed.a < 0.5) {
-        return center;
+        return AtrousOutput(center, ssgi_input_variance(vec2<i32>(center_pixel)));
     }
 
     let center_linear = linearize_depth(center_depth);
     let center_normal = unpack_view_normal(center_normal_packed);
     let center_luma = perceptual_luma(center.rgb);
-    let spatial_variance = max(textureLoad(t_variance_meta, vec2<i32>(center_pixel), 0).a, 1e-4);
+    let spatial_variance = ssgi_input_variance(vec2<i32>(center_pixel));
     let variance_sigma = sqrt(spatial_variance);
     let estimated_variance = max(variance_sigma, 1e-3);
     let step_size = i32(max(SSGI_ATROUS_STEP_SIZE, 1u));
@@ -71,6 +86,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     var color_sum = center.rgb * center_weight;
     var weight_sum = center_weight;
+    var variance_sum = spatial_variance * center_weight * center_weight;
 
     for (var y: i32 = -1; y <= 1; y++) {
         for (var x: i32 = -1; x <= 1; x++) {
@@ -117,8 +133,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
             color_sum += sample_indirect.rgb * weight;
             weight_sum += weight;
+            variance_sum += ssgi_input_variance(sample_half) * weight * weight;
         }
     }
 
-    return vec4<f32>(color_sum / max(weight_sum, 1e-4), center.a);
+    return AtrousOutput(vec4<f32>(color_sum / max(weight_sum, 1e-4), center.a),
+        ssgi_filtered_variance(variance_sum, weight_sum));
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> AtrousOutput {
+    return ssgi_atrous_filter(in);
 }

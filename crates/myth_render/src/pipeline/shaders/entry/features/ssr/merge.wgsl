@@ -15,6 +15,8 @@
 @group(1) @binding(6) var s_linear: sampler;
 @group(1) @binding(7) var s_point: sampler;
 @group(1) @binding(8) var<uniform> u_ssr: SsrUniforms;
+@group(1) @binding(9) var t_raw_parallax: texture_2d<f32>;
+@group(1) @binding(10) var t_velocity: texture_2d<f32>;
 
 fn saturate(v: f32) -> f32 {
     return clamp(v, 0.0, 1.0);
@@ -110,9 +112,45 @@ fn merge_environment_reflection(scene: vec3<f32>, environment: vec3<f32>,
     return max(scene + (reflection - environment) * blend, vec3<f32>(0.0));
 }
 
+// TAA only has receiver motion. Reduce its second temporal accumulation where
+// the already denoised reflection moves differently. Alpha carries this mask
+// only across the adjacent SSR merge -> TAA edge; TAA restores alpha to one.
+fn reflection_reactivity(uv: vec2<f32>, full_depth: f32, full_normal: vec3<f32>,
+    roughness: f32, reflection_delta: vec3<f32>, merged: vec3<f32>) -> f32 {
+    let mirror_weight = 1.0 - smoothstep(0.1, 0.3, roughness);
+    if (mirror_weight <= 0.0) { return 0.0; }
+    let luminance = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let reflection_fraction = saturate(dot(abs(reflection_delta), luminance)
+        / max(dot(merged, luminance), 1e-3));
+    let conservative_weight = mirror_weight * reflection_fraction;
+    let extent = textureDimensions(t_raw_parallax);
+    let coord = clamp(vec2<i32>(full_uv_to_reflection_uv(uv, extent) * vec2<f32>(extent)),
+        vec2<i32>(0), vec2<i32>(extent) - vec2<i32>(1));
+    let representative = sample_reflection_surface(coord);
+    if (representative.depth <= 0.0 || representative.normal_packed.a < 0.5
+        || dot(full_normal, unpack_view_normal(representative.normal_packed)) < 0.9
+        || abs(linearize_depth(representative.depth) - full_depth) > max(0.01, full_depth * 0.05)) {
+        // Bilateral upsampling can use a different, valid representative.
+        // Avoid inventing its velocity from this unrelated nearest surface.
+        return conservative_weight;
+    }
+    let parallax = textureLoad(t_raw_parallax, coord, 0);
+    // Temporal/spatial SSR can fill a current trace miss. Its nonzero result
+    // still needs protection from a second accumulation along receiver motion.
+    if (parallax.z <= 0.0) { return conservative_weight; }
+    let motion = textureLoad(t_velocity, representative.coord, 0);
+    let receiver_motion = motion.xy + (u_render_state.jitter - u_render_state.prev_jitter)
+        * vec2<f32>(0.5, -0.5);
+    let disagreement = length((parallax.xy - receiver_motion) * u_ssr.full_resolution.xy);
+    let motion_weight = select(1.0 - exp2(-4.0 * disagreement), 1.0, parallax.w <= 0.0 || motion.w < 0.5);
+    return conservative_weight * motion_weight;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let scene_color = textureSampleLevel(t_scene_color, s_point, in.uv, 0.0);
+    let source_color = textureSampleLevel(t_scene_color, s_point, in.uv, 0.0);
+    let write_reactivity = (u_ssr.frame_params.w & 4u) != 0u;
+    let scene_color = vec4<f32>(source_color.rgb, select(source_color.a, 0.0, write_reactivity));
     let surface = sample_surface_coord(vec2<i32>(in.position.xy));
     let depth = surface.depth;
     let normal_packed = surface.normal_packed;
@@ -140,6 +178,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let blend = saturate(reflection.a * roughness_weight * u_ssr.ray_params.x);
     let base_specular = specular_data.rgb;
     let ssr_specular = reflection.rgb;
-    return vec4<f32>(merge_environment_reflection(
-        scene_color.rgb, base_specular, ssr_specular, blend), scene_color.a);
+    let merged = merge_environment_reflection(scene_color.rgb, base_specular, ssr_specular, blend);
+    var alpha = scene_color.a;
+    if (write_reactivity) {
+        alpha = reflection_reactivity(in.uv, linearize_depth(depth), view_normal, roughness,
+            (ssr_specular - base_specular) * blend, merged);
+    }
+    return vec4<f32>(merged, alpha);
 }

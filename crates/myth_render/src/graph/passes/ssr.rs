@@ -31,7 +31,9 @@ use myth_scene::camera::RenderCamera;
 const SSR_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SSR_HISTORY_FLAG_VALID: u32 = 1 << 0;
 const SSR_HISTORY_FLAG_CAMERA_CUT: u32 = 1 << 1;
-const SSR_RUNTIME_HISTORY_MASK: u32 = SSR_HISTORY_FLAG_VALID | SSR_HISTORY_FLAG_CAMERA_CUT;
+const SSR_FLAG_TAA_REACTIVE: u32 = 1 << 2;
+const SSR_RUNTIME_HISTORY_MASK: u32 =
+    SSR_HISTORY_FLAG_VALID | SSR_HISTORY_FLAG_CAMERA_CUT | SSR_FLAG_TAA_REACTIVE;
 
 fn ssr_trace_resolution(width: u32, height: u32, half_resolution: bool) -> (u32, u32) {
     if half_resolution {
@@ -64,11 +66,28 @@ pub struct SsrOutputs {
 #[derive(Clone, Copy)]
 pub struct SsrSnapshot {
     uniforms: SsrUniforms,
-    history: HistoryPlan<2>,
+    history: HistoryPlan<3>,
     trace_resolution: (u32, u32),
     max_steps: u32,
     trace_diagnostics: bool,
     global_state_key: GlobalStateKey,
+}
+
+impl SsrSnapshot {
+    /// The immediately following TAA resolve consumes temporary HDR alpha as
+    /// reflection reactivity and restores opaque alpha on every output path.
+    pub(crate) fn with_taa_reactivity(mut self, enabled: bool) -> Self {
+        self.uniforms.frame_params.w &= !SSR_FLAG_TAA_REACTIVE;
+        if enabled {
+            self.uniforms.frame_params.w |= SSR_FLAG_TAA_REACTIVE;
+        }
+        self
+    }
+
+    pub(crate) fn with_camera_history(mut self, previous_view_projection: glam::Mat4) -> Self {
+        self.uniforms.previous_view_projection_inverse = previous_view_projection.inverse();
+        self
+    }
 }
 
 /// Long-lived SSR owner. Static resources are physically partitioned by stage
@@ -186,6 +205,8 @@ impl SsrFeature {
             1.0 / size.1.max(1) as f32,
         );
         uniforms.projection_inverse = camera.unjittered_projection.inverse();
+        uniforms.previous_view_projection_inverse =
+            (camera.unjittered_projection * camera.view_matrix).inverse();
         // Sampling advances with this history domain, even when cameras alternate.
         uniforms.frame_params.x = temporal_serial as u32;
         uniforms.temporal_params.z = camera.near.max(0.0001);
@@ -198,7 +219,16 @@ impl SsrFeature {
         );
         let history = histories.plan_set(
             set_id,
-            [history_desc, history_desc],
+            [
+                history_desc,
+                history_desc,
+                TextureDesc::new_2d(
+                    trace_resolution.0,
+                    trace_resolution.1,
+                    wgpu::TextureFormat::R16Float,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                ),
+            ],
             temporal_serial,
             camera.camera_cut != 0 || full_resolution_changed,
         );
@@ -280,6 +310,15 @@ impl SsrFeature {
                 .graph
                 .import_persistent_texture("SSR_History_Meta_Next", snapshot.history.next[1]);
 
+            let previous_virtual_depth = ctx.graph.import_persistent_texture(
+                "SSR_History_Virtual_Depth_Previous",
+                snapshot.history.previous[2],
+            );
+            let next_virtual_depth = ctx.graph.import_persistent_texture(
+                "SSR_History_Virtual_Depth_Next",
+                snapshot.history.next[2],
+            );
+
             let raw_desc = TextureDesc::new_2d(
                 snapshot.trace_resolution.0,
                 snapshot.trace_resolution.1,
@@ -291,7 +330,7 @@ impl SsrFeature {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             );
 
-            let (raw_reflection, raw_diagnostic, uniforms_buffer) =
+            let (raw_reflection, raw_parallax, raw_diagnostic, uniforms_buffer) =
                 ctx.graph.add_pass("SSR_Trace", |builder| {
                     builder.demand_global_state(snapshot.global_state_key);
                     builder.read_texture(scene_depth);
@@ -302,10 +341,13 @@ impl SsrFeature {
                     // Keep the fixed opaque MRT layout live for trace-only debug roots too.
                     builder.read_texture(specular_mrt);
                     builder.read_texture(reflectance_mrt);
+                    builder.read_texture(velocity);
+                    builder.read_texture(previous_meta);
                     builder.read_texture(indirect_specular_mrt);
 
                     let uniforms_buffer = builder.create_buffer("SSR_Uniforms", uniforms_desc);
                     let output_reflection = builder.create_texture("SSR_Raw_Reflection", raw_desc);
+                    let output_parallax = builder.create_texture("SSR_Raw_Parallax", raw_desc);
                     let output_diagnostic = snapshot
                         .trace_diagnostics
                         .then(|| builder.create_texture("SSR_Raw_Diagnostic", raw_desc));
@@ -321,6 +363,9 @@ impl SsrFeature {
                         scene_hiz,
                         material_mrt,
                         reflectance_mrt,
+                        velocity,
+                        history_meta: previous_meta,
+                        output_parallax,
                         uniforms: uniforms_buffer,
                         output_reflection,
                         output_diagnostic,
@@ -330,13 +375,20 @@ impl SsrFeature {
 
                     (
                         node,
-                        (output_reflection, output_diagnostic, uniforms_buffer),
+                        (
+                            output_reflection,
+                            output_parallax,
+                            output_diagnostic,
+                            uniforms_buffer,
+                        ),
                     )
                 });
 
             ctx.graph.add_pass("SSR_Temporal", |builder| {
                 builder.demand_global_state(snapshot.global_state_key);
                 builder.read_texture(raw_reflection);
+                builder.read_texture(raw_parallax);
+                builder.read_texture(previous_virtual_depth);
                 builder.read_texture(previous_reflection);
                 builder.read_texture(scene_depth);
                 builder.read_texture(scene_normals);
@@ -346,11 +398,15 @@ impl SsrFeature {
                 builder.read_buffer(uniforms_buffer);
                 builder.write_texture(next_reflection);
                 builder.write_texture(next_meta);
+                builder.write_texture(next_virtual_depth);
 
                 let node = SsrTemporalNode {
                     feature: temporal_feature,
                     global_state_key: snapshot.global_state_key,
                     raw_reflection,
+                    raw_parallax,
+                    virtual_depth_history: previous_virtual_depth,
+                    output_virtual_depth: next_virtual_depth,
                     reflection_history: previous_reflection,
                     scene_depth,
                     scene_normals,
@@ -366,8 +422,10 @@ impl SsrFeature {
 
                 (node, ())
             });
-            ctx.graph
-                .register_history_commit(snapshot.history.commit, &[next_reflection, next_meta]);
+            ctx.graph.register_history_commit(
+                snapshot.history.commit,
+                &[next_reflection, next_meta, next_virtual_depth],
+            );
 
             let clean_desc = TextureDesc::new_2d(
                 snapshot.trace_resolution.0,
@@ -411,6 +469,8 @@ impl SsrFeature {
                 builder.demand_global_state(snapshot.global_state_key);
                 builder.read_texture(current_color);
                 builder.read_texture(clean_reflection);
+                builder.read_texture(raw_parallax);
+                builder.read_texture(velocity);
                 builder.read_texture(material_mrt);
                 builder.read_texture(indirect_specular_mrt);
                 builder.read_texture(scene_depth);
@@ -423,6 +483,8 @@ impl SsrFeature {
                     global_state_key: snapshot.global_state_key,
                     current_color,
                     clean_reflection,
+                    raw_parallax,
+                    velocity,
                     material_mrt,
                     indirect_specular_mrt,
                     scene_depth,
@@ -484,13 +546,17 @@ impl SsrRawFeature {
         let key = if trace_diagnostics {
             FullscreenPipelineKey::fullscreen(
                 shader_hash,
-                smallvec::smallvec![reflection_target, color_target(SSR_TEXTURE_FORMAT)],
+                smallvec::smallvec![
+                    reflection_target,
+                    color_target(SSR_TEXTURE_FORMAT),
+                    color_target(SSR_TEXTURE_FORMAT)
+                ],
                 None,
             )
         } else {
             FullscreenPipelineKey::fullscreen(
                 shader_hash,
-                smallvec::smallvec![reflection_target],
+                smallvec::smallvec![reflection_target, color_target(SSR_TEXTURE_FORMAT)],
                 None,
             )
         };
@@ -559,6 +625,7 @@ impl SsrTemporalFeature {
             smallvec::smallvec![
                 color_target(SSR_TEXTURE_FORMAT),
                 color_target(SSR_TEXTURE_FORMAT),
+                color_target(wgpu::TextureFormat::R16Float),
             ],
             None,
         );
@@ -800,6 +867,16 @@ fn create_raw_layout(device: &wgpu::Device) -> Tracked<wgpu::BindGroupLayout> {
                     false,
                 ),
                 sampler(10, fragment, wgpu::SamplerBindingType::Filtering),
+                texture_2d(
+                    11,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
+                texture_2d(
+                    12,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
             ],
         }),
     )
@@ -845,6 +922,16 @@ fn create_temporal_layout(device: &wgpu::Device) -> Tracked<wgpu::BindGroupLayou
                 sampler(7, fragment, wgpu::SamplerBindingType::Filtering),
                 sampler(8, fragment, wgpu::SamplerBindingType::NonFiltering),
                 uniform_buffer(9, fragment),
+                texture_2d(
+                    10,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
+                texture_2d(
+                    11,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
             ],
         }),
     )
@@ -915,6 +1002,16 @@ fn create_merge_layout(device: &wgpu::Device) -> Tracked<wgpu::BindGroupLayout> 
                 sampler(6, fragment, wgpu::SamplerBindingType::Filtering),
                 sampler(7, fragment, wgpu::SamplerBindingType::NonFiltering),
                 uniform_buffer(8, fragment),
+                texture_2d(
+                    9,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
+                texture_2d(
+                    10,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
             ],
         }),
     )
@@ -932,6 +1029,9 @@ struct SsrTraceNode<'a> {
     scene_hiz: TextureNodeId,
     material_mrt: TextureNodeId,
     reflectance_mrt: TextureNodeId,
+    velocity: TextureNodeId,
+    history_meta: TextureNodeId,
+    output_parallax: TextureNodeId,
     uniforms: BufferNodeId,
     output_reflection: TextureNodeId,
     output_diagnostic: Option<TextureNodeId>,
@@ -969,6 +1069,8 @@ impl<'a> PassNode<'a> for SsrTraceNode<'a> {
                 .bind_buffer(8, self.uniforms)
                 .bind_tracked_texture_view(9, &blue_noise_view)
                 .bind_tracked_sampler(10, &blue_noise_sampler)
+                .bind_texture(11, self.velocity)
+                .bind_texture(12, self.history_meta)
                 .build(),
         );
     }
@@ -977,10 +1079,14 @@ impl<'a> PassNode<'a> for SsrTraceNode<'a> {
         let attachments = if let Some(output_diagnostic) = self.output_diagnostic {
             vec![
                 ctx.get_color_attachment(self.output_reflection, RenderTargetOps::DontCare, None),
+                ctx.get_color_attachment(self.output_parallax, RenderTargetOps::DontCare, None),
                 ctx.get_color_attachment(output_diagnostic, RenderTargetOps::DontCare, None),
             ]
         } else {
-            vec![ctx.get_color_attachment(self.output_reflection, RenderTargetOps::DontCare, None)]
+            vec![
+                ctx.get_color_attachment(self.output_reflection, RenderTargetOps::DontCare, None),
+                ctx.get_color_attachment(self.output_parallax, RenderTargetOps::DontCare, None),
+            ]
         };
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1013,6 +1119,9 @@ struct SsrTemporalNode<'a> {
     feature: &'a mut SsrTemporalFeature,
     global_state_key: GlobalStateKey,
     raw_reflection: TextureNodeId,
+    raw_parallax: TextureNodeId,
+    virtual_depth_history: TextureNodeId,
+    output_virtual_depth: TextureNodeId,
     reflection_history: TextureNodeId,
     scene_depth: TextureNodeId,
     scene_normals: TextureNodeId,
@@ -1043,6 +1152,8 @@ impl<'a> PassNode<'a> for SsrTemporalNode<'a> {
                 7 => CommonSampler::LinearClamp,
                 8 => CommonSampler::NearestClamp,
                 9 => self.uniforms,
+                10 => self.raw_parallax,
+                11 => self.virtual_depth_history,
             ]),
         );
     }
@@ -1051,6 +1162,7 @@ impl<'a> PassNode<'a> for SsrTemporalNode<'a> {
         let attachments = [
             ctx.get_color_attachment(self.output_reflection, RenderTargetOps::DontCare, None),
             ctx.get_color_attachment(self.output_meta, RenderTargetOps::DontCare, None),
+            ctx.get_color_attachment(self.output_virtual_depth, RenderTargetOps::DontCare, None),
         ];
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("SSR Temporal Pass"),
@@ -1136,6 +1248,8 @@ struct SsrMergeNode<'a> {
     global_state_key: GlobalStateKey,
     current_color: TextureNodeId,
     clean_reflection: TextureNodeId,
+    raw_parallax: TextureNodeId,
+    velocity: TextureNodeId,
     material_mrt: TextureNodeId,
     indirect_specular_mrt: TextureNodeId,
     scene_depth: TextureNodeId,
@@ -1162,6 +1276,8 @@ impl<'a> PassNode<'a> for SsrMergeNode<'a> {
                 6 => CommonSampler::LinearClamp,
                 7 => CommonSampler::NearestClamp,
                 8 => self.uniforms,
+                9 => self.raw_parallax,
+                10 => self.velocity,
             ]),
         );
     }

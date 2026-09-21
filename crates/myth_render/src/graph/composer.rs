@@ -1971,18 +1971,31 @@ impl<'a> FrameComposer<'a> {
         });
 
         let ssr_snapshot = ssr_enabled.then(|| {
-            self.ctx.ssr_pass.extract(
-                self.ctx.history_registry,
-                self.ctx.scene.id(),
-                &self.ctx.camera,
-                self.ctx.render_state.temporal_serial(),
-                &self.ctx.scene.ssr.uniforms,
-                (self.frame_config.width, self.frame_config.height),
-                self.ctx.resource_manager.frame_index(),
-                self.ctx.render_state.temporal_serial() as u32,
-                ssr_trace_diagnostics,
-                GlobalStateKey::new(self.ctx.render_state.id, self.ctx.extracted_scene.scene_id),
-            )
+            self.ctx
+                .ssr_pass
+                .extract(
+                    self.ctx.history_registry,
+                    self.ctx.scene.id(),
+                    &self.ctx.camera,
+                    self.ctx.render_state.temporal_serial(),
+                    &self.ctx.scene.ssr.uniforms,
+                    (self.frame_config.width, self.frame_config.height),
+                    self.ctx.resource_manager.frame_index(),
+                    self.ctx.render_state.temporal_serial() as u32,
+                    ssr_trace_diagnostics,
+                    GlobalStateKey::new(
+                        self.ctx.render_state.id,
+                        self.ctx.extracted_scene.scene_id,
+                    ),
+                )
+                .with_camera_history(
+                    self.ctx
+                        .render_state
+                        .uniforms()
+                        .read()
+                        .prev_unjittered_view_projection,
+                )
+                .with_taa_reactivity(taa_enabled)
         });
 
         let clustered_snapshot = self.ctx.clustered_lighting_pass.extract(
@@ -3179,7 +3192,8 @@ impl<'a> FrameComposer<'a> {
                                     c,
                                     taa_snapshot
                                         .expect("TAA snapshot missing")
-                                        .with_cas_output(cas_enabled),
+                                        .with_cas_output(cas_enabled)
+                                        .with_ssr_reactivity(ssr_enabled),
                                     active_color,
                                     velocity,
                                     scene_depth,

@@ -33,6 +33,13 @@ pub struct TaaSnapshot {
 }
 
 impl TaaSnapshot {
+    /// SSR merge and TAA are adjacent. Only this explicit producer/consumer
+    /// contract permits interpreting HDR alpha as reflection reactivity.
+    pub(crate) fn with_ssr_reactivity(mut self, enabled: bool) -> Self {
+        self.params[3] = (((self.params[3] as u32) & !2) | (u32::from(enabled) << 1)) as f32;
+        self
+    }
+
     /// CAS reads history and writes a fresh texture, providing isolation itself.
     /// All other callers retain the safe copied output by default.
     pub(crate) fn with_cas_output(mut self, cas_enabled: bool) -> Self {
@@ -49,7 +56,7 @@ impl TaaSnapshot {
         previous_jitter: glam::Vec2,
         reproject_sky: bool,
     ) -> Self {
-        self.params[3] = f32::from(reproject_sky);
+        self.params[3] = (((self.params[3] as u32) & !1) | u32::from(reproject_sky)) as f32;
         self.params[4..8].copy_from_slice(&[
             camera.jitter.x,
             camera.jitter.y,
@@ -642,6 +649,9 @@ mod tests {
             assert_eq!(std::mem::size_of_val(&snapshot.params), 160);
             assert_eq!(&snapshot.params[4..8], &[0.01, -0.04, -0.02, 0.03]);
             assert_eq!(snapshot.params[3], 1.0);
+            let reactive = snapshot.with_ssr_reactivity(true);
+            assert_eq!(reactive.params[3], 3.0);
+            assert_eq!(reactive.with_ssr_reactivity(false).params, snapshot.params);
             let inverse = matrix_from_params(&snapshot.params[8..24]);
             // Recover a previous-frame surface point after camera translation,
             // for both infinite perspective and finite orthographic reverse Z.

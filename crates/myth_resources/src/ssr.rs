@@ -42,6 +42,8 @@ impl SsrQuality {
 pub struct SsrUniforms {
     /// Current inverse projection for metric depth (perspective and orthographic).
     pub projection_inverse: Mat4,
+    /// Previous successfully submitted unjittered camera transform.
+    pub previous_view_projection_inverse: Mat4,
     /// (width, height, inv_width, inv_height)
     pub full_resolution: Vec4,
     /// (intensity, max_distance, thickness, trace_start_bias)
@@ -54,7 +56,8 @@ pub struct SsrUniforms {
     pub shading_params: Vec4,
     /// (variance_gamma, firefly_luma_limit, camera_near, reserved)
     pub temporal_params: Vec4,
-    /// (frame_index, max_steps, spatial_filter_enabled, history_flags)
+    /// (frame_index, max_steps, spatial_filter_enabled, runtime_flags)
+    /// Flags: bit 0 history valid, bit 1 camera cut, bit 2 TAA reflection reactivity.
     pub frame_params: UVec4,
     /// (spatial_radius, half_resolution_enabled, reserved, reserved)
     pub denoise_params: UVec4,
@@ -75,6 +78,7 @@ impl Default for SsrSettings {
     fn default() -> Self {
         let uniforms = SsrUniforms {
             projection_inverse: Mat4::IDENTITY,
+            previous_view_projection_inverse: Mat4::IDENTITY,
             full_resolution: Vec4::new(1.0, 1.0, 1.0, 1.0),
             ray_params: Vec4::new(1.0, 16.0, 0.15, 0.05),
             reprojection_params: Vec4::new(0.10, 0.86, 0.12, 0.14),

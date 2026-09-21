@@ -15,10 +15,15 @@
 @group(1) @binding(7) var s_linear: sampler;
 @group(1) @binding(8) var s_point: sampler;
 @group(1) @binding(9) var<uniform> u_ssr: SsrUniforms;
+@group(1) @binding(10) var t_raw_parallax: texture_2d<f32>;
+@group(1) @binding(11) var t_history_virtual_depth: texture_2d<f32>;
+
+{$ include 'entry/features/ssr/parallax' $}
 
 struct TemporalOutput {
     @location(0) reflection: vec4<f32>,
     @location(1) history_meta: vec4<f32>,
+    @location(2) virtual_depth: f32,
 };
 
 struct HistorySample {
@@ -188,11 +193,56 @@ fn sample_valid_history(
     return HistorySample(color_sum / weight_sum, confidence_sum / weight_sum, true);
 }
 
+fn sample_parallax_history(
+    previous_uv: vec2<f32>, previous_plane: vec3<f32>, normal: vec3<f32>,
+    roughness: f32, expected_virtual_log: f32,
+) -> HistorySample {
+    if (any(previous_uv < vec2<f32>(0.0)) || any(previous_uv > vec2<f32>(1.0))) {
+        return HistorySample(vec3<f32>(0.0), 0.0, false);
+    }
+    let extent = vec2<i32>(textureDimensions(t_history_reflection));
+    let uv = full_uv_to_reflection_uv(previous_uv, vec2<u32>(extent));
+    let position = uv * vec2<f32>(extent) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(position));
+    let fraction = fract(position);
+    var color = vec3<f32>(0.0);
+    var confidence = 0.0;
+    var sum = 0.0;
+    for (var y = 0; y <= 1; y++) {
+        for (var x = 0; x <= 1; x++) {
+            let coord = base + vec2<i32>(x, y);
+            if (any(coord < vec2<i32>(0)) || any(coord >= extent)) { continue; }
+            let history_data = textureLoad(t_history_meta, coord, 0);
+            let virtual_log = textureLoad(t_history_virtual_depth, coord, 0).r;
+            let surface_uv = full_res_coord_to_uv(resolve_full_res_coord(coord));
+            let expected_depth = ssr_previous_plane_depth(surface_uv, previous_plane, normal);
+            let actual_depth = exp2(history_data.z) - 1.0;
+            if (expected_depth <= 0.0 || virtual_log <= 0.0
+                || abs(virtual_log - expected_virtual_log) > max(0.035, roughness * 0.2)
+                || dot(normal, oct_decode(history_data.xy)) < max(u_ssr.reprojection_params.y, 0.995)
+                || abs(history_data.w - roughness) > u_ssr.reprojection_params.w
+                || abs(actual_depth - expected_depth) > u_ssr.reprojection_params.z * max(expected_depth, 1.0)) {
+                continue;
+            }
+            let reflection = textureLoad(t_history_reflection, coord, 0);
+            if (reflection.a <= 1e-4) { continue; }
+            let weight = select(1.0 - fraction.x, fraction.x, x == 1)
+                * select(1.0 - fraction.y, fraction.y, y == 1);
+            color += reflection.rgb * weight;
+            confidence += reflection.a * weight;
+            sum += weight;
+        }
+    }
+    if (sum <= 1e-4) { return HistorySample(vec3<f32>(0.0), 0.0, false); }
+    return HistorySample(color / sum, confidence / sum, true);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> TemporalOutput {
     var out: TemporalOutput;
     out.reflection = vec4<f32>(0.0);
     out.history_meta = vec4<f32>(0.0);
+    out.virtual_depth = 0.0;
 
     let pixel = vec2<i32>(in.position.xy);
     let raw_extent = vec2<i32>(textureDimensions(t_raw_reflection));
@@ -215,6 +265,8 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
     }
 
     let current_raw = get_safe_raw_reflection(pixel, raw_extent);
+    let parallax = textureLoad(t_raw_parallax, pixel, 0);
+    out.virtual_depth = parallax.z;
 
     var moment1 = vec3<f32>(0.0);
     var moment2 = vec3<f32>(0.0);
@@ -260,7 +312,7 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
             u_render_state.prev_unjittered_projection_inverse, motion.z);
         if (motion.w > 0.5 && motion.z > 0.0 && expected_previous_depth > 0.0 && history_uv.x >= 0.0 && history_uv.x <= 1.0
             && history_uv.y >= 0.0 && history_uv.y <= 1.0) {
-            let history = sample_valid_history(
+            var history = sample_valid_history(
                 current_normal,
                 expected_previous_depth,
                 projection_depth_quantization_tolerance(
@@ -268,6 +320,39 @@ fn fs_main(in: VertexOutput) -> TemporalOutput {
                 current_roughness,
                 history_uv,
             );
+            if (ssr_invalid_glossy_history(current_roughness, current_raw.a, parallax.w)) {
+                // A new hit without valid hit motion/receiver orientation has
+                // no previous virtual image. Receiver motion cannot replace it.
+                history.valid = false;
+            }
+
+            // Low-roughness reflections follow the hit's virtual image. Blend
+            // radiance candidates, never interpolate unrelated history UVs.
+            if (current_roughness < 0.3 && parallax.w > 0.0) {
+                let virtual_uv = surface_uv - parallax.xy;
+                let previous_plane = ssr_previous_world_position(surface_uv, motion);
+                let previous_normal = ssr_previous_receiver_normal(t_history_meta,
+                    surface_uv, motion, current_roughness);
+                var mirror_history = HistorySample(vec3<f32>(0.0), 0.0, false);
+                if (previous_normal.w > 0.5) {
+                    mirror_history = sample_parallax_history(virtual_uv, previous_plane,
+                        previous_normal.xyz, current_roughness, parallax.w);
+                }
+                let mirror_weight = 1.0 - smoothstep(0.1, 0.3, current_roughness);
+                if (mirror_history.valid) {
+                    if (history.valid) {
+                        history.color = mix(history.color, mirror_history.color, mirror_weight);
+                        history.confidence = mix(history.confidence, mirror_history.confidence, mirror_weight);
+                    } else {
+                        history = mirror_history;
+                    }
+                } else if (current_roughness <= 0.1
+                    && length((virtual_uv - previous_surface_uv) * u_ssr.full_resolution.xy) > 1.0) {
+                    // Don't replace rejected mirror history with an unrelated
+                    // floor sample when the two motions materially disagree.
+                    history.valid = false;
+                }
+            }
 
             if (history.valid) {
                 let roughness_ratio = clamp(

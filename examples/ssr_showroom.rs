@@ -66,7 +66,7 @@ struct Showpiece {
 }
 
 struct SsrShowroomDemo {
-    // controls: OrbitControls,
+    controls: OrbitControls,
     fps_counter: FpsCounter,
     accent_lights: Vec<AccentLight>,
     showpieces: Vec<Showpiece>,
@@ -406,7 +406,7 @@ impl AppHandler for SsrShowroomDemo {
             .look_at(camera_target);
         scene.active_camera = Some(cam);
 
-        // let mut controls = OrbitControls::new(camera_pos, camera_target);
+        let controls = OrbitControls::new(camera_pos, camera_target);
         // controls.min_distance = 6.0;
         // controls.max_distance = 18.0;
         // controls.pan_speed = 0.85;
@@ -415,7 +415,7 @@ impl AppHandler for SsrShowroomDemo {
         Self::print_help();
 
         Self {
-            // controls,
+            controls,
             fps_counter: FpsCounter::new(),
             accent_lights,
             showpieces,
@@ -479,10 +479,10 @@ impl AppHandler for SsrShowroomDemo {
                 .set_rotation(rotation);
         }
 
-        // let _ = scene.edit_main_camera_bundle(|transform, camera| {
-        //     self.controls
-        //         .update(transform, &engine.input, camera.fov(), frame.dt);
-        // });
+        let _ = scene.edit_main_camera_bundle(|transform, camera| {
+            self.controls
+                .update(transform, &engine.input, camera.fov(), frame.dt);
+        });
 
         if let Some(fps) = self.fps_counter.update() {
             #[cfg(feature = "debug_view")]

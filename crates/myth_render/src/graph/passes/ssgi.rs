@@ -29,6 +29,9 @@ use myth_resources::uniforms::WgslStruct;
 use myth_scene::camera::RenderCamera;
 
 const SSGI_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+// Full precision keeps E[L²] - E[L]² useful after a long, nearly static history.
+const SSGI_MOMENTS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+const SSGI_VARIANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 const MAX_ATROUS_PASSES: usize = 4;
 const HISTORY_FLAG_INDIRECT_VALID: u32 = 1 << 0;
 const HISTORY_FLAG_CAMERA_CUT: u32 = 1 << 2;
@@ -72,7 +75,7 @@ pub struct SsgiOutputs {
 #[derive(Clone, Copy)]
 pub struct SsgiSnapshot {
     uniforms: SsgiUniforms,
-    indirect_history: HistoryPlan<2>,
+    indirect_history: HistoryPlan<3>,
     full_resolution: (u32, u32),
     half_resolution: (u32, u32),
     max_steps: u32,
@@ -197,9 +200,15 @@ impl SsgiFeature {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let reset = camera.camera_cut != 0 || full_resolution_changed;
+        let moments_desc = TextureDesc::new_2d(
+            half_resolution.0,
+            half_resolution.1,
+            SSGI_MOMENTS_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
         let indirect_history = histories.plan_set(
             indirect_set_id,
-            [indirect_desc, indirect_desc],
+            [indirect_desc, indirect_desc, moments_desc],
             temporal_serial,
             reset,
         );
@@ -257,7 +266,7 @@ impl SsgiFeature {
     }
 
     /// Emit Raw → Temporal → A-Trous → Merge. Temporal renders directly into
-    /// the next indirect/meta bank. Rays sample this frame's pre-SSGI color,
+    /// the next indirect/meta/moments bank. Rays sample this frame's pre-SSGI color,
     /// so no full-resolution source history or lighting feedback is needed.
     #[allow(clippy::too_many_arguments)]
     pub fn add_to_graph<'a>(
@@ -292,6 +301,14 @@ impl SsgiFeature {
             let next_meta = ctx.graph.import_persistent_texture(
                 "SSGI_History_Meta_Next",
                 snapshot.indirect_history.next[1],
+            );
+            let previous_moments = ctx.graph.import_persistent_texture(
+                "SSGI_History_Moments_Previous",
+                snapshot.indirect_history.previous[2],
+            );
+            let next_moments = ctx.graph.import_persistent_texture(
+                "SSGI_History_Moments_Next",
+                snapshot.indirect_history.next[2],
             );
             let uniforms_desc = BufferDesc::new(
                 size_of::<SsgiUniforms>() as u64,
@@ -337,10 +354,12 @@ impl SsgiFeature {
                 builder.read_texture(scene_depth);
                 builder.read_texture(scene_normals);
                 builder.read_texture(previous_meta);
+                builder.read_texture(previous_moments);
                 builder.read_texture(velocity);
                 builder.read_buffer(uniforms_buffer);
                 builder.write_texture(next_indirect);
                 builder.write_texture(next_meta);
+                builder.write_texture(next_moments);
 
                 let node = SsgiTemporalNode {
                     global_state_key: snapshot.global_state_key,
@@ -350,10 +369,12 @@ impl SsgiFeature {
                     scene_depth,
                     scene_normals,
                     history_meta: previous_meta,
+                    history_moments: previous_moments,
                     velocity,
                     uniforms: uniforms_buffer,
                     output_indirect: next_indirect,
                     output_meta: next_meta,
+                    output_moments: next_moments,
                     pipeline_id: None,
                     bind_group: None,
                 };
@@ -361,28 +382,38 @@ impl SsgiFeature {
             });
             ctx.graph.register_history_commit(
                 snapshot.indirect_history.commit,
-                &[next_indirect, next_meta],
+                &[next_indirect, next_meta, next_moments],
             );
 
             let mut clean_indirect = next_indirect;
+            let mut clean_variance = next_meta;
+            let variance_desc = TextureDesc::new_2d(
+                snapshot.half_resolution.0,
+                snapshot.half_resolution.1,
+                SSGI_VARIANCE_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
             for (pass_index, feature) in atrous_features
                 .iter_mut()
                 .take(snapshot.atrous_pass_count)
                 .enumerate()
             {
                 let input = clean_indirect;
-                clean_indirect =
+                let input_variance = clean_variance;
+                (clean_indirect, clean_variance) =
                     ctx.graph
                         .add_pass(SSGI_ATROUS_PASS_NAMES[pass_index], |builder| {
                             builder.demand_global_state(snapshot.global_state_key);
                             builder.read_texture(input);
                             builder.read_texture(scene_depth);
                             builder.read_texture(scene_normals);
-                            builder.read_texture(next_meta);
+                            builder.read_texture(input_variance);
                             builder.read_buffer(uniforms_buffer);
 
                             let output = builder
                                 .create_texture(SSGI_ATROUS_OUTPUT_NAMES[pass_index], half_desc);
+                            let output_variance =
+                                builder.create_texture("SSGI_ATrous_Variance", variance_desc);
                             let node = SsgiAtrousNode {
                                 global_state_key: snapshot.global_state_key,
                                 feature,
@@ -390,13 +421,14 @@ impl SsgiFeature {
                                 input_indirect: input,
                                 scene_depth,
                                 scene_normals,
-                                variance_meta: next_meta,
+                                variance_meta: input_variance,
                                 uniforms: uniforms_buffer,
                                 output_tex: output,
+                                output_variance,
                                 pipeline_id: None,
                                 bind_group: None,
                             };
-                            (node, output)
+                            (node, (output, output_variance))
                         });
             }
 
@@ -535,6 +567,7 @@ impl SsgiTemporalFeature {
             smallvec::smallvec![
                 color_target(SSGI_TEXTURE_FORMAT),
                 color_target(SSGI_TEXTURE_FORMAT),
+                color_target(SSGI_MOMENTS_FORMAT),
             ],
             None,
         );
@@ -604,7 +637,10 @@ impl SsgiAtrousFeature {
         };
         let key = FullscreenPipelineKey::fullscreen(
             shader_hash,
-            smallvec::smallvec![color_target(SSGI_TEXTURE_FORMAT)],
+            smallvec::smallvec![
+                color_target(SSGI_TEXTURE_FORMAT),
+                color_target(SSGI_VARIANCE_FORMAT)
+            ],
             None,
         )
         .with_compilation_options(&compilation_options);
@@ -741,7 +777,7 @@ fn register_global_and_local_layouts(
 fn color_target(format: wgpu::TextureFormat) -> ColorTargetKey {
     ColorTargetKey::from(wgpu::ColorTargetState {
         format,
-        blend: Some(wgpu::BlendState::REPLACE),
+        blend: None,
         write_mask: wgpu::ColorWrites::ALL,
     })
 }
@@ -819,6 +855,11 @@ fn create_temporal_layout(device: &wgpu::Device) -> Tracked<wgpu::BindGroupLayou
                 sampler(6, fragment, wgpu::SamplerBindingType::Filtering),
                 sampler(7, fragment, wgpu::SamplerBindingType::NonFiltering),
                 uniform_buffer(8, fragment),
+                texture_2d(
+                    9,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
             ],
         }),
     )
@@ -967,10 +1008,12 @@ struct SsgiTemporalNode<'a> {
     scene_depth: TextureNodeId,
     scene_normals: TextureNodeId,
     history_meta: TextureNodeId,
+    history_moments: TextureNodeId,
     velocity: TextureNodeId,
     uniforms: BufferNodeId,
     output_indirect: TextureNodeId,
     output_meta: TextureNodeId,
+    output_moments: TextureNodeId,
     pipeline_id: Option<RenderPipelineId>,
     bind_group: Option<PreparedBindGroupId>,
 }
@@ -991,6 +1034,7 @@ impl<'a> PassNode<'a> for SsgiTemporalNode<'a> {
                 6 => CommonSampler::LinearClamp,
                 7 => CommonSampler::NearestClamp,
                 8 => self.uniforms,
+                9 => self.history_moments,
             ]),
         );
     }
@@ -999,6 +1043,7 @@ impl<'a> PassNode<'a> for SsgiTemporalNode<'a> {
         let attachments = [
             ctx.get_color_attachment(self.output_indirect, RenderTargetOps::DontCare, None),
             ctx.get_color_attachment(self.output_meta, RenderTargetOps::DontCare, None),
+            ctx.get_color_attachment(self.output_moments, RenderTargetOps::DontCare, None),
         ];
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("SSGI Temporal Pass"),
@@ -1036,6 +1081,7 @@ struct SsgiAtrousNode<'a> {
     variance_meta: TextureNodeId,
     uniforms: BufferNodeId,
     output_tex: TextureNodeId,
+    output_variance: TextureNodeId,
     pipeline_id: Option<RenderPipelineId>,
     bind_group: Option<PreparedBindGroupId>,
 }
@@ -1061,9 +1107,11 @@ impl<'a> PassNode<'a> for SsgiAtrousNode<'a> {
 
     fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
         let output = ctx.get_color_attachment(self.output_tex, RenderTargetOps::DontCare, None);
+        let variance =
+            ctx.get_color_attachment(self.output_variance, RenderTargetOps::DontCare, None);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("SSGI A-Trous Pass"),
-            color_attachments: &[output],
+            color_attachments: &[output, variance],
             depth_stencil_attachment: None,
             ..Default::default()
         });

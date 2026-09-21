@@ -26,8 +26,10 @@ use crate::graph::scene_pipeline_prepare::PrepassPipelineL1Key;
 use crate::pipeline::{RenderPipelineId, ShaderSource};
 use myth_resources::material::{AlphaMode, Side};
 
-/// Normal texture format — Rgba8Unorm ([-1,1] → [0,1] mapping).
-pub(crate) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// View normals retain sub-degree changes as the camera rotates. Eight-bit
+/// storage makes a planar mirror's reflected direction jump between bins.
+/// Keep the existing [-1,1] -> [0,1] encoding and alpha validity contract.
+pub(crate) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Feature ID texture format — Rg8Uint.
 pub(crate) const FEATURE_ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Uint;
@@ -454,3 +456,7 @@ impl<'a> PassNode<'a> for PrepassPassNode<'a> {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "normal_precision_tests.rs"]
+mod normal_precision_tests;

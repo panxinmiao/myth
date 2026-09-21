@@ -36,6 +36,10 @@ $$ else
 @group(1) @binding(9) var t_blue_noise: texture_2d<f32>;
 $$ endif
 @group(1) @binding(10) var s_blue_noise: sampler;
+@group(1) @binding(11) var t_velocity: texture_2d<f32>;
+@group(1) @binding(12) var t_history_meta: texture_2d<f32>;
+
+{$ include 'entry/features/ssr/parallax' $}
 
 {$ include 'entry/utility/blue_noise' $}
 
@@ -47,8 +51,9 @@ struct ProjectedSample {
 
 struct TraceOutput {
     @location(0) reflection: vec4<f32>,
+    @location(1) parallax: vec4<f32>,
     $$ if SSR_TRACE_DIAGNOSTICS is defined
-    @location(1) debug_data: vec4<f32>,
+    @location(2) debug_data: vec4<f32>,
     $$ endif
 };
 
@@ -119,6 +124,56 @@ fn project_view_position(view_pos: vec3<f32>) -> ProjectedSample {
         && jittered_uv.x >= 0.0 && jittered_uv.x <= 1.0
         && jittered_uv.y >= 0.0 && jittered_uv.y <= 1.0;
     return ProjectedSample(unjittered_uv, jittered_uv, in_bounds);
+}
+
+// Clip a view-space segment against the actual jittered depth/color raster.
+// Homogeneous clipping preserves a straight ray through perspective and avoids
+// snapping the ray's reach to powers of two when its endpoint leaves the screen.
+struct SsrViewSegment {
+    start: vec3<f32>,
+    end: vec3<f32>,
+    valid: bool,
+};
+
+fn clip_ssr_ray_to_frustum(start: vec3<f32>, end: vec3<f32>) -> SsrViewSegment {
+    let start_clip = project_unjittered_clip(start);
+    let end_clip = project_unjittered_clip(end);
+    let jitter = u_render_state.jitter;
+    let planes = array<vec4<f32>, 6>(
+        vec4<f32>(1.0, 0.0, 0.0, 1.0 + jitter.x),
+        vec4<f32>(-1.0, 0.0, 0.0, 1.0 - jitter.x),
+        vec4<f32>(0.0, 1.0, 0.0, 1.0 + jitter.y),
+        vec4<f32>(0.0, -1.0, 0.0, 1.0 - jitter.y),
+        vec4<f32>(0.0, 0.0, -1.0, 1.0), // reverse-Z near: z <= w
+        vec4<f32>(0.0, 0.0, 1.0, 0.0),  // reverse-Z far: z >= 0
+    );
+    var enter = 0.0;
+    var exit = 1.0;
+    for (var i = 0u; i < 6u; i++) {
+        let first = dot(start_clip, planes[i]);
+        let last = dot(end_clip, planes[i]);
+        if (first < 0.0 && last < 0.0) {
+            return SsrViewSegment(start, end, false);
+        }
+        if (first < 0.0) {
+            enter = max(enter, -first / (last - first));
+        } else if (last < 0.0) {
+            exit = min(exit, -first / (last - first));
+        }
+    }
+    if (enter >= exit) {
+        return SsrViewSegment(start, end, false);
+    }
+    return SsrViewSegment(mix(start, end, enter), mix(start, end, exit), true);
+}
+
+fn ssr_biased_trace_segment(surface: vec3<f32>, normal: vec3<f32>, direction: vec3<f32>,
+    bias: f32, max_distance: f32) -> SsrViewSegment {
+    let origin = surface + normal * bias;
+    if (max_distance <= bias) {
+        return SsrViewSegment(origin, origin, false);
+    }
+    return clip_ssr_ray_to_frustum(origin + direction * bias, origin + direction * max_distance);
 }
 
 fn surface_view_direction(view_pos: vec3<f32>) -> vec3<f32> {
@@ -197,6 +252,7 @@ $$ endif
 fn fs_main(in: VertexOutput) -> TraceOutput {
     var out: TraceOutput;
     out.reflection = vec4<f32>(0.0);
+    out.parallax = vec4<f32>(0.0);
     $$ if SSR_TRACE_DIAGNOSTICS is defined
     out.debug_data = vec4<f32>(0.0);
     $$ endif
@@ -259,30 +315,23 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
     }
 
     let trace_start_distance = max(u_ssr.ray_params.w, 0.01);
-    let trace_start = view_pos + view_normal * trace_start_distance + ray_dir * trace_start_distance;
+    let clipped_ray = ssr_biased_trace_segment(view_pos, view_normal, ray_dir,
+        trace_start_distance, u_ssr.ray_params.y);
+    if (!clipped_ray.valid) {
+        $$ if SSR_TRACE_DIAGNOSTICS is defined
+        out.debug_data = vec4<f32>(0.0, 0.0, 0.0, TRACE_STAGE_ENDPOINT_INVALID);
+        $$ endif
+        return out;
+    }
+    let trace_start = clipped_ray.start;
+    let ray_end = clipped_ray.end;
     let trace_start_projected = project_view_position(trace_start);
-    if (!trace_start_projected.valid) {
-        $$ if SSR_TRACE_DIAGNOSTICS is defined
-        out.debug_data = vec4<f32>(0.0, 0.0, 0.0, TRACE_STAGE_ENDPOINT_INVALID);
-        $$ endif
-        return out;
-    }
-
-    var trace_distance = u_ssr.ray_params.y;
-    var ray_end = view_pos + ray_dir * trace_distance;
-    var ray_end_projected = project_view_position(ray_end);
-    for (var retry: u32 = 0u; retry < 4u && !ray_end_projected.valid; retry++) {
-        trace_distance *= 0.5;
-        ray_end = view_pos + ray_dir * trace_distance;
-        ray_end_projected = project_view_position(ray_end);
-    }
-
-    if (!ray_end_projected.valid) {
-        $$ if SSR_TRACE_DIAGNOSTICS is defined
-        out.debug_data = vec4<f32>(0.0, 0.0, 0.0, TRACE_STAGE_ENDPOINT_INVALID);
-        $$ endif
-        return out;
-    }
+    let ray_end_projected = project_view_position(ray_end);
+    // Clipping already validates the actual raster viewport. Do not additionally
+    // reject its thin jitter-only border using unjittered UV bounds. Clamp only
+    // endpoint roundoff before passing continuous raster positions to traversal.
+    let trace_start_uv = clamp(trace_start_projected.jittered_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let ray_end_uv = clamp(ray_end_projected.jittered_uv, vec2<f32>(0.0), vec2<f32>(1.0));
 
     let clip_start = project_unjittered_clip(trace_start);
     let clip_end = project_unjittered_clip(ray_end);
@@ -293,8 +342,8 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
 
     let trace = trace_screen_space_ray_hiz(
         HiZTraceSegment(
-            trace_start_projected.jittered_uv * u_ssr.full_resolution.xy,
-            ray_end_projected.jittered_uv * u_ssr.full_resolution.xy,
+            trace_start_uv * u_ssr.full_resolution.xy,
+            ray_end_uv * u_ssr.full_resolution.xy,
             q0,
             q1,
             k0,
@@ -360,7 +409,9 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
     let reprojection_error = length(reprojection_delta_pixels);
     $$ endif
 
-    let hit_color = textureSampleLevel(t_scene_color, s_linear, trace.uv, 0.0).rgb;
+    // Geometry uses the hit texel's center above; radiance must retain the
+    // subpixel intersection or bilinear filtering degenerates into point taps.
+    let hit_color = textureSampleLevel(t_scene_color, s_linear, trace.ray_uv, 0.0).rgb;
     let f0 = reflectance_data.rgb;
     let v_dot_h = saturate(dot(view_dir, half_vector));
     let alpha = max(roughness * roughness, 0.001);
@@ -370,6 +421,16 @@ fn fs_main(in: VertexOutput) -> TraceOutput {
     let brdf_weight = fresnel_schlick(f0, reflectance_data.a, v_dot_h) * (g2 / max(g1_v, 1e-4));
     let final_radiance = hit_color * brdf_weight;
     out.reflection = vec4<f32>(final_radiance, confidence);
+    if (roughness < 0.3) {
+        let world_normal = normalize(transpose(mat3x3<f32>(u_render_state.view_matrix[0].xyz,
+            u_render_state.view_matrix[1].xyz, u_render_state.view_matrix[2].xyz)) * view_normal);
+        let hit_coord = clamp(vec2<i32>(trace.uv * u_ssr.full_resolution.xy), vec2<i32>(0),
+            vec2<i32>(u_ssr.full_resolution.xy) - vec2<i32>(1));
+        let receiver_motion = textureLoad(t_velocity, full_res_coord, 0);
+        let previous_normal = ssr_previous_receiver_normal(t_history_meta, surface_uv, receiver_motion, roughness);
+        out.parallax = ssr_virtual_motion(surface_uv, depth, world_normal, previous_normal, trace.uv, hit_depth,
+            receiver_motion, textureLoad(t_velocity, hit_coord, 0));
+    }
     $$ if SSR_TRACE_DIAGNOSTICS is defined
     out.debug_data = vec4<f32>(
         reprojection_delta_pixels,
