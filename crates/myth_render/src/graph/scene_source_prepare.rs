@@ -694,6 +694,7 @@ mod tests {
         let mut plans = DrawPlanStore::new();
         let opaque = plans.reserve_plan(DrawPlanKey::Opaque);
         let prepass = plans.reserve_plan(DrawPlanKey::Prepass {
+            unjittered: false,
             needs_normal: true,
             needs_feature_id: false,
             needs_velocity: false,

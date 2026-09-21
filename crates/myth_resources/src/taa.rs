@@ -12,7 +12,10 @@
 //! # Usage
 //!
 //! ```rust,ignore
-//! scene.taa.feedback_weight = 0.90;
+//! camera.aa_mode = AntiAliasingMode::TAA(TaaSettings {
+//!     feedback_weight: 0.90,
+//!     sharpen_intensity: 0.0, // Disable CAS when evaluating temporal stability.
+//! });
 //! ```
 
 /// TAA settings exposed to the user.
@@ -20,8 +23,10 @@
 pub struct TaaSettings {
     /// History frame blend weight (`0.0..=1.0`).
     ///
-    /// Higher values produce smoother results but increase ghosting on
-    /// fast-moving objects.  Typical range: `0.85..=0.95`.
+    /// Higher values produce smoother results but respond more slowly to
+    /// shading changes. Typical range: `0.85..=0.95`. Invalid or occluded
+    /// history is rejected independently of this weight. Valid moving history
+    /// approaches `min(feedback_weight, 0.8)` at 10 pixels per frame.
     pub feedback_weight: f32,
 
     /// Contrast Adaptive Sharpening intensity (`0.0..=1.0`).

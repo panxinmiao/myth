@@ -95,6 +95,7 @@ pub(crate) enum SceneSubmissionKey {
     Opaque,
     Transparent,
     Prepass {
+        unjittered: bool,
         needs_normal: bool,
         needs_feature_id: bool,
         needs_velocity: bool,
@@ -112,10 +113,12 @@ impl SceneSubmissionKey {
             Self::Opaque => DrawPlanKey::Opaque,
             Self::Transparent => DrawPlanKey::Transparent,
             Self::Prepass {
+                unjittered,
                 needs_normal,
                 needs_feature_id,
                 needs_velocity,
             } => DrawPlanKey::Prepass {
+                unjittered,
                 needs_normal,
                 needs_feature_id,
                 needs_velocity,
@@ -137,10 +140,12 @@ impl From<DrawPlanKey> for SceneSubmissionKey {
             DrawPlanKey::Opaque => Self::Opaque,
             DrawPlanKey::Transparent => Self::Transparent,
             DrawPlanKey::Prepass {
+                unjittered,
                 needs_normal,
                 needs_feature_id,
                 needs_velocity,
             } => Self::Prepass {
+                unjittered,
                 needs_normal,
                 needs_feature_id,
                 needs_velocity,

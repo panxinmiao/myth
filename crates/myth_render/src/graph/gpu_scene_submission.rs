@@ -98,6 +98,7 @@ pub(crate) enum GpuSceneSubmissionTarget {
     },
     Prepass {
         global_state_key: crate::core::gpu::GlobalStateKey,
+        unjittered: bool,
         needs_normal: bool,
         needs_feature_id: bool,
         needs_velocity: bool,
@@ -305,6 +306,7 @@ fn test_prepass_pipeline_l1_key(discriminator: u64) -> PrepassPipelineL1Key {
 
     let asset_version = u32::try_from(discriminator).expect("test discriminator exceeds u32");
     PrepassPipelineL1Key {
+        unjittered: false,
         geometry_handle: myth_resources::GeometryHandle::from(KeyData::from_ffi(
             discriminator * 2 + 1,
         )),
@@ -645,6 +647,7 @@ fn finalize_gpu_scene_multi_bin_submission(
                 }
                 GpuSceneSubmissionTarget::Prepass {
                     global_state_key,
+                    unjittered,
                     needs_normal,
                     needs_feature_id,
                     needs_velocity,
@@ -665,6 +668,7 @@ fn finalize_gpu_scene_multi_bin_submission(
                         geometry_physical,
                         material,
                         gpu_world,
+                        unjittered,
                         needs_normal,
                         needs_feature_id,
                         needs_velocity,
@@ -977,22 +981,46 @@ fn target_matches_submission_key(
         | (GpuSceneSubmissionTarget::Shadow, SceneSubmissionKey::Shadow { .. }) => true,
         (
             GpuSceneSubmissionTarget::Prepass {
+                unjittered,
                 needs_normal,
                 needs_feature_id,
                 needs_velocity,
                 ..
             },
             SceneSubmissionKey::Prepass {
+                unjittered: key_unjittered,
                 needs_normal: key_normal,
                 needs_feature_id: key_feature_id,
                 needs_velocity: key_velocity,
             },
         ) => {
-            needs_normal == key_normal
+            unjittered == key_unjittered
+                && needs_normal == key_normal
                 && needs_feature_id == key_feature_id
                 && needs_velocity == key_velocity
         }
         _ => false,
+    }
+}
+
+#[test]
+fn prepass_target_rejects_a_mismatched_projection() {
+    for unjittered in [false, true] {
+        let target = GpuSceneSubmissionTarget::Prepass {
+            global_state_key: crate::core::gpu::GlobalStateKey::new(1, 2),
+            unjittered,
+            needs_normal: false,
+            needs_feature_id: false,
+            needs_velocity: false,
+        };
+        let key = |unjittered| SceneSubmissionKey::Prepass {
+            unjittered,
+            needs_normal: false,
+            needs_feature_id: false,
+            needs_velocity: false,
+        };
+        assert!(target_matches_submission_key(target, key(unjittered)));
+        assert!(!target_matches_submission_key(target, key(!unjittered)));
     }
 }
 
@@ -1009,6 +1037,7 @@ fn prepare_gpu_scene_prepass_pipeline(
     geometry_physical: &GeometryFramePhysical,
     material: PreparedMaterialFrame<'_>,
     gpu_world: &GpuGlobalState,
+    unjittered: bool,
     needs_normal: bool,
     needs_feature_id: bool,
     needs_velocity: bool,
@@ -1046,6 +1075,7 @@ fn prepare_gpu_scene_prepass_pipeline(
         topology: geometry.topology,
         cull_mode: side_cull_mode(material_settings.side),
         front_face: item_front_face(item),
+        unjittered,
         needs_normal,
         needs_feature_id,
         needs_velocity,
@@ -1062,6 +1092,9 @@ fn prepare_gpu_scene_prepass_pipeline(
     );
     options.add_define("USE_GPU_SCENE", "1");
     options.add_define("IS_PREPASS", "1");
+    if unjittered {
+        options.add_define("UNJITTERED_DEPTH", "1");
+    }
     if needs_normal {
         options.add_define("OUTPUT_NORMAL", "1");
     }

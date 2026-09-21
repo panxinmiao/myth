@@ -1,4 +1,4 @@
-// TAA Resolve — Industrial-Grade Temporal Anti-Aliasing
+// TAA Resolve
 //
 // Pipeline:
 //   1. Velocity Dilation    — 3×3 closest-depth → robust edge velocity
@@ -6,7 +6,7 @@
 //   3. Catmull-Rom 5-Tap    — high-quality bicubic history sampling
 //   4. Reversible Tonemap   — HDR-safe neighbourhood operations
 //   5. Variance Clipping    — soft AABB clamp in YCoCg space
-//   6. Luminance-weighted blend + inverse tonemap
+//   6. Temporal blend + inverse tonemap
 
 {$ include 'core/full_screen_vertex' $}
 
@@ -24,7 +24,10 @@ struct TaaParams {
     feedback_weight: f32,
     camera_near: f32,
     camera_cut: f32,
-    _padding1: f32,
+    reproject_sky: f32,
+    jitter: vec4<f32>, // current and previous NDC offsets
+    previous_inverse_view_projection: mat4x4<f32>,
+    sky_reprojection: mat4x4<f32>,
 };
 @group(0) @binding(7) var<uniform> u_params: TaaParams;
 
@@ -32,6 +35,10 @@ struct TaaParams {
 
 const DEPTH_REJECTION_TOLERANCE: f32 = 0.05;
 const VARIANCE_CLIP_GAMMA: f32 = 1.25;
+// TAA history/output uses Rgba16Float. Keep the forward and inverse transforms
+// in this format's finite domain, including highlights above 10,000.
+const HDR_MAX: f32 = 65504.0;
+const TONEMAP_MAX: f32 = HDR_MAX / (1.0 + HDR_MAX);
 
 // ── Colour-space helpers ────────────────────────────────────────────────
 
@@ -54,23 +61,60 @@ fn ycocg_to_rgb(ycocg: vec3<f32>) -> vec3<f32> {
 // ── Reversible Tonemapping (perceptual-space operations) ────────────────
 
 fn tonemap_per_channel(c: vec3<f32>) -> vec3<f32> {
-    return c / (1.0 + c);
+    let hdr = clamp(c, vec3<f32>(0.0), vec3<f32>(HDR_MAX));
+    // GPU division can lower to reciprocal-multiply. Near one, its extra
+    // rounding is strongly amplified by the inverse. The complementary form
+    // preserves bright values while the ratio preserves precision near black.
+    let reciprocal = vec3<f32>(1.0) / (1.0 + hdr);
+    return select(hdr * reciprocal, vec3<f32>(1.0) - reciprocal, hdr > vec3<f32>(1.0));
 }
 
 fn inverse_tonemap_per_channel(c: vec3<f32>) -> vec3<f32> {
-    return c / max(vec3<f32>(1.0) - c, vec3<f32>(0.0001));
+    // YCoCg clipping can produce RGB values outside the tonemap's domain.
+    // Clamp before inversion so neither negative HDR nor a pole at 1 survives.
+    let tm = clamp(c, vec3<f32>(0.0), vec3<f32>(TONEMAP_MAX));
+    return min(tm / (vec3<f32>(1.0) - tm), vec3<f32>(HDR_MAX));
 }
 
-fn luminance(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+fn inside_view(uv: vec2<f32>) -> bool {
+    return all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0));
 }
 
-// ── Reverse-Z depth → linear depth ─────────────────────────────────────
-// The engine uses reverse-Z infinite projection, so Z=1 is near, Z=0 is far.
-// Linear depth = near / z_ndc for reverse-Z infinite perspective.
+fn previous_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
+    let clip = vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), depth, 1.0);
+    let world = u_params.previous_inverse_view_projection * clip;
+    return world.xyz / max(world.w, 1e-10);
+}
 
-fn depth_to_linear(z: f32, near: f32) -> f32 {
-    return near / max(z, 0.0001);
+fn surface_history_valid(raw_uv: vec2<f32>, predicted_depth: f32, dimensions: vec2<i32>) -> bool {
+    if (!inside_view(raw_uv) || predicted_depth <= 0.0) { return false; }
+    let previous_uv = raw_uv - u_params.jitter.zw * vec2<f32>(0.5, -0.5);
+    let expected = previous_position(previous_uv, predicted_depth);
+    let near_position = previous_position(previous_uv, 1.0);
+    // Both points belong to the previous camera, including orthographic views.
+    // Account for the half-float depth payload, especially near an ortho plane.
+    let depth_step = max(predicted_depth * 0.001, 0.00000006);
+    let upper_depth = min(1.0, predicted_depth + depth_step);
+    let lower_depth = max(predicted_depth * 0.5, predicted_depth - depth_step);
+    // Check both sides: rounding to exactly 1 must not erase the error bound
+    // for a surface close to an orthographic camera's near plane.
+    let quantization = max(
+        distance(expected, previous_position(previous_uv, upper_depth)),
+        distance(expected, previous_position(previous_uv, lower_depth)));
+    let tolerance = max(0.001, max(
+        DEPTH_REJECTION_TOLERANCE * distance(expected, near_position), 2.0 * quantization));
+    let base = vec2<i32>(floor(raw_uv * vec2<f32>(dimensions) - 0.5));
+    // Test the footprint without filtering depth across unrelated surfaces.
+    for (var y = 0; y <= 1; y++) {
+        for (var x = 0; x <= 1; x++) {
+            let coord = clamp(base + vec2<i32>(x, y), vec2<i32>(0), dimensions - 1);
+            let depth = textureLoad(t_history_depth, coord, 0);
+            if (depth > 0.0 && distance(expected, previous_position(previous_uv, depth)) <= tolerance) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // ── Variance Clipping (soft AABB in YCoCg space) ────────────────────────
@@ -81,11 +125,11 @@ fn clip_towards_aabb_center(
     aabb_extent: vec3<f32>,
 ) -> vec3<f32> {
     let d = history_ycocg - aabb_center;
-    let abs_d = abs(d);
-    let safe_extent = max(aabb_extent, vec3<f32>(0.0001));
-    let ratio = safe_extent / abs_d;
-    let t = saturate(min(ratio.x, min(ratio.y, ratio.z)));
-    return aabb_center + d * t;
+    let safe_extent = max(aabb_extent, vec3<f32>(0.000001));
+    let normalized_distance = abs(d) / safe_extent;
+    let max_distance = max(normalized_distance.x, max(normalized_distance.y, normalized_distance.z));
+    // Both divisors stay positive, even for a constant neighbourhood/history.
+    return aabb_center + d / max(1.0, max_distance);
 }
 
 // ── Catmull-Rom 5-Tap bicubic-approximation ─────────────────────────────
@@ -121,15 +165,20 @@ fn sample_catmull_rom_5tap(tex: texture_2d<f32>, samp: sampler, uv: vec2<f32>, t
     let weight4 = w12.x * w3.y;
     let weight_sum = weight0 + weight1 + weight2 + weight3 + weight4;
 
-    var c0 = tonemap_per_channel(textureSampleLevel(tex, samp, vec2<f32>(tc12.x, tc12.y), 0.0).rgb);
-    var c1 = tonemap_per_channel(textureSampleLevel(tex, samp, vec2<f32>(tc0.x,  tc12.y), 0.0).rgb);
-    var c2 = tonemap_per_channel(textureSampleLevel(tex, samp, vec2<f32>(tc3.x,  tc12.y), 0.0).rgb);
-    var c3 = tonemap_per_channel(textureSampleLevel(tex, samp, vec2<f32>(tc12.x, tc0.y),  0.0).rgb);
-    var c4 = tonemap_per_channel(textureSampleLevel(tex, samp, vec2<f32>(tc12.x, tc3.y),  0.0).rgb);
+    let c0 = textureSampleLevel(tex, samp, vec2<f32>(tc12.x, tc12.y), 0.0).rgb;
+    let c1 = textureSampleLevel(tex, samp, vec2<f32>(tc0.x,  tc12.y), 0.0).rgb;
+    let c2 = textureSampleLevel(tex, samp, vec2<f32>(tc3.x,  tc12.y), 0.0).rgb;
+    let c3 = textureSampleLevel(tex, samp, vec2<f32>(tc12.x, tc0.y),  0.0).rgb;
+    let c4 = textureSampleLevel(tex, samp, vec2<f32>(tc12.x, tc3.y),  0.0).rgb;
 
-    var color_tm = c0 * weight0 + c1 * weight1 + c2 * weight2 + c3 * weight3 + c4 * weight4;
-
-    return max(color_tm / weight_sum, vec3<f32>(0.0));
+    // Filter in HDR space: compressing each bilinear tap first mixes two
+    // different filtering domains and makes subpixel highlights change energy.
+    let color_hdr = (c0 * weight0 + c1 * weight1 + c2 * weight2 + c3 * weight3 + c4 * weight4) / weight_sum;
+    let sample_min = min(c0, min(c1, min(c2, min(c3, c4))));
+    let sample_max = max(c0, max(c1, max(c2, max(c3, c4))));
+    // Catmull-Rom has negative lobes. Constrain ringing before the nonlinear
+    // transform, where a small overshoot could otherwise approach its pole.
+    return tonemap_per_channel(clamp(color_hdr, sample_min, sample_max));
 }
 
 // ── Fragment Shader ─────────────────────────────────────────────────────
@@ -146,47 +195,64 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     //    object silhouettes.
     // ════════════════════════════════════════════════════════════════════
 
-    var closest_depth = 0.0;  // reverse-Z: larger = closer
-    var closest_offset = vec2<i32>(0, 0);
-
+    let dimensions = vec2<i32>(textureDimensions(t_scene_depth));
     let center_coord = vec2<i32>(in.position.xy);
     let center_depth = textureLoad(t_scene_depth, center_coord, 0);
+    var closest_depth = center_depth; // ties preserve the center surface
+    var closest_coord = center_coord;
 
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let coord = center_coord + vec2<i32>(x, y);
+            let coord = clamp(center_coord + vec2<i32>(x, y), vec2<i32>(0), dimensions - 1);
             let d = textureLoad(t_scene_depth, coord, 0);
             if (d > closest_depth) {
                 closest_depth = d;
-                closest_offset = vec2<i32>(x, y);
+                closest_coord = coord;
             }
         }
     }
 
-    let dilated_uv = uv + vec2<f32>(closest_offset) * texel_size;
-    let velocity = textureSampleLevel(t_velocity, s_nearest, dilated_uv, 0.0).rg;
+    let motion = textureLoad(t_velocity, closest_coord, 0);
+    var velocity = motion.xy;
 
     // ════════════════════════════════════════════════════════════════════
     // 2. Reprojection + Depth Rejection
     // ════════════════════════════════════════════════════════════════════
 
-    let history_uv = uv - velocity;
-    let current_hdr = textureSampleLevel(t_current_color, s_nearest, uv, 0.0).rgb;
+    var history_uv = uv - velocity;
+    let current_hdr = clamp(textureLoad(t_current_color, center_coord, 0).rgb, vec3<f32>(0.0), vec3<f32>(HDR_MAX));
 
     if (u_params.camera_cut > 0.5) {
         return vec4<f32>(current_hdr, 1.0);
     }
 
-    // Reject out-of-screen history immediately
-    if (history_uv.x < 0.0 || history_uv.x > 1.0 || history_uv.y < 0.0 || history_uv.y > 1.0) {
-        return vec4<f32>(current_hdr, 1.0);
+    if (center_depth == 0.0) {
+        history_uv = uv;
+        if (u_params.reproject_sky > 0.5) {
+            let previous = u_params.sky_reprojection * vec4<f32>(
+                uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 1.0, 1.0);
+            if (previous.w <= 0.000001) { return vec4<f32>(current_hdr, 1.0); }
+            history_uv = previous.xy / previous.w * vec2<f32>(0.5, -0.5) + 0.5;
+        }
+        velocity = uv - history_uv;
+        let depth_uv = history_uv + u_params.jitter.zw * vec2<f32>(0.5, -0.5);
+        if (!inside_view(depth_uv)) { return vec4<f32>(current_hdr, 1.0); }
+        let previous_coord = clamp(vec2<i32>(depth_uv * tex_dim), vec2<i32>(0), dimensions - 1);
+        if (textureLoad(t_history_depth, previous_coord, 0) > 0.0) {
+            return vec4<f32>(current_hdr, 1.0);
+        }
+    } else {
+        if (motion.w < 0.5) { return vec4<f32>(current_hdr, 1.0); }
+        // Depth history stores the raw jittered raster; resolved color history
+        // uses the fixed output grid. Validate the same candidate as the motion.
+        let candidate_uv = (vec2<f32>(closest_coord) + 0.5) * texel_size;
+        let depth_uv = candidate_uv - velocity
+            + (u_params.jitter.zw - u_params.jitter.xy) * vec2<f32>(0.5, -0.5);
+        if (!surface_history_valid(depth_uv, motion.z, dimensions)) {
+            return vec4<f32>(current_hdr, 1.0);
+        }
     }
-
-
-
-    // // ════════════════════════════════════════════════════════════════════
-    // // 3. Sample current frame colour (center pixel)
-    // // ════════════════════════════════════════════════════════════════════
+    if (!inside_view(history_uv)) { return vec4<f32>(current_hdr, 1.0); }
 
     let current_color = tonemap_per_channel(current_hdr);
 
@@ -194,17 +260,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // 4. Catmull-Rom 5-Tap history sampling (high-quality bicubic)
     // ════════════════════════════════════════════════════════════════════
 
-    // let history_color_hdr = sample_catmull_rom_5tap(t_history_color, s_linear, history_uv, tex_dim);
     let history_color = sample_catmull_rom_5tap(t_history_color, s_linear, history_uv, tex_dim);
 
     // ════════════════════════════════════════════════════════════════════
     // 5. Reversible Tonemap → YCoCg → Variance Clipping
     // ════════════════════════════════════════════════════════════════════
 
-    // // 3×3 neighbourhood statistics (mean + variance)
+    // Accumulate offsets from the center rather than near-one tonemapped HDR
+    // values. This keeps a constant bright neighbourhood exactly constant;
+    // small summation errors would otherwise be amplified by inverse tonemap.
     let cc = rgb_to_ycocg(current_color);
-    var moment1 = cc;
-    var moment2 = cc * cc;
+    var moment1 = vec3<f32>(0.0);
+    var moment2 = vec3<f32>(0.0);
 
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -212,13 +279,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let offset = vec2<f32>(f32(x), f32(y)) * texel_size;
             let s_hdr = textureSampleLevel(t_current_color, s_nearest, uv + offset, 0.0).rgb;
             let s = rgb_to_ycocg(tonemap_per_channel(s_hdr));
-            moment1 += s;
-            moment2 += s * s;
+            let delta = s - cc;
+            moment1 += delta;
+            moment2 += delta * delta;
         }
     }
 
-    let mean = moment1 / 9.0;
-    let variance = sqrt(max(moment2 / 9.0 - mean * mean, vec3<f32>(0.0)));
+    let mean_delta = moment1 / 9.0;
+    let mean = cc + mean_delta;
+    let variance = sqrt(max(moment2 / 9.0 - mean_delta * mean_delta, vec3<f32>(0.0)));
     let aabb_extent = variance * VARIANCE_CLIP_GAMMA;
 
     // Clip history towards AABB center (soft clip, not hard clamp)
@@ -227,16 +296,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let clipped_history = ycocg_to_rgb(clipped_ycocg);
 
     // ════════════════════════════════════════════════════════════════════
-    // 6. Luminance-weighted temporal blend
+    // 6. Temporal blend
     // ════════════════════════════════════════════════════════════════════
 
-    // Dynamic feedback: reduce history weight with motion speed
+    // Valid reprojected history still contains useful subpixel samples during
+    // motion. Reduce its contribution gently; dropping to 0.1 discarded almost
+    // all accumulated antialiasing on moving edges. Respect lower user weights.
     let speed = length(velocity * tex_dim);
-    var base_weight = u_params.feedback_weight;
+    let feedback_weight = saturate(u_params.feedback_weight);
+    let base_weight = mix(feedback_weight, min(feedback_weight, 0.8), saturate(speed * 0.1));
 
-    base_weight = mix(base_weight, 0.1, saturate(speed * 0.1));
-
-    let resolved_tm = mix(current_color, clipped_history, base_weight);
+    let resolved_tm = current_color + (clipped_history - current_color) * base_weight;
 
     // ════════════════════════════════════════════════════════════════════
     // 7. Inverse Tonemap → HDR output

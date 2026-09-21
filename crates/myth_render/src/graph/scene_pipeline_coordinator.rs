@@ -315,6 +315,7 @@ pub(crate) fn finalize_live_draw_plans(
                 );
             }
             DrawPlanKey::Prepass {
+                unjittered,
                 needs_normal,
                 needs_feature_id,
                 needs_velocity,
@@ -322,7 +323,7 @@ pub(crate) fn finalize_live_draw_plans(
                 store,
                 plan_index,
                 meta.id,
-                (needs_normal, needs_feature_id, needs_velocity),
+                (unjittered, needs_normal, needs_feature_id, needs_velocity),
                 draw_plans,
                 geometry_frames,
             ),
@@ -780,6 +781,9 @@ fn coordinate_prepass_requests(
             resolved.item.item_shader_defines(),
         );
         options.add_define("IS_PREPASS", "1");
+        if key.unjittered {
+            options.add_define("UNJITTERED_DEPTH", "1");
+        }
         if key.needs_normal {
             options.add_define("OUTPUT_NORMAL", "1");
         }
@@ -1050,7 +1054,7 @@ fn finalize_prepass_plan(
     store: &ScenePipelinePrepareStore,
     plan_index: usize,
     plan: DrawPlanId,
-    output_mask: (bool, bool, bool),
+    output_mask: (bool, bool, bool, bool),
     draw_plans: &mut DrawPlanStore,
     geometry_frames: GeometryFrameResolver<'_>,
 ) {
@@ -1062,6 +1066,7 @@ fn finalize_prepass_plan(
         let (pipeline_key, _, _) = store.prepass_request(recipe.pipeline);
         assert_eq!(
             (
+                pipeline_key.unjittered,
                 pipeline_key.needs_normal,
                 pipeline_key.needs_feature_id,
                 pipeline_key.needs_velocity,

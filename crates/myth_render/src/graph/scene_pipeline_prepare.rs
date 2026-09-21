@@ -118,6 +118,7 @@ pub(crate) struct PrepassPipelineL1Key {
     pub(crate) topology: wgpu::PrimitiveTopology,
     pub(crate) cull_mode: Option<wgpu::Face>,
     pub(crate) front_face: wgpu::FrontFace,
+    pub(crate) unjittered: bool,
     pub(crate) needs_normal: bool,
     pub(crate) needs_feature_id: bool,
     pub(crate) needs_velocity: bool,
@@ -1234,6 +1235,7 @@ mod tests {
     fn prepass_key(discriminator: u64) -> PrepassPipelineL1Key {
         let asset_version = u32::try_from(discriminator).expect("test discriminator exceeds u32");
         PrepassPipelineL1Key {
+            unjittered: false,
             geometry_handle: GeometryHandle::from(KeyData::from_ffi(discriminator * 2 + 1)),
             geometry_asset_version: asset_version,
             geometry_asset_identity: discriminator * 11 + 1,
@@ -1305,6 +1307,7 @@ mod tests {
             plans.reserve_plan(DrawPlanKey::Opaque),
             plans.reserve_plan(DrawPlanKey::Transparent),
             plans.reserve_plan(DrawPlanKey::Prepass {
+                unjittered: false,
                 needs_normal: true,
                 needs_feature_id: true,
                 needs_velocity: true,

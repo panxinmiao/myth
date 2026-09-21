@@ -26,12 +26,47 @@ use myth_scene::camera::RenderCamera;
 
 #[derive(Clone, Copy)]
 pub struct TaaSnapshot {
-    params: [f32; 4],
+    params: [f32; 40],
     history: HistoryPlan<2>,
     extent: wgpu::Extent3d,
 }
 
 impl TaaSnapshot {
+    /// Capture the same committed camera history used to generate motion.
+    /// Matrices are kept local to TAA; color history remains linear HDR for SSGI.
+    pub(crate) fn with_camera_history(
+        mut self,
+        camera: &RenderCamera,
+        previous_view_projection: glam::Mat4,
+        previous_jitter: glam::Vec2,
+        reproject_sky: bool,
+    ) -> Self {
+        self.params[3] = f32::from(reproject_sky);
+        self.params[4..8].copy_from_slice(&[
+            camera.jitter.x,
+            camera.jitter.y,
+            previous_jitter.x,
+            previous_jitter.y,
+        ]);
+        self.params[8..24].copy_from_slice(&previous_view_projection.inverse().to_cols_array());
+        let inverse = (camera.unjittered_projection * camera.view_matrix).inverse();
+        // Turn homogeneous world positions into directions before projecting
+        // them into the previous camera: camera translation must not move sky.
+        let position = glam::Vec3::from(camera.position);
+        let direction = |column: glam::Vec4| (column.truncate() - position * column.w).extend(0.0);
+        let rays = glam::Mat4::from_cols(
+            direction(inverse.x_axis),
+            direction(inverse.y_axis),
+            direction(inverse.z_axis),
+            direction(inverse.w_axis),
+        );
+        // Orthographic projection preserves direction.w = 0. The resolve
+        // deliberately keeps current world-sky color in that case; screen-space
+        // planar and solid backgrounds can still accumulate without this path.
+        self.params[24..40].copy_from_slice(&(previous_view_projection * rays).to_cols_array());
+        self
+    }
+
     /// Previous-frame color history for temporal consumers that execute before
     /// TAA in the current frame (currently SSGI).
     #[must_use]
@@ -142,11 +177,24 @@ impl TaaFeature {
         );
         let reject_history = camera_cut || !history.valid;
 
+        let mut params = [0.0; 40];
+        params[..4].copy_from_slice(&[
+            feedback_weight,
+            camera.near,
+            f32::from(reject_history),
+            0.0,
+        ]);
         TaaSnapshot {
-            params: [feedback_weight, camera.near, f32::from(reject_history), 0.0],
+            params,
             history,
             extent,
         }
+        .with_camera_history(
+            camera,
+            camera.unjittered_projection * camera.view_matrix,
+            camera.jitter,
+            false,
+        )
     }
 
     /// Retire history for scene/camera domains that have not planned a TAA
@@ -218,7 +266,7 @@ impl TaaFeature {
             let params_buffer = builder.create_buffer(
                 "TAA_Params",
                 BufferDesc::new(
-                    16,
+                    160,
                     wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 ),
             );
@@ -344,7 +392,7 @@ fn create_layout(device: &wgpu::Device) -> Tracked<wgpu::BindGroupLayout> {
 
 struct TaaPassNode<'a> {
     resources: &'a mut TaaPipelineResources,
-    params: [f32; 4],
+    params: [f32; 40],
     current_color: TextureNodeId,
     history_color: TextureNodeId,
     velocity: TextureNodeId,
@@ -537,5 +585,132 @@ mod tests {
         );
         assert!(!expired.history.valid);
         assert_ne!(expired.history.commit.set_id, cut.history.commit.set_id);
+    }
+
+    fn camera_history_snapshot(
+        camera: &RenderCamera,
+        previous_view_projection: glam::Mat4,
+    ) -> TaaSnapshot {
+        extract(
+            &mut TaaFeature::new(),
+            &mut HistoryRegistry::new(),
+            1,
+            camera,
+            1,
+            1,
+        )
+        .with_camera_history(
+            camera,
+            previous_view_projection,
+            glam::Vec2::new(-0.02, 0.03),
+            true,
+        )
+    }
+
+    fn matrix_from_params(params: &[f32]) -> glam::Mat4 {
+        glam::Mat4::from_cols_array(params.try_into().expect("one 4x4 matrix"))
+    }
+
+    #[test]
+    fn taa_camera_history_params_preserve_layout_and_previous_projection() {
+        use glam::{Mat4, Quat, Vec2, Vec3};
+
+        let mut camera = render_camera(41);
+        camera.jitter = Vec2::new(0.01, -0.04);
+        let previous_view =
+            Mat4::from_rotation_translation(Quat::from_rotation_y(0.25), Vec3::new(3.0, 2.0, 4.0))
+                .inverse();
+        for projection in [
+            Mat4::perspective_infinite_reverse_rh(0.9, 1.5, 0.2),
+            Mat4::orthographic_rh(-4.0, 4.0, -3.0, 3.0, 100.0, 0.2),
+        ] {
+            let previous_vp = projection * previous_view;
+            let snapshot = camera_history_snapshot(&camera, previous_vp);
+            assert_eq!(std::mem::size_of_val(&snapshot.params), 160);
+            assert_eq!(&snapshot.params[4..8], &[0.01, -0.04, -0.02, 0.03]);
+            assert_eq!(snapshot.params[3], 1.0);
+            let inverse = matrix_from_params(&snapshot.params[8..24]);
+            // Recover a previous-frame surface point after camera translation,
+            // for both infinite perspective and finite orthographic reverse Z.
+            let world = previous_view.inverse() * Vec3::new(0.7, -0.4, -7.0).extend(1.0);
+            let clip = previous_vp * world;
+            let reconstructed = inverse * (clip / clip.w);
+            assert!((reconstructed / reconstructed.w).abs_diff_eq(world, 2e-4));
+        }
+    }
+
+    #[test]
+    fn taa_sky_history_ignores_current_and_previous_camera_translation() {
+        use glam::{Mat4, Quat, Vec3};
+
+        let mut camera = render_camera(42);
+        let current_rotation = Quat::from_rotation_y(0.2);
+        let previous_rotation = Quat::from_rotation_y(-0.1);
+        camera.view_matrix = Mat4::from_quat(current_rotation).inverse();
+        camera.position = Vec3::ZERO.into();
+        let previous_vp =
+            camera.unjittered_projection * Mat4::from_quat(previous_rotation).inverse();
+        let reference = camera_history_snapshot(&camera, previous_vp);
+
+        let current_position = Vec3::new(12.0, -4.0, 7.0);
+        camera.view_matrix =
+            Mat4::from_rotation_translation(current_rotation, current_position).inverse();
+        camera.position = current_position.into();
+        let previous_view =
+            Mat4::from_rotation_translation(previous_rotation, Vec3::new(-3.0, 6.0, 11.0))
+                .inverse();
+        let translated =
+            camera_history_snapshot(&camera, camera.unjittered_projection * previous_view);
+        let reference_sky = matrix_from_params(&reference.params[24..40]);
+        let translated_sky = matrix_from_params(&translated.params[24..40]);
+        for ndc in [glam::Vec2::ZERO, glam::Vec2::new(0.4, -0.3)] {
+            let clip = ndc.extend(1.0).extend(1.0);
+            let reference = reference_sky * clip;
+            let translated = translated_sky * clip;
+            assert!((reference / reference.w).abs_diff_eq(translated / translated.w, 2e-4));
+        }
+    }
+
+    #[test]
+    fn taa_sky_history_tracks_rotation_and_projection_changes() {
+        use glam::{Mat4, Quat, Vec3};
+
+        let mut camera = render_camera(43);
+        let current_rotation = Quat::from_rotation_y(0.25);
+        let previous_rotation = Quat::from_rotation_x(-0.1);
+        camera.view_matrix = Mat4::from_quat(current_rotation).inverse();
+        camera.position = Vec3::ZERO.into();
+        let previous_projection = Mat4::perspective_infinite_reverse_rh(1.1, 1.7, 0.3);
+        let previous_vp = previous_projection * Mat4::from_quat(previous_rotation).inverse();
+        let snapshot = camera_history_snapshot(&camera, previous_vp);
+        let sky = matrix_from_params(&snapshot.params[24..40]);
+        let current_clip = glam::vec4(0.35, -0.2, 1.0, 1.0);
+        let current_ray = camera.unjittered_projection.inverse() * current_clip;
+        let world_ray = current_rotation * current_ray.truncate();
+        let previous_ray = previous_rotation.inverse() * world_ray;
+        let expected = previous_projection * previous_ray.extend(0.0);
+        let actual = sky * current_clip;
+        assert!((actual / actual.w).abs_diff_eq(expected / expected.w, 2e-5));
+        assert!(
+            !(actual / actual.w)
+                .truncate()
+                .abs_diff_eq(current_clip.truncate(), 1e-3)
+        );
+    }
+
+    #[test]
+    fn taa_orthographic_world_sky_has_no_perspective_history_coordinate() {
+        let mut camera = Camera::new_orthographic(4.0, 1.5, 0.1, 100.0).extract_render_camera();
+        camera.camera_cut = 0;
+        let previous_vp = camera.unjittered_projection * camera.view_matrix;
+        let snapshot = camera_history_snapshot(&camera, previous_vp);
+        let sky = matrix_from_params(&snapshot.params[24..40]);
+        let previous_clip = sky * glam::vec4(0.25, -0.3, 1.0, 1.0);
+        // The resolve's previous.w guard intentionally falls back to current
+        // world-sky color. Planar/solid backgrounds bypass sky reprojection.
+        assert_eq!(previous_clip.w, 0.0);
+        let screen_background =
+            snapshot.with_camera_history(&camera, previous_vp, glam::Vec2::ZERO, false);
+        assert_eq!(screen_background.params[3], 0.0);
     }
 }

@@ -233,6 +233,17 @@ fn camera_with_debug_view_override(
 #[inline]
 fn camera_for_render_path(mut camera: RenderCamera, render_path: RenderPath) -> RenderCamera {
     if render_path.supports_post_processing() {
+        if camera.aa_mode.is_taa() {
+            // Both opaque TAA rasterization and the later unjittered depth
+            // share CPU/GPU visibility. Expand the clean clip rectangle by
+            // this frame's jitter so neither grid loses edge-only geometry.
+            let extent = glam::Vec2::ONE + camera.jitter.abs();
+            let clip_scale =
+                glam::Mat4::from_scale(glam::Vec3::new(extent.x.recip(), extent.y.recip(), 1.0));
+            camera.frustum = Frustum::from_matrix(
+                clip_scale * camera.unjittered_projection * camera.view_matrix,
+            );
+        }
         return camera;
     }
 
@@ -344,6 +355,7 @@ struct RendererState {
 
     // Scene rendering passes
     pub(crate) prepass: PrepassFeature,
+    pub(crate) post_taa_depth_prepass: PrepassFeature,
     pub(crate) opaque_pass: OpaqueFeature,
     pub(crate) skybox_pass: SkyboxFeature,
     pub(crate) transparent_pass: TransparentFeature,
@@ -651,6 +663,7 @@ impl Renderer {
             ssr_pass: SsrFeature::new(),
 
             prepass: PrepassFeature::new(),
+            post_taa_depth_prepass: PrepassFeature::new(),
             opaque_pass: OpaqueFeature::new(),
             skybox_pass: SkyboxFeature::new(),
             transparent_pass: TransparentFeature::new(),
@@ -1172,6 +1185,7 @@ impl Renderer {
             ssr_pass: &mut state.ssr_pass,
 
             prepass: &mut state.prepass,
+            post_taa_depth_prepass: &mut state.post_taa_depth_prepass,
             opaque_pass: &mut state.opaque_pass,
             skybox_pass: &mut state.skybox_pass,
             transparent_pass: &mut state.transparent_pass,
@@ -2956,6 +2970,63 @@ mod tests {
         camera.step_frame();
         camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 5.0)));
         camera.extract_render_camera()
+    }
+
+    #[test]
+    fn taa_culling_frustum_keeps_both_raster_grids_at_viewport_edges() {
+        let base = make_taa_camera();
+        let projections = [
+            base.unjittered_projection,
+            glam::Mat4::orthographic_rh(-1.0, 1.0, -1.0, 1.0, 100.0, 0.1),
+        ];
+        for projection in projections {
+            for jitter in [Vec2::new(0.007, -0.006), Vec2::new(-0.007, 0.006)] {
+                let mut camera = base;
+                camera.unjittered_projection = projection;
+                camera.jitter = jitter;
+                camera.projection_matrix =
+                    glam::Mat4::from_translation(jitter.extend(0.0)) * projection;
+                camera.view_projection_matrix = camera.projection_matrix * camera.view_matrix;
+                camera.frustum = Frustum::from_matrix(camera.view_projection_matrix);
+                let clean_vp = projection * camera.view_matrix;
+                let clean_frustum = Frustum::from_matrix(clean_vp);
+                let clean_inverse = clean_vp.inverse();
+                let effective = camera_for_render_path(camera, RenderPath::HighFidelity);
+
+                assert_eq!(effective.projection_matrix, camera.projection_matrix);
+                assert_eq!(
+                    effective.view_projection_matrix,
+                    camera.view_projection_matrix
+                );
+                assert_eq!(effective.jitter, camera.jitter);
+                assert_eq!(effective.camera_cut, camera.camera_cut);
+                for axis in 0..2 {
+                    let offset = jitter[axis];
+                    let mut clip = Vec3::new(0.0, 0.0, 0.5);
+                    clip[axis] = offset.signum() * (1.0 - offset.abs() * 0.5);
+                    let clean_edge = clean_inverse.project_point3(clip);
+                    assert!(clean_frustum.intersects_sphere(clean_edge, 0.0));
+                    assert!(
+                        !camera.frustum.intersects_sphere(clean_edge, 0.0),
+                        "fixture must expose geometry culled by the jittered-only frustum"
+                    );
+                    assert!(effective.frustum.intersects_sphere(clean_edge, 0.0));
+
+                    clip[axis] = -offset.signum() * (1.0 + offset.abs() * 0.5);
+                    let jittered_edge = clean_inverse.project_point3(clip);
+                    assert!(!clean_frustum.intersects_sphere(jittered_edge, 0.0));
+                    assert!(camera.frustum.intersects_sphere(jittered_edge, 0.0));
+                    assert!(effective.frustum.intersects_sphere(jittered_edge, 0.0));
+
+                    clip[axis] = 1.1;
+                    assert!(
+                        !effective
+                            .frustum
+                            .intersects_sphere(clean_inverse.project_point3(clip), 0.0,)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

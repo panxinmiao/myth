@@ -194,24 +194,7 @@ fn fs_main(
         }
     $$ endif
 
-    var diffuse_color = u_material.color;
-
-    $$ if HAS_COLOR
-        diffuse_color *= varyings.color;
-    $$ endif
-
-    $$ if HAS_MAP
-        let tex_color = textureSample(t_map, s_map, varyings.map_uv);
-        diffuse_color *= tex_color;
-    $$ endif
-
-    // Apply opacity
-    var opacity = diffuse_color.a * u_material.opacity;
-
-    // Alpha test
-    $$ if ALPHA_MODE == "MASK" or ALPHA_MODE == "BLEND_MASK"
-    apply_alpha_test(&opacity, u_material.alpha_test);
-    $$ endif
+    {$ include 'mixins/material_color' $}
 
     let view = normalize(u_render_state.camera_position - varyings.world_position);
 

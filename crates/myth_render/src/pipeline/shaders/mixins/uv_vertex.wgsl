@@ -14,9 +14,7 @@
 // Required global resources:
 //   - u_material.*_transform: mat3x3<f32> (UV transform matrices)
 
-$$ if HAS_MAP is defined
-    out.map_uv = (u_material.map_transform * vec3<f32>(in.uv{{MAP_UV or ''}}, 1.0)).xy;
-$$ endif
+{$ include 'mixins/map_uv_vertex' $}
 
 $$ if HAS_NORMAL_MAP is defined
     out.normal_map_uv = (u_material.normal_map_transform * vec3<f32>(in.uv{{NORMAL_MAP_UV or ''}}, 1.0)).xy;

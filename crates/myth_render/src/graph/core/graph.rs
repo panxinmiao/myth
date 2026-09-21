@@ -7335,6 +7335,7 @@ mod tests {
         let dead = graph.reserve_scene_submission(SceneSubmissionKey::Transparent);
         let shared = graph.reserve_scene_submission(SceneSubmissionKey::Opaque);
         let second = graph.reserve_scene_submission(SceneSubmissionKey::Prepass {
+            unjittered: false,
             needs_normal: true,
             needs_feature_id: false,
             needs_velocity: true,

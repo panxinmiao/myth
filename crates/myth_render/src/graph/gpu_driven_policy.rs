@@ -112,7 +112,8 @@ pub(crate) struct GpuDrivenExactWorkload {
     pub(crate) dirty_candidate_count: u32,
     pub(crate) indexed_primitive_count: u64,
     /// Main/Prepass semantic consumers sharing one visibility result: one for
-    /// BasicForward, two for HighFidelity.
+    /// BasicForward, two for HighFidelity, three for HighFidelity with TAA's
+    /// additional unjittered depth raster.
     pub(crate) main_submission_count: u32,
     pub(crate) shadow_2d_view_count: u32,
     pub(crate) shadow_cube_view_count: u32,

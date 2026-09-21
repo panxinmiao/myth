@@ -182,6 +182,7 @@ pub(crate) enum DrawPlanKey {
     Opaque,
     Transparent,
     Prepass {
+        unjittered: bool,
         needs_normal: bool,
         needs_feature_id: bool,
         needs_velocity: bool,
@@ -1291,52 +1292,23 @@ fn draw_texture_dependency_key(key: DrawPlanKey) -> DrawPlanKey {
 
 /// Every draw-plan key whose material texture dependencies are owned by the
 /// canonical opaque dependency set. Keeping this finite alias list beside the
-/// normalization function turns registration validation into at most nine
+/// normalization function turns registration validation into at most seventeen
 /// direct retained-map probes instead of scanning every shadow plan already
 /// reserved in the attempt.
-const OPAQUE_TEXTURE_DEPENDENCY_ALIASES: [DrawPlanKey; 9] = [
-    DrawPlanKey::Opaque,
-    DrawPlanKey::Prepass {
-        needs_normal: false,
-        needs_feature_id: false,
-        needs_velocity: false,
-    },
-    DrawPlanKey::Prepass {
-        needs_normal: false,
-        needs_feature_id: false,
-        needs_velocity: true,
-    },
-    DrawPlanKey::Prepass {
-        needs_normal: false,
-        needs_feature_id: true,
-        needs_velocity: false,
-    },
-    DrawPlanKey::Prepass {
-        needs_normal: false,
-        needs_feature_id: true,
-        needs_velocity: true,
-    },
-    DrawPlanKey::Prepass {
-        needs_normal: true,
-        needs_feature_id: false,
-        needs_velocity: false,
-    },
-    DrawPlanKey::Prepass {
-        needs_normal: true,
-        needs_feature_id: false,
-        needs_velocity: true,
-    },
-    DrawPlanKey::Prepass {
-        needs_normal: true,
-        needs_feature_id: true,
-        needs_velocity: false,
-    },
-    DrawPlanKey::Prepass {
-        needs_normal: true,
-        needs_feature_id: true,
-        needs_velocity: true,
-    },
-];
+const OPAQUE_TEXTURE_DEPENDENCY_ALIASES: [DrawPlanKey; 17] = {
+    let mut aliases = [DrawPlanKey::Opaque; 17];
+    let mut variant = 0;
+    while variant < 16 {
+        aliases[variant + 1] = DrawPlanKey::Prepass {
+            unjittered: variant & 8 != 0,
+            needs_normal: variant & 4 != 0,
+            needs_feature_id: variant & 2 != 0,
+            needs_velocity: variant & 1 != 0,
+        };
+        variant += 1;
+    }
+    aliases
+};
 
 /// Narrow immutable execute-time view over one graph attempt's draw plans.
 #[derive(Clone, Copy)]
@@ -2685,6 +2657,50 @@ mod draw_plan_tests {
     use crate::test_support::SharedTestContext as WgpuContext;
     use slotmap::Key;
 
+    #[test]
+    fn unjittered_prepass_keeps_a_distinct_plan_and_opaque_dependencies() {
+        let mut plans = DrawPlanStore::new();
+        let jittered = plans.reserve_plan(DrawPlanKey::Prepass {
+            unjittered: false,
+            needs_normal: false,
+            needs_feature_id: false,
+            needs_velocity: false,
+        });
+        let unjittered = plans.reserve_plan(DrawPlanKey::Prepass {
+            unjittered: true,
+            needs_normal: false,
+            needs_feature_id: false,
+            needs_velocity: false,
+        });
+        assert_ne!(jittered, unjittered);
+        assert_eq!(
+            plans.mark_topology_demanded(unjittered),
+            DrawPlanKey::Opaque
+        );
+        assert!(
+            OPAQUE_TEXTURE_DEPENDENCY_ALIASES.contains(&DrawPlanKey::Prepass {
+                unjittered: true,
+                needs_normal: false,
+                needs_feature_id: false,
+                needs_velocity: false,
+            })
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "texture dependencies must be registered before reservation")]
+    fn unjittered_prepass_demand_prevents_late_opaque_texture_registration() {
+        let mut plans = DrawPlanStore::new();
+        let plan = plans.reserve_plan(DrawPlanKey::Prepass {
+            unjittered: true,
+            needs_normal: false,
+            needs_feature_id: false,
+            needs_velocity: false,
+        });
+        plans.mark_topology_demanded(plan);
+        plans.assert_texture_dependencies_registerable(DrawPlanKey::Opaque);
+    }
+
     fn test_command(sort_key: u64) -> DrawCommand {
         DrawCommand {
             frame_source: FrameSourceId::from_index(0),
@@ -3227,6 +3243,7 @@ mod draw_plan_tests {
         let mut plans = DrawPlanStore::new();
         let dead_transparent = plans.reserve_plan(DrawPlanKey::Transparent);
         let prepass = plans.reserve_plan(DrawPlanKey::Prepass {
+            unjittered: false,
             needs_normal: true,
             needs_feature_id: false,
             needs_velocity: true,

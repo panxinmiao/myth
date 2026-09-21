@@ -32,8 +32,8 @@ pub(crate) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8
 /// Feature ID texture format — Rg8Uint.
 pub(crate) const FEATURE_ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Uint;
 
-/// Velocity buffer format — Rg16Float (2-component half-precision motion vectors).
-pub(crate) const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+/// XY: unjittered UV motion; Z: predicted previous device depth; W: validity.
+pub(crate) const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Lightweight graph-build snapshot for one Prepass variant.
 ///
@@ -42,6 +42,7 @@ pub(crate) const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg1
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrepassSnapshot {
     global_state_key: GlobalStateKey,
+    unjittered: bool,
     needs_normal: bool,
     needs_feature_id: bool,
     needs_velocity: bool,
@@ -58,7 +59,7 @@ pub struct PrepassOutputs {
     /// Feature-ID colour attachment (if SSS/SSR require it).
     pub feature_id: Option<TextureNodeId>,
     /// Screen-space velocity buffer for TAA reprojection (`None` when
-    /// TAA is not active).  Format: `Rg16Float`.
+    /// TAA is not active). Format: `Rgba16Float`; ZW carry previous depth/validity.
     pub velocity_buffer: Option<TextureNodeId>,
 }
 
@@ -109,9 +110,26 @@ impl PrepassFeature {
     ) -> PrepassSnapshot {
         PrepassSnapshot {
             global_state_key,
+            unjittered: false,
             needs_normal,
             needs_feature_id,
             needs_velocity,
+        }
+    }
+
+    /// Depth coverage for layers drawn after temporal resolve. These layers
+    /// use the unjittered camera and cannot depth-test against jittered edges.
+    #[must_use]
+    pub const fn extract_unjittered_depth(
+        &self,
+        global_state_key: GlobalStateKey,
+    ) -> PrepassSnapshot {
+        PrepassSnapshot {
+            global_state_key,
+            unjittered: true,
+            needs_normal: false,
+            needs_feature_id: false,
+            needs_velocity: false,
         }
     }
 
@@ -214,6 +232,7 @@ impl PrepassFeature {
                 topology: geometry.topology,
                 cull_mode,
                 front_face,
+                unjittered: snapshot.unjittered,
                 needs_normal: snapshot.needs_normal,
                 needs_feature_id: snapshot.needs_feature_id,
                 needs_velocity: snapshot.needs_velocity,
@@ -260,7 +279,12 @@ impl PrepassFeature {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
         );
-        let scene_depth = ctx.graph.register_texture("Scene_Depth", depth_desc, false);
+        let depth_name = if snapshot.unjittered {
+            "Post_TAA_Unjittered_Depth"
+        } else {
+            "Scene_Depth"
+        };
+        let scene_depth = ctx.graph.register_texture(depth_name, depth_desc, false);
 
         let scene_normals = if snapshot.needs_normal {
             let desc = TextureDesc::new_2d(
@@ -306,7 +330,12 @@ impl PrepassFeature {
             velocity_buffer,
             scene_submission,
         };
-        ctx.graph.add_pass("Pre_Pass", |builder| {
+        let pass_name = if snapshot.unjittered {
+            "Post_TAA_Depth_Prepass"
+        } else {
+            "Pre_Pass"
+        };
+        ctx.graph.add_pass(pass_name, |builder| {
             builder.demand_global_state(snapshot.global_state_key);
             builder.demand_scene_submission(scene_submission);
             builder.write_texture(scene_depth);

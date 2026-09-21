@@ -29,6 +29,14 @@ pub static SHADER_ENV: OnceLock<Environment<'static>> = OnceLock::new();
 #[path = "ltc_shader_tests.rs"]
 mod ltc_shader_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "taa_shader_tests.rs"]
+mod taa_shader_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "material_coverage_tests.rs"]
+mod material_coverage_tests;
+
 #[derive(RustEmbed)]
 #[folder = "src/pipeline/shaders"]
 struct ShaderAssets;

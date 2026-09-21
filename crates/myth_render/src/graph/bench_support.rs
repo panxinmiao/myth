@@ -951,6 +951,7 @@ impl ScenePipelineWarmBenchHarness {
         for plan_index in 0..spec.plan_count {
             self.plan_ids
                 .push(self.plan_store.reserve_plan(DrawPlanKey::Prepass {
+                    unjittered: false,
                     needs_normal: plan_index & 1 != 0,
                     needs_feature_id: plan_index & 2 != 0,
                     needs_velocity: plan_index & 4 != 0,
@@ -1158,6 +1159,7 @@ fn scene_pipeline_prepass_key(variant: usize, plan_index: usize) -> PrepassPipel
     let variant_u32 = u32::try_from(variant).expect("pipeline variant exceeds u32");
     let discriminator = variant_u64 + 1;
     PrepassPipelineL1Key {
+        unjittered: false,
         geometry_handle: GeometryHandle::from(KeyData::from_ffi(discriminator * 2 + 1)),
         geometry_asset_version: variant_u32,
         geometry_asset_identity: discriminator * 11 + 1,
@@ -1552,6 +1554,7 @@ impl MaterialSceneCpuBenchHarness {
             [
                 DrawPlanKey::Opaque,
                 DrawPlanKey::Prepass {
+                    unjittered: false,
                     needs_normal: true,
                     needs_feature_id: true,
                     needs_velocity: true,

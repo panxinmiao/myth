@@ -16,8 +16,11 @@ $$ endif
 
 struct VertexOutput {
     @builtin(position) @invariant position: vec4<f32>,
-    $$ if HAS_UV
-    @location({{ loc.next() }}) uv: vec2<f32>,
+    $$ if HAS_MAP
+    @location({{ loc.next() }}) map_uv: vec2<f32>,
+    $$ endif
+    $$ if HAS_COLOR
+    @location({{ loc.next() }}) color: vec4<f32>,
     $$ endif
     $$ if OUTPUT_NORMAL and HAS_NORMAL
     @location({{ loc.next() }}) world_normal: vec3<f32>,
@@ -120,6 +123,8 @@ $$ endif
 
     $$ if SHADOW_PASS
     out.position = u_shadow_light.view_projection * world_pos;
+    $$ elif UNJITTERED_DEPTH
+    out.position = u_render_state.unjittered_view_projection * world_pos;
     $$ else
     out.position = u_render_state.view_projection * world_pos;
     $$ endif
@@ -130,8 +135,9 @@ $$ endif
     out.curr_unjittered_clip_position = u_render_state.unjittered_view_projection * world_pos;
     $$ endif
 
-    $$ if HAS_UV
-    out.uv = in.uv;
+    {$ include 'mixins/map_uv_vertex' $}
+    $$ if HAS_COLOR
+    out.color = in.color;
     $$ endif
 
     $$ if OUTPUT_NORMAL and HAS_NORMAL
@@ -140,6 +146,21 @@ $$ endif
 
     return out;
 }
+
+$$ if HAS_VELOCITY_TARGET is defined
+// Preserve previous surface depth for rigid, skinned and morphed geometry.
+// Reject before division, including points behind the previous camera. A finite
+// out-of-screen sentinel also protects other consumers that only read XY.
+fn temporal_motion(current: vec4<f32>, previous: vec4<f32>) -> vec4<f32> {
+    if (current.w <= 0.000001 || previous.w <= 0.000001
+        || previous.z <= 0.0 || previous.z > previous.w
+        || any(abs(previous.xy) > vec2<f32>(previous.w * 3.0))) {
+        return vec4<f32>(2.0, 2.0, 0.0, 0.0);
+    }
+    let velocity = (current.xy / current.w - previous.xy / previous.w) * vec2<f32>(0.5, -0.5);
+    return vec4<f32>(clamp(velocity, vec2<f32>(-2.0), vec2<f32>(2.0)), previous.z / previous.w, 1.0);
+}
+$$ endif
 
 $$ if OUTPUT_NORMAL
 
@@ -152,24 +173,17 @@ struct FragmentOutput {
 
     $$ if HAS_VELOCITY_TARGET is defined
         $$ if USE_SCREEN_SPACE_FEATURES
-    @location(2) velocity: vec2<f32>,
+    @location(2) velocity: vec4<f32>,
         $$ else
-    @location(1) velocity: vec2<f32>,
+    @location(1) velocity: vec4<f32>,
         $$ endif
     $$ endif
 };
 
 @fragment
 fn fs_main(varyings: VertexOutput) -> FragmentOutput {
-    var opacity = u_material.opacity;
-
-    $$ if HAS_MAP
-    let tex_color = textureSample(t_map, s_map, varyings.uv);
-    opacity *= tex_color.a;
-    $$ endif
-
     $$ if ALPHA_MODE == "MASK" or ALPHA_MODE == "BLEND_MASK"
-    apply_alpha_test(&opacity, u_material.alpha_test);
+    {$ include 'mixins/material_color' $}
     $$ endif
 
     var out: FragmentOutput;
@@ -186,9 +200,7 @@ fn fs_main(varyings: VertexOutput) -> FragmentOutput {
     $$ endif
 
     $$ if HAS_VELOCITY_TARGET is defined
-    let ndc_curr = varyings.curr_unjittered_clip_position.xy / varyings.curr_unjittered_clip_position.w;
-    let ndc_prev = varyings.prev_clip_position.xy / varyings.prev_clip_position.w;
-    out.velocity = (ndc_curr - ndc_prev) * vec2<f32>(0.5, -0.5);
+    out.velocity = temporal_motion(varyings.curr_unjittered_clip_position, varyings.prev_clip_position);
     $$ endif
 
     return out;
@@ -197,26 +209,17 @@ fn fs_main(varyings: VertexOutput) -> FragmentOutput {
 $$ elif HAS_VELOCITY_TARGET is defined
 
 struct FragmentOutput {
-    @location(0) velocity: vec2<f32>,
+    @location(0) velocity: vec4<f32>,
 };
 
 @fragment
 fn fs_main(varyings: VertexOutput) -> FragmentOutput {
-    var opacity = u_material.opacity;
-
-    $$ if HAS_MAP
-    let tex_color = textureSample(t_map, s_map, varyings.uv);
-    opacity *= tex_color.a;
-    $$ endif
-
     $$ if ALPHA_MODE == "MASK" or ALPHA_MODE == "BLEND_MASK"
-    apply_alpha_test(&opacity, u_material.alpha_test);
+    {$ include 'mixins/material_color' $}
     $$ endif
 
     var out: FragmentOutput;
-    let ndc_curr = varyings.curr_unjittered_clip_position.xy / varyings.curr_unjittered_clip_position.w;
-    let ndc_prev = varyings.prev_clip_position.xy / varyings.prev_clip_position.w;
-    out.velocity = (ndc_curr - ndc_prev) * vec2<f32>(0.5, -0.5);
+    out.velocity = temporal_motion(varyings.curr_unjittered_clip_position, varyings.prev_clip_position);
     return out;
 }
 
@@ -224,15 +227,8 @@ $$ else
 
 @fragment
 fn fs_main(varyings: VertexOutput) {
-    var opacity = u_material.opacity;
-
-    $$ if HAS_MAP
-    let tex_color = textureSample(t_map, s_map, varyings.uv);
-    opacity *= tex_color.a;
-    $$ endif
-
     $$ if ALPHA_MODE == "MASK" or ALPHA_MODE == "BLEND_MASK"
-    apply_alpha_test(&opacity, u_material.alpha_test);
+    {$ include 'mixins/material_color' $}
     $$ endif
 }
 

@@ -113,16 +113,16 @@ $$ endif
 
 
 @fragment
-fn fs_main(in: VertexOutput) -> FragmentOutput {
-    var diffuse_color = u_material.color;
-    {$ if HAS_MAP $}
-    let tex_color = textureSample(t_map, s_map, in.map_uv);
-    diffuse_color = diffuse_color * tex_color;
-    {$ endif $}
-
+fn fs_main(varyings: VertexOutput) -> FragmentOutput {
     $$ if ALPHA_MODE == "MASK" or ALPHA_MODE == "BLEND_MASK"
-    var opacity = diffuse_color.a;
-    apply_alpha_test(&opacity, u_material.alpha_test);
+    {$ include 'mixins/material_color' $}
+    $$ else
+    // Keep existing non-mask Unlit shading while sharing mask coverage with
+    // depth and shadow passes. Broader Unlit color/opacity changes are separate.
+    var diffuse_color = u_material.color;
+    $$ if HAS_MAP
+    diffuse_color *= textureSample(t_map, s_map, varyings.map_uv);
+    $$ endif
     $$ endif
 
     return pack_fragment_output(diffuse_color);

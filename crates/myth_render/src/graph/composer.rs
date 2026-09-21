@@ -144,9 +144,9 @@ use crate::core::frame_readback::FrameReadbackQueue;
 
 /// Select the depth/Hi-Z pair exposed after late scene passes.
 ///
-/// The non-MSAA active depth aliases the canonical sampleable depth, so late
-/// marker or transparent writes must advance the published SSA version. Any
-/// Hi-Z built before that mutation no longer describes the published depth.
+/// The non-MSAA active depth is sampleable. Temporal resolve replaces it with
+/// unjittered coverage; marker or transparent writes can advance it further.
+/// Canonical Hi-Z no longer describes any of these replacement depth versions.
 /// MSAA active depth is a separate render-attachment-only texture and cannot be
 /// sampled without an explicit resolve/copy, so hooks keep the canonical
 /// single-sample depth and its matching Hi-Z.
@@ -278,6 +278,7 @@ pub struct ComposerContext<'a> {
     pub ssr_pass: &'a mut SsrFeature,
     // Scene rendering
     pub prepass: &'a mut PrepassFeature,
+    pub post_taa_depth_prepass: &'a mut PrepassFeature,
     pub opaque_pass: &'a mut OpaqueFeature,
     pub skybox_pass: &'a mut SkyboxFeature,
     pub transparent_pass: &'a mut TransparentFeature,
@@ -1377,7 +1378,7 @@ impl<'a> FrameComposer<'a> {
                                         .render_path
                                         .supports_post_processing()
                                     {
-                                        2
+                                        2 + u32::from(self.ctx.camera.aa_mode.is_taa())
                                     } else {
                                         1
                                     },
@@ -1909,16 +1910,35 @@ impl<'a> FrameComposer<'a> {
                 .aa_mode
                 .taa_settings()
                 .expect("TAA settings must exist when TAA is enabled");
-            Some(self.ctx.taa_pass.extract(
-                self.ctx.history_registry,
-                self.ctx.scene.id(),
-                &self.ctx.camera,
-                settings.feedback_weight,
-                self.ctx.render_state.temporal_serial(),
-                self.ctx.resource_manager.frame_index(),
-                (self.frame_config.width, self.frame_config.height),
-                self.frame_config.depth_format,
-            ))
+            let state = self.ctx.render_state.uniforms().read();
+            let reproject_sky = !matches!(
+                self.ctx.scene.background.mode,
+                myth_scene::background::BackgroundMode::Color(_)
+                    | myth_scene::background::BackgroundMode::Texture {
+                        mapping: BackgroundMapping::Planar,
+                        ..
+                    }
+            );
+            Some(
+                self.ctx
+                    .taa_pass
+                    .extract(
+                        self.ctx.history_registry,
+                        self.ctx.scene.id(),
+                        &self.ctx.camera,
+                        settings.feedback_weight,
+                        self.ctx.render_state.temporal_serial(),
+                        self.ctx.resource_manager.frame_index(),
+                        (self.frame_config.width, self.frame_config.height),
+                        self.frame_config.depth_format,
+                    )
+                    .with_camera_history(
+                        &self.ctx.camera,
+                        state.prev_unjittered_view_projection,
+                        state.prev_jitter,
+                        reproject_sky,
+                    ),
+            )
         } else {
             None
         };
@@ -2199,11 +2219,11 @@ impl<'a> FrameComposer<'a> {
         let surface_output;
         let mut reconfigure_after_present = false;
         let mut deferred_after_submit_panic = None;
-        // Exactly four semantic families can exist in one frame: Main,
-        // Prepass, Shadow2D, and ShadowCube. Variable per-view submissions
+        // Up to five semantic families can exist in one frame: Main,
+        // Prepass, post-TAA depth, Shadow2D, and ShadowCube. Per-view submissions
         // live in the FrameArena rather than spilling this fixed family list.
         let mut gpu_scene_family_prepare_plans =
-            SmallVec::<[GpuSceneMultiBinFamilyPreparePlan<'a>; 4]>::new();
+            SmallVec::<[GpuSceneMultiBinFamilyPreparePlan<'a>; 5]>::new();
         {
             let scene_id = self.ctx.scene.id();
             let scene_gpu_environment = has_active_environment
@@ -2477,6 +2497,7 @@ impl<'a> FrameComposer<'a> {
                 gpu_scene_topology.as_ref().and_then(|(patched, culled)| {
                     let culled = culled.as_ref()?;
                     let key = SceneSubmissionKey::Prepass {
+                        unjittered: false,
                         needs_normal,
                         needs_feature_id,
                         needs_velocity,
@@ -2512,9 +2533,66 @@ impl<'a> FrameComposer<'a> {
                         culled: *culled,
                         target: GpuSceneSubmissionTarget::Prepass {
                             global_state_key,
+                            unjittered: false,
                             needs_normal,
                             needs_feature_id,
                             needs_velocity,
+                        },
+                    });
+                    Some(submission)
+                })
+            } else {
+                None
+            };
+
+            // The temporally resolved image and subsequent mesh/marker/splat
+            // layers use an unjittered projection. Re-rasterize opaque depth in
+            // that grid, reusing the GPU cull streams and CPU complement. A
+            // shifted depth lookup cannot reconstruct silhouette coverage.
+            let gpu_post_taa_depth_submission = if taa_enabled {
+                gpu_scene_topology.as_ref().and_then(|(patched, culled)| {
+                    let culled = culled.as_ref()?;
+                    let key = SceneSubmissionKey::Prepass {
+                        unjittered: true,
+                        needs_normal: false,
+                        needs_feature_id: false,
+                        needs_velocity: false,
+                    };
+                    let first = culled
+                        .view_batch(0, 0)
+                        .expect("selected GPU Scene Cull lost its first batch");
+                    let indirect_span = u64::from(patched.batch_slot_span)
+                        .checked_mul(GPU_SCENE_INDEXED_ARGUMENT_SIZE)
+                        .expect("GPU Scene post-TAA depth argument window overflowed");
+                    let reserve = if self.ctx.render_lists.opaque.is_empty() {
+                        RenderGraph::reserve_gpu_scene_multi_bin_submission
+                    } else {
+                        RenderGraph::reserve_hybrid_gpu_scene_multi_bin_submission
+                    };
+                    let submission = reserve(
+                        graph_ctx.graph,
+                        key,
+                        patched.candidates[0].representative,
+                        patched.instances,
+                        patched.instances,
+                        culled.visible_instances,
+                        culled.indirect_arguments,
+                        first.indirect_offset,
+                        0,
+                        indirect_span,
+                    );
+                    let submissions = graph_ctx.graph.alloc_slice(&[submission]);
+                    gpu_scene_family_prepare_plans.push(GpuSceneMultiBinFamilyPreparePlan {
+                        submissions,
+                        candidates: patched.candidates,
+                        instance_table: patched.instances,
+                        culled: *culled,
+                        target: GpuSceneSubmissionTarget::Prepass {
+                            global_state_key,
+                            unjittered: true,
+                            needs_normal: false,
+                            needs_feature_id: false,
+                            needs_velocity: false,
                         },
                     });
                     Some(submission)
@@ -2852,6 +2930,7 @@ impl<'a> FrameComposer<'a> {
                         let prepass_submission = gpu_prepass_submission.unwrap_or_else(|| {
                             c.graph
                                 .reserve_scene_submission(SceneSubmissionKey::Prepass {
+                                    unjittered: false,
                                     needs_normal,
                                     needs_feature_id,
                                     needs_velocity,
@@ -3082,7 +3161,37 @@ impl<'a> FrameComposer<'a> {
                                         self.ctx.cas_pass.add_to_graph(c, snapshot, active_color);
                                 }
                             });
+
+                            let depth_submission =
+                                gpu_post_taa_depth_submission.unwrap_or_else(|| {
+                                    c.graph
+                                        .reserve_scene_submission(SceneSubmissionKey::Prepass {
+                                            unjittered: true,
+                                            needs_normal: false,
+                                            needs_feature_id: false,
+                                            needs_velocity: false,
+                                        })
+                                });
+                            let depth_snapshot = self
+                                .ctx
+                                .post_taa_depth_prepass
+                                .extract_unjittered_depth(global_state_key);
+                            active_depth = self
+                                .ctx
+                                .post_taa_depth_prepass
+                                .add_to_graph(c, depth_submission, depth_snapshot)
+                                .scene_depth;
                         }
+
+                        // Gaussian's opaque-depth samples must use the same
+                        // projection as its late rasterization; marker writes
+                        // below extend active_depth without changing this base.
+                        #[cfg(feature = "3dgs")]
+                        let gaussian_opaque_depth = if taa_enabled {
+                            active_depth
+                        } else {
+                            scene_depth
+                        };
 
                         // PlayCanvas-style annotation Base: full-opacity HDR
                         // colour plus reverse-Z depth before Gaussian work.
@@ -3124,7 +3233,7 @@ impl<'a> FrameComposer<'a> {
                                         ),
                                         active_color,
                                         active_depth,
-                                        scene_depth,
+                                        gaussian_opaque_depth,
                                         GaussianNativeLightingInput::new(
                                             shadow_output.shadow_2d,
                                             shadow_output.shadow_cube,
@@ -4575,7 +4684,7 @@ fn add_gpu_scene_shadow_family<'a>(
     active_scene_id: u32,
     required_instance_flags: u32,
     pass_name: &'static str,
-    prepare_plans: &mut SmallVec<[GpuSceneMultiBinFamilyPreparePlan<'a>; 4]>,
+    prepare_plans: &mut SmallVec<[GpuSceneMultiBinFamilyPreparePlan<'a>; 5]>,
 ) -> &'a [SceneSubmissionPlanId] {
     if lights.is_empty() {
         return graph.alloc_slice(&[]);
