@@ -79,6 +79,14 @@ benefit. Deformation caching, tile work lists, probes, TAAU, fog and cinematic
 depth of field remain separate follow-ups. Reflection reprojection and SSGI
 variance propagation are implemented in the follow-up below.
 
+Depth caching also needs to distinguish cached opaque depth from downstream
+depth writes: world markers or depth-writing transparency can modify the same
+physical texture. Pipeline identity or scene topology alone is not a valid
+content key. Geometry data, skin/morph pose, alpha coverage uniforms and their
+texture/image contents all participate in invalidation. The existing
+successful-submit cache publication mechanism is suitable, but it does not
+provide these content dependencies by itself.
+
 ## Moving mirror reflections and downstream TAA
 
 Low-roughness SSR now tracks the reflected hit's virtual image across the
@@ -245,3 +253,80 @@ integration tests and the complete diagnostic matrix passed. Renderer checks
 also pass with `3dgs,debug_view,rdg_bench_support`. Interactive acceptance of
 `ssr_showroom` and representative GPU frame-time measurements remain separate
 from these automated checks.
+
+## TAA history-depth arithmetic
+
+History-depth rejection tests up to four unfiltered depth samples on the same
+previous-camera ray. Reconstructing a world position and taking a vector
+distance for each sample is redundant. With homogeneous position
+`q(z) = A + B*z`, where `A = inverse_previous_VP * (ndc.x, ndc.y, 0, 1)` and
+`B` is the depth column of `inverse_previous_VP`, the distance between predicted
+depth `p` and depth `z` is:
+
+```text
+length(B.xyz*A.w - A.xyz*B.w) * abs(z-p) / (w(z)*w(p))
+```
+
+The common ray factor cancels from the relative rejection tolerance and the
+two-sided half-float quantization allowance. Only the absolute 0.001-world-unit
+minimum needs that factor. The normal path therefore computes it once and
+compares scalar depths for each history tap. This preserves the off-axis ray
+metric and supports perspective and orthographic projection with the existing
+uniform layout. If the original homogeneous-denominator clamp would activate,
+or the ray is degenerate, the original position/distance path remains available.
+
+This is an algebraic equivalence, not a promise of bitwise-identical floating
+point decisions exactly on a rejection boundary. Removing subtraction between
+reconstructed world positions also reduces sensitivity to large translations;
+it cannot recover precision already lost in the supplied inverse matrix.
+
+The GPU differential regression compares the frozen `fdec82a0` implementation
+and the production helper using half-float predictions and full-float history
+depths. All 510 samples away from the boundary agree with both the old code
+and a double-precision geometry reference. Deliberately probing the threshold
+produces 168 differences among 610 nearby samples, at most `1.39e-5` of the
+tolerance from the ideal boundary on the tested GPU. Separate tests check the
+absolute world-distance floor, both homogeneous-clamp entry points, and camera
+translation of `1e7` units. In that large-world fixture the old perspective
+path wrongly accepts a different surface; the new path rejects it, matching
+the double-precision reference with a wide margin.
+
+An opt-in benchmark times the complete production `fs_main`, replacing only
+the depth helper for the old arm. It uses GPU pass timestamps, patterned HDR
+inputs, production Rgba16Float output, 32 warmup pairs and 64 alternating
+AB/BA sample pairs. Input generation, shader compilation, diagnostic passes
+and readback are outside the timing interval. The diagnostic independently
+checks actual history acceptance and compares both output images.
+
+```powershell
+$env:MYTH_TAA_BENCH_4K = '1' # optional; default is 1920x1080 only
+cargo test -p myth_render --lib taa_depth_full_pass_gpu_benchmark -- --ignored --nocapture --test-threads=1
+```
+
+Two local runs on 2026-09-21 used a GeForce GTX 1080 Ti, Vulkan, NVIDIA driver
+581.57. Representative second-run 1080p medians:
+
+| Projection / history workload | Old TAA pass | New TAA pass | Change |
+| --- | ---: | ---: | ---: |
+| Perspective / accepting | 0.4792 ms | 0.4721 ms | -1.50% |
+| Perspective / mixed | 0.4669 ms | 0.4572 ms | -2.08% |
+| Orthographic / accepting | 0.4792 ms | 0.4721 ms | -1.50% |
+| Orthographic / mixed | 0.4669 ms | 0.4567 ms | -2.19% |
+
+Per-pair median improvements are 1.70-2.19% at 1080p, with the p10-p90 ranges
+also favoring the new path. At 4K, second-run medians improve about 1.2-2.3%,
+but several paired p10-p90 ranges cross zero; the larger first-run 5.32%
+perspective result is not a reliable speedup claim. These measurements are
+isolated TAA workloads on one GPU, not `ssr_showroom` frame-time measurements.
+
+Across both runs, all sixteen full-output comparisons have zero difference,
+and the history acceptance masks match pixel for pixel. Actual acceptance is
+99.90/99.95% for the accepting fixtures and 50.53/50.74% for the mixed fixtures
+at 1080p/4K. The benchmark adds no shipping flags, passes, buffers or textures;
+unsupported timestamp adapters explicitly skip this optional measurement.
+
+Follow-up verification passed all 674 renderer library tests and seven regular
+headless integration tests, including SSR yaw/orbit contour motion, temporal
+feature transitions, CPU/GPU submission parity, alpha-mask depth and post-TAA
+transparent coverage. The optional TAA benchmark was run separately twice;
+the longer SSR image diagnostic remains available for targeted investigation.

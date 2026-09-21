@@ -11,6 +11,18 @@ use wgpu::util::DeviceExt;
 
 const HELPER_ENTRY_POINTS: &str = r"
 @fragment
+fn fs_depth_history_differential(in: VertexOutput) -> @location(0) vec4<f32> {
+    let dimensions = vec2<i32>(textureDimensions(t_current_color));
+    let pixel = vec2<i32>(in.position.xy);
+    // Offset from exact footprint boundaries to isolate depth decisions from
+    // interpolator rounding. Current Rgba16 input quantizes the motion payload.
+    let raw_uv = (vec2<f32>(pixel) + vec2<f32>(0.6)) / vec2<f32>(dimensions);
+    let predicted = textureLoad(t_current_color, pixel, 0).r;
+    return vec4<f32>(f32(surface_history_valid(raw_uv, predicted, dimensions)),
+        f32(surface_history_valid_reference(raw_uv, predicted, dimensions)), predicted, 1.0);
+}
+
+@fragment
 fn fs_history_test(in: VertexOutput) -> @location(0) vec4<f32> {
     // The middle pair of [0, 100, 100, 100] has a negative outer Catmull tap.
     let size = vec2<f32>(textureDimensions(t_history_color));
@@ -35,6 +47,11 @@ fn shader_source() -> String {
     let mut source = ShaderGenerator::generate_shader(
         "entry/post_process/taa_resolve",
         &ShaderCompilationOptions::default(),
+    );
+    source.push_str(
+        &include_str!("taa_depth_history_reference.wgsl")
+            .replace("previous_position", "previous_position_reference")
+            .replace("surface_history_valid", "surface_history_valid_reference"),
     );
     source.push_str(HELPER_ENTRY_POINTS);
     source
@@ -140,10 +157,25 @@ impl Fixture {
         };
         let current = color_texture("TAA test current", &self.current);
         let history = color_texture("TAA test history", &self.history);
-        let depth_pixels = self
-            .history_depth_pixels
-            .as_ref()
-            .map(|pixels| color_texture("TAA test history depth upload", pixels));
+        let depth_pixels = self.history_depth_pixels.as_ref().map(|pixels| {
+            let source = texture(
+                "TAA test full-precision history depth upload",
+                wgpu::TextureFormat::R32Float,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            );
+            let values: Vec<f32> = pixels.iter().map(|pixel| pixel[0]).collect();
+            gpu.queue.write_texture(
+                source.as_image_copy(),
+                bytemuck::cast_slice(&values),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.width * 4),
+                    rows_per_image: Some(self.height),
+                },
+                extent,
+            );
+            source
+        });
         let velocity = color_texture(
             "TAA test motion",
             &vec![self.motion; (self.width * self.height) as usize],
@@ -672,5 +704,268 @@ fn taa_gpu_orthographic_near_plane_tolerates_half_float_depth_quantization() {
     assert!(
         pixel.iter().all(|value| value.is_finite()) && pixel[0] > 0.3,
         "near-plane history rejected after half-float quantization: {pixel:?}"
+    );
+}
+
+// Double-precision oracle for the same f32 inverse-VP coefficients uploaded to
+// the GPU. This distinguishes algebraic correctness from legacy world-position
+// subtraction roundoff, especially when camera translation is large.
+fn depth_history_metric(
+    inverse: glam::Mat4,
+    previous_uv: glam::DVec2,
+    predicted: f32,
+) -> (glam::DVec4, glam::DVec4, f64, f64) {
+    let matrix = glam::DMat4::from_cols_array(&inverse.to_cols_array().map(f64::from));
+    let base = matrix
+        * glam::DVec4::new(
+            previous_uv.x * 2.0 - 1.0,
+            1.0 - previous_uv.y * 2.0,
+            0.0,
+            1.0,
+        );
+    let slope = matrix.z_axis;
+    let point = |z: f64| {
+        let q = base + slope * z;
+        q.truncate() / q.w.max(1e-10)
+    };
+    let p = f64::from(predicted);
+    let expected = point(p);
+    let step = (predicted * 0.001).max(0.00000006);
+    let upper = (predicted + step).min(1.0);
+    let lower = (predicted * 0.5).max(predicted - step);
+    let tolerance = 0.001_f64.max(0.05 * expected.distance(point(1.0))).max(
+        2.0 * expected
+            .distance(point(f64::from(upper)))
+            .max(expected.distance(point(f64::from(lower)))),
+    );
+    let metric = (slope.truncate() * base.w - base.truncate() * slope.w).length();
+    (base, slope, tolerance, metric)
+}
+
+#[test]
+fn taa_gpu_scalar_depth_matches_reference_away_from_rounding_boundaries() {
+    use glam::{Mat4, Vec3};
+    let projections = [
+        ("identity", Mat4::IDENTITY),
+        (
+            "infinite_perspective",
+            Mat4::perspective_infinite_reverse_rh(1.2, 1.7, 0.1).inverse(),
+        ),
+        (
+            "finite_perspective",
+            Mat4::perspective_rh(1.1, 1.3, 500.0, 0.1).inverse(),
+        ),
+        (
+            "orthographic",
+            Mat4::orthographic_rh(-4.0, 4.0, -3.0, 3.0, 1000.0, 0.1).inverse(),
+        ),
+        (
+            "small_orthographic",
+            Mat4::orthographic_rh(-0.02, 0.02, -0.03, 0.03, 0.2, 0.1).inverse(),
+        ),
+    ];
+    let predictions = [1.0, 0.9995, 0.9, 0.5, 0.1, 0.01, 0.001, 0.00001];
+    let factors = [
+        0.5_f64,
+        1.5,
+        1.0 - 1e-5,
+        1.0 + 1e-5,
+        1.0 - 1e-6,
+        1.0 + 1e-6,
+        1.0,
+    ];
+    let case_count = predictions.len() * 2 * factors.len();
+    let width = (case_count * 2) as u32;
+    let mut stable_samples = 0;
+    let mut boundary_samples = 0;
+    let mut boundary_disagreements = 0;
+    let mut largest_boundary_error = 0.0_f64;
+    for (projection_name, inverse_projection) in projections {
+        for transformed in [false, true] {
+            let pose = if transformed {
+                Mat4::from_translation(Vec3::new(17.0, -23.0, 51.0))
+                    * Mat4::from_rotation_y(0.7)
+                    * Mat4::from_rotation_x(-0.3)
+                    * Mat4::from_rotation_z(0.2)
+            } else {
+                Mat4::IDENTITY
+            };
+            let inverse = pose * inverse_projection;
+            let mut fixture = Fixture::uniform(width, 2, [0.0; 3]);
+            fixture.params[6] = 0.11;
+            fixture.params[7] = -0.07;
+            fixture.params[8..24].copy_from_slice(&inverse.to_cols_array());
+            let mut depths = vec![[0.0; 4]; (width * 2) as usize];
+            let mut expected = Vec::new();
+            for predicted in predictions {
+                let predicted = half::f16::from_f32(predicted).to_f32();
+                for sign in [-1.0_f64, 1.0] {
+                    for factor in factors {
+                        let index = expected.len();
+                        let uv =
+                            glam::DVec2::new((2.0 * index as f64 + 0.6) / f64::from(width), 0.3)
+                                - glam::DVec2::new(
+                                    f64::from(fixture.params[6]) * 0.5,
+                                    -f64::from(fixture.params[7]) * 0.5,
+                                );
+                        let (base, slope, tolerance, metric) =
+                            depth_history_metric(inverse, uv, predicted);
+                        let p = f64::from(predicted);
+                        let scalar_tolerance = tolerance * (base.w + slope.w * p) / metric;
+                        let signed_distance = sign * scalar_tolerance * factor;
+                        let candidate =
+                            (p + signed_distance * base.w) / (1.0 - signed_distance * slope.w);
+                        // Values outside the depth domain cannot represent a history
+                        // surface; zero explicitly exercises invalid history taps.
+                        let history = if candidate > 0.0 && candidate <= 1.0 {
+                            candidate as f32
+                        } else {
+                            0.0
+                        };
+                        let point = |depth: f64| {
+                            let q = base + slope * depth;
+                            q.truncate() / q.w.max(1e-10)
+                        };
+                        let ratio = point(p).distance(point(f64::from(history))) / tolerance;
+                        let valid = history > 0.0 && ratio <= 1.0;
+                        let boundary = factor > 0.9 && factor < 1.1 && history > 0.0;
+                        expected.push((valid, boundary, ratio, predicted, history));
+                        for y in 0..2 {
+                            for x in 0..2 {
+                                let pixel = (y * width as usize) + index * 2 + x;
+                                fixture.current[pixel][0] = predicted;
+                                depths[pixel] = [history; 4];
+                            }
+                        }
+                    }
+                }
+            }
+            fixture.history_depth_pixels = Some(depths);
+            let actual = fixture.resolve("fs_depth_history_differential");
+            for (index, &(expected, boundary, ratio, predicted, history)) in
+                expected.iter().enumerate()
+            {
+                let result = actual[index * 2];
+                assert_eq!(
+                    result[2], predicted,
+                    "GPU must use the half-float prediction"
+                );
+                if !boundary {
+                    stable_samples += 1;
+                    assert_eq!(
+                        result[0] > 0.5,
+                        expected,
+                        "new {projection_name} transformed={transformed} p={predicted} h={history} ratio={ratio}"
+                    );
+                    assert_eq!(
+                        result[0], result[1],
+                        "legacy disagreement away from boundary: {projection_name} transformed={transformed} p={predicted} h={history} ratio={ratio}"
+                    );
+                } else {
+                    boundary_samples += 1;
+                    if result[0] != result[1] {
+                        boundary_disagreements += 1;
+                        largest_boundary_error = largest_boundary_error.max((ratio - 1.0).abs());
+                    }
+                    if (result[0] > 0.5) != expected {
+                        assert!(
+                            (ratio - 1.0).abs() < 1e-3,
+                            "new scalar error exceeds a rounding boundary: ratio={ratio}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "TAA depth differential: {stable_samples} stable samples match; {boundary_disagreements}/{boundary_samples} near-boundary legacy differences, max relative boundary distance {largest_boundary_error:e}"
+    );
+    assert!(stable_samples >= 300);
+}
+
+#[test]
+fn taa_gpu_scalar_depth_preserves_world_floor_and_extreme_w_clamp() {
+    let cases = [
+        (
+            "minimum half prediction",
+            glam::Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 1000.0).inverse(),
+            half::f16::from_bits(1).to_f32(),
+            [0.0, 0.25, 1.0, 2.0, 16.0, 64.0],
+        ),
+        (
+            "clamped history tap",
+            glam::Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 1000.0).inverse(),
+            half::f16::from_bits(32).to_f32(),
+            [0.0, 0.01, 0.25, 1.0, 4.0, 16.0],
+        ),
+    ];
+    for (name, inverse, predicted, factors) in cases {
+        let mut fixture = Fixture::uniform(12, 2, [predicted, 0.0, 0.0]);
+        fixture.params[8..24].copy_from_slice(&inverse.to_cols_array());
+        let depths: Vec<_> = (0..24)
+            .map(|index| [predicted * factors[(index % 12) / 2]; 4])
+            .collect();
+        fixture.history_depth_pixels = Some(depths);
+        let result = fixture.resolve("fs_depth_history_differential");
+        for index in (0..12).step_by(2) {
+            assert_eq!(result[index][0], result[index][1], "{name}, case {index}");
+        }
+        assert!(result.iter().any(|p| p[0] == 1.0));
+        assert!(result.iter().any(|p| p[0] == 0.0));
+    }
+    // A floor of 0.001 WORLD units must not turn into 0.001 NDC/view-Z units.
+    // A 0.1x vs 100x scale changes rejection: the half-depth error bound is
+    // smaller than the absolute floor only in the first case.
+    for scale in [0.1, 100.0] {
+        let inverse = glam::Mat4::from_scale(glam::Vec3::splat(scale));
+        let mut fixture = Fixture::uniform(2, 2, [1.0, 0.0, 0.0]);
+        fixture.params[8..24].copy_from_slice(&inverse.to_cols_array());
+        fixture.history_depth = 0.995;
+        let result = fixture.resolve("fs_depth_history_differential")[0];
+        assert_eq!(result[0], result[1]);
+        assert_eq!(
+            result[0] > 0.5,
+            scale < 1.0,
+            "world-distance floor at scale {scale}"
+        );
+    }
+}
+
+#[test]
+fn taa_gpu_scalar_depth_avoids_large_translation_world_subtraction_loss() {
+    let translation = glam::Mat4::from_translation(glam::Vec3::splat(10_000_000.0));
+    let mut legacy_errors = 0;
+    for projection in [
+        glam::Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1).inverse(),
+        glam::Mat4::orthographic_rh(-1.0, 1.0, -1.0, 1.0, 10.0, 0.1).inverse(),
+        glam::Mat4::perspective_rh(1.0, 1.0, 500.0, 0.1).inverse(),
+    ] {
+        let inverse = translation * projection;
+        let mut fixture = Fixture::uniform(2, 2, [0.5, 0.0, 0.0]);
+        fixture.params[8..24].copy_from_slice(&inverse.to_cols_array());
+        // Wide margin: perspective depth error is ~43%, orthographic ~40%.
+        fixture.history_depth = 0.35;
+        let (base, slope, tolerance, _) =
+            depth_history_metric(inverse, glam::DVec2::splat(0.3), 0.5);
+        let point = |depth: f64| {
+            let q = base + slope * depth;
+            q.truncate() / q.w.max(1e-10)
+        };
+        let distance = point(0.5).distance(point(f64::from(fixture.history_depth)));
+        assert!(
+            distance > 1.5 * tolerance,
+            "double-precision oracle must reject with margin"
+        );
+        let result = fixture.resolve("fs_depth_history_differential")[0];
+        assert_eq!(
+            result[0], 0.0,
+            "large camera translation must not accept another surface: {result:?}"
+        );
+        eprintln!("TAA large-world new/reference validity: {:?}", &result[..2]);
+        legacy_errors += usize::from(result[1] > 0.5);
+    }
+    assert!(
+        legacy_errors > 0,
+        "the fixture must exercise legacy cancellation loss"
     );
 }

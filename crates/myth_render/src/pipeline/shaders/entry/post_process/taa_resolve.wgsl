@@ -80,13 +80,14 @@ fn inside_view(uv: vec2<f32>) -> bool {
     return all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0));
 }
 
+// BEGIN TAA DEPTH HISTORY HELPERS
 fn previous_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     let clip = vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), depth, 1.0);
     let world = u_params.previous_inverse_view_projection * clip;
     return world.xyz / max(world.w, 1e-10);
 }
 
-fn surface_history_valid(raw_uv: vec2<f32>, predicted_depth: f32, dimensions: vec2<i32>) -> bool {
+fn surface_history_valid_fallback(raw_uv: vec2<f32>, predicted_depth: f32, dimensions: vec2<i32>) -> bool {
     if (!inside_view(raw_uv) || predicted_depth <= 0.0) { return false; }
     let previous_uv = raw_uv - u_params.jitter.zw * vec2<f32>(0.5, -0.5);
     let expected = previous_position(previous_uv, predicted_depth);
@@ -116,6 +117,57 @@ fn surface_history_valid(raw_uv: vec2<f32>, predicted_depth: f32, dimensions: ve
     }
     return false;
 }
+
+// All tested depths lie on one previous-camera ray. For homogeneous
+// q(z) = base + slope*z, their world-space separation is
+// |slope.xyz*base.w - base.xyz*slope.w| * |z-p| / (w(z)*w(p)).
+// Cancel the common ray metric from every relative test; retain it for the
+// absolute 0.001-world-unit floor. This also removes translation before the
+// subtraction for infinite perspective (base.w=0) and orthographic (slope.w=0).
+fn surface_history_valid(raw_uv: vec2<f32>, predicted_depth: f32, dimensions: vec2<i32>) -> bool {
+    if (!inside_view(raw_uv) || predicted_depth <= 0.0) { return false; }
+    let previous_uv = raw_uv - u_params.jitter.zw * vec2<f32>(0.5, -0.5);
+    let ndc = previous_uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let inverse_vp = u_params.previous_inverse_view_projection;
+    let base = inverse_vp * vec4<f32>(ndc, 0.0, 1.0);
+    let slope = inverse_vp[2];
+    let predicted_w = base.w + slope.w * predicted_depth;
+    let near_w = base.w + slope.w;
+    let depth_step = max(predicted_depth * 0.001, 0.00000006);
+    let upper_depth = min(1.0, predicted_depth + depth_step);
+    let lower_depth = max(predicted_depth * 0.5, predicted_depth - depth_step);
+    let upper_w = base.w + slope.w * upper_depth;
+    let lower_w = base.w + slope.w * lower_depth;
+    let ray_metric = length(slope.xyz * base.w - base.xyz * slope.w);
+    // max(w, 1e-10) makes the old transform piecewise projective. Preserve
+    // that behavior for extreme far depths or degenerate projection rays.
+    if (min(min(predicted_w, near_w), min(upper_w, lower_w)) <= 1e-10 || ray_metric <= 0.0) {
+        return surface_history_valid_fallback(raw_uv, predicted_depth, dimensions);
+    }
+    let quantization = max(abs(upper_depth - predicted_depth) / upper_w,
+        abs(lower_depth - predicted_depth) / lower_w);
+    let scalar_tolerance = max(0.001 * predicted_w / ray_metric,
+        max(DEPTH_REJECTION_TOLERANCE * abs(1.0 - predicted_depth) / near_w,
+            2.0 * quantization));
+    let footprint = vec2<i32>(floor(raw_uv * vec2<f32>(dimensions) - 0.5));
+    for (var y = 0; y <= 1; y++) {
+        for (var x = 0; x <= 1; x++) {
+            let coord = clamp(footprint + vec2<i32>(x, y), vec2<i32>(0), dimensions - 1);
+            let depth = textureLoad(t_history_depth, coord, 0);
+            if (depth <= 0.0) { continue; }
+            let sample_w = base.w + slope.w * depth;
+            if (sample_w <= 1e-10) {
+                return surface_history_valid_fallback(raw_uv, predicted_depth, dimensions);
+            }
+            if (abs(depth - predicted_depth) <= scalar_tolerance * sample_w) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// END TAA DEPTH HISTORY HELPERS
 
 // ── Variance Clipping (soft AABB in YCoCg space) ────────────────────────
 

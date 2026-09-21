@@ -34,6 +34,10 @@ mod ltc_shader_tests;
 mod taa_shader_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "taa_depth_bench_tests.rs"]
+mod taa_depth_bench_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "material_coverage_tests.rs"]
 mod material_coverage_tests;
 
