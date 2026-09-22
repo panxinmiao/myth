@@ -1967,6 +1967,7 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.resource_manager.frame_index(),
                 &self.ctx.scene.ssgi.uniforms,
                 (self.frame_config.width, self.frame_config.height),
+                taa_snapshot.and_then(|snapshot| snapshot.previous_color()),
                 GlobalStateKey::new(self.ctx.render_state.id, self.ctx.extracted_scene.scene_id),
             )
         });
@@ -3122,7 +3123,9 @@ impl<'a> FrameComposer<'a> {
                         if ssgi_enabled {
                             let ssgi_out = self.ctx.ssgi_pass.add_to_graph(
                                 c,
-                                ssgi_snapshot.expect("SSGI snapshot missing"),
+                                ssgi_snapshot
+                                    .expect("SSGI snapshot missing")
+                                    .with_followup_resolve(ssr_enabled || taa_enabled),
                                 active_color,
                                 scene_depth,
                                 scene_hiz.expect("SSGI requires Hi-Z pyramid"),
@@ -3135,6 +3138,7 @@ impl<'a> FrameComposer<'a> {
                                 opaque_out
                                     .material_mrt
                                     .expect("SSGI requires opaque material MRT"),
+                                env_dependency_pmrem,
                             );
 
                             #[cfg(feature = "debug_view")]

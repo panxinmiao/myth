@@ -14,18 +14,15 @@
 @group(1) @binding(6) var s_linear: sampler;
 @group(1) @binding(7) var s_point: sampler;
 @group(1) @binding(8) var<uniform> u_ssgi: SsgiUniforms;
-@group(1) @binding(9) var t_history_moments: texture_2d<f32>;
 
 struct TemporalOutput {
     @location(0) indirect: vec4<f32>,
     @location(1) history_meta: vec4<f32>,
-    @location(2) moments: vec2<f32>,
 };
 
 struct HistorySample {
     color: vec3<f32>,
     history_len: f32,
-    moments: vec2<f32>,
     valid: bool,
 };
 
@@ -42,6 +39,10 @@ fn ssgi_view_to_world_normal(normal: vec3<f32>) -> vec3<f32> {
 
 fn luminance(color: vec3<f32>) -> f32 {
     return dot(max(color, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn perceptual_luma(color: vec3<f32>) -> f32 {
+    return log2(1.0 + luminance(color));
 }
 
 fn sign_not_zero(v: f32) -> f32 {
@@ -124,8 +125,7 @@ fn sample_valid_history(
     let frac = fract(sample_pos);
 
     var color_sum = vec3<f32>(0.0);
-    var inverse_count_sum = 0.0;
-    var moments_sum = vec2<f32>(0.0);
+    var history_len_sum = 0.0;
     var weight_sum = 0.0;
 
     for (var y: i32 = 0; y <= 1; y++) {
@@ -152,80 +152,24 @@ fn sample_valid_history(
             let weight = bilinear_weight_x * bilinear_weight_y;
 
             color_sum += hist_indirect.rgb * weight;
-            // Reprojected taps may share the same temporal samples. Averaging
-            // inverse counts conservatively avoids inventing independent history.
-            inverse_count_sum += weight / max(hist_indirect.a, 1.0);
-            moments_sum += textureLoad(t_history_moments, coord, 0).rg * weight;
+            history_len_sum += hist_indirect.a * weight;
             weight_sum += weight;
         }
     }
 
     if (weight_sum <= 1e-4) {
-        return HistorySample(vec3<f32>(0.0), 0.0, vec2<f32>(0.0), false);
+        return HistorySample(vec3<f32>(0.0), 0.0, false);
     }
 
-    return HistorySample(color_sum / weight_sum, weight_sum / max(inverse_count_sum, 1e-4),
-        moments_sum / weight_sum, true);
+    return HistorySample(color_sum / weight_sum, history_len_sum / weight_sum, true);
 }
 
 {$ include 'entry/features/ssgi/sampling' $}
-
-// Alpha carries effective sample count: 1 / sum(weight²), not elapsed frames.
-// This remains valid after the running average becomes an exponential average.
-fn ssgi_accumulated_sample_count(previous_count: f32, current_weight: f32) -> f32 {
-    let history_weight = 1.0 - current_weight;
-    return 1.0 / max(history_weight * history_weight / max(previous_count, 1.0)
-        + current_weight * current_weight, 1e-4);
-}
-
-fn ssgi_temporal_variance(moments: vec2<f32>, sample_count: f32) -> f32 {
-    // Debias the weighted second central moment, then estimate variance of
-    // the accumulated mean. A single sample needs the spatial fallback below.
-    if (sample_count <= 1.0001) {
-        return 0.0;
-    }
-    return max(moments.y - moments.x * moments.x, 0.0)
-        / max(sample_count - 1.0, 1e-4);
-}
-
-fn ssgi_short_history_variance(raw_pixel: vec2<i32>, raw_extent: vec2<i32>,
-    current_normal: vec3<f32>, current_linear: f32) -> f32 {
-    var luma_m1 = 0.0;
-    var luma_m2 = 0.0;
-    var spatial_weight_sum = 0.0;
-    for (var y: i32 = -2; y <= 2; y++) {
-        for (var x: i32 = -2; x <= 2; x++) {
-            let sample_coord = clamp(raw_pixel + vec2<i32>(x, y), vec2<i32>(0, 0), raw_extent - vec2<i32>(1, 1));
-            let sample_uv = resolve_full_uv(vec2<u32>(sample_coord));
-            let sample_depth = textureSampleLevel(t_depth, s_point, sample_uv, 0u);
-            let packed_normal = textureSampleLevel(t_normal, s_point, sample_uv, 0.0);
-            if (sample_depth <= 0.0 || packed_normal.a < 0.5) {
-                continue;
-            }
-            let normal_agreement = dot(current_normal,
-                ssgi_view_to_world_normal(unpack_view_normal(packed_normal)));
-            let depth_delta = abs(linearize_depth(sample_depth) - current_linear);
-            if (normal_agreement < u_ssgi.reprojection_params.y
-                || depth_delta > u_ssgi.reprojection_params.z * max(current_linear, 1.0)) {
-                continue;
-            }
-            let sample_luma = luminance(get_safe_raw_color(sample_coord, raw_extent).rgb);
-            let weight = exp(-0.5 * f32(x * x + y * y));
-            luma_m1 += sample_luma * weight;
-            luma_m2 += sample_luma * sample_luma * weight;
-            spatial_weight_sum += weight;
-        }
-    }
-
-    let mean = luma_m1 / max(spatial_weight_sum, 1e-4);
-    return max(luma_m2 / max(spatial_weight_sum, 1e-4) - mean * mean, 0.0);
-}
 
 fn ssgi_resolve_temporal(in: VertexOutput) -> TemporalOutput {
     var out: TemporalOutput;
     out.indirect = vec4<f32>(0.0);
     out.history_meta = vec4<f32>(0.0);
-    out.moments = vec2<f32>(0.0);
 
     let half_pixel = vec2<u32>(in.position.xy);
     let raw_extent = vec2<i32>(textureDimensions(t_raw_indirect));
@@ -246,6 +190,8 @@ fn ssgi_resolve_temporal(in: VertexOutput) -> TemporalOutput {
 
     var moment1 = vec3<f32>(0.0);
     var moment2 = vec3<f32>(0.0);
+    var luma_m1 = 0.0;
+    var luma_m2 = 0.0;
 
     for (var y: i32 = -1; y <= 1; y++) {
         for (var x: i32 = -1; x <= 1; x++) {
@@ -257,14 +203,22 @@ fn ssgi_resolve_temporal(in: VertexOutput) -> TemporalOutput {
     }
 
 
+    // Retain the baseline filter's log-luminance neighbourhood variance. It
+    // describes this frame's raw signal and is shared by every spatial level.
+    for (var y: i32 = -2; y <= 2; y++) {
+        for (var x: i32 = -2; x <= 2; x++) {
+            let sample_coord = clamp(raw_pixel + vec2<i32>(x, y), vec2<i32>(0, 0), raw_extent - vec2<i32>(1, 1));
+            let sample_luma = perceptual_luma(get_safe_raw_color(sample_coord, raw_extent).rgb);
+            luma_m1 += sample_luma;
+            luma_m2 += sample_luma * sample_luma;
+        }
+    }
+
     let mean = moment1 / 9.0;
     let variance = max(moment2 / 9.0 - mean * mean, vec3<f32>(0.0));
     let std_dev = sqrt(variance);
-    // RGB is accumulated linearly, so its luminance moments must use the same
-    // domain. Moments of log(raw) underestimate sparse bright-sample noise.
-    let current_luma = luminance(current_raw.rgb);
-    let current_moments = vec2<f32>(current_luma, current_luma * current_luma);
-    var accumulated_moments = current_moments;
+    let luma_mean = luma_m1 / 25.0;
+    let spatial_variance = max(luma_m2 / 25.0 - luma_mean * luma_mean, 1e-4);
 
     var indirect = vec4<f32>(current_raw.rgb, max(current_raw.a, 1.0));
     var accepted_history = false;
@@ -290,29 +244,12 @@ fn ssgi_resolve_temporal(in: VertexOutput) -> TemporalOutput {
             if (history.valid) {
                 let current_weight = max(u_ssgi.reprojection_params.x, 1.0 / (history.history_len + 1.0));
                 let dynamic_gamma = u_ssgi.temporal_params.x * mix(2.0, 1.0, clamp(current_weight, 0.0, 1.0));
-                // A single frame's sparse ray neighbourhood may contain only
-                // misses. That is not evidence that valid indirect light has
-                // vanished. Keep the raw temporal uncertainty (not variance
-                // of its mean) as a floor for the clipping envelope, in the
-                // history colour's chromaticity. Spatially uniform constant
-                // signals still have zero uncertainty and respond immediately.
-                let history_luma = luminance(history.color);
-                // The first spatial level also contributes neighbouring rays
-                // to history. Its mean can differ from this pixel's raw moments;
-                // include that difference in the uncertainty around history.
-                let history_mean_delta = history_luma - history.moments.x;
-                let history_sigma = sqrt(max(history.moments.y
-                    - history.moments.x * history.moments.x, 0.0)
-                    + history_mean_delta * history_mean_delta);
-                let history_chroma = history.color / max(history_luma, 1e-4);
-                let clip_sigma = max(std_dev, history_chroma * history_sigma);
-                let box_extent = max(clip_sigma * dynamic_gamma, vec3<f32>(1e-4));
+                let box_extent = max(std_dev * dynamic_gamma, vec3<f32>(1e-4));
                 let clipped_history = clip_towards_aabb_center(history.color, mean, box_extent);
                 indirect = vec4<f32>(
                     mix(clipped_history, current_raw.rgb, current_weight),
-                    ssgi_accumulated_sample_count(history.history_len, current_weight)
+                    min(history.history_len + 1.0, 32.0)
                 );
-                accumulated_moments = mix(history.moments, current_moments, current_weight);
                 accepted_history = true;
             }
         }
@@ -323,22 +260,8 @@ fn ssgi_resolve_temporal(in: VertexOutput) -> TemporalOutput {
     }
 
     out.indirect = indirect;
-    let temporal_variance = ssgi_temporal_variance(accumulated_moments, indirect.a);
-    // Newly revealed pixels cannot estimate temporal variance reliably. Gather
-    // only the same surface and fade this conservative fallback out by 4 samples.
-    let short_history = clamp((4.0 - indirect.a) / 3.0, 0.0, 1.0);
-    var filtered_variance = temporal_variance;
-    if (short_history > 0.0) {
-        let spatial_variance = ssgi_short_history_variance(raw_pixel, raw_extent,
-            current_normal, current_linear);
-        filtered_variance = max(filtered_variance,
-            spatial_variance * short_history / max(indirect.a, 1.0));
-    }
-    // Metadata is RGBA16F even though the moments are RG32F. Saturate only
-    // uncertainty when a custom firefly limit permits very bright samples.
     out.history_meta = vec4<f32>(oct_encode(current_normal), log2(1.0 + current_linear),
-        min(filtered_variance, 65504.0));
-    out.moments = accumulated_moments;
+        min(spatial_variance, 65504.0));
     return out;
 }
 

@@ -29,8 +29,17 @@ fn linearize_depth(z: f32) -> f32 {
 
 {$ include 'entry/features/ssgi/sampling' $}
 
+struct MergeOutput {
+    @location(0) merged_color: vec4<f32>,
+    @location(1) source_depth: f32,
+};
+
+fn merge_output(color: vec4<f32>, depth: f32) -> MergeOutput {
+    return MergeOutput(color, depth);
+}
+
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOutput) -> MergeOutput {
     let scene_color = textureSampleLevel(t_scene_color, s_point, in.uv, 0.0);
     let material_data = textureSampleLevel(t_material_data, s_point, in.uv, 0.0);
     let albedo = material_data.rgb;
@@ -38,7 +47,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let full_depth = textureSampleLevel(t_depth, s_point, in.uv, 0u);
     let full_normal_packed = textureSampleLevel(t_normal, s_point, in.uv, 0.0);
     if (full_depth <= 0.0 || full_normal_packed.a < 0.5) {
-        return scene_color;
+        return merge_output(scene_color, full_depth);
     }
 
     let full_linear = linearize_depth(full_depth);
@@ -86,10 +95,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     if (sum_weight <= 1e-4) {
         // Every candidate failed geometry validation. Keep the base lighting.
-        return scene_color;
+        return merge_output(scene_color, full_depth);
     }
 
     let indirect = sum_color / sum_weight;
     let contribution = indirect * albedo * u_ssgi.ray_params.x;
-    return vec4<f32>(scene_color.rgb + contribution, scene_color.a);
+    return merge_output(vec4<f32>(scene_color.rgb + contribution, scene_color.a), full_depth);
 }

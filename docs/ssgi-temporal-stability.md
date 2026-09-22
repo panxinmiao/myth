@@ -1,5 +1,8 @@
 # SSGI temporal stability follow-up
 
+> Historical implementation: the estimator described here is superseded by
+> the [SSGI reference restoration](ssgi-reference-restoration.md).
+
 The previous [SSGI noise correction](ssgi-noise-followup.md) removed much of
 the visible grain, but the user's remaining shadow flicker is reproducible.
 This follow-up starts at `b9332c74` and isolates loss of valid temporal light in

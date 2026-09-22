@@ -12,6 +12,7 @@ const SSGI_MAX_STEPS: u32 = {{ ssgi_max_steps }}u;
 @group(1) @binding(1) var t_normal: texture_2d<f32>;
 @group(1) @binding(2) var t_source_color: texture_2d<f32>;
 @group(1) @binding(3) var t_hiz: texture_2d<f32>;
+@group(1) @binding(4) var t_pmrem: texture_cube<f32>;
 @group(1) @binding(5) var s_linear: sampler;
 @group(1) @binding(6) var s_point: sampler;
 @group(1) @binding(7) var<uniform> u_ssgi: SsgiUniforms;
@@ -21,6 +22,8 @@ $$ else
 @group(1) @binding(8) var t_blue_noise: texture_2d<f32>;
 $$ endif
 @group(1) @binding(9) var s_blue_noise: sampler;
+@group(1) @binding(10) var t_velocity: texture_2d<f32>;
+@group(1) @binding(11) var t_source_depth: texture_2d<f32>;
 
 {$ include 'entry/utility/blue_noise' $}
 
@@ -105,6 +108,72 @@ fn edge_vignette(uv: vec2<f32>) -> f32 {
     return 1.0 - smoothstep(fade_start, fade_end, max(edge_dist.x, edge_dist.y));
 }
 
+fn sample_environment(view_dir: vec3<f32>) -> vec3<f32> {
+    let view_rotation = mat3x3<f32>(u_render_state.view_matrix[0].xyz,
+        u_render_state.view_matrix[1].xyz, u_render_state.view_matrix[2].xyz);
+    var world_dir = normalize(transpose(view_rotation) * view_dir);
+    let s = sin(u_environment.env_map_rotation);
+    let c = cos(u_environment.env_map_rotation);
+    world_dir = vec3<f32>(world_dir.x * c - world_dir.z * s,
+        world_dir.y, world_dir.x * s + world_dir.z * c);
+    let env = textureSampleLevel(t_pmrem, s_linear, world_dir,
+        u_environment.env_map_max_mip_level * 0.5).rgb;
+    return env * u_environment.env_map_intensity + u_environment.ambient_light;
+}
+
+// Both sources belong to the previous submitted frame. TAA's resolved color
+// uses an unjittered output grid; our merged source and its depth use the raster
+// grid. Reproject the ray HIT, rather than the receiving surface or current UV.
+fn sample_source_history(ray_uv: vec2<f32>, geometry_uv: vec2<f32>) -> vec4<f32> {
+    if ((u_ssgi.frame_params.w & 2u) == 0u || (u_ssgi.frame_params.w & 4u) != 0u) {
+        return vec4<f32>(0.0);
+    }
+    let motion = textureLoad(t_velocity, vec2<i32>(geometry_uv * u_ssgi.full_resolution.xy), 0);
+    if (motion.w < 0.5 || motion.z <= 0.0 || motion.z > 1.0) {
+        return vec4<f32>(0.0);
+    }
+    let previous_unjittered_uv = jittered_to_unjittered_uv(ray_uv) - motion.xy;
+    let previous_jitter = u_render_state.prev_jitter * vec2<f32>(0.5, -0.5);
+    let source_is_taa = (u_ssgi.frame_params.w & 8u) != 0u;
+    let source_uv = previous_unjittered_uv + select(previous_jitter, vec2<f32>(0.0), source_is_taa);
+    if (any(source_uv < vec2<f32>(0.0)) || any(source_uv > vec2<f32>(1.0))) {
+        return vec4<f32>(0.0);
+    }
+    let expected_depth = projection_depth_to_view_depth(
+        u_render_state.prev_unjittered_projection_inverse, motion.z);
+    let depth_tolerance = projection_depth_quantization_tolerance(
+        u_render_state.prev_unjittered_projection_inverse, motion.z)
+        + u_ssgi.reprojection_params.z * max(expected_depth, 1.0);
+    let size = vec2<i32>(textureDimensions(t_source_color));
+    let source_pixel = source_uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(source_pixel));
+    let fraction = fract(source_pixel);
+    var color = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    // Validate the bilinear footprint so a newly revealed hit does not borrow
+    // bright history across a foreground silhouette. Depth is always rasterized,
+    // including when the selected color was resolved by TAA.
+    for (var y = 0; y <= 1; y++) {
+        for (var x = 0; x <= 1; x++) {
+            let coord = base + vec2<i32>(x, y);
+            if (any(coord < vec2<i32>(0)) || any(coord >= size)) { continue; }
+            let color_uv = (vec2<f32>(coord) + vec2<f32>(0.5)) / vec2<f32>(size);
+            let depth_uv = color_uv + select(vec2<f32>(0.0), previous_jitter, source_is_taa);
+            if (any(depth_uv < vec2<f32>(0.0)) || any(depth_uv >= vec2<f32>(1.0))) { continue; }
+            let depth = textureLoad(t_source_depth, vec2<i32>(depth_uv * vec2<f32>(size)), 0).r;
+            let previous_depth = projection_depth_to_view_depth(
+                u_render_state.prev_unjittered_projection_inverse, depth);
+            if (depth <= 0.0 || abs(previous_depth - expected_depth) > depth_tolerance) { continue; }
+            let weight = select(1.0 - fraction.x, fraction.x, x == 1)
+                * select(1.0 - fraction.y, fraction.y, y == 1);
+            color += max(textureLoad(t_source_color, coord, 0).rgb, vec3<f32>(0.0)) * weight;
+            weight_sum += weight;
+        }
+    }
+    if (weight_sum <= 1e-4) { return vec4<f32>(0.0); }
+    return vec4<f32>(color / weight_sum, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let half_pixel = vec2<u32>(in.position.xy);
@@ -123,9 +192,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let ray_dir = normalize(make_tangent_basis(view_normal) * cosine_hemisphere(random));
 
-    // Base shading already includes environment illumination. Screen misses
-    // contribute no additional bounce; only on-screen incident radiance is added.
-    let fallback = vec3<f32>(0.0);
+    // Preserve the established SSGI look: environment fills screen misses and
+    // invalid history while the previous stabilized scene supplies visible hits.
+    let fallback = sample_environment(ray_dir) * u_ssgi.lighting_params.x;
     let max_distance = u_ssgi.ray_params.y;
     let thickness = u_ssgi.ray_params.z;
     let trace_start_distance = max(u_ssgi.ray_params.w, 0.01);
@@ -222,10 +291,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Geometry validation uses the hit texel above, while radiance follows the
     // continuous ray intersection so a smooth source does not step by texels.
     let hit_unjittered_uv = jittered_to_unjittered_uv(trace.ray_uv);
-    let source_color = max(textureSampleLevel(t_source_color, s_linear, trace.ray_uv, 0.0).rgb,
-        vec3<f32>(0.0)) * edge_vignette(hit_unjittered_uv);
+    let history = sample_source_history(trace.ray_uv, trace.uv);
+    let source_color = mix(fallback, history.rgb, history.a * edge_vignette(hit_unjittered_uv));
 
-    // Cosine-weighted hemisphere sampling already accounts for the receiving
-    // cosine/PDF. Radiance does not attenuate with the distance to the hit.
-    return vec4<f32>(source_color, 1.0);
+    // These are the reference implementation's artistic attenuation terms;
+    // retaining them is intentional and is not an unbiased transport estimator.
+    let hit_view_pos = reconstruct_view_position(trace.ray_uv, hit_depth);
+    let travel = length(hit_view_pos - view_pos);
+    let attenuation = 1.0 / (1.0 + travel * travel * 0.25);
+    return vec4<f32>(source_color * bounce_visibility * attenuation, 1.0);
 }

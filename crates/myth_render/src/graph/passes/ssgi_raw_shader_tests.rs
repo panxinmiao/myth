@@ -2,10 +2,36 @@
 //! A zero-valued noise texture selects the receiver normal as the sampled ray.
 
 use super::*;
+use myth_resources::uniforms::EnvironmentUniforms;
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 8;
 const RECEIVER_X: u32 = 16;
+
+#[derive(Clone, Copy)]
+struct SourceHistory {
+    motion_uv: f32,
+    current_jitter_uv: f32,
+    previous_jitter_uv: f32,
+    taa_grid: bool,
+    source_valid: bool,
+    motion_valid: bool,
+    depth_override: Option<f32>,
+}
+
+impl Default for SourceHistory {
+    fn default() -> Self {
+        Self {
+            motion_uv: 0.0,
+            current_jitter_uv: 0.0,
+            previous_jitter_uv: 0.0,
+            taa_grid: false,
+            source_valid: true,
+            motion_valid: true,
+            depth_override: None,
+        }
+    }
+}
 
 struct RawFixture {
     gpu: crate::core::WgpuContext,
@@ -17,7 +43,10 @@ struct RawFixture {
     depth: wgpu::TextureView,
     normal: wgpu::Texture,
     hiz: wgpu::Texture,
+    motion: wgpu::Texture,
+    source_depth: wgpu::Texture,
     output: wgpu::Texture,
+    camera: wgpu::Buffer,
     settings: wgpu::Buffer,
     readback: wgpu::Buffer,
     projection: glam::Mat4,
@@ -35,8 +64,10 @@ impl RawFixture {
         .expect("raw SSGI ray fixture GPU");
         let device = &gpu.device;
         let bindings = format!(
-            "{}\n@group(0) @binding(0) var<uniform> u_render_state: RenderStateUniforms;",
+            "{}\n{}\n@group(0) @binding(0) var<uniform> u_render_state: RenderStateUniforms;\n\
+            @group(0) @binding(1) var<uniform> u_environment: EnvironmentUniforms;",
             RenderStateUniforms::wgsl_struct_def("RenderStateUniforms"),
+            EnvironmentUniforms::wgsl_struct_def("EnvironmentUniforms"),
         );
         let mut options = global_shader_options(&bindings);
         options.inject_code("ssgi_max_steps", "16");
@@ -156,6 +187,32 @@ impl RawFixture {
             HEIGHT,
             wgpu::TextureFormat::R32Float,
         );
+        let motion = texture(
+            "source surface motion",
+            WIDTH,
+            HEIGHT,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let source_depth = texture(
+            "previous source surface depth",
+            WIDTH,
+            HEIGHT,
+            wgpu::TextureFormat::R32Float,
+        );
+        let environment = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("black environment"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
         let noise = texture(
             "deterministic hemisphere sample",
             1,
@@ -200,12 +257,18 @@ impl RawFixture {
             projection_inverse: projection.inverse(),
             unjittered_projection_matrix: projection,
             unjittered_projection_inverse: projection.inverse(),
+            prev_unjittered_projection_inverse: projection.inverse(),
             camera_near: 0.1,
             ..Default::default()
         };
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("analytic orthographic camera"),
             contents: bytemuck::bytes_of(&camera),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let environment_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("black fixture environment"),
+            contents: bytemuck::bytes_of(&EnvironmentUniforms::default()),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let settings = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -222,14 +285,26 @@ impl RawFixture {
         let global = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: environment_buffer.as_entire_binding(),
+                },
+            ],
         });
         let normal_view = normal.create_view(&Default::default());
         let source_view = source.create_view(&Default::default());
         let hiz_view = hiz.create_view(&Default::default());
+        let motion_view = motion.create_view(&Default::default());
+        let source_depth_view = source_depth.create_view(&Default::default());
+        let environment_view = environment.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
         let noise_view = noise.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(if cfg!(feature = "advanced_noise") {
                 wgpu::TextureViewDimension::D2Array
@@ -259,6 +334,10 @@ impl RawFixture {
                     resource: wgpu::BindingResource::TextureView(&hiz_view),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&environment_view),
+                },
+                wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::Sampler(&linear),
                 },
@@ -277,6 +356,14 @@ impl RawFixture {
                 wgpu::BindGroupEntry {
                     binding: 9,
                     resource: wgpu::BindingResource::Sampler(&point),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(&motion_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(&source_depth_view),
                 },
             ],
         });
@@ -304,7 +391,10 @@ impl RawFixture {
             depth,
             normal,
             hiz,
+            motion,
+            source_depth,
             output,
+            camera: camera_buffer,
             settings,
             readback,
             projection,
@@ -328,6 +418,23 @@ impl RawFixture {
         plane_depth: f32,
         max_distance: f32,
         gap: Option<(u32, u32, f32)>,
+    ) -> ([f32; 4], f32) {
+        self.render_with_history(
+            direction,
+            plane_depth,
+            max_distance,
+            gap,
+            SourceHistory::default(),
+        )
+    }
+
+    fn render_with_history(
+        &self,
+        direction: glam::Vec3,
+        plane_depth: f32,
+        max_distance: f32,
+        gap: Option<(u32, u32, f32)>,
+        history: SourceHistory,
     ) -> ([f32; 4], f32) {
         let packed = (direction.normalize() * 0.5 + glam::Vec3::splat(0.5))
             .to_array()
@@ -397,6 +504,67 @@ impl RawFixture {
             },
             self.hiz.size(),
         );
+        let previous_depths: Vec<f32> = depths
+            .iter()
+            .map(|&current_depth| {
+                history.depth_override.map_or(current_depth, |depth| {
+                    self.projection
+                        .project_point3(glam::Vec3::new(0.0, 0.0, -depth))
+                        .z
+                })
+            })
+            .collect();
+        self.gpu.queue.write_texture(
+            self.source_depth.as_image_copy(),
+            bytemuck::cast_slice(&previous_depths),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(WIDTH * 4),
+                rows_per_image: Some(HEIGHT),
+            },
+            self.source_depth.size(),
+        );
+        let motions: Vec<u16> = depths
+            .iter()
+            .flat_map(|&depth| {
+                [
+                    history.motion_uv,
+                    0.0,
+                    depth,
+                    if history.motion_valid { 1.0 } else { 0.0 },
+                ]
+                .map(|value| half::f16::from_f32(value).to_bits())
+            })
+            .collect();
+        self.gpu.queue.write_texture(
+            self.motion.as_image_copy(),
+            bytemuck::cast_slice(&motions),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(WIDTH * 8),
+                rows_per_image: Some(HEIGHT),
+            },
+            self.motion.size(),
+        );
+        let jittered_projection = glam::Mat4::from_translation(glam::Vec3::new(
+            2.0 * history.current_jitter_uv,
+            0.0,
+            0.0,
+        )) * self.projection;
+        let camera = RenderStateUniforms {
+            projection_matrix: jittered_projection,
+            projection_inverse: jittered_projection.inverse(),
+            unjittered_projection_matrix: self.projection,
+            unjittered_projection_inverse: self.projection.inverse(),
+            prev_unjittered_projection_inverse: self.projection.inverse(),
+            jitter: glam::Vec2::new(2.0 * history.current_jitter_uv, 0.0),
+            prev_jitter: glam::Vec2::new(2.0 * history.previous_jitter_uv, 0.0),
+            camera_near: 0.1,
+            ..Default::default()
+        };
+        self.gpu
+            .queue
+            .write_buffer(&self.camera, 0, bytemuck::bytes_of(&camera));
         let mut parameters = SsgiSettings::default();
         parameters.update_resolution(WIDTH, HEIGHT);
         {
@@ -407,6 +575,8 @@ impl RawFixture {
             u.merge_params.z = 0.999;
             u.merge_params.w = 1.0;
             u.denoise_params.z = 0;
+            u.frame_params.w =
+                u32::from(history.source_valid) << 1 | u32::from(history.taa_grid) << 3;
         }
         self.gpu.queue.write_buffer(
             &self.settings,
@@ -503,13 +673,14 @@ fn ssgi_raw_preserves_visible_reach_and_continuous_radiance() {
         let pixel = 40.7 + index as f32 * 0.05;
         let delta_x = (pixel - (RECEIVER_X as f32 + 0.5)) / WIDTH as f32 * 2.0;
         let (actual, expected) = fixture.render(glam::Vec3::new(delta_x, 0.0, -0.6), 1.6, 1.3);
-        let error = (actual[0] - expected).abs() * WIDTH as f32;
+        let sampled_u = actual[0] / actual[1];
+        let error = (sampled_u - expected).abs() * WIDTH as f32;
         max_error = max_error.max(error);
         if let Some(previous) = previous {
-            max_step = max_step.max((actual[0] - previous).abs() * WIDTH as f32);
+            max_step = max_step.max((sampled_u - previous).abs() * WIDTH as f32);
         }
-        previous = Some(actual[0]);
-        sweep.push((expected * WIDTH as f32, actual[0] * WIDTH as f32, actual[1]));
+        previous = Some(sampled_u);
+        sweep.push((expected * WIDTH as f32, sampled_u * WIDTH as f32, actual[1]));
     }
     eprintln!("SSGI visible reach {reach:?}");
     eprintln!(
@@ -524,17 +695,17 @@ fn ssgi_raw_preserves_visible_reach_and_continuous_radiance() {
     // the same visible plane was hit at 1.84. Its texel-center color sample
     // stepped by a full pixel across this continuous radiance ramp.
     for (distance, actual, expected) in reach {
-        assert_eq!(
-            actual[1], 1.0,
+        assert!(
+            actual[1] > 0.0,
             "visible hit lost at max_distance={distance}"
         );
         assert!(
-            (actual[0] - expected).abs() * (WIDTH as f32) < 0.08,
+            (actual[0] / actual[1] - expected).abs() * (WIDTH as f32) < 0.08,
             "visible intersection displaced at max_distance={distance}: {actual:?}"
         );
     }
     assert!(
-        sweep.iter().all(|sample| sample.2 == 1.0),
+        sweep.iter().all(|sample| sample.2 > 0.0),
         "the complete plane must remain hit throughout the sweep: {sweep:?}"
     );
     assert!(
@@ -550,12 +721,67 @@ fn ssgi_raw_preserves_visible_reach_and_continuous_radiance() {
         [0.0, 0.0, 0.0, 1.0],
         "a depth hole cannot establish a hit"
     );
-    assert_eq!(
-        later_plane.0[1], 1.0,
+    assert!(
+        later_plane.0[1] > 0.0,
         "a rejected candidate must not terminate the ray"
     );
     assert!(
-        (later_plane.0[0] - later_plane.1).abs() * (WIDTH as f32) < 0.08,
+        (later_plane.0[0] / later_plane.0[1] - later_plane.1).abs() * (WIDTH as f32) < 0.08,
         "the ray must reach the later plane through the gap: {later_plane:?}"
     );
+}
+
+#[test]
+fn ssgi_raw_reprojects_source_radiance_and_rejects_disoccluded_history() {
+    let fixture = RawFixture::new();
+    let direction = glam::Vec3::new((41.25 - 16.5) / 32.0, 0.0, -0.6);
+    // A plane's source radiance is a horizontal ramp. Translating that plane
+    // has a known old texture coordinate, independent of the ray marcher.
+    // The two source grids differ only by the previous raster jitter.
+    for taa_grid in [false, true] {
+        let history = SourceHistory {
+            motion_uv: 0.125,
+            current_jitter_uv: 0.375 / WIDTH as f32,
+            previous_jitter_uv: -0.25 / WIDTH as f32,
+            taa_grid,
+            ..Default::default()
+        };
+        let (actual, current_raster_u) =
+            fixture.render_with_history(direction, 1.6, 1.3, None, history);
+        let expected = current_raster_u - history.current_jitter_uv - history.motion_uv
+            + if taa_grid {
+                0.0
+            } else {
+                history.previous_jitter_uv
+            };
+        assert!(
+            actual[1] > 0.0,
+            "valid source history was rejected: {actual:?}"
+        );
+        assert!(
+            (actual[0] / actual[1] - expected).abs() * (WIDTH as f32) < 0.08,
+            "source moved to the wrong grid (taa={taa_grid}): {actual:?}, expected u={expected}"
+        );
+        for unavailable in [
+            SourceHistory {
+                depth_override: Some(0.4),
+                ..history
+            },
+            SourceHistory {
+                source_valid: false,
+                ..history
+            },
+            SourceHistory {
+                motion_valid: false,
+                ..history
+            },
+        ] {
+            let (actual, _) = fixture.render_with_history(direction, 1.6, 1.3, None, unavailable);
+            assert_eq!(
+                actual,
+                [0.0, 0.0, 0.0, 1.0],
+                "a missing or occluded source must use the black environment"
+            );
+        }
+    }
 }

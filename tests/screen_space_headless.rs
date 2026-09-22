@@ -103,6 +103,12 @@ fn temporal_screen_space_pipeline_survives_runtime_transitions() {
     let box_node = scene.spawn_box(1.2, 1.2, 1.2, box_mat, &engine.assets);
     scene.edit_node(box_node).set_position(0.0, 0.0, 0.0);
 
+    // Transparent draws happen after SSGI and must not overwrite its source history.
+    let glass =
+        PhysicalMaterial::new(Vec4::new(0.2, 0.5, 0.9, 0.35)).with_alpha_mode(AlphaMode::Blend);
+    let glass_node = scene.spawn_box(0.6, 0.8, 0.6, glass, &engine.assets);
+    scene.edit_node(glass_node).set_position(1.0, -0.15, 0.8);
+
     scene.add_light(Light::new_directional(Vec3::ONE, 4.0));
 
     let camera_a = scene.add_camera(Camera::new_perspective(
@@ -197,9 +203,28 @@ fn temporal_screen_space_pipeline_survives_runtime_transitions() {
     render_submitted_frame(&mut engine, "re-enabled warm frame");
     assert_readback(&mut engine, width, height, "re-enabled temporal pipeline");
 
+    // Without SSR or TAA, SSGI supplies the HDR color consumed by later transparent
+    // draws. Warm its own source history, switch to TAA history, and switch back.
+    for (mode, label) in [
+        (AntiAliasingMode::None, "SSGI own source history"),
+        (AntiAliasingMode::taa(), "SSGI TAA source history"),
+        (AntiAliasingMode::None, "SSGI restored own source history"),
+    ] {
+        {
+            let scene = engine.scene_manager.active_scene_mut().unwrap();
+            scene.ssr.set_enabled(false);
+            scene.camera_mut(camera_a).unwrap().set_aa_mode(mode);
+        }
+        for frame in 0..3 {
+            render_submitted_frame(&mut engine, &format!("{label} frame {frame}"));
+        }
+        assert_readback(&mut engine, width, height, label);
+    }
+
     // Exercise the projection contract and ceil reduced grids together.
     {
         let scene = engine.scene_manager.active_scene_mut().unwrap();
+        scene.ssr.set_enabled(true);
         let mut camera = Camera::new_orthographic(3.0, width as f32 / height as f32, 0.1, 100.0);
         camera.set_aa_mode(AntiAliasingMode::taa());
         let id = scene.add_camera(camera);

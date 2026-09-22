@@ -1,5 +1,8 @@
 # SSGI shadow noise follow-up
 
+> Historical implementation: the estimator described here is superseded by
+> the [SSGI reference restoration](ssgi-reference-restoration.md).
+
 The reported regression is visible in the actual `ssgi_cornell` scene: dark
 receiver surfaces and cast-shadow regions retain conspicuous grain. The
 `gaussian-runtime` branch (`1a662cf6`) is the user's visual reference. The

@@ -55,7 +55,7 @@ pub struct SsgiUniforms {
     pub ray_params: Vec4,
     /// (history_alpha, normal_rejection, depth_rejection, blur_depth_sigma)
     pub reprojection_params: Vec4,
-    /// (reserved_legacy_env_weight, hiz_mip_bias, spatial_normal_power, luma_sigma_scale)
+    /// (fallback_env_weight, hiz_mip_bias, spatial_normal_power, luma_phi)
     pub lighting_params: Vec4,
     /// (neighborhood_clamp_gamma, firefly_luma_limit, camera_near, reserved)
     pub temporal_params: Vec4,
@@ -86,7 +86,7 @@ impl Default for SsgiSettings {
             half_resolution: Vec4::new(1.0, 1.0, 1.0, 1.0),
             ray_params: Vec4::new(1.0, 6.0, 0.2, 0.12),
             reprojection_params: Vec4::new(0.12, 0.85, 0.15, 0.75),
-            lighting_params: Vec4::new(1.0, 0.0, 32.0, 4.0),
+            lighting_params: Vec4::new(1.0, 0.0, 32.0, 0.35),
             temporal_params: Vec4::new(1.25, 20.0, 0.1, 0.0),
             merge_params: Vec4::new(32.0, 32.0, 0.82, 1.0),
             frame_params: UVec4::new(0, 16, 0, 0),
@@ -218,8 +218,8 @@ impl SsgiSettings {
         self.uniforms.read().reprojection_params.w
     }
 
-    /// Legacy compatibility setting. Screen misses contribute zero indirect light;
-    /// environment illumination is already present in the base shading.
+    /// Scale environment illumination used when a ray has no valid screen-space
+    /// lighting history, including misses and disoccluded hit points.
     pub fn set_fallback_env_weight(&mut self, weight: f32) {
         self.mark_custom();
         self.uniforms.write().lighting_params.x = weight.clamp(0.0, 1.0);
@@ -250,9 +250,9 @@ impl SsgiSettings {
         self.uniforms.read().lighting_params.z
     }
 
-    /// Set the spatial luminance threshold in standard deviations of the
-    /// accumulated linear-light estimate. Larger values smooth more noise;
-    /// geometry still limits mixing across depth and normal discontinuities.
+    /// Set the spatial filter width relative to the raw log-luminance standard
+    /// deviation. Larger values smooth more noise; depth and normals preserve
+    /// boundaries between surfaces.
     pub fn set_luma_phi(&mut self, phi: f32) {
         self.mark_custom();
         self.uniforms.write().lighting_params.w = phi.max(0.001);
@@ -417,7 +417,7 @@ impl SsgiSettings {
             SsgiQuality::Low => {
                 guard.ray_params = Vec4::new(0.9, 4.5, 0.28, 0.22);
                 guard.reprojection_params = Vec4::new(0.08, 0.80, 0.18, 1.10);
-                guard.lighting_params = Vec4::new(1.0, 0.45, 16.0, 4.0);
+                guard.lighting_params = Vec4::new(1.0, 0.45, 16.0, 0.45);
                 guard.temporal_params = Vec4::new(1.8, 12.0, guard.temporal_params.z, 0.0);
                 guard.merge_params = Vec4::new(16.0, 16.0, 0.76, 1.0);
                 guard.frame_params.y = 8;
@@ -427,7 +427,7 @@ impl SsgiSettings {
             SsgiQuality::Medium => {
                 guard.ray_params = Vec4::new(1.0, 5.5, 0.24, 0.16);
                 guard.reprojection_params = Vec4::new(0.10, 0.84, 0.16, 0.90);
-                guard.lighting_params = Vec4::new(1.0, 0.25, 24.0, 4.0);
+                guard.lighting_params = Vec4::new(1.0, 0.25, 24.0, 0.40);
                 guard.temporal_params = Vec4::new(1.5, 16.0, guard.temporal_params.z, 0.0);
                 guard.merge_params = Vec4::new(24.0, 24.0, 0.79, 1.0);
                 guard.frame_params.y = 12;
@@ -437,7 +437,7 @@ impl SsgiSettings {
             SsgiQuality::High => {
                 guard.ray_params = Vec4::new(1.0, 6.0, 0.20, 0.12);
                 guard.reprojection_params = Vec4::new(0.12, 0.85, 0.15, 0.75);
-                guard.lighting_params = Vec4::new(1.0, 0.0, 32.0, 4.0);
+                guard.lighting_params = Vec4::new(1.0, 0.0, 32.0, 0.35);
                 guard.temporal_params = Vec4::new(1.25, 20.0, guard.temporal_params.z, 0.0);
                 guard.merge_params = Vec4::new(32.0, 32.0, 0.82, 1.0);
                 guard.frame_params.y = 16;
@@ -447,7 +447,7 @@ impl SsgiSettings {
             SsgiQuality::Ultra => {
                 guard.ray_params = Vec4::new(1.0, 8.0, 0.16, 0.08);
                 guard.reprojection_params = Vec4::new(0.16, 0.90, 0.12, 0.55);
-                guard.lighting_params = Vec4::new(1.0, 0.0, 48.0, 4.0);
+                guard.lighting_params = Vec4::new(1.0, 0.0, 48.0, 0.30);
                 guard.temporal_params = Vec4::new(1.0, 24.0, guard.temporal_params.z, 0.0);
                 guard.merge_params = Vec4::new(40.0, 48.0, 0.84, 1.0);
                 guard.frame_params.y = 24;

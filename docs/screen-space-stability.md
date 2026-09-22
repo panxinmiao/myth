@@ -3,6 +3,10 @@
 This implementation verifies and addresses the correctness findings against
 `54d64da2`. The earlier TAA HDR, motion and alpha-coverage fixes remain in place.
 
+The SSGI lighting and denoising model below was later superseded by the
+[SSGI reference restoration](ssgi-reference-restoration.md). Its coordinate,
+motion and history correctness fixes remain applicable.
+
 ## Material and lighting contract
 
 SSR consumes evaluated PBR F0/F90, including metalness, IOR, specular maps and
