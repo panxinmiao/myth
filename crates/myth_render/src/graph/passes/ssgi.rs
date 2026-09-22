@@ -242,7 +242,7 @@ impl SsgiFeature {
             temporal_serial,
             reset,
         );
-        let source_history = histories.plan_set(
+        let source_history = histories.plan_in_place_set(
             source_set_id,
             [source_desc, source_depth_desc],
             temporal_serial,
@@ -355,24 +355,20 @@ impl SsgiFeature {
                 "SSGI_History_Meta_Next",
                 snapshot.indirect_history.next[1],
             );
-            let previous_source = ctx.graph.import_persistent_texture(
-                "SSGI_History_Source_Previous",
-                snapshot
-                    .taa_history
-                    .unwrap_or(snapshot.source_history.previous[0]),
+            // Raw consumes the previous lighting source before Merge replaces
+            // it. Keeping one physical color/depth pair preserves the warm
+            // fallback when TAA is toggled without retaining a second pair.
+            let [source_storage, previous_source_depth] = ctx.graph.import_in_place_history_set(
+                [
+                    "SSGI_History_Source_Previous",
+                    "SSGI_History_Source_Depth_Previous",
+                ],
+                snapshot.source_history,
             );
-            let previous_source_depth = ctx.graph.import_persistent_texture(
-                "SSGI_History_Source_Depth_Previous",
-                snapshot.source_history.previous[1],
-            );
-            let next_source = ctx.graph.import_persistent_texture(
-                "SSGI_History_Source_Next",
-                snapshot.source_history.next[0],
-            );
-            let next_source_depth = ctx.graph.import_persistent_texture(
-                "SSGI_History_Source_Depth_Next",
-                snapshot.source_history.next[1],
-            );
+            let previous_source = snapshot.taa_history.map_or(source_storage, |history| {
+                ctx.graph
+                    .import_persistent_texture("SSGI_TAA_Source_Previous", history)
+            });
             let uniforms_desc = BufferDesc::new(
                 size_of::<SsgiUniforms>() as u64,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -488,49 +484,59 @@ impl SsgiFeature {
                 &[next_indirect, next_meta],
             );
 
-            let merged_color = ctx.graph.add_pass("SSGI_Merge", |builder| {
-                builder.demand_global_state(snapshot.global_state_key);
-                builder.read_texture(current_color);
-                builder.read_texture(clean_indirect);
-                builder.read_texture(material_mrt);
-                builder.read_texture(scene_depth);
-                builder.read_texture(scene_normals);
-                builder.read_buffer(uniforms_buffer);
-                builder.write_texture(next_source);
-                builder.write_texture(next_source_depth);
+            let (merged_color, next_source, next_source_depth) =
+                ctx.graph.add_pass("SSGI_Merge", |builder| {
+                    builder.demand_global_state(snapshot.global_state_key);
+                    builder.read_texture(current_color);
+                    builder.read_texture(clean_indirect);
+                    builder.read_texture(material_mrt);
+                    builder.read_texture(scene_depth);
+                    builder.read_texture(scene_normals);
+                    builder.read_buffer(uniforms_buffer);
+                    let next_source =
+                        builder.replace_texture(source_storage, "SSGI_History_Source_Next");
+                    let next_source_depth = builder
+                        .replace_texture(previous_source_depth, "SSGI_History_Source_Depth_Next");
 
-                let resolved_color = snapshot.copy_output.then(|| {
-                    let source_desc = snapshot.source_history.next[0].desc;
-                    builder.create_texture(
-                        "SSGI_Merged_Color",
-                        TextureDesc::new_2d(
-                            source_desc.size.width,
-                            source_desc.size.height,
-                            HDR_TEXTURE_FORMAT,
-                            wgpu::TextureUsages::RENDER_ATTACHMENT
-                                | wgpu::TextureUsages::TEXTURE_BINDING
-                                | wgpu::TextureUsages::COPY_SRC
-                                | wgpu::TextureUsages::COPY_DST,
+                    let resolved_color = snapshot.copy_output.then(|| {
+                        let source_desc = snapshot.source_history.next[0].desc;
+                        builder.create_texture(
+                            "SSGI_Merged_Color",
+                            TextureDesc::new_2d(
+                                source_desc.size.width,
+                                source_desc.size.height,
+                                HDR_TEXTURE_FORMAT,
+                                wgpu::TextureUsages::RENDER_ATTACHMENT
+                                    | wgpu::TextureUsages::TEXTURE_BINDING
+                                    | wgpu::TextureUsages::COPY_SRC
+                                    | wgpu::TextureUsages::COPY_DST,
+                            ),
+                        )
+                    });
+                    let node = SsgiMergeNode {
+                        global_state_key: snapshot.global_state_key,
+                        feature: merge_feature,
+                        current_color,
+                        clean_indirect,
+                        material_mrt,
+                        scene_depth,
+                        scene_normals,
+                        uniforms: uniforms_buffer,
+                        output_tex: next_source,
+                        output_source_depth: next_source_depth,
+                        resolved_color,
+                        pipeline_id: None,
+                        bind_group: None,
+                    };
+                    (
+                        node,
+                        (
+                            resolved_color.unwrap_or(next_source),
+                            next_source,
+                            next_source_depth,
                         ),
                     )
                 });
-                let node = SsgiMergeNode {
-                    global_state_key: snapshot.global_state_key,
-                    feature: merge_feature,
-                    current_color,
-                    clean_indirect,
-                    material_mrt,
-                    scene_depth,
-                    scene_normals,
-                    uniforms: uniforms_buffer,
-                    output_tex: next_source,
-                    output_source_depth: next_source_depth,
-                    resolved_color,
-                    pipeline_id: None,
-                    bind_group: None,
-                };
-                (node, resolved_color.unwrap_or(next_source))
-            });
             ctx.graph.register_history_commit(
                 snapshot.source_history.commit,
                 &[next_source, next_source_depth],
@@ -1846,7 +1852,7 @@ mod tests {
                 2,
                 false,
             );
-            let source = histories.plan_set(
+            let source = histories.plan_in_place_set(
                 snapshot.source_history.commit.set_id,
                 snapshot.source_history.next.map(|texture| texture.desc),
                 2,

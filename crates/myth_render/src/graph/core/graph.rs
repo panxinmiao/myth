@@ -328,6 +328,7 @@ struct CacheCommitRequest {
 struct PersistentTextureImport {
     node: TextureNodeId,
     spec: super::persistent::PersistentTextureSpec,
+    in_place_history: Option<HistoryCommitToken>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3524,9 +3525,42 @@ impl<'a> RenderGraph<'a> {
             PersistentTextureImport {
                 node: id,
                 spec: texture.spec,
+                in_place_history: None,
             },
         );
         id
+    }
+
+    /// Import a sequential history set with permission for exactly one full
+    /// replacement of each root. General persistent imports still forbid
+    /// aliases; even this opt-in rejects load-preserving or late mutations.
+    pub(crate) fn import_in_place_history_set<const N: usize>(
+        &mut self,
+        names: [&'static str; N],
+        plan: super::persistent::HistoryPlan<N>,
+    ) -> [TextureNodeId; N] {
+        assert!(
+            plan.in_place,
+            "in-place import requires an in-place history plan"
+        );
+        std::array::from_fn(|index| {
+            debug_assert_eq!(plan.previous[index], plan.next[index]);
+            let texture = plan.previous[index];
+            let node = self.import_persistent_texture(names[index], texture);
+            let import = self
+                .storage
+                .persistent_texture_lookup
+                .get_mut(&texture.id)
+                .expect("newly imported history lost its record");
+            assert!(
+                import
+                    .in_place_history
+                    .is_none_or(|token| token == plan.commit),
+                "in-place history imported with conflicting commit tokens"
+            );
+            import.in_place_history = Some(plan.commit);
+            node
+        })
     }
 
     /// Import one exact persistent-buffer plan as a lazy external, non-root
@@ -4336,9 +4370,16 @@ impl<'a> RenderGraph<'a> {
         );
 
         let root_res = &self.storage.resources[root_idx];
+        let persistent = root_res.persistent_texture_id();
         assert!(
-            root_res.persistent_texture_id().is_none(),
-            "persistent textures cannot be versioned or mutated in place"
+            persistent.is_none_or(|id| {
+                !is_mutation
+                    && input_idx == root_idx
+                    && self.storage.persistent_texture_lookup[&id]
+                        .in_place_history
+                        .is_some()
+            }),
+            "persistent textures cannot be versioned or mutated in place without a sequential history replacement"
         );
         assert!(
             root_res.persistent_buffer_id().is_none(),
@@ -4348,7 +4389,11 @@ impl<'a> RenderGraph<'a> {
             root_res.scene_buffer_import_id().is_none(),
             "scene buffer imports cannot be versioned or mutated in place"
         );
-        let kind = root_res.kind.without_external_binding();
+        let kind = if persistent.is_some() {
+            root_res.kind
+        } else {
+            root_res.kind.without_external_binding()
+        };
         let is_external = root_res.is_external;
         let is_output_root = root_res.is_output_root;
 
@@ -4642,6 +4687,28 @@ impl<'a> RenderGraph<'a> {
         &self,
         registry: &mut HistoryRegistry,
     ) -> Result<(), HistoryPublicationFailure> {
+        // Sequential histories have already lost their previous contents once
+        // queued writes execute. Invalidate only actual live writes before any
+        // fallible group preflight, including a partially culled group. A full
+        // successful commit below publishes the replacement as usual.
+        for (&written, import) in &self.storage.persistent_texture_lookup {
+            if let Some(token) = import.in_place_history
+                && std::iter::once(import.node.index() as usize)
+                    .chain(
+                        self.storage
+                            .version_successor_index(import.node.index() as usize),
+                    )
+                    .any(|index| {
+                        self.storage.resources[index]
+                            .producer
+                            .is_some_and(|producer| {
+                                self.storage.passes[producer].reference_count > 0
+                            })
+                    })
+            {
+                registry.note_submitted_in_place_write(token, written);
+            }
+        }
         for request in &self.storage.history_commit_requests {
             if self.persistent_texture_live_writer_count(&request.required_writes)
                 != request.required_writes.len()
@@ -12518,6 +12585,230 @@ mod tests {
         let mut graph = begin_test_frame(&mut storage, &arena);
         let history = graph.import_persistent_texture("History", plan.next[0]);
         graph.create_alias(history, "Mutated_History");
+    }
+
+    #[test]
+    fn sequential_history_publication_invalidates_only_submitted_live_writes() {
+        for (live_members, register, stale_peer) in [
+            (0, true, false),
+            (1, true, false),
+            (2, true, false),
+            (2, false, false),
+            (2, true, true),
+        ] {
+            let mut histories = HistoryRegistry::new();
+            let set = histories.create_set();
+            let descriptors = [dummy_desc(), dummy_desc()];
+            let first = histories.plan_in_place_set(set, descriptors, 1, false);
+            assert!(histories.commit(first.commit, &first.next.map(|texture| texture.id)));
+            let plan = histories.plan_in_place_set(set, descriptors, 2, false);
+            assert!(plan.valid);
+
+            let mut storage = GraphStorage::new();
+            let arena = FrameArena::new();
+            let mut graph = begin_test_frame(&mut storage, &arena);
+            let previous = graph.import_in_place_history_set(["Old_Color", "Old_Depth"], plan);
+            let next = std::array::from_fn::<_, 2, _>(|index| {
+                graph.add_pass("Replace_Sequential_Member", |builder| {
+                    let next = builder.replace_texture(previous[index], "New_Sequential_Member");
+                    if index < live_members {
+                        builder.mark_side_effect();
+                    }
+                    (MockExec, next)
+                })
+            });
+            if register {
+                graph.register_history_commit(plan.commit, &next);
+            }
+            if stale_peer {
+                let peer = histories.create_set();
+                let old = histories.plan_set(peer, [dummy_desc()], 1, false);
+                let texture = graph.import_persistent_texture("Stale_Peer", old.next[0]);
+                graph.add_pass("Stale_Peer_Write", |builder| {
+                    builder.write_texture(texture);
+                    builder.mark_side_effect();
+                    (MockExec, ())
+                });
+                graph.register_history_commit(old.commit, &[texture]);
+                let _ = histories.plan_set(peer, [dummy_desc()], 2, false);
+            }
+            graph.compile_topology();
+            // Compiling or abandoning the attempt does not touch GPU contents.
+            assert!(
+                histories
+                    .plan_in_place_set(set, descriptors, 2, false)
+                    .valid
+            );
+            let publication = graph.commit_histories_for_test(&mut histories);
+            assert_eq!(publication.is_err(), stale_peer);
+            let expected_published = live_members == 2 && register && !stale_peer;
+            let serial = if expected_published { 3 } else { 2 };
+            let retry = histories.plan_in_place_set(set, descriptors, serial, false);
+            assert_eq!(
+                retry.valid,
+                live_members == 0 || expected_published,
+                "live={live_members}, registered={register}, stale peer={stale_peer}"
+            );
+        }
+    }
+
+    #[test]
+    fn sequential_history_gpu_reads_old_contents_before_replacement() {
+        use crate::graph::core::PersistentBufferResolver;
+        use crate::graph::core::context::ViewResolver;
+
+        let gpu = pollster::block_on(WgpuContext::new_headless(
+            &RendererInitConfig::default(),
+            &RendererSettings::default(),
+            1,
+            1,
+            None,
+        ))
+        .expect("headless GPU context required");
+        let descriptor = TextureDesc::new_2d(
+            1,
+            1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Sequential history observations"),
+            size: 6 * 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut histories = HistoryRegistry::new();
+        let set = histories.create_set();
+        let mut persistent_buffers = PersistentBufferRegistry::new();
+        let mut pool = TransientPool::new();
+        let colors = [wgpu::Color::RED, wgpu::Color::GREEN, wgpu::Color::BLUE];
+        let mut physical_id = None;
+        for (frame, &color) in colors.iter().enumerate() {
+            let plan = histories.plan_in_place_set(set, [descriptor], frame as u64 + 1, false);
+            assert_eq!(plan.valid, frame != 0);
+            let mut storage = GraphStorage::new();
+            let arena = FrameArena::new();
+            let mut graph = begin_test_frame(&mut storage, &arena);
+            let [previous] = graph.import_in_place_history_set(["Previous"], plan);
+            // Deliberately declare overwrite before the old reader: only the
+            // compiled physical hazard can protect the previous frame here.
+            let next = graph.add_pass("Replace", |builder| {
+                let next = builder.replace_texture(previous, "Next");
+                (MockExec, next)
+            });
+            graph.add_pass("Read_Old", |builder| {
+                builder.read_texture(previous);
+                builder.mark_side_effect();
+                (MockExec, ())
+            });
+            graph.add_pass("Read_New", |builder| {
+                builder.read_texture(next);
+                builder.mark_side_effect();
+                (MockExec, ())
+            });
+            graph.register_history_commit(plan.commit, &[next]);
+            graph.compile(&mut pool, &gpu.device);
+            graph.materialize_live_persistent_textures(&mut histories, &gpu.device);
+            let actual_id = histories.get_texture_view(plan.previous[0].id).id();
+            assert_eq!(
+                *physical_id.get_or_insert(actual_id),
+                actual_id,
+                "all frames must reuse the same materialized texture"
+            );
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            for &pass in &graph.storage.execution_queue {
+                #[cfg(debug_assertions)]
+                let _scope = graph.storage.logical_access_validation.enter_pass(pass);
+                let views = ViewResolver {
+                    resource_attempt: graph.storage.resource_attempt(),
+                    resources: &graph.storage.resources,
+                    pool: &mut pool,
+                    #[cfg(debug_assertions)]
+                    logical_access_validation: &graph.storage.logical_access_validation,
+                    persistent_resources: &histories,
+                    persistent_buffers: PersistentBufferResolver::new(
+                        &persistent_buffers,
+                        &graph.storage.persistent_buffer_materializations,
+                    ),
+                    asset_textures: graph.storage.asset_texture_imports.resolver(),
+                    scene_buffers: graph.storage.scene_buffer_imports.resolver(),
+                };
+                match graph.storage.passes[pass].name {
+                    "Replace" => {
+                        let view = views.get_texture_view(next);
+                        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("Replace sequential source"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(color),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                    }
+                    name => {
+                        let (texture, observation) = if name == "Read_Old" {
+                            (previous, 0)
+                        } else {
+                            (next, 1)
+                        };
+                        encoder.copy_texture_to_buffer(
+                            views.get_texture_view(texture).texture().as_image_copy(),
+                            wgpu::TexelCopyBufferInfo {
+                                buffer: &readback,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset: (frame * 2 + observation) as u64 * 256,
+                                    bytes_per_row: Some(256),
+                                    rows_per_image: Some(1),
+                                },
+                            },
+                            descriptor.size,
+                        );
+                    }
+                }
+            }
+            let receipt = graph
+                .submit_command_buffer(&gpu.queue, encoder.finish())
+                .unwrap();
+            assert_eq!(
+                graph
+                    .publish_submitted_graph(receipt, &mut persistent_buffers, &mut histories, None)
+                    .unwrap()
+                    .histories,
+                Ok(())
+            );
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                sender.send(result).unwrap();
+            });
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        receiver.recv().unwrap().unwrap();
+        let bytes = readback.slice(..).get_mapped_range();
+        let expected = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        for frame in 0..3 {
+            assert_eq!(
+                &bytes[(frame * 2 + 1) * 256..(frame * 2 + 1) * 256 + 4],
+                &expected[frame]
+            );
+            if frame != 0 {
+                assert_eq!(
+                    &bytes[frame * 2 * 256..frame * 2 * 256 + 4],
+                    &expected[frame - 1],
+                    "old readers must see the previously committed frame, before replacement"
+                );
+            }
+        }
     }
 
     #[test]

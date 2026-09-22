@@ -211,9 +211,11 @@ pub struct HistoryPlan<const N: usize> {
     pub next: [HistoryTextureRef; N],
     pub valid: bool,
     pub commit: HistoryCommitToken,
+    pub(crate) in_place: bool,
 }
 
 struct HistorySetRecord {
+    in_place: bool,
     epoch: u64,
     valid: bool,
     committed_bank: u8,
@@ -226,15 +228,16 @@ struct HistorySetRecord {
 }
 
 impl HistorySetRecord {
-    fn new(descriptors: &[TextureDesc]) -> Self {
+    fn new(descriptors: &[TextureDesc], in_place: bool) -> Self {
         Self {
+            in_place,
             epoch: 0,
             valid: false,
             committed_bank: 0,
             descriptors: descriptors.to_vec(),
             members: descriptors
                 .iter()
-                .map(|_| [PersistentTextureId::new(), PersistentTextureId::new()])
+                .map(|_| Self::new_member(in_place))
                 .collect(),
             last_planned_serial: None,
             last_plan_valid: false,
@@ -243,22 +246,39 @@ impl HistorySetRecord {
         }
     }
 
-    fn reset_for_descriptors(&mut self, descriptors: &[TextureDesc]) -> Vec<PersistentTextureId> {
+    fn new_member(in_place: bool) -> [PersistentTextureId; 2] {
+        let first = PersistentTextureId::new();
+        [
+            first,
+            if in_place {
+                first
+            } else {
+                PersistentTextureId::new()
+            },
+        ]
+    }
+
+    fn reset_for_descriptors(
+        &mut self,
+        descriptors: &[TextureDesc],
+        in_place: bool,
+    ) -> Vec<PersistentTextureId> {
         self.epoch = self.epoch.wrapping_add(1);
         self.valid = false;
         self.committed_bank = 0;
         self.descriptors.clear();
         self.descriptors.extend_from_slice(descriptors);
-        let retired = if self.members.len() == descriptors.len() {
+        let retired = if self.members.len() == descriptors.len() && self.in_place == in_place {
             Vec::new()
         } else {
             let retired = self.members.iter().flatten().copied().collect();
             self.members = descriptors
                 .iter()
-                .map(|_| [PersistentTextureId::new(), PersistentTextureId::new()])
+                .map(|_| Self::new_member(in_place))
                 .collect();
             retired
         };
+        self.in_place = in_place;
         self.last_planned_serial = None;
         self.last_plan_valid = false;
         self.last_commit_serial = None;
@@ -431,17 +451,43 @@ impl HistoryRegistry {
         temporal_serial: u64,
         reset: bool,
     ) -> HistoryPlan<N> {
+        self.plan_set_with_storage(set_id, descriptors, temporal_serial, reset, false)
+    }
+
+    /// Plan histories whose old contents are consumed before a later pass
+    /// completely replaces them. Logical bank tokens still alternate, but each
+    /// member has one physical allocation. Import through the graph's dedicated
+    /// in-place history API so its read-before-overwrite hazards remain visible.
+    pub(crate) fn plan_in_place_set<const N: usize>(
+        &mut self,
+        set_id: HistorySetId,
+        descriptors: [TextureDesc; N],
+        temporal_serial: u64,
+        reset: bool,
+    ) -> HistoryPlan<N> {
+        self.plan_set_with_storage(set_id, descriptors, temporal_serial, reset, true)
+    }
+
+    fn plan_set_with_storage<const N: usize>(
+        &mut self,
+        set_id: HistorySetId,
+        descriptors: [TextureDesc; N],
+        temporal_serial: u64,
+        reset: bool,
+        in_place: bool,
+    ) -> HistoryPlan<N> {
         let (plan, retired_ids) = {
             let record = self
                 .sets
                 .entry(set_id)
-                .or_insert_with(|| HistorySetRecord::new(&descriptors));
+                .or_insert_with(|| HistorySetRecord::new(&descriptors, in_place));
 
-            let descriptors_changed = record.descriptors.as_slice() != descriptors;
+            let descriptors_changed =
+                record.descriptors.as_slice() != descriptors || record.in_place != in_place;
             let reset_applied = reset && record.last_reset_serial != Some(temporal_serial);
             let retired_ids = if descriptors_changed {
                 record.last_reset_serial = Some(temporal_serial);
-                record.reset_for_descriptors(&descriptors)
+                record.reset_for_descriptors(&descriptors, in_place)
             } else if reset_applied {
                 record.invalidate(Some(temporal_serial));
                 Vec::new()
@@ -477,6 +523,7 @@ impl HistoryRegistry {
 
             (
                 HistoryPlan {
+                    in_place,
                     previous,
                     next,
                     valid,
@@ -502,6 +549,29 @@ impl HistoryRegistry {
             );
         }
         plan
+    }
+
+    /// Queue submission has overwritten this allocation, even if publication
+    /// later fails. Discard the old validity without revoking the current token:
+    /// a complete, current commit below may publish the new contents normally.
+    pub(crate) fn note_submitted_in_place_write(
+        &mut self,
+        token: HistoryCommitToken,
+        written: PersistentTextureId,
+    ) {
+        let Some(record) = self.sets.get_mut(&token.set_id) else {
+            return;
+        };
+        if record.in_place
+            && record
+                .members
+                .iter()
+                .any(|member| member.contains(&written))
+        {
+            record.valid = false;
+            record.last_plan_valid = false;
+            record.last_commit_serial = None;
+        }
     }
 
     /// Plan one attempt to populate or consume an ordinary persistent cache.
@@ -1072,6 +1142,37 @@ mod tests {
         assert_eq!(resized.previous[0].id, skipped.next[0].id);
         assert_eq!(resized.next[0].id, skipped.previous[0].id);
         assert_eq!(registry.physical_texture_count(), 0);
+    }
+
+    #[test]
+    fn sequential_history_retries_preserve_only_unsubmitted_contents() {
+        let mut registry = HistoryRegistry::new();
+        let set = registry.create_set();
+        let descriptors = [desc(64), desc(32)];
+        let first = registry.plan_in_place_set(set, descriptors, 1, false);
+        assert!(commit_history(&mut registry, first));
+
+        let next = registry.plan_in_place_set(set, descriptors, 2, false);
+        assert!(next.valid);
+        // An abandoned command buffer never overwrites the published frame.
+        let retry = registry.plan_in_place_set(set, descriptors, 2, false);
+        assert!(retry.valid);
+        assert_eq!(retry.commit, next.commit);
+
+        // Even a partial queued write destroys the paired previous contents.
+        registry.note_submitted_in_place_write(next.commit, next.next[0].id);
+        assert!(!registry.commit(next.commit, &[next.next[0].id]));
+        let retry = registry.plan_in_place_set(set, descriptors, 2, false);
+        assert!(!retry.valid);
+        assert!(commit_history(&mut registry, retry));
+        assert!(registry.plan_in_place_set(set, descriptors, 3, false).valid);
+
+        // A storage-mode change cannot expose two logical banks aliasing one
+        // texture to a consumer that requires simultaneous read/write targets.
+        let ping_pong = registry.plan_set(set, descriptors, 3, false);
+        assert!(!ping_pong.valid);
+        assert_ne!(ping_pong.previous[0].id, ping_pong.next[0].id);
+        assert!(!commit_history(&mut registry, retry));
     }
 
     #[test]
