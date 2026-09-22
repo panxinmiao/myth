@@ -132,6 +132,10 @@ separately, with matched lighting and motion. Further GPU work should profile
 the ray traversal and environment lookup without changing visibility rejection,
 GI intensity, filter weights or temporal stability to obtain a timing win.
 
+The subsequent [shadow diagnosis](ssgi-shadow-followup.md) records controlled
+experiments for that difference. The [temporal-neighborhood optimization](ssgi-temporal-cost.md)
+removes duplicate raw-color reads while retaining this rendering behavior.
+
 Local raw evidence, manifests, archived rejected candidates, per-pass timings
 and image comparisons are under `target/ssgi-source-optimization/`. The accepted
 binary was checked against all eight complete SSGI/TAA/Hi-Z/physical WGSL

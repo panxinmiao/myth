@@ -193,24 +193,21 @@ fn ssgi_resolve_temporal(in: VertexOutput) -> TemporalOutput {
     var luma_m1 = 0.0;
     var luma_m2 = 0.0;
 
-    for (var y: i32 = -1; y <= 1; y++) {
-        for (var x: i32 = -1; x <= 1; x++) {
-            let sample_coord = clamp(raw_pixel + vec2<i32>(x, y), vec2<i32>(0, 0), raw_extent - vec2<i32>(1, 1));
-            let sample_value = get_safe_raw_color(sample_coord, raw_extent).rgb;
-            moment1 += sample_value;
-            moment2 += sample_value * sample_value;
-        }
-    }
-
-
     // Retain the baseline filter's log-luminance neighbourhood variance. It
     // describes this frame's raw signal and is shared by every spatial level.
     for (var y: i32 = -2; y <= 2; y++) {
         for (var x: i32 = -2; x <= 2; x++) {
             let sample_coord = clamp(raw_pixel + vec2<i32>(x, y), vec2<i32>(0, 0), raw_extent - vec2<i32>(1, 1));
-            let sample_luma = perceptual_luma(get_safe_raw_color(sample_coord, raw_extent).rgb);
+            let sample_value = get_safe_raw_color(sample_coord, raw_extent).rgb;
+            let sample_luma = perceptual_luma(sample_value);
             luma_m1 += sample_luma;
             luma_m2 += sample_luma * sample_luma;
+            // Reuse the inner footprint's safe colors for RGB moments. Each
+            // accumulator still visits its taps in the original row order.
+            if (abs(x) <= 1 && abs(y) <= 1) {
+                moment1 += sample_value;
+                moment2 += sample_value * sample_value;
+            }
         }
     }
 
