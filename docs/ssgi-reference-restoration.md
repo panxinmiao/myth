@@ -146,6 +146,12 @@ reference captures. The remaining tall-box difference should be investigated
 separately rather than hidden by lowering GI intensity or changing all
 filters again.
 
+The [source-history optimization follow-up](ssgi-source-optimization.md)
+implements these storage and sampling changes against this restoration's
+captures. It reduces SSGI persistent payload from 32N to 20N bytes while
+preserving all 192 captured frames exactly; it also records the limited GPU
+timing gains and rejected sampling experiment.
+
 Raw artifacts, executable/source manifest, captures, per-pass timings and
 analysis are under `target/ssgi-reference-restoration/`. The frozen executable
 is checked against all eight complete SSGI/TAA/Hi-Z/physical WGSL sources.

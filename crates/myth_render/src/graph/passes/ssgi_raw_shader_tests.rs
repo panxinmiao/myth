@@ -11,24 +11,39 @@ const RECEIVER_X: u32 = 16;
 #[derive(Clone, Copy)]
 struct SourceHistory {
     motion_uv: f32,
+    motion_uv_y: f32,
     current_jitter_uv: f32,
+    current_jitter_uv_y: f32,
     previous_jitter_uv: f32,
+    previous_jitter_uv_y: f32,
     taa_grid: bool,
     source_valid: bool,
     motion_valid: bool,
     depth_override: Option<f32>,
+    // Outside this interval, a nearer surface occluded the old ray hit.
+    visible_depth_columns: Option<(u32, u32)>,
+    visible_depth_rows: Option<(u32, u32)>,
+    ambient_light: f32,
+    edge_fade: (f32, f32),
 }
 
 impl Default for SourceHistory {
     fn default() -> Self {
         Self {
             motion_uv: 0.0,
+            motion_uv_y: 0.0,
             current_jitter_uv: 0.0,
+            current_jitter_uv_y: 0.0,
             previous_jitter_uv: 0.0,
+            previous_jitter_uv_y: 0.0,
             taa_grid: false,
             source_valid: true,
             motion_valid: true,
             depth_override: None,
+            visible_depth_columns: None,
+            visible_depth_rows: None,
+            ambient_light: 0.0,
+            edge_fade: (0.999, 1.0),
         }
     }
 }
@@ -47,6 +62,7 @@ struct RawFixture {
     source_depth: wgpu::Texture,
     output: wgpu::Texture,
     camera: wgpu::Buffer,
+    environment: wgpu::Buffer,
     settings: wgpu::Buffer,
     readback: wgpu::Buffer,
     projection: glam::Mat4,
@@ -76,9 +92,24 @@ impl RawFixture {
             label: Some("production raw SSGI"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
+        // Use the production local layout: automatic reflection treats every
+        // sampled float texture as filterable, including a point gather of R32F.
+        let global_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("raw fixture globals"),
+            entries: &[
+                uniform_buffer(0, wgpu::ShaderStages::FRAGMENT),
+                uniform_buffer(1, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let local_layout = create_raw_layout(device);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("production raw fixture layout"),
+            bind_group_layouts: &[Some(&global_layout), Some(&local_layout)],
+            immediate_size: 0,
+        });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("raw SSGI analytic scene"),
-            layout: None,
+            layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
@@ -248,7 +279,8 @@ impl RawFixture {
             (0..WIDTH * HEIGHT)
                 .map(|i| {
                     let u = ((i % WIDTH) as f32 + 0.5) / WIDTH as f32;
-                    [u, 1.0, 2.0 * u, 1.0]
+                    let v = ((i / WIDTH) as f32 + 0.5) / HEIGHT as f32;
+                    [u, 1.0, v, 1.0]
                 })
                 .collect(),
         );
@@ -269,7 +301,7 @@ impl RawFixture {
         let environment_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("black fixture environment"),
             contents: bytemuck::bytes_of(&EnvironmentUniforms::default()),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let settings = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("raw fixture parameters"),
@@ -395,6 +427,7 @@ impl RawFixture {
             source_depth,
             output,
             camera: camera_buffer,
+            environment: environment_buffer,
             settings,
             readback,
             projection,
@@ -506,8 +539,22 @@ impl RawFixture {
         );
         let previous_depths: Vec<f32> = depths
             .iter()
-            .map(|&current_depth| {
-                history.depth_override.map_or(current_depth, |depth| {
+            .enumerate()
+            .map(|(index, &current_depth)| {
+                let column = index as u32 % WIDTH;
+                let row = index as u32 / WIDTH;
+                let hidden = history
+                    .visible_depth_columns
+                    .is_some_and(|(start, end)| column < start || column >= end)
+                    || history
+                        .visible_depth_rows
+                        .is_some_and(|(start, end)| row < start || row >= end);
+                let depth_override = if hidden {
+                    Some(0.4)
+                } else {
+                    history.depth_override
+                };
+                depth_override.map_or(current_depth, |depth| {
                     self.projection
                         .project_point3(glam::Vec3::new(0.0, 0.0, -depth))
                         .z
@@ -529,7 +576,7 @@ impl RawFixture {
             .flat_map(|&depth| {
                 [
                     history.motion_uv,
-                    0.0,
+                    history.motion_uv_y,
                     depth,
                     if history.motion_valid { 1.0 } else { 0.0 },
                 ]
@@ -548,7 +595,7 @@ impl RawFixture {
         );
         let jittered_projection = glam::Mat4::from_translation(glam::Vec3::new(
             2.0 * history.current_jitter_uv,
-            0.0,
+            -2.0 * history.current_jitter_uv_y,
             0.0,
         )) * self.projection;
         let camera = RenderStateUniforms {
@@ -557,14 +604,28 @@ impl RawFixture {
             unjittered_projection_matrix: self.projection,
             unjittered_projection_inverse: self.projection.inverse(),
             prev_unjittered_projection_inverse: self.projection.inverse(),
-            jitter: glam::Vec2::new(2.0 * history.current_jitter_uv, 0.0),
-            prev_jitter: glam::Vec2::new(2.0 * history.previous_jitter_uv, 0.0),
+            jitter: glam::Vec2::new(
+                2.0 * history.current_jitter_uv,
+                -2.0 * history.current_jitter_uv_y,
+            ),
+            prev_jitter: glam::Vec2::new(
+                2.0 * history.previous_jitter_uv,
+                -2.0 * history.previous_jitter_uv_y,
+            ),
             camera_near: 0.1,
             ..Default::default()
         };
         self.gpu
             .queue
             .write_buffer(&self.camera, 0, bytemuck::bytes_of(&camera));
+        self.gpu.queue.write_buffer(
+            &self.environment,
+            0,
+            bytemuck::bytes_of(&EnvironmentUniforms {
+                ambient_light: glam::Vec3::splat(history.ambient_light),
+                ..Default::default()
+            }),
+        );
         let mut parameters = SsgiSettings::default();
         parameters.update_resolution(WIDTH, HEIGHT);
         {
@@ -572,8 +633,8 @@ impl RawFixture {
             u.ray_params.y = max_distance;
             u.ray_params.z = 0.05;
             u.ray_params.w = 0.12;
-            u.merge_params.z = 0.999;
-            u.merge_params.w = 1.0;
+            u.merge_params.z = history.edge_fade.0;
+            u.merge_params.w = history.edge_fade.1;
             u.denoise_params.z = 0;
             u.frame_params.w =
                 u32::from(history.source_valid) << 1 | u32::from(history.taa_grid) << 3;
@@ -783,5 +844,232 @@ fn ssgi_raw_reprojects_source_radiance_and_rejects_disoccluded_history() {
                 "a missing or occluded source must use the black environment"
             );
         }
+    }
+}
+
+#[test]
+fn ssgi_raw_rejects_occluded_bilinear_taps_and_renormalizes_edges() {
+    let fixture = RawFixture::new();
+    let direction = glam::Vec3::new((41.25 - 16.5) / 32.0, 0.0, -0.6);
+
+    // The ray's old radiance lies between two differently colored columns.
+    // Only one column was visible in the previous frame. Its color must be
+    // recovered exactly, without contribution from the occluding column or
+    // darkening from its discarded interpolation weight.
+    for taa_grid in [false, true] {
+        for previous_jitter_pixels in [-0.75, -0.25, 0.25, 0.75] {
+            let history = SourceHistory {
+                motion_uv: 0.125,
+                current_jitter_uv: 0.375 / WIDTH as f32,
+                previous_jitter_uv: previous_jitter_pixels / WIDTH as f32,
+                taa_grid,
+                ..Default::default()
+            };
+            let (unoccluded, current_u) =
+                fixture.render_with_history(direction, 1.6, 1.3, None, history);
+            let source_u = current_u - history.current_jitter_uv - history.motion_uv
+                + if taa_grid {
+                    0.0
+                } else {
+                    history.previous_jitter_uv
+                };
+            let left = (source_u * WIDTH as f32 - 0.5).floor() as i32;
+            let depth_shift = if taa_grid {
+                (0.5 + previous_jitter_pixels).floor() as i32
+            } else {
+                0
+            };
+            assert!(unoccluded[1] > 0.0);
+            for color_column in [left, left + 1] {
+                let depth_column = (color_column + depth_shift) as u32;
+                let (actual, _) = fixture.render_with_history(
+                    direction,
+                    1.6,
+                    1.3,
+                    None,
+                    SourceHistory {
+                        visible_depth_columns: Some((depth_column, depth_column + 1)),
+                        ..history
+                    },
+                );
+                let expected_u = (color_column as f32 + 0.5) / WIDTH as f32;
+                assert!(
+                    (actual[1] - unoccluded[1]).abs() < 1e-5,
+                    "discarding an occluded tap must preserve the visible radiance: {actual:?}"
+                );
+                assert!(
+                    (actual[0] / actual[1] - expected_u).abs() < 1e-5,
+                    "occluded footprint contaminated the visible column {color_column} \
+                     (taa={taa_grid}, jitter={previous_jitter_pixels}): {actual:?}"
+                );
+            }
+            let (hidden, _) = fixture.render_with_history(
+                direction,
+                1.6,
+                1.3,
+                None,
+                SourceHistory {
+                    visible_depth_columns: Some((0, 0)),
+                    ..history
+                },
+            );
+            assert_eq!(hidden, [0.0, 0.0, 0.0, 1.0]);
+        }
+    }
+
+    // Independently identify all four footprint corners using a two-axis
+    // radiance ramp. One matching depth texel survives while the other three
+    // belong to nearer geometry. Opposite X/Y jitter offsets also ensure the
+    // depth gather cannot accidentally exchange rows or source-grid axes.
+    for taa_grid in [false, true] {
+        for (jitter_pixels, raster_offset) in [
+            ([0.25, -0.75], [0, -1]),
+            ([-0.75, 0.25], [-1, 0]),
+            ([0.75, -0.25], [1, 0]),
+            ([-0.25, 0.75], [0, 1]),
+        ] {
+            let history = SourceHistory {
+                motion_uv: 0.125,
+                motion_uv_y: -3.0 / HEIGHT as f32,
+                current_jitter_uv: 0.375 / WIDTH as f32,
+                current_jitter_uv_y: 0.125 / HEIGHT as f32,
+                previous_jitter_uv: jitter_pixels[0] / WIDTH as f32,
+                previous_jitter_uv_y: jitter_pixels[1] / HEIGHT as f32,
+                taa_grid,
+                ..Default::default()
+            };
+            let (unoccluded, hit_u) =
+                fixture.render_with_history(direction, 1.6, 1.3, None, history);
+            let source_u = hit_u - history.current_jitter_uv - history.motion_uv
+                + if taa_grid {
+                    0.0
+                } else {
+                    history.previous_jitter_uv
+                };
+            let source_v = 0.5 / HEIGHT as f32 - history.current_jitter_uv_y - history.motion_uv_y
+                + if taa_grid {
+                    0.0
+                } else {
+                    history.previous_jitter_uv_y
+                };
+            let left = (source_u * WIDTH as f32 - 0.5).floor() as i32;
+            let top = (source_v * HEIGHT as f32 - 0.5).floor() as i32;
+            assert!(unoccluded[1] > 0.0);
+            for (column, row) in [
+                (left, top),
+                (left + 1, top),
+                (left, top + 1),
+                (left + 1, top + 1),
+            ] {
+                let [dx, dy] = if taa_grid { raster_offset } else { [0, 0] };
+                let depth_column = (column + dx) as u32;
+                let depth_row = (row + dy) as u32;
+                let (actual, _) = fixture.render_with_history(
+                    direction,
+                    1.6,
+                    1.3,
+                    None,
+                    SourceHistory {
+                        visible_depth_columns: Some((depth_column, depth_column + 1)),
+                        visible_depth_rows: Some((depth_row, depth_row + 1)),
+                        ..history
+                    },
+                );
+                let expected_u = (column as f32 + 0.5) / WIDTH as f32;
+                let expected_v = (row as f32 + 0.5) / HEIGHT as f32;
+                assert!(
+                    (actual[1] - unoccluded[1]).abs() < 1e-5,
+                    "single visible history corner lost radiance: {actual:?}"
+                );
+                assert!(
+                    (actual[0] / actual[1] - expected_u).abs() < 1e-5
+                        && (actual[2] / actual[1] - expected_v).abs() < 1e-5,
+                    "history corner ({column}, {row}) sampled the wrong color \
+                     (taa={taa_grid}, jitter={jitter_pixels:?}): {actual:?}, \
+                     expected UV ({expected_u}, {expected_v})"
+                );
+            }
+        }
+    }
+
+    // Reprojection puts half of the footprint outside the source image while
+    // the current ray hit remains well inside it. The sole in-bounds column
+    // must retain its radiance at either border of both source grids.
+    for taa_grid in [false, true] {
+        for (source_pixel, edge_column) in [(0.25, 0), (WIDTH as f32 - 0.25, WIDTH - 1)] {
+            let history = SourceHistory {
+                taa_grid,
+                motion_uv: (41.25 - source_pixel) / WIDTH as f32,
+                ..Default::default()
+            };
+            let (actual, _) = fixture.render_with_history(direction, 1.6, 1.3, None, history);
+            let expected_u = (edge_column as f32 + 0.5) / WIDTH as f32;
+            assert!(
+                actual[1] > 0.0,
+                "valid source border was rejected: {actual:?}"
+            );
+            assert!(
+                (actual[0] / actual[1] - expected_u).abs() < 1e-5,
+                "source border must normalize the surviving column: {actual:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ssgi_raw_environment_fills_misses_and_blends_only_rejected_history() {
+    let fixture = RawFixture::new();
+    let direction = glam::Vec3::new((41.25 - 16.5) / 32.0, 0.0, -0.6);
+    let history = SourceHistory {
+        ambient_light: 2.0,
+        ..Default::default()
+    };
+    let (reference, hit_u) = fixture.render(direction, 1.6, 1.3);
+    let (accepted, _) = fixture.render_with_history(direction, 1.6, 1.3, None, history);
+    assert_eq!(
+        accepted, reference,
+        "fully accepted history must be independent of the fallback environment"
+    );
+
+    let (miss, _) = fixture.render_with_history(direction, 1.6, 0.1, None, history);
+    assert_eq!(miss, [2.0, 2.0, 2.0, 1.0]);
+    let (unavailable, _) = fixture.render_with_history(
+        direction,
+        1.6,
+        1.3,
+        None,
+        SourceHistory {
+            source_valid: false,
+            ..history
+        },
+    );
+    for &channel in &unavailable[..3] {
+        assert!(
+            (channel - reference[1] * 2.0).abs() < 1e-5,
+            "a hit without history must use the attenuated environment: {unavailable:?}"
+        );
+    }
+
+    // Center the edge fade on the analytic ray intersection: half of the
+    // available history and half of the environment must survive, with the
+    // same geometric attenuation as the two endpoint cases above.
+    let hit_v = 0.5 / HEIGHT as f32;
+    let edge_distance = ((hit_u - 0.5).abs() * 2.0).max((hit_v - 0.5).abs() * 2.0);
+    let (partial, _) = fixture.render_with_history(
+        direction,
+        1.6,
+        1.3,
+        None,
+        SourceHistory {
+            edge_fade: (edge_distance - 0.1, edge_distance + 0.1),
+            ..history
+        },
+    );
+    for channel in 0..3 {
+        let expected = (reference[channel] + unavailable[channel]) * 0.5;
+        assert!(
+            (partial[channel] - expected).abs() < 0.005,
+            "partial history must blend both radiance sources: {partial:?}, expected {expected}"
+        );
     }
 }

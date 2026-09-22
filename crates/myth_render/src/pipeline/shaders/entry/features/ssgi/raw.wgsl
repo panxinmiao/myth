@@ -148,6 +148,19 @@ fn sample_source_history(ray_uv: vec2<f32>, geometry_uv: vec2<f32>) -> vec4<f32>
     let source_pixel = source_uv * vec2<f32>(size) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(source_pixel));
     let fraction = fract(source_pixel);
+    // Every color texel maps to the same integer offset in the raster depth
+    // grid. Compute that offset once instead of normalizing each tap and then
+    // converting it back to pixels. Keep bounds explicit: clamping a missing
+    // depth tap would incorrectly borrow history across the viewport edge.
+    let depth_shift = vec2<i32>(floor(vec2<f32>(0.5)
+        + select(vec2<f32>(0.0), previous_jitter * vec2<f32>(size), source_is_taa)));
+    let valid_min = max(vec2<i32>(0), -depth_shift);
+    let valid_max = min(size, size - depth_shift);
+    // Gather the same four depth texels with one footprint lookup. Center the
+    // gather between texels; keep the original fractional weights for color.
+    // Gather order is 01, 11, 10, 00; use row-major order below.
+    let depths = textureGather(0, t_source_depth, s_point,
+        (vec2<f32>(base + depth_shift) + vec2<f32>(1.0)) / vec2<f32>(size)).wzxy;
     var color = vec3<f32>(0.0);
     var weight_sum = 0.0;
     // Validate the bilinear footprint so a newly revealed hit does not borrow
@@ -156,11 +169,8 @@ fn sample_source_history(ray_uv: vec2<f32>, geometry_uv: vec2<f32>) -> vec4<f32>
     for (var y = 0; y <= 1; y++) {
         for (var x = 0; x <= 1; x++) {
             let coord = base + vec2<i32>(x, y);
-            if (any(coord < vec2<i32>(0)) || any(coord >= size)) { continue; }
-            let color_uv = (vec2<f32>(coord) + vec2<f32>(0.5)) / vec2<f32>(size);
-            let depth_uv = color_uv + select(vec2<f32>(0.0), previous_jitter, source_is_taa);
-            if (any(depth_uv < vec2<f32>(0.0)) || any(depth_uv >= vec2<f32>(1.0))) { continue; }
-            let depth = textureLoad(t_source_depth, vec2<i32>(depth_uv * vec2<f32>(size)), 0).r;
+            if (any(coord < valid_min) || any(coord >= valid_max)) { continue; }
+            let depth = depths[u32(y * 2 + x)];
             let previous_depth = projection_depth_to_view_depth(
                 u_render_state.prev_unjittered_projection_inverse, depth);
             if (depth <= 0.0 || abs(previous_depth - expected_depth) > depth_tolerance) { continue; }
