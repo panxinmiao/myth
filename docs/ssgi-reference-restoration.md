@@ -146,6 +146,11 @@ reference captures. The remaining tall-box difference should be investigated
 separately rather than hidden by lowering GI intensity or changing all
 filters again.
 
+The [tall-box diagnosis](ssgi-shadow-followup.md) subsequently isolated the old
+ray-endpoint halving strategy as a substantial contributor to that region's
+darker, less variable result. Removing current history-coordinate corrections
+did not recover the old result safely; the corrected ray reach is retained.
+
 The [source-history optimization follow-up](ssgi-source-optimization.md)
 implements these storage and sampling changes against this restoration's
 captures. It reduces SSGI persistent payload from 32N to 20N bytes while
