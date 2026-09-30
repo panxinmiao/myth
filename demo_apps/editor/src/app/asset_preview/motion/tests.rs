@@ -1,5 +1,11 @@
-use super::*;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
+use super::super::{AssetPreviewWorkspace, IMAGE_SIDE, PreviewScene};
+use super::load_character;
+use crate::assets::workspace::{AssetSelection, PreviewState, WorkspaceState};
+
+#[expect(clippy::float_cmp, reason = "Paused and hidden audition cursors must remain exact; restart must reset exactly to zero.")]
 #[test]
 #[ignore = "requires a native GPU and the separately installed licensed character pack"]
 fn character_motion_preview_gpu() {
@@ -18,13 +24,18 @@ fn character_motion_preview_gpu() {
         myth_egui::RendererOptions::default(),
     );
     let mut workspace = AssetPreviewWorkspace::default();
-    let mut state = WorkspaceState::default();
-    state.builtin_page = crate::assets::workspace::BuiltinPage::Motions;
     let selected = AssetSelection::Motion("ual1/in_place/walk".into());
     let key = selected.key();
-    state.selected = Some(selected);
-    state.preview.playing = false;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut state = WorkspaceState {
+        builtin_page: crate::assets::workspace::BuiltinPage::Motions,
+        selected: Some(selected),
+        preview: PreviewState {
+            playing: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let deadline = Instant::now() + Duration::from_mins(1);
     loop {
         assert!(
             Instant::now() < deadline,
@@ -88,7 +99,11 @@ fn character_motion_preview_gpu() {
         .motion
         .as_mut()
         .unwrap()
-        .tick = Some(Instant::now() - Duration::from_millis(30));
+        .tick = Some(
+        Instant::now()
+            .checked_sub(Duration::from_millis(30))
+            .expect("the native monotonic clock can represent the preceding 30 ms"),
+    );
     state.preview.requested = true;
     workspace.render(&engine.renderer, None, &mut state, &mut registry);
     let before = state.preview.motion_time;
@@ -130,9 +145,11 @@ fn character_motion_preview_gpu() {
         .block_on(load_character("mannequin_f", Some("ual1/root_motion/walk")))
         .unwrap()
         .into_scene();
-    let mut controls = PreviewState::default();
-    controls.playing = false;
-    controls.seek = Some(1.3);
+    let mut controls = PreviewState {
+        playing: false,
+        seek: Some(1.3),
+        ..Default::default()
+    };
     root_motion
         .motion
         .as_mut()

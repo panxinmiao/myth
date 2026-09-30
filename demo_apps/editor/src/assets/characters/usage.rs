@@ -82,11 +82,10 @@ async fn character_path(id: &str) -> Result<std::path::PathBuf> {
 }
 
 fn records(document: &SceneDocument) -> Result<BTreeMap<NodeId, InstanceRecord>> {
-    document
-        .editor_metadata
-        .get(INSTANCES_KEY)
-        .map(|value| serde_json::from_value(value.clone()).map_err(invalid))
-        .unwrap_or_else(|| Ok(BTreeMap::new()))
+    document.editor_metadata.get(INSTANCES_KEY).map_or_else(
+        || Ok(BTreeMap::new()),
+        |value| serde_json::from_value(value.clone()).map_err(invalid),
+    )
 }
 
 fn store_records(
@@ -517,7 +516,7 @@ fn bind_clip(
         }
         let rotation_delta = target_rest.rotation * source_rest.rotation.inverse();
         let source_scale = source_rest.scale;
-        if source_scale.abs().min_element() <= 0.000001 {
+        if source_scale.abs().min_element() <= 0.000_001 {
             return Err(invalid("motion source has a singular rest scale"));
         }
         let scale_ratio = target_rest.scale / source_scale;

@@ -212,23 +212,12 @@ pub enum ManagerCommand {
     ContinueEditing,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ProjectManagerState {
     pub open: bool,
     pub recent: Vec<RecentProject>,
     pub draft: Option<CreateProjectDraft>,
     pub notice: Option<String>,
-}
-
-impl Default for ProjectManagerState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            recent: Vec::new(),
-            draft: None,
-            notice: None,
-        }
-    }
 }
 
 impl ProjectManagerState {

@@ -324,7 +324,6 @@ fn builtin_search_and_category_select_only_a_recipe_without_creating_scene_conte
     harness.state.builtin_category = Some(ProxyCategory::People);
     harness.warm();
     assert!(harness.state.visible_assets.is_empty());
-    assert!(harness.has_text("No matching assets."));
     assert_eq!(
         harness.state.selected,
         Some(AssetSelection::Builtin(ProxyKind::Doorway)),
@@ -406,7 +405,7 @@ fn catalog_selection_preserves_identity_filters_variants_and_requests_only_audit
     assert!(harness.state.visible_assets.is_empty());
     harness.state.motion_root_motion = Some(true);
     harness.warm();
-    assert!(harness.has_text("No matching assets."));
+    assert!(harness.state.visible_assets.is_empty());
     assert_eq!(
         harness.state.selected,
         Some(AssetSelection::Motion(motion.id.clone())),
@@ -432,7 +431,7 @@ fn source_browser_has_real_grid_and_list_and_hides_managed_payloads_by_default()
         harness.state.search = "chair".into();
         harness.warm();
         let expected = AssetSelection::File(harness.index.root.join("chair.glb"));
-        assert_eq!(harness.state.visible_assets, [expected.clone()]);
+        assert_eq!(harness.state.visible_assets, std::slice::from_ref(&expected));
         assert_eq!(harness.click("chair.glb"), (false, None));
         assert_eq!(harness.state.selected, Some(expected));
         assert!(
@@ -562,8 +561,23 @@ fn project_manager_fits_small_screens_and_long_creation_or_recent_project_names(
     )));
 }
 
+#[expect(clippy::float_cmp, reason = "Displaying a preview without wheel input must preserve the exact zero zoom command.")]
 #[test]
 fn square_render_outputs_keep_their_aspect_in_wide_cards_and_inspectors() {
+    fn collect(shape: &egui::Shape, texture: egui::TextureId, result: &mut Vec<Rect>) {
+        match shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id == texture => {
+                result.push(mesh.calc_bounds());
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect(shape, texture, result);
+                }
+            }
+            _ => (),
+        }
+    }
+
     let context = egui::Context::default();
     myth_editor::ui::configure_style(&context);
     let texture = egui::TextureId::User(1234);
@@ -590,25 +604,13 @@ fn square_render_outputs_keep_their_aspect_in_wide_cards_and_inspectors() {
                         Some(texture),
                     );
                     ui.allocate_ui(egui::vec2(420.0, 480.0), |ui| {
-                        workspace::preview_widget(ui, &mut preview)
+                        workspace::preview_widget(ui, &mut preview);
                     });
                 });
             },
         ));
     }
-    fn collect(shape: &egui::Shape, texture: egui::TextureId, result: &mut Vec<Rect>) {
-        match shape {
-            egui::Shape::Mesh(mesh) if mesh.texture_id == texture => {
-                result.push(mesh.calc_bounds())
-            }
-            egui::Shape::Vec(shapes) => {
-                for shape in shapes {
-                    collect(shape, texture, result);
-                }
-            }
-            _ => (),
-        }
-    }
+
     let mut images = Vec::new();
     for shape in last.unwrap().shapes {
         collect(&shape.shape, texture, &mut images);

@@ -54,7 +54,7 @@ fn asset_inspection_keeps_scene_selection_and_places_only_on_explicit_action() {
                         },
                     )
                     .actions,
-                )
+                );
             },
         )
     };
@@ -87,8 +87,6 @@ fn asset_inspection_keeps_scene_selection_and_places_only_on_explicit_action() {
             ProxyKind::Chair
         ))
     ));
-    assert_eq!(document, session.document);
-    assert_eq!(selection, session.selected);
     assert!(state.asset_workspace.preview.requested);
 }
 

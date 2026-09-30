@@ -192,6 +192,9 @@ pub(super) fn inspector(
                 .as_ref()
                 .and_then(|index| index.assets.iter().find(|asset| asset.path == path))
             {
+                use crate::assets::library::LibraryKind as Target;
+                use crate::project::assets::ProjectAssetKind as Source;
+
                 ui.label(format!(
                     "{} · {:.1} KiB",
                     asset.kind.label(),
@@ -204,8 +207,6 @@ pub(super) fn inspector(
                 {
                     actions.push(UiAction::Project(ProjectCommand::OpenScene(path.clone())));
                 }
-                use crate::assets::library::LibraryKind as Target;
-                use crate::project::assets::ProjectAssetKind as Source;
                 let kind = match asset.kind {
                     Source::Model => Some(Target::Model),
                     Source::Gaussian => Some(Target::Gaussian),

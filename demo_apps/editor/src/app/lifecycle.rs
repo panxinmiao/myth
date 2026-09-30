@@ -106,8 +106,14 @@ impl AppHandler for EditorApp {
         };
         app.ui_state.project.root = app.session.asset_base.clone();
         app.ui_state.project_manager.open = true;
-        app.ui_state.asset_workspace.favorites = config.config.asset_favorites.clone();
-        app.ui_state.project_manager.recent = workspace.config.recent_projects.clone();
+        app.ui_state
+            .asset_workspace
+            .favorites
+            .clone_from(&config.config.asset_favorites);
+        app.ui_state
+            .project_manager
+            .recent
+            .clone_from(&workspace.config.recent_projects);
         app.ui_state.project.auto_recovery = config.config.auto_recovery;
         app.ui_state.project.recovery_keep = config.config.recovery_keep;
         app.ui_state.editor_camera = config.config.editor_camera.clone();
@@ -537,7 +543,9 @@ impl AppHandler for EditorApp {
         use myth::renderer::graph::core::{GraphBlackboard, HookStage};
         self.asset_preview.render(
             &engine.renderer,
-            self.project.as_ref().map(|project| project.root()),
+            self.project
+                .as_ref()
+                .map(myth_project::ProjectSession::root),
             &mut self.ui_state.asset_workspace,
             &mut self.ui_pass,
         );

@@ -20,6 +20,7 @@ pub enum AssetSelection {
 }
 
 impl AssetSelection {
+    #[must_use]
     pub fn key(&self) -> String {
         match self {
             Self::Project { id, revision } => format!("project:{id}:{revision}"),
@@ -97,6 +98,10 @@ impl Default for WorkspaceState {
 }
 
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent preview commands and playback state are controlled separately by the UI"
+)]
 pub struct PreviewState {
     pub texture: Option<egui::TextureId>,
     pub key: Option<String>,
@@ -395,6 +400,7 @@ fn draw_builtin_grid(ui: &mut Ui, state: &mut WorkspaceState) -> bool {
 
 /// Supporting files remain inspectable, but never appear as duplicate assets
 /// in the ordinary source-file view. This does not delete or move any file.
+#[must_use]
 pub fn is_support_file(path: &Path) -> bool {
     let parts: Vec<_> = path
         .components()
@@ -411,6 +417,11 @@ pub fn draw_files(
     state: &mut WorkspaceState,
     index: Option<&ProjectIndex>,
 ) -> Option<PathBuf> {
+    enum Item<'a> {
+        Directory(PathBuf),
+        Asset(&'a crate::project::assets::ProjectAsset),
+    }
+
     let mut open_scene = None;
     let Some(index) = index else {
         ui.weak("Open a project or choose a source folder to browse files.");
@@ -420,10 +431,8 @@ pub fn draw_files(
         if ui.button("Project root").clicked() {
             state.folder.clear();
         }
-        if !state.folder.as_os_str().is_empty() {
-            if ui.button("Up").clicked() {
-                state.folder.pop();
-            }
+        if !state.folder.as_os_str().is_empty() && ui.button("Up").clicked() {
+            state.folder.pop();
         }
         ui.checkbox(&mut state.show_support_files, "Supporting files");
         ui.selectable_value(&mut state.tiles, true, "Grid");
@@ -466,10 +475,6 @@ pub fn draw_files(
                 directories.insert(state.folder.join(first.as_os_str()));
             }
         }
-    }
-    enum Item<'a> {
-        Directory(PathBuf),
-        Asset(&'a crate::project::assets::ProjectAsset),
     }
     let items: Vec<_> = directories
         .into_iter()

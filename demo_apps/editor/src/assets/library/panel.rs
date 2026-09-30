@@ -66,18 +66,39 @@ pub enum LibraryCommand {
         kind: LibraryKind,
         color_space: TextureColorSpace,
     },
-    References { id: String, revision: String },
-    ReviewTrash { id: String, revision: String },
-    Trash { id: String, revision: String },
+    References {
+        id: String,
+        revision: String,
+    },
+    ReviewTrash {
+        id: String,
+        revision: String,
+    },
+    Trash {
+        id: String,
+        revision: String,
+    },
     ShowTrash,
-    Restore { trash_id: String },
-    Reimport { id: String, revision: String },
-    RenameCollection { old: String, new: String },
+    Restore {
+        trash_id: String,
+    },
+    Reimport {
+        id: String,
+        revision: String,
+    },
+    RenameCollection {
+        old: String,
+        new: String,
+    },
     Use {
         id: String,
         revision: String,
     },
-    ApplyToSelected { id: String, revision: String, node: String },
+    ApplyToSelected {
+        id: String,
+        revision: String,
+        node: String,
+    },
     UpdateMetadata {
         id: String,
         revision: String,
@@ -229,6 +250,7 @@ impl SearchCache {
 }
 
 impl LibraryUiState {
+    #[must_use]
     pub fn selected_entry(&self) -> Option<&LibraryEntry> {
         self.catalog.as_ref()?.entries.get(self.selected.as_ref()?)
     }
@@ -239,11 +261,18 @@ impl LibraryUiState {
 
     pub fn select_entry(&mut self, id: &str) -> bool {
         if self.selected.as_deref() != Some(id) && self.has_pending_changes() {
-            self.notice = Some("Save or revert the selected asset's metadata before selecting another asset.".into());
+            self.notice = Some(
+                "Save or revert the selected asset's metadata before selecting another asset."
+                    .into(),
+            );
             return false;
         }
-        let Some(catalog) = self.catalog.clone() else { return false; };
-        if !catalog.entries.contains_key(id) { return false; }
+        let Some(catalog) = self.catalog.clone() else {
+            return false;
+        };
+        if !catalog.entries.contains_key(id) {
+            return false;
+        }
         if self.selected.as_deref() != Some(id) {
             self.references = None;
             self.trash_confirmation = None;
@@ -335,21 +364,39 @@ pub fn draw_browser(
         return commands;
     }
     let Some(catalog) = state.catalog.clone() else {
-        if let Some(error) = &state.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
-        else { ui.spinner(); ui.label("Reading project assets…"); }
+        if let Some(error) = &state.error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        } else {
+            ui.spinner();
+            ui.label("Reading project assets…");
+        }
         return commands;
     };
     state.refresh_cache(&catalog);
-    draw_toolbar(ui, state, editable && !state.busy, selected_material, &mut commands);
+    draw_toolbar(
+        ui,
+        state,
+        editable && !state.busy,
+        selected_material,
+        &mut commands,
+    );
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut workspace.tiles, true, "Grid");
         ui.selectable_value(&mut workspace.tiles, false, "List");
         ui.checkbox(&mut workspace.favorites_only, "Favorites");
     });
-    ui.add(egui::TextEdit::singleline(&mut state.search)
-        .hint_text("Search project assets, descriptions or tags").desired_width(f32::INFINITY));
-    if let Some(error) = &state.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
-    if let Some(notice) = &state.notice { ui.add(egui::Label::new(notice).truncate()).on_hover_text(notice); }
+    ui.add(
+        egui::TextEdit::singleline(&mut state.search)
+            .hint_text("Search project assets, descriptions or tags")
+            .desired_width(f32::INFINITY),
+    );
+    if let Some(error) = &state.error {
+        ui.colored_label(egui::Color32::LIGHT_RED, error);
+    }
+    if let Some(notice) = &state.notice {
+        ui.add(egui::Label::new(notice).truncate())
+            .on_hover_text(notice);
+    }
     if state.trash_open {
         draw_trash(ui, state, editable && !state.busy, &mut commands);
         return commands;
@@ -364,31 +411,61 @@ pub fn draw_browser(
     let navigation_width = (ui.available_width() * 0.3).min(155.0);
     let can_manage_collections = editable && !state.busy && !state.has_pending_changes();
     ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(navigation_width, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
-            egui::ScrollArea::vertical().id_salt("project_asset_navigation").show(ui, |ui| {
-                ui.strong("Asset types");
-                ui.selectable_value(&mut state.kind, None, "All assets");
-                for kind in [LibraryKind::Model, LibraryKind::Gaussian, LibraryKind::Material, LibraryKind::Texture, LibraryKind::Environment] {
-                    ui.selectable_value(&mut state.kind, Some(kind), kind_label(kind));
-                }
-                ui.separator();
-                ui.strong("Collections").on_hover_text("Logical groups; changing a collection does not move source files.");
-                ui.selectable_value(&mut state.collection, None, "All collections");
-                if let Some(cache) = &state.cache {
-                    for collection in cache.collections.iter() {
-                        let response = ui.add(egui::Button::selectable(state.collection.as_ref() == Some(collection), compact_name(collection, 22)).truncate())
-                            .on_hover_text(collection);
-                        if response.clicked() { state.collection = Some(collection.clone()); }
-                        response.context_menu(|ui| {
-                            if ui.add_enabled(can_manage_collections, egui::Button::new("Rename collection...")).clicked() {
-                                state.collection_rename = Some((collection.clone(), collection.clone()));
-                                ui.close();
+        ui.allocate_ui_with_layout(
+            egui::vec2(navigation_width, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("project_asset_navigation")
+                    .show(ui, |ui| {
+                        ui.strong("Asset types");
+                        ui.selectable_value(&mut state.kind, None, "All assets");
+                        for kind in [
+                            LibraryKind::Model,
+                            LibraryKind::Gaussian,
+                            LibraryKind::Material,
+                            LibraryKind::Texture,
+                            LibraryKind::Environment,
+                        ] {
+                            ui.selectable_value(&mut state.kind, Some(kind), kind_label(kind));
+                        }
+                        ui.separator();
+                        ui.strong("Collections").on_hover_text(
+                            "Logical groups; changing a collection does not move source files.",
+                        );
+                        ui.selectable_value(&mut state.collection, None, "All collections");
+                        if let Some(cache) = &state.cache {
+                            for collection in cache.collections.iter() {
+                                let response = ui
+                                    .add(
+                                        egui::Button::selectable(
+                                            state.collection.as_ref() == Some(collection),
+                                            compact_name(collection, 22),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(collection);
+                                if response.clicked() {
+                                    state.collection = Some(collection.clone());
+                                }
+                                response.context_menu(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            can_manage_collections,
+                                            egui::Button::new("Rename collection..."),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.collection_rename =
+                                            Some((collection.clone(), collection.clone()));
+                                        ui.close();
+                                    }
+                                });
                             }
-                        });
-                    }
-                }
-            });
-        });
+                        }
+                    });
+            },
+        );
         ui.separator();
         ui.vertical(|ui| {
             draw_asset_cards(ui, state, workspace, &catalog);
@@ -397,17 +474,36 @@ pub fn draw_browser(
     commands
 }
 
-fn draw_asset_cards(ui: &mut egui::Ui, state: &mut LibraryUiState, workspace: &mut crate::assets::workspace::WorkspaceState, catalog: &Arc<LibraryCatalog>) {
+fn draw_asset_cards(
+    ui: &mut egui::Ui,
+    state: &mut LibraryUiState,
+    workspace: &mut crate::assets::workspace::WorkspaceState,
+    catalog: &Arc<LibraryCatalog>,
+) {
     use crate::assets::workspace::{AssetDrag, AssetSelection, asset_card};
     state.refresh_cache(catalog);
-    let Some(cache) = &state.cache else { return; };
-    let filtered: Vec<_> = cache.filtered.iter().filter(|id| !workspace.favorites_only || workspace.favorites.contains(*id)).cloned().collect();
+    let Some(cache) = &state.cache else {
+        return;
+    };
+    let filtered: Vec<_> = cache
+        .filtered
+        .iter()
+        .filter(|id| !workspace.favorites_only || workspace.favorites.contains(*id))
+        .cloned()
+        .collect();
     if filtered.is_empty() {
-        ui.weak(if catalog.entries.is_empty() { "Import files into the project to begin. Importing does not place objects in the scene." }
-            else { "No matching assets. Change the filters or search." });
+        ui.weak(if catalog.entries.is_empty() {
+            "Import files into the project to begin. Importing does not place objects in the scene."
+        } else {
+            "No matching assets. Change the filters or search."
+        });
         return;
     }
-    let columns = if workspace.tiles { ((ui.available_width() / 145.0) as usize).max(1) } else { 1 };
+    let columns = if workspace.tiles {
+        ((ui.available_width() / 145.0) as usize).max(1)
+    } else {
+        1
+    };
     let row_height = if workspace.tiles { 116.0 } else { 47.0 };
     let mut selected = None;
     egui::ScrollArea::vertical().id_salt("project_asset_grid").auto_shrink([false, false])
@@ -442,14 +538,29 @@ fn draw_asset_cards(ui: &mut egui::Ui, state: &mut LibraryUiState, workspace: &m
                 });
             }
         });
-    if let Some((id, selection)) = selected && state.select_entry(&id) { workspace.selected = Some(selection); }
+    if let Some((id, selection)) = selected
+        && state.select_entry(&id)
+    {
+        workspace.selected = Some(selection);
+    }
 }
 
-pub fn draw_inspector(ui: &mut egui::Ui, state: &mut LibraryUiState, editable: bool) -> Vec<LibraryCommand> {
+pub fn draw_inspector(
+    ui: &mut egui::Ui,
+    state: &mut LibraryUiState,
+    editable: bool,
+) -> Vec<LibraryCommand> {
     let mut commands = Vec::new();
     if let Some(catalog) = state.catalog.clone() {
         state.refresh_cache(&catalog);
-        draw_details(ui, state, &catalog, editable && !state.busy, ui.available_height().max(100.0), &mut commands);
+        draw_details(
+            ui,
+            state,
+            &catalog,
+            editable && !state.busy,
+            ui.available_height().max(100.0),
+            &mut commands,
+        );
     }
     commands
 }
@@ -608,51 +719,102 @@ fn draw_toolbar(
     });
 }
 
-fn draw_collection_rename(ui: &mut egui::Ui, state: &mut LibraryUiState, can_mutate: bool, commands: &mut Vec<LibraryCommand>) {
+fn draw_collection_rename(
+    ui: &mut egui::Ui,
+    state: &mut LibraryUiState,
+    can_mutate: bool,
+    commands: &mut Vec<LibraryCommand>,
+) {
     let pending_metadata = state.has_pending_changes();
-    let Some((old, new)) = &mut state.collection_rename else { return; };
+    let Some((old, new)) = &mut state.collection_rename else {
+        return;
+    };
     let mut close = false;
     ui.group(|ui| {
         ui.strong("Rename collection");
-        ui.add(egui::Label::new(format!("Current: {old}")).truncate()).on_hover_text(old.as_str());
+        ui.add(egui::Label::new(format!("Current: {old}")).truncate())
+            .on_hover_text(old.as_str());
         ui.add(egui::TextEdit::singleline(new).desired_width(f32::INFINITY));
         ui.weak("Renames this collection and its subcollections. Files stay in place.");
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(can_mutate && !pending_metadata && !new.trim().is_empty() && old != new, egui::Button::new("Rename")).clicked() {
-                commands.push(LibraryCommand::RenameCollection { old: old.clone(), new: new.trim().into() });
+            if ui
+                .add_enabled(
+                    can_mutate && !pending_metadata && !new.trim().is_empty() && old != new,
+                    egui::Button::new("Rename"),
+                )
+                .clicked()
+            {
+                commands.push(LibraryCommand::RenameCollection {
+                    old: old.clone(),
+                    new: new.trim().into(),
+                });
                 close = true;
             }
-            if ui.button("Cancel").clicked() { close = true; }
+            if ui.button("Cancel").clicked() {
+                close = true;
+            }
         });
     });
-    if close { state.collection_rename = None; }
+    if close {
+        state.collection_rename = None;
+    }
 }
 
-fn draw_trash(ui: &mut egui::Ui, state: &mut LibraryUiState, can_mutate: bool, commands: &mut Vec<LibraryCommand>) {
+fn draw_trash(
+    ui: &mut egui::Ui,
+    state: &mut LibraryUiState,
+    can_mutate: bool,
+    commands: &mut Vec<LibraryCommand>,
+) {
     ui.separator();
     ui.horizontal_wrapped(|ui| {
         ui.heading("Asset trash");
-        if ui.button("Back to assets").clicked() { state.trash_open = false; }
-    });
-    ui.weak("Restore a removed library entry with its original ID and metadata. Payload files stay available for Undo and recovery.");
-    if state.trash.is_empty() && !state.busy { ui.label("Asset trash is empty."); }
-    egui::ScrollArea::vertical().id_salt("project_asset_trash").show(ui, |ui| {
-        for record in state.trash.iter() {
-            ui.group(|ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&record.entry.metadata.name).strong()).truncate())
-                    .on_hover_text(&record.entry.metadata.name);
-                ui.add(egui::Label::new(format!("{} · {}", record.entry.kind.label(), record.entry.id)).truncate())
-                    .on_hover_text(&record.entry.id);
-                if let Some(root) = &state.root {
-                    let path = root.join("assets/library/entries").join(&record.entry.id);
-                    ui.add(egui::Label::new(path.display().to_string()).truncate()).on_hover_text(path.display().to_string());
-                }
-                if ui.add_enabled(can_mutate && !state.has_pending_changes(), egui::Button::new("Restore asset")).clicked() {
-                    commands.push(LibraryCommand::Restore { trash_id: record.trash_id.clone() });
-                }
-            });
+        if ui.button("Back to assets").clicked() {
+            state.trash_open = false;
         }
     });
+    ui.weak("Restore a removed library entry with its original ID and metadata. Payload files stay available for Undo and recovery.");
+    if state.trash.is_empty() && !state.busy {
+        ui.label("Asset trash is empty.");
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("project_asset_trash")
+        .show(ui, |ui| {
+            for record in state.trash.iter() {
+                ui.group(|ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&record.entry.metadata.name).strong())
+                            .truncate(),
+                    )
+                    .on_hover_text(&record.entry.metadata.name);
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{} · {}",
+                            record.entry.kind.label(),
+                            record.entry.id
+                        ))
+                        .truncate(),
+                    )
+                    .on_hover_text(&record.entry.id);
+                    if let Some(root) = &state.root {
+                        let path = root.join("assets/library/entries").join(&record.entry.id);
+                        ui.add(egui::Label::new(path.display().to_string()).truncate())
+                            .on_hover_text(path.display().to_string());
+                    }
+                    if ui
+                        .add_enabled(
+                            can_mutate && !state.has_pending_changes(),
+                            egui::Button::new("Restore asset"),
+                        )
+                        .clicked()
+                    {
+                        commands.push(LibraryCommand::Restore {
+                            trash_id: record.trash_id.clone(),
+                        });
+                    }
+                });
+            }
+        });
 }
 
 fn draw_filters(ui: &mut egui::Ui, state: &mut LibraryUiState) {
@@ -1379,15 +1541,21 @@ mod tests {
 
     #[test]
     fn metadata_draft_blocks_selection_and_use_but_is_kept_for_apply() {
-        let mut harness = Harness::new(state(catalog([
-            entry("chair", LibraryKind::Model, "Chair"),
-            entry("wood", LibraryKind::Texture, "Wood"),
-        ])), 1440.0);
+        let mut harness = Harness::new(
+            state(catalog([
+                entry("chair", LibraryKind::Model, "Chair"),
+                entry("wood", LibraryKind::Texture, "Wood"),
+            ])),
+            1440.0,
+        );
         harness.settle(true);
         harness.state.draft.as_mut().unwrap().name = "Unapplied title".into();
         assert!(!harness.state.select_entry("wood"));
         assert_eq!(harness.state.selected.as_deref(), Some("chair"));
-        assert_eq!(harness.state.draft.as_ref().unwrap().name, "Unapplied title");
+        assert_eq!(
+            harness.state.draft.as_ref().unwrap().name,
+            "Unapplied title"
+        );
         let mut app_state = crate::ui::UiState::default();
         app_state.asset_library = harness.state.clone();
         assert!(app_state.pending_panels().contains(&"Asset metadata"));
@@ -1407,7 +1575,10 @@ mod tests {
 
     #[test]
     fn asset_trash_requires_reference_review_then_explicit_confirmation() {
-        let mut harness = Harness::new(state(catalog([entry("chair", LibraryKind::Model, "Chair")])), 1440.0);
+        let mut harness = Harness::new(
+            state(catalog([entry("chair", LibraryKind::Model, "Chair")])),
+            1440.0,
+        );
         harness.settle(true);
         assert!(harness.state.trash_confirm_rect.is_none());
         let review = harness.state.trash_review_rect.unwrap();
@@ -1415,7 +1586,11 @@ mod tests {
             [LibraryCommand::ReviewTrash { id, revision }] if id == "chair" && revision == "revision-chair"));
         assert!(harness.state.trash_confirmation.is_none());
         // Simulate the checked, clear report delivered by the background worker.
-        harness.state.references = Some(AssetReferenceView { id: "chair".into(), revision: "revision-chair".into(), report: Arc::default() });
+        harness.state.references = Some(AssetReferenceView {
+            id: "chair".into(),
+            revision: "revision-chair".into(),
+            report: Arc::default(),
+        });
         harness.state.trash_confirmation = Some(("chair".into(), "revision-chair".into()));
         harness.settle(true);
         let confirm = harness.state.trash_confirm_rect.unwrap();

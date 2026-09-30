@@ -1,7 +1,10 @@
 //! Audition only: animate the isolated asset scene without running behaviors,
 //! dispatching events or changing the authoring document.
 
-use super::*;
+use super::{
+    BoundingBox, EditorSession, Instant, LoadResult, LoadedScene, PathBuf, PreparedPreview,
+    SceneDocument, Vec3,
+};
 use crate::assets::characters;
 use crate::assets::workspace::PreviewState;
 
@@ -19,6 +22,7 @@ impl MotionPlayback {
         self.tick = None;
     }
 
+    #[expect(clippy::float_cmp, reason = "Resample only when the stored audition cursor actually changes.")]
     pub(super) fn advance(&mut self, loaded: &mut LoadedScene, state: &mut PreviewState) {
         let now = Instant::now();
         let dt = self.tick.replace(now).map_or(0.0, |last| {

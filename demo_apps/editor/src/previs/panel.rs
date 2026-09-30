@@ -747,23 +747,7 @@ mod tests {
     #[test]
     fn adding_a_shot_action_keeps_other_actions_from_the_same_player() {
         use myth_scene_io::{AnimationActionDocument, AnimationPlayerDocument, NodeDocument};
-        let mut document = SceneDocument::new();
-        document.nodes.push(NodeDocument::new("actor"));
-        let mut player = AnimationPlayerDocument::default();
-        for action in ["Walk", "Placement"] {
-            player
-                .actions
-                .insert(action.into(), AnimationActionDocument::new(action, vec![]));
-        }
-        document.animation.players.insert("actor".into(), player);
-        let mut shot = Shot {
-            actions: vec![ActionSelection {
-                player: "actor".into(),
-                action: "Walk".into(),
-            }],
-            ..Default::default()
-        };
-        let context = egui::Context::default();
+
         fn frame(
             context: &egui::Context,
             document: &SceneDocument,
@@ -794,6 +778,24 @@ mod tests {
                 _ => None,
             }
         }
+
+        let mut document = SceneDocument::new();
+        document.nodes.push(NodeDocument::new("actor"));
+        let mut player = AnimationPlayerDocument::default();
+        for action in ["Walk", "Placement"] {
+            player
+                .actions
+                .insert(action.into(), AnimationActionDocument::new(action, vec![]));
+        }
+        document.animation.players.insert("actor".into(), player);
+        let mut shot = Shot {
+            actions: vec![ActionSelection {
+                player: "actor".into(),
+                action: "Walk".into(),
+            }],
+            ..Default::default()
+        };
+        let context = egui::Context::default();
         for label in ["Add action", "actor", "Placement"] {
             frame(&context, &document, &mut shot, vec![]);
             let output = frame(&context, &document, &mut shot, vec![]);

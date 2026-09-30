@@ -12,7 +12,14 @@ use std::path::{Path, PathBuf};
 use myth_scene_io::SceneDocument;
 use serde::{Deserialize, Serialize};
 
-use super::storage::{self, *};
+use super::storage::{
+    self, LibraryCatalog, LibraryEntry, LibraryKind, Result, StagedEntry, atomic_catalog_write,
+    catalog_bytes, child_directory, ordinary_file_if_present, project_directory, read_bounded,
+    read_catalog, revision, selected_entry, stage_bundle, stage_file, store_directory,
+    validate_entry, verify_files,
+};
+#[cfg(test)]
+use super::storage::{AssetMetadata, resolve_entry, update_metadata};
 
 const MAX_TRASH_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TRASH_RECORDS: usize = 10_000;
@@ -107,7 +114,7 @@ fn invalid(value: impl std::fmt::Display) -> String {
     format!("Asset lifecycle: {value}")
 }
 
-fn unknown(report: &mut ReferenceReport, scene: Option<&Path>, detail: impl ToString) {
+fn unknown(report: &mut ReferenceReport, scene: Option<&Path>, detail: &(impl ToString + ?Sized)) {
     report.unknowns.push(ReferenceUnknown {
         scene: scene.map(Path::to_path_buf),
         detail: detail.to_string(),
@@ -135,14 +142,14 @@ fn beneath(path: &Path, root: &Path) -> bool {
 
 fn inspect_document(
     snapshot: CurrentScene<'_>,
-    location: String,
+    location: &str,
     entry_root: &Path,
     report: &mut ReferenceReport,
 ) {
     // The ordinary dependency browser intentionally tolerates bad optional
     // metadata. Destructive-operation reports must surface it instead.
     if let Err(error) = crate::assets::browser::model_sources(snapshot.document) {
-        unknown(report, snapshot.path, error);
+        unknown(report, snapshot.path, &error);
     }
     if let Some(records) = snapshot.document.editor_metadata.get("myth.reimport.v1") {
         let valid = records.as_object().is_some_and(|records| {
@@ -188,7 +195,7 @@ fn inspect_document(
                 unknown(
                     report,
                     snapshot.path,
-                    format!("Cannot resolve source {}", dependency.uri),
+                    &format!("Cannot resolve source {}", dependency.uri),
                 );
             }
             continue;
@@ -200,7 +207,7 @@ fn inspect_document(
                 unknown(
                     report,
                     snapshot.path,
-                    format!("Cannot inspect {}: {error}", path.display()),
+                    &format!("Cannot inspect {}: {error}", path.display()),
                 );
                 None
             }
@@ -212,7 +219,7 @@ fn inspect_document(
         {
             report.usages.push(AssetReference {
                 scene: snapshot.path.map(Path::to_path_buf),
-                location: location.clone(),
+                location: location.to_owned(),
                 source: path,
                 assets: dependency.assets,
             });
@@ -244,14 +251,14 @@ fn references_for_id(
     let mut report = ReferenceReport::default();
     inspect_document(
         context.current,
-        "Current unsaved document".into(),
+        "Current unsaved document",
         &entry_root,
         &mut report,
     );
     for (index, snapshot) in context.retained.iter().enumerate() {
         inspect_document(
             *snapshot,
-            format!("Retained document {}", index + 1),
+            &format!("Retained document {}", index + 1),
             &entry_root,
             &mut report,
         );
@@ -273,7 +280,10 @@ fn references_for_id(
             scenes.insert(path.to_owned());
         }
     }
-    match crate::project::assets::scan_project(project, Default::default()) {
+    match crate::project::assets::scan_project(
+        project,
+        crate::project::assets::ScanLimits::default(),
+    ) {
         Ok(index) => {
             if index.truncated {
                 unknown(
@@ -290,7 +300,7 @@ fn references_for_id(
                 );
             }
             for issue in index.errors {
-                unknown(&mut report, Some(&issue.path), issue.message);
+                unknown(&mut report, Some(&issue.path), &issue.message);
             }
             for asset in index.assets {
                 if asset.kind == crate::project::assets::ProjectAssetKind::Scene
@@ -300,7 +310,7 @@ fn references_for_id(
                 }
             }
         }
-        Err(error) => unknown(&mut report, None, error),
+        Err(error) => unknown(&mut report, None, &error),
     }
     // Existing manifests may register missing scenes which discovery cannot see.
     let has_manifest = fs::read_dir(project).map_err(invalid)?.any(|entry| {
@@ -322,7 +332,7 @@ fn references_for_id(
             Err(error) => unknown(
                 &mut report,
                 None,
-                format!("Project scene registrations could not be read: {error}"),
+                &format!("Project scene registrations could not be read: {error}"),
             ),
         }
     }
@@ -336,7 +346,7 @@ fn references_for_id(
                 Err(invalid("Registered scene is missing."))
             }
         }) {
-            unknown(&mut report, Some(&path), error);
+            unknown(&mut report, Some(&path), &error);
             continue;
         }
         match SceneDocument::read_from_file(&path) {
@@ -346,11 +356,11 @@ fn references_for_id(
                     asset_base: path.parent().unwrap_or(project),
                     path: Some(&path),
                 },
-                path.display().to_string(),
+                &path.display().to_string(),
                 &entry_root,
                 &mut report,
             ),
-            Err(error) => unknown(&mut report, Some(&path), error),
+            Err(error) => unknown(&mut report, Some(&path), &error),
         }
     }
     Ok(report)
@@ -583,7 +593,7 @@ pub fn stage_replacement_file(
         old.color_space,
     )?;
     let mut entry = staged.entry.clone();
-    entry.id = id.to_owned();
+    id.clone_into(&mut entry.id);
     entry.revision = revision(&entry)?;
     Ok(StagedReplacement {
         staged,
@@ -607,7 +617,7 @@ pub fn stage_replacement_bundle(
     }
     let staged = stage_bundle(project_root, document, base, material, old.metadata.clone())?;
     let mut entry = staged.entry.clone();
-    entry.id = id.to_owned();
+    id.clone_into(&mut entry.id);
     entry.revision = revision(&entry)?;
     Ok(StagedReplacement {
         staged,
@@ -617,12 +627,14 @@ pub fn stage_replacement_bundle(
 }
 
 impl StagedReplacement {
+    #[must_use]
     pub fn entry(&self) -> &LibraryEntry {
         &self.entry
     }
     pub fn entry_mut(&mut self) -> &mut LibraryEntry {
         &mut self.entry
     }
+    #[must_use]
     pub fn path(&self) -> &Path {
         self.staged.path()
     }

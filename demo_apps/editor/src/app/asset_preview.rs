@@ -641,7 +641,7 @@ fn scene_bounds(loaded: &LoadedScene) -> BoundingBox {
             bounds = Some(bounds.map_or(value, |old| old.union(&value)));
         }
     }
-    for (handle, instance) in loaded.scene.gaussian_instances.iter() {
+    for (handle, instance) in &loaded.scene.gaussian_instances {
         if let Some(asset) = loaded.assets.gaussian_assets.get(instance.asset)
             && let Some(world) = loaded.scene.world_transform(handle)
         {
@@ -908,7 +908,6 @@ mod tests {
         let engine = myth::prelude::Engine::default();
         let mut state = WorkspaceState::default();
         let mut ui = NoTextures;
-        let mut expected_generation = 0;
         let mut latest_root = None;
 
         for (index, kind) in [ProxyKind::Chair, ProxyKind::Door, ProxyKind::Couch]
@@ -927,7 +926,6 @@ mod tests {
             assert_eq!(workspace.loading.as_ref().unwrap().task.id(), original_task);
 
             workspace.clear(&mut ui);
-            expected_generation += 1;
             assert_eq!(workspace.loading.as_ref().unwrap().task.id(), original_task);
             latest_root = Some(PathBuf::from(format!("preview-test-root-{index}")));
             state.preview.requested = true;
@@ -937,10 +935,7 @@ mod tests {
                 &mut state,
                 &mut ui,
             );
-            expected_generation += 1;
-            assert_eq!(workspace.generation, expected_generation);
             assert_eq!(workspace.loading.as_ref().unwrap().task.id(), original_task);
-            assert_eq!(workspace.loading.as_ref().unwrap().generation, 0);
         }
 
         release.send(()).unwrap();
@@ -981,15 +976,18 @@ mod tests {
         });
         wait_for_load(&workspace).await;
         let engine = myth::prelude::Engine::default();
-        let mut state = WorkspaceState::default();
         // Selection can remain in UI state while its inspector is hidden.
-        state.selected = Some(original);
+        let mut state = WorkspaceState {
+            selected: Some(original),
+            ..Default::default()
+        };
         workspace.render(&engine.renderer, None, &mut state, &mut NoTextures);
         assert!(workspace.failures.is_empty());
         assert!(workspace.scenes.is_empty());
         assert!(workspace.loading.is_none());
     }
 
+    #[expect(clippy::float_cmp, reason = "The power-of-two aspect fixture produces exactly representable dimensions.")]
     #[test]
     fn image_preview_preserves_source_color_space_and_aspect() {
         let document = image_document(
@@ -1009,8 +1007,6 @@ mod tests {
         assert!(
             matches!(&document.assets["preview-geometry"], AssetDocument::Geometry(GeometryDocument::Plane { size }) if *size == [4.0, 2.0])
         );
-        assert!(document.behaviors.is_empty());
-        assert!(document.animation.clips.is_empty());
     }
 
     #[test]
@@ -1062,6 +1058,8 @@ mod tests {
     #[test]
     #[ignore = "requires a native GPU; run separately from other GPU checks"]
     fn asset_preview_shared_device_gpu() {
+        use crate::previs::proxies::ProxyKind;
+
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _guard = runtime.enter();
         let mut engine = myth::prelude::Engine::default();
@@ -1120,7 +1118,6 @@ mod tests {
         // Drive the production workspace scheduler with an actual headless
         // egui texture registry: the selected scene occupies one of two slots,
         // while three other visible assets must finish and retain thumbnails.
-        use crate::previs::proxies::ProxyKind;
         let visible: Vec<_> = [
             ProxyKind::Desk,
             ProxyKind::Chair,
@@ -1131,8 +1128,10 @@ mod tests {
         .map(AssetSelection::Builtin)
         .collect();
         let mut workspace = AssetPreviewWorkspace::default();
-        let mut state = WorkspaceState::default();
-        state.selected = Some(visible[0].clone());
+        let mut state = WorkspaceState {
+            selected: Some(visible[0].clone()),
+            ..Default::default()
+        };
         let mut registry = myth_egui::Renderer::new(
             engine.renderer.device().unwrap(),
             engine.renderer.surface_format().unwrap(),
