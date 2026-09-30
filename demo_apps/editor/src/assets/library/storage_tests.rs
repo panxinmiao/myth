@@ -482,4 +482,82 @@ fn library_and_source_links_are_not_followed() {
         };
         assert!(detail.contains("Links"));
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::symlink;
+
+        // This guard owns only the UUID-named directory created below. It also
+        // cleans the genuine RED path where stage_file rejects a system alias.
+        struct AliasDirectory(PathBuf);
+        impl Drop for AliasDirectory {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temporary = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let mut parents = vec![("/tmp", "/private/tmp", PathBuf::from("/tmp"))];
+        if let Ok(suffix) = temporary.strip_prefix("/private/var") {
+            parents.push(("/var", "/private/var", Path::new("/var").join(suffix)));
+        } else {
+            eprintln!(
+                "E06_LIBRARY_ALIAS_SKIPPED parent=/var reason=temp_directory_outside_private_var"
+            );
+        }
+        let mut completed = 0;
+        for (system_alias, system_target, parent) in parents {
+            // Observe the OS-created link itself; never fabricate a substitute.
+            let actual = fs::read_link(system_alias)
+                .expect("E06_LIBRARY_ALIAS_SETUP_FAILURE: expected actual macOS system alias");
+            assert_eq!(Path::new("/").join(actual), Path::new(system_target));
+            let root = parent.join(format!("myth-library-alias-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let owned = AliasDirectory(root);
+            let project = owned.0.join("project");
+            fs::create_dir(&project).unwrap();
+            let source = owned.0.join("source.png");
+            fs::write(&source, b"image").unwrap();
+            let canonical_source = fs::canonicalize(&source).unwrap();
+            assert!(canonical_source.starts_with(system_target));
+            assert_ne!(source, canonical_source);
+            eprintln!("E06_LIBRARY_ALIAS_SUPPORTED parent={system_alias} actual_system_link=true");
+            let staged = stage_file(
+                &project,
+                &source,
+                LibraryKind::Texture,
+                metadata("Mac alias import"),
+                TextureColorSpace::Srgb,
+            )
+            .unwrap_or_else(|detail| {
+                panic!("E06_LIBRARY_ALIAS_IMPORT_REJECTED parent={system_alias}: {detail}")
+            });
+            let catalog = staged.publish().unwrap();
+            let entry = only_entry(&catalog);
+            let resolved = resolve_entry(&project, &entry.id, &entry.revision).unwrap();
+            assert_eq!(fs::read(&resolved.path).unwrap(), b"image");
+            assert!(resolved.path.starts_with(system_target));
+
+            let linked_project = owned.0.join("linked-project");
+            symlink(&project, &linked_project).unwrap();
+            assert!(read_catalog(&linked_project).is_err());
+            let linked_source = owned.0.join("linked-source");
+            symlink(&owned.0, &linked_source).unwrap();
+            assert!(source_file(&linked_source.join("source.png")).is_err());
+            let empty_project = owned.0.join("empty-project");
+            fs::create_dir(&empty_project).unwrap();
+            symlink(project.join("assets"), empty_project.join("assets")).unwrap();
+            assert!(read_catalog(&empty_project).is_err());
+            assert_eq!(fs::read(&source).unwrap(), b"image");
+            assert_eq!(fs::read(&resolved.path).unwrap(), b"image");
+            completed += 1;
+            eprintln!(
+                "E06_LIBRARY_ALIAS_CASE parent={system_alias} published=true readback=true user_project_link_denied=true user_source_link_denied=true user_library_link_denied=true"
+            );
+        }
+        assert!(completed >= 1);
+        eprintln!("E06_LIBRARY_ALIAS_DONE cases={completed} actual_system_links=true");
+    }
+    #[cfg(not(target_os = "macos"))]
+    eprintln!("E06_LIBRARY_ALIAS_SKIPPED reason=requires_real_macos_system_aliases");
 }

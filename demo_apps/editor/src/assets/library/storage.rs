@@ -449,6 +449,13 @@ fn check_ancestors(path: &Path) -> Result<()> {
     for ancestor in path.ancestors() {
         let metadata = fs::symlink_metadata(ancestor).map_err(io_error)?;
         if is_link(&metadata) {
+            // macOS exposes temporary files and other system directories via
+            // these OS-owned aliases. Accept only their exact system targets;
+            // user-created links inside projects and source trees stay denied.
+            #[cfg(target_os = "macos")]
+            if macos_system_directory_alias(ancestor) {
+                continue;
+            }
             return Err(error(format!(
                 "Links and junctions are not allowed: {}",
                 ancestor.display()
@@ -456,6 +463,17 @@ fn check_ancestors(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_system_directory_alias(path: &Path) -> bool {
+    let target = match path.to_str() {
+        Some("/var") => "/private/var",
+        Some("/tmp") => "/private/tmp",
+        Some("/etc") => "/private/etc",
+        _ => return false,
+    };
+    fs::read_link(path).is_ok_and(|actual| Path::new("/").join(actual) == Path::new(target))
 }
 
 fn regular_directory(path: &Path) -> Result<()> {
