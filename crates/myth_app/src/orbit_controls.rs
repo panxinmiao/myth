@@ -267,11 +267,19 @@ impl OrbitControls {
         // Apply rotation
         self.spherical.theta += self.spherical_delta.theta * time_scale;
         self.spherical.phi += self.spherical_delta.phi * time_scale;
+        let requested_phi = self.spherical.phi;
         self.spherical.phi = self
             .spherical
             .phi
             .clamp(self.min_polar_angle, self.max_polar_angle);
         self.spherical.make_safe();
+        if ((self.spherical.phi <= self.min_polar_angle || self.spherical.phi > requested_phi)
+            && self.spherical_delta.phi < 0.0)
+            || ((self.spherical.phi >= self.max_polar_angle || self.spherical.phi < requested_phi)
+                && self.spherical_delta.phi > 0.0)
+        {
+            self.spherical_delta.phi = 0.0;
+        }
 
         // Apply zoom
         if self.enable_damping {
@@ -296,7 +304,11 @@ impl OrbitControls {
         let offset = self.orbit_to_world * local_offset;
 
         transform.position = self.target + offset;
-        transform.look_at(self.target, self.orbit_up);
+        // The spherical frame supplies a stable orientation even at a pole,
+        // where a look-at cross product with the up axis becomes degenerate.
+        transform.rotation = self.orbit_to_world
+            * Quat::from_rotation_y(self.spherical.theta)
+            * Quat::from_rotation_x(self.spherical.phi - std::f32::consts::FRAC_PI_2);
 
         // Rotation damping decay
         if self.enable_damping {
@@ -492,7 +504,38 @@ mod tests {
     }
 
     #[test]
-    fn authored_up_pose_survives_the_first_update() {
+    fn authored_and_default_orbit_input_preserves_pose_and_recovers_from_polar_stops() {
+        // Drive the public Input API in the same journey. Accumulate both
+        // observations so a RED identifies aim and damping independently.
+        fn frame(
+            controls: &mut OrbitControls,
+            transform: &mut Transform,
+            input: &mut Input,
+            cursor_y: &mut f32,
+            vertical_drag: Option<f32>,
+        ) {
+            input.start_frame();
+            input.inject_mouse_button(
+                MouseButton::Left,
+                if vertical_drag.is_some() {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                },
+            );
+            if let Some(delta) = vertical_drag {
+                *cursor_y += delta;
+                input.inject_mouse_position(10_000.0, *cursor_y);
+            }
+            controls.update(transform, input, 60.0_f32.to_radians(), 1.0 / 60.0);
+        }
+
+        fn polar_angle(transform: &Transform, controls: &OrbitControls) -> f32 {
+            let offset = (transform.position - controls.target()).normalize();
+            let up = controls.orbit_up();
+            offset.cross(up).length().atan2(offset.dot(up))
+        }
+
         let position = Vec3::new(3.0, -2.0, 7.0);
         let target = Vec3::new(-1.0, 4.0, 0.5);
         let requested_up = Vec3::new(0.35, 0.8, 0.48).normalize();
@@ -513,6 +556,95 @@ mod tests {
         assert!((transform.position - position).length() <= 1.0e-5);
         assert!(transform.rotation.dot(expected_rotation).abs() >= 1.0 - 1.0e-5);
         assert!((controls.orbit_up() - camera_up).length() <= 1.0e-5);
+
+        let mut failures = Vec::new();
+        for (label, authored, minimum, maximum) in [
+            ("default", false, 0.0, std::f32::consts::PI),
+            ("authored", true, 0.0, std::f32::consts::PI),
+            ("polar-stop", false, 0.2, 2.8),
+        ] {
+            for vertical in [40.0_f32, -40.0] {
+                let (start, center) = if authored {
+                    (position, target)
+                } else {
+                    (Vec3::Z * 10.0, Vec3::ZERO)
+                };
+                let mut controls = if authored {
+                    OrbitControls::new_with_up(start, center, camera_up)
+                } else {
+                    OrbitControls::new(start, center)
+                };
+                controls.min_polar_angle = minimum;
+                controls.max_polar_angle = maximum;
+                let mut transform = Transform::new();
+                transform.position = start;
+                transform.look_at(center, controls.orbit_up());
+                let radius = start.distance(center);
+                let mut input = Input::new();
+                input.inject_resize(1_280, 720);
+                let mut cursor_y = 10_000.0;
+                input.inject_mouse_position(10_000.0, cursor_y);
+                let mut minimum_aim = 1.0_f32;
+                for _ in 0..240 {
+                    frame(
+                        &mut controls,
+                        &mut transform,
+                        &mut input,
+                        &mut cursor_y,
+                        Some(vertical),
+                    );
+                    assert!(transform.position.is_finite() && transform.rotation.is_finite());
+                    assert!((transform.position.distance(center) - radius).abs() < 1.0e-4);
+                    let direction = (center - transform.position).normalize();
+                    minimum_aim =
+                        minimum_aim.min((transform.rotation * Vec3::NEG_Z).dot(direction));
+                }
+                let at_stop = polar_angle(&transform, &controls);
+                let expected_stop = if vertical > 0.0 { minimum } else { maximum };
+                assert!(
+                    (at_stop - expected_stop).abs() < 2.0e-5,
+                    "drag did not reach {label} stop"
+                );
+                let stopped_position = transform.position;
+                let stopped_rotation = transform.rotation;
+                for _ in 0..120 {
+                    frame(
+                        &mut controls,
+                        &mut transform,
+                        &mut input,
+                        &mut cursor_y,
+                        None,
+                    );
+                    assert!(transform.position.distance(stopped_position) < 1.0e-4);
+                    assert!(transform.rotation.dot(stopped_rotation).abs() > 1.0 - 1.0e-5);
+                }
+                frame(
+                    &mut controls,
+                    &mut transform,
+                    &mut input,
+                    &mut cursor_y,
+                    Some(-vertical.signum()),
+                );
+                let inward_angle =
+                    (polar_angle(&transform, &controls) - at_stop) * vertical.signum();
+                let direction = (center - transform.position).normalize();
+                minimum_aim = minimum_aim.min((transform.rotation * Vec3::NEG_Z).dot(direction));
+                eprintln!(
+                    "G11_ORBIT_CASE frame={label} direction={vertical} minimum_aim={minimum_aim} inward_angle={inward_angle}"
+                );
+                if minimum_aim <= 1.0 - 1.0e-5 {
+                    failures.push(format!("orientation did not track target: {label} direction={vertical} dot={minimum_aim}"));
+                }
+                if inward_angle <= 2.0e-5 {
+                    failures.push(format!("outward damping blocked reverse input: {label} direction={vertical} angle={inward_angle}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "G11_ORBIT_BEHAVIOR_FAILURES: {failures:?}"
+        );
+        eprintln!("G11_ORBIT_DONE cases=6 input_updates=2167 cpu_pose_only=true");
     }
 
     #[test]
