@@ -247,8 +247,7 @@ fn layout_world_markers_with_view_projection_inner(
     let mut candidates = Vec::new();
     for (batch_index, batch) in batches.iter().enumerate() {
         let available = batch_visibility
-            .map(|visibility| visibility.get(batch_index).copied().unwrap_or(false))
-            .unwrap_or(true);
+            .is_none_or(|visibility| visibility.get(batch_index).copied().unwrap_or(false));
         let overlay_visible =
             batch.occlusion.overlay_alpha.is_finite() && batch.occlusion.overlay_alpha > 0.0;
         if !batch.enabled || !available || (!batch.occlusion.depth_test_base && !overlay_visible) {
@@ -265,6 +264,14 @@ fn layout_world_markers_with_view_projection_inner(
                 || marker.size_px.y <= 0.0
                 || marker.color.w <= 0.0
             {
+                continue;
+            }
+
+            // The procedural white atlas cannot raise alpha above this tint.
+            // Every layer multiplies by at most one, and fragments at or below
+            // this threshold are discarded, so this marker cannot take a hit
+            // or suppress a drawable marker during decluttering.
+            if batch.atlas.is_none() && marker.color.w <= 0.01 {
                 continue;
             }
 
@@ -605,32 +612,35 @@ mod tests {
     #[test]
     fn invisible_markers_and_batches_neither_declutter_nor_receive_hits() {
         let camera = camera();
-        let mut transparent = WorldMarker::new(1, Vec3::new(0.0, 0.0, -2.0), Vec2::splat(40.0));
-        transparent.priority = 100;
-        transparent.color.w = 0.0;
         let visible = WorldMarker::new(2, Vec3::new(0.0, 0.0, -2.0), Vec2::splat(40.0));
-        let visible_batch = WorldMarkerBatch {
-            markers: vec![transparent, visible],
-            ..Default::default()
-        };
+        for (alpha, expected_id) in [(0.0, 2), (0.005, 2), (0.01, 2), (0.02, 1)] {
+            let mut transparent = WorldMarker::new(1, Vec3::new(0.0, 0.0, -2.0), Vec2::splat(40.0));
+            transparent.priority = 100;
+            transparent.color.w = alpha;
+            let visible_batch = WorldMarkerBatch {
+                markers: vec![transparent, visible],
+                ..Default::default()
+            };
 
-        let layout = layout_world_markers(
-            &camera,
-            UVec2::splat(200),
-            std::slice::from_ref(&visible_batch),
-        );
-        assert_eq!(
-            layout.iter().map(|region| region.id).collect::<Vec<_>>(),
-            [2]
-        );
-        let hit = hit_test_world_markers(
-            &camera,
-            UVec2::splat(200),
-            std::slice::from_ref(&visible_batch),
-            Vec2::new(100.0, 90.0),
-        )
-        .expect("the opaque marker must remain interactive");
-        assert_eq!(hit.id, 2);
+            let layout = layout_world_markers(
+                &camera,
+                UVec2::splat(200),
+                std::slice::from_ref(&visible_batch),
+            );
+            assert_eq!(
+                layout.iter().map(|region| region.id).collect::<Vec<_>>(),
+                [expected_id],
+                "procedural alpha {alpha} must select the drawable marker"
+            );
+            let hit = hit_test_world_markers(
+                &camera,
+                UVec2::splat(200),
+                std::slice::from_ref(&visible_batch),
+                Vec2::new(100.0, 90.0),
+            )
+            .expect("the drawable marker must remain interactive");
+            assert_eq!(hit.id, expected_id, "procedural alpha {alpha}");
+        }
 
         for overlay_alpha in [0.0, f32::NAN] {
             let hidden_batch = WorldMarkerBatch {
