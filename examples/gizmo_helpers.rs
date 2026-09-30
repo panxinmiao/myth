@@ -474,10 +474,10 @@ impl AppHandler for GizmoHelpers {
 
 #[myth::main]
 fn main() -> myth::Result<()> {
-    App::new()
-        .with_title("Native Mesh gizmos")
-        .with_inner_size(1280, 800)
-        .run::<GizmoHelpers>()
+    let app = App::new().with_title("Native Mesh gizmos");
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app.with_inner_size(1280, 800);
+    app.run::<GizmoHelpers>()
 }
 
 #[cfg(test)]
