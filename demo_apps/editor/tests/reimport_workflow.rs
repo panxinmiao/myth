@@ -56,10 +56,116 @@ async fn imported(directory: &Directory) -> EditorSession {
     session
 }
 
+fn independently_sequenced_document() -> SceneDocument {
+    use myth_scene_io::{
+        AnimationActionDocument, AnimationClipDocument, AnimationInterpolation,
+        AnimationPlayerDocument, AnimationProperty, AnimationSequenceDocument,
+        AnimationTrackDocument, AnimationValues, NodeDocument, SequenceSectionDocument,
+        SequenceTrackDocument, TransformDocument,
+    };
+    let mut document = SceneDocument::new();
+    document.nodes.push(NodeDocument::new("sequence-actor"));
+    document.roots.push("sequence-actor".into());
+    document
+        .animation
+        .rest_transforms
+        .insert("sequence-actor".into(), TransformDocument::default());
+    document.animation.clips.insert(
+        "scene-motion".into(),
+        AnimationClipDocument {
+            name: "Independent scene motion".into(),
+            duration: 2.0,
+            tracks: vec![AnimationTrackDocument {
+                property: AnimationProperty::Translation,
+                source_path: vec![],
+                interpolation: AnimationInterpolation::Linear,
+                times: vec![0.0, 2.0],
+                values: AnimationValues::Vector3(vec![[0.0; 3], [4.0, 0.0, 0.0]]),
+            }],
+            events: vec![],
+        },
+    );
+    let mut player = AnimationPlayerDocument::default();
+    player.actions.insert(
+        "move".into(),
+        AnimationActionDocument::new("scene-motion", vec!["sequence-actor".into()]),
+    );
+    document
+        .animation
+        .players
+        .insert("sequence-actor".into(), player);
+    document.animation.sequences.insert(
+        "scene-sequence".into(),
+        AnimationSequenceDocument {
+            name: "Independent scene sequence".into(),
+            duration: 2.0,
+            looping: false,
+            tracks: vec![SequenceTrackDocument {
+                id: "scene-track".into(),
+                name: "Placement".into(),
+                player: "sequence-actor".into(),
+                sections: vec![SequenceSectionDocument {
+                    id: "scene-section".into(),
+                    action: "move".into(),
+                    start: 0.0,
+                    end: 2.0,
+                    source_start: 0.0,
+                    source_end: None,
+                    speed: 1.0,
+                    looping: false,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                }],
+            }],
+        },
+    );
+    document.animation.active_sequence = Some("scene-sequence".into());
+    document.validate().unwrap();
+    document
+}
+
+async fn assert_independent_sequence_plays(document: &SceneDocument, base: &std::path::Path) {
+    let mut loaded = workflow::instantiate_document(document, base)
+        .await
+        .unwrap();
+    // Nonsequential seeks prove the original global schedule still drives its actor.
+    for (time, expected_x) in [(1.0, 2.0), (0.0, 0.0), (2.0, 4.0)] {
+        loaded.scene.seek_sequence(time).unwrap();
+        let actor = loaded.node("sequence-actor").unwrap();
+        let position = loaded.scene.node(actor).unwrap().transform.position;
+        assert!(
+            (position.x - expected_x).abs() < 1e-5,
+            "sequence time {time}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn save_as_reopen_reimport_retains_ids_overrides_and_one_undo_step() {
     let directory = Directory::new();
-    let mut session = imported(&directory).await;
+    std::fs::write(directory.source(), ORIGINAL).unwrap();
+    let initial = independently_sequenced_document();
+    assert_independent_sequence_plays(&initial, &directory.0).await;
+    let original_schedule = initial.animation.sequences.clone();
+    let original_active = initial.animation.active_sequence.clone();
+    let empty = EditorSession::from_document(initial, directory.0.clone(), None).unwrap();
+    // This is the public import -> record_import -> extract_import path, not a
+    // locally reconstructed baseline. An unrelated scene schedule must not block it.
+    let (mut session, loaded) = workflow::import(empty, directory.source())
+        .await
+        .unwrap_or_else(|error| panic!("import with independent scene sequence failed: {error}"));
+    assert_eq!(
+        loaded.bindings.editor_metadata,
+        session.document.editor_metadata
+    );
+    assert!(
+        reimport::imports(&session.document)[0]
+            .unsupported_reason
+            .is_none()
+    );
+    assert_eq!(session.document.animation.sequences, original_schedule);
+    assert_eq!(session.document.animation.active_sequence, original_active);
+    assert_independent_sequence_plays(&session.document, &session.asset_base).await;
     let root = session.selected.clone().unwrap();
     let mut authored = session.document.clone();
     let wheel = authored
@@ -89,6 +195,7 @@ async fn save_as_reopen_reimport_retains_ids_overrides_and_one_undo_step() {
     workflow::save(session, destination.clone()).await.unwrap();
     let (mut reopened, _) = workflow::open(destination).await.unwrap();
     assert_eq!(reopened.document.editor_metadata, expected_metadata);
+    assert_independent_sequence_plays(&reopened.document, &reopened.asset_base).await;
     let before = reopened.document.clone();
     std::fs::write(directory.source(), UPDATED).unwrap();
     let (plan, loaded) = workflow::prepare_reimport(&reopened, &root).await.unwrap();
@@ -97,6 +204,9 @@ async fn save_as_reopen_reimport_retains_ids_overrides_and_one_undo_step() {
     assert_eq!(plan.added_nodes.len(), 1);
     assert_eq!(plan.removed_nodes.len(), 1);
     let candidate = plan.apply(&reopened.document).unwrap();
+    assert_eq!(candidate.animation.sequences, original_schedule);
+    assert_eq!(candidate.animation.active_sequence, original_active);
+    assert_independent_sequence_plays(&candidate, &reopened.asset_base).await;
     let wheel = candidate
         .nodes
         .iter()
@@ -127,6 +237,7 @@ async fn save_as_reopen_reimport_retains_ids_overrides_and_one_undo_step() {
     assert_eq!(reopened.document, before);
     assert!(reopened.redo());
     assert_eq!(reopened.document, candidate);
+    assert_independent_sequence_plays(&reopened.document, &reopened.asset_base).await;
     assert_eq!(
         std::fs::read_to_string(directory.source()).unwrap(),
         UPDATED

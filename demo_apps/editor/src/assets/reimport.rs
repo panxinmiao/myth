@@ -1000,6 +1000,9 @@ fn extract_import(document: &SceneDocument, root: &str, base: &Path) -> Result<S
         result.assets.insert(id, asset);
     }
     result.animation = document.animation.clone();
+    // Scene-wide schedules are not owned by an individual imported subtree.
+    result.animation.sequences.clear();
+    result.animation.active_sequence = None;
     result
         .animation
         .players
