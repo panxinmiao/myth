@@ -131,7 +131,9 @@ impl MaterialFactScratch {
             return;
         }
         for handle in touched.drain(..) {
-            debug_assert!(captures.remove(&handle).is_some());
+            // Cleanup must also run when debug assertions are compiled out.
+            let removed = captures.remove(&handle);
+            debug_assert!(removed.is_some());
         }
         debug_assert!(captures.is_empty());
     }
@@ -1811,6 +1813,97 @@ mod tests {
         let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
         camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 5.0)));
         camera.extract_render_camera()
+    }
+
+    #[test]
+    fn material_fact_scratch_recaptures_changed_and_cross_server_materials() {
+        let author = AssetServer::new();
+        let handles: Vec<_> = (0..64)
+            .map(|_| author.materials.add(Material::new_unlit(Vec4::ONE)))
+            .collect();
+        let mut scratch = super::MaterialFactScratch::default();
+        let author_materials = author.materials.read_lock();
+        scratch.begin();
+        for &handle in &handles {
+            scratch
+                .capture(handle, author_materials.get_loaded(handle).unwrap(), false)
+                .expect("a published material must be captured");
+        }
+        scratch.finish();
+
+        let author_handle = handles[0];
+        let author_material = author_materials.get_loaded(author_handle).unwrap();
+        scratch.begin();
+        let before = scratch
+            .capture(author_handle, author_material, false)
+            .unwrap();
+        assert!(
+            scratch.touched.len().saturating_mul(2) < scratch.captures.capacity(),
+            "the warmed fixture must exercise sparse cleanup"
+        );
+        scratch.finish();
+
+        author_material
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(myth_resources::material::AlphaMode::Blend);
+        let changed_expected =
+            super::capture_coherent_material_facts(author_material, false).unwrap();
+        assert_ne!(before.material_version, changed_expected.material_version);
+        assert_ne!(before.classification, changed_expected.classification);
+        assert!(
+            changed_expected
+                .classification
+                .contains(super::MaterialClassification::TRANSPARENT)
+        );
+        assert!(!changed_expected.casts_shadows);
+
+        // Reuse after idle must observe the settings published since finish.
+        scratch.note_idle();
+        scratch.begin();
+        let changed = scratch
+            .capture(author_handle, author_material, false)
+            .unwrap();
+        assert_eq!(
+            changed, changed_expected,
+            "a new extraction must see committed settings"
+        );
+        scratch.finish();
+
+        // Another storage may legally reuse the slot; its material has a
+        // different draw facts from both prior states (BlendMask casts
+        // shadows whereas Blend does not), even if version counters coincide.
+        let preview = AssetServer::new();
+        let replacement = Material::new_unlit(Vec4::ONE);
+        replacement
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(myth_resources::material::AlphaMode::BlendMask);
+        let preview_handle = preview.materials.add(replacement);
+        assert_eq!(preview_handle, author_handle);
+        let preview_materials = preview.materials.read_lock();
+        let preview_material = preview_materials.get_loaded(preview_handle).unwrap();
+        assert_ne!(preview_material.identity, author_material.identity);
+        let preview_expected =
+            super::capture_coherent_material_facts(preview_material, false).unwrap();
+        assert_ne!(preview_expected, before);
+        assert_ne!(preview_expected, changed);
+        assert!(
+            preview_expected
+                .classification
+                .contains(super::MaterialClassification::TRANSPARENT)
+        );
+        assert!(preview_expected.casts_shadows);
+
+        scratch.begin();
+        let actual = scratch
+            .capture(preview_handle, preview_material, false)
+            .unwrap();
+        assert_eq!(
+            actual, preview_expected,
+            "scene switching must not combine a new asset identity with stale material facts"
+        );
+        scratch.finish();
     }
 
     #[test]
