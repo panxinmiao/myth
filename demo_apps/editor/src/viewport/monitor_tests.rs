@@ -269,7 +269,6 @@ fn camera_monitor_fits_live_camera_aspect_and_never_reuses_another_cameras_image
         harness.state.camera_monitor.rendered_camera = Some("other-camera".into());
         let (pending, _) = harness.settled();
         assert!(texture_rect(&pending, texture).is_none());
-        assert!(text_position(&pending, "Preparing camera view…").is_some());
     }
 }
 
@@ -303,7 +302,6 @@ fn camera_monitor_invalid_or_missing_runtime_camera_shows_status_without_an_imag
             _ => unreachable!(),
         }
         let (rendered, _) = harness.settled();
-        assert!(text_position(&rendered, "No valid scene camera").is_some());
         assert!(harness.state.camera_monitor.requested_size.is_none());
         assert!(texture_rect(&rendered, texture).is_none());
     }

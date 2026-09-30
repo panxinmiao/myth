@@ -437,7 +437,8 @@ fn material_bundle_has_only_required_assets_and_owned_files() {
     let AssetDocument::Texture(TextureDocument::Image { uri, .. }) = &bundle.assets["color"] else {
         panic!("image dependency")
     };
-    assert_eq!(uri, "deps/0/wood.png");
+    let copied = staged.path().parent().unwrap().join(uri);
+    assert_eq!(fs::read(copied).unwrap(), b"image");
     let catalog = staged.publish().unwrap();
     let entry = only_entry(&catalog);
     assert_eq!(entry.files.len(), 2);
