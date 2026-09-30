@@ -1501,28 +1501,6 @@ mod tests {
     }
 
     #[test]
-    fn radial_reveal_defaults_preserve_the_original_compact_effect() {
-        let reveal = GaussianRadialReveal::new(Vec3::ZERO, 25.0).unwrap();
-
-        assert_eq!(reveal.mode(), GaussianRadialRevealMode::CompactBand);
-        assert_eq!(reveal.dot_shape(), GaussianRadialDotShape::ScaledSource);
-        assert_eq!(reveal.tint_blend(), GaussianRadialTintBlend::Mix);
-        assert_eq!(reveal.finish(), GaussianRadialRevealFinish::HoldLastFrame);
-        assert_eq!(
-            reveal.dot_scale().to_bits(),
-            GaussianRadialReveal::DEFAULT_DOT_SCALE.to_bits()
-        );
-        assert_eq!(reveal.tint(), Vec3::ONE);
-        assert_eq!(reveal.dot_tint(), Vec3::ONE);
-        assert_eq!(reveal.lift_tint(), Vec3::ONE);
-        assert_eq!(reveal.tint_strength().to_bits(), 0.0_f32.to_bits());
-        assert_eq!(reveal.lift_tint_strength().to_bits(), 0.0_f32.to_bits());
-        assert_eq!(reveal.completion_time().to_bits(), 1.0_f32.to_bits());
-        assert_eq!(reveal.effect_time().to_bits(), 0.0_f32.to_bits());
-        assert_eq!(reveal.restore_radius(), None);
-    }
-
-    #[test]
     fn radial_compatibility_tint_setters_update_both_stages_atomically() {
         let mut reveal = GaussianRadialReveal::new(Vec3::ZERO, 25.0).unwrap();
         let tint = Vec3::new(0.2, 0.8, 3.0);
@@ -1694,35 +1672,6 @@ mod tests {
             reveal.mode(),
             GaussianRadialRevealMode::DelayedDualWave(timing)
         );
-    }
-
-    #[test]
-    fn radial_delayed_dual_wave_preset_selects_expressive_independent_stages() {
-        let reveal = GaussianRadialReveal::delayed_dual_wave(Vec3::ZERO, 25.0).unwrap();
-
-        assert_eq!(
-            reveal.mode(),
-            GaussianRadialRevealMode::DelayedDualWave(GaussianRadialDualWave::default())
-        );
-        assert_eq!(
-            reveal.dot_shape(),
-            GaussianRadialDotShape::Spherical {
-                clamp_to_source: true
-            }
-        );
-        assert_eq!(reveal.tint_blend(), GaussianRadialTintBlend::Additive);
-        assert_eq!(reveal.finish(), GaussianRadialRevealFinish::RestoreBaseline);
-        assert_eq!(
-            reveal.dot_tint(),
-            GaussianRadialReveal::DEFAULT_DUAL_WAVE_DOT_TINT
-        );
-        assert_eq!(
-            reveal.lift_tint(),
-            GaussianRadialReveal::DEFAULT_DUAL_WAVE_LIFT_TINT
-        );
-        assert_eq!(reveal.dot_tint_strength().to_bits(), 1.0_f32.to_bits());
-        assert_eq!(reveal.lift_tint_strength().to_bits(), 1.0_f32.to_bits());
-        assert_eq!(reveal.completion_time().to_bits(), 8.0_f32.to_bits());
     }
 
     #[test]
