@@ -1228,7 +1228,7 @@ mod tests {
         )
     }
 
-    fn commit(histories: &mut HistoryRegistry, snapshot: SsrSnapshot) {
+    fn commit(histories: &mut HistoryRegistry, snapshot: &SsrSnapshot) {
         assert!(histories.commit(
             snapshot.history.commit,
             &snapshot.history.next.map(|texture| texture.id),
@@ -1250,7 +1250,7 @@ mod tests {
         let settings = SsrSettings::default();
         let camera = camera(camera_id);
         let snapshot = extract(&mut feature, &mut histories, &settings, &camera, 1, size);
-        commit(&mut histories, snapshot);
+        commit(&mut histories, &snapshot);
         (feature, histories, settings, camera, snapshot)
     }
 
@@ -1286,7 +1286,7 @@ mod tests {
             bytemuck::bytes_of(&before),
         );
 
-        commit(&mut histories, first);
+        commit(&mut histories, &first);
         let second = extract(
             &mut feature,
             &mut histories,
@@ -1376,7 +1376,7 @@ mod tests {
 
     struct TestRootNode;
 
-    impl<'a> PassNode<'a> for TestRootNode {
+    impl PassNode<'_> for TestRootNode {
         fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
     }
 
@@ -1563,7 +1563,7 @@ mod tests {
                     assert_eq!(snapshot.history.previous[0].id, previous);
                 }
                 previous[index] = Some(snapshot.history.next[0].id);
-                commit(&mut histories, snapshot);
+                commit(&mut histories, &snapshot);
             }
             assert_ne!(previous[0], previous[1]);
         }

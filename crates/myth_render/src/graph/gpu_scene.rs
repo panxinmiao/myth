@@ -4275,6 +4275,13 @@ mod tests {
     use myth_scene::light::{LightKind, PointLight, SpotLight};
     use slotmap::KeyData;
 
+    type SelectionRejectionCase = (
+        &'static str,
+        GpuSceneSelectionRejection,
+        fn(&mut ExtractedRenderItem),
+    );
+    type BinIdentityCase = (&'static str, u32, u32, fn(&mut ExtractedRenderItem));
+
     fn gpu() -> WgpuContext {
         pollster::block_on(WgpuContext::new_headless(
             &RendererInitConfig::default(),
@@ -4791,11 +4798,7 @@ mod tests {
 
     #[test]
     fn same_handle_stamp_conflicts_fail_before_any_authority_mutation() {
-        let cases: &[(
-            &str,
-            GpuSceneSelectionRejection,
-            fn(&mut ExtractedRenderItem),
-        )] = &[
+        let cases: &[SelectionRejectionCase] = &[
             (
                 "geometry asset version",
                 GpuSceneSelectionRejection::ConflictingGeometryEpoch,
@@ -5136,14 +5139,14 @@ mod tests {
 
     #[test]
     fn supported_batch_identity_drift_partitions_into_distinct_bins() {
-        let cases: &[(&str, u32, u32, fn(&mut ExtractedRenderItem))] = &[
+        let cases: &[BinIdentityCase] = &[
             ("geometry handle", 2, 1, |item| item.geometry = geometry(11)),
             ("material handle", 1, 2, |item| item.material = material(21)),
             ("item variant flags", 1, 1, |item| {
-                item.item_variant_flags ^= 1
+                item.item_variant_flags ^= 1;
             }),
             ("item shader features", 1, 1, |item| {
-                item.item_shader_features = ItemShaderFeatures::empty()
+                item.item_shader_features = ItemShaderFeatures::empty();
             }),
         ];
 
@@ -5681,11 +5684,7 @@ mod tests {
 
     #[test]
     fn strict_multi_bin_preflight_rejects_every_unsupported_shape_before_publication() {
-        let cases: &[(
-            &str,
-            GpuSceneSelectionRejection,
-            fn(&mut ExtractedRenderItem),
-        )] = &[
+        let cases: &[SelectionRejectionCase] = &[
             ("skinned", GpuSceneSelectionRejection::Skinned, |item| {
                 item.skeleton = Some(myth_scene::SkeletonKey::from(KeyData::from_ffi(91)));
                 item.item_shader_features
@@ -5969,7 +5968,7 @@ mod tests {
             alternating.synchronize_scene_transaction(
                 scene_id,
                 [input(node_id, 0.0)],
-                Some(step as f64 * 0.001),
+                Some(f64::from(step) * 0.001),
             );
         }
         assert_eq!(alternating.instance_id(1, node(1)), Some(first));

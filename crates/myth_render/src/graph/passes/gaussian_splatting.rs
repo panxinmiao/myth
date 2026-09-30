@@ -11065,6 +11065,9 @@ struct GaussianCompositeResources {
     composite_layout: Option<Tracked<wgpu::BindGroupLayout>>,
 }
 
+// The test-only force switch is independent of the three warning latches;
+// it does not add a production state-machine combination.
+#[cfg_attr(test, allow(clippy::struct_excessive_bools))]
 pub struct GaussianSplattingFeature {
     compute: GaussianComputeResources,
     shadow_projection: Arc<Mutex<GaussianShadowProjectionResources>>,
@@ -18750,10 +18753,10 @@ mod tests {
     fn publish_gaussian_shadow_cache_plan(
         registry: &mut PersistentBufferRegistry,
         device: &wgpu::Device,
-        plan: GaussianShadowProjectionPersistentPlan,
+        plan: &GaussianShadowProjectionPersistentPlan,
     ) {
         let mut requests = Vec::new();
-        for member in plan.buffers {
+        for member in &plan.buffers {
             let physical = registry
                 .materialize(device, member.buffer, Some("GS Shadow Cache Unit Test"))
                 .expect("cache member must materialize");
@@ -18844,8 +18847,8 @@ mod tests {
             GaussianShadowProjectionCachePlanKind::Miss
         );
         assert_eq!(point_cold.kind, GaussianShadowProjectionCachePlanKind::Miss);
-        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, directional_cold);
-        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, point_cold);
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, &directional_cold);
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, &point_cold);
         cache.finish_frame(&mut registry);
         let stale_frame_one_publication = cache.publication_handle();
         cache.publication_handle().observe_submitted(&registry);
@@ -19022,8 +19025,8 @@ mod tests {
         cache.observe_view(key_b);
         let plan_a = cache.plan(&mut registry, 1, candidate_a).unwrap();
         let plan_b = cache.plan(&mut registry, 1, candidate_b).unwrap();
-        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, plan_a);
-        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, plan_b);
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, &plan_a);
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, &plan_b);
         cache.finish_frame(&mut registry);
         cache.publication_handle().observe_submitted(&registry);
         assert!(cache.stats().physical_bytes < cache.stats().budget_bytes);
@@ -19046,7 +19049,7 @@ mod tests {
             "crossing 4MiB must reserve the 8MiB bucket and evict before allocation"
         );
         assert_eq!(cache.planning_stats().evicted_budget_entries, 1);
-        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, plan_a);
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, &plan_a);
         cache.finish_frame(&mut registry);
         cache.publication_handle().observe_submitted(&registry);
         let grown = cache.stats();
@@ -19102,7 +19105,7 @@ mod tests {
             cold_plans.push(cache.plan(&mut registry, 1, candidate).unwrap());
         }
         for plan in cold_plans {
-            publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, plan);
+            publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, &plan);
         }
         cache.finish_frame(&mut registry);
         cache.publication_handle().observe_submitted(&registry);
@@ -19310,7 +19313,7 @@ mod tests {
         cache.begin_frame(&mut registry, 1);
         cache.observe_view(baseline.0);
         let cold = cache.plan(&mut registry, 1, baseline_candidate).unwrap();
-        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, cold);
+        publish_gaussian_shadow_cache_plan(&mut registry, &gpu.device, &cold);
         cache.finish_frame(&mut registry);
         cache.publication_handle().observe_submitted(&registry);
         cache.begin_frame(&mut registry, 2);
@@ -20497,7 +20500,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     struct MgsCommitTestFixture {
-        _assets: AssetServer,
+        assets: AssetServer,
         handle: GaussianAssetHandle,
         source_identity: u64,
         fine: MythGaussianStreamRepresentationDemand,
@@ -20576,7 +20579,7 @@ mod tests {
             .expect("MGS coarse Representation demand must be accepted");
         assert_ne!(fine.token(), coarse.token());
         MgsCommitTestFixture {
-            _assets: assets,
+            assets,
             handle,
             source_identity,
             fine,
@@ -21165,8 +21168,14 @@ mod tests {
         ];
         assert_eq!(records[0].flags[0], 1);
         assert_eq!(records[1].flags[0], 0);
-        assert_eq!(records[1].pbr, [0.25, 0.75, 0.5, 2.0]);
-        assert_eq!(records[1].lighting, [3.0, 4.0, 0.0, 0.0]);
+        assert_eq!(
+            records[1].pbr.map(f32::to_bits),
+            [0.25_f32, 0.75, 0.5, 2.0].map(f32::to_bits)
+        );
+        assert_eq!(
+            records[1].lighting.map(f32::to_bits),
+            [3.0_f32, 4.0, 0.0, 0.0].map(f32::to_bits)
+        );
 
         let limits = wgpu::Limits {
             max_buffer_size: GPU_GAUSSIAN_NATIVE_MATERIAL_SIZE * 3,
@@ -21587,7 +21596,12 @@ mod tests {
             workset_index: None,
         };
         let perspective = gpu_gaussian_shadow_view(&view_plan(perspective_projection));
-        assert_eq!(perspective.focal_viewport, [256.0, -384.0, 256.0, 256.0]);
+        // Projection times half-viewport is computed in f32. At the largest
+        // fixture magnitude (384), 1e-4 allows only a few rounding ULPs.
+        assert!(
+            Vec4::from_array(perspective.focal_viewport)
+                .abs_diff_eq(Vec4::new(256.0, -384.0, 256.0, 256.0), 1e-4)
+        );
 
         // Identity is an orthographic projection under the shader's m33
         // contract. This center is behind the constructed eye in view-space
@@ -21597,7 +21611,10 @@ mod tests {
         assert!(ortho_center.z >= 0.0);
         assert!((0.0..=1.0).contains(&(ortho_clip.z / ortho_clip.w)));
         let orthographic = gpu_gaussian_shadow_view(&view_plan(Mat4::IDENTITY));
-        assert_eq!(orthographic.focal_viewport, [128.0, 128.0, 256.0, 256.0]);
+        assert!(
+            Vec4::from_array(orthographic.focal_viewport)
+                .abs_diff_eq(Vec4::new(128.0, 128.0, 256.0, 256.0), 1e-4)
+        );
     }
 
     #[test]
@@ -23594,7 +23611,7 @@ mod tests {
         );
         let interned = intern_cached_streamed_regions(
             Some(&previous),
-            original_regions.iter().cloned().collect(),
+            original_regions.iter().copied().collect(),
         );
         assert!(
             Arc::ptr_eq(&original_regions, &interned),
@@ -24784,7 +24801,7 @@ mod tests {
         // cache-revision token, so it must force one exact slow publication.
         let mut rebuilt_submission = submission(15, 2, 0, true);
         let mut rebuilt_replay = rebuilt_submission.streamed_region_replays[0].clone();
-        rebuilt_replay.regions = regions.iter().cloned().collect::<Vec<_>>().into();
+        rebuilt_replay.regions = regions.iter().copied().collect::<Vec<_>>().into();
         rebuilt_submission.streamed_region_replays = vec![rebuilt_replay].into();
         commit.commit_presentation(&rebuilt_submission);
         let rebuilt = feature.presentation_stats();
@@ -24974,8 +24991,10 @@ mod tests {
         };
         let coarse_view = view(Mat4::from_scale(Vec3::new(0.01, 0.01, 1.0)));
         let fine_view = view(Mat4::IDENTITY);
-        let mut policy = MythGaussianStreamingPolicy::default();
-        policy.target_error_pixels = 1.5;
+        let policy = MythGaussianStreamingPolicy {
+            target_error_pixels: 1.5,
+            ..MythGaussianStreamingPolicy::default()
+        };
 
         let coarse = plan_myth_stream_shadow_family(
             &stream,
@@ -25193,7 +25212,7 @@ mod tests {
     fn mgs_main_and_two_shadow_families_install_one_reduced_target() {
         let fixture = mgs_commit_test_fixture();
         let snapshot = fixture
-            ._assets
+            .assets
             .myth_gaussian_stream_snapshot(fixture.handle)
             .expect("MGS reducer fixture snapshot missing");
         let feature = GaussianSplattingFeature::new();
@@ -25225,7 +25244,7 @@ mod tests {
         assert_eq!(reduced, [None, Some(GaussianRepresentationId::new(1))]);
         let (regions, errors) = update_myth_stream_targets(
             &feature.mgs_instances,
-            &fixture._assets,
+            &fixture.assets,
             key,
             incarnation,
             2,
@@ -25251,7 +25270,7 @@ mod tests {
         let main_only = reduce_myth_stream_finest_desired(snapshot.manifest(), [main.as_slice()]);
         let (regions, errors) = update_myth_stream_targets(
             &feature.mgs_instances,
-            &fixture._assets,
+            &fixture.assets,
             key,
             incarnation,
             2,
@@ -25282,11 +25301,11 @@ mod tests {
         wait_for_mgs_test_demand(&fixture.coarse);
         wait_for_mgs_test_demand(&fixture.fine);
         let snapshot = fixture
-            ._assets
+            .assets
             .myth_gaussian_stream_snapshot(fixture.handle)
             .expect("MGS shadow-source fixture snapshot missing");
         let (asset, version, identity) = fixture
-            ._assets
+            .assets
             .gaussian_assets
             .get_entry_with_identity(fixture.handle)
             .expect("MGS shadow-source fixture metadata missing");
@@ -25378,7 +25397,7 @@ mod tests {
         let target = evaluations[0].desired[1].expect("point family must select adaptive detail");
         let (target_only, errors) = update_myth_stream_targets(
             &feature.mgs_instances,
-            &fixture._assets,
+            &fixture.assets,
             key,
             incarnation,
             snapshot.manifest().regions().len(),
@@ -25674,8 +25693,10 @@ mod tests {
         let fixture = mgs_commit_test_fixture();
         let feature = GaussianSplattingFeature::new();
         let key = mgs_commit_test_key(&fixture, 10, 2);
-        let mut constrained_policy = GaussianLodPolicy::default();
-        constrained_policy.scene_splat_budget = 2;
+        let mut constrained_policy = GaussianLodPolicy {
+            scene_splat_budget: 2,
+            ..GaussianLodPolicy::default()
+        };
         let constrained =
             MythStreamHysteresisIdentity::new(GaussianLodConstraint::Adaptive, constrained_policy);
         let coarse = Some(GaussianRepresentationId::new(2));
@@ -25820,7 +25841,7 @@ mod tests {
         ];
         let (regions, errors) = update_myth_stream_targets(
             &feature.mgs_instances,
-            &fixture._assets,
+            &fixture.assets,
             key,
             incarnation,
             2,
@@ -25856,7 +25877,7 @@ mod tests {
         });
         let (reused, errors) = update_myth_stream_targets(
             &feature.mgs_instances,
-            &fixture._assets,
+            &fixture.assets,
             key,
             incarnation,
             2,
@@ -25880,7 +25901,7 @@ mod tests {
 
         let (cleared, errors) = update_myth_stream_targets(
             &feature.mgs_instances,
-            &fixture._assets,
+            &fixture.assets,
             key,
             incarnation,
             2,
@@ -26585,8 +26606,10 @@ mod tests {
             source_identity: 109,
         };
         let logical = Arc::new(Mutex::new(MythStreamedLogicalState::default()));
-        let mut policy = GaussianLodPolicy::default();
-        policy.scene_splat_budget = 6;
+        let policy = GaussianLodPolicy {
+            scene_splat_budget: 6,
+            ..GaussianLodPolicy::default()
+        };
         let identity = MythStreamHysteresisIdentity::new(GaussianLodConstraint::Adaptive, policy);
         let apply_budget = |temporal, other_instance_occupancy: u64| {
             let temporal_count = stream
@@ -26675,8 +26698,10 @@ mod tests {
         let region = GaussianRegionId::new(0);
         let fine = GaussianRepresentationId::new(0);
         let coarse = GaussianRepresentationId::new(1);
-        let mut policy = MythGaussianStreamingPolicy::default();
-        policy.target_error_pixels = 1.5;
+        let policy = MythGaussianStreamingPolicy {
+            target_error_pixels: 1.5,
+            ..MythGaussianStreamingPolicy::default()
+        };
         let plan = plan_myth_gaussian_stream_lods(
             &stream,
             MythGaussianStreamingView {

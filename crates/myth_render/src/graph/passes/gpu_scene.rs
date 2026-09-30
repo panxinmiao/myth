@@ -658,7 +658,7 @@ mod tests {
     }
 
     fn four_patch_members<'a>(
-        plans: [PersistentBufferPlan; 4],
+        plans: &[PersistentBufferPlan; 4],
         instances: &'a [GpuSceneInstanceRecord],
         geometries: &'a [GpuSceneGeometryRecord],
         materials: &'a [GpuSceneMaterialRecord],
@@ -754,7 +754,14 @@ mod tests {
         let mut graph = RenderGraph::new(&mut storage, &arena);
         let nodes = add_gpu_scene_patch_family(
             &mut graph,
-            four_patch_members(plans, &instances, &geometries, &materials, &batches, &dirty),
+            four_patch_members(
+                &plans,
+                &instances,
+                &geometries,
+                &materials,
+                &batches,
+                &dirty,
+            ),
         );
         graph.add_pass("GpuScene_FourTable_Consumer", |builder| {
             for &node in &nodes {
@@ -822,7 +829,14 @@ mod tests {
         let mut graph = RenderGraph::new(&mut storage, &arena);
         add_gpu_scene_patch_family(
             &mut graph,
-            four_patch_members(plans, &instances, &geometries, &materials, &batches, &dirty),
+            four_patch_members(
+                &plans,
+                &instances,
+                &geometries,
+                &materials,
+                &batches,
+                &dirty,
+            ),
         );
 
         graph.compile_topology();
@@ -865,7 +879,7 @@ mod tests {
         let mut graph = RenderGraph::new(&mut storage, &arena);
         let nodes = add_gpu_scene_patch_family(
             &mut graph,
-            four_patch_members(warm, &instances, &geometries, &materials, &batches, &[]),
+            four_patch_members(&warm, &instances, &geometries, &materials, &batches, &[]),
         );
         graph.add_pass("GpuScene_Warm_FourTable_Consumer", |builder| {
             for &node in &nodes {

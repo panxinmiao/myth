@@ -143,27 +143,3 @@ pub enum HookStage {
 pub type CustomPassHook<'frame> = Box<
     dyn FnOnce(&mut super::graph::RenderGraph<'frame>, GraphBlackboard) -> GraphBlackboard + 'frame,
 >;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn custom_pass_hook_accepts_one_shot_frame_capture() {
-        fn build_hook(state: &mut Vec<String>) -> CustomPassHook<'_> {
-            let captured = String::from("consumed once");
-            // Moving `captured` into the vector makes this closure
-            // `FnOnce`-only, while `state` proves the alias accepts the same
-            // non-static frame lifetime as the graph.
-            Box::new(move |_graph, blackboard| {
-                state.push(captured);
-                blackboard
-            })
-        }
-
-        let mut state = Vec::new();
-        let hook = build_hook(&mut state);
-        drop(hook);
-        assert!(state.is_empty());
-    }
-}

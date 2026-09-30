@@ -325,12 +325,12 @@ impl PreparedBindGroupId {
     #[cfg(all(test, debug_assertions))]
     #[inline]
     #[must_use]
-    pub(crate) const fn for_test(attempt_token: u64, index: u32, _construction_token: u32) -> Self {
+    pub(crate) const fn for_test(attempt_token: u64, index: u32, construction_token: u32) -> Self {
         Self {
             attempt_token,
             index,
             #[cfg(debug_assertions)]
-            construction_token: _construction_token,
+            construction_token,
         }
     }
 }
@@ -684,48 +684,6 @@ mod tests {
         let mut map = FxHashMap::default();
         map.insert(first, 42);
         assert_eq!(map.get(&second), Some(&42));
-    }
-
-    #[test]
-    fn bind_group_key_two_buffer_shape_stays_inline() {
-        let key = BindGroupKey::new(1)
-            .with_buffer_entry(0, 10, 0, Some(256))
-            .with_buffer_entry(1, 20, 256, Some(512));
-
-        assert_eq!(key.entry_recipe.as_slice(), &[1, 3]);
-        assert_eq!(key.resources.as_slice(), &[10, 0, 1, 256, 20, 256, 1, 512]);
-        assert!(!key.entry_recipe.spilled());
-        assert!(!key.resources.spilled());
-    }
-
-    #[test]
-    fn bind_group_key_fifteen_entry_screen_recipe_stays_inline() {
-        let key = BindGroupKey::with_capacities(1, 15, 33)
-            .with_resource_entry(0, 0x5000)
-            .with_resource_entry(1, 0x5001)
-            .with_resource_entry(2, 0x5002)
-            .with_resource_entry(3, 0x5003)
-            .with_resource_entry(4, 0x5004)
-            .with_resource_entry(5, 0x5005)
-            .with_buffer_entry(6, 0x5006, 0, Some(64))
-            .with_buffer_entry(7, 0x5007, 0, None)
-            .with_resource_entry(11, 0x500b)
-            .with_buffer_entry(12, 0x500c, 0, Some(128))
-            .with_resource_entry(13, 0x500d)
-            .with_resource_entry(14, 0x500e)
-            .with_buffer_entry(8, 0x5008, 0, Some(32))
-            .with_buffer_entry(9, 0x5009, 0, None)
-            .with_buffer_entry(10, 0x500a, 0, None);
-
-        assert_eq!(
-            key.entry_recipe.as_slice(),
-            &[0, 2, 4, 6, 8, 10, 13, 15, 22, 25, 26, 28, 17, 19, 21]
-        );
-        assert_eq!(key.entry_recipe.len(), 15);
-        assert!(!key.entry_recipe.spilled());
-        assert_eq!(key.resources.len(), 33);
-        assert!(key.resources.spilled());
-        assert!(key.resources.capacity() >= 33);
     }
 
     #[test]

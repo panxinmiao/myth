@@ -1217,7 +1217,7 @@ mod tests {
         )
     }
 
-    fn commit_histories(histories: &mut HistoryRegistry, snapshot: SsgiSnapshot) {
+    fn commit_histories(histories: &mut HistoryRegistry, snapshot: &SsgiSnapshot) {
         assert!(histories.commit(
             snapshot.indirect_history.commit,
             &snapshot.indirect_history.next.map(|texture| texture.id),
@@ -1253,7 +1253,7 @@ mod tests {
             bytemuck::bytes_of(&before),
         );
 
-        commit_histories(&mut histories, first);
+        commit_histories(&mut histories, &first);
         let second = extract(
             &mut feature,
             &mut histories,
@@ -1344,7 +1344,7 @@ mod tests {
             1,
             (1280, 720),
         );
-        commit_histories(&mut histories, first);
+        commit_histories(&mut histories, &first);
 
         let resized = extract(
             &mut feature,
@@ -1357,7 +1357,7 @@ mod tests {
         assert_eq!(first.half_resolution, resized.half_resolution);
         assert!(!resized.indirect_history.valid);
         assert!(!resized.source_history.valid);
-        commit_histories(&mut histories, resized);
+        commit_histories(&mut histories, &resized);
 
         camera.camera_cut = 1;
         let cut = extract(
@@ -1399,7 +1399,7 @@ mod tests {
 
     struct TestRootNode;
 
-    impl<'a> PassNode<'a> for TestRootNode {
+    impl PassNode<'_> for TestRootNode {
         fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
     }
 
@@ -1597,7 +1597,7 @@ mod tests {
                     assert_eq!(snapshot.indirect_history.previous[0].id, previous);
                 }
                 previous[index] = Some(snapshot.indirect_history.next[0].id);
-                commit_histories(&mut histories, snapshot);
+                commit_histories(&mut histories, &snapshot);
             }
             assert_ne!(previous[0], previous[1]);
         }

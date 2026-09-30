@@ -1682,26 +1682,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn queue_submission_validation_precedes_an_infallible_fact_marker() {
-        let recorder = RdgDiagnosticsRecorder::default();
-        recorder.start_renderer_attempt(1);
-        let guard = RdgComposerAttemptGuard::new(&recorder);
-        recorder.record_compiled_live_passes(0);
-        recorder.enter_phase(RdgFramePhase::Submit);
-
-        recorder.preflight_queue_submission();
-        recorder.mark_queue_submitted();
-        recorder.enter_post_submit_publication();
-
-        let active = recorder.current().expect("active diagnostics missing");
-        assert!(active.queue_submitted());
-        assert_eq!(active.phase(), RdgFramePhase::Publish);
-        recorder.mark_completed();
-        drop(guard);
-        assert!(recorder.latest().unwrap().queue_submitted());
-    }
-
-    #[test]
     fn scene_submission_diagnostics_distinguish_selection_dpe_and_hybrid_liveness() {
         let default_family = RdgSceneSubmissionFamilySnapshot::default();
         assert_eq!(

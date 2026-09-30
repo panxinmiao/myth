@@ -115,9 +115,8 @@ mod embedded_shader_tests {
                 let (_, after_include) = line.split_once("include")?;
                 let quote = match (after_include.find('\''), after_include.find('"')) {
                     (Some(single), Some(double)) if single < double => ('\'', single),
-                    (Some(_), Some(double)) => ('"', double),
+                    (_, Some(double)) => ('"', double),
                     (Some(single), None) => ('\'', single),
-                    (None, Some(double)) => ('"', double),
                     (None, None) => return None,
                 };
                 let quoted = &after_include[quote.1 + 1..];

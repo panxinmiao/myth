@@ -840,11 +840,13 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
     pub fn bind_graph_texture_view(
         mut self,
         binding: u32,
-        _id: TextureNodeId,
+        id: TextureNodeId,
         view: &'ctx Tracked<wgpu::TextureView>,
     ) -> Self {
         #[cfg(debug_assertions)]
-        self.record_logical_dependency(_id.erase());
+        self.record_logical_dependency(id.erase());
+        #[cfg(not(debug_assertions))]
+        let _ = id;
         self.key.push_resource_entry(binding, view.id());
         self.entries.push(wgpu::BindGroupEntry {
             binding,
@@ -977,12 +979,14 @@ impl<'ctx, 'frame> BindGroupBuilder<'ctx, 'frame> {
     pub fn bind_graph_texture_view_with_id(
         mut self,
         binding: u32,
-        _id: TextureNodeId,
+        id: TextureNodeId,
         view: &'ctx wgpu::TextureView,
         resource_id: u64,
     ) -> Self {
         #[cfg(debug_assertions)]
-        self.record_logical_dependency(_id.erase());
+        self.record_logical_dependency(id.erase());
+        #[cfg(not(debug_assertions))]
+        let _ = id;
         self.key.push_resource_entry(binding, resource_id);
         self.entries.push(wgpu::BindGroupEntry {
             binding,
@@ -1720,14 +1724,14 @@ pub fn build_screen_bind_group(
     let logical_dependencies = {
         let mut dependencies = SmallVec::<[ErasedResourceNodeId; 8]>::new();
         for dependency in [
-            transmission_input.map(|id| id.erase()),
-            ssao_input.map(|id| id.erase()),
-            shadow_input.map(|id| id.erase()),
-            shadow_cube_input.map(|id| id.erase()),
-            clustered.light_metadata.map(|id| id.erase()),
-            clustered.lights.map(|id| id.erase()),
-            clustered.atmosphere_transmittance.map(|id| id.erase()),
-            clustered.atmosphere_bake_params.map(|id| id.erase()),
+            transmission_input.map(super::types::ResourceNodeId::erase),
+            ssao_input.map(super::types::ResourceNodeId::erase),
+            shadow_input.map(super::types::ResourceNodeId::erase),
+            shadow_cube_input.map(super::types::ResourceNodeId::erase),
+            clustered.light_metadata.map(super::types::ResourceNodeId::erase),
+            clustered.lights.map(super::types::ResourceNodeId::erase),
+            clustered.atmosphere_transmittance.map(super::types::ResourceNodeId::erase),
+            clustered.atmosphere_bake_params.map(super::types::ResourceNodeId::erase),
         ]
         .into_iter()
         .flatten()
@@ -1738,9 +1742,9 @@ pub fn build_screen_bind_group(
         }
         if use_clustered_layout {
             for dependency in [
-                clustered.params.map(|id| id.erase()),
-                clustered.records.map(|id| id.erase()),
-                clustered.light_indices.map(|id| id.erase()),
+                clustered.params.map(super::types::ResourceNodeId::erase),
+                clustered.records.map(super::types::ResourceNodeId::erase),
+                clustered.light_indices.map(super::types::ResourceNodeId::erase),
             ]
             .into_iter()
             .flatten()

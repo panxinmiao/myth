@@ -245,7 +245,7 @@ mod tests {
         unsafe { std::mem::zeroed() }
     }
 
-    fn batch<'a>(pipeline: u32, vertices: &'a [DrawBufferSlot]) -> GpuIndexedIndirectBatch<'a> {
+    fn batch(pipeline: u32, vertices: &[DrawBufferSlot]) -> GpuIndexedIndirectBatch<'_> {
         GpuIndexedIndirectBatch {
             pipeline: RenderPipelineId(pipeline),
             vertex_buffers: vertices,

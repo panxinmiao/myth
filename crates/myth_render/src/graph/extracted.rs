@@ -2088,7 +2088,10 @@ mod tests {
 
         extract(&mut first, &mut scene, &assets);
         extract(&mut second, &mut scene, &assets);
-        assert_eq!(second.render_items[0].world_matrix.w_axis.x, 0.0);
+        assert_eq!(
+            second.render_items[0].world_matrix.w_axis.x.to_bits(),
+            0.0_f32.to_bits()
+        );
 
         scene.edit_node(node).set_position(3.0, 0.0, 0.0);
         let first_update = extract(&mut first, &mut scene, &assets);
@@ -2104,7 +2107,10 @@ mod tests {
             RenderWorldFullRebuildReason::SceneCursorOrIdentityDrift
         );
         assert_eq!(second_update.items_rebuilt, 1);
-        assert_eq!(second.render_items[0].world_matrix.w_axis.x, 3.0);
+        assert_eq!(
+            second.render_items[0].world_matrix.w_axis.x.to_bits(),
+            3.0_f32.to_bits()
+        );
     }
 
     #[test]
@@ -2120,7 +2126,10 @@ mod tests {
         let changed = extracted.extract_into(&mut scene, &test_camera(), &assets, 0.1, 16, false);
 
         assert_eq!(changed.items_updated, 1);
-        assert_eq!(extracted.render_items[0].world_matrix.w_axis.x, 7.0);
+        assert_eq!(
+            extracted.render_items[0].world_matrix.w_axis.x.to_bits(),
+            7.0_f32.to_bits()
+        );
         let warm = extracted.extract_into(&mut scene, &test_camera(), &assets, 0.2, 16, false);
         assert_eq!(warm.items_reused, 1);
         assert_eq!(warm.items_updated, 0);
@@ -2168,8 +2177,9 @@ mod tests {
             .iter()
             .find(|item| item.node_handle == child)
             .expect("descendant mesh source missing");
-        assert_eq!(item.world_matrix.w_axis.x, 3.0);
-        assert_eq!(item.prev_world_matrix.w_axis.x, 0.0);
+        // Allow only rounding at this unit-scale parent/child composition.
+        assert!((item.world_matrix.w_axis.x - 3.0).abs() <= 3.0 * f32::EPSILON);
+        assert!(item.prev_world_matrix.w_axis.x.abs() <= f32::EPSILON);
 
         // Skinned sources also depend on their root-bone branch, even when
         // that branch is a sibling of the mesh instead of its ancestor.
@@ -2346,8 +2356,18 @@ mod tests {
 
         scene.edit_node(node).set_position(5.0, 0.0, 0.0);
         extract(&mut extracted, &mut scene, &assets);
-        assert_eq!(extracted.render_items[0].prev_world_matrix.w_axis.x, 0.0);
-        assert_eq!(extracted.render_items[0].world_matrix.w_axis.x, 5.0);
+        assert_eq!(
+            extracted.render_items[0]
+                .prev_world_matrix
+                .w_axis
+                .x
+                .to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            extracted.render_items[0].world_matrix.w_axis.x.to_bits(),
+            5.0_f32.to_bits()
+        );
 
         // This graph attempt is intentionally abandoned. An unrelated
         // conservative full rebuild must not promote current to previous.
@@ -2359,13 +2379,30 @@ mod tests {
             rebuilt.full_rebuild_reason,
             RenderWorldFullRebuildReason::AssetAuthorityDrift
         );
-        assert_eq!(extracted.render_items[0].prev_world_matrix.w_axis.x, 0.0);
-        assert_eq!(extracted.render_items[0].world_matrix.w_axis.x, 5.0);
+        assert_eq!(
+            extracted.render_items[0]
+                .prev_world_matrix
+                .w_axis
+                .x
+                .to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            extracted.render_items[0].world_matrix.w_axis.x.to_bits(),
+            5.0_f32.to_bits()
+        );
 
         extracted.mark_world_history_submitted();
         let submitted = extract(&mut extracted, &mut scene, &assets);
         assert_eq!(submitted.submitted_history_settled, 1);
-        assert_eq!(extracted.render_items[0].prev_world_matrix.w_axis.x, 5.0);
+        assert_eq!(
+            extracted.render_items[0]
+                .prev_world_matrix
+                .w_axis
+                .x
+                .to_bits(),
+            5.0_f32.to_bits()
+        );
     }
 
     #[test]
@@ -2377,14 +2414,35 @@ mod tests {
         let mut extracted = ExtractedScene::new();
 
         extract(&mut extracted, &mut scene_a, &assets_a);
-        assert_eq!(extracted.render_items[0].prev_world_matrix.w_axis.x, 2.0);
+        assert_eq!(
+            extracted.render_items[0]
+                .prev_world_matrix
+                .w_axis
+                .x
+                .to_bits(),
+            2.0_f32.to_bits()
+        );
         extract(&mut extracted, &mut scene_b, &assets_b);
-        assert_eq!(extracted.render_items[0].prev_world_matrix.w_axis.x, 9.0);
+        assert_eq!(
+            extracted.render_items[0]
+                .prev_world_matrix
+                .w_axis
+                .x
+                .to_bits(),
+            9.0_f32.to_bits()
+        );
         let restored = extract(&mut extracted, &mut scene_a, &assets_a);
 
         assert_eq!(restored.items_reused, 1);
         assert_eq!(restored.resident_domain_count, 2);
-        assert_eq!(extracted.render_items[0].prev_world_matrix.w_axis.x, 2.0);
+        assert_eq!(
+            extracted.render_items[0]
+                .prev_world_matrix
+                .w_axis
+                .x
+                .to_bits(),
+            2.0_f32.to_bits()
+        );
     }
 
     #[cfg(feature = "3dgs")]
@@ -2611,7 +2669,7 @@ mod tests {
         let first = extracted.gaussian_instances();
         assert_eq!(first[0].asset_handle, replacement_cloud);
         assert!(!first[0].visible);
-        assert_eq!(first[0].world_matrix.w_axis.x, 4.0);
+        assert_eq!(first[0].world_matrix.w_axis.x.to_bits(), 4.0_f32.to_bits());
 
         extract(&mut extracted, &mut other_scene, &assets);
         assert_eq!(extracted.gaussian_instances()[0].asset_handle, other_cloud);
@@ -2623,7 +2681,7 @@ mod tests {
         let first = extracted.gaussian_instances();
         assert_eq!(first[0].asset_handle, replacement_cloud);
         assert!(!first[0].visible);
-        assert_eq!(first[0].world_matrix.w_axis.x, 4.0);
+        assert_eq!(first[0].world_matrix.w_axis.x.to_bits(), 4.0_f32.to_bits());
     }
 
     #[test]

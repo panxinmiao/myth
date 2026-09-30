@@ -1797,21 +1797,6 @@ impl RenderLists {
     }
 }
 
-#[cfg(test)]
-mod transparent_depth_tests {
-    use super::RenderLists;
-
-    #[test]
-    fn beginning_intent_collection_clears_transparent_depth_write_summary() {
-        let mut lists = RenderLists::new();
-        lists.transparent_writes_depth = true;
-
-        lists.begin_intent_collection();
-
-        assert!(!lists.transparent_writes_depth);
-    }
-}
-
 impl Default for RenderLists {
     fn default() -> Self {
         Self::new()

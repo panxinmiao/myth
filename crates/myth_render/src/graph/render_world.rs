@@ -2389,7 +2389,8 @@ mod tests {
         assert!(!activate_test_scene(&mut world, &mut records, 2, 101.0));
         assert!(world.dormant.contains_key(&1));
         assert!(!activate_test_scene(&mut world, &mut records, 2, 5.0));
-        assert_eq!(world.residency_clock_seconds, 1.0);
+        // A single finite one-second delta was accumulated before the rebase.
+        assert!((world.residency_clock_seconds - 1.0).abs() <= f64::EPSILON);
         assert!(
             world.dormant.contains_key(&1),
             "clock regression must not make retained domains accidentally ancient"

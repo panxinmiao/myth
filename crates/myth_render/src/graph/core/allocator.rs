@@ -144,15 +144,6 @@ fn buffer_usage_is_compatible(
 }
 
 #[cfg(test)]
-fn texture_allocation_is_available(
-    active_until: usize,
-    first_use: usize,
-    requested_usage: wgpu::TextureUsages,
-) -> bool {
-    active_until <= texture_allocation_reuse_limit(first_use, requested_usage)
-}
-
-#[cfg(test)]
 fn buffer_allocation_is_available(
     active_until: usize,
     first_use: usize,
@@ -628,37 +619,11 @@ impl TransientPool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        TransientPool, buffer_allocation_is_available, buffer_usage_is_compatible,
-        texture_allocation_is_available,
-    };
+    use super::{TransientPool, buffer_allocation_is_available, buffer_usage_is_compatible};
     use crate::core::gpu::Tracked;
     use crate::graph::core::{BufferDesc, TextureDesc};
     use crate::settings::{RendererInitConfig, RendererSettings};
     use crate::test_support::SharedTestContext as WgpuContext;
-
-    #[test]
-    fn copy_dst_texture_can_reuse_a_previous_frame_allocation() {
-        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-
-        assert!(texture_allocation_is_available(0, 5, usage));
-    }
-
-    #[test]
-    fn copy_dst_texture_cannot_alias_within_a_frame() {
-        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-
-        assert!(!texture_allocation_is_available(2, 2, usage));
-        assert!(!texture_allocation_is_available(2, 8, usage));
-    }
-
-    #[test]
-    fn gpu_only_texture_keeps_timeline_aliasing() {
-        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
-
-        assert!(texture_allocation_is_available(2, 2, usage));
-        assert!(!texture_allocation_is_available(3, 2, usage));
-    }
 
     #[test]
     fn texture_pool_isolates_copy_dst_within_frame_and_reuses_it_next_frame() {

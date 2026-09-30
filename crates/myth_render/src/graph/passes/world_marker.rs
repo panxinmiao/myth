@@ -587,12 +587,12 @@ mod tests {
     #[test]
     fn non_finite_marker_layer_controls_fail_closed() {
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(sanitize_overlay_alpha(value), 0.0);
-            assert_eq!(sanitize_depth_bias(value), 0.0);
+            assert_eq!(sanitize_overlay_alpha(value).to_bits(), 0.0_f32.to_bits());
+            assert_eq!(sanitize_depth_bias(value).to_bits(), 0.0_f32.to_bits());
         }
-        assert_eq!(sanitize_overlay_alpha(-1.0), 0.0);
-        assert_eq!(sanitize_overlay_alpha(2.0), 1.0);
-        assert_eq!(sanitize_depth_bias(-1.0), 0.0);
-        assert_eq!(sanitize_depth_bias(0.25), 0.25);
+        assert_eq!(sanitize_overlay_alpha(-1.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(sanitize_overlay_alpha(2.0).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(sanitize_depth_bias(-1.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(sanitize_depth_bias(0.25).to_bits(), 0.25_f32.to_bits());
     }
 }

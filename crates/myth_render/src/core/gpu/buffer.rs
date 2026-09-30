@@ -149,40 +149,6 @@ fn hinted_buffer_snapshot_ids_are_unique<const N: usize>(
     })
 }
 
-#[cfg(test)]
-mod snapshot_batch_tests {
-    use super::*;
-
-    #[test]
-    fn duplicate_logical_buffer_ids_fail_before_materialization() {
-        let first = BufferRef::with_fixed_id(
-            7,
-            4,
-            wgpu::BufferUsages::COPY_DST,
-            1,
-            Some("first duplicate snapshot"),
-        );
-        let second = BufferRef::with_fixed_id(
-            7,
-            8,
-            wgpu::BufferUsages::COPY_DST,
-            2,
-            Some("second duplicate snapshot"),
-        );
-        let first_bytes = [1_u8; 4];
-        let second_bytes = [2_u8; 8];
-
-        assert!(!buffer_snapshot_ids_are_unique(&[
-            Some((&first, &first_bytes)),
-            Some((&second, &second_bytes)),
-        ]));
-        assert!(buffer_snapshot_ids_are_unique(&[
-            Some((&first, &first_bytes)),
-            None,
-        ]));
-    }
-}
-
 impl<'a> BufferUploadContext<'a> {
     pub(crate) fn new(
         device: &'a wgpu::Device,
@@ -787,5 +753,39 @@ impl ResourceManager {
     #[inline]
     pub fn get_gpu_buffer_by_cpu_id(&self, cpu_id: u64) -> Option<&GpuBuffer> {
         self.resources.buffer_by_cpu_id(cpu_id)
+    }
+}
+
+#[cfg(test)]
+mod snapshot_batch_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_logical_buffer_ids_fail_before_materialization() {
+        let first = BufferRef::with_fixed_id(
+            7,
+            4,
+            wgpu::BufferUsages::COPY_DST,
+            1,
+            Some("first duplicate snapshot"),
+        );
+        let second = BufferRef::with_fixed_id(
+            7,
+            8,
+            wgpu::BufferUsages::COPY_DST,
+            2,
+            Some("second duplicate snapshot"),
+        );
+        let first_bytes = [1_u8; 4];
+        let second_bytes = [2_u8; 8];
+
+        assert!(!buffer_snapshot_ids_are_unique(&[
+            Some((&first, &first_bytes)),
+            Some((&second, &second_bytes)),
+        ]));
+        assert!(buffer_snapshot_ids_are_unique(&[
+            Some((&first, &first_bytes)),
+            None,
+        ]));
     }
 }

@@ -1408,11 +1408,11 @@ mod tests {
         token
     }
 
-    fn gpu_batch_input<'a>(
+    fn gpu_batch_input(
         pipeline: u32,
         indirect_offset: u64,
-        vertex_buffers: &'a [DrawBufferSlot],
-    ) -> GpuIndexedIndirectBatchInput<'a> {
+        vertex_buffers: &[DrawBufferSlot],
+    ) -> GpuIndexedIndirectBatchInput<'_> {
         GpuIndexedIndirectBatchInput {
             pipeline: RenderPipelineId(pipeline),
             vertex_buffers,
@@ -1897,8 +1897,7 @@ mod tests {
                     [
                         gpu_batch_input(1, 0, &vertices),
                         gpu_batch_input(2, 2, &vertices),
-                    ]
-                    .into_iter(),
+                    ],
                 ),
                 InvalidPublication::OutsideReservedWindow => store
                     .publish_gpu_indexed_indirect_stream(
@@ -2000,14 +1999,14 @@ mod tests {
         else {
             panic!("GPU plan resolved as CPU direct");
         };
-        let resolved = stream.batches().collect::<Vec<_>>();
-        assert_eq!(resolved.len(), 2);
-        assert_eq!(resolved[0].pipeline, RenderPipelineId(3));
-        assert_eq!(resolved[0].indirect_offset, 0);
-        assert_eq!(resolved[0].vertex_buffers.len(), 1);
-        assert_eq!(resolved[1].pipeline, RenderPipelineId(8));
-        assert_eq!(resolved[1].indirect_offset, 40);
-        assert_eq!(resolved[1].vertex_buffers.len(), 2);
+        let published_batches = stream.batches().collect::<Vec<_>>();
+        assert_eq!(published_batches.len(), 2);
+        assert_eq!(published_batches[0].pipeline, RenderPipelineId(3));
+        assert_eq!(published_batches[0].indirect_offset, 0);
+        assert_eq!(published_batches[0].vertex_buffers.len(), 1);
+        assert_eq!(published_batches[1].pipeline, RenderPipelineId(8));
+        assert_eq!(published_batches[1].indirect_offset, 40);
+        assert_eq!(published_batches[1].vertex_buffers.len(), 2);
     }
 
     #[test]

@@ -2996,7 +2996,7 @@ mod tests {
         textures[0].physical = materialization
             .texture
             .as_ref()
-            .map(|texture| texture.physical_binding());
+            .map(crate::core::gpu::MaterializedAssetTexture::physical_binding);
         let topology: Vec<_> = textures.iter().map(|texture| texture.source).collect();
         let mut recipe = PlannedMaterialRecipe::new();
         recipe

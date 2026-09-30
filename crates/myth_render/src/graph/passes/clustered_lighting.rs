@@ -1138,7 +1138,10 @@ mod tests {
             ClusteredLightingFeature::light_index_desc(resolved),
             ClusteredLightingFeature::light_index_desc(snapshot.params)
         );
-        assert_eq!(resolved.depth_params.x, snapshot.camera_near);
+        assert_eq!(
+            resolved.depth_params.x.to_bits(),
+            snapshot.camera_near.to_bits()
+        );
         assert!(resolved.depth_params.y.is_finite());
         assert!(resolved.depth_params.y > resolved.depth_params.x);
         assert!(resolved.depth_params.z.is_finite());

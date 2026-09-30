@@ -322,7 +322,10 @@ mod tests {
         allocator.reset();
 
         assert_eq!(allocator.submitted_data.len(), 1);
-        assert_eq!(allocator.submitted_data[0].instance_tint.x, 0.0);
+        assert_eq!(
+            allocator.submitted_data[0].instance_tint.x.to_bits(),
+            0.0_f32.to_bits()
+        );
         assert!(allocator.host_data.is_empty());
     }
 }

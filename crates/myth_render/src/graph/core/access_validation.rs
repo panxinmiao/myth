@@ -356,7 +356,7 @@ mod tests {
         let validator = validator_with_declared(old_version, 2);
         let _scope = validator.enter_pass(0);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            validator.validate(alias_version.erase())
+            validator.validate(alias_version.erase());
         }));
         assert!(result.is_err());
     }
@@ -437,7 +437,7 @@ mod tests {
         {
             let _scope = validator.enter_pass(2);
             let result = catch_unwind(AssertUnwindSafe(|| {
-                validator.validate_prepared_bind_group(bind_group)
+                validator.validate_prepared_bind_group(bind_group);
             }));
             assert!(result.is_err());
         }
@@ -478,7 +478,7 @@ mod tests {
         let _scope = validator.enter_pass(2);
         validator.validate_prepared_bind_group(second_bind_group);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            validator.validate_prepared_bind_group(first_bind_group)
+            validator.validate_prepared_bind_group(first_bind_group);
         }));
         assert!(result.is_err());
     }
@@ -505,7 +505,7 @@ mod tests {
         {
             let _scope = validator.enter_pass(1);
             let result = catch_unwind(AssertUnwindSafe(|| {
-                validator.validate_prepared_bind_group(bind_group)
+                validator.validate_prepared_bind_group(bind_group);
             }));
             assert!(result.is_err());
         }
@@ -551,7 +551,7 @@ mod tests {
             let _scope = validator.enter_pass(2);
             for bind_group in [exact_bind_group, opaque_bind_group] {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    validator.validate_prepared_bind_group(bind_group)
+                    validator.validate_prepared_bind_group(bind_group);
                 }));
                 assert!(result.is_err());
             }
@@ -580,7 +580,7 @@ mod tests {
         let _scope = validator.enter_pass(0);
         validator.validate_prepared_bind_group(subset_bind_group);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            validator.validate_prepared_bind_group(complete_bind_group)
+            validator.validate_prepared_bind_group(complete_bind_group);
         }));
         assert!(result.is_err());
     }
@@ -624,7 +624,7 @@ mod tests {
         {
             let _scope = validator.enter_pass(1);
             let result = catch_unwind(AssertUnwindSafe(|| {
-                validator.validate_prepared_bind_group(bind_group)
+                validator.validate_prepared_bind_group(bind_group);
             }));
             assert!(result.is_err());
         }

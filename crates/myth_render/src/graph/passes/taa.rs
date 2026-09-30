@@ -470,7 +470,7 @@ mod tests {
         )
     }
 
-    fn commit(registry: &mut HistoryRegistry, snapshot: TaaSnapshot) {
+    fn commit(registry: &mut HistoryRegistry, snapshot: &TaaSnapshot) {
         assert!(registry.commit(
             snapshot.history.commit,
             &snapshot.history.next.map(|texture| texture.id),
@@ -488,12 +488,12 @@ mod tests {
         let b1 = extract(&mut feature, &mut registry, 1, &camera_b, 1, 1);
         let other_scene = extract(&mut feature, &mut registry, 2, &camera_a, 1, 1);
         assert!(a1.previous_color().is_none());
-        assert_eq!(a1.params[2], 1.0);
+        assert_eq!(a1.params[2].to_bits(), 1.0_f32.to_bits());
         assert_ne!(a1.history.next[0].id, b1.history.next[0].id);
         assert_ne!(a1.history.next[0].id, other_scene.history.next[0].id);
 
-        commit(&mut registry, a1);
-        commit(&mut registry, b1);
+        commit(&mut registry, &a1);
+        commit(&mut registry, &b1);
         let a2 = extract(&mut feature, &mut registry, 1, &camera_a, 2, 2);
         let b2 = extract(&mut feature, &mut registry, 1, &camera_b, 2, 2);
 
@@ -501,7 +501,7 @@ mod tests {
         assert!(b2.history.valid);
         assert_eq!(a2.previous_color(), Some(a1.history.next[0]));
         assert_eq!(b2.previous_color(), Some(b1.history.next[0]));
-        assert_eq!(a2.params[2], 0.0);
+        assert_eq!(a2.params[2].to_bits(), 0.0_f32.to_bits());
     }
 
     #[test]
@@ -511,20 +511,20 @@ mod tests {
         let mut camera = render_camera(31);
 
         let first = extract(&mut feature, &mut registry, 1, &camera, 1, 1);
-        commit(&mut registry, first);
+        commit(&mut registry, &first);
         let warm = extract(&mut feature, &mut registry, 1, &camera, 2, 2);
         assert!(warm.history.valid);
 
         camera.camera_cut = 1;
         let cut = extract(&mut feature, &mut registry, 1, &camera, 3, 3);
         assert!(!cut.history.valid);
-        assert_eq!(cut.params[2], 1.0);
+        assert_eq!(cut.params[2].to_bits(), 1.0_f32.to_bits());
         assert_eq!(cut.history.commit.set_id, first.history.commit.set_id);
         assert!(!registry.commit(
             warm.history.commit,
             &warm.history.next.map(|texture| texture.id),
         ));
-        commit(&mut registry, cut);
+        commit(&mut registry, &cut);
 
         camera.camera_cut = 0;
         let expired = extract(

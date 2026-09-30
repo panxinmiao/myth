@@ -2774,10 +2774,10 @@ mod tests {
         for (index, value) in [
             (1, 0.03125),
             (2, -0.03125),
-            (3, 0.015625),
-            (4, -0.015625),
-            (5, 0.0078125),
-            (6, -0.0078125),
+            (3, 0.015_625),
+            (4, -0.015_625),
+            (5, 0.007_812_5),
+            (6, -0.007_812_5),
         ] {
             sh_n_codebook[index] = value;
         }
@@ -2850,6 +2850,10 @@ mod tests {
         (make_asset(codebook_encoding), make_asset(packed_encoding))
     }
 
+    #[expect(
+        clippy::large_types_passed_by_value,
+        reason = "Mirrors begin_frame's owned per-frame camera snapshot"
+    )]
     fn render_frame(
         renderer: &mut Renderer,
         scene: &mut Scene,
@@ -4804,8 +4808,8 @@ mod tests {
                 .resources
                 .iter()
                 .find(|resource| resource.name == name)
-                .map(|resource| resource.texture_desc())
-                .unwrap_or_else(|| panic!("idle {name} descriptor missing"));
+                .unwrap_or_else(|| panic!("idle {name} descriptor missing"))
+                .texture_desc();
             assert!(
                 !desc.usage.contains(wgpu::TextureUsages::COPY_SRC),
                 "idle shadow atlas must not carry benchmark copy usage"
@@ -4839,8 +4843,8 @@ mod tests {
                 .resources
                 .iter()
                 .find(|resource| resource.name == name)
-                .map(|resource| resource.texture_desc())
-                .unwrap_or_else(|| panic!("captured {name} descriptor missing"));
+                .unwrap_or_else(|| panic!("captured {name} descriptor missing"))
+                .texture_desc();
             assert!(desc.usage.contains(wgpu::TextureUsages::COPY_SRC));
         }
         captured_state

@@ -2189,7 +2189,7 @@ mod tests {
                     view_stride,
                     &views,
                     &bins,
-                ))
+                ));
             }))
             .expect_err("invalid multi-bin descriptor was accepted");
             let message = panic

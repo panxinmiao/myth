@@ -253,8 +253,8 @@ impl GaussianShadowAtlasReadbackQueue {
         let matches_active = match &*state {
             GaussianShadowAtlasReadbackState::Pending(id)
             | GaussianShadowAtlasReadbackState::InGraph(id)
-            | GaussianShadowAtlasReadbackState::Mapping(id) => *id == request,
-            GaussianShadowAtlasReadbackState::Ready(id, _) => *id == request,
+            | GaussianShadowAtlasReadbackState::Mapping(id)
+            | GaussianShadowAtlasReadbackState::Ready(id, _) => *id == request,
             GaussianShadowAtlasReadbackState::Idle => false,
         };
         if !matches_active {
@@ -640,8 +640,8 @@ impl GaussianShadowRasterFeature {
 }
 
 #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
-fn add_atlas_readback_to_graph<'a>(
-    ctx: &mut GraphBuilderContext<'a, '_>,
+fn add_atlas_readback_to_graph(
+    ctx: &mut GraphBuilderContext<'_, '_>,
     shadows: &ShadowOutput,
     sample: &GaussianShadowAtlasReadbackSample,
 ) {
