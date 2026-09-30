@@ -223,8 +223,8 @@ impl HelperFeature {
                     } else {
                         wgpu::CompareFunction::Equal
                     }),
-                    stencil: Default::default(),
-                    bias: Default::default(),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
                 }
                 .into();
                 let key = FullscreenPipelineKey::fullscreen(

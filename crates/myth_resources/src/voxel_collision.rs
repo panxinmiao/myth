@@ -950,8 +950,8 @@ impl<Q: CollisionQuery + CharacterCollisionQuery + ?Sized> CollisionQuery
         self.vertical_capsule_overlap(
             center,
             VerticalCapsule {
-                half_height,
                 radius,
+                half_height,
             },
         )
         .ok()

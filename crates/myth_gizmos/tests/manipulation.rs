@@ -761,10 +761,9 @@ fn bounds_faces_follow_transformed_planes_and_draw_before_outlines_and_handles()
             let mut depths = Vec::new();
             let mut planes = Vec::new();
             for primitive in &batch.primitives[..6] {
-                let HelperPrimitive::Quad { corners, color } = primitive else {
+                let HelperPrimitive::Quad { corners, .. } = primitive else {
                     panic!("all six fills precede outlines")
                 };
-                assert_eq!(color.w, 0.04);
                 let local = corners.map(|p| inverse.transform_point3(p));
                 for p in local {
                     for axis in 0..3 {

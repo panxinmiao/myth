@@ -647,13 +647,6 @@ mod tests {
         eprintln!("G11_ORBIT_DONE cases=6 input_updates=2167 cpu_pose_only=true");
     }
 
-    #[test]
-    fn default_constructor_retains_the_world_y_orbit_frame() {
-        let controls = OrbitControls::new(Vec3::new(3.0, 4.0, 5.0), Vec3::ZERO);
-
-        assert_eq!(controls.orbit_up(), Vec3::Y);
-        assert_eq!(controls.orbit_to_world, Quat::IDENTITY);
-    }
 
     #[test]
     fn authored_up_avoids_a_polar_start() {

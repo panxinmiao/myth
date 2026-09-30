@@ -42,6 +42,7 @@ impl From<VerticalCapsule> for OrientedCapsule {
 
 impl OrientedCapsule {
     /// Exact vertical specialization, including a sphere and a reversed axis.
+    #[must_use]
     pub fn vertical(self) -> Option<VerticalCapsule> {
         (self.half_axis.x == 0.0 && self.half_axis.z == 0.0).then_some(VerticalCapsule {
             radius: self.radius,
@@ -672,9 +673,25 @@ mod tests {
     #[derive(Default)]
     struct RecordingQuery {
         cast: RefCell<Option<(Vec3, VerticalCapsule, Vec3)>>,
+        oriented_cast: RefCell<Option<(Vec3, OrientedCapsule, Vec3)>>,
     }
 
     impl CharacterCollisionQuery for RecordingQuery {
+        fn oriented_capsule_cast(
+            &self,
+            center: Vec3,
+            capsule: OrientedCapsule,
+            displacement: Vec3,
+        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
+            self.oriented_cast.replace(Some((center, capsule, displacement)));
+            // Keep the existing vertical forwarding/bounds observations intact.
+            if let Some(vertical) = capsule.vertical() {
+                self.vertical_capsule_cast(center, vertical, displacement)
+            } else {
+                Ok(None)
+            }
+        }
+
         fn vertical_capsule_overlap(
             &self,
             _: Vec3,
@@ -774,36 +791,46 @@ mod tests {
         assert_eq!(distant_center, Vec3::new(8.0, 4.0, -8.0));
         assert_eq!(recorded_capsule, distant_capsule);
         assert_eq!(distant_displacement, Vec3::new(2.0, -2.0, 4.0));
+
+        // G11 rotated-scale coverage reaches the backend query, rather than
+        // checking only the transform validator's cached scale field.
+        let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+        for scale in [0.125, 1.0, 3.5] {
+            for translation in [Vec3::ZERO, Vec3::splat(16_777_216.0)] {
+                let oriented_query = RecordingQuery::default();
+                let oriented = TransformedCollision::new(
+                    &oriented_query,
+                    Affine3A::from_scale_rotation_translation(
+                        Vec3::splat(scale),
+                        Quat::from_rotation_z(std::f32::consts::FRAC_PI_4),
+                        translation,
+                    ),
+                )
+                .expect("finite rotated uniform scales survive large translation");
+                assert_eq!(
+                    oriented
+                        .oriented_capsule_cast(
+                            translation + Vec3::new(8.0, 4.0, -8.0),
+                            OrientedCapsule { radius: 0.5, half_axis: Vec3::Y },
+                            Vec3::new(2.0, -2.0, 4.0),
+                        )
+                        .unwrap(),
+                    None
+                );
+                let (_, recorded, displacement) = oriented_query.oriented_cast.borrow()
+                    .expect("recorded rotated capsule cast");
+                // Analytic inverse of +45 degrees about Z, independent of the
+                // production affine inverse / transform_vector3 calculation.
+                let tolerance = 1.0e-5 / scale;
+                assert!((recorded.radius - 0.5 / scale).abs() <= tolerance);
+                assert!(recorded.half_axis.abs_diff_eq(
+                    Vec3::new(diagonal, diagonal, 0.0) / scale, tolerance));
+                assert!(displacement.abs_diff_eq(
+                    Vec3::new(0.0, -4.0 * diagonal, 4.0) / scale, tolerance));
+            }
+        }
     }
 
-    #[test]
-    fn transform_validation_preserves_uniform_rotation_at_large_translations() {
-        let rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
-        for scale in [0.125, 1.0, 3.5] {
-            let untranslated = CharacterCollisionTransform::new(
-                Affine3A::from_scale_rotation_translation(Vec3::splat(scale), rotation, Vec3::ZERO),
-            )
-            .unwrap();
-            let translated =
-                CharacterCollisionTransform::new(Affine3A::from_scale_rotation_translation(
-                    Vec3::splat(scale),
-                    rotation,
-                    Vec3::new(1_000_000.0, -2_000_000.0, 3_000_000.0),
-                ))
-                .unwrap();
-            assert_eq!(translated.uniform_scale, untranslated.uniform_scale);
-            assert!((translated.uniform_scale - scale).abs() < 1.0e-6);
-        }
-        assert_eq!(
-            CharacterCollisionTransform::new(Affine3A::from_scale_rotation_translation(
-                Vec3::new(1.0, 2.0, 1.0),
-                rotation,
-                Vec3::splat(1_000_000.0),
-            ))
-            .unwrap_err(),
-            CharacterCollisionTransformError::InvalidUniformScale,
-        );
-    }
 
     #[test]
     fn transform_accepts_rotation_but_rejects_nonuniform_shear_and_nonfinite_inverse() {
@@ -837,5 +864,14 @@ mod tests {
             CharacterCollisionTransformError::InvalidUniformScale
                 | CharacterCollisionTransformError::NonFinite
         ));
+        assert_eq!(
+            CharacterCollisionTransform::new(Affine3A::from_scale_rotation_translation(
+                Vec3::new(1.0, 2.0, 1.0),
+                Quat::from_rotation_z(std::f32::consts::FRAC_PI_4),
+                Vec3::splat(1_000_000.0),
+            ))
+            .unwrap_err(),
+            CharacterCollisionTransformError::InvalidUniformScale,
+        );
     }
 }

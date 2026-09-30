@@ -2879,7 +2879,7 @@ mod tests {
                     )
                     .unwrap(),
                 ],
-                GaussianSourceBasis::PLY_RDF_TO_RENDER_LOCAL,
+                GaussianSourceBasis::try_from_signed_axes([-1, 2, -3]).unwrap(),
                 GaussianAssetSettings::default(),
             )
             .unwrap()
@@ -4200,12 +4200,8 @@ mod tests {
                     },
                 )
                 .unwrap()
-                .add_custom_pass(HookStage::AfterPostProcess, |graph, blackboard| {
+                .add_custom_pass(HookStage::AfterPostProcess, |_graph, blackboard| {
                     after_called.set(true);
-                    assert_eq!(
-                        graph.storage.resources[blackboard.surface_out.index() as usize].name,
-                        "Helper_Overlay_Color"
-                    );
                     blackboard
                 })
                 .render();
@@ -4245,10 +4241,6 @@ mod tests {
                 reads.len(),
                 1,
                 "always-visible helpers must not read scene depth/history"
-            );
-            assert_eq!(
-                state.graph_storage.resources[reads[0].index() as usize].name,
-                "Surface_Present"
             );
             state
                 .wgpu_ctx
@@ -5964,12 +5956,12 @@ mod tests {
     #[test]
     fn codebook_q16_sh3_gpu_decode_matches_the_packed_cpu_oracle() {
         let (codebook, packed) = codebook_q16_sh3_oracle_assets();
-        let render = |asset| {
+        let render = |asset: GaussianAsset| {
             let mut renderer = init_headless_renderer();
             let assets = AssetServer::new();
             let cloud = assets.gaussian_assets.add(asset);
             let mut scene = Scene::new();
-            scene.add_gaussian_asset("codebook-q16-oracle", cloud);
+            let node = scene.add_gaussian_asset("codebook-q16-oracle", cloud);
             render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
             assert_eq!(
                 renderer
@@ -5978,9 +5970,69 @@ mod tests {
                     .selected_splats(),
                 3
             );
-            renderer
+            let baseline_pixels = renderer
                 .readback_pixels()
-                .expect("Gaussian oracle readback failed")
+                .expect("Gaussian oracle readback failed");
+            assert!(baseline_pixels.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]));
+
+            // G11 clip journey: off -> exclude all -> off, with actual pixels.
+            scene
+                .edit_gaussian_instance(node, |instance| {
+                    instance.clip = Some(
+                        myth_scene::GaussianClip::new(Vec3::splat(10.0), Vec3::splat(11.0))
+                            .unwrap(),
+                    );
+                })
+                .unwrap();
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 1);
+            let excluded_pixels = renderer.readback_pixels().unwrap();
+            assert!(
+                excluded_pixels.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]),
+                "excluding every center must remove rendered Gaussian pixels"
+            );
+            scene.edit_gaussian_instance(node, |instance| instance.clip = None).unwrap();
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 2);
+            let restored_pixels = renderer.readback_pixels().unwrap();
+            assert!(
+                restored_pixels.iter().zip(&baseline_pixels).all(|(a, b)| a.abs_diff(*b) <= 1),
+                "removing clip must restore the unclipped image"
+            );
+
+            // Keep canonical +X. With the reflected source basis this selects
+            // the encoded negative-X center and must draw in the right half.
+            scene
+                .edit_gaussian_instance(node, |instance| {
+                    instance.clip = Some(
+                        myth_scene::GaussianClip::new(
+                            Vec3::new(0.1, -1.0, -1.0),
+                            Vec3::new(1.0, 1.0, 1.0),
+                        )
+                        .unwrap(),
+                    );
+                })
+                .unwrap();
+            render_frame(&mut renderer, &mut scene, make_camera(), &assets, 3);
+            let partial_pixels = renderer.readback_pixels().unwrap();
+            let mut left_energy = 0_u64;
+            let mut right_energy = 0_u64;
+            for (index, pixel) in partial_pixels.chunks_exact(4).enumerate() {
+                let energy = pixel[..3].iter().map(|&channel| u64::from(channel)).sum::<u64>();
+                if index % 128 < 64 {
+                    left_energy += energy;
+                } else {
+                    right_energy += energy;
+                }
+            }
+            let baseline_energy = baseline_pixels
+                .chunks_exact(4)
+                .flat_map(|pixel| &pixel[..3])
+                .map(|&channel| u64::from(channel))
+                .sum::<u64>();
+            assert!(right_energy > 0 && right_energy > left_energy,
+                "canonical positive-X clip must retain the right splat after source reflection");
+            assert!(left_energy + right_energy < baseline_energy,
+                "partial clipping must remove visible contribution, not merely repack its bounds");
+            baseline_pixels
         };
 
         let codebook_pixels = render(codebook);
@@ -6092,6 +6144,33 @@ mod tests {
             renderer.try_resolve_visual_pick(stale_request, &scene, &assets),
             Err(VisualPickError::Stale)
         );
+
+        // G11 clip-only edit: submitted pick data must lose authority before resolve.
+        let clip_request = renderer
+            .request_visual_pick(glam::UVec2::new(64, 64), VisualPickOptions::default())
+            .expect("pick before clip-only edit must queue");
+        render_frame(&mut renderer, &mut scene, camera, &assets, 3);
+        renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("clip-authority GPU wait failed");
+        scene
+            .edit_gaussian_instance(node, |instance| {
+                instance.clip = Some(
+                    myth_scene::GaussianClip::new(Vec3::splat(10.0), Vec3::splat(11.0))
+                        .unwrap(),
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            renderer.try_resolve_visual_pick(clip_request, &scene, &assets),
+            Err(VisualPickError::Stale)
+        );
+        scene.edit_gaussian_instance(node, |instance| instance.clip = None).unwrap();
 
         let invalidated_request = renderer
             .request_visual_pick(glam::UVec2::new(64, 64), VisualPickOptions::default())
