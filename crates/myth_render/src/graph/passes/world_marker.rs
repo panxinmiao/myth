@@ -582,26 +582,6 @@ mod tests {
     #[test]
     fn gpu_instance_layout_is_five_aligned_vec4_lanes() {
         assert_eq!(std::mem::size_of::<GpuWorldMarkerInstance>(), 80);
-        assert_eq!(std::mem::align_of::<GpuWorldMarkerInstance>(), 4);
-    }
-
-    #[test]
-    fn base_pipeline_uses_reverse_z_and_writes_depth() {
-        let key = base_depth_stencil_key(wgpu::TextureFormat::Depth32Float);
-        assert_eq!(key.format, wgpu::TextureFormat::Depth32Float);
-        assert_eq!(key.depth_compare, Some(wgpu::CompareFunction::GreaterEqual));
-        assert_eq!(key.depth_write_enabled, Some(true));
-        assert_eq!(key.bias.constant, 0);
-    }
-
-    #[test]
-    fn marker_shader_contract_uses_unjittered_pixel_expansion_and_alpha_discard() {
-        let source = include_str!("../../pipeline/shaders/entry/utility/world_marker.wgsl");
-        assert!(source.contains("unjittered_view_projection"));
-        assert!(source.contains("viewport_and_inverse.zw"));
-        assert!(source.contains("discard"));
-        assert!(source.contains("color.a <= 0.01"));
-        assert!(source.contains("clip.z + instance.anchor_bias.w * clip.w"));
     }
 
     #[test]

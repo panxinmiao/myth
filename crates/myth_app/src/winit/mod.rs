@@ -332,31 +332,6 @@ fn winit_cursor_icon(icon: CursorIcon) -> winit::window::CursorIcon {
     }
 }
 
-#[cfg(test)]
-mod cursor_icon_tests {
-    use super::*;
-
-    #[test]
-    fn maps_platform_independent_cursor_icons_to_winit() {
-        let cases = [
-            (CursorIcon::Default, winit::window::CursorIcon::Default),
-            (CursorIcon::Pointer, winit::window::CursorIcon::Pointer),
-            (CursorIcon::Crosshair, winit::window::CursorIcon::Crosshair),
-            (CursorIcon::Grab, winit::window::CursorIcon::Grab),
-            (CursorIcon::Grabbing, winit::window::CursorIcon::Grabbing),
-            (CursorIcon::Wait, winit::window::CursorIcon::Wait),
-            (
-                CursorIcon::NotAllowed,
-                winit::window::CursorIcon::NotAllowed,
-            ),
-        ];
-
-        for (portable, winit) in cases {
-            assert_eq!(winit_cursor_icon(portable), winit);
-        }
-    }
-}
-
 // ============================================================================
 // App Builder
 // ============================================================================

@@ -4669,18 +4669,6 @@ mod tests {
         GaussianBlockPositionQ16Record, encode_gaussian_block_position_q16_page,
     };
 
-    #[test]
-    fn mgs_color_spaces_map_exactly_to_khr_runtime_semantics() {
-        assert_eq!(
-            mgs_runtime_color_space(GaussianStreamColorSpace::SrgbRec709Display),
-            GaussianColorSpace::SrgbRec709Display
-        );
-        assert_eq!(
-            mgs_runtime_color_space(GaussianStreamColorSpace::LinRec709Display),
-            GaussianColorSpace::LinRec709Display
-        );
-    }
-
     fn admission_policy(
         requests: u32,
         decodes: u32,

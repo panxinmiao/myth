@@ -383,7 +383,7 @@ impl GaussianStreamProfile {
         self.color_space
     }
 
-    fn validate(&self, pointer: &str) -> Result<(), GaussianStreamError> {
+    fn validate(self, pointer: &str) -> Result<(), GaussianStreamError> {
         if self.sh_degree > 3 {
             return invalid(
                 format!("{pointer}/shDegree"),
@@ -446,7 +446,7 @@ impl GaussianFilteringExtension {
         self.low_pass_variance
     }
 
-    fn validate(&self, pointer: &str) -> Result<(), GaussianStreamError> {
+    fn validate(self, pointer: &str) -> Result<(), GaussianStreamError> {
         if !self.low_pass_variance.is_finite() || self.low_pass_variance <= 0.0 {
             return invalid(
                 format!("{pointer}/lowPassVariance"),

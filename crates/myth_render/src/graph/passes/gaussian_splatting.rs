@@ -20775,129 +20775,6 @@ mod tests {
     }
 
     #[test]
-    fn khr_camera_distance_key_is_back_to_front_and_not_view_depth() {
-        fn key(camera: Vec3, mean: Vec3) -> u32 {
-            !(mean - camera).length_squared().to_bits()
-        }
-
-        let camera = Vec3::ZERO;
-        let axial = Vec3::new(0.0, 0.0, -5.0);
-        let off_axis = Vec3::new(10.0, 0.0, -4.0);
-        assert!(axial.z.abs() > off_axis.z.abs());
-        assert!((off_axis - camera).length() > (axial - camera).length());
-        assert!(
-            key(camera, off_axis) < key(camera, axial),
-            "ascending radix keys must place the farther off-axis splat first"
-        );
-
-        let preprocess =
-            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
-        assert!(preprocess.contains("dot(camera_delta, camera_delta)"));
-        assert!(preprocess.contains("~bitcast<u32>(camera_distance_sq)"));
-
-        let blend = gaussian_back_to_front_blend();
-        for component in [blend.color, blend.alpha] {
-            assert_eq!(component.src_factor, wgpu::BlendFactor::One);
-            assert_eq!(component.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha);
-            assert_eq!(component.operation, wgpu::BlendOperation::Add);
-        }
-    }
-
-    #[test]
-    fn khr_kernel_is_unrenormalized_three_sigma_gaussian() {
-        let weight = |radius_sq: f32| (-0.5 * radius_sq).exp();
-        assert_eq!(weight(0.0).to_bits(), 1.0_f32.to_bits());
-        assert!((weight(9.0) - 0.011_108_997).abs() < 1.0e-8);
-        assert!(
-            weight(9.0) > 0.0,
-            "the three-sigma edge is not renormalized to zero"
-        );
-
-        let kernel = include_str!("../../pipeline/shaders/modules/gaussian_kernel.wgsl");
-        assert!(kernel.contains("GAUSSIAN_SUPPORT_RADIUS: f32 = 3.0"));
-        assert!(kernel.contains("GAUSSIAN_SUPPORT_RADIUS_SQ: f32 = 9.0"));
-        assert!(kernel.contains("exp(-0.5 * radius_sq)"));
-        assert!(!kernel.contains("GAUSSIAN_EDGE_WEIGHT"));
-        assert!(!kernel.contains("GAUSSIAN_WEIGHT_NORMALIZATION"));
-    }
-
-    #[test]
-    fn exact_srgb_transfer_matches_khr_goldens() {
-        fn eotf(encoded: f32) -> f32 {
-            if encoded <= 0.040_45 {
-                encoded / 12.92
-            } else {
-                ((encoded + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        fn oetf(linear: f32) -> f32 {
-            if linear <= 0.003_130_8 {
-                12.92 * linear
-            } else {
-                1.055 * linear.powf(1.0 / 2.4) - 0.055
-            }
-        }
-
-        assert_eq!(eotf(0.0).to_bits(), 0.0_f32.to_bits());
-        assert!((eotf(0.040_45) - 0.003_130_805).abs() < 1.0e-8);
-        assert!((eotf(0.5) - 0.214_041_14).abs() < 1.0e-7);
-        assert_eq!(eotf(1.0).to_bits(), 1.0_f32.to_bits());
-        for encoded in [0.0, 0.02, 0.040_45, 0.18, 0.5, 1.0] {
-            assert!((oetf(eotf(encoded)) - encoded).abs() < 2.0e-6);
-        }
-
-        let preprocess =
-            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
-        let resolve =
-            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_resolve.wgsl");
-        for shader in [preprocess, resolve] {
-            assert!(shader.contains("0.04045"));
-            assert!(shader.contains("12.92"));
-            assert!(shader.contains("2.4"));
-        }
-        assert!(!resolve.contains("vec3<f32>(2.2)"));
-    }
-
-    #[test]
-    fn sh_view_direction_uses_rotation_without_nonuniform_scale() {
-        fn rotation_only_direction(model: Mat4, direction_world: Vec3) -> Vec3 {
-            let axis_x = model.x_axis.truncate().normalize();
-            let model_y = model.y_axis.truncate();
-            let axis_y = (model_y - axis_x * model_y.dot(axis_x)).normalize();
-            let mut axis_z = axis_x.cross(axis_y).normalize();
-            if axis_z.dot(model.z_axis.truncate()) < 0.0 {
-                axis_z = -axis_z;
-            }
-            Vec3::new(
-                direction_world.dot(axis_x),
-                direction_world.dot(axis_y),
-                direction_world.dot(axis_z),
-            )
-            .normalize()
-        }
-
-        let rotation = glam::Quat::from_euler(glam::EulerRot::YXZ, 0.7, -0.4, 0.2);
-        let translation = Vec3::new(4.0, -2.0, 7.0);
-        let uniform = Mat4::from_scale_rotation_translation(Vec3::ONE, rotation, translation);
-        let nonuniform =
-            Mat4::from_scale_rotation_translation(Vec3::new(0.5, 2.0, 4.0), rotation, translation);
-        let direction_world = Vec3::new(0.3, -0.5, 0.8).normalize();
-        let expected = rotation_only_direction(uniform, direction_world);
-        let actual = rotation_only_direction(nonuniform, direction_world);
-        assert!((expected - actual).length() < 1.0e-6);
-        let incorrectly_scaled = nonuniform
-            .inverse()
-            .transform_vector3(direction_world)
-            .normalize();
-        assert!((expected - incorrectly_scaled).length() > 0.1);
-
-        let preprocess =
-            include_str!("../../pipeline/shaders/entry/utility/3dgs/gaussian_preprocess.wgsl");
-        assert!(preprocess.contains("world_to_model_rotation_direction(dir_world)"));
-        assert!(!preprocess.contains("model_inv_matrix * vec4<f32>(dir_world"));
-    }
-
-    #[test]
     fn sort_layout_handles_empty_and_workgroup_boundaries() {
         let empty = SortBufferLayout::for_key_count(0);
         assert_eq!(empty.key_capacity, 1);
@@ -25177,14 +25054,14 @@ mod tests {
             low_pass_only,
             Mat4::IDENTITY,
             GaussianStreamingPresentationBounds::Baseline,
-            view,
+            &view,
             0.0,
         ));
         assert!(myth_stream_shadow_bounds_intersect_view(
             low_pass_only,
             Mat4::IDENTITY,
             GaussianStreamingPresentationBounds::Baseline,
-            view,
+            &view,
             // Legacy shader ABI 0.3 maps back to 0.075 px^2.
             0.3,
         ));

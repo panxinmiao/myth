@@ -454,7 +454,7 @@ fn verify_fc_extension_contracts(
     if stream
         .resources()
         .get(6)
-        .map(|resource| resource.encoding())
+        .map(crate::stream::GaussianStreamResource::encoding)
         != Some(GaussianStreamResourceEncoding::Identity)
     {
         return Err(invalid("FC Extension-owned Resource encoding differs"));
