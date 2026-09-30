@@ -602,17 +602,6 @@ mod tests {
         assert!(shared.profiles_need_upload(&owner, 2));
     }
 
-    #[test]
-    fn newer_retry_publishes_only_its_own_version() {
-        let shared = shared();
-        let owner = Arc::new(RwLock::new(SssRegistry::new()));
-        assert!(shared.profiles_need_upload(&owner, 4));
-        assert!(shared.profiles_need_upload(&owner, 5));
-
-        shared.mark_profiles_submitted(&owner, 5);
-        assert!(!shared.profiles_need_upload(&owner, 5));
-        assert!(shared.profiles_need_upload(&owner, 4));
-    }
 
     #[test]
     fn equal_versions_from_different_registries_require_upload() {

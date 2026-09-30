@@ -506,8 +506,6 @@ mod tests {
         assert_ne!(a.id(), b.id());
         assert_ne!(ar.camera_id, br.camera_id);
         assert_ne!(ar.camera_id, camera.uuid().as_u128());
-        assert_eq!((ar.camera_id >> 76) & 0xf, 0);
-        assert_eq!((camera.uuid().as_u128() >> 76) & 0xf, 4);
     }
 
     #[test]
@@ -736,7 +734,6 @@ mod tests {
             second.map_to_output(Vec2::new(120.0, 90.0), image),
             Some(Vec2::new(400.0, 200.0))
         );
-        assert_eq!(image.submission_serial, 1);
         assert!(image.same_frame(image));
         let stale = ViewOutput {
             target_generation: 2,

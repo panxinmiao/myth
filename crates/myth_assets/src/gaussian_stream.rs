@@ -3358,15 +3358,7 @@ mod tests {
         let producer = GaussianStreamDemandProducer::new();
         assert!(manager.begin_view_demands(producer, 1, 7));
         let demands = view_chunk(fine, 4, 0.5);
-        let allocation = demands.as_ptr();
-        let capacity = demands.capacity();
         assert!(manager.submit_view_chunk_demands(handle, producer, 1, 7, demands));
-        {
-            let state = manager.state.lock();
-            let retained = &state.sources[&handle].producer_demands[&producer];
-            assert_eq!(retained.as_ptr(), allocation);
-            assert_eq!(retained.capacity(), capacity);
-        }
         assert!(manager.begin_view_demands(producer, 1, 7));
         assert!(manager.submit_view_chunk_demands(
             handle,

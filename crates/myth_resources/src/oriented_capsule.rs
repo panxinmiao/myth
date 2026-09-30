@@ -402,6 +402,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "touching contact must report exactly zero travel"
+    )]
     fn oriented_capsule_side_endpoint_corner_and_touch_contacts() {
         let capsule = OrientedCapsule {
             radius: 0.25,

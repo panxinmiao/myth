@@ -455,14 +455,32 @@ mod tests {
     #[test]
     fn rigid_view_and_scene_switch_do_not_retain_foreign_pose_data() {
         let mut view = ViewPoseHistory::default();
+        let mut mesh = mesh();
+        let skeleton = skeleton();
         view.begin_attempt(1, false);
-        assert_eq!(view.morphs.capacity(), 0);
-        assert_eq!(view.skins.capacity(), 0);
-        let mesh = mesh();
         view.prepare_morph(node(), &mesh);
-        view.commit_source(node(), &mesh, None);
+        view.prepare_skin(key(), &skeleton);
+        view.commit_source(node(), &mesh, Some((key(), &skeleton)));
+
+        // Keep the same handles and source identities so only the scene switch
+        // can discard the previous scene's submitted deformation history.
+        mesh.set_morph_target_influences(&[0.25, 0.0]);
+        skeleton.joint_matrices.write()[0] = Mat4::from_translation(Vec3::X);
+        view.prepare_morph(node(), &mesh);
+        view.prepare_skin(key(), &skeleton);
+        assert_eq!(morph_previous(&view).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(
+            view.skin_buffers(key(), &skeleton).unwrap().previous.read()[0],
+            Mat4::IDENTITY
+        );
+
         view.begin_attempt(2, false);
-        assert!(view.morphs.is_empty());
-        assert!(view.skins.is_empty());
+        view.prepare_morph(node(), &mesh);
+        view.prepare_skin(key(), &skeleton);
+        assert_eq!(morph_previous(&view).to_bits(), 0.25_f32.to_bits());
+        assert_eq!(
+            view.skin_buffers(key(), &skeleton).unwrap().previous.read()[0],
+            Mat4::from_translation(Vec3::X)
+        );
     }
 }

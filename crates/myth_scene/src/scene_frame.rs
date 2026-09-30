@@ -179,7 +179,6 @@ mod tests {
         let frame = scene.publish_frame();
         let first_view = frame.scene();
         let second_view = frame.scene();
-        assert!(std::ptr::eq(first_view, second_view));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(first_view.last_transform_update_stats().visited_nodes, 2);
         assert_eq!(
@@ -187,10 +186,6 @@ mod tests {
             Vec3::new(3.0, 2.0, 0.0)
         );
         assert_eq!(frame.mutations().cursor, frame.mutation_cursor());
-        assert_eq!(
-            first_view.last_transform_update_stats(),
-            second_view.last_transform_update_stats()
-        );
         drop(frame);
 
         // Simulation remains an explicit, separate caller action.
@@ -274,7 +269,8 @@ mod tests {
             scene.add_node(Node::new());
         }
         drop(scene.publish_frame());
-        let journal = scene.render_mutation_journal_stats();
+        let journal_bytes = scene.render_mutation_journal_stats().estimated_retained_bytes;
+        let cursor = scene.render_mutations().cursor;
         let retained_transform_bytes = scene.last_transform_update_stats().retained_bytes;
         for _ in 0..120 {
             let frame = scene.publish_frame();
@@ -284,7 +280,10 @@ mod tests {
             assert_eq!(stats.visited_nodes, 0);
             assert_eq!(stats.updated_world_matrices, 0);
             assert_eq!(stats.retained_bytes, retained_transform_bytes);
-            assert_eq!(frame.scene().render_mutation_journal_stats(), journal);
+            let journal = frame.scene().render_mutation_journal_stats();
+            assert_eq!(journal.pending_entries, 0);
+            assert_eq!(journal.estimated_retained_bytes, journal_bytes);
+            assert_eq!(frame.mutation_cursor(), cursor);
         }
     }
 

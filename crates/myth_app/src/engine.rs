@@ -616,7 +616,7 @@ mod view_tests {
         let node = scene.add_camera(camera);
         scene.active_camera = Some(node);
         scene.prepare_render();
-        let before = format!("{:?}", scene.cameras[node]);
+        let before = scene.cameras[node].sample();
         engine.resize(800, 600);
         // The unavailable backend is an abandoned attempt, not a submitted
         // camera frame. This also exercises the ordinary compatibility entry.
@@ -624,7 +624,25 @@ mod view_tests {
         assert!(engine.compose_frame().is_none());
         assert_eq!(engine.default_view.submission_serial(), 0);
         let scene = engine.scene_manager.active_scene().unwrap();
-        assert_eq!(format!("{:?}", scene.cameras[node]), before);
+        let after = scene.cameras[node].sample();
+        assert_eq!(after.source_id, before.source_id);
+        assert_eq!(after.cut_epoch, before.cut_epoch);
+        assert_eq!(after.world_matrix(), before.world_matrix());
+        assert_eq!(after.view_matrix(), before.view_matrix());
+        assert_eq!(after.projection_type, before.projection_type);
+        assert_eq!(
+            [after.fov, after.aspect, after.near, after.far, after.ortho_size].map(f32::to_bits),
+            [before.fov, before.aspect, before.near, before.far, before.ortho_size].map(f32::to_bits)
+        );
+        let (myth_resources::AntiAliasingMode::TAA(before_taa), myth_resources::AntiAliasingMode::TAA(after_taa)) =
+            (before.aa_mode, after.aa_mode)
+        else {
+            panic!("output attempts must preserve the author's TAA mode");
+        };
+        assert_eq!(
+            [after_taa.feedback_weight, after_taa.sharpen_intensity].map(f32::to_bits),
+            [before_taa.feedback_weight, before_taa.sharpen_intensity].map(f32::to_bits)
+        );
     }
 }
 

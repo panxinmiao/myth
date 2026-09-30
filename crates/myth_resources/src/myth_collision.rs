@@ -1220,7 +1220,10 @@ impl MythCollisionSnapshot {
     #[inline]
     #[cfg_attr(
         not(test),
-        allow(clippy::unused_self, reason = "Per-snapshot traversal instrumentation is test-only")
+        allow(
+            clippy::unused_self,
+            reason = "Per-snapshot traversal instrumentation is test-only"
+        )
     )]
     fn reset_svo_traversal_probe(&self) {
         #[cfg(test)]
@@ -1230,7 +1233,10 @@ impl MythCollisionSnapshot {
     #[inline]
     #[cfg_attr(
         not(test),
-        allow(clippy::unused_self, reason = "Per-snapshot traversal instrumentation is test-only")
+        allow(
+            clippy::unused_self,
+            reason = "Per-snapshot traversal instrumentation is test-only"
+        )
     )]
     fn record_svo_node_test(&self) {
         #[cfg(test)]
@@ -1242,7 +1248,10 @@ impl MythCollisionSnapshot {
     #[inline]
     #[cfg_attr(
         not(test),
-        allow(clippy::unused_self, reason = "Per-snapshot traversal instrumentation is test-only")
+        allow(
+            clippy::unused_self,
+            reason = "Per-snapshot traversal instrumentation is test-only"
+        )
     )]
     fn record_svo_node_pruned(&self) {
         #[cfg(test)]
@@ -1254,7 +1263,10 @@ impl MythCollisionSnapshot {
     #[inline]
     #[cfg_attr(
         not(test),
-        allow(clippy::unused_self, reason = "Per-snapshot traversal instrumentation is test-only")
+        allow(
+            clippy::unused_self,
+            reason = "Per-snapshot traversal instrumentation is test-only"
+        )
     )]
     fn record_svo_region_emitted(&self) {
         #[cfg(test)]
@@ -2576,7 +2588,7 @@ mod tests {
             radius: 2.919_027_3,
             half_height: 0.0,
         };
-        let overlapping_center = Vec3::new(3401.318_8, 3.2, 3.2);
+        let overlapping_center = Vec3::new(3_401.318_8, 3.2, 3.2);
         assert!(overlapping_center.x - capsule.radius < snapshot.tile_boundary(0, 531));
         assert_eq!(
             snapshot.vertical_capsule_overlap(overlapping_center, capsule),
@@ -2941,6 +2953,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "initial overlap must report exactly zero travel"
+    )]
     fn outside_global_grid_is_known_solid() {
         let (snapshot, _) = snapshot(vec![TileState::Empty], 1);
         assert!(snapshot.is_solid_at(Vec3::new(-0.01, 1.0, 1.0)).unwrap());

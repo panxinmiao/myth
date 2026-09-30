@@ -2650,6 +2650,10 @@ mod runtime_asset_tests {
     }
 
     #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "fixture values are exactly representable in f16"
+    )]
     fn degree_four_builder_preserves_the_complete_sh_record() {
         let mut coefficients = [[0.0; 3]; MAX_SH_COEFFICIENTS];
         coefficients[0] = [0.25, 0.5, 0.75];
@@ -2686,11 +2690,10 @@ mod runtime_asset_tests {
         let last_half = (MAX_SH_COEFFICIENTS - 1) * 3;
         let sidecar_half = last_half - MAX_EXPANDED_SH_WORDS_PER_RECORD * 2;
         assert_eq!(
-            [
-                unpack_f16_pair(record[sidecar_half / 2])[sidecar_half % 2],
-                unpack_f16_pair(record[(sidecar_half + 1) / 2])[(sidecar_half + 1) % 2],
-                unpack_f16_pair(record[(sidecar_half + 2) / 2])[(sidecar_half + 2) % 2],
-            ],
+            [0, 1, 2].map(|offset| {
+                let half = sidecar_half + offset;
+                unpack_f16_pair(record[half / 2])[half % 2]
+            }),
             coefficients[MAX_SH_COEFFICIENTS - 1]
         );
 
