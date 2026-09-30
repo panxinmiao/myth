@@ -2901,9 +2901,8 @@ impl<'a> FrameComposer<'a> {
                                         ),
                                     );
                                 active_color = gaussian_outputs.color;
-                                // Retain the typed surface outputs for debug
-                                // and future native shadow-caster consumers.
-                                let _native_surface = gaussian_outputs.native_surface;
+                                // Auxiliary surface nodes are already owned by the graph.
+                                let _ = gaussian_outputs.native_surface;
                             });
                         }
 

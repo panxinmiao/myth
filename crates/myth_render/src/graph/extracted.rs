@@ -1213,10 +1213,9 @@ impl ExtractedScene {
         }
         #[cfg(feature = "3dgs")]
         {
-            return self
-                .gaussian_instances()
+            self.gaussian_instances()
                 .iter()
-                .any(|instance| instance.visible && instance.cast_shadows);
+                .any(|instance| instance.visible && instance.cast_shadows)
         }
         #[cfg(not(feature = "3dgs"))]
         false

@@ -1115,12 +1115,12 @@ impl RenderWorldDomain {
         let mesh_count = records.iter().filter(|item| item.cast_shadows).count();
         #[cfg(feature = "3dgs")]
         {
-            return mesh_count.saturating_add(
+            mesh_count.saturating_add(
                 self.gaussian_instances
                     .iter()
                     .filter(|instance| conservative_gaussian_shadow_bounds(instance).is_some())
                     .count(),
-            );
+            )
         }
         #[cfg(not(feature = "3dgs"))]
         mesh_count

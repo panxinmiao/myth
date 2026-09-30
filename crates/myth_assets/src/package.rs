@@ -460,10 +460,12 @@ struct PackageCompanionTransaction {
 }
 
 impl PackageCompanionTransaction {
-    fn new(_assets: &AssetServer) -> Self {
+    fn new(assets: &AssetServer) -> Self {
+        #[cfg(not(feature = "3dgs-voxel"))]
+        let _ = assets;
         Self {
             #[cfg(feature = "3dgs-voxel")]
-            assets: _assets.clone(),
+            assets: assets.clone(),
             collision: None,
             committed: false,
         }
@@ -524,7 +526,7 @@ async fn load_package_companions(
 
 #[cfg(not(feature = "3dgs-voxel"))]
 fn load_package_companions(
-    _assets: &AssetServer,
+    assets: &AssetServer,
     package: &GaussianPackage,
     _resolver: &AssetResourceResolver,
 ) -> std::future::Ready<Result<PackageCompanionTransaction>> {
@@ -534,7 +536,7 @@ fn load_package_companions(
         .map(myth_gaussian::package::GaussianPackageCompanion::kind)
     {
         Some(GaussianPackageCompanionKind::Collision) => Err(feature_not_enabled("3dgs-voxel")),
-        None => Ok(PackageCompanionTransaction::new(_assets)),
+        None => Ok(PackageCompanionTransaction::new(assets)),
     };
     std::future::ready(result)
 }
