@@ -29,6 +29,17 @@ pub struct AnimationUiState {
 }
 
 impl AnimationUiState {
+    #[cfg(test)]
+    pub(crate) fn test_selection_and_draft(
+        &self,
+    ) -> (Option<NodeId>, Option<AnimationPlayerDocument>, bool) {
+        (
+            self.player.clone(),
+            self.draft.as_ref().map(|draft| draft.value.clone()),
+            self.has_pending_changes(),
+        )
+    }
+
     #[must_use]
     pub fn has_pending_changes(&self) -> bool {
         self.draft

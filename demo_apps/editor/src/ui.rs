@@ -1822,13 +1822,13 @@ mod tests {
             );
         }
 
-        fn panel_state(state: &UiState) -> (String, String, String) {
+        let panel_state = |state: &UiState| {
             (
-                format!("{:?}", state.animation),
-                format!("{:?}", state.material),
-                format!("{:?}", state.logic),
+                state.animation.test_selection_and_draft(),
+                state.material.has_pending_changes(),
+                state.logic.test_selection_and_draft(),
             )
-        }
+        };
 
         let mut original = SceneDocument::new();
         for id in ["player_a", "player_b"] {
@@ -1865,9 +1865,10 @@ mod tests {
         // and behavior, but its runtime has not replaced the open document yet.
         frame(&context, &mut state, &candidate, false);
         let selected_candidate = panel_state(&state);
-        assert!(selected_candidate.0.contains("player: Some(\"player_b\")"));
-        assert!(selected_candidate.2.contains("selected: Some(0)"));
-        assert!(selected_candidate.2.contains("draft: Some("));
+        assert_eq!(selected_candidate.0.0.as_deref(), Some("player_b"));
+        assert_eq!(selected_candidate.2.0, Some(0));
+        assert!(selected_candidate.2.1.is_some());
+        assert!(selected_candidate.2.2.is_some());
 
         for _ in 0..3 {
             frame(&context, &mut state, &original, true);

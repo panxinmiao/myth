@@ -22,6 +22,18 @@ pub struct LogicUiState {
 }
 
 impl LogicUiState {
+    #[cfg(test)]
+    pub(crate) fn test_selection_and_draft(
+        &self,
+    ) -> (Option<usize>, Option<BehaviorDocument>, Option<String>, bool) {
+        (
+            self.selected,
+            self.draft.as_ref().map(|draft| draft.source.clone()),
+            self.draft.as_ref().map(|draft| draft.json.clone()),
+            self.has_pending_changes(),
+        )
+    }
+
     #[must_use]
     pub fn has_pending_changes(&self) -> bool {
         self.draft.as_ref().is_some_and(LogicDraft::changed)

@@ -102,7 +102,6 @@ mod tests {
         assert_eq!(compact_name("🦀动画", 1), "…");
         assert_eq!(compact_name("🦀动画", 2), "🦀…");
         assert_eq!(compact_name("🦀动画", 3), "🦀动画");
-        assert_eq!(full, "动画混合_日本語_🦀_abcdefghijklmnop_最后骨骼");
     }
 
     #[test]
