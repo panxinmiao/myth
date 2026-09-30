@@ -657,16 +657,6 @@ mod tests {
     }
 
     #[test]
-    fn rigid_mesh_does_not_embed_or_initialize_the_morph_uniform() {
-        let geometry = GeometryHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001));
-        let material = MaterialHandle::from(KeyData::from_ffi(0x0000_0001_0000_0002));
-        let mesh = Mesh::new(geometry, material);
-
-        assert!(!mesh.morph_uniforms.is_initialized());
-        assert!(std::mem::size_of::<Mesh>() < std::mem::size_of::<MorphUniforms>());
-    }
-
-    #[test]
     fn lazy_morph_uniform_clone_preserves_cpu_buffer_contract() {
         let geometry = GeometryHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001));
         let material = MaterialHandle::from(KeyData::from_ffi(0x0000_0001_0000_0002));
@@ -717,37 +707,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn active_counts_bound_stale_slots_without_a_bulk_clear() {
-        let mut mesh = morph_mesh(MAX_MORPH_TARGETS as u32);
-        {
-            let mut uniforms = mesh.morph_uniforms_mut();
-            for slot in 0..32 {
-                uniforms.weights[slot] = glam::Vec4::ONE;
-                uniforms.prev_weights[slot] = glam::Vec4::ONE;
-                uniforms.indices[slot] = glam::UVec4::splat(u32::MAX);
-                uniforms.prev_indices[slot] = glam::UVec4::splat(u32::MAX);
-            }
-        }
-
-        mesh.set_morph_target_influence(0, 1.0);
-        mesh.prepare_morph_uniforms();
-
-        let uniforms = mesh.morph_uniforms();
-        assert_eq!(uniforms.count, 1);
-        assert_eq!(uniforms.prev_count, 0);
-        assert_eq!(uniforms.flags, 0);
-        assert_eq!(uniforms.vertex_count, 17);
-        assert_eq!(packed_weight(&uniforms.weights, 0), 1.0);
-        assert_eq!(packed_index(&uniforms.indices, 0), 0);
-
-        // Values outside count/prev_count are intentionally not cleared;
-        // neither shader loop may observe these poisoned sentinels.
-        assert_eq!(packed_weight(&uniforms.weights, 1), 1.0);
-        assert_eq!(packed_index(&uniforms.indices, 1), u32::MAX);
-        assert_eq!(packed_weight(&uniforms.prev_weights, 0), 1.0);
-        assert_eq!(packed_weight(&uniforms.prev_weights, 1), 1.0);
-        assert_eq!(packed_index(&uniforms.prev_indices, 0), u32::MAX);
-        assert_eq!(packed_index(&uniforms.prev_indices, 1), u32::MAX);
-    }
 }

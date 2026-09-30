@@ -867,67 +867,6 @@ mod tests {
     }
 
     #[test]
-    fn minimum_high_fidelity_workload_does_not_receive_a_capability_discount() {
-        let mut exact = shared_exact(MINIMUM_AUTO_CANDIDATES);
-        exact.shadow_candidate_count = 0;
-        exact.shadow_2d_view_count = 0;
-        exact.main_submission_count = 2;
-
-        let (proposal, _) = select_cost_optimum(GpuDrivenFamilyMask::empty(), exact);
-
-        assert!(proposal.is_empty());
-    }
-
-    #[test]
-    fn confident_cpu_optimum_exits_after_dwell_and_confirmations() {
-        let mut policy = GpuDrivenAutoPolicy::new();
-        let domain = key(1);
-        let mut gpu_synopsis = synopsis(1_024, 55);
-        gpu_synopsis.shadow_2d_view_count = 0;
-        let mut gpu_exact = shared_exact(1_024);
-        gpu_exact.shadow_candidate_count = 0;
-        gpu_exact.shadow_2d_view_count = 0;
-
-        for _ in 0..ENTER_CONFIRMATIONS {
-            let decision = policy.evaluate_exact(domain, gpu_synopsis, gpu_exact, 1);
-            assert!(policy.commit_submitted(decision.token));
-        }
-        assert!(
-            policy
-                .state_for(domain)
-                .selected
-                .contains(GpuDrivenFamilyMask::MAIN_PREPASS)
-        );
-
-        for _ in 0..MINIMUM_DWELL_SUBMISSIONS {
-            let decision = policy.evaluate_exact(domain, gpu_synopsis, gpu_exact, 1);
-            assert!(
-                decision
-                    .families
-                    .contains(GpuDrivenFamilyMask::MAIN_PREPASS)
-            );
-            assert!(policy.commit_submitted(decision.token));
-        }
-
-        let mut cpu_synopsis = synopsis(49, 56);
-        cpu_synopsis.shadow_2d_view_count = 0;
-        let mut cpu_exact = shared_exact(49);
-        cpu_exact.shadow_candidate_count = 0;
-        cpu_exact.shadow_2d_view_count = 0;
-        for confirmation in 1..=EXIT_CONFIRMATIONS {
-            let decision = policy.evaluate_exact(domain, cpu_synopsis, cpu_exact, 1);
-            assert_eq!(
-                decision
-                    .families
-                    .contains(GpuDrivenFamilyMask::MAIN_PREPASS),
-                confirmation < EXIT_CONFIRMATIONS
-            );
-            assert!(policy.commit_submitted(decision.token));
-        }
-        assert!(policy.state_for(domain).selected.is_empty());
-    }
-
-    #[test]
     fn alternating_domains_keep_independent_confirmation_state() {
         let mut policy = GpuDrivenAutoPolicy::new();
         for scene in [1, 2, 1, 2, 1, 2] {

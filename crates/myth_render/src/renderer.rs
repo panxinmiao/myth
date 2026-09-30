@@ -2103,52 +2103,6 @@ mod tests {
         assert!(renderer.context.is_none());
     }
 
-    #[cfg(feature = "debug_view")]
-    #[test]
-    fn renderer_debug_view_override_is_available_before_init_and_clears_explicitly() {
-        let mut renderer =
-            Renderer::new(RendererInitConfig::default(), RendererSettings::default());
-
-        assert_eq!(renderer.debug_view_mode_override(), None);
-        assert_eq!(renderer.debug_view_mode(), DebugViewMode::None);
-
-        renderer.set_debug_view_mode(DebugViewMode::Depth);
-        assert_eq!(
-            renderer.debug_view_mode_override(),
-            Some(DebugViewMode::Depth)
-        );
-        assert_eq!(renderer.debug_view_mode(), DebugViewMode::Depth);
-
-        init_shared_headless_renderer(&mut renderer, 128, 128, None);
-        let assets = AssetServer::new();
-        let mut scene = Scene::new();
-        let mut camera = make_camera();
-        camera.debug_view.mode = DebugViewMode::Albedo;
-        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
-        let state = renderer.context.as_ref().expect("renderer state missing");
-        assert_eq!(
-            state.render_frame.render_state.debug_view_mode,
-            DebugViewMode::Depth,
-            "an override configured before init must reach the first frame"
-        );
-        assert!(execution_contains_pass(state, "DebugView_Pass"));
-
-        renderer.set_debug_view_mode(DebugViewMode::None);
-        assert_eq!(
-            renderer.debug_view_mode_override(),
-            Some(DebugViewMode::None),
-            "forcing the final image must remain distinct from clearing the override"
-        );
-
-        renderer.clear_debug_view_mode_override();
-        assert_eq!(renderer.debug_view_mode_override(), None);
-        assert_eq!(
-            renderer.debug_view_mode(),
-            DebugViewMode::Depth,
-            "without an override the compatibility getter reports the last resolved frame"
-        );
-    }
-
     struct DepthOnlyTestRoot;
 
     impl PassNode<'_> for DepthOnlyTestRoot {

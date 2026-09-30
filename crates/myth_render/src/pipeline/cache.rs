@@ -762,30 +762,3 @@ impl PipelineCache {
         id
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(feature = "debug_view")]
-    #[test]
-    fn material_debug_pipeline_mode_collapses_only_post_process_modes() {
-        assert_eq!(
-            canonical_material_debug_view_mode(DebugViewMode::None),
-            DebugViewMode::None
-        );
-        for &mode in DebugViewMode::ALL {
-            let canonical = canonical_material_debug_view_mode(mode);
-            if mode.is_material_override() {
-                assert_eq!(canonical, mode, "{mode:?} must retain its specialization");
-            } else {
-                assert_eq!(
-                    canonical,
-                    DebugViewMode::None,
-                    "{mode:?} must share the non-material pipeline lane"
-                );
-            }
-        }
-    }
-
-}

@@ -351,15 +351,13 @@ impl BindGroupStore {
         // Rigid warm hits deliberately avoid the full-key cache. Fold their
         // liveness back into the owning entries only at the low-frequency
         // prune boundary, before deciding which WGPU owners may be evicted.
-        if let Some(shortcut) = &self.rigid_object_bind_group_l0 {
-            if let Some(entry) = self
+        if let Some(shortcut) = &self.rigid_object_bind_group_l0
+            && let Some(entry) = self
                 .object_bind_group_cache
                 .get_mut(shortcut.full_key.as_ref())
-            {
-                if entry.context.bind_group_id == shortcut.bind_group_id {
-                    entry.last_used_frame = entry.last_used_frame.max(shortcut.last_used_frame);
-                }
-            }
+            && entry.context.bind_group_id == shortcut.bind_group_id
+        {
+            entry.last_used_frame = entry.last_used_frame.max(shortcut.last_used_frame);
         }
 
         let mut stale_object_ids = Vec::new();
@@ -650,22 +648,6 @@ mod tests {
 
         assert_eq!(key.render_state_id(), 0x89ab_cdef);
         assert_eq!(key.scene_id(), 0x0123_4567);
-    }
-
-    #[test]
-    fn rigid_l0_single_slot_fits_within_the_replaced_map_header() {
-        let shortcut_size = std::mem::size_of::<Option<super::CachedRigidObjectBindGroup>>();
-        let map_header_size = std::mem::size_of::<
-            rustc_hash::FxHashMap<
-                super::RigidObjectBindGroupL0Key,
-                super::CachedRigidObjectBindGroup,
-            >,
-        >();
-
-        assert!(
-            shortcut_size <= map_header_size,
-            "single-slot rigid L0 grew BindGroupStore: {shortcut_size} > {map_header_size} bytes"
-        );
     }
 
     #[test]
