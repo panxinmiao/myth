@@ -2194,6 +2194,7 @@ dependencies = [
  "serde",
  "slotmap",
  "smallvec",
+ "web-sys",
  "wgpu",
  "xxhash-rust",
 ]

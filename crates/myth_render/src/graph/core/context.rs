@@ -2534,7 +2534,7 @@ mod tests {
     };
     use crate::core::binding::BindGroupKey;
     use crate::core::gpu::{AssetTextureMaterialization, AssetTextureSnapshot, Tracked};
-    use crate::graph::core::queue_write::RdgQueueWriteBatch;
+    use crate::graph::core::queue_write::{RdgQueueWriteBackend, RdgQueueWriteBatch};
     use crate::graph::core::{
         BufferDesc, ExecuteContext, FrameArena, GraphStorage, HistoryRegistry, PassNode,
         PersistentBufferRegistry, RenderGraph, SubViewKey, TextureDesc, TransientPool,
@@ -2679,18 +2679,6 @@ mod tests {
         );
     }
 
-    fn with_aborted_queue_writes<F>(device: &wgpu::Device, record: F)
-    where
-        F: for<'batch> FnOnce(&RdgQueueWrites<'batch>),
-    {
-        let mut storage = GraphStorage::new();
-        let arena = FrameArena::new();
-        let graph = RenderGraph::new(&mut storage, &arena);
-        begin_queue_write_batch(&mut graph.storage.queue_write_batch, device);
-        record(&RdgQueueWrites::new(&graph.storage.queue_write_batch));
-        drop(graph);
-    }
-
     fn begin_queue_write_batch(batch: &mut RdgQueueWriteBatch, device: &wgpu::Device) {
         let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("RDG queue-write test unified encoder"),
@@ -2816,24 +2804,30 @@ mod tests {
             None,
         ))
         .expect("shared headless GPU context required");
-        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("RDG aborted write_buffer target"),
-            size: 16,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        context.queue.write_buffer(&target, 0, &SENTINEL);
-        flush_queue(&context.device, &context.queue);
+        for backend in [
+            RdgQueueWriteBackend::UnifiedStagingBelt,
+            RdgQueueWriteBackend::DeferredQueueWrites,
+        ] {
+            let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RDG aborted write_buffer target"),
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            context.queue.write_buffer(&target, 0, &SENTINEL);
+            flush_queue(&context.device, &context.queue);
 
-        with_aborted_queue_writes(&context.device, |writes| {
-            writes.write_unmanaged_buffer(&target, 0, &ABORTED);
-        });
+            let mut batch = RdgQueueWriteBatch::with_backend(backend);
+            begin_queue_write_batch(&mut batch, &context.device);
+            RdgQueueWrites::new(&batch).write_unmanaged_buffer(&target, 0, &ABORTED);
+            batch.release_attempt();
 
-        assert_eq!(
-            submit_and_read_buffer(&context.device, &context.queue, &target, 16),
-            SENTINEL,
-            "aborted buffer write leaked into the next submission"
-        );
+            assert_eq!(
+                submit_and_read_buffer(&context.device, &context.queue, &target, 16),
+                SENTINEL,
+                "aborted {backend:?} buffer write leaked into the next submission"
+            );
+        }
     }
 
     #[test]
@@ -2848,33 +2842,42 @@ mod tests {
             None,
         ))
         .expect("shared headless GPU context required");
-        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("RDG aborted with_buffer_write target"),
-            size: 16,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        context.queue.write_buffer(&target, 0, &SENTINEL);
-        flush_queue(&context.device, &context.queue);
+        for backend in [
+            RdgQueueWriteBackend::UnifiedStagingBelt,
+            RdgQueueWriteBackend::DeferredQueueWrites,
+        ] {
+            let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RDG aborted with_buffer_write target"),
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            context.queue.write_buffer(&target, 0, &SENTINEL);
+            flush_queue(&context.device, &context.queue);
 
-        with_aborted_queue_writes(&context.device, |writes| {
-            let result = writes.with_unmanaged_buffer_write(
-                &target,
-                0,
-                wgpu::BufferSize::new(16).expect("non-zero test write"),
-                |mut upload| {
-                    upload.copy_from_slice(&ABORTED);
-                    37_u32
-                },
+            let mut batch = RdgQueueWriteBatch::with_backend(backend);
+            begin_queue_write_batch(&mut batch, &context.device);
+            {
+                let writes = RdgQueueWrites::new(&batch);
+                let result = writes.with_unmanaged_buffer_write(
+                    &target,
+                    0,
+                    wgpu::BufferSize::new(16).expect("non-zero test write"),
+                    |mut upload| {
+                        upload.copy_from_slice(&ABORTED);
+                        37_u32
+                    },
+                );
+                assert_eq!(result, Some(37));
+            }
+            batch.release_attempt();
+
+            assert_eq!(
+                submit_and_read_buffer(&context.device, &context.queue, &target, 16),
+                SENTINEL,
+                "aborted write_buffer_with staging leaked into the next submission"
             );
-            assert_eq!(result, Some(37));
-        });
-
-        assert_eq!(
-            submit_and_read_buffer(&context.device, &context.queue, &target, 16),
-            SENTINEL,
-            "aborted write_buffer_with staging leaked into the next submission"
-        );
+        }
     }
 
     #[test]
@@ -2896,53 +2899,62 @@ mod tests {
             None,
         ))
         .expect("shared headless GPU context required");
-        let texture = context.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("RDG aborted write_texture target"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Uint,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let layout = wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
-            rows_per_image: Some(1),
-        };
-        context.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &sentinel,
-            layout,
-            extent,
-        );
-        flush_queue(&context.device, &context.queue);
-
-        with_aborted_queue_writes(&context.device, |writes| {
-            writes.write_texture(
+        for backend in [
+            RdgQueueWriteBackend::UnifiedStagingBelt,
+            RdgQueueWriteBackend::DeferredQueueWrites,
+        ] {
+            let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("RDG aborted write_texture target"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Uint,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let layout = wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                rows_per_image: Some(1),
+            };
+            context.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &aborted,
+                &sentinel,
                 layout,
                 extent,
             );
-        });
+            flush_queue(&context.device, &context.queue);
 
-        assert_eq!(
-            submit_and_read_rgba8_texture(&context.device, &context.queue, &texture, extent),
-            sentinel,
-            "aborted texture write leaked into the next submission"
-        );
+            let mut batch = RdgQueueWriteBatch::with_backend(backend);
+            begin_queue_write_batch(&mut batch, &context.device);
+            {
+                let writes = RdgQueueWrites::new(&batch);
+                writes.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &aborted,
+                    layout,
+                    extent,
+                );
+            }
+            batch.release_attempt();
+
+            assert_eq!(
+                submit_and_read_rgba8_texture(&context.device, &context.queue, &texture, extent),
+                sentinel,
+                "aborted texture write leaked into the next submission"
+            );
+        }
     }
 
     #[test]
@@ -2957,40 +2969,46 @@ mod tests {
             None,
         ))
         .expect("shared headless GPU context required");
-        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("RDG submitted queue-write target"),
-            size: 16,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        context.queue.write_buffer(&target, 0, &SENTINEL);
-        flush_queue(&context.device, &context.queue);
+        for backend in [
+            RdgQueueWriteBackend::UnifiedStagingBelt,
+            RdgQueueWriteBackend::DeferredQueueWrites,
+        ] {
+            let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RDG submitted queue-write target"),
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            context.queue.write_buffer(&target, 0, &SENTINEL);
+            flush_queue(&context.device, &context.queue);
 
-        let readback = context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("RDG submitted queue-write readback"),
-            size: 16,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut storage = GraphStorage::new();
-        let arena = FrameArena::new();
-        let mut graph = RenderGraph::new(&mut storage, &arena);
-        graph.compile_topology();
-        begin_queue_write_batch(&mut graph.storage.queue_write_batch, &context.device);
-        RdgQueueWrites::new(&graph.storage.queue_write_batch)
-            .write_unmanaged_buffer(&target, 0, &SUBMITTED);
+            let readback = context.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RDG submitted queue-write readback"),
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut storage = GraphStorage::new();
+            storage.queue_write_batch = RdgQueueWriteBatch::with_backend(backend);
+            let arena = FrameArena::new();
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            graph.compile_topology();
+            begin_queue_write_batch(&mut graph.storage.queue_write_batch, &context.device);
+            RdgQueueWrites::new(&graph.storage.queue_write_batch)
+                .write_unmanaged_buffer(&target, 0, &SUBMITTED);
 
-        let mut encoder = graph.storage.queue_write_batch.take_unified_encoder();
-        encoder.copy_buffer_to_buffer(&target, 0, &readback, 0, 16);
-        graph
-            .submit_command_buffer(&context.queue, encoder.finish())
-            .expect("empty graph submission should accept its queue writes");
+            let mut encoder = graph.storage.queue_write_batch.take_unified_encoder();
+            encoder.copy_buffer_to_buffer(&target, 0, &readback, 0, 16);
+            graph
+                .submit_command_buffer(&context.queue, encoder.finish())
+                .expect("empty graph submission should accept its queue writes");
 
-        assert_eq!(
-            map_read_buffer(&context.device, &readback),
-            SUBMITTED,
-            "graph commands observed the destination before transactional uploads"
-        );
+            assert_eq!(
+                map_read_buffer(&context.device, &readback),
+                SUBMITTED,
+                "{backend:?} graph commands observed the destination before transactional uploads"
+            );
+        }
     }
 
     #[test]
@@ -3005,35 +3023,42 @@ mod tests {
             None,
         ))
         .expect("shared headless GPU context required");
-        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("RDG nested queue-write target"),
-            size: 16,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let mut batch = RdgQueueWriteBatch::new();
-        begin_queue_write_batch(&mut batch, &context.device);
-        let writes = RdgQueueWrites::new(&batch);
-        let result = writes.with_unmanaged_buffer_write(
-            &target,
-            0,
-            wgpu::BufferSize::new(16).expect("non-zero test write"),
-            |mut outer| {
-                outer.copy_from_slice(&OUTER);
-                writes.write_unmanaged_buffer(&target, 4, &NESTED);
-                91_u32
-            },
-        );
-        assert_eq!(result, Some(91));
-        let encoder = batch.take_unified_encoder();
-        context.queue.submit([encoder.finish()]);
-        batch.mark_submitted();
+        for backend in [
+            RdgQueueWriteBackend::UnifiedStagingBelt,
+            RdgQueueWriteBackend::DeferredQueueWrites,
+        ] {
+            let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RDG nested queue-write target"),
+                size: 16,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let mut batch = RdgQueueWriteBatch::with_backend(backend);
+            begin_queue_write_batch(&mut batch, &context.device);
+            let writes = RdgQueueWrites::new(&batch);
+            let result = writes.with_unmanaged_buffer_write(
+                &target,
+                0,
+                wgpu::BufferSize::new(16).expect("non-zero test write"),
+                |mut outer| {
+                    outer.copy_from_slice(&OUTER);
+                    writes.write_unmanaged_buffer(&target, 4, &NESTED);
+                    91_u32
+                },
+            );
+            assert_eq!(result, Some(91));
+            let encoder = batch.take_unified_encoder();
+            batch.prepare_submission();
+            batch.flush_pending_queue_writes(&context.queue);
+            context.queue.submit([encoder.finish()]);
+            batch.mark_submitted();
 
-        assert_eq!(
-            submit_and_read_buffer(&context.device, &context.queue, &target, 16),
-            OUTER,
-            "outer write_buffer_with must be ordered after writes nested in its callback"
-        );
+            assert_eq!(
+                submit_and_read_buffer(&context.device, &context.queue, &target, 16),
+                OUTER,
+                "{backend:?} outer write_buffer_with must be ordered after writes nested in its callback"
+            );
+        }
     }
 
     #[test]
@@ -3094,48 +3119,55 @@ mod tests {
             None,
         ))
         .expect("shared headless GPU context required");
-        let target = context.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("RDG recovered buffer-fill target"),
-            size: 32,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        context.queue.write_buffer(&target, 0, &SENTINEL);
-        flush_queue(&context.device, &context.queue);
+        for backend in [
+            RdgQueueWriteBackend::UnifiedStagingBelt,
+            RdgQueueWriteBackend::DeferredQueueWrites,
+        ] {
+            let target = context.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RDG recovered buffer-fill target"),
+                size: 32,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            context.queue.write_buffer(&target, 0, &SENTINEL);
+            flush_queue(&context.device, &context.queue);
 
-        let mut batch = RdgQueueWriteBatch::new();
-        begin_queue_write_batch(&mut batch, &context.device);
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let writes = RdgQueueWrites::new(&batch);
-            let _: Option<()> = writes.with_unmanaged_buffer_write(
-                &target,
-                0,
-                wgpu::BufferSize::new(16).expect("non-zero test write"),
-                |mut upload| {
-                    upload.copy_from_slice(&PANICKED);
-                    panic!("intentional recoverable queue-write fill panic");
-                },
+            let mut batch = RdgQueueWriteBatch::with_backend(backend);
+            begin_queue_write_batch(&mut batch, &context.device);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let writes = RdgQueueWrites::new(&batch);
+                let _: Option<()> = writes.with_unmanaged_buffer_write(
+                    &target,
+                    0,
+                    wgpu::BufferSize::new(16).expect("non-zero test write"),
+                    |mut upload| {
+                        upload.copy_from_slice(&PANICKED);
+                        panic!("intentional recoverable queue-write fill panic");
+                    },
+                );
+            }));
+            assert!(panic.is_err());
+
+            RdgQueueWrites::new(&batch).write_unmanaged_buffer(&target, 16, &SUBMITTED);
+            let encoder = batch.take_unified_encoder();
+            batch.prepare_submission();
+            batch.flush_pending_queue_writes(&context.queue);
+            context.queue.submit([encoder.finish()]);
+            batch.mark_submitted();
+            batch.release_attempt();
+
+            let readback = submit_and_read_buffer(&context.device, &context.queue, &target, 32);
+            assert_eq!(
+                &readback[..16],
+                &SENTINEL[..16],
+                "a panicking fill was incorrectly recorded before unwinding"
             );
-        }));
-        assert!(panic.is_err());
-
-        RdgQueueWrites::new(&batch).write_unmanaged_buffer(&target, 16, &SUBMITTED);
-        let encoder = batch.take_unified_encoder();
-        context.queue.submit([encoder.finish()]);
-        batch.mark_submitted();
-        batch.release_attempt();
-
-        let readback = submit_and_read_buffer(&context.device, &context.queue, &target, 32);
-        assert_eq!(
-            &readback[..16],
-            &SENTINEL[..16],
-            "a panicking fill was incorrectly recorded before unwinding"
-        );
-        assert_eq!(
-            &readback[16..],
-            &SUBMITTED,
-            "a caught fill panic poisoned later writes in the same attempt"
-        );
+            assert_eq!(
+                &readback[16..],
+                &SUBMITTED,
+                "a caught fill panic poisoned later writes in the same attempt"
+            );
+        }
     }
 
     #[test]
@@ -3157,11 +3189,13 @@ mod tests {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let mut batch = RdgQueueWriteBatch::new();
+        let mut batch = RdgQueueWriteBatch::with_backend(RdgQueueWriteBackend::UnifiedStagingBelt);
 
         begin_queue_write_batch(&mut batch, &context.device);
         RdgQueueWrites::new(&batch).write_unmanaged_buffer(&target, 0, &FIRST);
         let first_encoder = batch.take_unified_encoder();
+        batch.prepare_submission();
+        batch.flush_pending_queue_writes(&context.queue);
         context.queue.submit([first_encoder.finish()]);
         batch.mark_submitted();
         batch.release_attempt();
@@ -3179,6 +3213,8 @@ mod tests {
         begin_queue_write_batch(&mut batch, &context.device);
         RdgQueueWrites::new(&batch).write_unmanaged_buffer(&target, 0, &FINAL);
         let final_encoder = batch.take_unified_encoder();
+        batch.prepare_submission();
+        batch.flush_pending_queue_writes(&context.queue);
         context.queue.submit([final_encoder.finish()]);
         batch.mark_submitted();
         batch.release_attempt();
@@ -3191,7 +3227,7 @@ mod tests {
     }
 
     #[test]
-    fn submitted_texture_write_repacks_unaligned_rows() {
+    fn submitted_texture_write_accepts_unaligned_rows_on_all_backends() {
         const WIDTH: u32 = 3;
         const HEIGHT: u32 = 2;
         const LAYERS: u32 = 2;
@@ -3232,43 +3268,57 @@ mod tests {
             None,
         ))
         .expect("shared headless GPU context required");
-        let texture = context.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("RDG unaligned-row texture-write target"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Uint,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let mut batch = RdgQueueWriteBatch::new();
-        begin_queue_write_batch(&mut batch, &context.device);
-        RdgQueueWrites::new(&batch).write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &data,
-            wgpu::TexelCopyBufferLayout {
-                offset: SOURCE_OFFSET as u64,
-                bytes_per_row: Some(SOURCE_ROW_BYTES as u32),
-                rows_per_image: Some(SOURCE_ROWS_PER_IMAGE as u32),
-            },
-            extent,
-        );
-        let encoder = batch.take_unified_encoder();
-        context.queue.submit([encoder.finish()]);
-        batch.mark_submitted();
+        for backend in [
+            RdgQueueWriteBackend::UnifiedStagingBelt,
+            RdgQueueWriteBackend::DeferredQueueWrites,
+        ] {
+            let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("RDG unaligned-row texture-write target"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Uint,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let mut storage = GraphStorage::new();
+            storage.queue_write_batch = RdgQueueWriteBatch::with_backend(backend);
+            let arena = FrameArena::new();
+            let mut graph = RenderGraph::new(&mut storage, &arena);
+            graph.compile_topology();
+            begin_queue_write_batch(&mut graph.storage.queue_write_batch, &context.device);
+            RdgQueueWrites::new(&graph.storage.queue_write_batch).write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: SOURCE_OFFSET as u64,
+                    bytes_per_row: Some(SOURCE_ROW_BYTES as u32),
+                    rows_per_image: Some(SOURCE_ROWS_PER_IMAGE as u32),
+                },
+                extent,
+            );
+            let encoder = graph.storage.queue_write_batch.take_unified_encoder();
+            graph
+                .submit_command_buffer(&context.queue, encoder.finish())
+                .expect("empty graph submission should accept its texture write");
 
-        let readback =
-            submit_and_read_rgba8_texture(&context.device, &context.queue, &texture, extent);
-        let readback_row_bytes = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-        for (row_index, expected) in expected_rows.iter().enumerate() {
-            let offset = row_index * readback_row_bytes;
-            assert_eq!(&readback[offset..offset + DENSE_ROW_BYTES], expected);
+            let readback =
+                submit_and_read_rgba8_texture(&context.device, &context.queue, &texture, extent);
+            let readback_row_bytes = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+            for (row_index, expected) in expected_rows.iter().enumerate() {
+                let offset = row_index * readback_row_bytes;
+                assert_eq!(
+                    &readback[offset..offset + DENSE_ROW_BYTES],
+                    expected,
+                    "{backend:?} changed texture row {row_index}"
+                );
+            }
         }
     }
 

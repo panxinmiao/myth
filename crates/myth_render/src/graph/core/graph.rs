@@ -3631,6 +3631,11 @@ impl<'a> RenderGraph<'a> {
             graph_attempt: self.storage.resource_attempt(),
             persistent_buffer_attempt: self.storage.persistent_buffer_attempt_identity(),
         };
+        // WebKit's temporary compatibility backend crosses its Queue-write
+        // boundary here, after every preflight and immediately before submit.
+        self.storage
+            .queue_write_batch
+            .flush_pending_queue_writes(queue);
         queue.submit(std::iter::once(command_buffer));
         self.storage.submission_phase = GraphSubmissionPhase::Submitted;
         // Queue acceptance transfers staging ownership to wgpu. Release our

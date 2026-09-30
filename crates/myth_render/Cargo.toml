@@ -45,6 +45,7 @@ rust-embed = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rust-embed = { workspace = true, features = ["debug-embed"] }
 wgpu = { workspace = true, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
+web-sys = { workspace = true, features = ["Location", "Navigator", "UrlSearchParams", "Window"] }
 
 [dev-dependencies]
 pollster = { workspace = true }

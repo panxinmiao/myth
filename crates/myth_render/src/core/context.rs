@@ -9,12 +9,27 @@
 //!   `wgpu::Texture` as the render target, suitable for server-side rendering,
 //!   GPU readback, or CI/CD pipelines.
 
+#[cfg(target_arch = "wasm32")]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::settings::{RenderPath, RendererInitConfig, RendererSettings};
 use myth_core::{Error, PlatformError, Result};
+
+#[cfg(target_arch = "wasm32")]
+fn install_web_device_diagnostics(device: &wgpu::Device) {
+    device.on_uncaptured_error(Arc::new(|error| {
+        log::error!("uncaptured WebGPU device error: {error}");
+    }));
+    device.set_device_lost_callback(|reason, message| {
+        log::error!("WebGPU device lost ({reason:?}): {message}");
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const fn install_web_device_diagnostics(_device: &wgpu::Device) {}
 
 /// GPU-driven primitive capability tier of the active logical device.
 ///
@@ -332,6 +347,8 @@ impl WgpuContext {
                 Error::Render(myth_core::RenderError::RequestDeviceFailed(e.to_string()))
             })?;
 
+        install_web_device_diagnostics(&device);
+
         let gpu_driven_capabilities = GpuDrivenCapabilities::capture(&adapter, &device);
 
         let view_format = surface_format.add_srgb_suffix();
@@ -433,6 +450,8 @@ impl WgpuContext {
             .map_err(|e| {
                 Error::Render(myth_core::RenderError::RequestDeviceFailed(e.to_string()))
             })?;
+
+        install_web_device_diagnostics(&device);
 
         let gpu_driven_capabilities = GpuDrivenCapabilities::capture(&adapter, &device);
 
