@@ -181,10 +181,12 @@ impl CharacterCollisionTransform {
     /// Validates a local-to-world transform independently of any query object.
     pub fn new(local_to_world: Affine3A) -> Result<Self, CharacterCollisionTransformError> {
         let origin = local_to_world.transform_point3(Vec3::ZERO);
+        // Direction vectors must not inherit translation rounding: subtracting
+        // two large transformed points can erase a valid rotation or scale.
         let basis = [
-            local_to_world.transform_point3(Vec3::X) - origin,
-            local_to_world.transform_point3(Vec3::Y) - origin,
-            local_to_world.transform_point3(Vec3::Z) - origin,
+            local_to_world.transform_vector3(Vec3::X),
+            local_to_world.transform_vector3(Vec3::Y),
+            local_to_world.transform_vector3(Vec3::Z),
         ];
         if !origin.is_finite() || basis.iter().any(|axis| !axis.is_finite()) {
             return Err(CharacterCollisionTransformError::NonFinite);
@@ -245,7 +247,7 @@ impl CharacterCollisionTransform {
 
     /// Binds an immutable local query to this validated mapping.
     #[must_use]
-    pub const fn bind<'a, Q: ?Sized>(self, query: &'a Q) -> TransformedCollision<'a, Q> {
+    pub const fn bind<Q: ?Sized>(self, query: &Q) -> TransformedCollision<'_, Q> {
         TransformedCollision {
             query,
             local_to_world: self.local_to_world,
@@ -610,6 +612,35 @@ mod tests {
             )
             .unwrap()
         );
+
+        // These offsets remain exactly representable at this translation.
+        // Moving the source must not change the capsule sent to its query.
+        let distant_query = RecordingQuery::default();
+        let translation = Vec3::splat(16_777_216.0);
+        let distant =
+            TransformedCollision::new(&distant_query, Affine3A::from_translation(translation))
+                .expect("a finite uniform translation preserves collision geometry");
+        let distant_capsule = VerticalCapsule {
+            radius: 0.5,
+            half_height: 1.0,
+        };
+        assert_eq!(
+            distant
+                .vertical_capsule_cast(
+                    translation + Vec3::new(8.0, 4.0, -8.0),
+                    distant_capsule,
+                    Vec3::new(2.0, -2.0, 4.0),
+                )
+                .unwrap(),
+            None
+        );
+        let (distant_center, recorded_capsule, distant_displacement) = distant_query
+            .cast
+            .borrow()
+            .expect("recorded distant translated cast");
+        assert_eq!(distant_center, Vec3::new(8.0, 4.0, -8.0));
+        assert_eq!(recorded_capsule, distant_capsule);
+        assert_eq!(distant_displacement, Vec3::new(2.0, -2.0, 4.0));
     }
 
     #[test]
