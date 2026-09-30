@@ -21,6 +21,8 @@
 //! - Inject UI Pass via `compose_frame()` hook into RDG
 //! - Engine core does not depend on egui at all
 
+mod material_settings;
+
 use std::any::Any;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
@@ -2720,95 +2722,7 @@ impl GltfViewer {
 
                     ui.separator();
                     ui.end_row();
-                    {
-                        // settings
-                        let mut settings = m.settings_mut();
-                        ui.label("Side");
-                        egui::ComboBox::from_id_salt("side_combo")
-                            .selected_text(format!("{:?}", settings.side))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut settings.side, Side::Front, "Front");
-                                ui.selectable_value(&mut settings.side, Side::Back, "Back");
-                                ui.selectable_value(&mut settings.side, Side::Double, "Double");
-                            });
-                        ui.end_row();
-
-                        // 透明度模式
-                        ui.label("Alpha Mode:");
-                        egui::ComboBox::from_id_salt("alpha_mode_combo")
-                            .selected_text(match settings.alpha_mode {
-                                AlphaMode::Opaque => "Opaque",
-                                AlphaMode::Mask => "Mask",
-                                AlphaMode::Blend => "Blend",
-                                AlphaMode::BlendMask => "Blend Mask",
-                            })
-                            .show_ui(ui, |ui| {
-                                // 切换模式时，如果是 Mask 需要保留默认阈值
-                                if ui
-                                    .selectable_label(
-                                        matches!(settings.alpha_mode, AlphaMode::Opaque),
-                                        "Opaque",
-                                    )
-                                    .clicked()
-                                {
-                                    settings.alpha_mode = AlphaMode::Opaque;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        matches!(settings.alpha_mode, AlphaMode::Mask),
-                                        "Mask",
-                                    )
-                                    .clicked()
-                                {
-                                    // 如果之前不是 Mask，设为默认 0.5，否则保持
-                                    if !matches!(settings.alpha_mode, AlphaMode::Mask) {
-                                        settings.alpha_mode = AlphaMode::Mask;
-                                    }
-                                }
-                                if ui
-                                    .selectable_label(
-                                        matches!(settings.alpha_mode, AlphaMode::Blend),
-                                        "Blend",
-                                    )
-                                    .clicked()
-                                {
-                                    settings.alpha_mode = AlphaMode::Blend;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        matches!(settings.alpha_mode, AlphaMode::BlendMask),
-                                        "Blend Mask",
-                                    )
-                                    .clicked()
-                                {
-                                    if !matches!(settings.alpha_mode, AlphaMode::BlendMask) {
-                                        settings.alpha_mode = AlphaMode::BlendMask;
-                                    }
-                                }
-                            });
-
-                        // 如果是 Mask 或 BlendMask 模式，额外显示阈值滑块
-                        if let AlphaMode::Mask | AlphaMode::BlendMask = &mut settings.alpha_mode {
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut m.uniforms_mut().alpha_test)
-                                        .speed(0.01)
-                                        .range(0.0..=1.0)
-                                        .prefix("Cutoff: "),
-                                );
-                                ui.checkbox(&mut settings.alpha_to_coverage, "A2C");
-                            });
-                        }
-                        ui.end_row();
-
-                        // --- Depth ---
-                        ui.label("Depth:");
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut settings.depth_test, "Test");
-                            ui.checkbox(&mut settings.depth_write, "Write");
-                        });
-                        ui.end_row();
-                    }
+                    material_settings::show(ui, m);
                     // 纹理绑定
                     ui.separator();
                     ui.end_row();
