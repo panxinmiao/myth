@@ -879,8 +879,22 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
+        self.begin_owned_view(scene.publish_frame(), view, sample, assets, frame_time)
+    }
+
+    /// Transfers a publication into a single view's composition. This lets a
+    /// caller sample the already-published scene before returning its composer,
+    /// without flushing the scene again or borrowing a local publication guard.
+    pub fn begin_owned_view<'a>(
+        &'a mut self,
+        frame: myth_scene::SceneFrame<'a>,
+        view: &'a mut ViewInstance,
+        sample: &myth_scene::CameraSample,
+        assets: &'a AssetServer,
+        frame_time: FrameTime,
+    ) -> Option<FrameComposer<'a>> {
         view.bind_backend(self.backend_id);
-        let input = SceneInput::owned(scene.publish_frame());
+        let input = SceneInput::owned(frame);
         let camera = view.prepare(sample, input.id(), self.size.0, self.size.1)?;
         self.begin_published_frame(input, Some(view), camera, assets, frame_time)
     }

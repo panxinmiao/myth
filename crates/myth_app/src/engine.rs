@@ -565,12 +565,13 @@ impl Engine {
     pub fn compose_frame(&mut self) -> Option<FrameComposer<'_>> {
         let scene_handle = self.scene_manager.active_handle()?;
         let scene = self.scene_manager.get_scene_mut(scene_handle)?;
-        scene.flush_dirty_world_matrices();
+        let frame = scene.publish_frame();
+        let scene = frame.scene();
         let camera_node = scene.active_camera?;
         let world = scene.world_transform(camera_node)?;
         let sample = scene.cameras.get(camera_node)?.sample_for_world(&world)?;
-        self.renderer.begin_view_frame(
-            scene,
+        self.renderer.begin_owned_view(
+            frame,
             &mut self.default_view,
             &sample,
             &self.assets,
