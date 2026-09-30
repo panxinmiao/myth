@@ -592,7 +592,9 @@ impl GaussianStreamingRegionStats {
         self.active
     }
 
-    /// Camera-policy result for this Region, if it is currently demanded.
+    /// Post-visibility desired result for this demanded Region. A visible
+    /// retained active tier is also desired when the camera-selected tier is
+    /// off-screen and therefore intentionally receives no request.
     #[must_use]
     pub const fn desired(self) -> Option<GaussianStreamingRepresentationKey> {
         self.desired

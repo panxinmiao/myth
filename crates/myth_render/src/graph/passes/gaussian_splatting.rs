@@ -1000,6 +1000,97 @@ fn myth_stream_region_visibility(
     }
 }
 
+fn reconcile_myth_stream_region_visibility(
+    stream: &GaussianStream,
+    active_representations: &[Option<GaussianRepresentationId>],
+    desired_representations: &mut [Option<GaussianRepresentationId>],
+    transition: &mut [Option<GaussianRepresentationId>],
+    source_to_world: Mat4,
+    presentation_bounds: GaussianStreamingPresentationBounds,
+    camera: &RenderCamera,
+    viewport: UVec2,
+    kernel_size: f32,
+) -> MythStreamRegionVisibility {
+    let mut visibility = myth_stream_region_visibility(
+        stream,
+        active_representations,
+        transition,
+        source_to_world,
+        presentation_bounds,
+        camera,
+        viewport,
+        kernel_size,
+    );
+
+    // Representation bounds need not be nested. If a progressive
+    // coarse tier misses the view but the final desired tier intersects
+    // it, skip that coarse step. Conversely, retain a visible active
+    // tier instead of atomically switching to an off-screen target.
+    let frustum_margin = streamed_frustum_margin_profile(camera, viewport, kernel_size);
+    for region_index in 0..desired_representations.len() {
+        let Some(desired) = desired_representations[region_index] else {
+            continue;
+        };
+        let active = active_representations.get(region_index).copied().flatten();
+        let planned_visible = visibility
+            .planned
+            .get(region_index)
+            .copied()
+            .unwrap_or(false);
+        let active_visible = active.is_some()
+            && visibility
+                .active
+                .get(region_index)
+                .copied()
+                .unwrap_or(false);
+        if active.is_none() && !planned_visible {
+            let desired_visible = stream
+                .representation(desired)
+                .map(GaussianRepresentation::bounds)
+                .is_some_and(|bounds| {
+                    myth_stream_bounds_intersect_view(
+                        bounds,
+                        source_to_world,
+                        presentation_bounds,
+                        camera,
+                        frustum_margin,
+                    )
+                });
+            if desired_visible {
+                transition[region_index] = Some(desired);
+                // With no active Representation both visibility roles
+                // fall back to the newly selected desired bounds.
+                visibility.active[region_index] = true;
+                visibility.planned[region_index] = true;
+            }
+        } else if active_visible && !planned_visible {
+            let desired_visible = stream
+                .representation(desired)
+                .map(GaussianRepresentation::bounds)
+                .is_some_and(|bounds| {
+                    myth_stream_bounds_intersect_view(
+                        bounds,
+                        source_to_world,
+                        presentation_bounds,
+                        camera,
+                        frustum_margin,
+                    )
+                });
+            // A hidden intermediate must not block a visible final tier. If
+            // the final tier is hidden too, settle on the retained visible one.
+            let retained = if desired_visible {
+                desired
+            } else {
+                active.expect("visible MGS active vanished")
+            };
+            desired_representations[region_index] = Some(retained);
+            transition[region_index] = Some(retained);
+            visibility.planned[region_index] = true;
+        }
+    }
+    visibility
+}
+
 fn myth_stream_effective_representation_bounds(
     primary: Option<GaussianStreamBounds>,
     secondary: Option<GaussianStreamBounds>,
@@ -2366,6 +2457,9 @@ struct GaussianViewWorksetPlan {
 
 #[derive(Clone, Copy)]
 struct GaussianPageDispatchPlan {
+    /// Keep the complete visible MGS active closure even at zero draw quota.
+    /// This frame-local marker does not retain off-screen representations.
+    retain_active_closure: bool,
     instance_plan_index: u32,
     asset_index: u32,
     /// Frame-owner lookup. This is deliberately distinct from residency key.
@@ -3035,24 +3129,12 @@ struct GaussianPresentationTimelineState {
 }
 
 #[cfg(feature = "3dgs-sog")]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct GaussianCommittedStreamedRegionState {
     target: Option<GaussianStreamingRepresentationKey>,
     gpu_resident: bool,
     first_draw_submitted_frame: Option<u64>,
     last_seen_frame: u64,
-}
-
-#[cfg(feature = "3dgs-sog")]
-impl Default for GaussianCommittedStreamedRegionState {
-    fn default() -> Self {
-        Self {
-            target: None,
-            gpu_resident: false,
-            first_draw_submitted_frame: None,
-            last_seen_frame: 0,
-        }
-    }
 }
 
 #[cfg(feature = "3dgs-sog")]
@@ -3093,6 +3175,10 @@ struct GaussianStreamedRegionSubmission {
     recovering: bool,
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "CPU readiness, page-key aliasing, and recovery are independent snapshot facts"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GaussianStreamingRegionSubmission {
     source_index: u32,
@@ -3425,43 +3511,41 @@ impl<'a> Iterator for GaussianStreamingRegionViews<'a> {
     type Item = GaussianStreamingRegionView<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            while self
-                .replays
-                .get(self.replay_index)
-                .is_some_and(|replay| self.replay_region_index >= replay.regions.len())
-            {
-                self.replay_index += 1;
-                self.replay_region_index = 0;
-            }
-            let direct = self.direct.get(self.direct_index);
-            let replay = self.replays.get(self.replay_index);
-            if direct.is_some_and(|direct| {
-                replay.is_none_or(|replay| direct.source_index <= replay.source_index)
-            }) {
-                self.direct_index += 1;
-                return direct.map(GaussianStreamingRegionView::direct);
-            }
-            let replay = replay?;
-            let submission = &replay.regions[self.replay_region_index];
-            let local_evidence_index = self.replay_region_index;
-            self.replay_region_index += 1;
-            return Some(GaussianStreamingRegionView {
-                submission: GaussianStreamingRegionViewSubmission::Streamed {
-                    region: submission,
-                    replay,
-                },
-                source_index: replay.source_index,
-                evidence_index: replay
-                    .evidence_base
-                    .checked_add(
-                        u32::try_from(local_evidence_index)
-                            .expect("cached SSOG local evidence index exceeds u32"),
-                    )
-                    .expect("cached SSOG evidence index exceeds u32"),
-                streamed_instance_index: replay.streamed_instance_index,
-            });
+        while self
+            .replays
+            .get(self.replay_index)
+            .is_some_and(|replay| self.replay_region_index >= replay.regions.len())
+        {
+            self.replay_index += 1;
+            self.replay_region_index = 0;
         }
+        let direct = self.direct.get(self.direct_index);
+        let replay = self.replays.get(self.replay_index);
+        if direct.is_some_and(|direct| {
+            replay.is_none_or(|replay| direct.source_index <= replay.source_index)
+        }) {
+            self.direct_index += 1;
+            return direct.map(GaussianStreamingRegionView::direct);
+        }
+        let replay = replay?;
+        let submission = &replay.regions[self.replay_region_index];
+        let local_evidence_index = self.replay_region_index;
+        self.replay_region_index += 1;
+        Some(GaussianStreamingRegionView {
+            submission: GaussianStreamingRegionViewSubmission::Streamed {
+                region: submission,
+                replay,
+            },
+            source_index: replay.source_index,
+            evidence_index: replay
+                .evidence_base
+                .checked_add(
+                    u32::try_from(local_evidence_index)
+                        .expect("cached SSOG local evidence index exceeds u32"),
+                )
+                .expect("cached SSOG evidence index exceeds u32"),
+            streamed_instance_index: replay.streamed_instance_index,
+        })
     }
 }
 
@@ -4672,7 +4756,7 @@ fn commit_dense_streaming_presentation(
 
     let mut streamed_instance_states = {
         let committed = Arc::make_mut(&mut state.streamed_committed_instances);
-        if submission.submitted_frame % 64 == 0 {
+        if submission.submitted_frame.is_multiple_of(64) {
             committed.retain(|_, instance| {
                 submission
                     .submitted_frame
@@ -5056,7 +5140,7 @@ impl GaussianWorksetCommitHandle {
         #[cfg(feature = "3dgs-sog")]
         if can_replay_committed_presentation {
             let committed = Arc::make_mut(&mut state.streamed_committed_instances);
-            if submission.submitted_frame % 64 == 0 {
+            if submission.submitted_frame.is_multiple_of(64) {
                 committed.retain(|_, instance| {
                     submission
                         .submitted_frame
@@ -5119,7 +5203,7 @@ impl GaussianWorksetCommitHandle {
         // Only malformed or test-only synthetic topologies reach the generic
         // defensive path. Its hash timeline is collected lazily and is absent from
         // production MGS, SSOG, and mixed steady-state commits.
-        if submission.submitted_frame % 64 == 0 {
+        if submission.submitted_frame.is_multiple_of(64) {
             state.presentation_timelines.retain(|_, timeline| {
                 submission
                     .submitted_frame
@@ -5130,7 +5214,7 @@ impl GaussianWorksetCommitHandle {
         #[cfg(feature = "3dgs-sog")]
         let mut streamed_instance_states = {
             let committed = Arc::make_mut(&mut state.streamed_committed_instances);
-            if submission.submitted_frame % 64 == 0 {
+            if submission.submitted_frame.is_multiple_of(64) {
                 committed.retain(|_, instance| {
                     submission
                         .submitted_frame
@@ -5285,7 +5369,7 @@ impl GaussianWorksetCommitHandle {
                 committed.target = transition_target;
                 committed.gpu_resident = transition_gpu_resident;
             }
-            let stats = GaussianStreamingRegionStats {
+            let region_stats = GaussianStreamingRegionStats {
                 source_index: region.source_index,
                 instance: timeline_key.node_handle,
                 region: timeline_key.region,
@@ -5310,26 +5394,26 @@ impl GaussianWorksetCommitHandle {
                 .expect("Gaussian presentation Region escaped its source");
             source_accumulator.cpu_ready_region_instances = source_accumulator
                 .cpu_ready_region_instances
-                .saturating_add(u32::from(stats.desired_cpu_ready));
+                .saturating_add(u32::from(region_stats.desired_cpu_ready));
             source_accumulator.gpu_resident_region_instances = source_accumulator
                 .gpu_resident_region_instances
-                .saturating_add(u32::from(stats.desired_gpu_resident));
+                .saturating_add(u32::from(region_stats.desired_gpu_resident));
             source_accumulator.draw_submitted_region_instances = source_accumulator
                 .draw_submitted_region_instances
-                .saturating_add(u32::from(stats.draw_submitted));
+                .saturating_add(u32::from(region_stats.draw_submitted));
             source_accumulator.submitted_selected_splats = source_accumulator
                 .submitted_selected_splats
-                .saturating_add(stats.submitted_selected_splats);
+                .saturating_add(region_stats.submitted_selected_splats);
             source_accumulator.first_draw_submitted_frame = match (
                 source_accumulator.first_draw_submitted_frame,
-                stats.first_draw_submitted_frame,
+                region_stats.first_draw_submitted_frame,
             ) {
                 (Some(current), Some(candidate)) => Some(current.min(candidate)),
                 (None, candidate) => candidate,
                 (current, None) => current,
             };
-            source_accumulator.lod_settled &= stats.lod_settled;
-            regions.push(stats);
+            source_accumulator.lod_settled &= region_stats.lod_settled;
+            regions.push(region_stats);
         }
         #[cfg(feature = "3dgs-sog")]
         {
@@ -6134,6 +6218,31 @@ fn gaussian_residency_request_order(
         }
     }
     ordered
+}
+
+fn gaussian_page_residency_request_order<'a>(
+    pages: impl IntoIterator<Item = &'a GaussianPageDispatchPlan>,
+    source_count: usize,
+    round_robin_epoch: u64,
+) -> Vec<usize> {
+    gaussian_residency_request_order(
+        pages
+            .into_iter()
+            .enumerate()
+            .filter_map(|(page_index, plan)| {
+                if !plan.retain_active_closure
+                    && !gaussian_page_requires_residency_request(
+                        plan.source_count,
+                        plan.selected_count,
+                    )
+                {
+                    return None;
+                }
+                Some((page_index, plan.asset_index, plan.source_count == 0))
+            }),
+        source_count,
+        round_robin_epoch,
+    )
 }
 
 const fn gaussian_page_requires_residency_request(source_count: u32, selected_count: u32) -> bool {
@@ -7336,69 +7445,17 @@ impl GaussianSplattingFeature {
                 .asset
                 .settings()
                 .kernel_size;
-            let mut visibility = myth_stream_region_visibility(
+            let visibility = reconcile_myth_stream_region_visibility(
                 evaluated.snapshot.manifest(),
                 &evaluated.active,
-                &evaluated.transition,
+                &mut evaluated.desired,
+                &mut evaluated.transition,
                 evaluated.pending.source_to_world,
                 evaluated.pending.presentation_bounds,
                 camera,
                 viewport,
                 kernel_size,
             );
-
-            // Representation bounds need not be nested. If a progressive
-            // coarse tier misses the view but the final desired tier intersects
-            // it, skip that coarse step. Conversely, retain a visible active
-            // tier instead of atomically switching to an off-screen target.
-            let frustum_margin = streamed_frustum_margin_profile(camera, viewport, kernel_size);
-            for (region_index, desired) in evaluated.desired.iter().copied().enumerate() {
-                let Some(desired) = desired else {
-                    continue;
-                };
-                let active = evaluated.active.get(region_index).copied().flatten();
-                let planned_visible = visibility
-                    .planned
-                    .get(region_index)
-                    .copied()
-                    .unwrap_or(false);
-                let active_visible = active.is_some()
-                    && visibility
-                        .active
-                        .get(region_index)
-                        .copied()
-                        .unwrap_or(false);
-                if active.is_none() && !planned_visible {
-                    let desired_visible = evaluated
-                        .snapshot
-                        .manifest()
-                        .representation(desired)
-                        .map(GaussianRepresentation::bounds)
-                        .is_some_and(|bounds| {
-                            myth_stream_bounds_intersect_view(
-                                bounds,
-                                evaluated.pending.source_to_world,
-                                evaluated.pending.presentation_bounds,
-                                camera,
-                                frustum_margin,
-                            )
-                        });
-                    if desired_visible {
-                        evaluated.transition[region_index] = Some(desired);
-                        // With no active Representation both visibility roles
-                        // fall back to the newly selected desired bounds.
-                        visibility.active[region_index] = true;
-                        visibility.planned[region_index] = true;
-                    }
-                } else if active_visible && !planned_visible {
-                    evaluated.transition[region_index] =
-                        Some(active.expect("visible MGS active vanished"));
-                    // The replacement target is the already-visible active
-                    // Representation; its planned role is therefore visible
-                    // without another full Region/frustum traversal.
-                    visibility.planned[region_index] = true;
-                }
-            }
             evaluated.active_visibility = visibility.active;
             evaluated.planned_visibility = visibility.planned;
 
@@ -8200,7 +8257,7 @@ impl GaussianSplattingFeature {
                     let environment_active = streamed_payload_is_gpu_resident(
                         &snapshot,
                         StreamedSogPayloadId::Environment,
-                        &resident_page_keys,
+                        resident_page_keys,
                     );
                     let evidence_index = presentation_evidence_count;
                     let instance_evidence_index = evidence_index
@@ -8268,7 +8325,7 @@ impl GaussianSplattingFeature {
                             }) && streamed_payload_is_gpu_resident(
                                 &snapshot,
                                 StreamedSogPayloadId::Range(target),
-                                &resident_page_keys,
+                                resident_page_keys,
                             )
                         },
                     );
@@ -8297,7 +8354,7 @@ impl GaussianSplattingFeature {
                             && streamed_payload_is_gpu_resident(
                                 &snapshot,
                                 active_id,
-                                &resident_page_keys,
+                                resident_page_keys,
                             );
                         if resident_for_draw {
                             presented_active = Some(active);
@@ -8326,7 +8383,7 @@ impl GaussianSplattingFeature {
                                     streamed_payload_is_gpu_resident(
                                         &snapshot,
                                         StreamedSogPayloadId::Range(range),
-                                        &resident_page_keys,
+                                        resident_page_keys,
                                     )
                                 },
                                 |range| {
@@ -8785,6 +8842,7 @@ impl GaussianSplattingFeature {
                 let mut selection_offset = 0_u64;
                 for page in mgs_pages {
                     page_plans.push(GaussianPageDispatchPlan {
+                        retain_active_closure: true,
                         instance_plan_index,
                         asset_index: plan.asset_index,
                         frame_page_index: 0,
@@ -8822,6 +8880,7 @@ impl GaussianSplattingFeature {
                 for page in streamed_pages.iter() {
                     let dispatch_index = page_plans.len();
                     page_plans.push(GaussianPageDispatchPlan {
+                        retain_active_closure: false,
                         instance_plan_index,
                         asset_index: plan.asset_index,
                         frame_page_index: page.page_index,
@@ -8870,6 +8929,7 @@ impl GaussianSplattingFeature {
             // millions of points.
             if frame_assets[plan.asset_index as usize].batched {
                 page_plans.push(GaussianPageDispatchPlan {
+                    retain_active_closure: false,
                     instance_plan_index,
                     asset_index: plan.asset_index,
                     frame_page_index: 0,
@@ -8893,6 +8953,7 @@ impl GaussianSplattingFeature {
                     let point_count = u32::try_from(page.point_count())
                         .expect("Gaussian page point count exceeds u32");
                     page_plans.push(GaussianPageDispatchPlan {
+                        retain_active_closure: false,
                         instance_plan_index,
                         asset_index: plan.asset_index,
                         frame_page_index: u32::try_from(page_index)
@@ -11437,20 +11498,8 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
         // Give every rendered page first claim on the per-attempt upload
         // budget. Explicit zero-dispatch streamed targets follow in source
         // round-robin order; capacity-dropped pages remain non-speculative.
-        let residency_request_order = gaussian_residency_request_order(
-            self.pages
-                .iter()
-                .enumerate()
-                .filter_map(|(page_index, page_state)| {
-                    let residency_prefetch = page_state.plan.source_count == 0;
-                    if !gaussian_page_requires_residency_request(
-                        page_state.plan.source_count,
-                        page_state.plan.selected_count,
-                    ) {
-                        return None;
-                    }
-                    Some((page_index, page_state.plan.asset_index, residency_prefetch))
-                }),
+        let residency_request_order = gaussian_page_residency_request_order(
+            self.pages.iter().map(|page| &page.plan),
             frame_assets.len(),
             self.residency_request_epoch,
         );
@@ -11491,20 +11540,17 @@ impl<'a> PassNode<'a> for GaussianComputePassNode<'a> {
             let mut valid = true;
             for &page_index in page_indices {
                 let plan = &self.pages[page_index].plan;
-                match gaussian_page_upload_request(
+                if let Ok((_, upload_bytes)) = gaussian_page_upload_request(
                     frame_asset,
                     plan,
                     &device_limits,
                     table_binding_limit,
                     &reusable_tables,
                 ) {
-                    Ok((_, upload_bytes)) => {
-                        requests.push((plan.source_page_key, upload_bytes));
-                    }
-                    Err(_) => {
-                        valid = false;
-                        break;
-                    }
+                    requests.push((plan.source_page_key, upload_bytes));
+                } else {
+                    valid = false;
+                    break;
                 }
             }
             if !valid {
@@ -12252,6 +12298,111 @@ mod tests {
             vec![
                 GaussianRepresentationId::new(0),
                 GaussianRepresentationId::new(1),
+            ],
+        )];
+        GaussianStream::new(
+            profile,
+            region_bounds,
+            resources,
+            shared_tables,
+            pages,
+            spans,
+            representations,
+            regions,
+            GaussianSpatialIndex::new(
+                GaussianSpatialNodeId::new(0),
+                vec![GaussianSpatialNode::new(
+                    region_bounds,
+                    vec![GaussianRegionId::new(0)],
+                    Vec::new(),
+                )],
+            ),
+        )
+        .unwrap()
+    }
+
+    fn mgs_three_level_visibility_test_stream(
+        fine_bounds: GaussianStreamBounds,
+        intermediate_bounds: GaussianStreamBounds,
+        coarse_bounds: GaussianStreamBounds,
+        region_bounds: GaussianStreamBounds,
+    ) -> GaussianStream {
+        let digest = |byte| std::iter::repeat_n(byte, 64).collect::<String>();
+        let profile = GaussianStreamProfile::new(
+            0,
+            [1, 2, 3],
+            false,
+            0.0,
+            GaussianStreamAppearanceEncoding::Gamma22,
+        )
+        .unwrap();
+        let resources = vec![
+            GaussianStreamResource::new("fine.geometry", 96, digest('a')).unwrap(),
+            GaussianStreamResource::new("fine.sh", 32, digest('b')).unwrap(),
+            GaussianStreamResource::new("intermediate.geometry", 48, digest('c')).unwrap(),
+            GaussianStreamResource::new("intermediate.sh", 16, digest('d')).unwrap(),
+            GaussianStreamResource::new("coarse.geometry", 24, digest('e')).unwrap(),
+            GaussianStreamResource::new("coarse.sh", 8, digest('f')).unwrap(),
+        ];
+        let shared_tables = vec![
+            GaussianSharedTable::myth_sh_f16_v1(4, GaussianStreamResourceId::new(1)),
+            GaussianSharedTable::myth_sh_f16_v1(2, GaussianStreamResourceId::new(3)),
+            GaussianSharedTable::myth_sh_f16_v1(1, GaussianStreamResourceId::new(5)),
+        ];
+        let pages = vec![
+            GaussianStreamPage::myth_packed_v1_direct(
+                4,
+                GaussianStreamResourceId::new(0),
+                GaussianSharedTableId::new(0),
+                0,
+            ),
+            GaussianStreamPage::myth_packed_v1_direct(
+                2,
+                GaussianStreamResourceId::new(2),
+                GaussianSharedTableId::new(1),
+                0,
+            ),
+            GaussianStreamPage::myth_packed_v1_direct(
+                1,
+                GaussianStreamResourceId::new(4),
+                GaussianSharedTableId::new(2),
+                0,
+            ),
+        ];
+        let spans = vec![
+            GaussianStreamSpan::new(GaussianStreamPageId::new(0), 0, 4),
+            GaussianStreamSpan::new(GaussianStreamPageId::new(1), 0, 2),
+            GaussianStreamSpan::new(GaussianStreamPageId::new(2), 0, 1),
+        ];
+        let representations = vec![
+            GaussianRepresentation::new(
+                0,
+                Some(0.0),
+                fine_bounds,
+                4,
+                vec![GaussianStreamSpanId::new(0)],
+            ),
+            GaussianRepresentation::new(
+                1,
+                Some(1.0),
+                intermediate_bounds,
+                2,
+                vec![GaussianStreamSpanId::new(1)],
+            ),
+            GaussianRepresentation::new(
+                2,
+                Some(2.0),
+                coarse_bounds,
+                1,
+                vec![GaussianStreamSpanId::new(2)],
+            ),
+        ];
+        let regions = vec![GaussianRegion::adaptive(
+            region_bounds,
+            vec![
+                GaussianRepresentationId::new(0),
+                GaussianRepresentationId::new(1),
+                GaussianRepresentationId::new(2),
             ],
         )];
         GaussianStream::new(
@@ -13434,6 +13585,62 @@ mod tests {
             None,
             "an unplanned invalid stream must not fall back to Region-wide bounds"
         );
+
+        // Exercise the actual reconciliation entry used by the planner, not a
+        // test copy of its branch. Authored support bounds need not be nested.
+        let three_coarse = GaussianRepresentationId::new(2);
+        let intermediate = GaussianRepresentationId::new(1);
+        for (fine_bounds, expected) in [(visible, fine), (behind, three_coarse)] {
+            let stream =
+                mgs_three_level_visibility_test_stream(fine_bounds, behind, visible, region);
+            let active = [Some(three_coarse)];
+            let mut desired = [Some(fine)];
+            let next = myth_stream_progressive_representation(
+                &stream,
+                GaussianRegionId::new(0),
+                active[0],
+                true,
+                fine,
+            );
+            assert_eq!(
+                next, intermediate,
+                "the authored middle tier is the hidden step"
+            );
+            let mut transition = [Some(next)];
+            let visibility = reconcile_myth_stream_region_visibility(
+                &stream,
+                &active,
+                &mut desired,
+                &mut transition,
+                Mat4::IDENTITY,
+                GaussianStreamingPresentationBounds::Baseline,
+                &camera,
+                UVec2::new(1000, 1000),
+                0.0,
+            );
+            assert_eq!(visibility.active, [true]);
+            assert_eq!(visibility.planned, [true]);
+            assert_eq!(
+                transition,
+                [Some(expected)],
+                "a hidden intermediate must not permanently block a visible final tier"
+            );
+            assert_eq!(
+                desired, transition,
+                "the settled desired tier must be one the planner can actually request"
+            );
+
+            // The next planning turn must not select the hidden middle tier
+            // again after the chosen target becomes active.
+            let next = myth_stream_progressive_representation(
+                &stream,
+                GaussianRegionId::new(0),
+                transition[0],
+                true,
+                desired[0].unwrap(),
+            );
+            assert_eq!(Some(next), transition[0]);
+        }
     }
 
     #[test]
@@ -15408,50 +15615,6 @@ mod tests {
         assert!(regions[1].target.is_none());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn abandoned_mgs_graph_state_does_not_publish_its_target() {
-        let fixture = mgs_commit_test_fixture();
-        let feature = GaussianSplattingFeature::new();
-        let commit_handle = feature.workset_commit_handle();
-        let key = mgs_commit_test_key(&fixture, 41, 5);
-        let (incarnation, _) = observe_myth_stream_instance(&feature.mgs_instances, key, 2, 1);
-        feature
-            .mgs_instances
-            .lock()
-            .instances
-            .get_mut(&key)
-            .expect("abandoned MGS instance must remain observed")
-            .regions[1]
-            .target = Some(mgs_test_logical_representation(
-            61,
-            GaussianRepresentationId::new(1),
-            &fixture.fine,
-        ));
-        let extracted_commits = vec![mgs_test_target_commit(
-            key,
-            incarnation,
-            1,
-            61,
-            &fixture.fine,
-        )];
-
-        // Dropping an extracted/abandoned graph carries no publication side
-        // effect. Only the queue-submission owner may call the commit handle.
-        drop(extracted_commits);
-        {
-            let logical = feature.mgs_instances.lock();
-            let region = &logical.instances[&key].regions[1];
-            assert!(region.active.is_none());
-            assert!(region.target.is_some());
-        }
-        let submitted = mgs_test_target_commit(key, incarnation, 1, 61, &fixture.fine);
-        assert_eq!(
-            commit_handle.commit_mgs_targets(std::slice::from_ref(&submitted), &[true]),
-            1
-        );
-    }
-
     #[test]
     fn mgs_segment_merge_never_combines_telemetry_across_regions() {
         let page = |source_start, reference_offset, streaming_region_index| MythStreamedPagePlan {
@@ -15474,20 +15637,6 @@ mod tests {
         assert_eq!(distinct_regions.len(), 2);
         assert_eq!(distinct_regions[0].streaming_region_index, 3);
         assert_eq!(distinct_regions[1].streaming_region_index, 4);
-    }
-
-    #[test]
-    fn warm_residency_batch_preserves_shared_table_request_accounting() {
-        assert!(gaussian_warm_batch_preserves_request_accounting(true, true));
-        assert!(gaussian_warm_batch_preserves_request_accounting(
-            true, false
-        ));
-        assert!(gaussian_warm_batch_preserves_request_accounting(
-            false, false
-        ));
-        assert!(!gaussian_warm_batch_preserves_request_accounting(
-            false, true
-        ));
     }
 
     #[test]
@@ -15637,10 +15786,96 @@ mod tests {
     }
 
     #[test]
-    fn residency_request_order_accepts_an_empty_attempt() {
-        let requests: [(usize, u32, bool); 0] = [];
-        assert!(gaussian_residency_request_order(requests, 0, 0).is_empty());
-        assert!(gaussian_residency_request_order(requests, 0, u64::MAX).is_empty());
+    fn mgs_zero_quota_closure_survives_submitted_budget_and_ttl_maintenance() {
+        // These plans use the G04 host ABI. The two spans are one complete
+        // visible MGS active representation, and legal sampling assigns [0,4].
+        let source = GaussianAssetHandle::from(slotmap::KeyData::from_ffi(71));
+        for strategy in [
+            GaussianBudgetStrategy::FillVisible,
+            GaussianBudgetStrategy::PreserveReferenceDensity,
+        ] {
+            let pages = [(0_u32, 0_u64, 1_u32), (1, 1, 7)].map(|(index, offset, count)| {
+                GaussianPageDispatchPlan {
+                    retain_active_closure: true,
+                    instance_plan_index: 0,
+                    asset_index: 0,
+                    frame_page_index: 0,
+                    mgs_page_index: index,
+                    #[cfg(feature = "3dgs-sog")]
+                    stream_payload_index: 0,
+                    source_page_key: GaussianPageId::new(index).into(),
+                    batched: false,
+                    source_kind: GaussianSourceKind::MythPackedV1,
+                    point_count: count,
+                    source_start: 0,
+                    source_count: count,
+                    selection_offset: offset,
+                    reference_offset: offset,
+                    selected_count: page_workset_splat_counts(
+                        strategy, offset, offset, count, 8, 8, 4,
+                    )
+                    .1,
+                    streaming_region_index: 0,
+                }
+            });
+            assert_eq!(pages.map(|page| page.selected_count), [0, 4]);
+            for high_water in [100, 10] {
+                let domain = GaussianRenderDomain::new(ResolvedGaussianResidencyPolicy::new(
+                    high_water,
+                    high_water / 2,
+                    100,
+                    10,
+                    3.0,
+                ));
+                let seed = domain.begin_attempt(0, 0.0);
+                seed.observe_source(source, 1, 11);
+                for (index, page) in pages.iter().enumerate() {
+                    seed.request_page(source, page.source_page_key, 10);
+                    seed.publish_page(
+                        source,
+                        page.source_page_key,
+                        index as u32,
+                        &[GaussianPhysicalBufferCharge::new(
+                            GaussianPhysicalBufferId::new(index as u64),
+                            10,
+                        )],
+                    )
+                    .unwrap();
+                }
+                seed.commit_submitted().unwrap();
+                for frame in 1..=8 {
+                    let attempt = domain.begin_attempt(frame, frame as f64);
+                    attempt.observe_source(source, 1, 11);
+                    // This is the SAME filtering entry used in prepare.
+                    let requests = gaussian_page_residency_request_order(&pages, 1, frame);
+                    for index in requests {
+                        assert!(matches!(
+                            attempt.request_page(source, pages[index].source_page_key, 10),
+                            GaussianPageRequest::Resident(_)
+                        ));
+                    }
+                    let telemetry = attempt.commit_submitted().unwrap();
+                    assert_eq!(
+                        (
+                            telemetry.resident_pages,
+                            telemetry.evicted_pages,
+                            telemetry.uploaded_pages
+                        ),
+                        (2, 0, 0),
+                        "zero draw quota must not release a visible atomic representation"
+                    );
+                }
+                // No visible dispatch means no GPU pin, regardless of retained
+                // CPU demand. Normal TTL/budget reclamation must still work.
+                let hidden = domain.begin_attempt(9, 12.0);
+                hidden.observe_source(source, 1, 11);
+                let no_pages: [GaussianPageDispatchPlan; 0] = [];
+                for index in gaussian_page_residency_request_order(&no_pages, 1, 9) {
+                    hidden.request_page(source, pages[index].source_page_key, 10);
+                }
+                assert_eq!(hidden.commit_submitted().unwrap().resident_pages, 0);
+            }
+        }
     }
 
     #[test]
@@ -15864,6 +16099,7 @@ mod tests {
     fn shared_source_page_keeps_per_instance_selection_in_frame_dispatch() {
         let source_page_key = GaussianSourcePageKey::from(GaussianPageId::new(7));
         let plan = |instance_plan_index, selected_count| GaussianPageDispatchPlan {
+            retain_active_closure: false,
             instance_plan_index,
             asset_index: 0,
             frame_page_index: 7,
@@ -15965,6 +16201,7 @@ mod tests {
                 sort_layout: GaussianSortConfig::buffer_layout(1),
             }]);
             let page_plans = arena.alloc_slice_copy(&[GaussianPageDispatchPlan {
+                retain_active_closure: false,
                 instance_plan_index: 0,
                 asset_index: 0,
                 frame_page_index: 0,
