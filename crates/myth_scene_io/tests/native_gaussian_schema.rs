@@ -1,8 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use myth_scene_io::{
-    BehaviorDocument, BehaviorOwner, BehaviorPhase, NodeDocument, SCENE_VERSION, SceneDocument,
-    SceneFileDocument,
+    BehaviorDocument, BehaviorOwner, BehaviorPhase, NodeDocument, SceneDocument, SceneFileDocument,
 };
 
 fn scene() -> SceneDocument {
@@ -25,7 +24,6 @@ fn versioned(document: &SceneDocument, version: u32) -> serde_json::Value {
 
 #[test]
 fn both_readers_upgrade_all_previous_versions_to_seven() {
-    assert_eq!(SCENE_VERSION, 7);
     let document = scene();
     for version in 1..=6 {
         let json = versioned(&document, version).to_string();

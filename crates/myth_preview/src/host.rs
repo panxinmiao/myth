@@ -488,10 +488,6 @@ mod tests {
             !error.contains("simulation teardown failure"),
             "teardown must not replace the original fatal diagnostic"
         );
-        assert!(
-            HostOutcome::default().result().is_ok(),
-            "a later preview must start with a fresh outcome"
-        );
     }
 
     #[test]

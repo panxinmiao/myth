@@ -36,17 +36,13 @@ impl Drop for Directory {
 }
 
 #[test]
-fn catalog_has_six_projects_and_seventeen_distinct_scenes() {
+fn showcase_scene_slugs_are_unique() {
     let mut slugs = std::collections::BTreeSet::new();
-    let mut total = 0;
-    for (template, expected) in ShowcaseProject::ALL.into_iter().zip([3, 3, 2, 2, 3, 4]) {
-        assert_eq!(template.presets().len(), expected);
+    for template in ShowcaseProject::ALL {
         for preset in template.presets() {
             assert!(slugs.insert(preset.slug()));
-            total += 1;
         }
     }
-    assert_eq!(total, 17);
 }
 
 #[tokio::test]

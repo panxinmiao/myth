@@ -2438,7 +2438,7 @@ mod morph_decode_tests {
     use super::*;
     use serde_json::json;
 
-    fn accessor_document(accessor: Value, views: Value, byte_length: usize) -> gltf::Gltf {
+    fn accessor_document(accessor: &Value, views: &Value, byte_length: usize) -> gltf::Gltf {
         gltf::Gltf::from_slice_without_validation(
             &serde_json::to_vec(&json!({
                 "asset": { "version": "2.0" },
@@ -2468,9 +2468,9 @@ mod morph_decode_tests {
             ),
         ] {
             let source = accessor_document(
-                json!({ "bufferView": 0, "componentType": component,
+                &json!({ "bufferView": 0, "componentType": component,
                     "normalized": true, "type": "VEC3", "count": 2 }),
-                json!([{ "buffer": 0, "byteLength": bytes.len(), "byteStride": stride }]),
+                &json!([{ "buffer": 0, "byteLength": bytes.len(), "byteStride": stride }]),
                 bytes.len(),
             );
             let values =
@@ -2484,9 +2484,9 @@ mod morph_decode_tests {
             (5123, vec![0, 0, 0, 128, 255, 255], 32768.0 / 65535.0),
         ] {
             let source = accessor_document(
-                json!({ "bufferView": 0, "componentType": component,
+                &json!({ "bufferView": 0, "componentType": component,
                     "normalized": true, "type": "VEC3", "count": 1 }),
-                json!([{ "buffer": 0, "byteLength": bytes.len() }]),
+                &json!([{ "buffer": 0, "byteLength": bytes.len() }]),
                 bytes.len(),
             );
             assert_eq!(
@@ -2500,10 +2500,10 @@ mod morph_decode_tests {
     fn sparse_integer_morphs_overlay_zero_deltas_and_reject_wrong_shape() {
         let bytes = vec![1, 0, 0, 0, 255, 127, 0, 128, 0, 0];
         let source = accessor_document(
-            json!({ "componentType": 5122, "normalized": true, "type": "VEC3", "count": 3,
+            &json!({ "componentType": 5122, "normalized": true, "type": "VEC3", "count": 3,
                 "sparse": { "count": 1, "indices": { "bufferView": 0, "componentType": 5121 },
                     "values": { "bufferView": 1 } } }),
-            json!([{ "buffer": 0, "byteLength": 1 },
+            &json!([{ "buffer": 0, "byteLength": 1 },
                 { "buffer": 0, "byteOffset": 4, "byteLength": 6 }]),
             bytes.len(),
         );
@@ -2553,7 +2553,7 @@ mod morph_decode_tests {
     fn sparse_morph_indices_use_component_type_and_independent_view_offsets() {
         for component in [5121, 5123, 5125] {
             let (accessor, views, bytes) = sparse_fixture(&[0, 2], component);
-            let source = accessor_document(accessor, views, bytes.len());
+            let source = accessor_document(&accessor, &views, bytes.len());
             assert_eq!(
                 decode_morph_vec3(source.accessors().next().unwrap(), &[bytes], 4).unwrap(),
                 [[10.0, 20.0, 30.0], [0.0; 3], [40.0, 50.0, 60.0], [0.0; 3]],
@@ -2572,7 +2572,7 @@ mod morph_decode_tests {
                 vec![0, 1, 2, 3, 4],
             ] {
                 let (accessor, views, bytes) = sparse_fixture(&indices, component);
-                let source = accessor_document(accessor, views, bytes.len());
+                let source = accessor_document(&accessor, &views, bytes.len());
                 assert!(
                     decode_morph_vec3(source.accessors().next().unwrap(), &[bytes], 4).is_none(),
                     "invalid sparse indices {indices:?} of component {component}"
@@ -2580,7 +2580,7 @@ mod morph_decode_tests {
             }
         }
         let (accessor, views, bytes) = sparse_fixture(&[u32::MAX], 5125);
-        let source = accessor_document(accessor, views, bytes.len());
+        let source = accessor_document(&accessor, &views, bytes.len());
         assert!(decode_morph_vec3(source.accessors().next().unwrap(), &[bytes], 4).is_none());
     }
 
@@ -2594,7 +2594,7 @@ mod morph_decode_tests {
         ] {
             let mut invalid = accessor.clone();
             *invalid.pointer_mut(path).unwrap() = value;
-            let source = accessor_document(invalid, views.clone(), bytes.len());
+            let source = accessor_document(&invalid, &views, bytes.len());
             assert!(
                 decode_morph_vec3(
                     source.accessors().next().unwrap(),
@@ -2613,7 +2613,7 @@ mod morph_decode_tests {
         ] {
             let mut invalid = views.clone();
             invalid[view][field] = value;
-            let source = accessor_document(accessor.clone(), invalid, bytes.len());
+            let source = accessor_document(&accessor, &invalid, bytes.len());
             assert!(
                 decode_morph_vec3(
                     source.accessors().next().unwrap(),
@@ -2626,9 +2626,9 @@ mod morph_decode_tests {
         }
         for (offset, stride) in [(0, 4), (u64::MAX, 12)] {
             let source = accessor_document(
-                json!({ "bufferView": 0, "byteOffset": offset, "componentType": 5126,
+                &json!({ "bufferView": 0, "byteOffset": offset, "componentType": 5126,
                     "type": "VEC3", "count": 2 }),
-                json!([{ "buffer": 0, "byteLength": 24, "byteStride": stride }]),
+                &json!([{ "buffer": 0, "byteLength": 24, "byteStride": stride }]),
                 24,
             );
             assert!(
