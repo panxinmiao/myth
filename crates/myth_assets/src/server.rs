@@ -315,6 +315,51 @@ impl Drop for GaussianAssetTransactionLease {
     }
 }
 
+/// Attempt-scoped settlement for the async MGS bootstrap owner.
+///
+/// The owner future itself is public and may be dropped at any `.await`.
+/// Keeping the progress counter and loading slot in one RAII guard makes that
+/// cancellation an ordinary failed settlement instead of a permanently
+/// pending UUID entry. Conditional storage transitions prevent an old owner
+/// from touching a removed, retried, or already-published generation.
+#[cfg(feature = "3dgs")]
+struct MythGaussianStreamOwnerSettlement {
+    assets: AssetServer,
+    handle: GaussianAssetHandle,
+    finished: bool,
+}
+
+#[cfg(feature = "3dgs")]
+impl MythGaussianStreamOwnerSettlement {
+    fn begin(assets: &AssetServer, handle: GaussianAssetHandle) -> Self {
+        assets.begin_background_load();
+        Self {
+            assets: assets.clone(),
+            handle,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self) {
+        self.finished = true;
+        self.assets.finish_background_load();
+    }
+}
+
+#[cfg(feature = "3dgs")]
+impl Drop for MythGaussianStreamOwnerSettlement {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.assets
+            .gaussian_assets
+            .mark_failed_if_loading(self.handle, Error::Asset(AssetError::Cancelled).to_string());
+        self.assets.finish_background_load();
+        self.finished = true;
+    }
+}
+
 impl Default for AssetServer {
     fn default() -> Self {
         Self::new()
@@ -835,6 +880,10 @@ impl AssetServer {
     /// An epoch older than the most recently accepted epoch returns `false`
     /// without changing source state. The top-level streaming metadata asset is
     /// never replaced by demand processing.
+    ///
+    /// Dropping this future stops waiting but does not cancel the independently
+    /// owned operation. Equivalent queued requests may already have inherited
+    /// its target; newer demands retain their usual epoch precedence.
     #[cfg(feature = "3dgs")]
     pub async fn submit_myth_gaussian_stream_demands(
         &self,
@@ -842,9 +891,18 @@ impl AssetServer {
         epoch: u64,
         demands: &[MgsRegionDemand],
     ) -> Result<bool> {
-        self.myth_gaussian_streams
-            .submit_demands(handle, epoch, demands)
+        let streams = Arc::clone(&self.myth_gaussian_streams);
+        let demands = demands.to_vec();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        // Equivalent queued requests can inherit this target's epoch. Keep its
+        // owner alive if the original caller stops waiting for the result.
+        spawn_asset_task(async move {
+            let result = streams.submit_demands(handle, epoch, &demands).await;
+            let _ = sender.send(result);
+        });
+        receiver
             .await
+            .map_err(|_| Error::Asset(AssetError::Cancelled))?
     }
 
     /// Queues a complete adaptive-region demand set without blocking the frame.
@@ -921,6 +979,7 @@ impl AssetServer {
         &self,
         policy: GaussianStreamingResourcePolicy,
     ) -> std::result::Result<(), GaussianStreamingResourcePolicyError> {
+        #[cfg(feature = "3dgs-sog")]
         policy.validate()?;
         self.myth_gaussian_streams.set_policy(policy.mgs.into());
         #[cfg(feature = "3dgs-sog")]
@@ -1588,13 +1647,13 @@ impl AssetServer {
             "{identity_digest}\0transport={transport_identity}\0root={root_identity}\0length={length_identity}"
         );
         let uuid = Self::generate_asset_uuid("MythGaussianStream", identity_uri, &identity);
-        let (handle, is_new) = self.gaussian_assets.reserve_with_uuid(uuid);
+        let (handle, is_new) = self.gaussian_assets.reserve_retrying_failed_with_uuid(uuid);
         if !is_new {
             self.wait_for_gaussian_asset(handle).await?;
             return Ok(handle);
         }
 
-        self.begin_background_load();
+        let settlement = MythGaussianStreamOwnerSettlement::begin(self, handle);
         let result = self
             .myth_gaussian_streams
             .open_and_bootstrap_constrained(
@@ -1607,15 +1666,32 @@ impl AssetServer {
         match result {
             Ok((runtime, bootstrap)) => {
                 self.myth_gaussian_streams
-                    .insert_provisional(handle, runtime);
-                self.gaussian_assets.insert_ready(handle, bootstrap);
-                self.myth_gaussian_streams.complete_publication(handle);
-                self.finish_background_load();
+                    .insert_provisional(handle, Arc::clone(&runtime));
+                if !self
+                    .gaussian_assets
+                    .insert_ready_if_loading(handle, bootstrap)
+                {
+                    self.myth_gaussian_streams
+                        .discard_provisional(handle, &runtime);
+                    settlement.finish();
+                    return Err(Error::Asset(AssetError::Cancelled));
+                }
+                if !self
+                    .myth_gaussian_streams
+                    .complete_publication(handle, &self.gaussian_assets)
+                {
+                    self.myth_gaussian_streams
+                        .discard_provisional(handle, &runtime);
+                    settlement.finish();
+                    return Err(Error::Asset(AssetError::Cancelled));
+                }
+                settlement.finish();
                 Ok(handle)
             }
             Err(error) => {
-                self.gaussian_assets.mark_failed(handle, error.to_string());
-                self.finish_background_load();
+                self.gaussian_assets
+                    .mark_failed_if_loading(handle, error.to_string());
+                settlement.finish();
                 Err(error)
             }
         }
@@ -2111,6 +2187,9 @@ impl AssetServer {
             }
             if let Some(msg) = self.gaussian_assets.get_error(handle) {
                 return Err(Error::Asset(AssetError::Format(msg)));
+            }
+            if self.gaussian_assets.get_state(handle).is_none() {
+                return Err(Error::Asset(AssetError::Cancelled));
             }
 
             #[cfg(not(target_arch = "wasm32"))]

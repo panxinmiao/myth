@@ -2637,10 +2637,57 @@ impl MythGaussianStreamManager {
         self.enforce_cache_budget();
     }
 
-    pub(crate) fn complete_publication(&self, handle: GaussianAssetHandle) {
-        if let Some(source) = self.sources.read().get(&handle).cloned() {
-            source.publication_pending.store(false, Ordering::Release);
+    /// Removes exactly the unpublished source installed by one stale owner.
+    ///
+    /// Pointer identity prevents an old settlement from erasing a newer
+    /// source even if an external caller has manipulated the public handle
+    /// storage while bootstrap was in flight.
+    pub(crate) fn discard_provisional(
+        &self,
+        handle: GaussianAssetHandle,
+        expected: &Arc<MgsSource>,
+    ) -> bool {
+        let mut sources = self.sources.write();
+        let matches = sources.get(&handle).is_some_and(|current| {
+            current.publication_pending.load(Ordering::Acquire) && Arc::ptr_eq(current, expected)
+        });
+        if matches {
+            sources.remove(&handle);
         }
+        matches
+    }
+
+    pub(crate) fn complete_publication(
+        &self,
+        handle: GaussianAssetHandle,
+        storage: &AssetStorage<GaussianAssetHandle, GaussianAsset>,
+    ) -> bool {
+        let Some(source) = self.sources.read().get(&handle).cloned() else {
+            return false;
+        };
+        source.publication_pending.store(false, Ordering::Release);
+        let expected_identity = source.state.lock().published_source_identity;
+        let published = expected_identity.is_some_and(|expected| {
+            storage
+                .get(handle)
+                .is_some_and(|asset| asset.source_identity() == expected)
+        });
+        if published {
+            return true;
+        }
+
+        // Do not rely on the epoch-gated pruning fast path here. A concurrent
+        // remover may already have advanced an epoch that pruning observed
+        // while this source was still provisional, and clearing the flag does
+        // not itself mutate AssetStorage.
+        let mut sources = self.sources.write();
+        if sources
+            .get(&handle)
+            .is_some_and(|current| Arc::ptr_eq(current, &source))
+        {
+            sources.remove(&handle);
+        }
+        false
     }
 
     pub(crate) fn snapshot(
@@ -3931,6 +3978,301 @@ mod tests {
         format!("{:x}", digest.finalize())
     }
 
+    #[cfg(feature = "http")]
+    mod lifecycle_http {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        use std::sync::mpsc;
+        use std::thread::JoinHandle;
+
+        const DEADLINE: Duration = Duration::from_secs(5);
+
+        struct Request {
+            path: String,
+            stream: TcpStream,
+        }
+
+        impl Request {
+            fn reply(mut self, bytes: &[u8]) {
+                write!(
+                    self.stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                )
+                .unwrap();
+                self.stream.write_all(bytes).unwrap();
+            }
+        }
+
+        // The request socket is the gate: no response is sent until the test
+        // has observed the accepted operation and performed its cancellation.
+        // No arbitrary sleep or production-only test hook chooses that window.
+        struct Server {
+            address: SocketAddr,
+            requests: mpsc::Receiver<Request>,
+            stop: Arc<AtomicBool>,
+            worker: Option<JoinHandle<()>>,
+        }
+
+        impl Server {
+            fn start() -> Self {
+                let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+                let address = listener.local_addr().unwrap();
+                let (sender, requests) = mpsc::channel();
+                let stop = Arc::new(AtomicBool::new(false));
+                let thread_stop = Arc::clone(&stop);
+                let worker = std::thread::spawn(move || {
+                    for incoming in listener.incoming() {
+                        let Ok(mut stream) = incoming else { break };
+                        if thread_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+                        stream.set_write_timeout(Some(DEADLINE)).unwrap();
+                        let mut header = Vec::new();
+                        let mut byte = [0_u8; 1];
+                        while !header.ends_with(b"\r\n\r\n") && header.len() < 8_192 {
+                            if stream.read_exact(&mut byte).is_err() {
+                                break;
+                            }
+                            header.push(byte[0]);
+                        }
+                        if !header.ends_with(b"\r\n\r\n") {
+                            continue;
+                        }
+                        let header = String::from_utf8(header).unwrap();
+                        let mut request_line = header.lines().next().unwrap().split_whitespace();
+                        assert_eq!(request_line.next(), Some("GET"));
+                        let path = request_line.next().unwrap().to_owned();
+                        if sender.send(Request { path, stream }).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Self {
+                    address,
+                    requests,
+                    stop,
+                    worker: Some(worker),
+                }
+            }
+
+            fn uri(&self, path: &str) -> String {
+                format!("http://{}{path}", self.address)
+            }
+
+            fn next(&self, path: &str) -> Request {
+                let request = self
+                    .requests
+                    .recv_timeout(DEADLINE)
+                    .unwrap_or_else(|error| panic!("missing HTTP request {path}: {error}"));
+                assert_eq!(request.path, path);
+                request
+            }
+
+            fn bootstrap(&self, prefix: &str, fixture: &Fixture) {
+                self.next(&format!("{prefix}/scene.myth-gaussian-stream.json"))
+                    .reply(fixture.stream.to_json_canonical().unwrap().as_bytes());
+                self.next(&format!("{prefix}/always.geometry.bin"))
+                    .reply(&fixture.resources[0]);
+                self.next(&format!("{prefix}/always.sh.bin"))
+                    .reply(&fixture.resources[1]);
+            }
+        }
+
+        impl Drop for Server {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                // Wake accept, including when an assertion unwinds the test.
+                let _ = TcpStream::connect_timeout(&self.address, DEADLINE);
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+
+        fn begin_load(
+            assets: &crate::AssetServer,
+            uri: &str,
+        ) -> tokio::task::JoinHandle<Result<GaussianAssetHandle>> {
+            let assets = assets.clone();
+            let uri = uri.to_owned();
+            tokio::spawn(async move { assets.load_myth_gaussian_stream_async(uri).await })
+        }
+
+        async fn completed<T>(task: tokio::task::JoinHandle<T>) -> T {
+            tokio::time::timeout(DEADLINE, task)
+                .await
+                .expect("MGS lifecycle operation did not settle")
+                .expect("MGS lifecycle operation panicked")
+        }
+
+        #[test]
+        fn mgs_lifecycle_survives_cancel_retry_and_demand_handoff() {
+            let fixture = adaptive_fixture();
+            let server = Server::start();
+            crate::server::get_asset_runtime().block_on(async {
+                let assets = crate::AssetServer::new();
+                let uri = server.uri("/scene.myth-gaussian-stream.json");
+
+                // Cancel after the real manifest request begins. The native
+                // blocking HTTP read can outlive its future, so release that
+                // socket after the owner has definitely been dropped.
+                let cancelled = begin_load(&assets, &uri);
+                let manifest = server.next("/scene.myth-gaussian-stream.json");
+                assert_eq!(assets.loading_progress().pending, 1);
+                cancelled.abort();
+                assert!(
+                    tokio::time::timeout(DEADLINE, cancelled)
+                        .await
+                        .unwrap()
+                        .unwrap_err()
+                        .is_cancelled()
+                );
+                manifest.reply(fixture.stream.to_json_canonical().unwrap().as_bytes());
+                assert_eq!(assets.loading_progress().pending, 0);
+                assert_eq!(assets.loading_progress().completed, 1);
+
+                let retry = begin_load(&assets, &uri);
+                server.bootstrap("", &fixture);
+                let handle = completed(retry).await.unwrap();
+                assert!(assets.gaussian_assets.get(handle).is_some());
+                assert_eq!(assets.loading_progress().pending, 0);
+                assert_eq!(assets.loading_progress().completed, 2);
+
+                // A real failed read must also admit a fresh attempt at the
+                // same identity; a cached Failed slot must not poison it.
+                let failed_uri = server.uri("/repaired/scene.myth-gaussian-stream.json");
+                let failed = begin_load(&assets, &failed_uri);
+                server
+                    .next("/repaired/scene.myth-gaussian-stream.json")
+                    .reply(fixture.stream.to_json_canonical().unwrap().as_bytes());
+                server
+                    .next("/repaired/always.geometry.bin")
+                    .reply(&[0_u8; 24]);
+                let error = completed(failed).await.unwrap_err().to_string();
+                assert!(error.contains("SHA-256 mismatch"), "{error}");
+                assert_eq!(assets.loading_progress().pending, 0);
+                let repaired = begin_load(&assets, &failed_uri);
+                server.bootstrap("/repaired", &fixture);
+                let repaired_handle = completed(repaired).await.unwrap();
+                assert!(assets.gaussian_assets.get(repaired_handle).is_some());
+                assert_eq!(assets.loading_progress().pending, 0);
+                assert_eq!(assets.loading_progress().completed, 4);
+
+                // A waiter must settle when its loading slot is removed.
+                let removed = assets.gaussian_assets.reserve();
+                let mut waiter = Box::pin(assets.wait_for_gaussian_asset(removed));
+                assert!(futures::poll!(waiter.as_mut()).is_pending());
+                assert!(assets.gaussian_assets.remove(removed).is_some());
+                assert!(matches!(
+                    tokio::time::timeout(DEADLINE, waiter).await.unwrap(),
+                    Err(Error::Asset(AssetError::Cancelled))
+                ));
+
+                let demand = [MgsRegionDemand::new(
+                    GaussianRegionId::new(1),
+                    GaussianRepresentationId::new(1),
+                )];
+                // Independent cold sources cover an accepted handoff before
+                // cancellation, and a new equivalent request after it. The
+                // former must finish without any later request rescuing it.
+                for (target, prefix, before_cancel, final_epoch) in [
+                    (handle, "", true, 8),
+                    (repaired_handle, "/repaired", false, 9),
+                ] {
+                    let direct = tokio::spawn({
+                        let assets = assets.clone();
+                        async move {
+                            assets
+                                .submit_myth_gaussian_stream_demands(target, 7, &demand)
+                                .await
+                        }
+                    });
+                    let geometry_path = format!("{prefix}/adaptive.geometry.bin");
+                    let table_path = format!("{prefix}/adaptive.sh.bin");
+                    let geometry = server.next(&geometry_path);
+                    if before_cancel {
+                        assert!(
+                            assets
+                                .request_myth_gaussian_stream_demands(target, final_epoch, &demand)
+                                .unwrap()
+                        );
+                        assert_eq!(
+                            assets
+                                .myth_gaussian_stream_snapshot(target)
+                                .unwrap()
+                                .target_epoch(),
+                            Some(final_epoch)
+                        );
+                    }
+                    direct.abort();
+                    assert!(
+                        tokio::time::timeout(DEADLINE, direct)
+                            .await
+                            .unwrap()
+                            .unwrap_err()
+                            .is_cancelled()
+                    );
+                    if !before_cancel {
+                        assert!(
+                            assets
+                                .request_myth_gaussian_stream_demands(target, final_epoch, &demand)
+                                .unwrap()
+                        );
+                    }
+                    geometry.reply(&fixture.resources[2]);
+                    let settled = tokio::time::timeout(DEADLINE, async {
+                        loop {
+                            // Serve real dependency reads without locking the
+                            // assertion to their count or scheduling order.
+                            while let Ok(request) = server.requests.try_recv() {
+                                if request.path == geometry_path {
+                                    request.reply(&fixture.resources[2]);
+                                } else if request.path == table_path {
+                                    request.reply(&fixture.resources[3]);
+                                } else {
+                                    panic!("unexpected demand resource {}", request.path);
+                                }
+                            }
+                            let snapshot = assets.myth_gaussian_stream_snapshot(target).unwrap();
+                            if snapshot.is_settled() {
+                                break snapshot;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("accepted equivalent demand lost its owner");
+                    assert_eq!(settled.demand_epoch(), final_epoch);
+                    assert_eq!(
+                        settled.active_adaptive(),
+                        &[(GaussianRegionId::new(1), GaussianRepresentationId::new(1))]
+                    );
+                    assert!(settled.page(GaussianStreamPageId::new(1)).is_some());
+                    assert!(!settled.has_pending_work());
+                }
+                assert_eq!(assets.loading_progress().pending, 0);
+                assert_eq!(assets.loading_progress().completed, 4);
+
+                // Waiting normally still delivers stale/accepted results.
+                assert!(
+                    !assets
+                        .submit_myth_gaussian_stream_demands(handle, 7, &demand)
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    assets
+                        .submit_myth_gaussian_stream_demands(handle, 10, &demand)
+                        .await
+                        .unwrap()
+                );
+            });
+        }
+    }
+
     #[test]
     fn loose_and_packed_retain_stable_metadata_and_physical_pages() {
         let fixture = adaptive_fixture();
@@ -4771,11 +5113,26 @@ mod tests {
             assert!(manager.snapshot(handle).is_some());
 
             storage.insert_ready(handle, bootstrap);
-            manager.complete_publication(handle);
+            assert!(manager.complete_publication(handle, &storage));
             assert_eq!(manager.prune_sources(&storage), 0);
             assert!(storage.remove(handle).is_some());
             assert_eq!(manager.prune_sources(&storage), 1);
             assert!(manager.snapshot(handle).is_none());
+
+            let reader = AssetReaderVariant::new(&source_path).unwrap();
+            let filename = loose.file_name().unwrap().to_string_lossy().into_owned();
+            let (source, bootstrap) = manager
+                .open_and_bootstrap_constrained(reader, filename, None, None)
+                .await
+                .unwrap();
+            let discarded = storage.reserve();
+            manager.insert_provisional(discarded, source);
+            storage.insert_ready(discarded, bootstrap);
+            assert!(storage.remove(discarded).is_some());
+            // Pruning already observed removal while the source was protected.
+            assert_eq!(manager.prune_sources(&storage), 0);
+            assert!(!manager.complete_publication(discarded, &storage));
+            assert!(manager.snapshot(discarded).is_none());
         });
         fs::remove_dir_all(root).unwrap();
     }

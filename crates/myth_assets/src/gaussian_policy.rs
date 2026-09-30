@@ -117,9 +117,9 @@ pub struct GaussianStreamingResourcePolicy {
     pub streamed_sog: StreamedSogResourcePolicy,
 }
 
+#[cfg(feature = "3dgs-sog")]
 impl GaussianStreamingResourcePolicy {
     pub(crate) fn validate(self) -> Result<(), GaussianStreamingResourcePolicyError> {
-        #[cfg(feature = "3dgs-sog")]
         GaussianStreamPolicyError::validate(self.streamed_sog.into())
             .map_err(GaussianStreamingResourcePolicyError::from)?;
         Ok(())

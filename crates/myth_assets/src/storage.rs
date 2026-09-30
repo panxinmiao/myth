@@ -379,6 +379,34 @@ impl<H: Key, T> AssetStorage<H, T> {
         (handle, true)
     }
 
+    /// Pre-allocates a UUID-keyed handle while explicitly allowing a failed
+    /// attempt to be retried under a fresh generational handle.
+    ///
+    /// Loading and loaded entries retain the normal deduplication semantics.
+    /// A failed entry remains observable through its original handle, while
+    /// the UUID lookup atomically advances to a new `Loading` slot. This API is
+    /// intentionally opt-in: declarative loaders which use
+    /// [`reserve_with_uuid`](Self::reserve_with_uuid) keep failure caching and
+    /// cannot accidentally create a retry storm.
+    pub fn reserve_retrying_failed_with_uuid(&self, uuid: Uuid) -> (H, bool) {
+        let mut guard = self.inner.write();
+        if let Some(&handle) = guard.lookup.get(&uuid) {
+            match guard.map.get(handle) {
+                Some(AssetSlot::Loading | AssetSlot::Loaded(_)) => return (handle, false),
+                Some(AssetSlot::Failed(_)) | None => {
+                    self.begin_mutation();
+                    let retry = guard.map.insert(AssetSlot::Loading);
+                    guard.lookup.insert(uuid, retry);
+                    return (retry, true);
+                }
+            }
+        }
+        self.begin_mutation();
+        let handle = guard.map.insert(AssetSlot::Loading);
+        guard.lookup.insert(uuid, handle);
+        (handle, true)
+    }
+
     /// Fills a previously-reserved handle with loaded data.
     ///
     /// This is an atomic state + data transition: the slot moves from
@@ -403,6 +431,42 @@ impl<H: Key, T> AssetStorage<H, T> {
             self.begin_mutation();
             *slot = AssetSlot::Failed(error);
         }
+    }
+
+    /// Publishes data only if `handle` still names its original loading slot.
+    ///
+    /// This is the commit point for cancellation-safe async owners: removal,
+    /// retry generation changes, failure, or an earlier publication all make
+    /// the transition fail without mutating the current state.
+    pub fn insert_ready_if_loading(&self, handle: H, asset: impl Into<T>) -> bool {
+        let mut guard = self.inner.write();
+        let Some(slot @ AssetSlot::Loading) = guard.map.get_mut(handle) else {
+            return false;
+        };
+        self.begin_mutation();
+        *slot = AssetSlot::Loaded(AssetEntry {
+            asset: Arc::new(asset.into()),
+            version: 1,
+            identity: Self::allocate_identity(),
+        });
+        true
+    }
+
+    /// Marks one still-loading attempt as failed without disturbing a newer
+    /// or already-published state.
+    ///
+    /// Returns `true` only when this call performed the `Loading -> Failed`
+    /// transition. Generational handles make a removed/retried slot fail
+    /// closed, while the state check protects a successful publication under
+    /// the same handle from a late cancellation path.
+    pub fn mark_failed_if_loading(&self, handle: H, error: String) -> bool {
+        let mut guard = self.inner.write();
+        let Some(slot @ AssetSlot::Loading) = guard.map.get_mut(handle) else {
+            return false;
+        };
+        self.begin_mutation();
+        *slot = AssetSlot::Failed(error);
+        true
     }
 
     // ── Mutation ────────────────────────────────────────────────────────
