@@ -5180,6 +5180,13 @@ mod tests {
         let atlas = assets.textures.add(atlas_texture);
         let mut scene = Scene::new();
         scene.add_gaussian_asset("marker-occlusion-cloud", cloud);
+        // Empty transparent passes are culled; exercise the depth dependency
+        // with a real transparent draw instead of relying on an empty pass.
+        let glass =
+            UnlitMaterial::new(Vec4::new(0.4, 0.7, 1.0, 0.5)).with_alpha_mode(AlphaMode::Blend);
+        glass.set_depth_write(false);
+        scene.spawn_box(1.0, 1.0, 1.0, glass, &assets);
+        scene.update_matrix_world();
         let mut marker = WorldMarker::new(42, Vec3::ZERO, Vec2::splat(24.0));
         marker.color = Vec4::new(1.0, 0.1, 0.05, 1.0);
         scene.replace_world_marker_batches(vec![WorldMarkerBatch {
@@ -5196,6 +5203,7 @@ mod tests {
             "WorldMarker_Base",
             "GS_Render",
             "GS_Composite",
+            "Transparent_Pass",
             "WorldMarker_Overlay",
             "Helper_Overlay",
         ] {
@@ -9175,7 +9183,7 @@ mod tests {
                 init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Auto);
             let supported = auto
                 .gpu_driven_capabilities()
-                .is_some_and(|capabilities| capabilities.supports_indirect_primitives());
+                .is_some_and(crate::core::context::GpuDrivenCapabilities::supports_indirect_primitives);
             if !supported {
                 eprintln!(
                     "E11_AUTO_DEPTH_SKIPPED reason=indirect_primitives_unavailable original_off_journey_completed=true"

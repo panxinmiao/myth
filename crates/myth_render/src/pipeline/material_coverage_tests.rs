@@ -2,6 +2,7 @@
 //! geometry: coverage must not accidentally require an unused UV0 attribute.
 
 use crate::pipeline::shader_gen::{ShaderCompilationOptions, ShaderGenerator};
+use std::fmt::Write as _;
 use myth_resources::uniforms::{
     DynamicModelUniforms, EnvironmentUniforms, PhongUniforms, PhysicalUniforms,
     RenderStateUniforms, UnlitUniforms, WgslStruct, scene_lighting_structs_wgsl,
@@ -34,7 +35,7 @@ fn coverage_options(
         } else {
             options.add_define("HAS_UV1", "1");
         }
-        attributes.push_str(&format!("@location(3) uv{suffix}: vec2<f32>,"));
+        write!(attributes, "@location(3) uv{suffix}: vec2<f32>,").unwrap();
     }
     options.inject_code(
         "vertex_input_code",

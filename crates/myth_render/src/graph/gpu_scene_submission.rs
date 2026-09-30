@@ -1041,6 +1041,10 @@ fn prepass_target_rejects_a_mismatched_projection() {
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Projection selection and each optional prepass attachment vary independently"
+)]
 fn prepare_gpu_scene_prepass_pipeline(
     feature: &mut GpuSceneRenderFeature,
     pipeline_cache: &mut crate::pipeline::PipelineCache,

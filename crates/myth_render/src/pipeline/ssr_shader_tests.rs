@@ -5,6 +5,7 @@ use crate::settings::{RendererInitConfig, RendererSettings};
 use crate::test_support::SharedTestContext;
 use myth_resources::ssr::SsrSettings;
 use myth_resources::uniforms::{RenderStateUniforms, WgslStruct};
+use std::fmt::Write as _;
 use wgpu::util::DeviceExt;
 
 fn source(stage: &str, diagnostic: bool) -> String {
@@ -58,7 +59,7 @@ fn execute_with_camera(
     body: &str,
     globals: bool,
     local_binding: Option<u32>,
-    camera: Option<RenderStateUniforms>,
+    camera: Option<&RenderStateUniforms>,
 ) -> [[f32; 4]; 4] {
     let gpu = pollster::block_on(SharedTestContext::new_headless(
         &RendererInitConfig::default(),
@@ -70,12 +71,14 @@ fn execute_with_camera(
     .expect("SSR numerical contract GPU");
     let device = &gpu.device;
     let mut source = source(stage, false);
-    source.push_str(&format!(
+    write!(
+        source,
         r"
 @group(2) @binding(0) var<storage, read_write> result: array<vec4<f32>, 4>;
 @compute @workgroup_size(1) fn contract_main() {{ {body} }}
 "
-    ));
+    )
+    .unwrap();
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("SSR production numerical contract"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -85,11 +88,11 @@ fn execute_with_camera(
         layout: None,
         module: &module,
         entry_point: Some("contract_main"),
-        compilation_options: Default::default(),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
         cache: None,
     });
     let projection = glam::Mat4::orthographic_rh(-4.0, 4.0, -3.0, 3.0, 100.0, 0.1);
-    let state = camera.unwrap_or(RenderStateUniforms {
+    let default_camera = RenderStateUniforms {
         jitter: glam::Vec2::new(0.16, -0.2),
         prev_jitter: glam::Vec2::new(-0.12, 0.1),
         unjittered_projection_matrix: projection,
@@ -100,17 +103,19 @@ fn execute_with_camera(
         .inverse(),
         view_matrix: glam::Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2),
         ..Default::default()
-    });
+    };
+    let camera_uniforms = camera.unwrap_or(&default_camera);
     let mut uniforms = *SsrSettings::default().uniforms.read();
     uniforms.full_resolution = glam::Vec4::new(5.0, 3.0, 0.2, 1.0 / 3.0);
-    uniforms.projection_inverse = state.unjittered_projection_inverse;
-    uniforms.previous_view_projection_inverse = state.prev_unjittered_view_projection.inverse();
+    uniforms.projection_inverse = camera_uniforms.unjittered_projection_inverse;
+    uniforms.previous_view_projection_inverse =
+        camera_uniforms.prev_unjittered_view_projection.inverse();
     if body.contains("ssr_previous_receiver_normals(") {
         uniforms.frame_params.w = 1;
     }
     let global = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("SSR contract camera"),
-        contents: bytemuck::bytes_of(&state),
+        contents: bytemuck::bytes_of(camera_uniforms),
         usage: wgpu::BufferUsages::UNIFORM,
     });
     let local = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -185,10 +190,10 @@ fn execute_with_camera(
     if sampled_history {
         let history = color(3, 2, (1..=6).map(|i| [i as f32, 0.0, 0.0, 1.0]).collect());
         let metadata = color(3, 2, vec![[0.5, 0.5, 11.0_f32.log2(), 0.2]; 6]);
-        views.push((1, history.create_view(&Default::default())));
-        views.push((4, metadata.create_view(&Default::default())));
+        views.push((1, history.create_view(&wgpu::TextureViewDescriptor::default())));
+        views.push((4, metadata.create_view(&wgpu::TextureViewDescriptor::default())));
         let virtual_data = color(3, 2, vec![[3.0, 0.5, 0.5, 1.0]; 6]);
-        views.push((11, virtual_data.create_view(&Default::default())));
+        views.push((11, virtual_data.create_view(&wgpu::TextureViewDescriptor::default())));
     }
     if sampled_receiver_normal {
         let normal =
@@ -198,19 +203,19 @@ fn execute_with_camera(
         let metadata = color(3, 2, vec![[encoded.x, encoded.y, 11.0_f32.log2(), 0.2]; 6]);
         views.push((
             if stage == "trace" { 12 } else { 4 },
-            metadata.create_view(&Default::default()),
+            metadata.create_view(&wgpu::TextureViewDescriptor::default()),
         ));
         // Geometric and shading normals deliberately differ: a normal-mapped
         // receiver must recover both without treating the shading plane as depth.
         let virtual_data = color(3, 2, vec![[3.0, 0.5, 0.5, 1.0]; 6]);
         views.push((
             if stage == "trace" { 15 } else { 11 },
-            virtual_data.create_view(&Default::default()),
+            virtual_data.create_view(&wgpu::TextureViewDescriptor::default()),
         ));
     }
     if sampled_upsample {
         let reflection = color(3, 2, vec![[5.0, 1.0, 0.0, 1.0]; 6]);
-        views.push((1, reflection.create_view(&Default::default())));
+        views.push((1, reflection.create_view(&wgpu::TextureViewDescriptor::default())));
     }
     if sampled_shading_normal {
         let mut specular = vec![[0.5, 0.5, 0.0, 0.5]; 15];
@@ -228,17 +233,17 @@ fn execute_with_camera(
             "merge" => (11, 3),
             _ => unreachable!(),
         };
-        views.push((bindings.0, specular.create_view(&Default::default())));
-        views.push((bindings.1, indirect.create_view(&Default::default())));
+        views.push((bindings.0, specular.create_view(&wgpu::TextureViewDescriptor::default())));
+        views.push((bindings.1, indirect.create_view(&wgpu::TextureViewDescriptor::default())));
     }
     if sampled_upsample || sampled_reactivity {
         let cache = color(3, 2, vec![[0.0, 0.5, 0.5, 1.0]; 6]);
-        views.push((12, cache.create_view(&Default::default())));
+        views.push((12, cache.create_view(&wgpu::TextureViewDescriptor::default())));
         let normals = color(5, 3, vec![[0.5, 0.5, 1.0, 1.0]; 15]);
         let depth = texture(5, 3, wgpu::TextureFormat::Depth32Float);
-        depth_view = Some(depth.create_view(&Default::default()));
-        views.push((4, depth.create_view(&Default::default())));
-        views.push((5, normals.create_view(&Default::default())));
+        depth_view = Some(depth.create_view(&wgpu::TextureViewDescriptor::default()));
+        views.push((4, depth.create_view(&wgpu::TextureViewDescriptor::default())));
+        views.push((5, normals.create_view(&wgpu::TextureViewDescriptor::default())));
     }
     if sampled_reactivity {
         let mut parallax = vec![[0.0; 4]; 6];
@@ -247,8 +252,8 @@ fn execute_with_camera(
         parallax[5] = [0.0, 0.0, 3.0, 3.0];
         let parallax = color(3, 2, parallax);
         let motion = color(5, 3, vec![[0.0, 0.0, 0.5, 1.0]; 15]);
-        views.push((9, parallax.create_view(&Default::default())));
-        views.push((10, motion.create_view(&Default::default())));
+        views.push((9, parallax.create_view(&wgpu::TextureViewDescriptor::default())));
+        views.push((10, motion.create_view(&wgpu::TextureViewDescriptor::default())));
     }
     let linear = device.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,
@@ -290,7 +295,7 @@ fn execute_with_camera(
         })
     })
     .collect();
-    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     if let Some(view) = &depth_view {
         let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("SSR contract depth initialization"),
@@ -307,7 +312,7 @@ fn execute_with_camera(
         });
     }
     {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
         pass.set_pipeline(&pipeline);
         for (group, bindings) in bindings.iter().enumerate() {
             pass.set_bind_group(group as u32, bindings, &[]);
@@ -320,7 +325,7 @@ fn execute_with_camera(
     readback
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).unwrap()
+            sender.send(result).unwrap();
         });
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     receiver.recv().unwrap().unwrap();
@@ -476,7 +481,7 @@ fn ssr_gpu_taa_reactivity_protects_filled_misses_and_half_resolution_edges() {
         ",
         true,
         Some(8),
-        Some(camera),
+        Some(&camera),
     );
     near(&result[0], &[0.4, 0.4, 0.4, 0.0]);
     near(&result[1], &[0.0; 4]);
@@ -630,7 +635,7 @@ fn ssr_gpu_virtual_image_tracks_camera_hit_and_receiver_motion() {
                 v3(previous_receiver),
                 v3(previous_normal)
             );
-            let result = execute_with_camera("trace", &body, true, Some(8), Some(state));
+            let result = execute_with_camera("trace", &body, true, Some(8), Some(&state));
             near(
                 &result[0],
                 &[
@@ -642,10 +647,16 @@ fn ssr_gpu_virtual_image_tracks_camera_hit_and_receiver_motion() {
             );
             near(&result[1], &[expected_plane_depth, 0.0, 0.0, 1.0]);
             near(&result[3], &[1.0, 0.0, 0.0, 0.0]);
-            assert_eq!(
-                result[2][3], 0.0,
-                "invalid hit motion must reject reflection history"
-            );
+            #[expect(
+                clippy::float_cmp,
+                reason = "The shader returns an exact zero validity sentinel for invalid hit motion."
+            )]
+            {
+                assert_eq!(
+                    result[2][3], 0.0,
+                    "invalid hit motion must reject reflection history"
+                );
+            }
             assert!(
                 result[2][2] > 0.0,
                 "current virtual depth remains useful without history"
@@ -766,7 +777,7 @@ fn ssr_gpu_tilted_shading_plane_motion_matches_reflection_law() {
         v3(current_receiver),
         v3(shading)
     );
-    let result = execute_with_camera("trace", &body, true, Some(8), Some(state));
+    let result = execute_with_camera("trace", &body, true, Some(8), Some(&state));
     let pixels = Vec2::new(1920.0, 1080.0);
     let error = ((Vec2::new(result[0][0], result[0][1]) - expected) * pixels).length();
     let old_error = ((Vec2::new(result[1][0], result[1][1]) - expected) * pixels).length();
@@ -816,22 +827,26 @@ fn ssr_gpu_planar_receiver_solves_equal_paths_orthographic_and_invalid_surfaces(
             let mut body = String::new();
             for (index, ratio) in [1.0, 1.00001, 4.0].into_iter().enumerate() {
                 let hit = plane + outgoing * distance * ratio;
-                body.push_str(&format!("result[{index}] = ssr_planar_reflection_point({}, {}, {}, {}, u_render_state.unjittered_view_projection_inverse);\n",
-                    v3(hit), v3(plane), v3(geometry), v3(shading)));
+                writeln!(body, "result[{index}] = ssr_planar_reflection_point({}, {}, {}, {}, u_render_state.unjittered_view_projection_inverse);",
+                    v3(hit), v3(plane), v3(geometry), v3(shading)).unwrap();
             }
-            body.push_str(&format!("result[3] = ssr_planar_reflection_point({}, {}, {}, {}, u_render_state.unjittered_view_projection_inverse);",
-                v3(plane - geometry), v3(plane), v3(geometry), v3(shading)));
+            write!(body, "result[3] = ssr_planar_reflection_point({}, {}, {}, {}, u_render_state.unjittered_view_projection_inverse);",
+                v3(plane - geometry), v3(plane), v3(geometry), v3(shading)).unwrap();
             let vp = projection * view;
             let state = RenderStateUniforms {
                 view_matrix: view,
                 unjittered_view_projection_inverse: vp.inverse(),
                 ..Default::default()
             };
-            let results = execute_with_camera("trace", &body, true, None, Some(state));
+            let results = execute_with_camera("trace", &body, true, None, Some(&state));
             for (result, ratio) in results[..3].iter().zip([1.0, 1.00001, 4.0]) {
                 near(result, &[plane.x, plane.y, plane.z, 1.0]);
                 let point = Vec3::new(result[0], result[1], result[2]);
                 let hit = plane + outgoing * distance * ratio;
+                #[expect(
+                    clippy::float_cmp,
+                    reason = "These authored projection matrices have an exact homogeneous tag for orthographic projection."
+                )]
                 let actual_incoming = if projection.w_axis.w == 1.0 {
                     incoming
                 } else {
@@ -874,7 +889,7 @@ fn ssr_gpu_planar_receiver_solves_equal_paths_orthographic_and_invalid_surfaces(
         v3(geometry),
         v3((tangent + geometry * 5e-5).normalize())
     );
-    let results = execute_with_camera("trace", &body, true, None, Some(state));
+    let results = execute_with_camera("trace", &body, true, None, Some(&state));
     near(&results[0], &[0.0; 4]);
     near(&results[1], &[0.0; 4]);
     near(&results[2], &[0.0; 4]);
@@ -898,19 +913,31 @@ fn ssr_gpu_recovers_rotated_previous_receiver_normal_only_on_valid_geometry() {
             glam::Mat4::from_rotation_z(1.0_f32.to_radians()).transform_vector3(glam::Vec3::Y);
         let actual = glam::Vec3::from_array(values[0][..3].try_into().unwrap());
         assert!(
-            actual.dot(expected) > 0.999999,
+            actual.dot(expected) > 0.999_999,
             "{stage}: {actual:?} vs {expected:?}"
         );
         assert!(
             actual.x < -0.01,
             "must recover previous orientation, not current +Y"
         );
-        assert_eq!(values[0][3], 1.0);
+        #[expect(
+            clippy::float_cmp,
+            reason = "A valid recovered receiver normal carries an exact one validity sentinel."
+        )]
+        {
+            assert_eq!(values[0][3], 1.0);
+        }
         for rejected in &values[1..] {
-            assert_eq!(
-                *rejected, [0.0; 4],
-                "{stage}: invalid previous receiver geometry"
-            );
+            #[expect(
+                clippy::float_cmp,
+                reason = "Invalid previous receiver geometry must return the exact all-zero sentinel."
+            )]
+            {
+                assert_eq!(
+                    *rejected, [0.0; 4],
+                    "{stage}: invalid previous receiver geometry"
+                );
+            }
         }
     }
 }
@@ -986,7 +1013,7 @@ fn ssr_gpu_biased_ray_stays_collinear_and_clips_continuously() {
             let parallel_outside = clip_ssr_ray_to_frustum(vec3<f32>(-4.0, 0.0, -2.0), vec3<f32>(-4.0, 1.0, -2.0));
             result[3] = vec4<f32>(crossing.start.x, crossing.end.x, f32(crossing.valid), f32(parallel_outside.valid));
         ";
-        let result = execute_with_camera("trace", body, true, None, Some(state));
+        let result = execute_with_camera("trace", body, true, None, Some(&state));
         near(&result[0], &[0.03, 0.03, -2.0, 1.0]);
         near(&result[1], &[1.96, 0.03, -2.0, 1.0]);
         assert!(
@@ -997,7 +1024,13 @@ fn ssr_gpu_biased_ray_stays_collinear_and_clips_continuously() {
             result[2][1] < 1e-6,
             "biased start/end must lie on the same reflection ray"
         );
-        assert_eq!(result[2][2], 0.0);
+        #[expect(
+            clippy::float_cmp,
+            reason = "The shader converts the too-short ray validity flag directly from bool to zero or one."
+        )]
+        {
+            assert_eq!(result[2][2], 0.0);
+        }
         near(&result[3], &[-2.04, 1.96, 1.0, 0.0]);
         let boundaries = r"
             let near_crossing = clip_ssr_ray_to_frustum(vec3<f32>(0.0, 0.0, -2.0), vec3<f32>(0.0, 0.0, 2.0));
@@ -1008,7 +1041,7 @@ fn ssr_gpu_biased_ray_stays_collinear_and_clips_continuously() {
             let jitter_border = clip_ssr_ray_to_frustum(vec3<f32>(-2.03, 0.0, -2.0), vec3<f32>(-2.03, 0.01, -2.0));
             result[2] = vec4<f32>(f32(behind.valid), f32(jitter_border.valid), 0.0, 0.0);
         ";
-        let result = execute_with_camera("trace", boundaries, true, None, Some(state));
+        let result = execute_with_camera("trace", boundaries, true, None, Some(&state));
         near(&result[0], &[0.0, 0.0, -0.1, 1.0]);
         near(
             &result[1],

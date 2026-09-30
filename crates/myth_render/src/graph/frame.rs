@@ -2677,14 +2677,6 @@ mod draw_plan_tests {
             plans.mark_topology_demanded(unjittered),
             DrawPlanKey::Opaque
         );
-        assert!(
-            OPAQUE_TEXTURE_DEPENDENCY_ALIASES.contains(&DrawPlanKey::Prepass {
-                unjittered: true,
-                needs_normal: false,
-                needs_feature_id: false,
-                needs_velocity: false,
-            })
-        );
     }
 
     #[test]

@@ -73,10 +73,9 @@ impl Inspector {
         self.shapes
             .iter()
             .rev()
-            .filter_map(|shape| {
+            .find_map(|shape| {
                 find(&shape.shape, needle).filter(|pos| shape.clip_rect.contains(*pos))
             })
-            .next()
             .unwrap_or_else(|| panic!("visible inspector control not found: {needle}"))
     }
 

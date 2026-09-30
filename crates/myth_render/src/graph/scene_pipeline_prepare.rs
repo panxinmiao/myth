@@ -95,6 +95,10 @@ impl SceneRecipeOrdinal {
 
 /// Feature-owned Prepass L1 key. It is Copy and contains no WGPU owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The cache key must distinguish independent projection and attachment flags"
+)]
 pub(crate) struct PrepassPipelineL1Key {
     pub(crate) geometry_handle: GeometryHandle,
     pub(crate) geometry_asset_version: u32,

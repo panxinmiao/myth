@@ -113,22 +113,22 @@ impl RawFixture {
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba32Float,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            primitive: Default::default(),
+            primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
-            multisample: Default::default(),
+            multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         });
@@ -141,7 +141,7 @@ impl RawFixture {
     return textureLoad(depths, vec2<i32>(in.position.xy), 0).r;
 }
 ",
-            &Default::default(),
+            &crate::pipeline::shader_gen::ShaderCompilationOptions::default(),
         );
         let depth_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("analytic depth upload"),
@@ -153,24 +153,24 @@ impl RawFixture {
             vertex: wgpu::VertexState {
                 module: &depth_module,
                 entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &depth_module,
                 entry_point: Some("depth_main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[],
             }),
-            primitive: Default::default(),
+            primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: Default::default(),
+            multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         });
@@ -199,7 +199,7 @@ impl RawFixture {
             HEIGHT,
             wgpu::TextureFormat::Depth32Float,
         )
-        .create_view(&Default::default());
+        .create_view(&wgpu::TextureViewDescriptor::default());
         let normal = texture(
             "fixture normals",
             WIDTH,
@@ -328,11 +328,11 @@ impl RawFixture {
                 },
             ],
         });
-        let normal_view = normal.create_view(&Default::default());
-        let source_view = source.create_view(&Default::default());
-        let hiz_view = hiz.create_view(&Default::default());
-        let motion_view = motion.create_view(&Default::default());
-        let source_depth_view = source_depth.create_view(&Default::default());
+        let normal_view = normal.create_view(&wgpu::TextureViewDescriptor::default());
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let hiz_view = hiz.create_view(&wgpu::TextureViewDescriptor::default());
+        let motion_view = motion.create_view(&wgpu::TextureViewDescriptor::default());
+        let source_depth_view = source_depth.create_view(&wgpu::TextureViewDescriptor::default());
         let environment_view = environment.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::Cube),
             ..Default::default()
@@ -644,7 +644,10 @@ impl RawFixture {
             0,
             bytemuck::bytes_of(&*parameters.uniforms.read()),
         );
-        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("upload analytic fixture depth"),
@@ -663,7 +666,9 @@ impl RawFixture {
             pass.set_bind_group(0, &self.depth_input, &[]);
             pass.draw(0..3, 0..1);
         }
-        let output_view = self.output.create_view(&Default::default());
+        let output_view = self
+            .output
+            .create_view(&wgpu::TextureViewDescriptor::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("production raw SSGI"),
@@ -700,7 +705,7 @@ impl RawFixture {
         self.readback
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
-                sender.send(result).unwrap()
+                sender.send(result).unwrap();
             });
         self.gpu
             .device
@@ -777,11 +782,17 @@ fn ssgi_raw_preserves_visible_reach_and_continuous_radiance() {
         max_step < 0.15,
         "smooth subpixel motion produced a radiance step: {max_step}px"
     );
-    assert_eq!(
-        hole.0,
-        [0.0, 0.0, 0.0, 1.0],
-        "a depth hole cannot establish a hit"
-    );
+    #[expect(
+        clippy::float_cmp,
+        reason = "a rejected depth hit writes the exact black-environment sentinel"
+    )]
+    {
+        assert_eq!(
+            hole.0,
+            [0.0, 0.0, 0.0, 1.0],
+            "a depth hole cannot establish a hit"
+        );
+    }
     assert!(
         later_plane.0[1] > 0.0,
         "a rejected candidate must not terminate the ray"
@@ -838,11 +849,17 @@ fn ssgi_raw_reprojects_source_radiance_and_rejects_disoccluded_history() {
             },
         ] {
             let (actual, _) = fixture.render_with_history(direction, 1.6, 1.3, None, unavailable);
-            assert_eq!(
-                actual,
-                [0.0, 0.0, 0.0, 1.0],
-                "a missing or occluded source must use the black environment"
-            );
+            #[expect(
+                clippy::float_cmp,
+                reason = "unavailable or occluded history writes the exact black-environment sentinel"
+            )]
+            {
+                assert_eq!(
+                    actual,
+                    [0.0, 0.0, 0.0, 1.0],
+                    "a missing or occluded source must use the black environment"
+                );
+            }
         }
     }
 }
@@ -913,7 +930,13 @@ fn ssgi_raw_rejects_occluded_bilinear_taps_and_renormalizes_edges() {
                     ..history
                 },
             );
-            assert_eq!(hidden, [0.0, 0.0, 0.0, 1.0]);
+            #[expect(
+                clippy::float_cmp,
+                reason = "fully occluded history must produce the exact black-environment sentinel"
+            )]
+            {
+                assert_eq!(hidden, [0.0, 0.0, 0.0, 1.0]);
+            }
         }
     }
 
@@ -1026,13 +1049,25 @@ fn ssgi_raw_environment_fills_misses_and_blends_only_rejected_history() {
     };
     let (reference, hit_u) = fixture.render(direction, 1.6, 1.3);
     let (accepted, _) = fixture.render_with_history(direction, 1.6, 1.3, None, history);
-    assert_eq!(
-        accepted, reference,
-        "fully accepted history must be independent of the fallback environment"
-    );
+    #[expect(
+        clippy::float_cmp,
+        reason = "accepted history must be unchanged by an unused fallback environment"
+    )]
+    {
+        assert_eq!(
+            accepted, reference,
+            "fully accepted history must be independent of the fallback environment"
+        );
+    }
 
     let (miss, _) = fixture.render_with_history(direction, 1.6, 0.1, None, history);
-    assert_eq!(miss, [2.0, 2.0, 2.0, 1.0]);
+    #[expect(
+        clippy::float_cmp,
+        reason = "a ray miss returns the exact authored environment value"
+    )]
+    {
+        assert_eq!(miss, [2.0, 2.0, 2.0, 1.0]);
+    }
     let (unavailable, _) = fixture.render_with_history(
         direction,
         1.6,

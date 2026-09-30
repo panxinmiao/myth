@@ -125,28 +125,28 @@ fn hiz_gpu_preserves_odd_viewport_edges_and_traces_last_row() {
                 module: &depth_module,
                 entry_point: Some("vs_main"),
                 buffers: &[],
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &depth_module,
                 entry_point: Some("fs_main"),
                 targets: &[],
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
-            primitive: Default::default(),
+            primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: Default::default(),
+            multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         });
 
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Hi-Z populate viewport edges"),
@@ -187,7 +187,7 @@ fn hiz_gpu_preserves_odd_viewport_edges_and_traces_last_row() {
                     },
                 ],
             });
-            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(
@@ -243,7 +243,7 @@ fn hiz_gpu_preserves_odd_viewport_edges_and_traces_last_row() {
             pad_y = padded_height - 1,
         );
         let diagnostic = compute(device, &module(device, "hiz_diagnostic_contract", &source));
-        let hierarchy_view = hierarchy.create_view(&Default::default());
+        let hierarchy_view = hierarchy.create_view(&wgpu::TextureViewDescriptor::default());
         let size = u64::from(levels + 4) * 16;
         // Both camera types exercise the exact same production traversal.
         let mut outputs = Vec::new();
@@ -291,7 +291,7 @@ fn hiz_gpu_preserves_odd_viewport_edges_and_traces_last_row() {
                 ],
             });
             {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                 pass.set_pipeline(&diagnostic);
                 pass.set_bind_group(0, &bindings, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
@@ -303,27 +303,39 @@ fn hiz_gpu_preserves_odd_viewport_edges_and_traces_last_row() {
         for output in outputs {
             let values = readback(device, &output);
             for level in 0..levels {
-                assert_eq!(
-                    values[level as usize],
-                    [
-                        if width == 1 { 1.0 } else { 0.75 },
-                        if height == 1 { 1.0 } else { 0.5 },
-                        1.0,
-                        if width == 1 {
-                            0.5
-                        } else if height == 1 {
-                            0.75
-                        } else {
-                            0.0
-                        }
-                    ],
-                    "{width}x{height} mip {level}"
-                );
+                #[expect(
+                    clippy::float_cmp,
+                    reason = "min/max must select the exact authored binary fractions"
+                )]
+                {
+                    assert_eq!(
+                        values[level as usize],
+                        [
+                            if width == 1 { 1.0 } else { 0.75 },
+                            if height == 1 { 1.0 } else { 0.5 },
+                            1.0,
+                            if width == 1 {
+                                0.5
+                            } else if height == 1 {
+                                0.75
+                            } else {
+                                0.0
+                            }
+                        ],
+                        "{width}x{height} mip {level}"
+                    );
+                }
             }
             if width > 4 {
                 let hit_uvs = values[levels as usize + 2];
                 let ray_uvs_y = values[levels as usize + 3];
-                assert_eq!(hit_uvs[0], hit_uvs[1], "same geometry representative");
+                #[expect(
+                    clippy::float_cmp,
+                    reason = "both rays must select the identical depth-texel representative"
+                )]
+                {
+                    assert_eq!(hit_uvs[0], hit_uvs[1], "same geometry representative");
+                }
                 assert!(
                     ((hit_uvs[3] - hit_uvs[2]) * width as f32 - 0.1).abs() < 1e-4,
                     "radiance hit snapped to depth texel: {hit_uvs:?}"
@@ -333,18 +345,36 @@ fn hiz_gpu_preserves_odd_viewport_edges_and_traces_last_row() {
             }
             let hit = values[levels as usize];
             if width > 1 {
-                assert_eq!(
-                    hit[0], 1.0,
-                    "edge trace missed at {width}x{height}: {hit:?}"
-                );
+                #[expect(
+                    clippy::float_cmp,
+                    reason = "the GPU hit flag is an exact zero-or-one sentinel"
+                )]
+                {
+                    assert_eq!(
+                        hit[0], 1.0,
+                        "edge trace missed at {width}x{height}: {hit:?}"
+                    );
+                }
                 assert!((hit[2] - (height as f32 - 0.5) / height as f32).abs() < 1e-6);
-                assert_eq!(hit[3], 0.75);
+                #[expect(
+                    clippy::float_cmp,
+                    reason = "traversal must return the selected exact authored depth"
+                )]
+                {
+                    assert_eq!(hit[3], 0.75);
+                }
             }
-            assert_eq!(
-                values[levels as usize + 1],
-                [0.0; 4],
-                "padding must be empty"
-            );
+            #[expect(
+                clippy::float_cmp,
+                reason = "out-of-viewport padding is an exact zero sentinel"
+            )]
+            {
+                assert_eq!(
+                    values[levels as usize + 1],
+                    [0.0; 4],
+                    "padding must be empty"
+                );
+            }
         }
     }
 }
@@ -375,7 +405,7 @@ struct Input { inverse_projection: mat4x4<f32>, depths: vec4<f32>, quantized_dep
     for (projection, distances) in [
         (
             glam::Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1),
-            [0.1, 1.0, 10000.0, 100000.0],
+            [0.1, 1.0, 10000.0, 100_000.0],
         ),
         (
             glam::Mat4::perspective_rh(1.0, 1.0, 1000.0, 0.1),
@@ -387,7 +417,7 @@ struct Input { inverse_projection: mat4x4<f32>, depths: vec4<f32>, quantized_dep
         ),
         (
             glam::Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1),
-            [0.1, 1.0, 100000.0, 1677721.6],
+            [0.1, 1.0, 100_000.0, 1_677_721.6],
         ),
     ] {
         let mut data = projection.inverse().to_cols_array().to_vec();
@@ -428,9 +458,9 @@ struct Input { inverse_projection: mat4x4<f32>, depths: vec4<f32>, quantized_dep
                 },
             ],
         });
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bindings, &[]);
             pass.dispatch_workgroups(1, 1, 1);

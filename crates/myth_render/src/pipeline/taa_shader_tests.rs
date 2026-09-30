@@ -465,7 +465,7 @@ fn assert_rgb_close(actual: [f32; 4], expected: [f32; 4], tolerance: f32) {
             "channel {channel}: {actual:?}, expected {expected:?} within {tolerance}",
         );
     }
-    assert_eq!(actual[3], 1.0);
+    assert_eq!(actual[3].to_bits(), 1.0_f32.to_bits());
 }
 
 #[test]
@@ -490,7 +490,7 @@ fn taa_gpu_hdr_roundtrip_preserves_highlights_and_grayscale() {
         ] {
             fixture.output_format = format;
             let resolved = fixture.resolve("fs_main");
-            if brightness == 65_000.0 {
+            if brightness.to_bits() == 65_000.0_f32.to_bits() {
                 let direct = fixture.resolve("fs_roundtrip_test")[0];
                 eprintln!(
                     "TAA HDR {format:?}: input={expected}, direct={direct:?}, resolved={:?}",
@@ -612,7 +612,7 @@ fn taa_gpu_reflection_reactivity_is_opt_in_dilated_and_restores_alpha() {
         (reactive[0] - 0.25).abs() < (baseline[0] - 0.25).abs() * 0.1,
         "adjacent reflection mask failed to suppress receiver history: {reactive:?} vs {baseline:?}"
     );
-    assert_eq!(reactive[3], 1.0);
+    assert_eq!(reactive[3].to_bits(), 1.0_f32.to_bits());
 
     fixture.current[5][3] = 0.0;
     assert_rgb_close(fixture.resolve("fs_main")[4], baseline, 0.0);
@@ -730,7 +730,7 @@ fn depth_history_metric(
     };
     let p = f64::from(predicted);
     let expected = point(p);
-    let step = (predicted * 0.001).max(0.00000006);
+    let step = (predicted * 0.001).max(0.000_000_06);
     let upper = (predicted + step).min(1.0);
     let lower = (predicted * 0.5).max(predicted - step);
     let tolerance = 0.001_f64.max(0.05 * expected.distance(point(1.0))).max(
@@ -742,6 +742,7 @@ fn depth_history_metric(
     (base, slope, tolerance, metric)
 }
 
+#[expect(clippy::float_cmp, reason = "Compare exact shader acceptance flags and half-float predictions; numerical boundaries retain their existing tolerance.")]
 #[test]
 fn taa_gpu_scalar_depth_matches_reference_away_from_rounding_boundaries() {
     use glam::{Mat4, Vec3};
@@ -850,18 +851,7 @@ fn taa_gpu_scalar_depth_matches_reference_away_from_rounding_boundaries() {
                     result[2], predicted,
                     "GPU must use the half-float prediction"
                 );
-                if !boundary {
-                    stable_samples += 1;
-                    assert_eq!(
-                        result[0] > 0.5,
-                        expected,
-                        "new {projection_name} transformed={transformed} p={predicted} h={history} ratio={ratio}"
-                    );
-                    assert_eq!(
-                        result[0], result[1],
-                        "legacy disagreement away from boundary: {projection_name} transformed={transformed} p={predicted} h={history} ratio={ratio}"
-                    );
-                } else {
+                if boundary {
                     boundary_samples += 1;
                     if result[0] != result[1] {
                         boundary_disagreements += 1;
@@ -873,6 +863,17 @@ fn taa_gpu_scalar_depth_matches_reference_away_from_rounding_boundaries() {
                             "new scalar error exceeds a rounding boundary: ratio={ratio}"
                         );
                     }
+                } else {
+                    stable_samples += 1;
+                    assert_eq!(
+                        result[0] > 0.5,
+                        expected,
+                        "new {projection_name} transformed={transformed} p={predicted} h={history} ratio={ratio}"
+                    );
+                    assert_eq!(
+                        result[0], result[1],
+                        "legacy disagreement away from boundary: {projection_name} transformed={transformed} p={predicted} h={history} ratio={ratio}"
+                    );
                 }
             }
         }
@@ -883,6 +884,7 @@ fn taa_gpu_scalar_depth_matches_reference_away_from_rounding_boundaries() {
     assert!(stable_samples >= 300);
 }
 
+#[expect(clippy::float_cmp, reason = "Both shaders emit exact acceptance flags; differences must not be hidden by a tolerance.")]
 #[test]
 fn taa_gpu_scalar_depth_preserves_world_floor_and_extreme_w_clamp() {
     let cases = [
@@ -931,6 +933,7 @@ fn taa_gpu_scalar_depth_preserves_world_floor_and_extreme_w_clamp() {
     }
 }
 
+#[expect(clippy::float_cmp, reason = "The rejection result is an exact shader validity flag.")]
 #[test]
 fn taa_gpu_scalar_depth_avoids_large_translation_world_subtraction_loss() {
     let translation = glam::Mat4::from_translation(glam::Vec3::splat(10_000_000.0));

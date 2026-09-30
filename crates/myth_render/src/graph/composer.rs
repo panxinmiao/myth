@@ -1971,7 +1971,7 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.resource_manager.frame_index(),
                 &self.ctx.scene.ssgi.uniforms,
                 (self.frame_config.width, self.frame_config.height),
-                taa_snapshot.and_then(|snapshot| snapshot.previous_color()),
+                taa_snapshot.and_then(super::passes::taa::TaaSnapshot::previous_color),
                 GlobalStateKey::new(self.ctx.render_state.id, self.ctx.extracted_scene.scene_id),
             )
         });

@@ -80,7 +80,7 @@ fn cs_contract() {
         layout: None,
         module: &module,
         entry_point: Some("cs_contract"),
-        compilation_options: Default::default(),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
         cache: None,
     });
     let camera = RenderStateUniforms {
@@ -127,7 +127,7 @@ fn cs_contract() {
         });
         let mut data = pixel.map(|v| half::f16::from_f32(v).to_bits()).repeat(16);
         if far_metadata {
-            data[2 * 4 + 2] = half::f16::from_f32(100001.0_f32.log2()).to_bits();
+            data[2 * 4 + 2] = half::f16::from_f32(100_001.0_f32.log2()).to_bits();
         }
         gpu.queue.write_texture(
             texture.as_image_copy(),
@@ -139,7 +139,7 @@ fn cs_contract() {
             },
             texture.size(),
         );
-        texture.create_view(&Default::default())
+        texture.create_view(&wgpu::TextureViewDescriptor::default())
     };
     let history = history_texture("SSGI test indirect", [2.0, 1.0, 0.5, 8.0], false);
     let metadata = history_texture(
@@ -165,8 +165,8 @@ fn cs_contract() {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         })
-        .create_view(&Default::default());
-    let point = device.create_sampler(&Default::default());
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let point = device.create_sampler(&wgpu::SamplerDescriptor::default());
     let output = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("SSGI test results"),
         size: 64,
@@ -231,7 +231,7 @@ fn cs_contract() {
     let globals = group(0, &global_entries);
     let local = group(1, &local_entries);
     let results = group(2, &result_entries);
-    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     {
         let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("SSGI fixture depth clear"),
@@ -248,7 +248,7 @@ fn cs_contract() {
         });
     }
     {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &globals, &[]);
         pass.set_bind_group(1, &local, &[]);
@@ -261,7 +261,7 @@ fn cs_contract() {
     readback
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).unwrap()
+            sender.send(result).unwrap();
         });
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     receiver.recv().unwrap().unwrap();
@@ -276,13 +276,25 @@ fn cs_contract() {
         values[8] < 1e-5,
         "all four phases must round-trip at odd edges"
     );
-    assert_eq!(
-        values[9], 1.0,
-        "far history must survive half-float metadata"
-    );
+    #[expect(
+        clippy::float_cmp,
+        reason = "history acceptance is an exact zero-or-one shader flag"
+    )]
+    {
+        assert_eq!(
+            values[9], 1.0,
+            "far history must survive half-float metadata"
+        );
+    }
     assert_eq!(&values[12..15], &[2.0, 1.0, 0.5]);
-    assert_eq!(
-        values[15], 9.0,
-        "history grows across camera rotation, forward motion and phase change"
-    );
+    #[expect(
+        clippy::float_cmp,
+        reason = "history length is an exactly representable integer count"
+    )]
+    {
+        assert_eq!(
+            values[15], 9.0,
+            "history grows across camera rotation, forward motion and phase change"
+        );
+    }
 }

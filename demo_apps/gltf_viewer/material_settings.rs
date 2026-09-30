@@ -63,6 +63,10 @@ pub(super) fn show(ui: &mut egui::Ui, material: &PhysicalMaterial) {
     if settings != original_settings {
         *material.settings_mut() = settings;
     }
+    #[expect(
+        clippy::float_cmp,
+        reason = "Publish every actual UI edit, including changes smaller than an epsilon"
+    )]
     if cutoff != original_cutoff {
         material.set_alpha_test(cutoff);
     }

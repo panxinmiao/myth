@@ -356,16 +356,7 @@ mod gpu_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{hiz_extent, hiz_mip_count};
-
-    #[test]
-    fn extends_mip_chain_until_minimum_size() {
-        assert_eq!(hiz_mip_count(1, 1), 1);
-        assert_eq!(hiz_mip_count(17, 17), 2);
-        assert_eq!(hiz_mip_count(64, 32), 3);
-        assert_eq!(hiz_mip_count(1920, 1080), 8);
-        assert_eq!(hiz_mip_count(3840, 2160), 9);
-    }
+    use super::hiz_extent;
 
     #[test]
     fn viewport_edges_remain_inside_every_native_mip() {
@@ -393,8 +384,5 @@ mod tests {
                 );
             }
         }
-        assert_eq!(hiz_extent(1920, 1080), (1920, 1152, 8));
-        assert_eq!(hiz_extent(1, 16384), (1, 16384, 11));
-        assert_eq!(hiz_extent(16384, 17), (16384, 32, 11));
     }
 }

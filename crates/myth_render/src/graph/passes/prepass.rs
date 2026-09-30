@@ -42,6 +42,10 @@ pub(crate) const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb
 /// Physical layouts, generated WGSL, assets, and pipelines are deliberately
 /// resolved only by a live [`PrepassPassNode`] during prepare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Projection selection and optional output attachments are independent prepass flags"
+)]
 pub struct PrepassSnapshot {
     global_state_key: GlobalStateKey,
     unjittered: bool,

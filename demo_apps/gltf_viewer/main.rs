@@ -175,43 +175,42 @@ struct TextureInfo {
 
 /// Lightweight discriminant for the AA mode combo-box (no payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(non_camel_case_types)]
 enum AaModeType {
     None,
-    FXAA,
-    MSAA,
-    MSAA_FXAA,
-    TAA,
-    TAA_FXAA,
+    Fxaa,
+    Msaa,
+    MsaaFxaa,
+    Taa,
+    TaaFxaa,
 }
 
 impl AaModeType {
     const fn label(self) -> &'static str {
         match self {
             Self::None => "Off",
-            Self::FXAA => "FXAA",
-            Self::MSAA => "MSAA 4x",
-            Self::MSAA_FXAA => "MSAA+FXAA",
-            Self::TAA => "TAA",
-            Self::TAA_FXAA => "TAA+FXAA",
+            Self::Fxaa => "FXAA",
+            Self::Msaa => "MSAA 4x",
+            Self::MsaaFxaa => "MSAA+FXAA",
+            Self::Taa => "TAA",
+            Self::TaaFxaa => "TAA+FXAA",
         }
     }
 
     /// All variants, in display order.
     const ALL: &[Self] = &[
         Self::None,
-        Self::FXAA,
-        Self::MSAA,
-        Self::MSAA_FXAA,
-        Self::TAA,
-        Self::TAA_FXAA,
+        Self::Fxaa,
+        Self::Msaa,
+        Self::MsaaFxaa,
+        Self::Taa,
+        Self::TaaFxaa,
     ];
 
     /// Post-process variants that require the HighFidelity path.
     fn requires_post_processing(self) -> bool {
         matches!(
             self,
-            Self::FXAA | Self::MSAA_FXAA | Self::TAA | Self::TAA_FXAA
+            Self::Fxaa | Self::MsaaFxaa | Self::Taa | Self::TaaFxaa
         )
     }
 }
@@ -228,7 +227,7 @@ struct InspectorAaCache {
 impl Default for InspectorAaCache {
     fn default() -> Self {
         Self {
-            current: AaModeType::TAA_FXAA,
+            current: AaModeType::TaaFxaa,
             msaa_samples: 4,
             fxaa: FxaaSettings::default(),
             taa: TaaSettings::default(),
@@ -241,13 +240,11 @@ impl InspectorAaCache {
     fn build_mode(&self) -> AntiAliasingMode {
         match self.current {
             AaModeType::None => AntiAliasingMode::None,
-            AaModeType::FXAA => AntiAliasingMode::FXAA(self.fxaa.clone()),
-            AaModeType::MSAA => AntiAliasingMode::MSAA(self.msaa_samples),
-            AaModeType::MSAA_FXAA => {
-                AntiAliasingMode::MSAA_FXAA(self.msaa_samples, self.fxaa.clone())
-            }
-            AaModeType::TAA => AntiAliasingMode::TAA(self.taa.clone()),
-            AaModeType::TAA_FXAA => AntiAliasingMode::TAA_FXAA(self.taa.clone(), self.fxaa.clone()),
+            AaModeType::Fxaa => AntiAliasingMode::FXAA(self.fxaa),
+            AaModeType::Msaa => AntiAliasingMode::MSAA(self.msaa_samples),
+            AaModeType::MsaaFxaa => AntiAliasingMode::MSAA_FXAA(self.msaa_samples, self.fxaa),
+            AaModeType::Taa => AntiAliasingMode::TAA(self.taa),
+            AaModeType::TaaFxaa => AntiAliasingMode::TAA_FXAA(self.taa, self.fxaa),
         }
     }
 }
@@ -257,6 +254,10 @@ impl InspectorAaCache {
 // ============================================================================
 
 /// glTF Viewer application state
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Playback, visibility and renderer toggles are independent user controls."
+)]
 struct GltfViewer {
     /// UI Pass (egui rendering)
     ui_pass: UiPass,
@@ -406,7 +407,7 @@ impl AppHandler for GltfViewer {
 
         // Load default HDR environment map (fire-and-forget)
         let env_handle = engine.assets.load_texture(
-            format!("{}envs/royal_esplanade_2k.hdr.jpg", ASSET_PATH),
+            format!("{ASSET_PATH}envs/royal_esplanade_2k.hdr.jpg"),
             ColorSpace::Srgb,
             false,
         );
@@ -483,7 +484,7 @@ impl AppHandler for GltfViewer {
 
             // Render settings
             ibl_enabled: true,
-            light_node: light_node,
+            light_node,
             render_path: RenderPath::default(),
             vsync: false, // examples default to vsync off
             anisotropy_clamp: 1,
@@ -609,7 +610,7 @@ impl AppHandler for GltfViewer {
             let ui_frame = self.ui_pass.begin_frame(winit_window);
             let ((), ui_output) = ui_frame.run(|root_ui| {
                 let egui_ctx = root_ui.ctx();
-                self.handle_drag_and_drop(egui_ctx, engine.assets.clone());
+                self.handle_drag_and_drop(egui_ctx, &engine.assets);
                 self.render_ui(egui_ctx, engine);
             });
             self.ui_pass.end_frame(winit_window, ui_output);
@@ -726,7 +727,7 @@ impl GltfViewer {
                     self.loading_state = LoadingState::Idle;
                 }
                 ViewerEvent::ModelList(Err(e)) => {
-                    log::error!("Failed to load model list: {}", e);
+                    log::error!("Failed to load model list: {e}");
                     self.loading_state = LoadingState::Error(e);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -736,10 +737,10 @@ impl GltfViewer {
                 }
                 #[cfg(target_arch = "wasm32")]
                 ViewerEvent::PrefabLoaded { name, prefab } => {
-                    self.instantiate_prefab(scene, assets, name, prefab);
+                    self.instantiate_prefab(scene, assets, &name, &prefab);
                 }
                 ViewerEvent::EnvTextureReady { name, handle } => {
-                    log::info!("Environment texture ready: {}", name);
+                    log::info!("Environment texture ready: {name}");
                     self.env_texture = Some(handle);
                     self.skybox_file_name = Some(name);
                     scene.environment.set_env_map(Some(handle));
@@ -757,7 +758,7 @@ impl GltfViewer {
                     }
                 }
                 ViewerEvent::LutTextureReady { name, handle } => {
-                    log::info!("LUT texture ready: {}", name);
+                    log::info!("LUT texture ready: {name}");
                     scene.tone_mapping.set_lut_texture(Some(handle));
                 }
             }
@@ -769,9 +770,9 @@ impl GltfViewer {
                 let name = name.clone();
                 let prefab = (*prefab_arc).clone();
                 self.pending_prefab = None;
-                self.instantiate_prefab(scene, assets, name, prefab);
+                self.instantiate_prefab(scene, assets, &name, &prefab);
             } else if let Some(err) = assets.prefabs.get_error(handle) {
-                log::error!("Failed to load model '{}': {}", name, err);
+                log::error!("Failed to load model '{name}': {err}");
                 self.loading_state = LoadingState::Error(err);
                 self.pending_prefab = None;
             }
@@ -789,8 +790,8 @@ impl GltfViewer {
         &mut self,
         scene: &mut Scene,
         assets: &AssetServer,
-        display_name: String,
-        prefab: SharedPrefab,
+        display_name: &str,
+        prefab: &SharedPrefab,
     ) {
         // Clear previous model
         if let Some(gltf_node) = self.gltf_node {
@@ -803,10 +804,10 @@ impl GltfViewer {
         self.inspector_target = None;
 
         // Instantiate new model
-        let gltf_node = scene.instantiate(&prefab);
+        let gltf_node = scene.instantiate(prefab);
 
         self.gltf_node = Some(gltf_node);
-        self.model_name = Some(display_name.clone());
+        self.model_name = Some(display_name.to_string());
         self.current_animation = 0;
 
         // Auto-play the first animation clip if available
@@ -838,7 +839,7 @@ impl GltfViewer {
         self.collect_inspector_targets(scene, assets, gltf_node);
 
         self.loading_state = LoadingState::Idle;
-        log::info!("Instantiated model: {}", display_name);
+        log::info!("Instantiated model: {display_name}");
     }
 
     /// Loads a model from a URL or local path using the engine's fire-and-forget API.
@@ -857,10 +858,10 @@ impl GltfViewer {
 
             #[cfg(not(target_arch = "wasm32"))]
             ModelSource::Local(path) => {
-                let display_name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "Unknown".to_string());
+                let display_name = path.file_name().map_or_else(
+                    || "Unknown".to_string(),
+                    |n| n.to_string_lossy().to_string(),
+                );
                 self.loading_state = LoadingState::LoadingModel(display_name.clone());
                 let handle = assets.load_gltf(path.to_string_lossy().to_string());
                 self.pending_prefab = Some((display_name, handle));
@@ -912,7 +913,7 @@ impl GltfViewer {
     }
 
     /// Handles file drag-and-drop onto the viewer (Native & WASM).
-    fn handle_drag_and_drop(&mut self, ctx: &egui::Context, assets: AssetServer) {
+    fn handle_drag_and_drop(&mut self, ctx: &egui::Context, assets: &AssetServer) {
         // Visual hint while a file hovers over the window
         if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
             let painter = ctx.layer_painter(egui::LayerId::new(
@@ -944,11 +945,11 @@ impl GltfViewer {
     }
 
     /// Processes a file dropped onto the viewer window.
-    fn process_dropped_file(&mut self, file: &egui::DroppedFile, assets: AssetServer) {
+    fn process_dropped_file(&mut self, file: &egui::DroppedFile, assets: &AssetServer) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = &file.path {
-            log::info!("File dropped (Native): {:?}", path);
-            self.load_model(ModelSource::Local(path.clone()), &assets);
+            log::info!("File dropped (Native): {}", path.display());
+            self.load_model(ModelSource::Local(path.clone()), assets);
         }
 
         #[cfg(target_arch = "wasm32")]
@@ -956,7 +957,7 @@ impl GltfViewer {
             log::info!("File dropped (WASM): {}, {} bytes", file.name, bytes.len());
             self.load_model(
                 ModelSource::Local(file.name.clone(), bytes.to_vec()),
-                &assets,
+                assets,
             );
         } else {
             log::warn!(
@@ -984,7 +985,7 @@ impl GltfViewer {
         while let Some(node_handle) = stack.pop() {
             // 收集子节点
             if let Some(node) = scene.node(node_handle) {
-                stack.extend(node.children().iter().cloned());
+                stack.extend(node.children().iter().copied());
             }
 
             // 收集 Mesh 的材质
@@ -998,8 +999,7 @@ impl GltfViewer {
                         .materials
                         .get(mat_handle)
                         .and_then(|m| m.name.clone())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| format!("Material_{:?}", mat_handle));
+                        .map_or_else(|| format!("Material_{mat_handle:?}"), |s| s.to_string());
 
                     self.inspector_materials.push(MaterialInfo {
                         handle: mat_handle,
@@ -1044,8 +1044,7 @@ impl GltfViewer {
                 .textures
                 .get(tex_handle)
                 .and_then(|t| t.name.clone())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("{}:texture_{}", mat_name, i));
+                .map_or_else(|| format!("{mat_name}:texture_{i}"), |s| s.to_string());
 
             self.inspector_textures.push(TextureInfo {
                 handle: tex_handle,
@@ -1146,13 +1145,13 @@ impl GltfViewer {
                                     LoadingState::LoadingModel(name) => {
                                         ui.horizontal(|ui| {
                                             ui.spinner();
-                                            ui.label(format!("Loading {}...", name));
+                                            ui.label(format!("Loading {name}..."));
                                         });
                                     }
                                     LoadingState::Error(e) => {
                                         ui.colored_label(
                                             egui::Color32::RED,
-                                            format!("⚠ Error: {}", e),
+                                            format!("⚠ Error: {e}"),
                                         );
                                     }
                                     LoadingState::Idle => {}
@@ -1187,8 +1186,7 @@ impl GltfViewer {
                                                 let name = file_handle
                                                     .path()
                                                     .file_name()
-                                                    .map(|n| n.to_string_lossy().to_string())
-                                                    .unwrap_or_else(|| "Unknown".to_string());
+                                                    .map_or_else(|| "Unknown".to_string(), |n| n.to_string_lossy().to_string());
                                                 let handle = assets_clone.load_gltf(path);
                                                 let _ = tx.send(ViewerEvent::ModelLoading {
                                                     name,
@@ -1226,7 +1224,7 @@ impl GltfViewer {
                                 }
 
                                 if let Some(name) = &self.model_name {
-                                    ui.label(format!("Current: {}", name));
+                                    ui.label(format!("Current: {name}"));
                                 } else {
                                     ui.label("No model loaded");
                                 }
@@ -1311,7 +1309,7 @@ impl GltfViewer {
                                     SkyboxMode::Equirectangular => {
                                         // 显示当前纹理状态
                                         if let Some(name) = &self.skybox_file_name {
-                                            ui.label(format!("Env: {}", name));
+                                            ui.label(format!("Env: {name}"));
                                         } else if self.env_texture.is_some() {
                                             ui.label("(Using default env map)");
                                         } else {
@@ -1419,12 +1417,7 @@ impl GltfViewer {
                                                         file_handle
                                                             .path()
                                                             .file_name()
-                                                            .map(|n| {
-                                                                n.to_string_lossy().to_string()
-                                                            })
-                                                            .unwrap_or_else(|| {
-                                                                "Unknown".to_string()
-                                                            })
+                                                            .map_or_else(|| "Unknown".to_string(), |n| n.to_string_lossy().to_string())
                                                     }
                                                     #[cfg(target_arch = "wasm32")]
                                                     {
@@ -1432,6 +1425,7 @@ impl GltfViewer {
                                                     }
                                                 };
 
+                                                #[expect(clippy::case_sensitive_file_extension_comparisons, reason = "Preserve the existing case-sensitive HDR and compound .hdr.jpg loader dispatch.")]
                                                 let is_hdr = name.ends_with(".hdr")
                                                     || name.ends_with(".hdr.jpg");
 
@@ -1567,53 +1561,51 @@ impl GltfViewer {
 
                                     ui.separator();
 
-                                    if let Some(gltf_node) = self.gltf_node {
-                                        if let Some(mixer) =
-                                            scene.animation_mixers.get_mut(gltf_node)
-                                        {
-                                            // checkbox for each animation clip
-                                            for anim in &self.animations {
-                                                // if let Some(action) = mixer.get_control_by_name(anim) {
-                                                ui.horizontal(|ui| {
-                                                    if let Some(action) =
-                                                        mixer.get_control_by_name(anim)
+                                    if let Some(gltf_node) = self.gltf_node
+                                        && let Some(mixer) = scene.animation_mixers.get_mut(gltf_node)
+                                    {
+                                        // checkbox for each animation clip
+                                        for anim in &self.animations {
+                                            // if let Some(action) = mixer.get_control_by_name(anim) {
+                                            ui.horizontal(|ui| {
+                                                if let Some(action) =
+                                                    mixer.get_control_by_name(anim)
+                                                {
+                                                    let is_active = action.is_active();
+                                                    let mut current_active = is_active;
+
+                                                    ui.checkbox(&mut current_active, "");
+
+                                                    let name = if anim.len() > 20 {
+                                                        format!(
+                                                            "{}... ({:.2}s)",
+                                                            &anim[..20],
+                                                            action.time
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{} ({:.2}s)",
+                                                            anim, action.time
+                                                        )
+                                                    };
+
+                                                    if ui
+                                                        .selectable_label(current_active, name)
+                                                        .clicked()
                                                     {
-                                                        let is_active = action.is_active();
-                                                        let mut current_active = is_active;
+                                                        mixer.stop_all();
+                                                        current_active = !current_active;
+                                                    }
 
-                                                        ui.checkbox(&mut current_active, "");
-
-                                                        let name = if anim.len() > 20 {
-                                                            format!(
-                                                                "{}... ({:.2}s)",
-                                                                &anim[..20],
-                                                                action.time
-                                                            )
+                                                    if current_active != is_active {
+                                                        if current_active {
+                                                            mixer.play(anim);
                                                         } else {
-                                                            format!(
-                                                                "{} ({:.2}s)",
-                                                                anim, action.time
-                                                            )
-                                                        };
-
-                                                        if ui
-                                                            .selectable_label(current_active, name)
-                                                            .clicked()
-                                                        {
-                                                            mixer.stop_all();
-                                                            current_active = !current_active;
-                                                        }
-
-                                                        if current_active != is_active {
-                                                            if current_active {
-                                                                mixer.play(anim);
-                                                            } else {
-                                                                mixer.stop(anim);
-                                                            }
+                                                            mixer.stop(anim);
                                                         }
                                                     }
-                                                });
-                                            }
+                                                }
+                                            });
                                         }
                                     }
                                 }
@@ -1660,6 +1652,9 @@ impl GltfViewer {
 
                             // --- Anisotropy slider ---
                             ui.horizontal(|ui| {
+                                const ANISO_VALUES: [u16; 5] = [1, 2, 4, 8, 16];
+                                const ANISO_LABELS: [&str; 5] =
+                                    ["Off (1×)", "2×", "4×", "8×", "16×"];
                                 ui.label("Anisotropy:");
                                 let mut aniso_index = match self.anisotropy_clamp {
                                     1 => 0,
@@ -1668,9 +1663,6 @@ impl GltfViewer {
                                     8 => 3,
                                     _ => 4,
                                 };
-                                const ANISO_VALUES: [u16; 5] = [1, 2, 4, 8, 16];
-                                const ANISO_LABELS: [&str; 5] =
-                                    ["Off (1×)", "2×", "4×", "8×", "16×"];
                                 egui::ComboBox::from_id_salt("anisotropy_selector")
                                     .width(80.0)
                                     .selected_text(ANISO_LABELS[aniso_index])
@@ -1708,7 +1700,7 @@ impl GltfViewer {
                                 if is_basic_forward
                                     && self.aa_cache.current.requires_post_processing()
                                 {
-                                    self.aa_cache.current = AaModeType::MSAA;
+                                    self.aa_cache.current = AaModeType::Msaa;
                                 }
 
                                 let mut changed = false;
@@ -1741,9 +1733,9 @@ impl GltfViewer {
 
                                 // Detail panels for the selected mode.
                                 match self.aa_cache.current {
-                                    AaModeType::FXAA
-                                    | AaModeType::MSAA_FXAA
-                                    | AaModeType::TAA_FXAA => {
+                                    AaModeType::Fxaa
+                                    | AaModeType::MsaaFxaa
+                                    | AaModeType::TaaFxaa => {
                                         ui.horizontal(|ui| {
                                             ui.label("FXAA Quality:");
                                             let cur = self.aa_cache.fxaa.quality();
@@ -1772,7 +1764,7 @@ impl GltfViewer {
                                 }
 
                                 match self.aa_cache.current {
-                                    AaModeType::TAA | AaModeType::TAA_FXAA => {
+                                    AaModeType::Taa | AaModeType::TaaFxaa => {
                                         ui.horizontal(|ui| {
                                             ui.label("Feedback Weight:");
                                             if ui
@@ -1795,10 +1787,10 @@ impl GltfViewer {
                                 // Synchronise the assembled mode to the active camera.
                                 if changed {
                                     let mode = self.aa_cache.build_mode();
-                                    if let Some(cam_handle) = scene.active_camera {
-                                        if let Some(cam) = scene.cameras.get_mut(cam_handle) {
-                                            cam.set_aa_mode(mode.clone());
-                                        }
+                                    if let Some(cam_handle) = scene.active_camera
+                                        && let Some(cam) = scene.cameras.get_mut(cam_handle)
+                                    {
+                                        cam.set_aa_mode(mode);
                                     }
                                 }
                             }
@@ -1868,81 +1860,74 @@ impl GltfViewer {
                                         if ui.button("Remove LUT").clicked() {
                                             scene.tone_mapping.set_lut_texture(None);
                                         }
-                                    } else {
-                                        if ui.button("📂 Load LUT...").clicked() {
-                                            let tx = self.event_tx.clone();
-                                            let assets_clone = assets.clone();
-                                            execute_future(async move {
-                                                let file = rfd::AsyncFileDialog::new()
-                                                    .add_filter("LUT Files", &["cube", "bin"])
-                                                    .pick_file()
-                                                    .await;
+                                    } else if ui.button("📂 Load LUT...").clicked() {
+                                        let tx = self.event_tx.clone();
+                                        let assets_clone = assets.clone();
+                                        execute_future(async move {
+                                            let file = rfd::AsyncFileDialog::new()
+                                                .add_filter("LUT Files", &["cube", "bin"])
+                                                .pick_file()
+                                                .await;
 
-                                                if let Some(file_handle) = file {
-                                                    let name = {
-                                                        #[cfg(not(target_arch = "wasm32"))]
-                                                        {
-                                                            file_handle
-                                                                .path()
-                                                                .file_name()
-                                                                .map(|n| {
-                                                                    n.to_string_lossy().to_string()
-                                                                })
-                                                                .unwrap_or_else(|| {
-                                                                    "Unknown.cube".to_string()
-                                                                })
-                                                        }
-                                                        #[cfg(target_arch = "wasm32")]
-                                                        {
-                                                            file_handle.file_name()
-                                                        }
-                                                    };
-
-                                                    // Native: fire-and-forget via path
+                                            if let Some(file_handle) = file {
+                                                let name = {
                                                     #[cfg(not(target_arch = "wasm32"))]
                                                     {
-                                                        let path_str = file_handle
+                                                        file_handle
                                                             .path()
-                                                            .to_string_lossy()
-                                                            .to_string();
-                                                        let handle =
-                                                            assets_clone.load_lut_texture(path_str);
-                                                        let _ =
-                                                            tx.send(ViewerEvent::LutTextureReady {
-                                                                name,
-                                                                handle,
-                                                            });
+                                                            .file_name()
+                                                            .map_or_else(|| "Unknown.cube".to_string(), |n| n.to_string_lossy().to_string())
                                                     }
-
-                                                    // WASM: load from bytes (async)
                                                     #[cfg(target_arch = "wasm32")]
                                                     {
-                                                        let data = file_handle.read().await;
-                                                        match assets_clone
-                                                            .load_lut_texture_from_bytes_async(
-                                                                &name, data,
-                                                            )
-                                                            .await
-                                                        {
-                                                            Ok(handle) => {
-                                                                let _ = tx.send(
-                                                                    ViewerEvent::LutTextureReady {
-                                                                        name,
-                                                                        handle,
-                                                                    },
-                                                                );
-                                                            }
-                                                            Err(e) => {
-                                                                log::error!(
-                                                                    "Failed to load LUT: {}",
-                                                                    e
-                                                                );
-                                                            }
+                                                        file_handle.file_name()
+                                                    }
+                                                };
+
+                                                // Native: fire-and-forget via path
+                                                #[cfg(not(target_arch = "wasm32"))]
+                                                {
+                                                    let path_str = file_handle
+                                                        .path()
+                                                        .to_string_lossy()
+                                                        .to_string();
+                                                    let handle =
+                                                        assets_clone.load_lut_texture(path_str);
+                                                    let _ =
+                                                        tx.send(ViewerEvent::LutTextureReady {
+                                                            name,
+                                                            handle,
+                                                        });
+                                                }
+
+                                                // WASM: load from bytes (async)
+                                                #[cfg(target_arch = "wasm32")]
+                                                {
+                                                    let data = file_handle.read().await;
+                                                    match assets_clone
+                                                        .load_lut_texture_from_bytes_async(
+                                                            &name, data,
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(handle) => {
+                                                            let _ = tx.send(
+                                                                ViewerEvent::LutTextureReady {
+                                                                    name,
+                                                                    handle,
+                                                                },
+                                                            );
+                                                        }
+                                                        Err(e) => {
+                                                            log::error!(
+                                                                "Failed to load LUT: {}",
+                                                                e
+                                                            );
                                                         }
                                                     }
                                                 }
-                                            });
-                                        }
+                                            }
+                                        });
                                     }
 
                                     // --- Vignette ---
@@ -2264,7 +2249,7 @@ impl GltfViewer {
 
                                 #[cfg(not(target_arch = "wasm32"))]
                                 {
-                                    println!("Render Graph:\n{}", graph_dump);
+                                    println!("Render Graph:\n{graph_dump}");
                                 }
                             } else {
                                 println!("Failed to dump render graph");
@@ -2358,7 +2343,7 @@ impl GltfViewer {
                                 if let Some(target) = &self.inspector_target {
                                     match target {
                                         InspectorTarget::Node(handle) => {
-                                            self.render_node_details(ui, scene, *handle, assets);
+                                            Self::render_node_details(ui, scene, *handle, assets);
                                         }
                                         InspectorTarget::Material(handle) => {
                                             self.render_material_details(ui, assets, *handle);
@@ -2390,8 +2375,7 @@ impl GltfViewer {
 
         let name = scene
             .name(node)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("Node_{:?}", node));
+            .map_or_else(|| format!("Node_{node:?}"), ToString::to_string);
 
         // 确定节点图标
         let icon = if scene.mesh(node).is_some() {
@@ -2404,7 +2388,7 @@ impl GltfViewer {
             "📁"
         };
 
-        let label = format!("{} {}", icon, name);
+        let label = format!("{icon} {name}");
         let is_selected = self.inspector_target == Some(InspectorTarget::Node(node));
 
         if node_data.children().is_empty() {
@@ -2430,7 +2414,6 @@ impl GltfViewer {
 
     /// 渲染节点详情
     fn render_node_details(
-        &self,
         ui: &mut egui::Ui,
         scene: &mut Scene,
         node: NodeHandle,
@@ -2442,7 +2425,7 @@ impl GltfViewer {
         };
 
         let name = scene.name(node).unwrap_or("Unnamed");
-        ui.heading(format!("📦 {}", name));
+        ui.heading(format!("📦 {name}"));
         ui.separator();
 
         // Transform 信息
@@ -2513,8 +2496,7 @@ impl GltfViewer {
                         .materials
                         .get(mesh.material)
                         .and_then(|m| m.name.clone())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "Unknown".to_string());
+                        .map_or_else(|| "Unknown".to_string(), |s| s.to_string());
                     ui.label(mat_name);
                     ui.end_row();
                 });
@@ -2538,9 +2520,8 @@ impl GltfViewer {
         let name = material
             .name
             .clone()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "Unnamed Material".to_string());
-        ui.heading(format!("🎨 {}", name));
+            .map_or_else(|| "Unnamed Material".to_string(), |s| s.to_string());
+        ui.heading(format!("🎨 {name}"));
         ui.separator();
 
         // let settings = material.settings();
@@ -2628,8 +2609,10 @@ impl GltfViewer {
                             self.sss_profiles
                                 .iter()
                                 .find(|(pid, _, _)| *pid == id)
-                                .map(|(_, name, _)| name.clone())
-                                .unwrap_or_else(|| format!("Profile {}", id.0.get()))
+                                .map_or_else(
+                                    || format!("Profile {}", id.0.get()),
+                                    |(_, name, _)| name.clone(),
+                                )
                         } else {
                             "None".to_string()
                         };
@@ -2735,10 +2718,10 @@ impl GltfViewer {
                     ui.end_row();
                     let builder = &mut ResourceBuilder::new();
                     m.define_bindings(builder);
-                    for b in builder.bindings.iter() {
+                    for b in &builder.bindings {
                         if let BindingResource::Texture(source) = &b.resource {
                             let name = b.name;
-                            ui.label(format!("{}:", name));
+                            ui.label(format!("{name}:"));
 
                             if let Some(s) = source {
                                 match s {
@@ -2767,7 +2750,7 @@ impl GltfViewer {
                                             ui.label("None");
                                         }
                                     }
-                                    _ => {
+                                    TextureSource::Attachment(..) => {
                                         ui.label("Non-asset texture");
                                     }
                                 }
@@ -2775,7 +2758,7 @@ impl GltfViewer {
 
                             // });
                             ui.end_row();
-                        };
+                        }
                     }
                 }
             });
@@ -2803,7 +2786,7 @@ impl GltfViewer {
             })
             .unwrap_or("Unnamed");
 
-        ui.heading(format!("🖼 {}", name));
+        ui.heading(format!("🖼 {name}"));
         ui.separator();
 
         let image_info = assets.images.get(texture.image);

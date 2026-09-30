@@ -67,6 +67,7 @@ struct LightingStatistics {
 fn render_diffuse_lighting(tail: LightingTail) -> Vec<LightingStatistics> {
     const SIZE: u32 = 64;
     const FRAMES: u32 = 100;
+    const IMAGE_BYTES: u64 = (SIZE * SIZE * 8) as u64;
     let dark_frames = match tail {
         LightingTail::Extinguish(frames) => frames,
         LightingTail::Disocclude => 1,
@@ -127,7 +128,7 @@ fn render_diffuse_lighting(tail: LightingTail) -> Vec<LightingStatistics> {
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
@@ -139,9 +140,9 @@ fn render_diffuse_lighting(tail: LightingTail) -> Vec<LightingStatistics> {
                 },
                 targets: &targets,
             }),
-            primitive: Default::default(),
+            primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
-            multisample: Default::default(),
+            multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         })
@@ -218,10 +219,10 @@ fn render_diffuse_lighting(tail: LightingTail) -> Vec<LightingStatistics> {
         &motion,
         &vec![[0.0, 0.0, 0.025, 1.0]; (SIZE * SIZE * 4) as usize],
     );
-    let raw_view = raw.create_view(&Default::default());
-    let normal_view = normals.create_view(&Default::default());
-    let motion_view = motion.create_view(&Default::default());
-    let depth_view = depth.create_view(&Default::default());
+    let raw_view = raw.create_view(&wgpu::TextureViewDescriptor::default());
+    let normal_view = normals.create_view(&wgpu::TextureViewDescriptor::default());
+    let motion_view = motion.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
     let banks: Vec<_> = (0..2)
         .map(|_| {
             [
@@ -232,14 +233,20 @@ fn render_diffuse_lighting(tail: LightingTail) -> Vec<LightingStatistics> {
         .collect();
     let bank_views: Vec<_> = banks
         .iter()
-        .map(|bank| bank.each_ref().map(|t| t.create_view(&Default::default())))
+        .map(|bank| {
+            bank.each_ref()
+                .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
+        })
         .collect();
     let filtered: Vec<_> = (0..4)
         .map(|_| [texture(SIZE, SSGI_TEXTURE_FORMAT)])
         .collect();
     let filtered_views: Vec<_> = filtered
         .iter()
-        .map(|bank| bank.each_ref().map(|t| t.create_view(&Default::default())))
+        .map(|bank| {
+            bank.each_ref()
+                .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
+        })
         .collect();
     let uniform = |contents| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -270,7 +277,7 @@ fn render_diffuse_lighting(tail: LightingTail) -> Vec<LightingStatistics> {
             resource: camera_buffer.as_entire_binding(),
         }],
     });
-    let point = device.create_sampler(&Default::default());
+    let point = device.create_sampler(&wgpu::SamplerDescriptor::default());
     let linear = device.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
@@ -360,7 +367,7 @@ fn render_diffuse_lighting(tail: LightingTail) -> Vec<LightingStatistics> {
                 .collect()
         })
         .collect();
-    let mut clear = device.create_command_encoder(&Default::default());
+    let mut clear = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     {
         let _pass = clear.begin_render_pass(&wgpu::RenderPassDescriptor {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -402,7 +409,6 @@ fn render_diffuse_lighting(tail: LightingTail) -> Vec<LightingStatistics> {
         pass.set_bind_group(1, local, &[]);
         pass.draw(0..3, 0..1);
     };
-    const IMAGE_BYTES: u64 = (SIZE * SIZE * 8) as u64;
     let sample_count = 1 + usize::from(dark_frames > 0);
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -453,7 +459,7 @@ fn render_diffuse_lighting(tail: LightingTail) -> Vec<LightingStatistics> {
         settings.set_history_flags(u32::from(frame > 0));
         gpu.queue
             .write_buffer(&params, 0, bytemuck::bytes_of(&*settings.uniforms.read()));
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let destination = (frame & 1) as usize;
         draw(
             &mut encoder,
@@ -495,7 +501,7 @@ fn render_diffuse_lighting(tail: LightingTail) -> Vec<LightingStatistics> {
     readback
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).unwrap()
+            sender.send(result).unwrap();
         });
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     receiver.recv().unwrap().unwrap();
@@ -503,8 +509,9 @@ fn render_diffuse_lighting(tail: LightingTail) -> Vec<LightingStatistics> {
     let value = |sample: usize, image: usize, x: u32, y: u32, channel: usize| {
         let offset = (sample * 2 + image) * IMAGE_BYTES as usize
             + ((y * SIZE + x) as usize * 4 + channel) * 2;
-        half::f16::from_bits(u16::from_le_bytes([mapped[offset], mapped[offset + 1]])).to_f32()
-            as f64
+        f64::from(
+            half::f16::from_bits(u16::from_le_bytes([mapped[offset], mapped[offset + 1]])).to_f32(),
+        )
     };
     let pixels: Vec<_> = (4..SIZE - 4)
         .flat_map(|y| (4..SIZE * 3 / 4 - 4).map(move |x| (x, y)))

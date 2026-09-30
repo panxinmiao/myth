@@ -240,7 +240,7 @@ impl Scene {
         );
         let views: Vec<_> = [&current, &history, &motion, &depth, &history_depth]
             .into_iter()
-            .map(|texture| texture.create_view(&Default::default()))
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
             .collect();
         let mut setup_bytes = [0_u8; 16];
         setup_bytes[0..4].copy_from_slice(&(width as f32).to_le_bytes());
@@ -278,23 +278,23 @@ impl Scene {
                     module: &setup_module,
                     entry_point: Some("vs_main"),
                     buffers: &[],
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &setup_module,
                     entry_point: Some(entry),
                     targets: colors,
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
                 }),
-                primitive: Default::default(),
+                primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: Some(true),
                     depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: Default::default(),
-                    bias: Default::default(),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
                 }),
-                multisample: Default::default(),
+                multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
             })
@@ -304,7 +304,7 @@ impl Scene {
             &[color_target(), color_target(), color_target()],
         );
         let initialize_history = setup_pipeline("fs_history_depth", &[]);
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         for (pipeline, colors, depth_view) in [
             (&initialize, &views[..3], &views[3]),
             (&initialize_history, &views[..0], &views[4]),
@@ -408,17 +408,17 @@ impl Scene {
                     module: &module,
                     entry_point: Some("vs_main"),
                     buffers: &[],
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
                     entry_point: Some("fs_main"),
                     targets: &[color_target()],
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
                 }),
-                primitive: Default::default(),
+                primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
-                multisample: Default::default(),
+                multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
             })
@@ -428,7 +428,7 @@ impl Scene {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let nearest = device.create_sampler(&Default::default());
+        let nearest = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let mut entries: Vec<_> = views
             .iter()
             .enumerate()
@@ -465,7 +465,7 @@ impl Scene {
         });
         let output_views = outputs
             .each_ref()
-            .map(|texture| texture.create_view(&Default::default()));
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
         Self {
             pipelines,
             bindings,
@@ -506,7 +506,7 @@ impl Scene {
     }
 
     fn measure(&self, gpu: &BenchGpu) -> [Vec<f64>; 2] {
-        let mut warmup = gpu.device.create_command_encoder(&Default::default());
+        let mut warmup = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         for pair in 0..WARMUP_PAIRS {
             for variant in [pair % 2, 1 - pair % 2] {
                 self.encode(&mut warmup, variant, None);
@@ -535,7 +535,7 @@ impl Scene {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let mut variants = Vec::new();
         for pair in 0..SAMPLE_PAIRS {
             for variant in [pair % 2, 1 - pair % 2] {
@@ -578,7 +578,7 @@ impl Scene {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         for (i, output) in self.outputs.iter().enumerate() {
             encoder.copy_texture_to_buffer(
                 output.as_image_copy(),
@@ -635,7 +635,7 @@ impl Scene {
                 bind_group_layouts: &[Some(&bind_layout)],
                 immediate_size: 0,
             });
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         for (variant, source) in sources.iter().enumerate() {
             let module = gpu
                 .device
@@ -654,7 +654,7 @@ impl Scene {
                         module: &module,
                         entry_point: Some("vs_main"),
                         buffers: &[],
-                        compilation_options: Default::default(),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &module,
@@ -664,11 +664,11 @@ impl Scene {
                             blend: None,
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
-                        compilation_options: Default::default(),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
                     }),
-                    primitive: Default::default(),
+                    primitive: wgpu::PrimitiveState::default(),
                     depth_stencil: None,
-                    multisample: Default::default(),
+                    multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
                     cache: None,
                 });
@@ -722,7 +722,7 @@ fn map_readback(gpu: &BenchGpu, buffer: &wgpu::Buffer) -> Vec<u8> {
     buffer
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).unwrap()
+            sender.send(result).unwrap();
         });
     gpu.device
         .poll(wgpu::PollType::wait_indefinitely())

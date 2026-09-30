@@ -15,10 +15,11 @@ const SAMPLE_COUNT: u32 = 2048;
 const MAX_ERROR_PIXELS: f64 = 3.0;
 const MAX_STEP_PIXELS: f64 = 3.0;
 
+// All measurements are in projected pixels.
 struct ReflectionPrecision {
-    max_error_pixels: f64,
-    max_step_pixels: f64,
-    near_zero_step_pixels: [f64; 4],
+    max_error: f64,
+    max_step: f64,
+    near_zero_step: [f64; 4],
 }
 
 fn measure_reflection_precision(
@@ -73,7 +74,7 @@ fn fs_reflect(in: VertexOutput) -> @location(0) vec4<f32> {
                 module: &module,
                 entry_point: Some("vs_main"),
                 buffers: &[],
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -83,11 +84,11 @@ fn fs_reflect(in: VertexOutput) -> @location(0) vec4<f32> {
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
-            primitive: Default::default(),
+            primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
-            multisample: Default::default(),
+            multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         })
@@ -121,8 +122,8 @@ fn fs_reflect(in: VertexOutput) -> @location(0) vec4<f32> {
         wgpu::TextureFormat::Rgba32Float,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
-    let normal_view = normals.create_view(&Default::default());
-    let reflected_view = reflected.create_view(&Default::default());
+    let normal_view = normals.create_view(&wgpu::TextureViewDescriptor::default());
+    let reflected_view = reflected.create_view(&wgpu::TextureViewDescriptor::default());
     let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("prepass normal precision input"),
         layout: &reflect_pipeline.get_bind_group_layout(0),
@@ -138,7 +139,7 @@ fn fs_reflect(in: VertexOutput) -> @location(0) vec4<f32> {
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     for (pipeline, view, input) in [
         (&store_pipeline, &normal_view, None),
         (&reflect_pipeline, &reflected_view, Some(&bindings)),
@@ -179,7 +180,7 @@ fn fs_reflect(in: VertexOutput) -> @location(0) vec4<f32> {
     readback
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |result| {
-            sender.send(result).unwrap()
+            sender.send(result).unwrap();
         });
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     receiver.recv().unwrap().unwrap();
@@ -189,9 +190,9 @@ fn fs_reflect(in: VertexOutput) -> @location(0) vec4<f32> {
     // projection advances less than 0.1 px per fixture sample.
     let focal_pixels = 1080.0 / (2.0 * 30.0_f64.to_radians().tan());
     let mut precision = ReflectionPrecision {
-        max_error_pixels: 0.0,
-        max_step_pixels: 0.0,
-        near_zero_step_pixels: [0.0; 4],
+        max_error: 0.0,
+        max_step: 0.0,
+        near_zero_step: [0.0; 4],
     };
     let mut previous: Option<glam::DVec2> = None;
     for (index, direction) in directions[..SAMPLE_COUNT as usize].iter().enumerate() {
@@ -200,9 +201,9 @@ fn fs_reflect(in: VertexOutput) -> @location(0) vec4<f32> {
             glam::DVec2::new((2.0 * angle).sin() / -(2.0 * angle).cos(), 0.0) * focal_pixels;
         let actual = glam::DVec2::new(f64::from(direction[0]), f64::from(direction[1]))
             * (focal_pixels / -f64::from(direction[2]));
-        precision.max_error_pixels = precision.max_error_pixels.max(actual.distance(expected));
+        precision.max_error = precision.max_error.max(actual.distance(expected));
         if let Some(previous) = previous {
-            precision.max_step_pixels = precision.max_step_pixels.max(actual.distance(previous));
+            precision.max_step = precision.max_step.max(actual.distance(previous));
         }
         previous = Some(actual);
     }
@@ -210,7 +211,7 @@ fn fs_reflect(in: VertexOutput) -> @location(0) vec4<f32> {
         glam::DVec2::new(f64::from(direction[0]), f64::from(direction[1]))
             * (focal_pixels / -f64::from(direction[2]))
     };
-    for (index, step) in precision.near_zero_step_pixels.iter_mut().enumerate() {
+    for (index, step) in precision.near_zero_step.iter_mut().enumerate() {
         *step = project(directions[SAMPLE_COUNT as usize + index * 2])
             .distance(project(directions[SAMPLE_COUNT as usize + index * 2 + 1]));
     }
@@ -231,32 +232,29 @@ fn prepass_normals_keep_grazing_reflections_continuous() {
     let legacy = measure_reflection_precision(&gpu, wgpu::TextureFormat::Rgba8Unorm);
     eprintln!(
         "normal format {NORMAL_FORMAT:?}: error {:.3} px, step {:.3} px, near-zero {:?} px; legacy RGBA8: error {:.3} px, step {:.3} px, near-zero {:?} px",
-        production.max_error_pixels,
-        production.max_step_pixels,
-        production.near_zero_step_pixels,
-        legacy.max_error_pixels,
-        legacy.max_step_pixels,
-        legacy.near_zero_step_pixels,
+        production.max_error,
+        production.max_step,
+        production.near_zero_step,
+        legacy.max_error,
+        legacy.max_step,
+        legacy.near_zero_step,
     );
     assert!(
-        legacy.max_error_pixels > MAX_ERROR_PIXELS && legacy.max_step_pixels > MAX_STEP_PIXELS,
+        legacy.max_error > MAX_ERROR_PIXELS && legacy.max_step > MAX_STEP_PIXELS,
         "negative control must expose the previous eight-bit storage discontinuity"
     );
     assert!(
-        production.max_error_pixels <= MAX_ERROR_PIXELS,
+        production.max_error <= MAX_ERROR_PIXELS,
         "{NORMAL_FORMAT:?} reflected-position error {:.3} px exceeds {MAX_ERROR_PIXELS} px",
-        production.max_error_pixels,
+        production.max_error,
     );
     assert!(
-        production.max_step_pixels <= MAX_STEP_PIXELS,
+        production.max_step <= MAX_STEP_PIXELS,
         "{NORMAL_FORMAT:?} reflected-position step {:.3} px exceeds {MAX_STEP_PIXELS} px",
-        production.max_step_pixels,
+        production.max_step,
     );
     assert!(
-        production
-            .near_zero_step_pixels
-            .iter()
-            .all(|step| *step < 0.25),
+        production.near_zero_step.iter().all(|step| *step < 0.25),
         "nearly zero normal components must preserve subpixel reflection continuity"
     );
 }
