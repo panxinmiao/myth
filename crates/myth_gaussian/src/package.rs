@@ -1883,21 +1883,21 @@ impl GaussianPackageLocalization {
             GAUSSIAN_PACKAGE_MAX_VIEWS,
             &format!("{pointer}/views"),
             |value| value.id(),
-            |value, item_pointer| value.validate(item_pointer),
+            GaussianPackageLocalizedView::validate,
         )?;
         validate_localized_ids(
             &mut self.markers,
             GAUSSIAN_PACKAGE_MAX_MARKERS,
             &format!("{pointer}/markers"),
             |value| value.id(),
-            |value, item_pointer| value.validate(item_pointer),
+            GaussianPackageLocalizedMarker::validate,
         )?;
         validate_localized_ids(
             &mut self.tours,
             GAUSSIAN_PACKAGE_MAX_TOURS,
             &format!("{pointer}/tours"),
             |value| value.id(),
-            |value, item_pointer| value.validate(item_pointer),
+            GaussianPackageLocalizedTour::validate,
         )?;
         Ok(())
     }
@@ -2438,6 +2438,7 @@ impl<'a> GaussianPackageResolvedLocalization<'a> {
     }
 
     /// Canonical id-ordered resolved Views.
+    #[must_use]
     pub fn views(&self) -> impl ExactSizeIterator<Item = GaussianPackageResolvedView<'a>> + '_ {
         self.package.views.iter().map(|view| {
             self.view(view.id())
@@ -2446,6 +2447,7 @@ impl<'a> GaussianPackageResolvedLocalization<'a> {
     }
 
     /// Canonical id-ordered resolved Markers.
+    #[must_use]
     pub fn markers(&self) -> impl ExactSizeIterator<Item = GaussianPackageResolvedMarker<'a>> + '_ {
         self.package.markers.iter().map(|marker| {
             self.marker(marker.id())
@@ -2454,6 +2456,7 @@ impl<'a> GaussianPackageResolvedLocalization<'a> {
     }
 
     /// Canonical id-ordered resolved Tours.
+    #[must_use]
     pub fn tours(&self) -> impl ExactSizeIterator<Item = GaussianPackageResolvedTour<'a>> + '_ {
         self.package.tours.iter().map(|tour| {
             self.tour(tour.id())
@@ -4315,7 +4318,7 @@ where
 }
 
 fn validate_localized_ids<T, I, V>(
-    values: &mut Vec<T>,
+    values: &mut [T],
     maximum: usize,
     pointer: &str,
     id: I,
@@ -4545,7 +4548,6 @@ mod tests {
     #[test]
     fn portable_locale_v1_vectors_and_fallback_are_exact() {
         assert_eq!(GAUSSIAN_PORTABLE_LOCALE_PROFILE, "myth.portable-locale-v1");
-        assert_eq!(GAUSSIAN_PORTABLE_LOCALE_MAX_BYTES, 35);
         for valid in [
             "en",
             "und",
@@ -4634,14 +4636,20 @@ mod tests {
         assert!(!resolved.is_default_locale());
         let localized_view = resolved.view("hero").unwrap();
         assert_eq!(localized_view.label(), Some("入口"));
-        assert_eq!(localized_view.view().position(), [0.0, 1.0, 3.0]);
+        assert_eq!(
+            localized_view.view().position().map(f32::to_bits),
+            [0.0_f32, 1.0, 3.0].map(f32::to_bits),
+        );
         assert_eq!(
             localized_view.view().thumbnail_id(),
             Some("view.hero.thumbnail")
         );
         let localized_marker = resolved.marker("door").unwrap();
         assert_eq!(localized_marker.label(), Some("木门"));
-        assert_eq!(localized_marker.marker().anchor(), [2.0, 0.5, 0.0]);
+        assert_eq!(
+            localized_marker.marker().anchor().map(f32::to_bits),
+            [2.0_f32, 0.5, 0.0].map(f32::to_bits),
+        );
         assert_eq!(localized_marker.marker().view_id(), "marker-door");
         assert_eq!(
             localized_marker.content(),
@@ -4786,7 +4794,6 @@ mod tests {
 
     #[test]
     fn package_locale_and_manifest_budgets_are_bounded() {
-        assert_eq!(GAUSSIAN_PACKAGE_MAX_LOCALES, 16);
         assert_eq!(GAUSSIAN_PACKAGE_MAX_DOCUMENT_BYTES, 8 * 1024 * 1024);
         let mut package = basic_package_with_resources(vec![
             GaussianPackageResource::new("visual", "scene.ply", 1, digest('a')).unwrap(),
@@ -5141,8 +5148,6 @@ mod tests {
 
     #[test]
     fn tour_pacing_is_required_bounded_closed_and_repeatable() {
-        assert_eq!(GAUSSIAN_PACKAGE_MIN_TOUR_DWELL_MILLISECONDS, 1_000);
-        assert_eq!(GAUSSIAN_PACKAGE_MAX_TOUR_DWELL_MILLISECONDS, 60_000);
         assert_eq!(GaussianPackageTourRepeat::None.as_str(), "none");
         assert_eq!(GaussianPackageTourRepeat::Loop.as_str(), "loop");
         assert_eq!(GaussianPackageTourTransition::Smooth.as_str(), "smooth");

@@ -1240,6 +1240,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "Zero is the exact inside-region or inactive-view distance sentinel"
+    )]
     fn lod_distance_stays_in_the_region_domain_when_representation_bounds_are_tighter() {
         let mut current = two_level_stream(None);
         let broad = GaussianStreamBounds::new([-1.0, -1.0, -1.0], [1.0, 1.0, 10.0]).unwrap();
@@ -1265,6 +1269,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "Zero is the exact inside-region or inactive-view distance sentinel"
+    )]
     fn invisible_regions_keep_active_getters_empty_but_form_a_reference_plan() {
         let stream = two_level_stream(Some(1.0));
         let plan = plan_myth_gaussian_stream_lods(

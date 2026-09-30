@@ -1392,8 +1392,13 @@ mod tests {
         assert_eq!(resolved.resolved_locale().as_str(), "zh-CN");
         assert_eq!(resolved.view("hero").unwrap().label(), Some("入口"));
         assert_eq!(
-            resolved.view("hero").unwrap().view().position(),
-            [0.0, 0.0, 2.0]
+            resolved
+                .view("hero")
+                .unwrap()
+                .view()
+                .position()
+                .map(f32::to_bits),
+            [0.0_f32, 0.0, 2.0].map(f32::to_bits)
         );
     }
 
