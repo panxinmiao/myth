@@ -54,6 +54,7 @@ impl PreviewController {
     }
 
     /// Timeline audition uses the ordinary isolated preview, but runs no logic.
+    #[must_use]
     pub fn for_sequence(playing: bool) -> Self {
         Self {
             paused: !playing,
@@ -61,6 +62,7 @@ impl PreviewController {
         }
     }
 
+    #[must_use]
     pub fn paused(&self) -> bool {
         self.paused
     }

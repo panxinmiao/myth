@@ -208,7 +208,7 @@ pub async fn create_project(
     name: String,
     renderer: ProjectRendererSettings,
 ) -> Result<WorkspaceInstall> {
-    create_starter_project(path, name, renderer, false).await
+    Box::pin(create_starter_project(path, name, renderer, false)).await
 }
 
 /// Create from a reviewed wizard request, rechecking the destination immediately
@@ -220,8 +220,10 @@ pub async fn create_from_request(
     use super::manager::ProjectTemplate;
     let path = request.destination().map_err(project_error)?;
     match request.template {
-        ProjectTemplate::Empty => create_starter_project(path, request.name, renderer, true).await,
-        ProjectTemplate::Basic3D => create_project(path, request.name, renderer).await,
+        ProjectTemplate::Empty => {
+            Box::pin(create_starter_project(path, request.name, renderer, true)).await
+        }
+        ProjectTemplate::Basic3D => Box::pin(create_project(path, request.name, renderer)).await,
         ProjectTemplate::Showcase(template) => Box::pin(create_named_showcase_project(
             path, request.name, showcase_scenes::bundled_asset_root(), template, renderer,
         )).await,
@@ -243,7 +245,7 @@ async fn create_starter_project(
             error
         }
     })?;
-    publish_created_project(install, staging).await
+    Box::pin(publish_created_project(install, staging)).await
 }
 
 /// Reopen a project, restoring a valid workspace selection or its startup scene.
@@ -559,5 +561,5 @@ async fn create_named_showcase_project(
         session,
         loaded,
     };
-    publish_created_project(install, staging).await
+    Box::pin(publish_created_project(install, staging)).await
 }

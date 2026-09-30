@@ -223,12 +223,12 @@ async fn duplication_includes_unsaved_animation_edits_and_move_preserves_id() {
     );
     assert!(original.session.is_dirty());
     let duplicate_path = original.project.root().join("scenes/copy.mythscene");
-    let duplicate = project_workspace::duplicate_scene(
+    let duplicate = Box::pin(project_workspace::duplicate_scene(
         original.project.clone(),
         original.session.clone(),
         "Copy".into(),
         duplicate_path.clone(),
-    )
+    ))
     .await
     .unwrap();
     let duplicate_id = duplicate.active_scene.unwrap();
@@ -411,12 +411,12 @@ async fn path_collisions_and_failed_scene_loads_keep_catalog_and_authoring_uncha
     let scene_path = current.session.path.clone().unwrap();
     let scene_bytes = std::fs::read(&scene_path).unwrap();
     assert!(
-        project_workspace::duplicate_scene(
+        Box::pin(project_workspace::duplicate_scene(
             current.project.clone(),
             current.session.clone(),
             "Collision".into(),
             scene_path.clone(),
-        )
+        ))
         .await
         .is_err()
     );
@@ -467,12 +467,12 @@ async fn catalog_failure_leaves_old_session_and_reports_completed_scene_file() {
         .open(&manifest_path)
         .unwrap();
     let destination = current.project.root().join("scenes/orphan.mythscene");
-    let error = project_workspace::duplicate_scene(
+    let error = Box::pin(project_workspace::duplicate_scene(
         current.project.clone(),
         current.session.clone(),
         "Orphan".into(),
         destination.clone(),
-    )
+    ))
     .await
     .err()
     .expect("another application is holding the catalog against replacement");

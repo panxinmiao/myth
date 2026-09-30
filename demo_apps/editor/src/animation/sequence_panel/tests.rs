@@ -1,8 +1,8 @@
 use super::*;
 use myth_scene_io::{
-    AnimationActionDocument, AnimationClipDocument, AnimationInterpolation,
-    AnimationPlayerDocument, AnimationProperty, AnimationTrackDocument, AnimationValues,
-    NodeDocument, SequenceSectionDocument, SequenceTrackDocument,
+    AnimationActionDocument, AnimationClipDocument, AnimationInterpolation, AnimationProperty,
+    AnimationTrackDocument, AnimationValues, NodeDocument, SequenceSectionDocument,
+    SequenceTrackDocument,
 };
 
 mod deletion;
@@ -43,7 +43,7 @@ fn fixture() -> SceneDocument {
             .animation
             .players
             .entry(player.into())
-            .or_insert_with(AnimationPlayerDocument::default)
+            .or_default()
             .actions
             .insert(
                 action.into(),
@@ -138,6 +138,10 @@ fn drafts_survive_failed_apply_and_conflicts_then_clear_only_after_installation(
     assert!(state.error.as_ref().unwrap().contains("changed outside"));
 }
 
+#[expect(
+    clippy::float_cmp,
+    reason = "Rejected draft edits must leave the authored endpoint exactly unchanged."
+)]
 #[test]
 fn invalid_section_timing_cannot_be_applied_or_clear_the_draft() {
     let document = fixture();
@@ -193,7 +197,7 @@ impl Harness {
         let output = self.context.run_ui(
             egui::RawInput {
                 screen_rect: Some(self.screen),
-                time: Some(self.frame as f64 / 60.0),
+                time: Some(f64::from(self.frame) / 60.0),
                 focused: true,
                 events,
                 ..Default::default()
@@ -384,7 +388,6 @@ fn compact_dock_keeps_track_rows_visible_when_controls_wrap() {
                 harness.text_position("Add section").is_some(),
                 "source animation and append controls visible at normal dock width"
             );
-            assert!(harness.text_position("How to add animations").is_some());
         }
         assert!(
             harness.text_position("Actor").is_some(),

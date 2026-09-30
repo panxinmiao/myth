@@ -48,7 +48,7 @@ async fn render_walk_to_desk() {
                 {"op":"set_transform", "node":alias("fill"), "local":trs([-3.0,3.0,0.5],[1.0;3])},
                 {"op":"set_light", "node":alias("fill"), "parameters":{"color":[0.75,0.84,1], "intensity":4, "kind":{"kind":"point", "range":18}, "cast_shadows":false}},
                 {"op":"create_node", "alias":"camera", "kind":"camera", "name":"Walk to desk"},
-                {"op":"set_camera", "node":alias("camera"), "parameters":{"projection":"perspective", "fov_radians":0.66, "aspect":1.7777778, "near":0.1, "far":100, "ortho_size":10}},
+                {"op":"set_camera", "node":alias("camera"), "parameters":{"projection":"perspective", "fov_radians":0.66, "aspect":1.777_777_8, "near":0.1, "far":100, "ortho_size":10}},
                 {"op":"set_camera_aa", "node":alias("camera"), "anti_aliasing":{"mode":"fxaa", "quality":"high"}},
                 {"op":"set_transform", "node":alias("camera"), "local":trs([5.0,3.3,-6.4],[1.0;3])},
                 {"op":"camera_look_at", "node":alias("camera"), "target_world":[0,0.8,-0.5], "up_world":[0,1,0]},
@@ -133,7 +133,7 @@ async fn render_walk_to_desk() {
         .await
         .unwrap();
     let mut sampler = AnimationInspection::default();
-    let mut samples = Vec::new();
+    let mut captures = Vec::new();
     // Rendering order intentionally differs from scene time. Both paths must
     // yield the same root and skin-local TRS regardless of previous sampling.
     for (name, frame) in [
@@ -177,14 +177,14 @@ async fn render_walk_to_desk() {
             image::ColorType::Rgba8,
         )
         .unwrap();
-        samples.push(json!({
+        captures.push(json!({
             "phase":name, "frame":frame, "seconds":time, "png":filename,
             "root":root_pose, "compared_joint_count":joints.len(),
             "rgba_sha256":format!("{:x}",Sha256::digest(&pixels))
         }));
     }
-    assert_ne!(samples[0]["rgba_sha256"], samples[1]["rgba_sha256"]);
-    assert_ne!(samples[1]["rgba_sha256"], samples[2]["rgba_sha256"]);
+    assert_ne!(captures[0]["rgba_sha256"], captures[1]["rgba_sha256"]);
+    assert_ne!(captures[1]["rgba_sha256"], captures[2]["rgba_sha256"]);
     std::fs::write(
         directory.join("acceptance.json"),
         serde_json::to_vec_pretty(&json!({
@@ -193,7 +193,7 @@ async fn render_walk_to_desk() {
             "sequence":"performance", "arrival_seconds":arrival,
             "source_walk":"ual1/in_place/walk", "source_idle":"ual1/in_place/idle",
             "shot_and_inspection_poses_match":true,
-            "save_reopen_document_equal":true, "samples":samples,
+            "save_reopen_document_equal":true, "samples":captures,
             "model_service_calls":0,
             "scope":"Deterministic straight-line placement and skeletal Walk-to-Idle; no navigation or foot IK."
         }))

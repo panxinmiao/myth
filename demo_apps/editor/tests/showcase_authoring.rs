@@ -113,11 +113,11 @@ async fn prism_component_tool_creates_optical_materials_without_replacing_author
     let mut original = authored();
     add_prism(&mut original, "folio");
     add_prism(&mut original, "unrelated-folio");
-    let (mut session, _) = showcase_authoring::add_components(
+    let (mut session, _) = Box::pin(showcase_authoring::add_components(
         directory.session(original.clone()),
         "folio",
         ComponentKind::PrismOptics,
-    )
+    ))
     .await
     .unwrap();
     assert_eq!(session.document.settings, original.settings);
@@ -150,15 +150,22 @@ async fn prism_component_tool_creates_optical_materials_without_replacing_author
     assert!(session.redo());
     let before = session.document.clone();
     assert!(
-        showcase_authoring::add_components(session.clone(), "folio", ComponentKind::PrismOptics)
-            .await
-            .is_err()
+        Box::pin(showcase_authoring::add_components(
+            session.clone(),
+            "folio",
+            ComponentKind::PrismOptics
+        ))
+        .await
+        .is_err()
     );
     assert_eq!(session.document, before);
-    let (independent, _) =
-        showcase_authoring::add_components(session, "unrelated-folio", ComponentKind::PrismOptics)
-            .await
-            .unwrap();
+    let (independent, _) = Box::pin(showcase_authoring::add_components(
+        session,
+        "unrelated-folio",
+        ComponentKind::PrismOptics,
+    ))
+    .await
+    .unwrap();
     assert_eq!(independent.document.behaviors.len(), 2);
     assert_ne!(
         independent.document.behaviors[0].asset_refs,
@@ -171,11 +178,11 @@ async fn lantern_component_tool_binds_editable_lights_to_locators_and_roundtrips
     let directory = Directory::new();
     let mut original = authored();
     add_lantern(&mut original, "court");
-    let (mut session, loaded) = showcase_authoring::add_components(
+    let (mut session, loaded) = Box::pin(showcase_authoring::add_components(
         directory.session(original.clone()),
         "court",
         ComponentKind::LanternLighting,
-    )
+    ))
     .await
     .unwrap();
     assert_eq!(session.document.settings, original.settings);
@@ -256,16 +263,20 @@ async fn missing_or_ambiguous_component_names_fail_before_scene_changes() {
     add_prism(&mut document, "folio");
     let original = directory.session(document.clone());
     assert!(
-        showcase_authoring::add_components(original.clone(), "unknown", ComponentKind::PrismOptics)
-            .await
-            .is_err()
+        Box::pin(showcase_authoring::add_components(
+            original.clone(),
+            "unknown",
+            ComponentKind::PrismOptics
+        ))
+        .await
+        .is_err()
     );
     assert!(
-        showcase_authoring::add_components(
+        Box::pin(showcase_authoring::add_components(
             original.clone(),
             "folio",
             ComponentKind::LanternLighting
-        )
+        ))
         .await
         .is_err()
     );
@@ -286,11 +297,11 @@ async fn missing_or_ambiguous_component_names_fail_before_scene_changes() {
         .push(second.id.clone());
     duplicate.nodes.push(second);
     assert!(
-        showcase_authoring::add_components(
+        Box::pin(showcase_authoring::add_components(
             directory.session(duplicate),
             "folio",
             ComponentKind::PrismOptics
-        )
+        ))
         .await
         .err()
         .expect("ambiguous name must fail")
@@ -323,9 +334,10 @@ async fn recipes_work_on_freshly_imported_original_models_without_demo_scene_bui
                 .unwrap();
         let selected = session.selected.clone().unwrap();
         let before = session.document.clone();
-        let (session, mut loaded) = showcase_authoring::add_components(session, &selected, kind)
-            .await
-            .unwrap();
+        let (session, mut loaded) =
+            Box::pin(showcase_authoring::add_components(session, &selected, kind))
+                .await
+                .unwrap();
         assert_eq!(session.document.settings, before.settings);
         assert_eq!(session.document.active_camera, None);
         assert_eq!(session.document.animation, before.animation);

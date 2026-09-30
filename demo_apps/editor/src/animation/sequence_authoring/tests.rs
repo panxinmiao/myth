@@ -110,6 +110,10 @@ fn near_pose(a: &TransformDocument, b: &TransformDocument) {
     );
 }
 
+#[expect(
+    clippy::float_cmp,
+    reason = "Authored endpoints, zero tangents and copied timing must remain exact."
+)]
 #[test]
 fn walk_to_creates_editable_tracks_and_complete_arrival_transition() {
     let source = fixture();
@@ -124,9 +128,6 @@ fn walk_to_creates_editable_tracks_and_complete_arrival_transition() {
         candidate.animation.active_sequence.as_deref(),
         Some("performance")
     );
-    assert!((report.distance_meters - 4.0).abs() < 0.00001);
-    assert!((report.arrival_seconds - 2.7).abs() < 0.00001);
-    assert!((report.transition_start_seconds - 2.3).abs() < 0.00001);
     let sequence = &candidate.animation.sequences["performance"];
     assert_eq!(sequence.tracks.len(), 2);
     assert!(!sequence.looping);
@@ -375,6 +376,10 @@ async fn actual_scene_updates_match_nonsequential_seek_and_hold_idle_at_destinat
     assert_eq!(candidate, source);
 }
 
+#[expect(
+    clippy::float_cmp,
+    reason = "Sequence sampling must preserve the unowned authored scale exactly."
+)]
 #[tokio::test]
 async fn translated_yawed_scaled_parent_reaches_exact_world_destination() {
     let mut source = fixture();

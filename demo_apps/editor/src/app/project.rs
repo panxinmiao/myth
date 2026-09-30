@@ -276,8 +276,10 @@ impl EditorApp {
                         return Ok(TaskResult::Cancelled);
                     };
                     let name = scene_display_name(&path);
-                    let install =
-                        project_workspace::duplicate_scene(project, session, name, path).await?;
+                    let install = Box::pin(project_workspace::duplicate_scene(
+                        project, session, name, path,
+                    ))
+                    .await?;
                     Ok(TaskResult::Workspace {
                         install: Box::new(install),
                         saved: false,

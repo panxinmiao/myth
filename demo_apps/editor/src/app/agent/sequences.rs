@@ -203,7 +203,7 @@ impl EditorApp {
             label: "Arrange scene sequence".into(),
             document: source.document.clone(),
             summary: prior,
-            created_ids: Default::default(),
+            created_ids: std::collections::BTreeMap::default(),
         };
         let proposal = Proposal {
             id: uuid::Uuid::new_v4().to_string(),

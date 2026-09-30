@@ -44,11 +44,10 @@ impl EditorApp {
                                 .sequences
                                 .get(id)
                                 .is_some_and(|sequence| time >= sequence.duration)
+                            && let Err(error) = loaded.scene.seek_sequence(0.0)
                         {
-                            if let Err(error) = loaded.scene.seek_sequence(0.0) {
-                                self.error = Some(error);
-                                return;
-                            }
+                            self.error = Some(error);
+                            return;
                         }
                         loaded.scene.set_sequence_playing(true);
                     }

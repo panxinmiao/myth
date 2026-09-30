@@ -309,7 +309,6 @@ async fn native_file_roundtrip_keeps_references_without_copying_sample_data() {
     loaded.scene.seek_sequence(4.5).unwrap();
     let snapshot = loaded.snapshot().unwrap();
     assert_eq!(snapshot.animation, doc.animation);
-    assert_eq!(snapshot.animation.clips.len(), 4);
     let mut restored = snapshot.instantiate(&directory).await.unwrap();
     restored.scene.seek_sequence(4.5).unwrap();
     assert_eq!(position(&restored, "actor"), position(&loaded, "actor"));

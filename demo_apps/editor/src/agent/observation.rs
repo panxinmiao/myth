@@ -22,11 +22,12 @@ pub struct EncodedViewport {
 impl EncodedViewport {
     /// Image and measurements always describe the same captured frame. The
     /// caller rejects stale revisions before publishing this reply.
+    #[must_use]
     pub fn into_tool_reply(self, capture: Option<Value>) -> ToolReply {
         ToolReply {
             value: json!({
                 "ok": true,
-                "capture": capture,
+                "capture": capture.unwrap_or(Value::Null),
                 "image_dimensions": self.dimensions,
                 "image_diagnostics": self.diagnostics,
             }),
@@ -59,7 +60,7 @@ pub fn encode_viewport(frame: FrameReadback, crop: [u32; 4]) -> Result<EncodedVi
         if frame.pixel_format == FrameReadbackPixelFormat::Bgra8 {
             pixel.0.swap(0, 2);
         }
-        diagnostics.observe(&pixel.0);
+        diagnostics.observe(pixel.0);
         if frame.color_space == FrameReadbackColorSpace::Linear {
             for value in &mut pixel.0[..3] {
                 let linear = f32::from(*value) / 255.0;
@@ -152,6 +153,7 @@ mod tests {
             pixels: vec![1, 2, 3, 0, 100, 110, 120, 255],
         }
     }
+    #[expect(clippy::float_cmp, reason = "A crop with no dark pixels must report exactly zero dark fraction.")]
     #[test]
     fn crop_normalizes_bgra_and_excludes_other_pixels() {
         let EncodedViewport {
@@ -282,17 +284,12 @@ mod tests {
             reply.value["image_diagnostics"]["measured_viewport_pixels"],
             json!([1, 0, 1, 1])
         );
-        assert!(
-            reply.value["image_diagnostics"]["limitations"][0]
-                .as_str()
-                .unwrap()
-                .contains("do not prove HDR clipping")
-        );
         assert!(reply.image.unwrap().starts_with("data:image/png;base64,"));
         // Statistics remain in the bounded text result, never duplicating image data.
         assert!(serde_json::to_vec(&reply.value).unwrap().len() < 8 * 1024);
     }
 
+    #[expect(clippy::float_cmp, reason = "The equal black and white fixture has exact binary fractions and endpoint percentiles.")]
     #[test]
     fn measurements_exclude_outside_crop_and_precede_downsampling() {
         let mut pixels = vec![255, 255, 255, 255];

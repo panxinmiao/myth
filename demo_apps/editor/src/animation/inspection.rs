@@ -112,7 +112,7 @@ impl AnimationInspection {
         sequence: &str,
         time: f32,
     ) -> Result<AnimationSample, String> {
-        if !time.is_finite() || time < 0.0 || time > 1.0e6 {
+        if !time.is_finite() || !(0.0..=1.0e6).contains(&time) {
             return Err(
                 "Sequence sample time must be finite and within 0..1000000 seconds.".into(),
             );

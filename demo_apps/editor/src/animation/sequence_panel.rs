@@ -85,6 +85,7 @@ impl Default for SequenceUiState {
 }
 
 impl SequenceUiState {
+    #[must_use]
     pub fn has_pending_changes(&self) -> bool {
         self.draft != self.source
     }

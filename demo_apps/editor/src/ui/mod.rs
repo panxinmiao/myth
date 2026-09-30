@@ -444,8 +444,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                         ui, &mut state.sequence, input.document, editable && !other_draft,
                         input.busy || other_draft, input.playing,
                     ).into_iter().map(UiAction::Sequence));
-                } else {
-                if state.animation_authoring && !input.playing {
+                } else if state.animation_authoring && !input.playing {
                     let before = state.workbench.selection();
                     let commands = animation_workbench::draw(
                         ui,
@@ -501,7 +500,6 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
                             AnimationCommand::Inspect(_) => unreachable!("handled above"),
                         });
                     }
-                }
                 }
             }
             DockTab::Materials => {

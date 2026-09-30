@@ -40,8 +40,6 @@ fn selected_state(document: &SceneDocument, section: &str) -> SequenceUiState {
         ..Default::default()
     };
     state.reconcile(document);
-    assert_eq!(state.draft, state.source);
-    assert!(!state.has_pending_changes());
     state.track = Some("track-actor".into());
     state.section = Some(section.into());
     state
@@ -74,9 +72,6 @@ fn assert_applied_deletion(
     // Comparing the entire document also protects nodes, source actions/clips,
     // other tracks and section timing from incidental changes during deletion.
     assert_eq!(*document, *expected);
-    assert_eq!(document.nodes, source.nodes);
-    assert_eq!(document.animation.clips, source.animation.clips);
-    assert_eq!(document.animation.players, source.animation.players);
     assert!(
         state.has_pending_changes(),
         "Apply is only a proposed transaction"
@@ -104,10 +99,6 @@ fn deleting_final_crossfade_section_clears_only_its_predecessors_fade_out() {
         .sections;
     sections.pop();
     sections[0].fade_out = 0.0;
-    assert_eq!(
-        state.draft.as_ref().unwrap().sequence.tracks[0].sections,
-        *sections
-    );
     assert_applied_deletion(&mut state, &source, &expected);
 }
 

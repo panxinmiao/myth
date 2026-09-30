@@ -18,6 +18,10 @@ fn refresh(harness: &mut Harness, loaded: &LoadedScene, controller: &PreviewCont
     });
 }
 
+#[expect(
+    clippy::float_cmp,
+    reason = "Paused transport must preserve the exact scrubbed cursor across idle frames."
+)]
 async fn live_playback(sequence_only: bool) {
     let mut harness = Harness::new(1300.0);
     harness.document.animation.active_sequence = Some("sequence-a".into());
@@ -67,7 +71,7 @@ async fn live_playback(sequence_only: bool) {
         assert!(!controller.paused());
         assert!(loaded.scene.sequence_playing());
         // Fractional and varying frame times expose rounding-induced Seek.
-        let dt = if harness.frame % 2 == 0 {
+        let dt = if harness.frame.is_multiple_of(2) {
             1.0 / 60.0
         } else {
             1.0 / 144.0
