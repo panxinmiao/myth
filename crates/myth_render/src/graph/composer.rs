@@ -1392,7 +1392,11 @@ impl<'a> FrameComposer<'a> {
                                         .render_path
                                         .supports_post_processing()
                                     {
-                                        2 + u32::from(self.ctx.camera.aa_mode.is_taa())
+                                        // Optional post-TAA depth demand is established later.
+                                        // Price only guaranteed opaque/prepass reuse here;
+                                        // this is a benefit lower bound, not the eventual
+                                        // number of live scene submissions.
+                                        2
                                     } else {
                                         1
                                     },

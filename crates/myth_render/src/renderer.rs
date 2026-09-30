@@ -9164,6 +9164,156 @@ mod tests {
             renderer.context.as_ref().unwrap(),
             "Post_TAA_Depth_Prepass"
         ));
+
+        // The optional post-TAA depth raster is decided after Auto preflight.
+        // Exercise the actual backend and image: no copied policy formula or
+        // assertion of an internal submission-count field stands in for this.
+        let mut completed_cases = 0;
+        let mut total_frames = 0;
+        for candidates in [32, 48] {
+            let mut auto =
+                init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Auto);
+            let supported = auto
+                .gpu_driven_capabilities()
+                .is_some_and(|capabilities| capabilities.supports_indirect_primitives());
+            if !supported {
+                eprintln!(
+                    "E11_AUTO_DEPTH_SKIPPED reason=indirect_primitives_unavailable original_off_journey_completed=true"
+                );
+                return;
+            }
+            eprintln!("E11_AUTO_DEPTH_SUPPORTED candidates={candidates} indirect_primitives=true");
+            let cohort_assets = AssetServer::new();
+            let geometry = cohort_assets
+                .geometries
+                .add(Geometry::new_box(2.5, 2.5, 2.5));
+            let material = cohort_assets.materials.add(
+                PhysicalMaterial::new(Vec4::new(0.0, 0.0, 0.0, 1.0))
+                    .with_emissive(Vec3::new(0.8, 0.1, 0.05), 1.0)
+                    .with_roughness(1.0),
+            );
+            let mut cohort = Scene::new();
+            cohort.ssao.set_enabled(false);
+            cohort.ssgi.set_enabled(false);
+            cohort.ssr.set_enabled(false);
+            cohort.bloom.set_enabled(false);
+            cohort
+                .tone_mapping
+                .set_mode(myth_resources::tone_mapping::ToneMappingMode::Linear);
+            cohort.environment.set_ambient_light(Vec3::ZERO);
+            cohort.environment.set_intensity(0.0);
+            for _ in 0..candidates {
+                let node = cohort.spawn(geometry, material, &cohort_assets);
+                cohort
+                    .edit_node(node)
+                    .set_cast_shadows(false)
+                    .set_receive_shadows(false);
+            }
+            // render_frame calls begin_frame directly, so settle the fixture
+            // transforms before expecting visible pixels or backend work.
+            cohort.update_matrix_world();
+            let camera = make_taa_camera();
+            let expected_backend = if candidates == 32 {
+                RdgSceneSubmissionBackend::CpuDirect
+            } else {
+                RdgSceneSubmissionBackend::GpuDriven
+            };
+            let mut baseline: Option<Vec<u8>> = None;
+            let mut renderer_frame = 0;
+            // Four submitted frames cover the three-entry confirmation plus
+            // one stable frame. Once selected, helper demand is an immediate
+            // graph transition and needs one observed frame in each direction.
+            for (phase, (optional_depth, phase_frames)) in
+                [(false, 4), (true, 1), (false, 1)].into_iter().enumerate()
+            {
+                if optional_depth {
+                    // These real primitives lie inside the opaque box. A
+                    // scene-depth helper must execute but remain occluded.
+                    // Missing/wrong output-grid depth would change its color.
+                    let mut helper = helper_test_batch();
+                    helper.depth_mode = myth_gizmos::HelperDepthMode::Scene;
+                    cohort.replace_helper_batches(vec![helper]);
+                } else {
+                    cohort.replace_helper_batches(Vec::new());
+                }
+                for _ in 0..phase_frames {
+                    render_frame(
+                        &mut auto,
+                        &mut cohort,
+                        camera,
+                        &cohort_assets,
+                        renderer_frame,
+                    );
+                    renderer_frame += 1;
+                    total_frames += 1;
+                    let diagnostics = auto
+                        .latest_rdg_diagnostics()
+                        .expect("Auto depth diagnostics");
+                    assert_eq!(diagnostics.outcome(), RdgAttemptOutcome::Submitted);
+                    assert!(diagnostics.queue_submitted());
+                    let state = auto.context.as_ref().unwrap();
+                    assert_eq!(
+                        execution_contains_pass(state, "Post_TAA_Depth_Prepass"),
+                        optional_depth
+                    );
+                    if optional_depth {
+                        assert!(execution_contains_pass(state, "Helper_Overlay"));
+                    }
+                }
+                let pixels = auto
+                    .readback_pixels()
+                    .expect("Auto depth real image readback");
+                assert_eq!(pixels.len(), 128 * 128 * 4);
+                assert!(
+                    pixels
+                        .chunks_exact(4)
+                        .filter(|pixel| pixel[0] > pixel[2].saturating_add(32))
+                        .count()
+                        > 1_000,
+                    "Auto depth fixture must contain the visible emissive box"
+                );
+                if let Some(reference) = &baseline {
+                    let mean = pixels
+                        .chunks_exact(4)
+                        .zip(reference.chunks_exact(4))
+                        .flat_map(|(actual, expected)| {
+                            (0..3).map(move |channel| actual[channel].abs_diff(expected[channel]))
+                        })
+                        .map(f32::from)
+                        .sum::<f32>()
+                        / (128.0 * 128.0 * 3.0);
+                    assert!(
+                        mean <= 1.0,
+                        "occluded depth helper changed scene color: mean delta {mean}"
+                    );
+                } else {
+                    baseline = Some(pixels);
+                }
+                let diagnostics = auto.latest_rdg_diagnostics().unwrap();
+                let family =
+                    diagnostics.scene_submission_family(RdgSceneSubmissionFamily::MainPrepass);
+                let live_backend = family.live_backend();
+                eprintln!(
+                    "E11_AUTO_DEPTH_OBSERVED candidates={candidates} phase={phase} optional_depth={optional_depth} backend={live_backend:?} render_frames={phase_frames} readbacks=1 queue_submitted=true"
+                );
+                assert_eq!(
+                    live_backend, expected_backend,
+                    "E11_AUTO_DEPTH_BACKEND: Auto must not credit an optional raster before its demand is known"
+                );
+                if expected_backend == RdgSceneSubmissionBackend::GpuDriven {
+                    // The existing summary reports the main/prepass pair; the
+                    // optional depth raster is checked in the live queue above.
+                    assert!(family.live_gpu_submissions() >= 2);
+                    assert_eq!(family.live_cpu_submissions(), 0);
+                } else {
+                    assert_eq!(family.live_gpu_submissions(), 0);
+                }
+                completed_cases += 1;
+            }
+        }
+        eprintln!(
+            "E11_AUTO_DEPTH_DONE cases={completed_cases} added_render_frames={total_frames} added_readbacks={completed_cases} cpu_cohort=32 gpu_cohort=48"
+        );
     }
 
     #[test]
