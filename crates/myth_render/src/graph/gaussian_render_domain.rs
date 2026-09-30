@@ -436,6 +436,7 @@ impl<P: Clone> GaussianRenderDomain<P> {
 
     /// Changes the desired policy without mutating current residency. Any
     /// required eviction is applied at the next submitted transaction.
+    #[allow(clippy::float_cmp)] // Any exact policy change must invalidate the cached expiry.
     pub(crate) fn set_policy(&self, policy: ResolvedGaussianResidencyPolicy) {
         let mut state = self.state.lock();
         if state.policy.unused_seconds_ttl != policy.unused_seconds_ttl {
@@ -1088,16 +1089,13 @@ fn commit_attempt<P: Clone>(
             resident.version = observed.version;
             resident.last_submitted_observation_seconds = now_seconds;
         } else {
-            let replacement_membership_revision = state
-                .sources
-                .get(source_handle)
-                .map(|resident| {
+            let replacement_membership_revision =
+                state.sources.get(source_handle).map_or(0, |resident| {
                     resident
                         .membership_revision
                         .checked_add(1)
                         .expect("Gaussian source membership revision overflowed")
-                })
-                .unwrap_or(0);
+                });
             if let Some(replaced) = state.sources.remove(source_handle) {
                 state.resident_pages = state
                     .resident_pages

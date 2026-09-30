@@ -1470,9 +1470,12 @@ impl<'a> FrameComposer<'a> {
                     view_formats: &[],
                 })
         });
-        let frame_capture_view_tracked = frame_capture_texture
-            .as_ref()
-            .map(|texture| Tracked::with_id(texture.create_view(&Default::default()), 0));
+        let frame_capture_view_tracked = frame_capture_texture.as_ref().map(|texture| {
+            Tracked::with_id(
+                texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                0,
+            )
+        });
         let surface_view_tracked;
         let mut graph = RenderGraph::from_started_renderer_attempt(
             self.ctx.graph_storage,
@@ -1718,8 +1721,8 @@ impl<'a> FrameComposer<'a> {
             None
         };
         #[cfg(feature = "3dgs")]
-        let gaussian_has_worksets =
-            gaussian_snapshot.is_some_and(|snapshot| snapshot.has_worksets());
+        let gaussian_has_worksets = gaussian_snapshot
+            .is_some_and(super::passes::gaussian_splatting::GaussianSnapshot::has_worksets);
         #[cfg(feature = "3dgs")]
         if !gaussian_has_worksets {
             self.ctx
