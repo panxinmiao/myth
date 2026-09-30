@@ -41,6 +41,18 @@ use crate::viewport::controller::Viewport;
 const WIDTH: u32 = 1440;
 const HEIGHT: u32 = 900;
 
+// Keep the large UI state and its per-frame copies off the smoke driver's stack.
+// Separate frames also bound the stack used to construct each boxed value.
+#[inline(never)]
+fn smoke_ui_state() -> Box<UiState> {
+    Box::default()
+}
+
+#[inline(never)]
+fn clone_smoke_ui_state(state: &UiState) -> Box<UiState> {
+    Box::new(state.clone())
+}
+
 /// An opt-in GPU smoke test, using the same document, panels and viewport as
 /// the desktop application. The first three submitted frames warm up layout,
 /// fonts and scene pipelines for each panel configuration before PNG capture.
@@ -127,7 +139,7 @@ pub fn run() -> myth::Result<()> {
     let context = egui::Context::default();
     context.set_pixels_per_point(1.0);
     ui::configure_style(&context);
-    let mut state = UiState::default();
+    let mut state = smoke_ui_state();
     state.inspector = InspectorTab::Material;
     let mut controller = PreviewController::default();
     let mut viewport = Viewport::default();
@@ -224,7 +236,7 @@ pub fn run() -> myth::Result<()> {
             imported_playback = Some(checks);
             // Clear prior panel selections while retaining the same egui
             // context, renderer, viewport and GPU resource lifecycle.
-            state = UiState::default();
+            state = smoke_ui_state();
             state.dock = DockTab::Animation;
             state.inspector = InspectorTab::Object;
         }
@@ -234,7 +246,7 @@ pub fn run() -> myth::Result<()> {
             session = long_name_session;
             loaded = preview;
             imported_playback = Some(checks);
-            state = UiState::default();
+            state = smoke_ui_state();
             state.dock = DockTab::Animation;
             state.inspector = InspectorTab::Keyframes;
         }
@@ -244,7 +256,7 @@ pub fn run() -> myth::Result<()> {
                 &session.asset_base,
             ))
             .expect("restore authored scene for Project panels");
-            state = UiState::default();
+            state = smoke_ui_state();
             state.dock = DockTab::Project;
             state.project = project_smoke_state(&session, &base);
         }
@@ -283,7 +295,7 @@ pub fn run() -> myth::Result<()> {
                 &session.asset_base,
             ))
             .expect("instantiate long-timeline authoring scene");
-            state = UiState::default();
+            state = smoke_ui_state();
             state.dock = DockTab::Animation;
             state.animation_authoring = true;
             state.inspector = InspectorTab::Keyframes;
@@ -294,7 +306,7 @@ pub fn run() -> myth::Result<()> {
         }
         if frame_index == 176 {
             source_authoring_document = Some(session.document.clone());
-            state = UiState::default();
+            state = smoke_ui_state();
             state.inspector = InspectorTab::Logic;
             let settings = myth_project::ProjectRustSettings {
                 manifest: "code/Cargo.toml".into(),
@@ -344,7 +356,7 @@ pub fn run() -> myth::Result<()> {
         }
         if frame_index == 224 {
             source_authoring_document = None;
-            state = UiState::default();
+            state = smoke_ui_state();
             state.dock = DockTab::Agent;
             crate::agent::ServicePreset::OpenRouter.apply(&mut state.agent.config);
             // Deterministic catalog UI fixture; this never contacts a provider.
@@ -594,7 +606,7 @@ pub fn run() -> myth::Result<()> {
                 super::editing::install_authoring_runtime(&before, &session.document, &mut loaded),
                 super::editing::AuthoringRuntimeInstall::Properties,
             );
-            state = UiState::default();
+            state = smoke_ui_state();
             state.dock = DockTab::Previs;
             state.inspector = InspectorTab::Object;
             state.previs.reconcile(&session.document);
@@ -623,7 +635,7 @@ pub fn run() -> myth::Result<()> {
             state.dock = DockTab::Assets;
         }
         if frame_index == 332 {
-            state = UiState::default();
+            state = smoke_ui_state();
             state.dock = DockTab::Animation;
             session.selected.clone_from(&session.document.active_camera);
             viewport.set_camera_view(crate::viewport::camera::CameraView::Editor);
@@ -649,7 +661,7 @@ pub fn run() -> myth::Result<()> {
             viewport.frame_bounds(&bounds);
         }
         if frame_index == 340 {
-            state = UiState::default();
+            state = smoke_ui_state();
             state.dock = DockTab::Assets;
             let (root, catalog) = project_library_fixture(&base);
             state.asset_library.open = true;
@@ -657,7 +669,7 @@ pub fn run() -> myth::Result<()> {
             state.asset_library.catalog = Some(Arc::new(catalog));
         }
         if frame_index == 364 {
-            state = UiState::default();
+            state = smoke_ui_state();
             state.project_manager.begin_creation(
                 &base.join("target"),
                 crate::project::manager::ProjectTemplate::Basic3D,
@@ -671,7 +683,7 @@ pub fn run() -> myth::Result<()> {
             ))
             .expect("load sequence smoke scene");
             viewport = Viewport::default();
-            state = UiState::default();
+            state = smoke_ui_state();
             state.dock = DockTab::Animation;
             state.animation_sequence = true;
             animation_display = None;
@@ -706,7 +718,7 @@ pub fn run() -> myth::Result<()> {
         if state.camera_monitor.rendered_scene != Some(loaded.scene.id()) {
             state.camera_monitor.clear_image();
         }
-        let state_before = state.clone();
+        let state_before = clone_smoke_ui_state(&state);
         let mut first_pass = None;
         let output = context.run_ui(
             egui::RawInput {
@@ -717,7 +729,7 @@ pub fn run() -> myth::Result<()> {
                 ..Default::default()
             },
             |root| {
-                let mut next_state = state_before.clone();
+                let mut next_state = clone_smoke_ui_state(&state_before);
                 let output = ui::draw(
                     root,
                     &mut next_state,
