@@ -37,7 +37,7 @@ fn invalid(message: impl std::fmt::Display) -> SceneIoError {
 fn read_flags(document: &SceneDocument) -> Result<BTreeMap<String, NodePolicy>> {
     document.editor_metadata.get(METADATA_KEY).map_or_else(
         || Ok(BTreeMap::new()),
-        |value| serde_json::from_value(value.clone()).map_err(|error| invalid(error)),
+        |value| serde_json::from_value(value.clone()).map_err(invalid),
     )
 }
 
@@ -556,6 +556,10 @@ fn validate_animation(
         else {
             return Err(denied());
         };
+        #[expect(
+            clippy::float_cmp,
+            reason = "Editing locks reject any authored duration change; no numeric tolerance applies."
+        )]
         if old_sequence.duration != new_sequence.duration
             || old_sequence.looping != new_sequence.looping
         {

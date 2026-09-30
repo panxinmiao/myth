@@ -450,7 +450,7 @@ impl EditorApp {
                 label,
                 proposal_id,
             })) => {
-                self.complete_library_proposal(*session, *loaded, label, proposal_id);
+                self.complete_library_proposal(*session, *loaded, &label, &proposal_id);
                 self.refresh_asset_library();
             }
             Ok(Ok(TaskResult::LibraryUse {

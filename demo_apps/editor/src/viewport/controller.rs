@@ -213,10 +213,11 @@ impl Viewport {
     }
 
     fn selection_target(&self, node: String) -> String {
-        self.node_policy.as_ref().map_or_else(
-            || node.clone(),
-            |policy| policy.selection_target(&node, self.group_scope.as_deref()),
-        )
+        if let Some(policy) = &self.node_policy {
+            policy.selection_target(&node, self.group_scope.as_deref())
+        } else {
+            node
+        }
     }
 
     /// Presentation preferences are independent of the authored scene and its

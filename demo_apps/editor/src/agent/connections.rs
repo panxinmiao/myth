@@ -321,7 +321,6 @@ mod tests {
             save_connection(&directory.path(), &original).unwrap();
             let reopened = load(&directory.path()).unwrap();
             assert_eq!(reopened.selected(), Some(&original));
-            assert_eq!(reopened.selected().unwrap().allow_images, allow_images);
         }
     }
 

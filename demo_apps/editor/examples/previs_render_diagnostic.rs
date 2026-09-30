@@ -68,11 +68,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             playback.scene.advance_sequence(time - previous_time)?;
             previous_time = time;
             for (id, handle) in &renderer.loaded.bindings.nodes {
-                let rendered = renderer.loaded.scene.nodes[*handle].transform.world_matrix;
+                let shot_world = renderer.loaded.scene.nodes[*handle].transform.world_matrix;
                 let played = playback.scene.nodes[playback.bindings.nodes[id]]
                     .transform
                     .world_matrix;
-                if !rendered.abs_diff_eq(played, 1.0e-4) {
+                if !shot_world.abs_diff_eq(played, 1.0e-4) {
                     return Err(
                         format!("Shot/playback pose mismatch at frame {frame}: {id}").into(),
                     );

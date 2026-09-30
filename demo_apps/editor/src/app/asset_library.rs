@@ -109,7 +109,7 @@ impl EditorApp {
                 }
                 Err(error) => {
                     self.ui_state.asset_library.error =
-                        Some(format!("Catalog reader stopped: {error}"))
+                        Some(format!("Catalog reader stopped: {error}"));
                 }
             }
         }

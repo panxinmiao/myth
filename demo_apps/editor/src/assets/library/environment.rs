@@ -20,6 +20,7 @@ pub struct LibraryBinding {
     pub origin: Option<LibraryOrigin>,
 }
 
+#[must_use]
 pub fn binding(
     metadata: &BTreeMap<String, serde_json::Value>,
     scene_asset: &str,
@@ -45,6 +46,7 @@ pub fn record(document: &mut SceneDocument, scene_asset: &str, entry: &LibraryEn
     records[scene_asset] = serde_json::to_value(value).expect("library binding is JSON-safe");
 }
 
+#[must_use]
 pub fn existing(document: &SceneDocument, entry: &LibraryEntry) -> Option<String> {
     document.assets.iter().find_map(|(id, asset)| {
         let bound = binding(&document.editor_metadata, id)?;
@@ -65,6 +67,7 @@ pub fn existing(document: &SceneDocument, entry: &LibraryEntry) -> Option<String
     })
 }
 
+#[must_use]
 pub fn supported_dimension(asset: &AssetDocument) -> bool {
     matches!(asset, AssetDocument::Texture(texture)
         if matches!(texture.view_dimension(),
@@ -73,6 +76,7 @@ pub fn supported_dimension(asset: &AssetDocument) -> bool {
 
 /// Existing authored bindings remain usable even if they predate the library.
 /// Metadata never turns arrays, LUTs or other unsupported shapes into maps.
+#[must_use]
 pub fn is_environment_asset(document: &SceneDocument, id: &str) -> bool {
     let Some(asset) = document.assets.get(id) else {
         return false;

@@ -247,7 +247,7 @@ fn shared_material_and_texture_recipes_are_protected_but_detaching_unlocked_user
         match candidate.assets.get_mut(id).unwrap() {
             AssetDocument::Geometry(GeometryDocument::Box { size }) => *size = [2.0; 3],
             AssetDocument::Material(MaterialDocument::Unlit(value)) => {
-                value.parameters.color = [0.5; 4]
+                value.parameters.color = [0.5; 4];
             }
             AssetDocument::Texture(TextureDocument::Checkerboard { squares, .. }) => *squares = 8,
             _ => unreachable!(),
@@ -367,7 +367,7 @@ fn animation_guards_affecting_actions_clips_and_sections_allow_unrelated_control
                     .actions
                     .get_mut("locked")
                     .unwrap()
-                    .weight = 0.5
+                    .weight = 0.5;
             }
             2 => {
                 candidate
@@ -375,7 +375,7 @@ fn animation_guards_affecting_actions_clips_and_sections_allow_unrelated_control
                     .players
                     .get_mut("outside")
                     .unwrap()
-                    .time_scale = 2.0
+                    .time_scale = 2.0;
             }
             3 => {
                 candidate
@@ -385,7 +385,7 @@ fn animation_guards_affecting_actions_clips_and_sections_allow_unrelated_control
                     .unwrap()
                     .tracks[0]
                     .sections[0]
-                    .end = 0.5
+                    .end = 0.5;
             }
             _ => {
                 candidate
@@ -393,7 +393,7 @@ fn animation_guards_affecting_actions_clips_and_sections_allow_unrelated_control
                     .rest_transforms
                     .get_mut("leaf")
                     .unwrap()
-                    .translation = [3.0; 3]
+                    .translation = [3.0; 3];
             }
         }
         assert!(
@@ -511,7 +511,7 @@ fn a_locked_skin_protects_external_bones_bind_data_and_morph_defaults() {
             0 => candidate.nodes[4].transform.translation = [1.0, 0.0, 0.0],
             1 => {
                 candidate.animation.skins.get_mut("leaf").unwrap().bind_mode =
-                    SkinBindMode::Detached
+                    SkinBindMode::Detached;
             }
             2 => {
                 candidate
@@ -519,7 +519,7 @@ fn a_locked_skin_protects_external_bones_bind_data_and_morph_defaults() {
                     .skeletons
                     .get_mut("skeleton")
                     .unwrap()
-                    .inverse_bind_matrices[0][12] = 2.0
+                    .inverse_bind_matrices[0][12] = 2.0;
             }
             _ => candidate.animation.morph_weights.get_mut("leaf").unwrap()[0] = 1.0,
         }

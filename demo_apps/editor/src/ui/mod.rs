@@ -405,7 +405,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         ui.separator();
         match state.dock {
             DockTab::Library => {
-                asset_workspace::asset_library(ui, state, &input, editable, &mut actions)
+                asset_workspace::asset_library(ui, state, &input, editable, &mut actions);
             }
             DockTab::Previs => actions.extend(
                 crate::previs::panel::draw(

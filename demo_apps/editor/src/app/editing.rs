@@ -313,7 +313,7 @@ impl EditorApp {
                 unreachable!("handled content command")
             }
             UiAction::ImportGaussian(_) => {
-                self.begin_library_import(crate::assets::library::LibraryKind::Gaussian, None, None)
+                self.begin_library_import(crate::assets::library::LibraryKind::Gaussian, None, None);
             }
             UiAction::AddOrbit(camera) => {
                 let mut document = self.session.document.clone();
@@ -355,7 +355,7 @@ impl EditorApp {
             UiAction::Save => self.save(false),
             UiAction::SaveAs => self.save(true),
             UiAction::ImportGltf => {
-                self.begin_library_import(crate::assets::library::LibraryKind::Model, None, None)
+                self.begin_library_import(crate::assets::library::LibraryKind::Model, None, None);
             }
             UiAction::ImportTexture {
                 hdr,

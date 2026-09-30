@@ -422,7 +422,7 @@ impl EditorApp {
         match command {
             CatalogCommand::NewProject => self.request(Intent::NewProject(None)),
             CatalogCommand::CreateShowcase(template) => {
-                self.request(Intent::NewProject(Some(template)))
+                self.request(Intent::NewProject(Some(template)));
             }
             CatalogCommand::OpenProject => self.request(Intent::OpenProject(None)),
             CatalogCommand::CloseProject => self.request(Intent::CloseProject),

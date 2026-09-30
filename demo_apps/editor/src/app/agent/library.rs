@@ -334,8 +334,8 @@ impl EditorApp {
         &mut self,
         session: crate::scene::session::EditorSession,
         loaded: myth_scene_io::LoadedScene,
-        label: String,
-        proposal_id: String,
+        label: &str,
+        proposal_id: &str,
     ) {
         if !self.agent.proposal.as_ref().is_some_and(|proposal| {
             proposal.id == proposal_id && proposal.base == self.agent_stamp()

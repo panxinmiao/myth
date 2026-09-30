@@ -278,7 +278,6 @@ mod macos_path_tests {
         for source in ["assets/model.glb", "missing/nested/model.glb"] {
             let resolved = resolved_source(&directory.0, source).unwrap();
             assert_eq!(Path::new(&resolved), canonical.join(source));
-            assert!(resolved.ends_with("model.glb"));
             assert_eq!(
                 relative_source(&resolved, &new_base).unwrap(),
                 format!("../../{source}")

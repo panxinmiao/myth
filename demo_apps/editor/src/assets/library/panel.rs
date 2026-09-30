@@ -353,6 +353,7 @@ impl LibraryUiState {
         });
     }
 
+    #[must_use]
     pub fn asset_selection(
         &self,
         id: &str,
