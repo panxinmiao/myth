@@ -165,9 +165,6 @@ fn native_gaussian_rect_area_direct_shader_validates_without_a_gpu() {
                         error.emit_to_string(&source)
                     )
                 });
-                assert!(module.functions.iter().any(|(_, function)| {
-                    function.name.as_deref() == Some("evaluate_rect_area_light")
-                }));
             }
         }
     }

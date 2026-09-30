@@ -2133,7 +2133,7 @@ mod tests {
                 .set_scale_xyz(parent_x_scale, 1.0, 1.0);
             let mut light = Light::new_rect_area(Vec3::new(1.0, 0.5, 0.25), 2.0, 4.0, 2.0, 8.0);
             light.cast_shadows = true;
-            light.shadow = Some(Default::default());
+            light.shadow = Some(myth_scene::ShadowConfig::default());
             let node = scene.add_light_to_parent(light, parent);
             scene
                 .edit_node(node)
@@ -2179,11 +2179,11 @@ mod tests {
                     .abs_diff_eq(expected_height.extend(0.0), 1e-5)
             );
             assert_eq!(
-                gpu.intensity, 2.0,
+                gpu.intensity.to_bits(), 2.0_f32.to_bits(),
                 "transforms must not renormalize surface radiance"
             );
             assert_eq!(
-                gpu.range, 8.0,
+                gpu.range.to_bits(), 8.0_f32.to_bits(),
                 "panel scale must not change the world-space cutoff"
             );
             assert_eq!(gpu.shadow_layer_index, -1);

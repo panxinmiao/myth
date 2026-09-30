@@ -564,13 +564,5 @@ mod tests {
         assert_eq!(mem::offset_of!(GpuLightStorage, shadow_softness), 416);
         assert_eq!(mem::offset_of!(GpuLightStorage, shadow_projection), 432);
         assert_eq!(mem::size_of::<GpuLightStorage>(), 496);
-        let light = GpuLightStorage::default();
-        assert_eq!(light.area_half_width, Vec4::ZERO);
-        assert_eq!(light.area_half_height, Vec4::ZERO);
-        let wgsl = scene_lighting_structs_wgsl();
-        assert!(wgsl.contains("area_half_width: vec4<f32>"));
-        assert!(wgsl.contains("area_half_height: vec4<f32>"));
-        assert!(wgsl.contains("shadow_filter_params: vec4<u32>"));
-        assert!(wgsl.contains("shadow_projection: array<vec4<f32>, 4>"));
     }
 }

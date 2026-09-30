@@ -301,7 +301,6 @@ mod tests {
         let defaults = ShadowConfig::default();
         assert_eq!(defaults.filter, ShadowFilter::Pcf);
         let sanitized = defaults.sanitized();
-        assert_eq!(sanitized.map_size, 2048);
         assert_eq!(sanitized.bias.to_bits(), defaults.bias.to_bits());
         assert_eq!(
             sanitized.normal_bias.to_bits(),

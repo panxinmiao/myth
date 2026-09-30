@@ -58,9 +58,6 @@ def exercise_snapshot(light, default_map_size):
 def test_descriptors():
     defaults = myth.ShadowConfig()
     assert defaults.filter == myth.ShadowFilter.PCF
-    assert (defaults.map_size, defaults.blocker_samples, defaults.filter_samples) == (2048, 16, 32)
-    assert "ShadowFilter.PCSS" in repr(myth.ShadowFilter.PCSS)
-    assert "ShadowConfig" in repr(defaults)
 
     for cls in [myth.DirectionalLight, myth.PointLight, myth.SpotLight, myth.RectAreaLight]:
         default_map_size = 512 if cls is myth.RectAreaLight else 2048

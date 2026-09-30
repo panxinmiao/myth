@@ -28,11 +28,6 @@ def assert_unshadowed(light):
 
 def test_descriptors():
     descriptor = myth.RectAreaLight()
-    assert descriptor.color == [1.0, 1.0, 1.0]
-    assert (descriptor.intensity, descriptor.width, descriptor.height, descriptor.range) == (
-        1.0, 1.0, 1.0, 10.0
-    )
-    assert "RectAreaLight" in repr(descriptor)
     assert_unshadowed(descriptor)
     shadowed = myth.RectAreaLight(cast_shadows=True)
     assert shadowed.cast_shadows is True

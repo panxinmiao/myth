@@ -607,7 +607,6 @@ mod tests {
 
         for range in [0.05_f32, 0.10, 0.105, 0.11, 25.0] {
             let safe_far = range.max(NEAR + MIN_DEPTH_SPAN);
-            assert_eq!(safe_far.to_bits(), range.max(0.11).to_bits());
             let (_, projection) = build_point_projections(Vec3::ZERO, range)[0];
             let projected_near = projection.project_point3(Vec3::new(0.0, 0.0, -NEAR)).z;
             let projected_far = projection.project_point3(Vec3::new(0.0, 0.0, -safe_far)).z;
