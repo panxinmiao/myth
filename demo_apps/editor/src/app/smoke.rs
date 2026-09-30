@@ -53,6 +53,18 @@ fn clone_smoke_ui_state(state: &UiState) -> Box<UiState> {
     Box::new(state.clone())
 }
 
+// Construct scene futures and their large results outside the smoke driver.
+// Retain only owning pointers across its many scene transitions.
+#[inline(never)]
+fn load_smoke_document(document: &SceneDocument, base: &Path) -> myth_scene_io::Result<Box<LoadedScene>> {
+    pollster::block_on(Box::pin(workflow::instantiate_document(document, base))).map(Box::new)
+}
+
+#[inline(never)]
+fn load_smoke_preview(document: &SceneDocument, base: &Path) -> myth_scene_io::Result<Box<LoadedScene>> {
+    pollster::block_on(Box::pin(workflow::instantiate_preview(document, base))).map(Box::new)
+}
+
 struct MaterialPreviewTextures<'a>(&'a mut Renderer);
 
 impl super::asset_preview::TextureRegistry for MaterialPreviewTextures<'_> {
@@ -145,10 +157,10 @@ pub fn run() -> myth::Result<()> {
     session
         .apply_document("Create animated smoke scene", document)
         .expect("smoke document");
-    let mut loaded = pollster::block_on(workflow::instantiate_document(
+    let mut loaded = load_smoke_document(
         &session.document,
         &session.asset_base,
-    ))
+    )
     .expect("instantiate editor starter scene");
     let mut engine = Engine::default();
     pollster::block_on(engine.init_headless(WIDTH, HEIGHT, None))?;
@@ -202,10 +214,10 @@ pub fn run() -> myth::Result<()> {
             || (60..112).contains(&frame_index)
             || (392..400).contains(&frame_index);
         if frame_index == 4 {
-            loaded = pollster::block_on(workflow::instantiate_preview(
+            loaded = load_smoke_preview(
                 &session.document,
                 &session.asset_base,
-            ))
+            )
             .expect("instantiate animation preview");
             let action = session.document.animation.players[&selected]
                 .actions
@@ -242,10 +254,10 @@ pub fn run() -> myth::Result<()> {
                     < 1.0e-4,
                 "live timeline must advance across fractional display times"
             );
-            loaded = pollster::block_on(workflow::instantiate_document(
+            loaded = load_smoke_document(
                 &session.document,
                 &session.asset_base,
-            ))
+            )
             .expect("restore authored smoke scene");
             state.inspector = InspectorTab::Keyframes;
         }
@@ -272,10 +284,10 @@ pub fn run() -> myth::Result<()> {
             state.inspector = InspectorTab::Keyframes;
         }
         if frame_index == 112 {
-            loaded = pollster::block_on(workflow::instantiate_document(
+            loaded = load_smoke_document(
                 &session.document,
                 &session.asset_base,
-            ))
+            )
             .expect("restore authored scene for Project panels");
             state = smoke_ui_state();
             state.dock = DockTab::Project;
@@ -311,10 +323,10 @@ pub fn run() -> myth::Result<()> {
         if frame_index == 168 {
             cleanup_review = None;
             session = long_timeline_scene(&base);
-            loaded = pollster::block_on(workflow::instantiate_document(
+            loaded = load_smoke_document(
                 &session.document,
                 &session.asset_base,
-            ))
+            )
             .expect("instantiate long-timeline authoring scene");
             state = smoke_ui_state();
             state.dock = DockTab::Animation;
@@ -448,10 +460,10 @@ pub fn run() -> myth::Result<()> {
                 },
             )
             .expect("prepare a real typed assistant candidate");
-            loaded = pollster::block_on(workflow::instantiate_document(
+            loaded = load_smoke_document(
                 &prepared.document,
                 &session.asset_base,
-            ))
+            )
             .expect("load assistant candidate");
             session =
                 EditorSession::from_document(prepared.document, session.asset_base.clone(), None)
@@ -536,15 +548,15 @@ pub fn run() -> myth::Result<()> {
                 KeyValue::Vector3(endpoint),
             )
             .unwrap();
-            loaded = pollster::block_on(workflow::instantiate_document(
+            loaded = load_smoke_document(
                 &session.document,
                 &session.asset_base,
-            ))
+            )
             .unwrap();
-            let isolated = pollster::block_on(workflow::instantiate_document(
+            let isolated = load_smoke_document(
                 &session.document,
                 &session.asset_base,
-            ))
+            )
             .unwrap();
             animation_candidate = Some(std::mem::replace(&mut loaded, isolated));
             animation_source = Some(session.document.clone());
@@ -698,10 +710,10 @@ pub fn run() -> myth::Result<()> {
         }
         if frame_index == 388 {
             session = sequence_smoke_session(&base);
-            loaded = pollster::block_on(workflow::instantiate_document(
+            loaded = load_smoke_document(
                 &session.document,
                 &session.asset_base,
-            ))
+            )
             .expect("load sequence smoke scene");
             viewport = Viewport::default();
             state = smoke_ui_state();
@@ -734,7 +746,7 @@ pub fn run() -> myth::Result<()> {
                 .collect();
             let mut root = myth_scene_io::NodeDocument::new("smoke-group");
             root.name = Some("Protected set".into());
-            root.children = members.clone();
+            root.children.clone_from(&members);
             document.roots.retain(|id| !members.contains(id));
             document.roots.push(root.id.clone());
             document.nodes.push(root);
@@ -745,10 +757,10 @@ pub fn run() -> myth::Result<()> {
                 .apply_document("Prepare protected group smoke scene", document)
                 .unwrap();
             session.selected = members.first().cloned();
-            loaded = pollster::block_on(workflow::instantiate_document(
+            loaded = load_smoke_document(
                 &session.document,
                 &session.asset_base,
-            ))
+            )
             .unwrap();
             viewport = Viewport::default();
             state = smoke_ui_state();
@@ -774,7 +786,7 @@ pub fn run() -> myth::Result<()> {
                 myth::assets::native_image::encode_image(&image).unwrap(),
             )
             .unwrap();
-            let mut stage = crate::assets::library::stage_file(
+            let mut staged_environment = crate::assets::library::stage_file(
                 &root,
                 &source,
                 crate::assets::library::LibraryKind::Environment,
@@ -786,13 +798,13 @@ pub fn run() -> myth::Result<()> {
                 TextureColorSpace::Linear,
             )
             .unwrap();
-            stage.entry.facts = pollster::block_on(crate::assets::library::usage::validate_import(
-                &stage.entry,
-                stage.path(),
+            staged_environment.entry.facts = pollster::block_on(crate::assets::library::usage::validate_import(
+                &staged_environment.entry,
+                staged_environment.path(),
             ))
             .unwrap();
-            let id = stage.entry.id.clone();
-            let catalog = stage.publish().unwrap();
+            let id = staged_environment.entry.id.clone();
+            let catalog = staged_environment.publish().unwrap();
             let local = state
                 .asset_library
                 .locals
@@ -1667,7 +1679,7 @@ fn start_imported_playback(
     base: &Path,
     controller: &mut PreviewController,
     viewport: &mut Viewport,
-) -> (EditorSession, LoadedScene, ImportedPlayback) {
+) -> (EditorSession, Box<LoadedScene>, ImportedPlayback) {
     let (session, authored) = pollster::block_on(workflow::import(
         session.clone(),
         base.join("examples/assets/Michelle.glb"),
@@ -1683,7 +1695,7 @@ fn start_long_name_playback(
     mut session: EditorSession,
     controller: &mut PreviewController,
     viewport: &mut Viewport,
-) -> (EditorSession, LoadedScene, ImportedPlayback) {
+) -> (EditorSession, Box<LoadedScene>, ImportedPlayback) {
     let player = session.selected.as_ref().expect("imported root selection");
     let mut document = session.document.clone();
     let actions = &mut document
@@ -1730,7 +1742,7 @@ fn preview_imported_session(
     controller: &mut PreviewController,
     viewport: &mut Viewport,
     action_name: &str,
-) -> (EditorSession, LoadedScene, ImportedPlayback) {
+) -> (EditorSession, Box<LoadedScene>, ImportedPlayback) {
     let player = session.selected.clone().expect("import selected its root");
     let authored_player = &session.document.animation.players[&player];
     assert!(authored_player.actions.contains_key(action_name));
@@ -1740,10 +1752,10 @@ fn preview_imported_session(
             .values()
             .all(|action| !action.enabled)
     );
-    let mut loaded = pollster::block_on(workflow::instantiate_preview(
+    let mut loaded = load_smoke_preview(
         &session.document,
         &session.asset_base,
-    ))
+    )
     .expect("instantiate imported scene preview");
     controller.reset();
     assert!(
