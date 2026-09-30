@@ -4,7 +4,9 @@
 //! animation startup, environment and post-processing become ordinary scene
 //! document data. Dynamic examples use shared, registered showcase behaviors.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use myth::prelude::{NodeHandle, Scene};
 use myth_scene_io::{AssetDocument, LoadedScene, Result, SceneDocument, TextureDocument};
@@ -178,87 +180,96 @@ pub fn bundled_asset_root() -> PathBuf {
 /// File save rebases those paths using the regular editor/scene IO workflow.
 pub async fn build(asset_root: &Path, preset: ShowcasePreset) -> Result<SceneDocument> {
     let asset_root = std::path::absolute(asset_root)?;
-    let mut document = match preset {
-        ShowcasePreset::PortraitCinematic => {
-            build_portrait(&asset_root, portrait::VisualPreset::Cinematic).await
-        }
-        ShowcasePreset::PortraitStudio => {
-            build_portrait(&asset_root, portrait::VisualPreset::Studio).await
-        }
-        ShowcasePreset::PortraitDaylight => {
-            build_portrait(&asset_root, portrait::VisualPreset::Daylight).await
-        }
-        ShowcasePreset::OrreryCinematic => {
-            build_orrery(&asset_root, orrery::VisualPreset::Cinematic).await
-        }
-        ShowcasePreset::OrreryStudio => {
-            build_orrery(&asset_root, orrery::VisualPreset::Studio).await
-        }
-        ShowcasePreset::OrreryDaylight => {
-            build_orrery(&asset_root, orrery::VisualPreset::Daylight).await
-        }
-        ShowcasePreset::PrismDay => {
-            prism::build(&asset_root, showcase::prism::VisualPreset::Day).await
-        }
-        ShowcasePreset::PrismDusk => {
-            prism::build(&asset_root, showcase::prism::VisualPreset::Dusk).await
-        }
-        ShowcasePreset::LanternNight => {
-            lantern::build(&asset_root, showcase::lantern::VisualPreset::Night).await
-        }
-        ShowcasePreset::LanternDawn => {
-            lantern::build(&asset_root, showcase::lantern::VisualPreset::Dawn).await
-        }
-        ShowcasePreset::GroveAwaken | ShowcasePreset::GroveFormed | ShowcasePreset::GrovePoints => {
-            let mut document = grove::build(&asset_root).await?;
-            if preset != ShowcasePreset::GroveAwaken {
-                grove::configure(
-                    &mut document,
-                    &showcase::editor_support::grove::GroveParams {
-                        reveal: false,
-                        points: preset == ShowcasePreset::GrovePoints,
-                        ..Default::default()
-                    },
-                )?;
-            }
-            Ok(document)
-        }
-        ShowcasePreset::LumenTide => {
-            lumen::build(&asset_root, showcase::lumen::VisualPreset::Tide, true, true).await
-        }
-        ShowcasePreset::LumenAfterglow => {
-            lumen::build(
-                &asset_root,
-                showcase::lumen::VisualPreset::Afterglow,
-                true,
-                true,
-            )
-            .await
-        }
-        ShowcasePreset::LumenUnlit => {
-            lumen::build(
-                &asset_root,
-                showcase::lumen::VisualPreset::Tide,
-                false,
-                true,
-            )
-            .await
-        }
-        ShowcasePreset::LumenNoBloom => {
-            lumen::build(
-                &asset_root,
-                showcase::lumen::VisualPreset::Tide,
-                true,
-                false,
-            )
-            .await
-        }
-    }?;
+    let mut document = build_preset(&asset_root, preset).await?;
     document.editor_metadata.insert(
         "myth.editor.showcase.v1".into(),
         serde_json::json!({"preset": preset.slug()}),
     );
     Ok(document)
+}
+
+// Finish constructing the selected future before polling it, so the dispatcher's
+// construction stack does not remain beneath the async scene-loading stack.
+fn build_preset(
+    asset_root: &Path,
+    preset: ShowcasePreset,
+) -> Pin<Box<dyn Future<Output = Result<SceneDocument>> + Send + '_>> {
+    match preset {
+        ShowcasePreset::PortraitCinematic => Box::pin(build_portrait(
+            asset_root,
+            portrait::VisualPreset::Cinematic,
+        )),
+        ShowcasePreset::PortraitStudio => {
+            Box::pin(build_portrait(asset_root, portrait::VisualPreset::Studio))
+        }
+        ShowcasePreset::PortraitDaylight => {
+            Box::pin(build_portrait(asset_root, portrait::VisualPreset::Daylight))
+        }
+        ShowcasePreset::OrreryCinematic => {
+            Box::pin(build_orrery(asset_root, orrery::VisualPreset::Cinematic))
+        }
+        ShowcasePreset::OrreryStudio => {
+            Box::pin(build_orrery(asset_root, orrery::VisualPreset::Studio))
+        }
+        ShowcasePreset::OrreryDaylight => {
+            Box::pin(build_orrery(asset_root, orrery::VisualPreset::Daylight))
+        }
+        ShowcasePreset::PrismDay => {
+            Box::pin(prism::build(asset_root, showcase::prism::VisualPreset::Day))
+        }
+        ShowcasePreset::PrismDusk => Box::pin(prism::build(
+            asset_root,
+            showcase::prism::VisualPreset::Dusk,
+        )),
+        ShowcasePreset::LanternNight => Box::pin(lantern::build(
+            asset_root,
+            showcase::lantern::VisualPreset::Night,
+        )),
+        ShowcasePreset::LanternDawn => Box::pin(lantern::build(
+            asset_root,
+            showcase::lantern::VisualPreset::Dawn,
+        )),
+        ShowcasePreset::GroveAwaken | ShowcasePreset::GroveFormed | ShowcasePreset::GrovePoints => {
+            Box::pin(async move {
+                let mut document = grove::build(asset_root).await?;
+                if preset != ShowcasePreset::GroveAwaken {
+                    grove::configure(
+                        &mut document,
+                        &showcase::editor_support::grove::GroveParams {
+                            reveal: false,
+                            points: preset == ShowcasePreset::GrovePoints,
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                Ok(document)
+            })
+        }
+        ShowcasePreset::LumenTide => Box::pin(lumen::build(
+            asset_root,
+            showcase::lumen::VisualPreset::Tide,
+            true,
+            true,
+        )),
+        ShowcasePreset::LumenAfterglow => Box::pin(lumen::build(
+            asset_root,
+            showcase::lumen::VisualPreset::Afterglow,
+            true,
+            true,
+        )),
+        ShowcasePreset::LumenUnlit => Box::pin(lumen::build(
+            asset_root,
+            showcase::lumen::VisualPreset::Tide,
+            false,
+            true,
+        )),
+        ShowcasePreset::LumenNoBloom => Box::pin(lumen::build(
+            asset_root,
+            showcase::lumen::VisualPreset::Tide,
+            true,
+            false,
+        )),
+    }
 }
 
 pub(super) fn uri(root: &Path, relative: &str) -> String {
