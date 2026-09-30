@@ -128,6 +128,45 @@ fn validate(catalog: &CharacterCatalog) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// The environment override is authoritative, including when it points to an
+/// unavailable folder. Do not silently substitute a different content pack.
+pub fn content_directories() -> Vec<PathBuf> {
+    content_roots(
+        std::env::var_os("MYTH_EDITOR_CHARACTER_LIBRARY").map(PathBuf::from),
+        std::env::current_exe().ok().as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+}
+
+fn content_roots(
+    override_root: Option<PathBuf>,
+    executable: Option<&Path>,
+    manifest: &Path,
+) -> Vec<PathBuf> {
+    if let Some(root) = override_root {
+        return vec![root];
+    }
+    let mut roots = Vec::new();
+    if let Some(directory) = executable.and_then(Path::parent) {
+        // A packaged macOS executable lives in Contents/MacOS, while its
+        // shipped resources belong in Contents/Resources. Recognize the bundle
+        // layout without probing arbitrary parents or relying on the cwd.
+        if directory.file_name().is_some_and(|name| name == "MacOS")
+            && let Some(contents) = directory.parent()
+            && contents.file_name().is_some_and(|name| name == "Contents")
+            && contents
+                .parent()
+                .and_then(Path::extension)
+                .is_some_and(|extension| extension == "app")
+        {
+            roots.push(contents.join("Resources/assets/characters"));
+        }
+        roots.push(directory.join("assets/characters"));
+    }
+    roots.push(manifest.join("assets/characters"));
+    roots
+}
+
 /// Run on a worker: validation hashes a bounded content file. UI discovery only
 /// reads the embedded metadata and never scans or hashes directories per frame.
 fn resolve_file(file: &str) -> Result<(PathBuf, String)> {
@@ -136,18 +175,12 @@ fn resolve_file(file: &str) -> Result<(PathBuf, String)> {
         .iter()
         .find(|entry| entry.file == file)
         .ok_or_else(|| invalid("Unknown content file"))?;
-    let mut roots = Vec::new();
-    if let Some(root) = std::env::var_os("MYTH_EDITOR_CHARACTER_LIBRARY") {
-        roots.push(PathBuf::from(root));
-    } else {
-        if let Ok(executable) = std::env::current_exe()
-            && let Some(directory) = executable.parent()
-        {
-            roots.push(directory.join("assets/characters"));
-        }
-        roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/characters"));
-    }
-    let path = roots.into_iter().map(|root| root.join(file)).find(|path| path.is_file())
+    resolve_content(content, &content_directories())
+}
+
+fn resolve_content(content: &ContentFile, roots: &[PathBuf]) -> Result<(PathBuf, String)> {
+    let file = &content.file;
+    let path = roots.iter().map(|root| root.join(file)).find(|path| path.is_file())
         .ok_or_else(|| invalid(format!("Character content pack is not installed ({file}). Install your licensed GLBs in assets/characters beside the editor, or set MYTH_EDITOR_CHARACTER_LIBRARY. See the character library guide.")))?;
     let mut source = std::fs::File::open(&path)?;
     if source.metadata()?.len() != content.bytes {
@@ -229,4 +262,79 @@ mod tests {
         assert!(resolve_character("../../private").is_err());
         assert!(resolve_motion("E:/private.glb").is_err());
     }
+    #[test]
+    fn installing_content_after_a_missing_file_error_can_be_retried() {
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                assert_eq!(self.0.parent(), Some(std::env::temp_dir().as_path()));
+                assert!(
+                    self.0
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("myth-character-catalog-")
+                );
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = TestDirectory(
+            std::env::temp_dir().join(format!("myth-character-catalog-{}", uuid::Uuid::new_v4(),)),
+        );
+        std::fs::create_dir(&directory.0).unwrap();
+        let executable = directory
+            .0
+            .join("Myth Editor.app/Contents/MacOS/myth_editor");
+        let manifest = directory.0.join("source/editor");
+        let bundle = directory
+            .0
+            .join("Myth Editor.app/Contents/Resources/assets/characters");
+        let portable = executable.parent().unwrap().join("assets/characters");
+        let source = manifest.join("assets/characters");
+        let override_root = directory.0.join("\u{89d2}\u{8272} Library");
+        let content = ContentFile {
+            file: "fixture.glb".into(),
+            bytes: 4,
+            sha256: "c74f919439792582aa4f0b188ec2a928675cdb3ba72797781ceb6dfaa86b313f".into(),
+        };
+        let roots = content_roots(None, Some(&executable), &manifest);
+        assert!(resolve_content(&content, &roots).is_err());
+        std::fs::create_dir_all(&bundle).unwrap();
+        let bundle_file = bundle.join(&content.file);
+        std::fs::write(&bundle_file, b"glTF").unwrap();
+        // Read actual bytes through the same resolver used by resolve_file.
+        // The old search misses a correctly installed macOS bundle resource.
+        let resolved = resolve_content(&content, &roots).unwrap_or_else(|error| {
+            panic!("installed app bundle content was not resolved: {error}")
+        });
+        assert_eq!(resolved.0, bundle_file);
+        for fallback in [&portable, &source] {
+            std::fs::create_dir_all(fallback).unwrap();
+            std::fs::write(fallback.join(&content.file), b"bad").unwrap();
+        }
+        assert_eq!(resolve_content(&content, &roots).unwrap().0, bundle_file);
+        // Portable then source installs remain usable when no bundle file exists.
+        std::fs::remove_file(&bundle_file).unwrap();
+        let portable_file = portable.join(&content.file);
+        std::fs::write(&portable_file, b"glTF").unwrap();
+        assert_eq!(resolve_content(&content, &roots).unwrap().0, portable_file);
+        std::fs::remove_file(&portable_file).unwrap();
+        let source_file = source.join(&content.file);
+        std::fs::write(&source_file, b"glTF").unwrap();
+        assert_eq!(resolve_content(&content, &roots).unwrap().0, source_file);
+        // An unavailable explicit override may never borrow that working source pack.
+        let overridden = content_roots(Some(override_root.clone()), Some(&executable), &manifest);
+        assert!(resolve_content(&content, &overridden).is_err());
+        std::fs::create_dir_all(&override_root).unwrap();
+        let installed = override_root.join(&content.file);
+        std::fs::write(&installed, b"glTF").unwrap();
+        assert_eq!(resolve_content(&content, &overridden).unwrap().0, installed);
+        std::fs::write(&installed, b"bad").unwrap();
+        assert!(resolve_content(&content, &overridden).is_err());
+        std::fs::write(&installed, b"fail").unwrap();
+        assert!(resolve_content(&content, &overridden).is_err());
+        std::fs::write(&installed, b"glTF").unwrap();
+        assert_eq!(resolve_content(&content, &overridden).unwrap().0, installed);
+    }
+
 }
