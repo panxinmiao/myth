@@ -23,7 +23,8 @@ rustc-hash = { workspace = true }
 winit = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-egui-winit = { workspace = true }
+# Workspace disables defaults; native text fields need the OS clipboard backend.
+egui-winit = { workspace = true, features = ["clipboard"] }
 wgpu = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
