@@ -507,16 +507,16 @@ pub fn relink_sources(
     new_path: &Path,
     base: &Path,
 ) -> Result<()> {
-    let old = absolute_source(base, Path::new(old_uri))?;
+    let old = relink_source_key(base, Path::new(old_uri))?;
     let new = absolute_source(base, new_path)?;
     let mut imports = records(document)?;
     for record in imports.values_mut() {
-        if record.source == old {
+        if relink_source_key(base, &record.source)? == old {
             record.source.clone_from(&new);
         }
         for asset in record.baseline.assets.values_mut() {
             asset.visit_uris_mut(&mut |uri| {
-                if absolute_source(base, Path::new(uri)).is_ok_and(|path| path == old) {
+                if relink_source_key(base, Path::new(uri)).is_ok_and(|path| path == old) {
                     *uri = new.to_string_lossy().replace('\\', "/");
                 }
             });
@@ -680,6 +680,17 @@ pub fn plan_from_import(
         plan.candidate = Some(candidate);
     }
     Ok(plan)
+}
+
+fn relink_source_key(base: &Path, path: &Path) -> Result<String> {
+    let path = absolute_source(base, path)?;
+    let path = crate::project_assets::canonicalize_existing_ancestor(path);
+    let key = crate::project_assets::ordinary_path(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    #[cfg(target_os = "windows")]
+    let key = key.to_lowercase();
+    Ok(key)
 }
 
 fn absolute_source(base: &Path, source: &Path) -> Result<PathBuf> {

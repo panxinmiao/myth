@@ -359,6 +359,30 @@ fn has_uri_scheme(uri: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
 }
 
+/// Resolve aliases in the existing prefix, retaining a lexical locator for a
+/// missing source or a Save As directory that has not been created yet.
+pub(crate) fn canonicalize_existing_ancestor(path: PathBuf) -> PathBuf {
+    for ancestor in path.ancestors() {
+        match std::fs::canonicalize(ancestor) {
+            Ok(canonical) => {
+                let suffix = path
+                    .strip_prefix(ancestor)
+                    .expect("an ancestor is a path prefix");
+                let mut canonical = ordinary_path(canonical);
+                if !suffix.as_os_str().is_empty() {
+                    canonical.push(suffix);
+                }
+                return canonical;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Do not interpret permission failures or a non-directory parent
+            // as a missing path; keep the caller's original locator instead.
+            Err(_) => return path,
+        }
+    }
+    path
+}
+
 fn normalize_absolute(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {

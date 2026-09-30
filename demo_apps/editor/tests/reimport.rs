@@ -651,6 +651,110 @@ fn stale_scene_and_source_bytes_invalidate_review_and_relink_keeps_baseline() {
             .plan(&current, &imported(&["B", "A", "C"]))
             .can_apply()
     );
+
+    // Observe a real directory alias while the source exists, then delete the
+    // source before relinking. Lexical path equality cannot repair both the
+    // import record and canonical baseline in these two directions.
+    #[cfg(any(unix, windows))]
+    {
+        let real = fixture.directory.join("real-source-parent");
+        let alias = fixture.directory.join("source-parent-alias");
+        std::fs::create_dir(&real).unwrap();
+        let source = real.join("aliased.gltf");
+        std::fs::write(&source, b"{}").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real, &alias);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&real, &alias);
+        if let Err(error) = linked {
+            #[cfg(windows)]
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(1314)
+            {
+                eprintln!("E02_RELINK_ALIAS_SKIPPED real_directory_symlink_unavailable: {error}");
+                return;
+            }
+            panic!("E02_RELINK_ALIAS_SETUP_FAILURE: {error}");
+        }
+        let alias_source = alias.join("aliased.gltf");
+        let canonical_source = std::fs::canonicalize(&source).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&alias)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::canonicalize(&alias_source).unwrap(),
+            canonical_source
+        );
+        assert_ne!(alias_source, canonical_source);
+        let mut document = imported(&["A"]);
+        let geometry_id = format!("{ROOT}/geometry/0");
+        document.assets.insert(
+            geometry_id.clone(),
+            AssetDocument::Geometry(GeometryDocument::GltfPrimitive {
+                uri: canonical_source.to_string_lossy().replace('\\', "/"),
+                node_index: 0,
+            }),
+        );
+        reimport::record_import(&mut document, ROOT, &alias_source, &fixture.directory).unwrap();
+        assert_eq!(reimport::imports(&document)[0].source, alias_source);
+        let before: SceneDocument = serde_json::from_value(
+            document.editor_metadata["myth.reimport.v1"][ROOT]["baseline"].clone(),
+        )
+        .unwrap();
+        assert_eq!(before.assets[&geometry_id], document.assets[&geometry_id]);
+        std::fs::remove_file(&source).unwrap();
+        assert!(!alias_source.exists() && !canonical_source.exists());
+        eprintln!("E02_RELINK_ALIAS_SUPPORTED actual_directory_alias=true source_missing=true");
+        let mut failures = Vec::new();
+        for (label, old) in [("alias", &alias_source), ("canonical", &canonical_source)] {
+            let mut repaired = document.clone();
+            reimport::relink_sources(
+                &mut repaired,
+                old.to_str().unwrap(),
+                &replacement,
+                &fixture.directory,
+            )
+            .unwrap();
+            let baseline: SceneDocument = serde_json::from_value(
+                repaired.editor_metadata["myth.reimport.v1"][ROOT]["baseline"].clone(),
+            )
+            .unwrap();
+            let mut expected_baseline = before.clone();
+            expected_baseline.assets.insert(
+                geometry_id.clone(),
+                AssetDocument::Geometry(GeometryDocument::GltfPrimitive {
+                    uri: replacement.to_string_lossy().replace('\\', "/"),
+                    node_index: 0,
+                }),
+            );
+            let record_updated = reimport::imports(&repaired)[0].source == replacement;
+            let baseline_updated = baseline == expected_baseline;
+            let mut authoring = repaired.clone();
+            authoring.editor_metadata = document.editor_metadata.clone();
+            let authoring_unchanged = authoring == document;
+            eprintln!(
+                "E02_RELINK_ALIAS_CASE old={label} record_updated={record_updated} baseline_updated={baseline_updated} authoring_unchanged={authoring_unchanged}"
+            );
+            if !record_updated || !baseline_updated || !authoring_unchanged {
+                failures.push(label);
+            }
+        }
+        // Remove only the alias entry; Fixture owns and cleans the real parent.
+        #[cfg(unix)]
+        std::fs::remove_file(&alias).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).unwrap();
+        assert!(
+            failures.is_empty(),
+            "E02_RELINK_ALIAS_BEHAVIOR_FAILURES {failures:?}"
+        );
+        eprintln!("E02_RELINK_ALIAS_DONE cases=2 actual_directory_alias=true source_missing=true");
+    }
+    #[cfg(not(any(unix, windows)))]
+    eprintln!("E02_RELINK_ALIAS_SKIPPED platform_has_no_directory_alias_fixture");
 }
 
 #[test]
