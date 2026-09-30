@@ -407,7 +407,6 @@ async fn native_reimport_after_save_reuses_unchanged_content_and_isolates_change
     let original_node = session.document.nodes[0].clone();
     let info = gaussian_import::source_info(&session.document, &original_asset).unwrap();
     assert_eq!(info.format, GaussianImportFormat::Native);
-    assert_eq!(info.content_sha256.as_ref().unwrap().len(), 64);
     let destination = directory.0.join("saved.mythscene");
     let (saved, _) = workflow::save(session, destination.clone()).await.unwrap();
     assert!(

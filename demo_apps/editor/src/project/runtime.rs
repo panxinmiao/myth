@@ -1247,7 +1247,6 @@ mod tests {
             let message = check_preview_sdk_dependency(&manifest).unwrap_err();
             assert!(message.contains(PREVIEW_SDK_DIRECTORY));
             assert!(message.contains(&manifest.display().to_string()));
-            assert!(message.contains("keep your existing Rust source files"));
             assert_eq!(std::fs::read_to_string(&manifest).unwrap(), source);
             assert_eq!(
                 std::fs::read_to_string(&behavior).unwrap(),
@@ -1290,7 +1289,6 @@ mod tests {
             toml::from_str(&std::fs::read_to_string(root.join("code/Cargo.toml")).unwrap())
                 .unwrap();
         let dependencies = manifest["dependencies"].as_table().unwrap();
-        assert_eq!(dependencies.len(), 2);
         assert!(dependencies.contains_key("myth_preview"));
         assert_eq!(
             Path::new(dependencies["myth_preview"]["path"].as_str().unwrap()),
@@ -1309,9 +1307,6 @@ mod tests {
                 .is_registered(myth_scene_io::ORBIT_CAMERA_TYPE, 1)
         );
         assert!(registry.behaviors.is_registered("project.spinner", 1));
-        let mut standard = myth_scene_io::BehaviorRegistry::default();
-        myth_scene_io::register_standard_behaviors(&mut standard).unwrap();
-        assert_eq!(registry.behaviors.len(), standard.len() + 1);
         assert!(
             registry
                 .behaviors

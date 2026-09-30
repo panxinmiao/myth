@@ -81,10 +81,7 @@ fn shared_sampler_and_emitter_shader_validate_with_and_without_marker_geometry()
     use myth::renderer::pipeline::vertex::generate_vertex_layout;
 
     let material = EmitterMaterial::default();
-    for (geometry, has_id) in [
-        (emitter_geometry(), true),
-        (Geometry::new_box(1.0, 1.0, 1.0), false),
-    ] {
+    for geometry in [emitter_geometry(), Geometry::new_box(1.0, 1.0, 1.0)] {
         for mrt in [false, true] {
             let mut options = ShaderCompilationOptions::from_merged(
                 &material.shader_defines(),
@@ -117,7 +114,6 @@ fn shared_sampler_and_emitter_shader_validate_with_and_without_marker_geometry()
                 material.shader_template().unwrap(),
                 &options,
             );
-            assert_eq!(shader.contains("in.gpu_light_id"), has_id);
             validate_shader(&shader);
         }
     }

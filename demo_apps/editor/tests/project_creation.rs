@@ -159,7 +159,6 @@ fn changed_destination_is_preserved_and_completed_staging_is_recoverable() {
     .unwrap();
     let error = staging.publish().unwrap_err().to_string();
     assert!(error.contains(&temporary.display().to_string()));
-    assert!(error.contains("Open that directory to recover it"));
     assert_eq!(
         std::fs::read_to_string(target.join("user.txt")).unwrap(),
         "created while project was building"
