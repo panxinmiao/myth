@@ -574,6 +574,11 @@ fn collect_demo_apps(
             continue;
         }
 
+        // Cargo emits null when a package has no [package.metadata] table.
+        if package.metadata.is_null() {
+            continue;
+        }
+
         let metadata_doc: PackageMetadataDoc = serde_json::from_value(package.metadata.clone())
             .with_context(|| format!("failed to parse package metadata for {}", package.name))?;
         let Some(gallery) = metadata_doc.gallery else {
@@ -1277,6 +1282,41 @@ fn run_command(command: &mut Command, context_message: &str) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn demo_app_discovery_skips_packages_without_gallery_metadata() {
+        let root = workspace_root().unwrap();
+        let mut metadata = MetadataCommand::new()
+            .current_dir(&root)
+            .no_deps()
+            .exec()
+            .unwrap();
+        let config = WorkspaceGalleryConfig::from_metadata(&metadata).unwrap();
+        let repo_url = repository_url(&metadata).unwrap();
+        let editor_index = metadata
+            .packages
+            .iter()
+            .position(|package| package.name == "myth_editor")
+            .unwrap();
+
+        for package_metadata in [
+            json!(null),
+            json!({}),
+            json!({ "other_tool": {} }),
+            json!({ "gallery": null }),
+        ] {
+            metadata.packages[editor_index].metadata = package_metadata;
+            let apps = collect_demo_apps(&root, &metadata, &config, &repo_url).unwrap();
+            assert!(apps.iter().any(|app| app.id == "showcase"));
+            assert!(apps.iter().any(|app| app.id == "gltf_viewer"));
+            assert!(apps.iter().all(|app| app.package_name != "myth_editor"));
+        }
+
+        // Invalid gallery metadata must still report the offending package.
+        metadata.packages[editor_index].metadata = json!({ "gallery": { "name": "Incomplete" } });
+        let error = collect_demo_apps(&root, &metadata, &config, &repo_url).unwrap_err();
+        assert!(error.to_string().contains("myth_editor"));
+    }
 
     fn collection_fixture() -> (PathBuf, Vec<AppSpec>) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
