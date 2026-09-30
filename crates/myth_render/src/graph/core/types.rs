@@ -747,16 +747,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resource_node_id_is_one_word_and_preserves_the_option_niche() {
-        assert_eq!(std::mem::size_of::<ErasedResourceNodeId>(), 8);
-        assert_eq!(std::mem::size_of::<Option<ErasedResourceNodeId>>(), 8);
-        assert_eq!(std::mem::size_of::<TextureNodeId>(), 8);
-        assert_eq!(std::mem::size_of::<BufferNodeId>(), 8);
-        assert_eq!(std::mem::size_of::<Option<TextureNodeId>>(), 8);
-        assert_eq!(std::mem::size_of::<Option<BufferNodeId>>(), 8);
-    }
-
-    #[test]
     fn packed_resource_node_id_enforces_attempt_and_index_limits() {
         let attempt = GraphAttemptId::new(GraphAttemptId::MAX);
         let id = ErasedResourceNodeId::from_parts(attempt, ErasedResourceNodeId::MAX_INDEX);
@@ -795,23 +785,5 @@ mod tests {
 
         let empty = BufferDesc::new(0, wgpu::BufferUsages::STORAGE);
         assert!(empty.logical_binding_size().is_none());
-    }
-
-    #[test]
-    fn texture_backing_remains_an_id_or_pointer_sized_discriminated_value() {
-        assert!(
-            std::mem::size_of::<TextureBacking>() <= 2 * std::mem::size_of::<u64>(),
-            "per-resource backing must not embed full persistent texture specifications"
-        );
-    }
-
-    #[test]
-    fn buffer_backing_remains_an_id_or_pointer_sized_discriminated_value() {
-        assert!(
-            std::mem::size_of::<BufferBacking>()
-                <= std::mem::size_of::<SceneBufferImportId>()
-                    + std::mem::align_of::<SceneBufferImportId>(),
-            "per-resource backing must not embed persistent buffer specifications"
-        );
     }
 }

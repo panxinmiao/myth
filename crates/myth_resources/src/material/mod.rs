@@ -459,9 +459,23 @@ mod publication_tests {
 
     #[test]
     fn publication_gate_debug_does_not_reenter_its_lock() {
-        let gate = MaterialPublicationGate::new();
-        let _writer = gate.write();
-        assert_eq!(format!("{gate:?}"), "MaterialPublicationGate { .. }");
+        let gate = std::sync::Arc::new(MaterialPublicationGate::new());
+        let writer = gate.write();
+        let debug_gate = std::sync::Arc::clone(&gate);
+        let (completed, completion) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _formatted = format!("{debug_gate:?}");
+            completed
+                .send(())
+                .expect("Debug completion receiver disappeared");
+        });
+
+        let result = completion.recv_timeout(std::time::Duration::from_secs(5));
+        // Release before joining so a Debug implementation that waits on the
+        // gate can finish and report a failure instead of hanging the suite.
+        drop(writer);
+        worker.join().expect("Debug worker panicked");
+        result.expect("Debug must complete while the publication writer is held");
     }
 
     #[test]

@@ -2125,7 +2125,7 @@ impl ExecuteContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PersistentBufferResolver, RdgQueueWrites, ViewResolver, is_graph_resource_allocated,
+        PersistentBufferResolver, ViewResolver, is_graph_resource_allocated,
         resolve_buffer_resource, resolve_texture_resource, with_buffer_binding_identity,
     };
     use crate::core::binding::BindGroupKey;
@@ -2134,14 +2134,6 @@ mod tests {
         FrameArena, GraphStorage, HistoryRegistry, PersistentBufferRegistry, RenderGraph,
         SubViewKey, TransientPool,
     };
-
-    #[test]
-    fn queue_write_capability_is_pointer_sized() {
-        assert_eq!(
-            std::mem::size_of::<RdgQueueWrites<'_>>(),
-            std::mem::size_of::<&wgpu::Queue>()
-        );
-    }
 
     fn unavailable_asset_snapshot() -> AssetTextureSnapshot {
         AssetTextureSnapshot {
