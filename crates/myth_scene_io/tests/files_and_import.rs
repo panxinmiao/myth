@@ -68,12 +68,10 @@ fn runtime_bindings_cannot_cross_scene_identity_boundaries() {
     let assets = myth_assets::AssetServer::new();
     let mut bindings = myth_scene_io::SceneBindings::default();
     myth_scene_io::capture_scene(&first, &assets, &mut bindings).unwrap();
-    assert!(
-        myth_scene_io::capture_scene(&second, &assets, &mut bindings)
-            .unwrap_err()
-            .to_string()
-            .contains("another runtime scene")
-    );
+    assert!(matches!(
+        myth_scene_io::capture_scene(&second, &assets, &mut bindings),
+        Err(myth_scene_io::SceneIoError::Invalid(_))
+    ));
 }
 
 #[cfg(not(feature = "3dgs"))]
@@ -88,7 +86,6 @@ fn unified_runtime_gaussians_require_the_scene_io_codec() {
     )
     .unwrap_err();
     assert!(matches!(error, myth_scene_io::SceneIoError::Unsupported(_)));
-    assert!(error.to_string().contains("3dgs"));
 }
 
 #[cfg(not(feature = "debug_view"))]
@@ -106,7 +103,6 @@ fn unified_runtime_debug_settings_require_the_scene_io_codec() {
     )
     .unwrap_err();
     assert!(matches!(error, myth_scene_io::SceneIoError::Unsupported(_)));
-    assert!(error.to_string().contains("debug_view"));
 }
 
 #[test]

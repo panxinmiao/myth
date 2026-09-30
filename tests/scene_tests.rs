@@ -793,6 +793,15 @@ fn constant_and_paused_animation_only_publish_real_pose_transitions() {
     assert_eq!(scene.update_matrix_world().visited_nodes, 0);
 
     mixer.action("constant").unwrap().pause();
+    // Pausing freezes the current pose without manufacturing a transition.
+    for _ in 0..2 {
+        mixer.update(0.25, &mut scene);
+        assert!(scene.render_mutations().entries.is_empty());
+        assert_eq!(scene.update_matrix_world().visited_nodes, 0);
+        assert_eq!(scene.node(node).unwrap().transform.position, Vec3::X);
+    }
+
+    mixer.action("constant").unwrap().stop();
     mixer.update(0.25, &mut scene);
     assert_eq!(scene.render_mutations().entries.len(), 1);
     assert_eq!(scene.update_matrix_world().visited_nodes, 1);
@@ -800,7 +809,7 @@ fn constant_and_paused_animation_only_publish_real_pose_transitions() {
     let cursor = scene.render_mutations().cursor;
     assert!(scene.acknowledge_render_mutations(cursor));
 
-    // A paused action restores once, settles that real transition once, then
+    // A stopped action restores once, settles that real transition once, then
     // becomes completely static.
     mixer.update(0.25, &mut scene);
     assert!(scene.render_mutations().entries.is_empty());

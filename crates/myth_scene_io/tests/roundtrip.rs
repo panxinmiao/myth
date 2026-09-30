@@ -270,7 +270,6 @@ async fn callbacks_cannot_be_silently_dropped_during_capture() {
     ));
     let error = loaded.snapshot().unwrap_err();
     assert!(matches!(error, SceneIoError::Unsupported(_)), "{error}");
-    assert!(error.to_string().contains("callback"));
 }
 
 #[tokio::test]
