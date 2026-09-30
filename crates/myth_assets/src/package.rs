@@ -1793,12 +1793,18 @@ mod tests {
             .unwrap();
         assert!(loaded.collision().is_none());
         let binding = loaded.myth_collision().unwrap();
-        assert_eq!(binding.resource_to_package().translation(), [3.0, 4.0, 5.0]);
         assert_eq!(
-            binding.resource_to_package().rotation(),
-            [0.0, 0.0, 0.0, 1.0]
+            binding.resource_to_package().translation().map(f32::to_bits),
+            [3.0_f32, 4.0, 5.0].map(f32::to_bits),
         );
-        assert_eq!(binding.resource_to_package().scale(), [2.0, 2.0, 2.0]);
+        assert_eq!(
+            binding.resource_to_package().rotation().map(f32::to_bits),
+            [0.0_f32, 0.0, 0.0, 1.0].map(f32::to_bits)
+        );
+        assert_eq!(
+            binding.resource_to_package().scale().map(f32::to_bits),
+            [2.0_f32, 2.0, 2.0].map(f32::to_bits),
+        );
         assert_eq!(binding.manager().index().file_length(), mcs_length as u64);
         let bootstrap = binding.stats();
         assert_eq!(

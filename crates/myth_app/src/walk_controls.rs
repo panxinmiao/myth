@@ -579,9 +579,11 @@ impl WalkControls {
             match collision.vertical_capsule_overlap(center, capsule) {
                 Ok(None) => {}
                 Ok(Some(_))
-                | Err(CharacterCollisionQueryError::InitialOverlap)
-                | Err(CharacterCollisionQueryError::Unresolvable)
-                | Err(CharacterCollisionQueryError::InvalidInput) => continue,
+                | Err(
+                    CharacterCollisionQueryError::InitialOverlap
+                    | CharacterCollisionQueryError::Unresolvable
+                    | CharacterCollisionQueryError::InvalidInput,
+                ) => continue,
                 Err(CharacterCollisionQueryError::Unavailable) => {
                     return Err(CharacterCollisionQueryError::Unavailable.into());
                 }
@@ -590,9 +592,11 @@ impl WalkControls {
             {
                 Ok(Some(hit)) => hit,
                 Ok(None)
-                | Err(CharacterCollisionQueryError::InitialOverlap)
-                | Err(CharacterCollisionQueryError::Unresolvable)
-                | Err(CharacterCollisionQueryError::InvalidInput) => continue,
+                | Err(
+                    CharacterCollisionQueryError::InitialOverlap
+                    | CharacterCollisionQueryError::Unresolvable
+                    | CharacterCollisionQueryError::InvalidInput,
+                ) => continue,
                 Err(CharacterCollisionQueryError::Unavailable) => {
                     return Err(CharacterCollisionQueryError::Unavailable.into());
                 }
@@ -604,9 +608,11 @@ impl WalkControls {
             match collision.vertical_capsule_overlap(grounded, capsule) {
                 Ok(None) => return Ok(self.commit_grounded_spawn(grounded, hit.normal)),
                 Ok(Some(_))
-                | Err(CharacterCollisionQueryError::InitialOverlap)
-                | Err(CharacterCollisionQueryError::Unresolvable)
-                | Err(CharacterCollisionQueryError::InvalidInput) => {}
+                | Err(
+                    CharacterCollisionQueryError::InitialOverlap
+                    | CharacterCollisionQueryError::Unresolvable
+                    | CharacterCollisionQueryError::InvalidInput,
+                ) => {}
                 Err(CharacterCollisionQueryError::Unavailable) => {
                     return Err(CharacterCollisionQueryError::Unavailable.into());
                 }
@@ -808,13 +814,12 @@ impl WalkControls {
             let down = Vec3::NEG_Y * max_drop;
             let hit = match collision.vertical_capsule_cast(recovered, capsule, down) {
                 Ok(Some(hit)) => hit,
-                Ok(None) => continue,
                 Err(CharacterCollisionQueryError::Unavailable) => {
                     return Err(WalkControlsError::Collision(
                         CharacterCollisionQueryError::Unavailable,
                     ));
                 }
-                Err(_) => continue,
+                Ok(None) | Err(_) => continue,
             };
             if !is_walkable(hit.normal, self.config) {
                 continue;

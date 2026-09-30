@@ -1215,12 +1215,20 @@ impl MythCollisionSnapshot {
     }
 
     #[inline]
+    #[cfg_attr(
+        not(test),
+        allow(clippy::unused_self, reason = "Per-snapshot traversal instrumentation is test-only")
+    )]
     fn reset_svo_traversal_probe(&self) {
         #[cfg(test)]
         self.svo_traversal_probe.reset();
     }
 
     #[inline]
+    #[cfg_attr(
+        not(test),
+        allow(clippy::unused_self, reason = "Per-snapshot traversal instrumentation is test-only")
+    )]
     fn record_svo_node_test(&self) {
         #[cfg(test)]
         self.svo_traversal_probe
@@ -1229,6 +1237,10 @@ impl MythCollisionSnapshot {
     }
 
     #[inline]
+    #[cfg_attr(
+        not(test),
+        allow(clippy::unused_self, reason = "Per-snapshot traversal instrumentation is test-only")
+    )]
     fn record_svo_node_pruned(&self) {
         #[cfg(test)]
         self.svo_traversal_probe
@@ -1237,6 +1249,10 @@ impl MythCollisionSnapshot {
     }
 
     #[inline]
+    #[cfg_attr(
+        not(test),
+        allow(clippy::unused_self, reason = "Per-snapshot traversal instrumentation is test-only")
+    )]
     fn record_svo_region_emitted(&self) {
         #[cfg(test)]
         self.svo_traversal_probe

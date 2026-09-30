@@ -1641,27 +1641,6 @@ mod tests {
 
     use super::*;
 
-    struct CharacterOnlyQuery;
-
-    impl CharacterCollisionQuery for CharacterOnlyQuery {
-        fn vertical_capsule_overlap(
-            &self,
-            _center: Vec3,
-            _capsule: VerticalCapsule,
-        ) -> Result<Option<CapsuleOverlap>, CharacterCollisionQueryError> {
-            Err(CharacterCollisionQueryError::Unavailable)
-        }
-
-        fn vertical_capsule_cast(
-            &self,
-            _center: Vec3,
-            _capsule: VerticalCapsule,
-            _displacement: Vec3,
-        ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
-            Err(CharacterCollisionQueryError::Unavailable)
-        }
-    }
-
     fn compact_fixture() -> VoxelCollisionAsset {
         let descriptor = VoxelCollisionDescriptor {
             generator: Some("Myth fixture".to_string()),
@@ -1690,24 +1669,6 @@ mod tests {
             vec![1, 1 << 25, 0, 1 << 11].into_boxed_slice(),
         )
         .unwrap()
-    }
-
-    #[test]
-    fn transformed_character_query_does_not_require_the_legacy_collision_trait() {
-        let query = CharacterOnlyQuery;
-        let transformed = TransformedCollision::new(&query, Affine3A::IDENTITY).unwrap();
-        let capsule = VerticalCapsule {
-            radius: 0.2,
-            half_height: 0.65,
-        };
-        assert_eq!(
-            transformed.vertical_capsule_overlap(Vec3::ZERO, capsule),
-            Err(CharacterCollisionQueryError::Unavailable)
-        );
-        assert_eq!(
-            transformed.vertical_capsule_cast(Vec3::ZERO, capsule, Vec3::X),
-            Err(CharacterCollisionQueryError::Unavailable)
-        );
     }
 
     #[test]

@@ -994,13 +994,13 @@ impl GaussianPackageCompanion {
             }
             (GaussianPackageCompanionFormat::MythCollisionStreamV01Packed, None) => {
                 return invalid(
-                    &format!("{pointer}/packedIndexDigest"),
+                    format!("{pointer}/packedIndexDigest"),
                     "Packed MCS companions require an authenticated bootstrap index digest",
                 );
             }
             (_, Some(_)) => {
                 return invalid(
-                    &format!("{pointer}/packedIndexDigest"),
+                    format!("{pointer}/packedIndexDigest"),
                     "packedIndexDigest is defined only for Packed MCS companions",
                 );
             }
