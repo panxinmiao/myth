@@ -91,10 +91,19 @@ pub struct RenderState {
     /// render domain so interleaved scene/camera rendering cannot cross-talk.
     temporal_views: FxHashMap<TemporalDomainKey, TemporalViewState>,
     current_temporal_serial: u64,
-    /// Active debug-view mode (from camera settings, resolved per-frame).
+    /// Diagnostic mirror of the most recently extracted frame's resolved
+    /// debug-view mode.
+    ///
+    /// Frame rendering consumes the resolved [`RenderCamera`] directly; this
+    /// field is retained for inspection and source compatibility, not as a
+    /// second configuration authority.
     #[cfg(feature = "debug_view")]
     pub debug_view_mode: myth_scene::camera::DebugViewMode,
-    /// Scale factor for debug view (e.g. velocity amplification).
+    /// Diagnostic mirror of the most recently extracted frame's resolved
+    /// debug-view scale.
+    ///
+    /// The resolved [`RenderCamera`] remains authoritative for feature
+    /// extraction (for example, velocity amplification).
     #[cfg(feature = "debug_view")]
     pub debug_view_scale: f32,
 }
@@ -147,6 +156,12 @@ impl RenderState {
         renderer_frame: u64,
         viewport_size: (u32, u32),
     ) {
+        #[cfg(feature = "debug_view")]
+        {
+            self.debug_view_mode = camera.debug_view.mode;
+            self.debug_view_scale = camera.debug_view.custom_scale;
+        }
+
         let key = TemporalDomainKey::new(scene_id, camera.camera_id);
         let previous = self.temporal_views.get(&key).copied().filter(|state| {
             renderer_frame.saturating_sub(state.last_used_frame) <= TEMPORAL_DOMAIN_TTL_FRAMES

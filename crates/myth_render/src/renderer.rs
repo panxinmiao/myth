@@ -52,6 +52,8 @@ use myth_resources::AntiAliasingMode;
 use myth_resources::uniforms::GpuLightStorage;
 use myth_scene::Scene;
 use myth_scene::background::BackgroundMode;
+#[cfg(feature = "debug_view")]
+use myth_scene::camera::DebugViewMode;
 use myth_scene::camera::{Frustum, RenderCamera};
 
 use crate::core::frame_readback::FrameReadbackQueue;
@@ -190,25 +192,46 @@ fn build_pipeline_layout(
     (pipeline_layout, tracked_layouts)
 }
 
+#[cfg(feature = "debug_view")]
+#[inline]
+fn camera_with_debug_view_override(
+    mut camera: RenderCamera,
+    debug_view_mode_override: Option<DebugViewMode>,
+) -> RenderCamera {
+    if let Some(mode) = debug_view_mode_override {
+        camera.debug_view.mode = mode;
+    }
+    camera
+}
+
 /// Resolve camera state against the selected render path before any frame
 /// extraction observes it.
 ///
 /// `BasicForward` has no temporal resolve. Feeding it a TAA camera unchanged
 /// would therefore rasterize a jittered frame that is presented directly, and
 /// would keep TAA-specific pipeline/history state alive despite never building
-/// a TAA pass. Preserve the caller-owned camera and downgrade only this copied
-/// render snapshot to the clean projection used by the path.
+/// a TAA pass. It also has no post-process debug-overlay stage. Preserve the
+/// caller-owned camera and downgrade only this copied render snapshot to the
+/// capabilities provided by the path. Material-override debug modes remain
+/// available because they are resolved by the scene shaders themselves.
 #[inline]
 fn camera_for_render_path(mut camera: RenderCamera, render_path: RenderPath) -> RenderCamera {
-    if render_path.supports_post_processing() || !camera.aa_mode.is_taa() {
+    if render_path.supports_post_processing() {
         return camera;
     }
 
-    camera.aa_mode = AntiAliasingMode::None;
-    camera.jitter = glam::Vec2::ZERO;
-    camera.projection_matrix = camera.unjittered_projection;
-    camera.view_projection_matrix = camera.unjittered_projection * camera.view_matrix;
-    camera.frustum = Frustum::from_matrix(camera.view_projection_matrix);
+    #[cfg(feature = "debug_view")]
+    if camera.debug_view.mode.is_post_process() {
+        camera.debug_view.mode = DebugViewMode::None;
+    }
+
+    if camera.aa_mode.is_taa() {
+        camera.aa_mode = AntiAliasingMode::None;
+        camera.jitter = glam::Vec2::ZERO;
+        camera.projection_matrix = camera.unjittered_projection;
+        camera.view_projection_matrix = camera.unjittered_projection * camera.view_matrix;
+        camera.frustum = Frustum::from_matrix(camera.view_projection_matrix);
+    }
     camera
 }
 
@@ -230,6 +253,12 @@ pub struct Renderer {
     size: (u32, u32),
     init_config: RendererInitConfig,
     settings: RendererSettings,
+    /// Persistent renderer-wide override applied to the copied camera snapshot
+    /// before render-path capability resolution. `Some(DebugViewMode::None)`
+    /// deliberately forces the final image and is distinct from clearing the
+    /// override.
+    #[cfg(feature = "debug_view")]
+    debug_view_mode_override: Option<DebugViewMode>,
     #[cfg(feature = "3dgs")]
     gaussian_shadow_projection_cache_enabled: bool,
     context: Option<RendererState>,
@@ -358,6 +387,8 @@ impl Renderer {
         Self {
             init_config,
             settings,
+            #[cfg(feature = "debug_view")]
+            debug_view_mode_override: None,
             #[cfg(feature = "3dgs")]
             gaussian_shadow_projection_cache_enabled:
                 gaussian_shadow_projection_cache_enabled_from_environment(),
@@ -629,6 +660,8 @@ impl Renderer {
             return None;
         }
 
+        #[cfg(feature = "debug_view")]
+        let camera = camera_with_debug_view_override(camera, self.debug_view_mode_override);
         let state = self.context.as_mut()?;
         let camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
         #[cfg(feature = "rdg_bench_support")]
@@ -763,16 +796,8 @@ impl Renderer {
         //
         // No Feature performs physical preparation here. Composer snapshots
         // drive live-node prepare after DPE; this block only advances cache
-        // maintenance and synchronizes lightweight debug state.
+        // maintenance.
         {
-            // Sync camera debug settings before Composer snapshots RenderState.
-            #[cfg(feature = "debug_view")]
-            {
-                let dv = camera.debug_view;
-                state.render_frame.render_state.debug_view_mode = dv.mode;
-                state.render_frame.render_state.debug_view_scale = dv.custom_scale;
-            }
-
             let environment_cache_frame = state.resource_manager.frame_index();
             let retired_environment_scenes = state
                 .environment_cache
@@ -1333,26 +1358,67 @@ impl Renderer {
         }
     }
 
-    /// Sets the active debug view mode.
+    /// Sets a persistent renderer-wide debug-view override.
+    ///
+    /// The override takes precedence over every incoming camera until
+    /// [`clear_debug_view_mode_override`](Self::clear_debug_view_mode_override)
+    /// is called. Passing [`DebugViewMode::None`] keeps the override active and
+    /// deliberately forces the final image; it does not restore per-camera
+    /// control.
     ///
     /// When set to anything other than `None`, the FrameComposer will
     /// either replace the post-process output with a fullscreen
     /// visualisation of the selected intermediate texture (post-process
     /// modes), or inject shader defines to short-circuit PBR lighting
     /// and output raw material attributes (material-override modes).
+    /// Post-process modes are path-effective only on
+    /// [`RenderPath::HighFidelity`]; material-override modes remain available
+    /// on both render paths.
+    ///
+    /// This method is valid before [`init`](Self::init); the override is
+    /// applied once rendering begins.
     #[cfg(feature = "debug_view")]
-    pub fn set_debug_view_mode(&mut self, mode: myth_scene::camera::DebugViewMode) {
-        if let Some(state) = &mut self.context {
-            state.render_frame.render_state.debug_view_mode = mode;
-        }
+    pub fn set_debug_view_mode(&mut self, mode: DebugViewMode) {
+        self.debug_view_mode_override = Some(mode);
     }
 
-    /// Returns the current debug view mode.
+    /// Clears the renderer-wide debug-view override.
+    ///
+    /// Subsequent frames once again use each incoming camera's
+    /// [`DebugViewSettings`](myth_scene::camera::DebugViewSettings). This is
+    /// intentionally separate from `set_debug_view_mode(DebugViewMode::None)`,
+    /// which forces the final image for all cameras.
     #[cfg(feature = "debug_view")]
-    pub fn debug_view_mode(&self) -> myth_scene::camera::DebugViewMode {
-        self.context
-            .as_ref()
-            .map(|s| s.render_frame.render_state.debug_view_mode)
+    pub fn clear_debug_view_mode_override(&mut self) {
+        self.debug_view_mode_override = None;
+    }
+
+    /// Returns the configured renderer-wide debug-view override.
+    ///
+    /// `Some(DebugViewMode::None)` means that an override is active and forces
+    /// the final image. `None` means that incoming cameras retain authority.
+    #[cfg(feature = "debug_view")]
+    #[must_use]
+    pub const fn debug_view_mode_override(&self) -> Option<DebugViewMode> {
+        self.debug_view_mode_override
+    }
+
+    /// Returns the configured override, or the last resolved per-frame mode.
+    ///
+    /// Before the first frame and without an override this returns
+    /// [`DebugViewMode::None`]. A post-process override can be returned here
+    /// even while `BasicForward` filters it from the effective frame snapshot;
+    /// use [`debug_view_mode_override`](Self::debug_view_mode_override) to
+    /// distinguish renderer configuration from per-camera state explicitly.
+    #[cfg(feature = "debug_view")]
+    #[must_use]
+    pub fn debug_view_mode(&self) -> DebugViewMode {
+        self.debug_view_mode_override
+            .or_else(|| {
+                self.context
+                    .as_ref()
+                    .map(|s| s.render_frame.render_state.debug_view_mode)
+            })
             .unwrap_or_default()
     }
 
@@ -3687,6 +3753,102 @@ mod tests {
             retired, 0,
             "BasicForward must not create or refresh a TAA history domain"
         );
+    }
+
+    #[cfg(feature = "debug_view")]
+    #[test]
+    fn debug_view_authority_survives_init_path_changes_and_explicit_clear() {
+        use myth_scene::camera::DebugViewMode;
+
+        let assert_rendered_mode = |renderer: &Renderer, expected: DebugViewMode| {
+            assert_eq!(
+                renderer
+                    .latest_rdg_diagnostics()
+                    .expect("frame diagnostics missing")
+                    .outcome(),
+                RdgAttemptOutcome::Submitted,
+                "debug authority must be checked after an actual submission"
+            );
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            assert_eq!(state.render_frame.render_state.debug_view_mode, expected);
+            assert_eq!(
+                state.render_frame.render_state.debug_view_scale.to_bits(),
+                7.5_f32.to_bits()
+            );
+            assert_eq!(
+                graph_contains_pass(state, "DebugView_Pass"),
+                expected.is_post_process()
+            );
+            assert_eq!(
+                execution_contains_pass(state, "DebugView_Pass"),
+                expected.is_post_process()
+            );
+            let defines = &state.render_frame.extracted_scene.scene_defines;
+            assert_eq!(
+                defines.contains("DEBUG_VIEW_ALBEDO"),
+                expected == DebugViewMode::Albedo
+            );
+            assert_eq!(
+                defines.contains("DEBUG_VIEW_ROUGHNESS"),
+                expected == DebugViewMode::Roughness
+            );
+        };
+        let mut renderer = Renderer::new(
+            RendererInitConfig::default(),
+            RendererSettings {
+                path: RenderPath::HighFidelity,
+                gpu_driven: GpuDrivenMode::Off,
+                ..RendererSettings::default()
+            },
+        );
+        // The old setter silently discards configuration before initialization.
+        renderer.set_debug_view_mode(DebugViewMode::Depth);
+        init_shared_headless_renderer(&mut renderer, 128, 128, None);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.spawn_box(1.0, 1.0, 1.0, PhysicalMaterial::new(Vec4::ONE), &assets);
+        scene.update_matrix_world();
+        let mut camera = make_camera();
+        camera.debug_view.mode = DebugViewMode::Albedo;
+        camera.debug_view.custom_scale = 7.5;
+
+        render_frame(&mut renderer, &mut scene, camera, &assets, 0);
+        assert_rendered_mode(&renderer, DebugViewMode::Depth);
+
+        // An initialized setter must survive the next camera extraction too.
+        renderer.set_debug_view_mode(DebugViewMode::Roughness);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 1);
+        assert_rendered_mode(&renderer, DebugViewMode::Roughness);
+
+        renderer.set_render_path(RenderPath::BasicForward);
+        renderer.set_debug_view_mode(DebugViewMode::Depth);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 2);
+        assert_rendered_mode(&renderer, DebugViewMode::None);
+        renderer.set_render_path(RenderPath::HighFidelity);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 3);
+        assert_rendered_mode(&renderer, DebugViewMode::Depth);
+
+        renderer.set_render_path(RenderPath::BasicForward);
+        renderer.set_debug_view_mode(DebugViewMode::Roughness);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 4);
+        assert_rendered_mode(&renderer, DebugViewMode::Roughness);
+        renderer.set_render_path(RenderPath::HighFidelity);
+        renderer.set_debug_view_mode(DebugViewMode::None);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 5);
+        assert_rendered_mode(&renderer, DebugViewMode::None);
+
+        // Clearing an explicit None restores incoming-camera authority.
+        renderer.clear_debug_view_mode_override();
+        render_frame(&mut renderer, &mut scene, camera, &assets, 6);
+        assert_rendered_mode(&renderer, DebugViewMode::Albedo);
+        renderer.set_debug_view_mode(DebugViewMode::Depth);
+        render_frame(&mut renderer, &mut scene, camera, &assets, 7);
+        assert_rendered_mode(&renderer, DebugViewMode::Depth);
+        renderer.clear_debug_view_mode_override();
+        render_frame(&mut renderer, &mut scene, camera, &assets, 8);
+        assert_rendered_mode(&renderer, DebugViewMode::Albedo);
+        assert_eq!(camera.debug_view.mode, DebugViewMode::Albedo);
+        assert_eq!(camera.debug_view.custom_scale.to_bits(), 7.5_f32.to_bits());
     }
 
     #[test]

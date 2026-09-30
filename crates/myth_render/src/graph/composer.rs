@@ -1703,7 +1703,7 @@ impl<'a> FrameComposer<'a> {
         #[cfg(feature = "debug_view")]
         let (dbg_needs_normal, dbg_needs_velocity, ssr_trace_diagnostics) = {
             use crate::graph::render_state::DebugViewTarget;
-            let target = DebugViewTarget::from_mode(self.ctx.render_state.debug_view_mode);
+            let target = DebugViewTarget::from_mode(self.ctx.camera.debug_view.mode);
             (
                 target == DebugViewTarget::SceneNormal,
                 target == DebugViewTarget::Velocity,
@@ -3242,7 +3242,7 @@ impl<'a> FrameComposer<'a> {
                 #[cfg(feature = "debug_view")]
                 {
                     use crate::graph::render_state::DebugViewTarget;
-                    let target = DebugViewTarget::from_mode(self.ctx.render_state.debug_view_mode);
+                    let target = DebugViewTarget::from_mode(self.ctx.camera.debug_view.mode);
                     let source: Option<crate::graph::core::TextureNodeId> = match target {
                         DebugViewTarget::SceneNormal => dbg_normals,
                         DebugViewTarget::Velocity => dbg_velocity,
