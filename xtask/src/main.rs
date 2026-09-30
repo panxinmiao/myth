@@ -33,9 +33,9 @@ impl Profile {
 
 #[derive(Debug)]
 enum CommandKind {
-    BuildGallery { only: Option<String> },
-    BuildApp { selected: String },
-    BuildApps { only: Option<String> },
+    Gallery { only: Option<String> },
+    App { selected: String },
+    Apps { only: Option<String> },
 }
 
 #[derive(Debug)]
@@ -52,6 +52,10 @@ struct WorkspaceMetadataDoc {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "Field names preserve the existing workspace.metadata.gallery keys."
+)]
 struct WorkspaceGalleryConfigRaw {
     frontend_dir: Option<String>,
     demo_apps_dir: Option<String>,
@@ -62,6 +66,10 @@ struct WorkspaceGalleryConfigRaw {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "Resolved directory names mirror the gallery metadata keys."
+)]
 struct WorkspaceGalleryConfig {
     frontend_dir: String,
     demo_apps_dir: String,
@@ -257,7 +265,7 @@ fn main() -> Result<()> {
     let config = WorkspaceGalleryConfig::from_metadata(&metadata)?;
 
     match &options.command {
-        CommandKind::BuildGallery { only } => build_gallery(
+        CommandKind::Gallery { only } => build_gallery(
             &workspace_root,
             &metadata,
             &config,
@@ -266,7 +274,7 @@ fn main() -> Result<()> {
             only.as_deref(),
             options.optimize_wasm,
         ),
-        CommandKind::BuildApp { selected } => build_apps(
+        CommandKind::App { selected } => build_apps(
             &workspace_root,
             &metadata,
             &config,
@@ -275,7 +283,7 @@ fn main() -> Result<()> {
             Some(selected.as_str()),
             options.optimize_wasm,
         ),
-        CommandKind::BuildApps { only } => build_apps(
+        CommandKind::Apps { only } => build_apps(
             &workspace_root,
             &metadata,
             &config,
@@ -295,9 +303,10 @@ fn parse_args() -> Result<Options> {
 
     match command.as_str() {
         "build-gallery" => {
-            let (profile, only, features, optimize_wasm) = parse_build_flags(args.collect())?;
+            let (profile, only, features, optimize_wasm) =
+                parse_build_flags(&args.collect::<Vec<_>>())?;
             Ok(Options {
-                command: CommandKind::BuildGallery { only },
+                command: CommandKind::Gallery { only },
                 profile,
                 features,
                 optimize_wasm,
@@ -305,18 +314,20 @@ fn parse_args() -> Result<Options> {
         }
         "build-app" => {
             let selected = args.next().context("build-app requires an app id")?;
-            let (profile, _, features, optimize_wasm) = parse_build_flags(args.collect())?;
+            let (profile, _, features, optimize_wasm) =
+                parse_build_flags(&args.collect::<Vec<_>>())?;
             Ok(Options {
-                command: CommandKind::BuildApp { selected },
+                command: CommandKind::App { selected },
                 profile,
                 features,
                 optimize_wasm,
             })
         }
         "build-apps" => {
-            let (profile, only, features, optimize_wasm) = parse_build_flags(args.collect())?;
+            let (profile, only, features, optimize_wasm) =
+                parse_build_flags(&args.collect::<Vec<_>>())?;
             Ok(Options {
-                command: CommandKind::BuildApps { only },
+                command: CommandKind::Apps { only },
                 profile,
                 features,
                 optimize_wasm,
@@ -326,7 +337,7 @@ fn parse_args() -> Result<Options> {
     }
 }
 
-fn parse_build_flags(args: Vec<String>) -> Result<(Profile, Option<String>, Option<String>, bool)> {
+fn parse_build_flags(args: &[String]) -> Result<(Profile, Option<String>, Option<String>, bool)> {
     let mut profile = Profile::Release;
     let mut only = None;
     let mut features = None;

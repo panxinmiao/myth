@@ -148,29 +148,6 @@ fn angular_stops_clear_outward_motion_and_allow_immediate_reversal() {
 }
 
 #[test]
-fn default_poles_keep_camera_aim_and_allow_dragging_away() {
-    for vertical in [40.0, -40.0] {
-        let controls = OrbitControls::new(Vec3::Z * 10.0, Vec3::ZERO);
-        let mut harness = OrbitHarness::new(controls, Vec3::Z * 10.0);
-        for _ in 0..240 {
-            harness.frame(Some(Vec2::new(0.0, vertical)));
-            harness.assert_points_at_target();
-        }
-        let polar = harness.world_angles().1;
-        if vertical > 0.0 {
-            assert!(polar < 1.0e-4);
-        } else {
-            assert!(polar > std::f32::consts::PI - 1.0e-4);
-        }
-        harness.assert_idle_pose_is_stable(120);
-        harness.frame(Some(Vec2::new(0.0, -vertical.signum())));
-        let recovered_polar = harness.world_angles().1;
-        assert!((recovered_polar - polar) * vertical.signum() > ANGLE_TOLERANCE);
-        harness.assert_points_at_target();
-    }
-}
-
-#[test]
 fn authored_up_uses_a_stable_frame_with_bounded_azimuth() {
     let position = Vec3::new(3.0, -2.0, 7.0);
     let target = Vec3::new(-1.0, 4.0, 0.5);

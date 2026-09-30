@@ -34,7 +34,7 @@ const EMITTER_TEMPLATE: &str = concat!(
     "\n",
     include_str!("emitters.wgsl")
 );
-const COMPUTE_TEMPLATE: &str = r#"
+const COMPUTE_TEMPLATE: &str = r"
 {{ scene_lighting_structs }}
 {{ tide_field }}
 struct TideParams { time: f32, preset: u32, count: u32, _pad: u32 };
@@ -68,7 +68,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     light.point_shadow_index = -1;
     lights[gid.x] = light;
 }
-"#;
+";
 
 #[myth_material(shader = "lumen_tides/emitters", shader_template_src = EMITTER_TEMPLATE)]
 pub struct EmitterMaterial {

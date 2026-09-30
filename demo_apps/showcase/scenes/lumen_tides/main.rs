@@ -77,6 +77,10 @@ pub fn reset_view() {
     COMMANDS.with(|q| q.borrow_mut().push(Command::Reset));
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Device sizing, motion, lights, and bloom are independent controls."
+)]
 struct LumenApp {
     rig: LumenRig,
     field: GpuLightField,
@@ -108,6 +112,13 @@ fn orbit_controls(dock: u32) -> OrbitControls {
 }
 
 impl LumenApp {
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        expect(
+            clippy::unused_self,
+            reason = "The browser bridge publishes instance state; native publishing is a no-op."
+        )
+    )]
     fn publish(&self) {
         #[cfg(target_arch = "wasm32")]
         publish_tides_state(

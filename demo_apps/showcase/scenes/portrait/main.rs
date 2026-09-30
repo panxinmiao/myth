@@ -49,7 +49,7 @@ pub enum VisualPreset {
 // ── WASM ↔ JS Bridge ───────────────────────────────────────────────────────
 
 thread_local! {
-    static PRESET_COMMAND_QUEUE: RefCell<Vec<VisualPreset>> = RefCell::new(Vec::new());
+    static PRESET_COMMAND_QUEUE: RefCell<Vec<VisualPreset>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Called from JavaScript to switch the active visual preset.
@@ -368,8 +368,14 @@ impl AppHandler for ShowcaseApp {
         for config in presets.values() {
             if let Some(hdr_file) = config.hdr_filename {
                 loaded_hdrs.entry(hdr_file).or_insert_with(|| {
-                    let path = format!("{}envs/{}", ASSET_PATH, hdr_file);
-                    let is_hdr = hdr_file.ends_with(".hdr") || hdr_file.ends_with(".exr");
+                    let path = format!("{ASSET_PATH}envs/{hdr_file}");
+                    let is_hdr = std::path::Path::new(hdr_file)
+                        .extension()
+                        .and_then(std::ffi::OsStr::to_str)
+                        .is_some_and(|extension| {
+                            extension.eq_ignore_ascii_case("hdr")
+                                || extension.eq_ignore_ascii_case("exr")
+                        });
                     if is_hdr {
                         engine.assets.load_hdr_texture(path)
                     } else {
@@ -379,7 +385,7 @@ impl AppHandler for ShowcaseApp {
             }
             if let Some(lut_file) = config.lut_filename {
                 loaded_luts.entry(lut_file).or_insert_with(|| {
-                    let path = format!("{}luts/{}", ASSET_PATH, lut_file);
+                    let path = format!("{ASSET_PATH}luts/{lut_file}");
                     engine.assets.load_lut_texture(path)
                 });
             }
@@ -453,19 +459,18 @@ impl AppHandler for ShowcaseApp {
         if !self.loading_started {
             self.loading_started = true;
             let model_name = DEFAULT_MODEL.to_string();
-            let model_path = format!("{}{}", ASSET_PATH, model_name);
-            log::info!("Loading model: {}", model_path);
+            let model_path = format!("{ASSET_PATH}{model_name}");
+            log::info!("Loading model: {model_path}");
             self.model_handle = Some(engine.assets.load_gltf(model_path));
         }
 
         // 2. Check if the prefab has finished loading.
-        if !self.model_loaded {
-            if let Some(handle) = self.model_handle {
-                if let Some(prefab) = engine.assets.prefabs.get(handle) {
-                    self.instantiate_and_focus(scene, &engine.assets, &prefab);
-                    self.model_loaded = true;
-                }
-            }
+        if !self.model_loaded
+            && let Some(handle) = self.model_handle
+            && let Some(prefab) = engine.assets.prefabs.get(handle)
+        {
+            Self::instantiate_and_focus(scene, &engine.assets, &prefab);
+            self.model_loaded = true;
         }
 
         // 3. Smart loading overlay: hide only when critical-path assets are ready.
@@ -500,7 +505,9 @@ impl AppHandler for ShowcaseApp {
             self.controls
                 .update(&mut cam_node.transform, &engine.input, 45.0, frame.dt);
 
-            if !interacting {
+            if interacting {
+                self.idle_timer = 0.0;
+            } else {
                 self.idle_timer += frame.dt;
                 if self.idle_timer > 60.0 {
                     let cam_pos = cam_node.transform.position;
@@ -510,8 +517,6 @@ impl AppHandler for ShowcaseApp {
 
                     self.controls.set_position(rotated);
                 }
-            } else {
-                self.idle_timer = 0.0;
             }
         }
 
@@ -552,11 +557,11 @@ impl ShowcaseApp {
     /// and writes to the scene. No preset-specific branching lives here.
     fn apply_preset(&self, scene: &mut Scene, preset: VisualPreset) {
         let Some(p) = self.presets.get(&preset) else {
-            log::warn!("Unknown preset: {:?}", preset);
+            log::warn!("Unknown preset: {preset:?}");
             return;
         };
 
-        log::info!("Applying preset: {:?}", preset);
+        log::info!("Applying preset: {preset:?}");
 
         // ── Environment
         if let Some(hdr) = p.hdr_handle {
@@ -603,11 +608,11 @@ impl ShowcaseApp {
                 light.intensity = cfg.intensity;
                 light.cast_shadows = cfg.cast_shadows;
             }
-            if cfg.intensity > 0.0 {
-                if let Some(node) = scene.node_mut(handle) {
-                    node.transform.position = cfg.position;
-                    node.transform.look_at(Vec3::ZERO, Vec3::Y);
-                }
+            if cfg.intensity > 0.0
+                && let Some(node) = scene.node_mut(handle)
+            {
+                node.transform.position = cfg.position;
+                node.transform.look_at(Vec3::ZERO, Vec3::Y);
             }
         };
         apply_light(scene, self.key_light_id, &p.key_light);
@@ -655,15 +660,15 @@ impl ShowcaseApp {
             return false;
         }
         if let Some(p) = self.presets.get(&DEFAULT_PRESET) {
-            if let Some(handle) = p.hdr_handle {
-                if !assets.textures.is_loaded(handle) {
-                    return false;
-                }
+            if let Some(handle) = p.hdr_handle
+                && !assets.textures.is_loaded(handle)
+            {
+                return false;
             }
-            if let Some(handle) = p.lut_handle {
-                if !assets.textures.is_loaded(handle) {
-                    return false;
-                }
+            if let Some(handle) = p.lut_handle
+                && !assets.textures.is_loaded(handle)
+            {
+                return false;
             }
         }
         true
@@ -671,12 +676,7 @@ impl ShowcaseApp {
 
     /// Instantiates the loaded glTF prefab, auto-plays the first animation,
     /// and repositions the camera to frame the model.
-    fn instantiate_and_focus(
-        &mut self,
-        scene: &mut Scene,
-        assets: &AssetServer,
-        prefab: &SharedPrefab,
-    ) {
+    fn instantiate_and_focus(scene: &mut Scene, assets: &AssetServer, prefab: &SharedPrefab) {
         let root_node = scene.instantiate(prefab);
         scene.update_subtree(root_node);
 
@@ -684,7 +684,7 @@ impl ShowcaseApp {
         if let Some(mixer) = scene.animation_mixers.get_mut(root_node) {
             let anims = mixer.list_animations();
             if let Some(first) = anims.first() {
-                log::info!("Auto-playing animation: {}", first);
+                log::info!("Auto-playing animation: {first}");
                 mixer.play(first);
             }
         }
@@ -692,16 +692,13 @@ impl ShowcaseApp {
         let skin_profile =
             myth::resources::ssss::SssProfile::new(Vec3::new(0.85, 0.25, 0.15), 0.15);
 
-        if let Some(model_node) = scene.find_node_by_name("Object_9") {
-            if let Some(mesh) = scene.meshes.get(model_node) {
-                if let Some(material) = assets.materials.get(mesh.material) {
-                    if let Some(pbr) = material.as_physical() {
-                        if let Some(new_id) = assets.sss_registry.write().add(&skin_profile) {
-                            pbr.set_sss_id(Some(new_id));
-                        }
-                    }
-                }
-            }
+        if let Some(model_node) = scene.find_node_by_name("Object_9")
+            && let Some(mesh) = scene.meshes.get(model_node)
+            && let Some(material) = assets.materials.get(mesh.material)
+            && let Some(pbr) = material.as_physical()
+            && let Some(new_id) = assets.sss_registry.write().add(&skin_profile)
+        {
+            pbr.set_sss_id(Some(new_id));
         }
     }
 }

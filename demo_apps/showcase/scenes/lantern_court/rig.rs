@@ -293,7 +293,7 @@ mod tests {
     fn guide_climbs_in_order_and_settles_at_poster_time() {
         assert!(fixture_level(0, 0.9, true) > fixture_level(12, 0.9, true));
         for index in 0..24 {
-            assert_eq!(fixture_level(index, 6.0, true), 1.0);
+            assert_eq!(fixture_level(index, 6.0, true).to_bits(), 1.0_f32.to_bits());
         }
     }
 
@@ -306,11 +306,11 @@ mod tests {
             );
             if index < 24 {
                 assert_eq!(
-                    fixture_level(index, 6.0, false),
-                    fixture_level(index, 6.0, true)
+                    fixture_level(index, 6.0, false).to_bits(),
+                    fixture_level(index, 6.0, true).to_bits()
                 );
             } else {
-                assert_eq!(fixture_level(index, 6.0, false), 0.0);
+                assert_eq!(fixture_level(index, 6.0, false).to_bits(), 0.0_f32.to_bits());
             }
         }
     }
