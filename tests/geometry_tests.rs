@@ -311,8 +311,7 @@ fn compute_normals_single_triangle_facing_z() {
         // Normal should point along Z axis (CCW winding → +Z)
         assert!(
             n.z.abs() > 0.9,
-            "Normal {i} should be approximately ±Z, got {:?}",
-            n
+            "Normal {i} should be approximately ±Z, got {n:?}"
         );
     }
 }
@@ -340,7 +339,7 @@ fn compute_normals_indexed_geometry() {
     for i in 0..4 {
         let n = normal_attr.read_vec3(i).unwrap();
         // All normals should point along +Z (quad in XY plane)
-        assert!(n.z > 0.9, "Normal {i} should point +Z, got {:?}", n);
+        assert!(n.z > 0.9, "Normal {i} should point +Z, got {n:?}");
     }
 }
 

@@ -119,7 +119,7 @@ fn headless_stream_recording() {
         engine.render_active_scene();
 
         match engine.submit_to_stream(&mut stream) {
-            Ok(_) => {
+            Ok(()) => {
                 submitted += 1;
             }
             Err(_) => {
@@ -461,7 +461,7 @@ fn gpu_driven_runtime_switches_are_publicly_observable_and_raster_equivalent() {
     let supports_gpu_driven = engine
         .renderer
         .gpu_driven_capabilities()
-        .is_some_and(|capabilities| capabilities.supports_indirect_primitives());
+        .is_some_and(myth::GpuDrivenCapabilities::supports_indirect_primitives);
     if !supports_gpu_driven {
         let unsupported = render_and_observe_rdg(&mut engine, "dense-auto-unsupported");
         assert_main_submission_backend(
@@ -894,21 +894,21 @@ fn populate_clustered_corridor_scene(scene: &mut Scene, assets: &AssetServer) {
         (index as f32 - (count as f32 - 1.0) * 0.5) * spacing
     }
 
-    fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Vec3 {
-        let h6 = (h.fract() * 6.0).clamp(0.0, 6.0 - f32::EPSILON);
-        let i = h6.floor() as i32;
-        let f = h6 - i as f32;
-        let p = v * (1.0 - s);
-        let q = v * (1.0 - f * s);
-        let t = v * (1.0 - (1.0 - f) * s);
+    fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> Vec3 {
+        let position = (hue.fract() * 6.0).clamp(0.0, 6.0 - f32::EPSILON);
+        let sector = position.floor() as i32;
+        let fraction = position - sector as f32;
+        let minimum = value * (1.0 - saturation);
+        let descending = value * (1.0 - fraction * saturation);
+        let ascending = value * (1.0 - (1.0 - fraction) * saturation);
 
-        match i {
-            0 => Vec3::new(v, t, p),
-            1 => Vec3::new(q, v, p),
-            2 => Vec3::new(p, v, t),
-            3 => Vec3::new(p, q, v),
-            4 => Vec3::new(t, p, v),
-            _ => Vec3::new(v, p, q),
+        match sector {
+            0 => Vec3::new(value, ascending, minimum),
+            1 => Vec3::new(descending, value, minimum),
+            2 => Vec3::new(minimum, value, ascending),
+            3 => Vec3::new(minimum, descending, value),
+            4 => Vec3::new(ascending, minimum, value),
+            _ => Vec3::new(value, minimum, descending),
         }
     }
 
@@ -947,12 +947,12 @@ fn populate_clustered_corridor_scene(scene: &mut Scene, assets: &AssetServer) {
         let z = centered_lattice(row, 8, 5.2);
         for col in -2..=2 {
             let x = col as f32 * 2.45;
-            let y = if (row + (col + 2) as usize) % 2 == 0 {
+            let y = if (row + (col + 2) as usize).is_multiple_of(2) {
                 0.7
             } else {
                 1.65
             };
-            let block = if (row + (col + 2) as usize) % 3 == 0 {
+            let block = if (row + (col + 2) as usize).is_multiple_of(3) {
                 scene.spawn_sphere(0.76, block_material.clone(), assets)
             } else {
                 scene.spawn_box(1.3, 1.3, 1.3, block_material.clone(), assets)

@@ -460,7 +460,7 @@ fn foreign_tracked_storage_mutation_cannot_aba_after_a_round_trip_swap() {
 
     // The test's original node identity remains valid; this also prevents an
     // optimizer from treating the first handle as irrelevant setup.
-    assert_eq!(first.node(first_node).unwrap().visible, false);
+    assert!(!first.node(first_node).unwrap().visible);
 }
 
 #[test]
@@ -641,7 +641,7 @@ fn exact_transform_camera_and_light_callbacks_keep_idle_frames_static() {
     let (_, light) = scene
         .light_bundle(light_node)
         .expect("light bundle missing");
-    assert_eq!(light.intensity, 1.0);
+    assert_eq!(light.intensity.to_bits(), 1.0_f32.to_bits());
     scene
         .edit_light_bundle(light_node, |transform, light| {
             transform.position = Vec3::ZERO;

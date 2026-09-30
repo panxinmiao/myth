@@ -161,9 +161,9 @@ fn track_cubic_f32_endpoints() {
     // At exact keyframes, should return exact value
     let mut cursor = KeyframeCursor::default();
     let v0 = track.sample_with_cursor(0.0, &mut cursor);
-    assert!(approx(v0, 0.0), "got {}", v0);
+    assert!(approx(v0, 0.0), "got {v0}");
     let v1 = track.sample_with_cursor(1.0, &mut cursor);
-    assert!(approx(v1, 10.0), "got {}", v1);
+    assert!(approx(v1, 10.0), "got {v1}");
 }
 
 #[test]

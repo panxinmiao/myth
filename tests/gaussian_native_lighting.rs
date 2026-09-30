@@ -802,7 +802,7 @@ fn assert_finite_nonblack_capture(capture: &Capture, label: &str) -> f64 {
         .chunks_exact(4)
         .map(|pixel| u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]))
         .sum::<u64>();
-    let mean_rgb = rgb_sum as f64 / (WIDTH as f64 * HEIGHT as f64 * 3.0);
+    let mean_rgb = rgb_sum as f64 / (f64::from(WIDTH) * f64::from(HEIGHT) * 3.0);
     eprintln!("{label}: mean_rgb={mean_rgb:.6}");
     assert!(mean_rgb.is_finite(), "{label}: non-finite mean RGB");
     assert!(mean_rgb > 0.05, "{label}: capture is effectively black");
@@ -869,7 +869,7 @@ fn set_light_intensities(engine: &mut Engine, fixture: DirectFixture, values: [f
 fn radiance_native_unlit_and_each_direct_light_produce_deterministic_pixels() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut engine = new_headless_engine();
     let fixture = create_direct_fixture(&mut engine);
 
@@ -991,7 +991,7 @@ fn pre_tone_hdr_reference_resolve_is_exactly_once_and_preserves_headroom() {
 
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let encoded_color = Vec3::new(
         BASE_COLOR.x.powf(1.0 / 2.2),
         BASE_COLOR.y.powf(1.0 / 2.2),
@@ -1582,7 +1582,7 @@ fn run_mesh_to_gaussian_shadow_case(case: ShadowLightCase) {
 fn mesh_to_gaussian_directional_spot_and_point_shadow_ab_changes_pixels() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for case in [
         ShadowLightCase::Directional,
         ShadowLightCase::Spot,
@@ -1645,7 +1645,7 @@ fn assert_authored_camera_baseline(left: &Camera, right: &Camera) {
     assert!(matches!(right.aa_mode, AntiAliasingMode::None));
 }
 
-fn assert_authored_transform_baseline(left: Transform, right: Transform) {
+fn assert_authored_transform_baseline(left: &Transform, right: &Transform) {
     for (left, right) in left
         .position
         .to_array()
@@ -1792,8 +1792,8 @@ fn run_gaussian_to_mesh_shadow_case(case: ShadowLightCase) {
     assert_eq!(receiver_before.geometry, receiver_after.geometry);
     assert_eq!(receiver_before.material, receiver_after.material);
     assert_eq!(receiver_before.visible, receiver_after.visible);
-    assert_eq!(receiver_after.cast_shadows, false);
-    assert_eq!(receiver_after.receive_shadows, true);
+    assert!(!receiver_after.cast_shadows);
+    assert!(receiver_after.receive_shadows);
     assert_eq!(receiver_before.cast_shadows, receiver_after.cast_shadows);
     assert_eq!(
         receiver_before.receive_shadows,
@@ -1806,17 +1806,17 @@ fn run_gaussian_to_mesh_shadow_case(case: ShadowLightCase) {
     );
     assert_eq!(scene.gaussian_cast_shadows(gaussian), Some(true));
     assert_authored_transform_baseline(
-        gaussian_transform_before,
-        scene.node(gaussian).unwrap().transform,
+        &gaussian_transform_before,
+        &scene.node(gaussian).unwrap().transform,
     );
     assert_authored_transform_baseline(
-        receiver_transform_before,
-        scene.node(receiver).unwrap().transform,
+        &receiver_transform_before,
+        &scene.node(receiver).unwrap().transform,
     );
     assert_authored_camera_baseline(&camera_before, scene.camera(camera_handle).unwrap());
     assert_authored_transform_baseline(
-        camera_transform_before,
-        scene.node(camera_handle).unwrap().transform,
+        &camera_transform_before,
+        &scene.node(camera_handle).unwrap().transform,
     );
 
     let on_label = format!("Gaussian-to-mesh {} shadow on", case.label());
@@ -1870,7 +1870,7 @@ fn run_gaussian_to_mesh_shadow_case(case: ShadowLightCase) {
 fn gaussian_to_mesh_directional_spot_and_point_shadow_ab_is_native_and_darkens() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for case in [
         ShadowLightCase::Directional,
         ShadowLightCase::Spot,
@@ -1884,7 +1884,7 @@ fn gaussian_to_mesh_directional_spot_and_point_shadow_ab_is_native_and_darkens()
 fn off_main_frustum_native_gaussian_casts_directional_shadow_on_visible_mesh() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut engine = new_headless_engine();
     let asset = engine.assets.gaussian_assets.add(planar_gaussian_asset());
     let scene = engine.scene_manager.create_active();
@@ -2011,7 +2011,7 @@ fn off_main_frustum_native_gaussian_casts_directional_shadow_on_visible_mesh() {
 fn off_main_mgs_cold_target_commits_before_active_directional_shadow_casts() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut engine = new_headless_engine();
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/mgs-1.0-fc/scene.mgs");
@@ -2227,7 +2227,7 @@ fn off_main_mgs_cold_target_commits_before_active_directional_shadow_casts() {
 fn off_main_ssog_cold_target_commits_before_active_directional_shadow_casts() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = CheckedInStreamedSogFixture::new();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2425,13 +2425,13 @@ fn off_main_ssog_cold_target_commits_before_active_directional_shadow_casts() {
     );
     assert_eq!(discovery_region.active(), None);
     assert_eq!(
-        discovery_region.desired().map(|value| value.level()),
+        discovery_region.desired().map(myth::GaussianStreamingRepresentationKey::level),
         Some(0)
     );
     assert_eq!(
         discovery_region
             .transition_target()
-            .map(|value| value.level()),
+            .map(myth::GaussianStreamingRepresentationKey::level),
         Some(0)
     );
     assert!(!discovery_region.transition_cpu_ready());
@@ -2526,7 +2526,7 @@ fn off_main_ssog_cold_target_commits_before_active_directional_shadow_casts() {
     assert_eq!(active_source.demanded_region_instances(), 1);
     assert_eq!(active_source.cpu_ready_region_instances(), 1);
     assert_eq!(active_source.gpu_resident_region_instances(), 1);
-    assert_eq!(active_region.active().map(|value| value.level()), Some(0));
+    assert_eq!(active_region.active().map(myth::GaussianStreamingRepresentationKey::level), Some(0));
     assert_eq!(active_region.transition_target(), None);
     assert!(active_region.active_gpu_resident());
     assert_eq!(active_region.phase(), GaussianStreamingRegionPhase::Settled);
@@ -2581,7 +2581,7 @@ fn off_main_ssog_cold_target_commits_before_active_directional_shadow_casts() {
 fn in_memory_cube_pmrem_lights_gaussians_and_rotation_changes_pixels() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut engine = new_headless_engine();
     let gaussian_asset = engine.assets.gaussian_assets.add(planar_gaussian_asset());
     let cube_image = engine.assets.images.add(deterministic_hdr_cube(16));
@@ -2705,7 +2705,7 @@ fn ambient_only_ab_and_combined_native_lighting_produce_distinct_pixels() {
 
     let _gpu_guard = GPU_TEST_LOCK
         .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut engine = new_headless_engine();
     let gaussian_asset = engine.assets.gaussian_assets.add(planar_gaussian_asset());
     let cube_image = engine.assets.images.add(deterministic_hdr_cube(16));

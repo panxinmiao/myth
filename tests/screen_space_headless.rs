@@ -65,9 +65,9 @@ fn mean_rgb_delta(left: &[u8], right: &[u8]) -> f32 {
     let (sum, samples) = left.chunks_exact(4).zip(right.chunks_exact(4)).fold(
         (0_u64, 0_u64),
         |(sum, samples), (a, b)| {
-            let delta = (i16::from(a[0]) - i16::from(b[0])).unsigned_abs() as u64
-                + (i16::from(a[1]) - i16::from(b[1])).unsigned_abs() as u64
-                + (i16::from(a[2]) - i16::from(b[2])).unsigned_abs() as u64;
+            let delta = u64::from((i16::from(a[0]) - i16::from(b[0])).unsigned_abs())
+                + u64::from((i16::from(a[1]) - i16::from(b[1])).unsigned_abs())
+                + u64::from((i16::from(a[2]) - i16::from(b[2])).unsigned_abs());
             (sum + delta, samples + 3)
         },
     );

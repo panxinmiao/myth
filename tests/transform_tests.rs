@@ -477,8 +477,7 @@ fn hierarchy_recursive_matches_iterative() {
         let pos_rec = node_rec.transform.world_matrix().translation;
         assert!(
             vec3_approx(pos_iter.into(), pos_rec.into()),
-            "Mismatch for node {:?}",
-            key
+            "Mismatch for node {key:?}"
         );
     }
 }
@@ -676,9 +675,9 @@ fn bfs_batches_multiple_roots() {
         nodes.get_mut(root1).unwrap().push_child(ch);
     }
 
-    let roots = vec![root1, root2];
+    let forest = vec![root1, root2];
     let mut batches = LevelOrderBatches::new();
-    build_level_order_batches(&nodes, &roots, &mut batches);
+    build_level_order_batches(&nodes, &forest, &mut batches);
 
     assert_eq!(batches.depth(), 2);
     assert_eq!(batches.batches[0].len(), 2); // 2 roots

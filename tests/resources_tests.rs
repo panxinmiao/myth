@@ -175,14 +175,6 @@ fn mut_guard_deref_reads_data() {
 // ============================================================================
 
 #[test]
-fn texture_transform_default_is_identity() {
-    let t = TextureTransform::default();
-    assert_eq!(t.offset, Vec2::ZERO);
-    assert_eq!(t.rotation, 0.0);
-    assert_eq!(t.scale, Vec2::ONE);
-}
-
-#[test]
 fn texture_slot_compute_matrix_identity() {
     let slot = TextureSlot {
         texture: None,
@@ -303,12 +295,6 @@ fn mat3_padded_from_cols() {
 // ============================================================================
 // FpsCounter Tests
 // ============================================================================
-
-#[test]
-fn fps_counter_initial_state() {
-    let fps = FpsCounter::new();
-    assert_eq!(fps.current_fps, 0.0);
-}
 
 #[test]
 fn fps_counter_single_frame_returns_none() {

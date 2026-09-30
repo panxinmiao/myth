@@ -45,7 +45,7 @@ fn perspective_reverse_z_far_maps_to_0() {
     let rc = cam.extract_render_camera();
 
     // In infinite reverse-Z, as z → -∞, NDC z → 0.0
-    let far_point = rc.projection_matrix * glam::Vec4::new(0.0, 0.0, -100000.0, 1.0);
+    let far_point = rc.projection_matrix * glam::Vec4::new(0.0, 0.0, -100_000.0, 1.0);
     let ndc_z = far_point.z / far_point.w;
     assert!(
         ndc_z.abs() < 0.01,
@@ -62,7 +62,8 @@ fn perspective_aspect_ratio_affects_fov() {
 
     // The X scaling should be different for different aspect ratios
     assert_ne!(
-        rc_wide.projection_matrix.x_axis.x, rc_square.projection_matrix.x_axis.x,
+        rc_wide.projection_matrix.x_axis.x.to_bits(),
+        rc_square.projection_matrix.x_axis.x.to_bits(),
         "Different aspect ratios should produce different X scaling"
     );
 }

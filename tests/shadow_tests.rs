@@ -140,7 +140,7 @@ fn make_render_camera(
         jitter: Vec2::ZERO,
         aa_mode: AntiAliasingMode::None,
         #[cfg(feature = "debug_view")]
-        debug_view: Default::default(),
+        debug_view: myth::scene::camera::DebugViewSettings::default(),
     }
 }
 
@@ -159,22 +159,22 @@ fn frustum_corners_near_far_distances() {
     let corners = compute_frustum_corners_world(&cam, near, far);
 
     // Near face corners (indices 0-3) should be at Z ≈ -near
-    for i in 0..4 {
+    for (i, corner) in corners.iter().enumerate().take(4) {
         assert!(
-            (corners[i].z - (-near)).abs() < 0.1,
+            (corner.z - (-near)).abs() < 0.1,
             "Near corner {i} z: expected ≈{}, got {}",
             -near,
-            corners[i].z
+            corner.z
         );
     }
 
     // Far face corners (indices 4-7) should be at Z ≈ -far
-    for i in 4..8 {
+    for (i, corner) in corners.iter().enumerate().skip(4) {
         assert!(
-            (corners[i].z - (-far)).abs() < 0.1,
+            (corner.z - (-far)).abs() < 0.1,
             "Far corner {i} z: expected ≈{}, got {}",
             -far,
-            corners[i].z
+            corner.z
         );
     }
 }
@@ -225,7 +225,7 @@ fn cascade_vp_determinant_nonzero() {
     let vp = build_cascade_vp(Vec3::new(0.0, -1.0, -0.5), &corners, 2048, 100.0);
 
     let det = vp.determinant();
-    assert!(det.abs() > 1e-10, "VP should be invertible (det={})", det);
+    assert!(det.abs() > 1e-10, "VP should be invertible (det={det})");
 }
 
 #[test]
@@ -244,8 +244,7 @@ fn cascade_vp_frustum_center_inside() {
     // Center should map to near NDC center (approximately within [-1,1] x [-1,1] x [0,1])
     assert!(
         ndc.x.abs() <= 1.5 && ndc.y.abs() <= 1.5,
-        "Frustum center should project near NDC center, got {:?}",
-        ndc
+        "Frustum center should project near NDC center, got {ndc:?}"
     );
 }
 
@@ -265,8 +264,7 @@ fn spot_vp_determinant_nonzero() {
     let det = vp.determinant();
     assert!(
         det.abs() > 1e-10,
-        "Spot VP should be invertible (det={})",
-        det
+        "Spot VP should be invertible (det={det})"
     );
 }
 
@@ -289,7 +287,6 @@ fn spot_vp_near_point_maps_correctly() {
     let ndc_z = clip.z / clip.w;
     assert!(
         ndc_z.is_finite() && ndc_z.abs() < 0.1,
-        "Near point should map near NDC z=0, got ndc_z={}",
-        ndc_z
+        "Near point should map near NDC z=0, got ndc_z={ndc_z}"
     );
 }
