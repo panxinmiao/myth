@@ -735,6 +735,11 @@ impl PipelineCache {
         self.fast_cache.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn fast_pipeline_keys(&self) -> impl Iterator<Item = FastPipelineKey> + '_ {
+        self.fast_cache.keys().copied()
+    }
+
     /// Number of cached compute pipelines.
     #[must_use]
     pub fn compute_pipeline_count(&self) -> usize {

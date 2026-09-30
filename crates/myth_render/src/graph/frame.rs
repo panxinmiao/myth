@@ -2041,10 +2041,11 @@ impl RenderFrame {
         feature_config: RenderFrameFeatureConfig,
     ) {
         let active_local_light_count = self.extracted_scene.local_light_count() as u32;
+        // GPU light producers are attached after extraction, so a zero CPU
+        // light count must not override an explicitly enabled cluster policy.
         let clustered_lighting_enabled = feature_config
             .clustered_shading
-            .is_enabled(active_local_light_count)
-            && active_local_light_count > 0;
+            .is_enabled(active_local_light_count);
 
         if clustered_lighting_enabled {
             self.extracted_scene

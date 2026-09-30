@@ -3673,6 +3673,250 @@ mod tests {
             .any(|&index| state.graph_storage.passes[index].name == name)
     }
 
+    #[test]
+    fn force_on_gpu_only_lights_use_clustered_passes_and_material_pipeline() {
+        use crate::graph::composer::GpuLightBuffers;
+        use crate::graph::core::{BufferDesc, PrepareContext};
+        use myth_resources::uniforms::LightBufferMetadata;
+
+        // Supply a valid GPU light list through the public injection seam,
+        // without adding a CPU light that could accidentally enable clustering.
+        struct GpuOnlyLightFixture(GpuLightBuffers);
+
+        impl PassNode<'_> for GpuOnlyLightFixture {
+            fn prepare(&mut self, ctx: &mut PrepareContext<'_>) {
+                let metadata = LightBufferMetadata {
+                    total_light_count: 1,
+                    active_local_light_count: 1,
+                    ..Default::default()
+                };
+                let light = GpuLightStorage {
+                    color: Vec3::ONE,
+                    intensity: 10.0,
+                    position: Vec3::new(0.0, 0.0, 2.0),
+                    range: 5.0,
+                    decay: 2.0,
+                    light_type: 1,
+                    shadow_layer_index: -1,
+                    point_shadow_index: -1,
+                    ..Default::default()
+                };
+                ctx.write_buffer(self.0.light_metadata, 0, bytemuck::bytes_of(&metadata));
+                ctx.write_buffer(self.0.light_storage, 0, bytemuck::bytes_of(&light));
+                ctx.write_buffer(
+                    self.0.indirect_count_buffer.unwrap(),
+                    0,
+                    bytemuck::bytes_of(&1_u32),
+                );
+            }
+
+            fn execute(&self, _ctx: &ExecuteContext, _encoder: &mut wgpu::CommandEncoder) {}
+        }
+
+        let mut renderer = Renderer::new(
+            RendererInitConfig::default(),
+            RendererSettings {
+                path: RenderPath::HighFidelity,
+                gpu_driven: GpuDrivenMode::Off,
+                clustered_shading: ClusteredShadingMode::ForceOn,
+                ..Default::default()
+            },
+        );
+        init_shared_headless_renderer(&mut renderer, 128, 128, Some(PixelFormat::Rgba8Unorm));
+        let context = &renderer
+            .context
+            .as_ref()
+            .expect("renderer state missing")
+            .wgpu_ctx;
+        eprintln!(
+            "G10_FORCE_ON_CAP supported=true adapter={:?} features={:?}",
+            context.adapter_info(),
+            context.device.features()
+        );
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene
+            .background
+            .set_mode(BackgroundMode::Color(Vec4::new(0.0, 0.0, 0.0, 1.0)));
+        scene.environment.ambient = Vec3::ZERO;
+        scene.bloom.enabled = false;
+        scene.ssao.enabled = false;
+        scene.ssgi.enabled = false;
+        scene.ssr.enabled = false;
+        scene.spawn_box(1.0, 1.0, 1.0, PhysicalMaterial::new(Vec4::ONE), &assets);
+        scene.update_matrix_world();
+
+        // One existing journey now also checks actual shading and reuse.
+        // Delay path assertions until all readbacks have been collected: the
+        // old non-clustered fallback can still illuminate the object, so a RED
+        // path failure must not be mislabeled as an image failure.
+        let mut images = Vec::new();
+        let mut observed_paths = Vec::new();
+        for (frame, injected) in [true, false, true].into_iter().enumerate() {
+            renderer
+                .begin_frame(
+                    &mut scene,
+                    make_camera(),
+                    &assets,
+                    FrameTime {
+                        frame_count: frame as u64,
+                        ..Default::default()
+                    },
+                )
+                .expect("GPU-only frame composer missing")
+                .inject_gpu_local_lights(move |ctx| {
+                    if !injected {
+                        return None;
+                    }
+                    Some(ctx.graph.add_pass("GPU_Only_Light_Fixture", |builder| {
+                        let storage_usage =
+                            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+                        let buffers = GpuLightBuffers {
+                            light_metadata: builder.create_buffer(
+                                "GPU_Only_Metadata",
+                                BufferDesc::new(
+                                    std::mem::size_of::<LightBufferMetadata>() as u64,
+                                    storage_usage | wgpu::BufferUsages::UNIFORM,
+                                ),
+                            ),
+                            light_storage: builder.create_buffer(
+                                "GPU_Only_Light",
+                                BufferDesc::new(
+                                    std::mem::size_of::<GpuLightStorage>() as u64,
+                                    storage_usage,
+                                ),
+                            ),
+                            indirect_count_buffer: Some(builder.create_buffer(
+                                "GPU_Only_Count",
+                                BufferDesc::new(4, storage_usage),
+                            )),
+                        };
+                        (GpuOnlyLightFixture(buffers), buffers)
+                    }))
+                })
+                .render();
+
+            let state = renderer.context.as_ref().expect("renderer state missing");
+            state
+                .wgpu_ctx
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("GPU-only clustered frame did not complete");
+            assert_eq!(state.render_frame.extracted_scene.local_light_count(), 0);
+            let cpu_variant = state
+                .render_frame
+                .extracted_scene
+                .scene_variants
+                .contains(SceneFeatures::USE_CLUSTERED_SHADING);
+            let cluster_passes = ["Cluster_Light_View_Pass", "Cluster_Cull_Pass"]
+                .iter()
+                .all(|name| execution_contains_pass(state, name));
+            let injection_live = execution_contains_pass(state, "GPU_Only_Light_Fixture");
+            let dispatch_args_live = execution_contains_pass(state, "Cluster_Light_Dispatch_Args");
+            let merged = execution_contains_pass(state, "Merge_Local_Lights");
+            let keys: Vec<_> = state.pipeline_cache.fast_pipeline_keys().collect();
+            let material_pipeline = !keys.is_empty()
+                && keys.iter().all(|key| {
+                    key.scene_variants
+                        .contains(SceneFeatures::USE_CLUSTERED_SHADING)
+                        && state.pipeline_cache.get_pipeline_fast(*key).is_some()
+                });
+            observed_paths.push((
+                cpu_variant,
+                cluster_passes,
+                material_pipeline,
+                injection_live,
+                dispatch_args_live,
+                merged,
+            ));
+            let diagnostics = renderer
+                .latest_rdg_diagnostics()
+                .expect("diagnostics missing");
+            assert!(diagnostics.queue_submitted());
+            assert_eq!(diagnostics.outcome(), RdgAttemptOutcome::Submitted);
+            eprintln!(
+                "G10_FORCE_ON_FRAME frame={frame} injected={injected} cpu_local_lights=0 cpu_variant={cpu_variant} cluster_passes={cluster_passes} material_pipeline={material_pipeline} queue_submitted={} outcome={:?}",
+                diagnostics.queue_submitted(),
+                diagnostics.outcome()
+            );
+            // readback_pixels submits one separate copy command buffer. Three
+            // rendered frames therefore mean six queue submissions in total.
+            let pixels = renderer
+                .readback_pixels()
+                .expect("GPU-only light readback failed");
+            assert_eq!(pixels.len(), 128 * 128 * 4);
+            let energy: u64 = pixels
+                .chunks_exact(4)
+                .map(|pixel| u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]))
+                .sum();
+            eprintln!(
+                "G10_FORCE_ON_IMAGE frame={frame} bytes={} rgb_energy={energy}",
+                pixels.len()
+            );
+            images.push(pixels);
+        }
+
+        // Adapter-local on/off controls, no brittle exact color snapshot.
+        // Both injected frames must restore visible illumination after a
+        // submitted empty-light frame, without a CPU light enabling the path.
+        for lit_frame in [0, 2] {
+            let changed = images[lit_frame]
+                .chunks_exact(4)
+                .zip(images[1].chunks_exact(4))
+                .filter(|(lit, dark)| {
+                    let lit_sum = u16::from(lit[0]) + u16::from(lit[1]) + u16::from(lit[2]);
+                    let dark_sum = u16::from(dark[0]) + u16::from(dark[1]) + u16::from(dark[2]);
+                    lit_sum > dark_sum + 9
+                })
+                .count();
+            eprintln!(
+                "G10_FORCE_ON_IMAGE_COMPARE lit_frame={lit_frame} control_frame=1 brighter_pixels={changed}"
+            );
+            assert!(
+                changed > 64,
+                "GPU-only injected light must illuminate the mesh after removal/reuse; frame {lit_frame}, brighter pixels {changed}"
+            );
+        }
+        // Source 86cd6325's actual ForceOn contract, after image evidence.
+        // This is the expected RED on the old CPU-count gate; the fallback
+        // image can remain correct while the forced execution path is wrong.
+        for (
+            frame,
+            (
+                cpu_variant,
+                cluster_passes,
+                material_pipeline,
+                injection_live,
+                dispatch_args_live,
+                merged,
+            ),
+        ) in observed_paths.into_iter().enumerate()
+        {
+            let injected = frame != 1;
+            assert!(cpu_variant, "ForceOn lost its CPU feature at frame {frame}");
+            assert!(
+                cluster_passes,
+                "ForceOn omitted real cluster execution at frame {frame}"
+            );
+            assert!(
+                material_pipeline,
+                "the physical material did not compile its clustered variant at frame {frame}"
+            );
+            assert_eq!(
+                injection_live, injected,
+                "injected producer liveness at frame {frame}"
+            );
+            assert_eq!(
+                dispatch_args_live, injected,
+                "indirect cluster dispatch args at frame {frame}"
+            );
+            assert!(!merged, "zero CPU lights must not request a CPU/GPU merge");
+        }
+        eprintln!(
+            "G10_FORCE_ON_DONE rendered_frames=3 readback_images=3 render_submissions=3 readback_copy_submissions=3"
+        );
+    }
+
     #[cfg(feature = "3dgs")]
     #[test]
     fn world_marker_layers_compile_and_bracket_gaussian_rendering() {
