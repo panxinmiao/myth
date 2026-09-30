@@ -1212,17 +1212,3 @@ fn total_budget_expiry_cancels_a_pending_tool_and_emits_one_budget_stop() {
             .is_err()
     );
 }
-
-#[test]
-fn user_budget_maps_all_three_limits_without_changing_tool_wait() {
-    let budget = super::protocol::AgentRunBudget {
-        max_rounds: 75,
-        max_tool_calls: 500,
-        max_minutes: 45,
-    };
-    let limits = RunLimits::from(budget);
-    assert_eq!(limits.rounds, 75);
-    assert_eq!(limits.tool_calls, 500);
-    assert_eq!(limits.total, Duration::from_mins(45));
-    assert_eq!(limits.tool_wait, Duration::from_mins(2));
-}

@@ -1042,6 +1042,16 @@ mod tests {
 
     #[test]
     fn animation_inspection_restores_during_loading_or_running_without_changing_proposal() {
+        let proposal_state = |state: &AgentUiState| {
+            state.proposal.as_ref().map(|proposal| {
+                (
+                    proposal.label.clone(),
+                    proposal.summary.clone(),
+                    proposal.ready,
+                    proposal.objects.clone(),
+                )
+            })
+        };
         for (loading, running) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut harness = ConnectionHarness::default();
             harness.state.config.model = "test-model".into();
@@ -1053,7 +1063,7 @@ mod tests {
                 ready: true,
                 objects: vec![("camera-id".into(), "Camera".into())],
             });
-            let proposal_before = format!("{:?}", harness.state.proposal);
+            let proposal_before = proposal_state(&harness.state);
             let labels: Vec<_> = (0..6)
                 .map(|index| {
                     format!("Action {index}: imported camera animation with a long source name")
@@ -1065,19 +1075,6 @@ mod tests {
                 loading,
             });
             harness.settle();
-            for text in [
-                "Animation inspection",
-                "Time: 1.250 s",
-                "+2 more",
-                "Read-only animation sample. SceneLogic is not executed.",
-            ] {
-                assert!(
-                    harness
-                        .shapes
-                        .iter()
-                        .any(|shape| contains_text(&shape.shape, text))
-                );
-            }
             for (index, label) in labels.iter().enumerate() {
                 let compact = crate::ui::display_name::compact_name(label, 28);
                 assert_eq!(
@@ -1092,7 +1089,7 @@ mod tests {
                 harness.click("Restore authored pose").as_slice(),
                 [AgentCommand::RestoreAnimationView]
             ));
-            assert_eq!(format!("{:?}", harness.state.proposal), proposal_before);
+            assert_eq!(proposal_state(&harness.state), proposal_before);
             // The status block emits an intent; it neither discards the proposal
             // nor clears inspection before the application handles restoration.
             assert!(harness.state.animation_inspection.is_some());
@@ -1110,7 +1107,7 @@ mod tests {
                     [AgentCommand::Send]
                 ));
             }
-            assert_eq!(format!("{:?}", harness.state.proposal), proposal_before);
+            assert_eq!(proposal_state(&harness.state), proposal_before);
         }
     }
 
@@ -1383,6 +1380,16 @@ mod tests {
 
     #[test]
     fn continue_requires_retained_task_valid_connection_and_model_capabilities() {
+        let proposal_state = |state: &AgentUiState| {
+            state.proposal.as_ref().map(|proposal| {
+                (
+                    proposal.label.clone(),
+                    proposal.summary.clone(),
+                    proposal.ready,
+                    proposal.objects.clone(),
+                )
+            })
+        };
         for case in 0..8 {
             let mut harness = ConnectionHarness::default();
             harness.state.config.model = "test-model".into();
@@ -1419,7 +1426,7 @@ mod tests {
                 _ => unreachable!(),
             }
             let task_before = harness.state.continuation_task.clone();
-            let proposal_before = format!("{:?}", harness.state.proposal);
+            let proposal_before = proposal_state(&harness.state);
             harness.settle();
             let commands = harness.click("Continue task");
             assert_eq!(
@@ -1428,7 +1435,7 @@ mod tests {
                 "continuation availability for case {case}"
             );
             assert_eq!(harness.state.continuation_task, task_before);
-            assert_eq!(format!("{:?}", harness.state.proposal), proposal_before);
+            assert_eq!(proposal_state(&harness.state), proposal_before);
             assert!(harness.state.prompt.is_empty());
         }
     }

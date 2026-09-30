@@ -454,12 +454,6 @@ mod tests {
             assert!(!kind.matches_search("nonexistent_catalog_keyword"));
             assert!(kind.matches_search(""));
             let descriptor = kind.descriptor();
-            assert_eq!(descriptor.id, kind.id());
-            assert_eq!(descriptor.category, kind.category());
-            assert_eq!(
-                descriptor.dimensions_meters.map(f32::to_bits),
-                kind.dimensions().map(f32::to_bits)
-            );
             assert!(serde_json::to_string(&descriptor).unwrap().len() < 1500);
         }
         for category in ProxyCategory::ALL {

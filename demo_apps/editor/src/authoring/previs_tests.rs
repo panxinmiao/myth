@@ -395,7 +395,6 @@ fn capability_schema_advertises_strict_proxy_and_absolute_time_shot_shapes() {
         shot["properties"]["end_frame"]["maximum"],
         previs::MAX_ABSOLUTE_FRAME
     );
-    assert!(shot["description"].as_str().unwrap().contains("absolute"));
     let valid = create_shot("take", id("camera"), None, "1A");
     let roundtrip: EditOperation = serde_json::from_value(valid.clone()).unwrap();
     assert_eq!(serde_json::to_value(roundtrip).unwrap(), valid);

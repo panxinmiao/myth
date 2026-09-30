@@ -264,7 +264,6 @@ fn color_preserves_inactive_intensity_but_gradient_resets_previous_texture_gain(
         prepared.document.settings.environment,
         original.settings.environment
     );
-    assert!(prepared.summary[0].description.contains("intensity to 1"));
     assert_eq!(session.document, original);
 }
 

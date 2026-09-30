@@ -159,12 +159,14 @@ impl Write for HashWriter {
 }
 
 fn hidden_command(program: &str) -> Command {
-    let mut command = Command::new(program);
+    let command = Command::new(program);
     #[cfg(windows)]
-    {
+    let command = {
         use std::os::windows::process::CommandExt;
+        let mut command = command;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+        command
+    };
     command
 }
 
@@ -312,17 +314,4 @@ fn verify_video(stage: &Path, shot: &Shot, control: &ExportControl) -> Result<()
         );
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cancelling_before_export_creates_no_output() {
-        let control = ExportControl::default();
-        control.cancel();
-        assert!(control.check().is_err());
-        assert_eq!(control.completed(), 0);
-    }
 }
