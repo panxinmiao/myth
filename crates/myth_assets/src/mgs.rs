@@ -4967,10 +4967,10 @@ mod tests {
                 futures::poll!(resource.as_mut()),
                 std::task::Poll::Pending
             ));
-            let blocked = manager.admission.snapshot();
-            assert_eq!(blocked.active_resource_requests(), 0);
-            assert_eq!(blocked.active_decodes(), 1);
-            assert_eq!(blocked.queued_jobs(), 1);
+            let queued_state = manager.admission.snapshot();
+            assert_eq!(queued_state.active_resource_requests(), 0);
+            assert_eq!(queued_state.active_decodes(), 1);
+            assert_eq!(queued_state.queued_jobs(), 1);
 
             drop(blocker);
             assert_eq!(resource.await.unwrap(), expected);
@@ -5886,6 +5886,47 @@ mod tests {
                 .expect("MGS lifecycle operation panicked")
         }
 
+        async fn complete_http_demand(
+            server: &Server,
+            assets: &crate::AssetServer,
+            handle: GaussianAssetHandle,
+            prefix: &str,
+            fixture: &Fixture,
+            demand: &MythGaussianStreamRepresentationDemand,
+        ) {
+            let geometry_path = format!("{prefix}/adaptive.geometry.bin");
+            let table_path = format!("{prefix}/adaptive.sh.bin");
+            tokio::time::timeout(DEADLINE, async {
+                loop {
+                    // Serve actual dependencies without requiring a private
+                    // request count or ordering between geometry and tables.
+                    while let Ok(request) = server.requests.try_recv() {
+                        if request.path == geometry_path {
+                            request.reply(&fixture.resources[2]);
+                        } else if request.path == table_path {
+                            request.reply(&fixture.resources[3]);
+                        } else {
+                            panic!("unexpected demand resource {}", request.path);
+                        }
+                    }
+                    match demand.state() {
+                        MythGaussianStreamDemandState::CpuReady => break,
+                        MythGaussianStreamDemandState::Failed => {
+                            panic!("retained HTTP representation demand failed");
+                        }
+                        MythGaussianStreamDemandState::Pending => {}
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("retained HTTP demand lost its background worker");
+            assert!(assets.validate_myth_gaussian_stream_gpu_demand(demand.token()));
+            let snapshot = assets.myth_gaussian_stream_snapshot(handle).unwrap();
+            assert!(snapshot.page(GaussianStreamPageId::new(1)).is_some());
+            assert!(!snapshot.has_pending_work());
+        }
+
         #[test]
         fn mgs_lifecycle_survives_cancel_retry_and_demand_handoff() {
             let fixture = adaptive_fixture();
@@ -5949,104 +5990,95 @@ mod tests {
                     Err(Error::Asset(AssetError::Cancelled))
                 ));
 
-                let demand = [MgsRegionDemand::new(
-                    GaussianRegionId::new(1),
-                    GaussianRepresentationId::new(1),
-                )];
-                // Independent cold sources cover an accepted handoff before
-                // cancellation, and a new equivalent request after it. The
-                // former must finish without any later request rescuing it.
-                for (target, prefix, before_cancel, final_epoch) in [
-                    (handle, "", true, 8),
-                    (repaired_handle, "/repaired", false, 9),
-                ] {
-                    let direct = tokio::spawn({
-                        let assets = assets.clone();
-                        async move {
-                            assets
-                                .submit_myth_gaussian_stream_demands(target, 7, &demand)
-                                .await
-                        }
-                    });
-                    let geometry_path = format!("{prefix}/adaptive.geometry.bin");
-                    let table_path = format!("{prefix}/adaptive.sh.bin");
-                    let geometry = server.next(&geometry_path);
-                    if before_cancel {
-                        assert!(
-                            assets
-                                .request_myth_gaussian_stream_demands(target, final_epoch, &demand)
-                                .unwrap()
-                        );
-                        assert_eq!(
-                            assets
-                                .myth_gaussian_stream_snapshot(target)
-                                .unwrap()
-                                .target_epoch(),
-                            Some(final_epoch)
-                        );
-                    }
-                    direct.abort();
-                    assert!(
-                        tokio::time::timeout(DEADLINE, direct)
-                            .await
-                            .unwrap()
-                            .unwrap_err()
-                            .is_cancelled()
-                    );
-                    if !before_cancel {
-                        assert!(
-                            assets
-                                .request_myth_gaussian_stream_demands(target, final_epoch, &demand)
-                                .unwrap()
-                        );
-                    }
-                    geometry.reply(&fixture.resources[2]);
-                    let settled = tokio::time::timeout(DEADLINE, async {
-                        loop {
-                            // Serve real dependency reads without locking the
-                            // assertion to their count or scheduling order.
-                            while let Ok(request) = server.requests.try_recv() {
-                                if request.path == geometry_path {
-                                    request.reply(&fixture.resources[2]);
-                                } else if request.path == table_path {
-                                    request.reply(&fixture.resources[3]);
-                                } else {
-                                    panic!("unexpected demand resource {}", request.path);
-                                }
-                            }
-                            let snapshot = assets.myth_gaussian_stream_snapshot(target).unwrap();
-                            if snapshot.is_settled() {
-                                break snapshot;
-                            }
+                // The observer owns only a clone. Cancelling that future
+                // must not cancel background work while this lease is retained.
+                // No later equivalent request may rescue this cold source.
+                let retained = assets
+                    .request_myth_gaussian_stream_representation(
+                        handle,
+                        GaussianRepresentationId::new(1),
+                    )
+                    .unwrap();
+                let retained_token = retained.token();
+                let observer = tokio::spawn({
+                    let observed = retained.clone();
+                    async move {
+                        while observed.state() == MythGaussianStreamDemandState::Pending {
                             tokio::task::yield_now().await;
                         }
-                    })
-                    .await
-                    .expect("accepted equivalent demand lost its owner");
-                    assert_eq!(settled.demand_epoch(), final_epoch);
-                    assert_eq!(
-                        settled.active_adaptive(),
-                        &[(GaussianRegionId::new(1), GaussianRepresentationId::new(1))]
-                    );
-                    assert!(settled.page(GaussianStreamPageId::new(1)).is_some());
-                    assert!(!settled.has_pending_work());
-                }
+                        observed.state()
+                    }
+                });
+                let geometry = server.next("/adaptive.geometry.bin");
+                assert_eq!(retained.state(), MythGaussianStreamDemandState::Pending);
+                observer.abort();
+                assert!(
+                    tokio::time::timeout(DEADLINE, observer)
+                        .await
+                        .unwrap()
+                        .unwrap_err()
+                        .is_cancelled()
+                );
+                assert_eq!(
+                    assets
+                        .myth_gaussian_stream_snapshot(handle)
+                        .unwrap()
+                        .live_demands(),
+                    1
+                );
+                geometry.reply(&fixture.resources[2]);
+                complete_http_demand(&server, &assets, handle, "", &fixture, &retained).await;
+                assert!(assets.validate_myth_gaussian_stream_gpu_demand(retained_token));
+                drop(retained);
+                assert!(!assets.validate_myth_gaussian_stream_gpu_demand(retained_token));
+
+                // In contrast, dropping the final lease revokes its demand even
+                // while the native HTTP read is in flight. A later live lease
+                // may reuse completed cached work, but cannot revive this token.
+                let cancelled_demand = assets
+                    .request_myth_gaussian_stream_representation(
+                        repaired_handle,
+                        GaussianRepresentationId::new(1),
+                    )
+                    .unwrap();
+                let cancelled_token = cancelled_demand.token();
+                let geometry = server.next("/repaired/adaptive.geometry.bin");
+                assert_eq!(
+                    cancelled_demand.state(),
+                    MythGaussianStreamDemandState::Pending
+                );
+                drop(cancelled_demand);
+                assert!(!assets.validate_myth_gaussian_stream_gpu_demand(cancelled_token));
+                assert_eq!(
+                    assets
+                        .myth_gaussian_stream_snapshot(repaired_handle)
+                        .unwrap()
+                        .live_demands(),
+                    0
+                );
+                let replacement = assets
+                    .request_myth_gaussian_stream_representation(
+                        repaired_handle,
+                        GaussianRepresentationId::new(1),
+                    )
+                    .unwrap();
+                assert_ne!(replacement.token(), cancelled_token);
+                geometry.reply(&fixture.resources[2]);
+                complete_http_demand(
+                    &server,
+                    &assets,
+                    repaired_handle,
+                    "/repaired",
+                    &fixture,
+                    &replacement,
+                )
+                .await;
+                assert!(!assets.validate_myth_gaussian_stream_gpu_demand(cancelled_token));
+                let replacement_token = replacement.token();
+                drop(replacement);
+                assert!(!assets.validate_myth_gaussian_stream_gpu_demand(replacement_token));
                 assert_eq!(assets.loading_progress().pending, 0);
                 assert_eq!(assets.loading_progress().completed, 4);
-
-                // Waiting normally still delivers stale/accepted results.
-                assert!(
-                    !assets
-                        .submit_myth_gaussian_stream_demands(handle, 7, &demand)
-                        .await
-                        .unwrap()
-                );
-                assert!(
-                    assets
-                        .submit_myth_gaussian_stream_demands(handle, 10, &demand)
-                        .await
-                        .unwrap()
-                );
             });
         }
     }
