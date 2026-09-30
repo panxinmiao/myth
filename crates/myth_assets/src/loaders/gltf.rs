@@ -569,6 +569,133 @@ fn parse_accessor_bounds(accessor: &gltf::Accessor) -> Option<(Vec3, Vec3)> {
     Some((min, max))
 }
 
+/// Preserve glTF normalization, strides, offsets and sparse overlays while
+/// expanding integer morph deltas into the renderer's float storage buffers.
+fn decode_morph_vec3(
+    accessor: gltf::Accessor<'_>,
+    buffers: &[Vec<u8>],
+    vertex_count: usize,
+) -> Option<Vec<[f32; 3]>> {
+    if accessor.dimensions() != Dimensions::Vec3
+        || accessor.count() != vertex_count
+        || vertex_count == 0
+    {
+        return None;
+    }
+    validate_morph_accessor_layout(&accessor, buffers)?;
+    let normalized = accessor.normalized();
+    let get_buffer_data = |buffer: gltf::Buffer| buffers.get(buffer.index()).map(Vec::as_slice);
+    macro_rules! decode {
+        ($component:ty, $convert:expr) => {
+            gltf::accessor::Iter::<[$component; 3]>::new(accessor, get_buffer_data)?
+                .map(|value| value.map($convert))
+                .collect::<Vec<_>>()
+        };
+    }
+    let data = match accessor.data_type() {
+        DataType::F32 => decode!(f32, |value: f32| value),
+        DataType::I8 => decode!(i8, |value: i8| if normalized {
+            (f32::from(value) / 127.0).max(-1.0)
+        } else {
+            f32::from(value)
+        }),
+        DataType::U8 => decode!(u8, |value: u8| if normalized {
+            f32::from(value) / 255.0
+        } else {
+            f32::from(value)
+        }),
+        DataType::I16 => decode!(i16, |value: i16| if normalized {
+            (f32::from(value) / 32767.0).max(-1.0)
+        } else {
+            f32::from(value)
+        }),
+        DataType::U16 => decode!(u16, |value: u16| if normalized {
+            f32::from(value) / 65535.0
+        } else {
+            f32::from(value)
+        }),
+        DataType::U32 => return None,
+    };
+    (data.len() == vertex_count && data.iter().flatten().all(|value| value.is_finite()))
+        .then_some(data)
+}
+
+/// The glTF iterator assumes validated nonzero counts and ordered sparse
+/// indices. Imports allow extension-rich JSON without the crate's full schema
+/// validation, so check every morph byte range before entering that iterator.
+fn validate_morph_accessor_layout(
+    accessor: &gltf::Accessor<'_>,
+    buffers: &[Vec<u8>],
+) -> Option<()> {
+    let count = accessor.count();
+    let item_bytes = accessor.size();
+    if let Some(view) = accessor.view() {
+        checked_morph_view_bytes(&view, buffers, accessor.offset(), count, item_bytes)?;
+    }
+    if let Some(sparse) = accessor.sparse() {
+        let sparse_count = sparse.count();
+        if sparse_count == 0 || sparse_count > count {
+            return None;
+        }
+        let values = sparse.values();
+        checked_morph_view_bytes(
+            &values.view(),
+            buffers,
+            values.offset(),
+            sparse_count,
+            item_bytes,
+        )?;
+        let indices = sparse.indices();
+        let index_type = indices.index_type();
+        let (bytes, stride) = checked_morph_view_bytes(
+            &indices.view(),
+            buffers,
+            indices.offset(),
+            sparse_count,
+            index_type.size(),
+        )?;
+        let mut previous = None;
+        for encoded in bytes.chunks(stride).take(sparse_count) {
+            use gltf::accessor::sparse::IndexType;
+            let index = match index_type {
+                IndexType::U8 => usize::from(*encoded.first()?),
+                IndexType::U16 => {
+                    usize::from(u16::from_le_bytes(encoded.get(..2)?.try_into().ok()?))
+                }
+                IndexType::U32 => {
+                    usize::try_from(u32::from_le_bytes(encoded.get(..4)?.try_into().ok()?)).ok()?
+                }
+            };
+            if index >= count || previous.is_some_and(|previous| index <= previous) {
+                return None;
+            }
+            previous = Some(index);
+        }
+    }
+    Some(())
+}
+
+fn checked_morph_view_bytes<'a>(
+    view: &gltf::buffer::View<'_>,
+    buffers: &'a [Vec<u8>],
+    offset: usize,
+    count: usize,
+    item_bytes: usize,
+) -> Option<(&'a [u8], usize)> {
+    let stride = view.stride().unwrap_or(item_bytes);
+    if item_bytes == 0 || stride < item_bytes {
+        return None;
+    }
+    let view_end = view.offset().checked_add(view.length())?;
+    let bytes = buffers
+        .get(view.buffer().index())?
+        .get(view.offset()..view_end)?;
+    let end = offset
+        .checked_add(stride.checked_mul(count.checked_sub(1)?)?)?
+        .checked_add(item_bytes)?;
+    Some((bytes.get(offset..end)?, stride))
+}
+
 struct IntermediateTexture {
     name: Option<String>,
     image_data: Vec<u8>,
@@ -1441,7 +1568,7 @@ impl GltfLoader {
         self.load_skins(gltf, buffers);
 
         for node in gltf.nodes() {
-            self.bind_node_mesh_and_skin(&node, buffers);
+            self.bind_node_mesh_and_skin(&node, buffers)?;
         }
 
         let root_indices: Vec<usize> =
@@ -1583,8 +1710,8 @@ impl GltfLoader {
         &mut self,
         primitive: &gltf::Primitive,
         buffers: &[Vec<u8>],
-    ) -> myth_resources::mesh::Mesh {
-        let geo_handle = self.load_primitive_geometry(primitive, buffers);
+    ) -> Result<myth_resources::mesh::Mesh> {
+        let geo_handle = self.load_primitive_geometry(primitive, buffers)?;
 
         let mat_idx = primitive.material().index();
         let mat_handle = if let Some(idx) = mat_idx {
@@ -1602,10 +1729,10 @@ impl GltfLoader {
                 .init_morph_targets(geometry.morph_target_count(), geometry.morph_vertex_count());
         }
 
-        engine_mesh
+        Ok(engine_mesh)
     }
 
-    fn bind_node_mesh_and_skin(&mut self, node: &gltf::Node, buffers: &[Vec<u8>]) {
+    fn bind_node_mesh_and_skin(&mut self, node: &gltf::Node, buffers: &[Vec<u8>]) -> Result<()> {
         let node_idx = node.index();
 
         let skin_index = node.skin().map(|s| s.index());
@@ -1627,7 +1754,7 @@ impl GltfLoader {
             match primitives.len() {
                 0 => {}
                 1 => {
-                    let engine_mesh = self.build_engine_mesh(&primitives[0], buffers);
+                    let engine_mesh = self.build_engine_mesh(&primitives[0], buffers)?;
                     self.prefab_nodes[node_idx].mesh = Some(engine_mesh);
                 }
                 _ => {
@@ -1635,7 +1762,7 @@ impl GltfLoader {
                     let parent_name = self.prefab_nodes[node_idx].name.clone();
 
                     for (i, primitive) in primitives.iter().enumerate() {
-                        let engine_mesh = self.build_engine_mesh(primitive, buffers);
+                        let engine_mesh = self.build_engine_mesh(primitive, buffers)?;
 
                         let mut sub_node = PrefabNode::new();
                         sub_node.name = Some(format!(
@@ -1663,6 +1790,7 @@ impl GltfLoader {
                 }
             }
         }
+        Ok(())
     }
 
     fn build_interleaved_buffer(
@@ -1740,16 +1868,16 @@ impl GltfLoader {
         &mut self,
         primitive: &gltf::Primitive,
         buffers: &[Vec<u8>],
-    ) -> GeometryHandle {
+    ) -> Result<GeometryHandle> {
         let mut geometry = Geometry::new();
 
         let Some(pos_accessor) = primitive.get(&gltf::Semantic::Positions) else {
-            return self.add_created_geometry(geometry);
+            return Ok(self.add_created_geometry(geometry));
         };
 
         let vertex_count = pos_accessor.count();
         if vertex_count == 0 {
-            return self.add_created_geometry(geometry);
+            return Ok(self.add_created_geometry(geometry));
         }
 
         let quantized_positions = is_quantized(&pos_accessor);
@@ -1804,7 +1932,7 @@ impl GltfLoader {
         self.load_skinning_attributes(primitive, buffers, &mut geometry, vertex_count);
 
         // --- Morph targets (always f32) ---
-        self.load_morph_targets(primitive, buffers, &mut geometry);
+        self.load_morph_targets(primitive, buffers, &mut geometry, vertex_count)?;
 
         geometry.topology = match primitive.mode() {
             gltf::mesh::Mode::Points => PrimitiveTopology::PointList,
@@ -1823,7 +1951,7 @@ impl GltfLoader {
             geometry.compute_bounding_volume();
         }
 
-        self.add_created_geometry(geometry)
+        Ok(self.add_created_geometry(geometry))
     }
 
     fn add_created_geometry(&mut self, geometry: Geometry) -> GeometryHandle {
@@ -2012,58 +2140,46 @@ impl GltfLoader {
         }
     }
 
-    /// Loads morph target displacement data via the `gltf::Reader` (always f32).
-    ///
-    /// Morph targets are always decoded to `Float32x3` because the CPU animation
-    /// mixer performs arithmetic on them directly.
+    /// Decode standard and quantized morph displacements to the float storage
+    /// format consumed by the GPU morph pass. Missing channels mean zero delta;
+    /// they must retain their original target index when other targets use them.
     #[allow(clippy::unused_self)]
     fn load_morph_targets(
         &self,
         primitive: &gltf::Primitive,
         buffers: &[Vec<u8>],
         geometry: &mut Geometry,
-    ) {
-        let get_buffer_data = |buffer: gltf::Buffer| -> Option<&[u8]> {
-            buffers.get(buffer.index()).map(std::vec::Vec::as_slice)
-        };
-
-        for target in primitive.morph_targets() {
-            if let Some(accessor) = target.positions()
-                && let Some(iter) = gltf::accessor::Iter::<[f32; 3]>::new(accessor, get_buffer_data)
-            {
-                let data: Vec<[f32; 3]> = iter.collect();
-                let attr = Attribute::new_planar(&data, VertexFormat::Float32x3);
-                geometry
-                    .morph_attributes
-                    .entry("position".to_string())
-                    .or_default()
-                    .push(attr);
-            }
-
-            if let Some(accessor) = target.normals()
-                && let Some(iter) = gltf::accessor::Iter::<[f32; 3]>::new(accessor, get_buffer_data)
-            {
-                let data: Vec<[f32; 3]> = iter.collect();
-                let attr = Attribute::new_planar(&data, VertexFormat::Float32x3);
-                geometry
-                    .morph_attributes
-                    .entry("normal".to_string())
-                    .or_default()
-                    .push(attr);
-            }
-
-            if let Some(accessor) = target.tangents()
-                && let Some(iter) = gltf::accessor::Iter::<[f32; 3]>::new(accessor, get_buffer_data)
-            {
-                let data: Vec<[f32; 3]> = iter.collect();
-                let attr = Attribute::new_planar(&data, VertexFormat::Float32x3);
-                geometry
-                    .morph_attributes
-                    .entry("tangent".to_string())
-                    .or_default()
-                    .push(attr);
+        vertex_count: usize,
+    ) -> Result<()> {
+        let targets: Vec<_> = primitive.morph_targets().collect();
+        let has_normals = targets.iter().any(|target| target.normals().is_some());
+        let has_tangents = targets.iter().any(|target| target.tangents().is_some());
+        for (index, target) in targets.into_iter().enumerate() {
+            for (channel, accessor, enabled) in [
+                ("position", target.positions(), true),
+                ("normal", target.normals(), has_normals),
+                ("tangent", target.tangents(), has_tangents),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                let data = if let Some(accessor) = accessor {
+                    decode_morph_vec3(accessor, buffers, vertex_count).ok_or_else(|| {
+                        Error::Asset(AssetError::Format(format!(
+                            "primitive {} morph target {index} {channel} has invalid accessor data",
+                            primitive.index()
+                        )))
+                    })?
+                } else {
+                    vec![[0.0; 3]; vertex_count]
+                };
+                geometry.add_morph_attribute(
+                    channel,
+                    Attribute::new_planar(&data, VertexFormat::Float32x3),
+                );
             }
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2314,6 +2430,256 @@ fn validate_gltf_animation_track(data: &TrackData) -> Result<()> {
 }
 
 struct KhrMaterialsPbrSpecularGlossiness;
+
+#[cfg(test)]
+// Exact decoded endpoints and untouched zero channels are part of the format.
+#[allow(clippy::float_cmp)]
+mod morph_decode_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn accessor_document(accessor: Value, views: Value, byte_length: usize) -> gltf::Gltf {
+        gltf::Gltf::from_slice_without_validation(
+            &serde_json::to_vec(&json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": byte_length }],
+                "bufferViews": views,
+                "accessors": [accessor]
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn normalized_integer_morphs_expand_with_correct_signed_endpoints_and_stride() {
+        for (component, bytes, stride, expected) in [
+            (
+                5120,
+                vec![128, 0, 127, 99, 64, 192, 32, 99],
+                4,
+                64.0 / 127.0,
+            ),
+            (
+                5122,
+                vec![0, 128, 0, 0, 255, 127, 99, 99, 0, 64, 0, 192, 0, 32, 99, 99],
+                8,
+                16384.0 / 32767.0,
+            ),
+        ] {
+            let source = accessor_document(
+                json!({ "bufferView": 0, "componentType": component,
+                    "normalized": true, "type": "VEC3", "count": 2 }),
+                json!([{ "buffer": 0, "byteLength": bytes.len(), "byteStride": stride }]),
+                bytes.len(),
+            );
+            let values =
+                decode_morph_vec3(source.accessors().next().unwrap(), &[bytes], 2).unwrap();
+            assert_eq!(values[0], [-1.0, 0.0, 1.0]);
+            assert!((values[1][0] - expected).abs() < 1.0e-6);
+            assert!((values[1][1] + expected).abs() < 1.0e-6);
+        }
+        for (component, bytes, expected) in [
+            (5121, vec![0, 128, 255], 128.0 / 255.0),
+            (5123, vec![0, 0, 0, 128, 255, 255], 32768.0 / 65535.0),
+        ] {
+            let source = accessor_document(
+                json!({ "bufferView": 0, "componentType": component,
+                    "normalized": true, "type": "VEC3", "count": 1 }),
+                json!([{ "buffer": 0, "byteLength": bytes.len() }]),
+                bytes.len(),
+            );
+            assert_eq!(
+                decode_morph_vec3(source.accessors().next().unwrap(), &[bytes], 1).unwrap(),
+                [[0.0, expected, 1.0]],
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_integer_morphs_overlay_zero_deltas_and_reject_wrong_shape() {
+        let bytes = vec![1, 0, 0, 0, 255, 127, 0, 128, 0, 0];
+        let source = accessor_document(
+            json!({ "componentType": 5122, "normalized": true, "type": "VEC3", "count": 3,
+                "sparse": { "count": 1, "indices": { "bufferView": 0, "componentType": 5121 },
+                    "values": { "bufferView": 1 } } }),
+            json!([{ "buffer": 0, "byteLength": 1 },
+                { "buffer": 0, "byteOffset": 4, "byteLength": 6 }]),
+            bytes.len(),
+        );
+        let accessor = source.accessors().next().unwrap();
+        assert_eq!(
+            decode_morph_vec3(accessor.clone(), std::slice::from_ref(&bytes), 3).unwrap(),
+            [[0.0; 3], [1.0, -1.0, 0.0], [0.0; 3]],
+        );
+        assert!(decode_morph_vec3(accessor.clone(), &[bytes], 2).is_none());
+        assert!(decode_morph_vec3(accessor, &[vec![1]], 3).is_none());
+    }
+
+    fn sparse_fixture(indices: &[u32], component: u32) -> (Value, Value, Vec<u8>) {
+        let mut bytes = vec![99; 8];
+        for &index in indices {
+            match component {
+                5121 => bytes.push(u8::try_from(index).unwrap()),
+                5123 => bytes.extend_from_slice(&u16::try_from(index).unwrap().to_le_bytes()),
+                5125 => bytes.extend_from_slice(&index.to_le_bytes()),
+                _ => unreachable!(),
+            }
+        }
+        let index_length = bytes.len() - 4;
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(99);
+        }
+        let values_offset = bytes.len();
+        bytes.extend_from_slice(&[99; 4]);
+        for (index, _) in indices.iter().enumerate() {
+            let start = 10 + i16::try_from(index).unwrap() * 30;
+            for value in [start, start + 10, start + 20] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        (
+            json!({ "componentType": 5122, "type": "VEC3", "count": 4,
+                "sparse": { "count": indices.len(),
+                    "indices": { "bufferView": 0, "byteOffset": 4, "componentType": component },
+                    "values": { "bufferView": 1, "byteOffset": 4 } } }),
+            json!([{ "buffer": 0, "byteOffset": 4, "byteLength": index_length },
+                { "buffer": 0, "byteOffset": values_offset, "byteLength": bytes.len() - values_offset }]),
+            bytes,
+        )
+    }
+
+    #[test]
+    fn sparse_morph_indices_use_component_type_and_independent_view_offsets() {
+        for component in [5121, 5123, 5125] {
+            let (accessor, views, bytes) = sparse_fixture(&[0, 2], component);
+            let source = accessor_document(accessor, views, bytes.len());
+            assert_eq!(
+                decode_morph_vec3(source.accessors().next().unwrap(), &[bytes], 4).unwrap(),
+                [[10.0, 20.0, 30.0], [0.0; 3], [40.0, 50.0, 60.0], [0.0; 3]],
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_sparse_morph_counts_and_indices_fail_without_panicking_or_dropping_values() {
+        for component in [5121, 5123, 5125] {
+            for indices in [
+                vec![],
+                vec![1, 1],
+                vec![2, 1],
+                vec![0, 4],
+                vec![0, 1, 2, 3, 4],
+            ] {
+                let (accessor, views, bytes) = sparse_fixture(&indices, component);
+                let source = accessor_document(accessor, views, bytes.len());
+                assert!(
+                    decode_morph_vec3(source.accessors().next().unwrap(), &[bytes], 4).is_none(),
+                    "invalid sparse indices {indices:?} of component {component}"
+                );
+            }
+        }
+        let (accessor, views, bytes) = sparse_fixture(&[u32::MAX], 5125);
+        let source = accessor_document(accessor, views, bytes.len());
+        assert!(decode_morph_vec3(source.accessors().next().unwrap(), &[bytes], 4).is_none());
+    }
+
+    #[test]
+    fn malformed_morph_byte_ranges_and_strides_fail_before_entering_gltf_iterators() {
+        let (accessor, views, bytes) = sparse_fixture(&[0, 2], 5123);
+        for (path, value) in [
+            ("/sparse/indices/byteOffset", json!(u64::MAX)),
+            ("/sparse/values/byteOffset", json!(u64::MAX)),
+            ("/sparse/count", json!(3)),
+        ] {
+            let mut invalid = accessor.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            let source = accessor_document(invalid, views.clone(), bytes.len());
+            assert!(
+                decode_morph_vec3(
+                    source.accessors().next().unwrap(),
+                    std::slice::from_ref(&bytes),
+                    4
+                )
+                .is_none(),
+                "{path}"
+            );
+        }
+        for (view, field, value) in [
+            (0, "byteOffset", json!(u64::MAX)),
+            (1, "byteLength", json!(u64::MAX)),
+            (0, "byteStride", json!(1)),
+            (1, "byteStride", json!(4)),
+        ] {
+            let mut invalid = views.clone();
+            invalid[view][field] = value;
+            let source = accessor_document(accessor.clone(), invalid, bytes.len());
+            assert!(
+                decode_morph_vec3(
+                    source.accessors().next().unwrap(),
+                    std::slice::from_ref(&bytes),
+                    4
+                )
+                .is_none(),
+                "view {view} {field}"
+            );
+        }
+        for (offset, stride) in [(0, 4), (u64::MAX, 12)] {
+            let source = accessor_document(
+                json!({ "bufferView": 0, "byteOffset": offset, "componentType": 5126,
+                    "type": "VEC3", "count": 2 }),
+                json!([{ "buffer": 0, "byteLength": 24, "byteStride": stride }]),
+                24,
+            );
+            assert!(
+                decode_morph_vec3(source.accessors().next().unwrap(), &[vec![0; 24]], 2).is_none()
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn omitted_morph_channels_keep_target_indices_and_normal_only_targets() {
+        use base64::Engine as _;
+        let mut bytes = vec![0; 36];
+        // Three signed normalized displacement vectors, packed with four-byte stride.
+        bytes.extend_from_slice(&[127, 0, 0, 0, 0, 127, 0, 0, 0, 0, 127, 0]);
+        let source = json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_mesh_quantization"],
+            "extensionsRequired": ["KHR_mesh_quantization"],
+            "buffers": [{ "byteLength": bytes.len(),
+                "uri": format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)) }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": 36, "byteLength": 12, "byteStride": 4 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126,
+                "type": "VEC3", "count": 3, "min": [0, 0, 0], "max": [0, 0, 0] },
+                { "bufferView": 1, "componentType": 5120, "normalized": true,
+                    "type": "VEC3", "count": 3, "min": [0, 0, 0], "max": [127, 127, 127] }],
+            "meshes": [{ "weights": [0.0, 0.0, 0.0], "primitives": [{
+                "attributes": { "POSITION": 0 },
+                "targets": [{ "NORMAL": 1 }, { "POSITION": 1 }, { "POSITION": 1, "NORMAL": 1 }]
+            }] }],
+            "nodes": [{ "mesh": 0 }], "scenes": [{ "nodes": [0] }], "scene": 0
+        });
+        let assets = AssetServer::new();
+        let prefab =
+            GltfLoader::load_from_bytes_sync(serde_json::to_vec(&source).unwrap(), assets.clone())
+                .unwrap();
+        let mesh = prefab.nodes[0].mesh.as_ref().unwrap();
+        let geometry = assets.geometries.get(mesh.geometry).unwrap();
+        assert_eq!(geometry.morph_target_count(), 3);
+        for channel in ["position", "normal"] {
+            let targets = &geometry.morph_attributes[channel];
+            assert_eq!(targets.len(), 3);
+            let missing = usize::from(channel == "normal");
+            let data: &[f32] = bytemuck::cast_slice(targets[missing].data.as_ref().unwrap());
+            assert_eq!(data, &[0.0; 9]);
+            let data: &[f32] = bytemuck::cast_slice(targets[2].data.as_ref().unwrap());
+            assert_eq!(data, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        }
+    }
+}
 
 #[cfg(test)]
 mod animation_decode_tests {
