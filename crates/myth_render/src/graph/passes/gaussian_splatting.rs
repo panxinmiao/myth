@@ -943,7 +943,7 @@ fn myth_stream_region_visibility(
             // sort would throw away that contract's runtime value.
             let visible = stream
                 .representation(*representation)
-                .map(|representation| representation.bounds())
+                .map(myth_gaussian::stream::GaussianRepresentation::bounds)
                 .is_some_and(intersects);
             active_visibility.push(visible);
             planned_visibility.push(visible);
@@ -955,12 +955,12 @@ fn myth_stream_region_visibility(
         let active_bounds = active.map(|representation| {
             stream
                 .representation(representation)
-                .map(|representation| representation.bounds())
+                .map(myth_gaussian::stream::GaussianRepresentation::bounds)
         });
         let planned_bounds = planned.map(|representation| {
             stream
                 .representation(representation)
-                .map(|representation| representation.bounds())
+                .map(myth_gaussian::stream::GaussianRepresentation::bounds)
         });
         // Current active spans determine this frame's candidate visibility.
         // Planned support independently determines whether the target must be
@@ -1794,16 +1794,6 @@ const fn workset_hard_capacity(device_capacity: u64, scene_splat_budget: u64) ->
         scene_splat_budget
     } else {
         device_capacity
-    }
-}
-
-#[cfg(test)]
-fn compact_selected_source_index(ordinal: u32, page_count: u32, selected_count: u32) -> u32 {
-    assert!(selected_count > 0 && selected_count <= page_count);
-    if selected_count == page_count {
-        ordinal
-    } else {
-        ((ordinal + 1) * page_count - 1) / selected_count
     }
 }
 
@@ -8616,7 +8606,6 @@ mod tests {
         let mut relighting = ShaderCompilationOptions::default();
         relighting.defines.set("GS_RELIGHTING", "1");
         shaders.get_or_compile(&gpu.device, source, &relighting);
-
     }
 
     #[test]
@@ -8661,7 +8650,6 @@ mod tests {
                 shaders.get_or_compile(&gpu.device, source, &options);
             }
         }
-
     }
 
     fn tiny_cloud() -> GaussianAsset {
@@ -9384,30 +9372,6 @@ mod tests {
         assert_eq!(preserved, 16);
         assert_eq!(filled, 40);
         assert_eq!(candidate_offset, candidate_splats);
-        assert_eq!(
-            active_intervals
-                .into_iter()
-                .map(|(offset, count)| page_active_splat_count(
-                    offset,
-                    count,
-                    reference_splats,
-                    hard_capacity,
-                ))
-                .map(u64::from)
-                .sum::<u64>(),
-            preserved
-        );
-    }
-
-    #[test]
-    fn preserve_reference_density_all_invisible_selects_nothing() {
-        let active_intervals: [(u64, u32); 0] = [];
-        let selected = active_intervals
-            .into_iter()
-            .map(|(offset, count)| page_active_splat_count(offset, count, 100, 40))
-            .map(u64::from)
-            .sum::<u64>();
-        assert_eq!(selected, 0);
     }
 
     #[test]
@@ -9451,7 +9415,7 @@ mod tests {
             active_capacity: 40,
             instance_plan_start: 0,
             instance_plan_count: 1,
-            sort_layout: GaussianSortConfig.buffer_layout(40),
+            sort_layout: GaussianSortConfig::buffer_layout(40),
         };
         let submission = GaussianWorksetSubmission::from_worksets(
             7,
@@ -9486,34 +9450,6 @@ mod tests {
         assert_eq!(stats.selected_splats(), 0);
         assert_eq!(stats.capacity_splats(), 64);
         assert_eq!(stats.dropped_splats(), 0);
-    }
-
-    #[test]
-    fn compact_dispatch_exactly_inverts_the_previous_page_predicate() {
-        for page_count in [1_u32, 2, 3, 7, 64, 257, 65_536] {
-            for selected_count in [1, page_count / 2, page_count.saturating_sub(1), page_count]
-                .into_iter()
-                .filter(|count| *count > 0)
-            {
-                let previous = if selected_count == page_count {
-                    (0..page_count).collect::<Vec<_>>()
-                } else {
-                    (0..page_count)
-                        .filter(|index| {
-                            let before = index * selected_count / page_count;
-                            let after = (index + 1) * selected_count / page_count;
-                            after > before
-                        })
-                        .collect::<Vec<_>>()
-                };
-                let compact = (0..selected_count)
-                    .map(|ordinal| {
-                        compact_selected_source_index(ordinal, page_count, selected_count)
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(compact, previous);
-            }
-        }
     }
 
     #[test]

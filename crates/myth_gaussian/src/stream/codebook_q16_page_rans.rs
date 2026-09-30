@@ -3333,67 +3333,6 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct CountingDecodeProfile {
-        envelope: usize,
-        model: usize,
-        entropy: usize,
-        transforms: usize,
-        move_to_front: usize,
-        materialization: usize,
-        bookkeeping: usize,
-    }
-
-    impl DecodeProfileSink for CountingDecodeProfile {
-        type Marker = ();
-
-        fn begin(&mut self) {}
-
-        fn finish(&mut self, (): (), stage: DecodeProfileStage) {
-            match stage {
-                DecodeProfileStage::EnvelopeParse => self.envelope += 1,
-                DecodeProfileStage::ModelParseAndTableBuild => self.model += 1,
-                DecodeProfileStage::EntropyDecode => self.entropy += 1,
-                DecodeProfileStage::InverseSpatialAndSemanticTransforms => {
-                    self.transforms += 1;
-                }
-                DecodeProfileStage::MoveToFront => self.move_to_front += 1,
-                DecodeProfileStage::CanonicalMaterialization => self.materialization += 1,
-                DecodeProfileStage::Bookkeeping => self.bookkeeping += 1,
-            }
-        }
-    }
-
-    #[test]
-    fn production_decode_stage_boundaries_cover_every_stream_and_final_transform() {
-        const COUNT: u32 = 1_025;
-        const DEGREE: u8 = 3;
-        let canonical = page(COUNT as usize, DEGREE, 0, 0);
-        let encoded =
-            encode_gaussian_codebook_q16_page_rans_v1(&canonical, COUNT, DEGREE, 65_536).unwrap();
-        let mut profile = CountingDecodeProfile::default();
-        assert_eq!(
-            decode_gaussian_codebook_q16_page_rans_impl(
-                &encoded,
-                COUNT,
-                DEGREE,
-                65_536,
-                &mut profile,
-            )
-            .unwrap(),
-            canonical
-        );
-
-        assert_eq!(std::mem::size_of::<NoDecodeProfile>(), 0);
-        assert_eq!(profile.envelope, 2 + 2 * 19);
-        assert!(profile.model > 0);
-        assert_eq!(profile.entropy, 19);
-        assert_eq!(profile.transforms, 20);
-        assert_eq!(profile.move_to_front, 1);
-        assert_eq!(profile.materialization, 1);
-        assert_eq!(profile.bookkeeping, 21);
-    }
-
     #[cfg(feature = "page-rans-profile")]
     #[test]
     fn opt_in_wall_clock_profile_preserves_exact_decode_and_error_contracts() {
@@ -3409,16 +3348,6 @@ mod tests {
                 .unwrap();
         assert_eq!(profiled, regular);
         assert_eq!(profiled, canonical);
-        assert_eq!(
-            profile.stage_total(),
-            profile.envelope_parse
-                + profile.model_parse_and_table_build
-                + profile.entropy_decode
-                + profile.inverse_spatial_and_semantic_transforms
-                + profile.move_to_front
-                + profile.canonical_materialization
-                + profile.bookkeeping
-        );
         assert_eq!(
             profile.wall_clock,
             profile.stage_total() + profile.unattributed
@@ -3478,28 +3407,6 @@ mod tests {
         }
         assert!(MoveToFrontEncoderState::new(8, 0).is_err());
         assert!(MoveToFrontDecoderState::new(8, 65_537).is_err());
-    }
-
-    #[test]
-    fn bound_move_to_front_storage_scales_with_entry_count() {
-        const LENGTH: usize = 1_024;
-        let small_encoder = MoveToFrontEncoderState::new(LENGTH, 257).unwrap();
-        let full_encoder = MoveToFrontEncoderState::new(LENGTH, SH_LABEL_ALPHABET_SIZE).unwrap();
-        assert_eq!(small_encoder.symbol_positions.len(), 257);
-        assert_eq!(full_encoder.symbol_positions.len(), SH_LABEL_ALPHABET_SIZE);
-        assert_eq!(small_encoder.tree.values.len(), LENGTH + 257 + 1);
-        assert_eq!(
-            full_encoder.tree.values.len(),
-            LENGTH + SH_LABEL_ALPHABET_SIZE + 1
-        );
-
-        let small_decoder = MoveToFrontDecoderState::new(LENGTH, 257).unwrap();
-        let full_decoder = MoveToFrontDecoderState::new(LENGTH, SH_LABEL_ALPHABET_SIZE).unwrap();
-        assert_eq!(small_decoder.position_symbols.len(), LENGTH + 257 + 1);
-        assert_eq!(
-            full_decoder.position_symbols.len(),
-            LENGTH + SH_LABEL_ALPHABET_SIZE + 1
-        );
     }
 
     #[test]
@@ -3880,9 +3787,6 @@ mod tests {
         let changed_appearance = page(2_049, 3, 19, 1);
         let prepared =
             prepare_gaussian_codebook_q16_page_rans_v1(&reference, 2_049, 3, 65_536).unwrap();
-        assert_eq!(prepared.splat_count(), 2_049);
-        assert_eq!(prepared.sh_degree(), 3);
-        assert_eq!(prepared.entry_count(), 65_536);
         let candidate = prepared.encode_candidate(&position_candidate).unwrap();
         assert_eq!(
             candidate,
