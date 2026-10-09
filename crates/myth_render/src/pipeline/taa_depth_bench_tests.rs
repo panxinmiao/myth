@@ -506,7 +506,9 @@ impl Scene {
     }
 
     fn measure(&self, gpu: &BenchGpu) -> [Vec<f64>; 2] {
-        let mut warmup = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut warmup = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         for pair in 0..WARMUP_PAIRS {
             for variant in [pair % 2, 1 - pair % 2] {
                 self.encode(&mut warmup, variant, None);
@@ -535,7 +537,9 @@ impl Scene {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let mut variants = Vec::new();
         for pair in 0..SAMPLE_PAIRS {
             for variant in [pair % 2, 1 - pair % 2] {
@@ -578,7 +582,9 @@ impl Scene {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         for (i, output) in self.outputs.iter().enumerate() {
             encoder.copy_texture_to_buffer(
                 output.as_image_copy(),
@@ -635,7 +641,9 @@ impl Scene {
                 bind_group_layouts: &[Some(&bind_layout)],
                 immediate_size: 0,
             });
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         for (variant, source) in sources.iter().enumerate() {
             let module = gpu
                 .device

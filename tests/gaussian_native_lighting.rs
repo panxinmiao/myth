@@ -2428,7 +2428,9 @@ fn off_main_ssog_cold_target_commits_before_active_directional_shadow_casts() {
     );
     assert_eq!(discovery_region.active(), None);
     assert_eq!(
-        discovery_region.desired().map(myth::GaussianStreamingRepresentationKey::level),
+        discovery_region
+            .desired()
+            .map(myth::GaussianStreamingRepresentationKey::level),
         Some(0)
     );
     assert_eq!(
@@ -2529,7 +2531,12 @@ fn off_main_ssog_cold_target_commits_before_active_directional_shadow_casts() {
     assert_eq!(active_source.demanded_region_instances(), 1);
     assert_eq!(active_source.cpu_ready_region_instances(), 1);
     assert_eq!(active_source.gpu_resident_region_instances(), 1);
-    assert_eq!(active_region.active().map(myth::GaussianStreamingRepresentationKey::level), Some(0));
+    assert_eq!(
+        active_region
+            .active()
+            .map(myth::GaussianStreamingRepresentationKey::level),
+        Some(0)
+    );
     assert_eq!(active_region.transition_target(), None);
     assert!(active_region.active_gpu_resident());
     assert_eq!(active_region.phase(), GaussianStreamingRegionPhase::Settled);

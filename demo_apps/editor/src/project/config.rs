@@ -138,7 +138,9 @@ impl WorkspaceConfig {
         }
         for recent in &self.recent_projects {
             if recent.name.trim().is_empty() || recent.name.contains('\0') {
-                return Err(invalid("recent project names must be nonempty and contain no NUL"));
+                return Err(invalid(
+                    "recent project names must be nonempty and contain no NUL",
+                ));
             }
         }
         Ok(())
@@ -320,13 +322,20 @@ fn normalize_recent_projects(config: &mut WorkspaceConfig, startup_dir: &Path) -
     for recent in &mut config.recent_projects {
         // Missing entries stay visible. Reading history never drops unrelated entries
         // merely because a removable disk or an old project is unavailable.
-        let path = if recent.path.is_absolute() { recent.path.clone() }
-            else { startup_dir.join(&recent.path) };
-        recent.path = ordinary_path(std::fs::canonicalize(&path).unwrap_or(std::path::absolute(path)?));
+        let path = if recent.path.is_absolute() {
+            recent.path.clone()
+        } else {
+            startup_dir.join(&recent.path)
+        };
+        recent.path =
+            ordinary_path(std::fs::canonicalize(&path).unwrap_or(std::path::absolute(path)?));
     }
     let mut unique = Vec::<RecentProject>::new();
     for recent in std::mem::take(&mut config.recent_projects) {
-        if !unique.iter().any(|existing| same_project_path(&existing.path, &recent.path)) {
+        if !unique
+            .iter()
+            .any(|existing| same_project_path(&existing.path, &recent.path))
+        {
             unique.push(recent);
         }
     }
@@ -335,22 +344,37 @@ fn normalize_recent_projects(config: &mut WorkspaceConfig, startup_dir: &Path) -
 }
 
 fn same_project_path(left: &Path, right: &Path) -> bool {
-    if cfg!(windows) { left.to_string_lossy().eq_ignore_ascii_case(&right.to_string_lossy()) }
-    else { left == right }
+    if cfg!(windows) {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    } else {
+        left == right
+    }
 }
 
 /// A deleted or inaccessible remembered project produces a warning and None,
 /// allowing the caller to keep its startup scene and choose another project.
 #[must_use]
 pub fn load_workspace(startup_dir: &Path) -> ConfigLoad<WorkspaceConfig> {
-    let mut loaded = load(startup_dir, WORKSPACE_FILE, |config: &mut WorkspaceConfig| {
-        config.validate()?;
-        normalize_recent_projects(config, startup_dir)
-    });
-    if loaded.warning.is_none() && let Err(error) = normalize_workspace(&mut loaded.config, startup_dir) {
+    let mut loaded = load(
+        startup_dir,
+        WORKSPACE_FILE,
+        |config: &mut WorkspaceConfig| {
+            config.validate()?;
+            normalize_recent_projects(config, startup_dir)
+        },
+    );
+    if loaded.warning.is_none()
+        && let Err(error) = normalize_workspace(&mut loaded.config, startup_dir)
+    {
         let recent_projects = std::mem::take(&mut loaded.config.recent_projects);
-        loaded.config = WorkspaceConfig { recent_projects, ..WorkspaceConfig::default() };
-        loaded.warning = Some(format!("The last project is unavailable: {error}. Choose another project from the project manager."));
+        loaded.config = WorkspaceConfig {
+            recent_projects,
+            ..WorkspaceConfig::default()
+        };
+        loaded.warning = Some(format!(
+            "The last project is unavailable: {error}. Choose another project from the project manager."
+        ));
     }
     loaded
 }
@@ -404,10 +428,7 @@ pub fn remember_project(startup_dir: &Path, project_root: Option<&Path>) -> Resu
     config.last_project = project_root.map(Path::to_owned);
     config.last_open_project = None;
     config.last_manifest = None;
-    save_workspace(
-        startup_dir,
-        &config,
-    )
+    save_workspace(startup_dir, &config)
 }
 
 /// Remember a formal project directory separately from the asset-browser root.
@@ -420,11 +441,18 @@ pub fn remember_project_selection(
     let mut config = load_workspace(startup_dir).config;
     config.last_project = Some(root.to_path_buf());
     config.last_open_project = manifest.map(|_| root.to_path_buf());
-    config.last_manifest = manifest.filter(|path| {
-        path.file_name().is_none_or(|name| name != myth_project::PROJECT_MANIFEST_FILE)
-    }).map(Path::to_path_buf);
+    config.last_manifest = manifest
+        .filter(|path| {
+            path.file_name()
+                .is_none_or(|name| name != myth_project::PROJECT_MANIFEST_FILE)
+        })
+        .map(Path::to_path_buf);
     if let Some(manifest) = manifest {
-        let path = if manifest.is_absolute() { manifest.to_path_buf() } else { startup_dir.join(manifest) };
+        let path = if manifest.is_absolute() {
+            manifest.to_path_buf()
+        } else {
+            startup_dir.join(manifest)
+        };
         if let Ok(project) = myth_project::ProjectSession::open(path) {
             record_recent_project(&mut config, &project);
         }
@@ -434,12 +462,31 @@ pub fn remember_project_selection(
 
 /// Add or refresh one successfully opened project, most recent first.
 pub fn record_recent_project(config: &mut WorkspaceConfig, project: &myth_project::ProjectSession) {
-    let path = if project.path().file_name().is_some_and(|name| name == myth_project::PROJECT_MANIFEST_FILE) {
+    let path = if project
+        .path()
+        .file_name()
+        .is_some_and(|name| name == myth_project::PROJECT_MANIFEST_FILE)
+    {
         project.root()
-    } else { project.path() }.to_path_buf();
-    config.recent_projects.retain(|recent| !same_project_path(&recent.path, &path));
-    let last_opened = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    config.recent_projects.insert(0, RecentProject { name: project.document().name.clone(), path, last_opened });
+    } else {
+        project.path()
+    }
+    .to_path_buf();
+    config
+        .recent_projects
+        .retain(|recent| !same_project_path(&recent.path, &path));
+    let last_opened = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    config.recent_projects.insert(
+        0,
+        RecentProject {
+            name: project.document().name.clone(),
+            path,
+            last_opened,
+        },
+    );
     config.recent_projects.truncate(MAX_RECENT_PROJECTS);
 }
 
@@ -447,7 +494,9 @@ pub fn record_recent_project(config: &mut WorkspaceConfig, project: &myth_projec
 pub fn forget_recent_project(startup_dir: &Path, path: &Path) -> Result<Vec<RecentProject>> {
     let mut config = load_workspace(startup_dir).config;
     let path = ordinary_path(std::fs::canonicalize(path).unwrap_or(std::path::absolute(path)?));
-    config.recent_projects.retain(|recent| !same_project_path(&recent.path, &path));
+    config
+        .recent_projects
+        .retain(|recent| !same_project_path(&recent.path, &path));
     save_workspace(startup_dir, &config)?;
     Ok(config.recent_projects)
 }

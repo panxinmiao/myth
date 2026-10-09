@@ -134,7 +134,8 @@ fn rest_relative_motion_retains_target_bone_lengths_and_rotation_offsets() {
         panic!()
     };
     assert!(
-        Vec3::from_array(translations[0]).abs_diff_eq(target.nodes[2].transform.position, 0.000_001)
+        Vec3::from_array(translations[0])
+            .abs_diff_eq(target.nodes[2].transform.position, 0.000_001)
     );
     let AnimationValues::Quaternion(rotations) = &clip.tracks[7].values else {
         panic!()
@@ -191,7 +192,10 @@ fn strict_binding_rejects_missing_duplicate_and_wrong_topology_tracks() {
     assert!(bind_clip(&source, 0, &bad, &record).is_err());
 }
 
-#[expect(clippy::float_cmp, reason = "Root motion must leave authored placement translation and scale exactly unchanged.")]
+#[expect(
+    clippy::float_cmp,
+    reason = "Root motion must leave authored placement translation and scale exactly unchanged."
+)]
 #[test]
 fn root_motion_displacement_remains_inside_actor_placement() {
     let (mut source, record) = fixture();

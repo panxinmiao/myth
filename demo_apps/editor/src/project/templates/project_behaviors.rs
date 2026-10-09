@@ -1,7 +1,7 @@
 //! Edit this file, then Build / Play in Myth Editor. Only the project host restarts.
 use myth_preview::myth::prelude::*;
-use myth_preview::myth::scene::SceneLogic;
 use myth_preview::myth::resources::Input;
+use myth_preview::myth::scene::SceneLogic;
 use myth_preview::scene_io::*;
 
 struct ProjectSpinner {
@@ -24,23 +24,44 @@ impl BehaviorCodec for SpinnerCodec {
 
     fn validate(&self, document: &BehaviorDocument) -> Result<()> {
         document.validate()?;
-        let speed = document.params.get("speed").and_then(serde_json::Value::as_f64);
+        let speed = document
+            .params
+            .get("speed")
+            .and_then(serde_json::Value::as_f64);
         if !matches!(document.owner, BehaviorOwner::Node(_))
             || !speed.is_some_and(|speed| speed.is_finite() && speed.abs() <= 100.0)
-            || document.params.as_object().is_none_or(|params| params.len() != 1)
-            || document.state.is_some() || !document.node_refs.is_empty() || !document.asset_refs.is_empty()
+            || document
+                .params
+                .as_object()
+                .is_none_or(|params| params.len() != 1)
+            || document.state.is_some()
+            || !document.node_refs.is_empty()
+            || !document.asset_refs.is_empty()
         {
-            return Err(SceneIoError::Invalid("Project Spinner requires a node owner and speed in -100..100".into()));
+            return Err(SceneIoError::Invalid(
+                "Project Spinner requires a node owner and speed in -100..100".into(),
+            ));
         }
         Ok(())
     }
 
-    fn restore(&self, document: &BehaviorDocument, context: &BehaviorLoadContext<'_>) -> Result<ProjectSpinner> {
+    fn restore(
+        &self,
+        document: &BehaviorDocument,
+        context: &BehaviorLoadContext<'_>,
+    ) -> Result<ProjectSpinner> {
         self.validate(document)?;
-        Ok(ProjectSpinner { target: context.owner_node()?, speed: document.params["speed"].as_f64().unwrap() as f32 })
+        Ok(ProjectSpinner {
+            target: context.owner_node()?,
+            speed: document.params["speed"].as_f64().unwrap() as f32,
+        })
     }
 
-    fn capture(&self, logic: &ProjectSpinner, _context: &BehaviorCaptureContext<'_>) -> Result<BehaviorPayload> {
+    fn capture(
+        &self,
+        logic: &ProjectSpinner,
+        _context: &BehaviorCaptureContext<'_>,
+    ) -> Result<BehaviorPayload> {
         BehaviorPayload::from_params(&serde_json::json!({"speed": logic.speed}))
     }
 }
@@ -48,18 +69,36 @@ impl BehaviorCodec for SpinnerCodec {
 pub fn registries() -> Result<SceneRegistries> {
     let mut registries = SceneRegistries::default();
     register_standard_behaviors(&mut registries.behaviors)?;
-    registries.behaviors.register_with_descriptor("project.spinner", 1, SpinnerCodec, BehaviorTypeDescriptor {
-        type_id: "project.spinner".into(), version: 1,
-        name: "Project Spinner".into(), description: "A native Rust behavior defined by this project.".into(),
-        owner: BehaviorOwnerPolicy::Node, default_phase: BehaviorPhase::BeforeAnimation,
-        defaults: serde_json::json!({"speed":1.0}), default_state: None,
-        fields: vec![BehaviorFieldDescriptor {
-            name: "speed".into(), label: "Speed (radians / second)".into(), description: "Signed local Y rotation speed.".into(),
-            kind: BehaviorFieldKind::Float { min: Some(-100.0), max: Some(100.0), step: 0.05 },
-        }],
-        node_refs: vec![], asset_refs: vec![],
-    })?;
-    registries.behaviors.set_source("project.spinner", BehaviorSource::new("src/behaviors.rs"))?;
+    registries.behaviors.register_with_descriptor(
+        "project.spinner",
+        1,
+        SpinnerCodec,
+        BehaviorTypeDescriptor {
+            type_id: "project.spinner".into(),
+            version: 1,
+            name: "Project Spinner".into(),
+            description: "A native Rust behavior defined by this project.".into(),
+            owner: BehaviorOwnerPolicy::Node,
+            default_phase: BehaviorPhase::BeforeAnimation,
+            defaults: serde_json::json!({"speed":1.0}),
+            default_state: None,
+            fields: vec![BehaviorFieldDescriptor {
+                name: "speed".into(),
+                label: "Speed (radians / second)".into(),
+                description: "Signed local Y rotation speed.".into(),
+                kind: BehaviorFieldKind::Float {
+                    min: Some(-100.0),
+                    max: Some(100.0),
+                    step: 0.05,
+                },
+            }],
+            node_refs: vec![],
+            asset_refs: vec![],
+        },
+    )?;
+    registries
+        .behaviors
+        .set_source("project.spinner", BehaviorSource::new("src/behaviors.rs"))?;
     Ok(registries)
 }
 

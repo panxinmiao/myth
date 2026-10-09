@@ -1728,10 +1728,16 @@ pub fn build_screen_bind_group(
             ssao_input.map(super::types::ResourceNodeId::erase),
             shadow_input.map(super::types::ResourceNodeId::erase),
             shadow_cube_input.map(super::types::ResourceNodeId::erase),
-            clustered.light_metadata.map(super::types::ResourceNodeId::erase),
+            clustered
+                .light_metadata
+                .map(super::types::ResourceNodeId::erase),
             clustered.lights.map(super::types::ResourceNodeId::erase),
-            clustered.atmosphere_transmittance.map(super::types::ResourceNodeId::erase),
-            clustered.atmosphere_bake_params.map(super::types::ResourceNodeId::erase),
+            clustered
+                .atmosphere_transmittance
+                .map(super::types::ResourceNodeId::erase),
+            clustered
+                .atmosphere_bake_params
+                .map(super::types::ResourceNodeId::erase),
         ]
         .into_iter()
         .flatten()
@@ -1744,7 +1750,9 @@ pub fn build_screen_bind_group(
             for dependency in [
                 clustered.params.map(super::types::ResourceNodeId::erase),
                 clustered.records.map(super::types::ResourceNodeId::erase),
-                clustered.light_indices.map(super::types::ResourceNodeId::erase),
+                clustered
+                    .light_indices
+                    .map(super::types::ResourceNodeId::erase),
             ]
             .into_iter()
             .flatten()

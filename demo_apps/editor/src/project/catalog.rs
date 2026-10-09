@@ -112,7 +112,10 @@ pub fn draw(ui: &mut Ui, state: &mut CatalogUiState, editable: bool) -> Vec<Cata
     });
     let project_root = project.root().display().to_string();
     ui.add(egui::Label::new(compact_name(&project_root, 70)).truncate())
-        .on_hover_text(format!("Project folder: {project_root}\nManifest: {}", project.path().display()));
+        .on_hover_text(format!(
+            "Project folder: {project_root}\nManifest: {}",
+            project.path().display()
+        ));
     egui::CollapsingHeader::new("Project name").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled(

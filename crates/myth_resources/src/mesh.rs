@@ -896,5 +896,4 @@ mod tests {
             assert_eq!(packed_index(&uniforms.prev_indices, packed), 0);
         }
     }
-
 }

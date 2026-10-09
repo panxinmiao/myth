@@ -23031,11 +23031,20 @@ mod tests {
         ] {
             let mut plan = gaussian_shadow_test_instance_plan();
             let baseline = GaussianComputeResources::render_settings(&plan);
-            assert_eq!(baseline.clip_minimum_enabled[3].to_bits(), 0.0_f32.to_bits());
+            assert_eq!(
+                baseline.clip_minimum_enabled[3].to_bits(),
+                0.0_f32.to_bits()
+            );
             plan.clip = gaussian_clip_plan(Some(bounds), basis);
             let settings = GaussianComputeResources::render_settings(&plan);
-            assert_eq!(settings.clip_minimum_enabled[3].to_bits(), 1.0_f32.to_bits());
-            assert_eq!(settings.clip_from_source.map(f32::to_bits), basis.to_cols_array().map(f32::to_bits));
+            assert_eq!(
+                settings.clip_minimum_enabled[3].to_bits(),
+                1.0_f32.to_bits()
+            );
+            assert_eq!(
+                settings.clip_from_source.map(f32::to_bits),
+                basis.to_cols_array().map(f32::to_bits)
+            );
             for (local, keep) in [(Vec3::ZERO, true), (Vec3::new(1.01, 0.0, 0.0), false)] {
                 let source = basis.inverse().transform_point3(local);
                 assert_eq!(
@@ -23047,7 +23056,6 @@ mod tests {
             }
         }
     }
-
 
     #[test]
     fn radial_header_reuse_does_not_change_grid_uniform_packing() {

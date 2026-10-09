@@ -801,9 +801,10 @@ mod tests {
             Some(fixture.base.join("scene.myth-scene.json")),
         )
         .unwrap();
-        let mut loaded = crate::scene::workflow::instantiate_document(&session.document, &fixture.base)
-            .await
-            .unwrap();
+        let mut loaded =
+            crate::scene::workflow::instantiate_document(&session.document, &fixture.base)
+                .await
+                .unwrap();
         let node = loaded.node("box").unwrap();
 
         let mut renamed = session.document.clone();

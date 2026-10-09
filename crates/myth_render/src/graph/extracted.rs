@@ -2206,11 +2206,13 @@ mod tests {
                     .abs_diff_eq(expected_height.extend(0.0), 1e-5)
             );
             assert_eq!(
-                gpu.intensity.to_bits(), 2.0_f32.to_bits(),
+                gpu.intensity.to_bits(),
+                2.0_f32.to_bits(),
                 "transforms must not renormalize surface radiance"
             );
             assert_eq!(
-                gpu.range.to_bits(), 8.0_f32.to_bits(),
+                gpu.range.to_bits(),
+                8.0_f32.to_bits(),
                 "panel scale must not change the world-space cutoff"
             );
             assert_eq!(gpu.shadow_layer_index, -1);

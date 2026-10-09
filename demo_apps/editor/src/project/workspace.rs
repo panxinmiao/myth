@@ -10,11 +10,11 @@ use myth_project::{
 };
 use myth_scene_io::{LoadedScene, Result, SceneIoError};
 
-use crate::scene::session::EditorSession;
+use super::layout::StagedProject;
 use crate::demo_support::scenes as showcase_scenes;
 use crate::demo_support::scenes::ShowcaseProject;
+use crate::scene::session::EditorSession;
 use crate::scene::workflow;
-use super::layout::StagedProject;
 
 pub struct WorkspaceInstall {
     pub project: ProjectSession,
@@ -46,7 +46,9 @@ fn create_candidate(
     let path = std::path::absolute(path)?;
     let legacy_manifest = !path.is_dir()
         && path.file_name().is_some_and(|name| {
-            name.to_string_lossy().to_ascii_lowercase().ends_with(".myth-project.json")
+            name.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".myth-project.json")
         });
     let mut document = ProjectDocument::new(name);
     document.renderer = renderer;
@@ -224,9 +226,16 @@ pub async fn create_from_request(
             Box::pin(create_starter_project(path, request.name, renderer, true)).await
         }
         ProjectTemplate::Basic3D => Box::pin(create_project(path, request.name, renderer)).await,
-        ProjectTemplate::Showcase(template) => Box::pin(create_named_showcase_project(
-            path, request.name, showcase_scenes::bundled_asset_root(), template, renderer,
-        )).await,
+        ProjectTemplate::Showcase(template) => {
+            Box::pin(create_named_showcase_project(
+                path,
+                request.name,
+                showcase_scenes::bundled_asset_root(),
+                template,
+                renderer,
+            ))
+            .await
+        }
     }
 }
 
@@ -310,7 +319,11 @@ pub async fn create_scene(
 }
 
 /// Start authoring without inherited cameras, environment or demo objects.
-pub async fn create_empty_scene(project: ProjectSession, name: String, path: PathBuf) -> Result<WorkspaceInstall> {
+pub async fn create_empty_scene(
+    project: ProjectSession,
+    name: String,
+    path: PathBuf,
+) -> Result<WorkspaceInstall> {
     create_scene_with_template(project, name, path, true).await
 }
 
@@ -325,8 +338,11 @@ async fn create_scene_with_template(
     let id = add_entry(&mut project, name, &path)?;
     make_scene_directory(&project, &path)?;
     let base = path.parent().unwrap().to_path_buf();
-    let session = if empty { EditorSession::from_document(myth_scene_io::SceneDocument::new(), base, None)? }
-        else { EditorSession::new(base)? };
+    let session = if empty {
+        EditorSession::from_document(myth_scene_io::SceneDocument::new(), base, None)?
+    } else {
+        EditorSession::new(base)?
+    };
     let (session, loaded) = workflow::save(session, path.clone()).await?;
     commit_catalog(&mut project, Some(&path))?;
     Ok(WorkspaceInstall {
@@ -468,7 +484,13 @@ pub async fn create_portrait_project(
     asset_root: PathBuf,
     renderer: ProjectRendererSettings,
 ) -> Result<WorkspaceInstall> {
-    Box::pin(create_showcase_project(path, asset_root, ShowcaseProject::Portrait, renderer)).await
+    Box::pin(create_showcase_project(
+        path,
+        asset_root,
+        ShowcaseProject::Portrait,
+        renderer,
+    ))
+    .await
 }
 
 /// Create an editable multi-scene example, including its native preview host.
@@ -479,7 +501,14 @@ pub async fn create_showcase_project(
     template: ShowcaseProject,
     renderer: ProjectRendererSettings,
 ) -> Result<WorkspaceInstall> {
-    Box::pin(create_named_showcase_project(path, template.label().into(), asset_root, template, renderer)).await
+    Box::pin(create_named_showcase_project(
+        path,
+        template.label().into(),
+        asset_root,
+        template,
+        renderer,
+    ))
+    .await
 }
 
 async fn create_named_showcase_project(

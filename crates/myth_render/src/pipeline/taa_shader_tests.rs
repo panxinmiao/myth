@@ -742,7 +742,10 @@ fn depth_history_metric(
     (base, slope, tolerance, metric)
 }
 
-#[expect(clippy::float_cmp, reason = "Compare exact shader acceptance flags and half-float predictions; numerical boundaries retain their existing tolerance.")]
+#[expect(
+    clippy::float_cmp,
+    reason = "Compare exact shader acceptance flags and half-float predictions; numerical boundaries retain their existing tolerance."
+)]
 #[test]
 fn taa_gpu_scalar_depth_matches_reference_away_from_rounding_boundaries() {
     use glam::{Mat4, Vec3};
@@ -884,7 +887,10 @@ fn taa_gpu_scalar_depth_matches_reference_away_from_rounding_boundaries() {
     assert!(stable_samples >= 300);
 }
 
-#[expect(clippy::float_cmp, reason = "Both shaders emit exact acceptance flags; differences must not be hidden by a tolerance.")]
+#[expect(
+    clippy::float_cmp,
+    reason = "Both shaders emit exact acceptance flags; differences must not be hidden by a tolerance."
+)]
 #[test]
 fn taa_gpu_scalar_depth_preserves_world_floor_and_extreme_w_clamp() {
     let cases = [
@@ -933,7 +939,10 @@ fn taa_gpu_scalar_depth_preserves_world_floor_and_extreme_w_clamp() {
     }
 }
 
-#[expect(clippy::float_cmp, reason = "The rejection result is an exact shader validity flag.")]
+#[expect(
+    clippy::float_cmp,
+    reason = "The rejection result is an exact shader validity flag."
+)]
 #[test]
 fn taa_gpu_scalar_depth_avoids_large_translation_world_subtraction_loss() {
     let translation = glam::Mat4::from_translation(glam::Vec3::splat(10_000_000.0));

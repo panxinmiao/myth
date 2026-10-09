@@ -24,8 +24,8 @@ use myth::{
 };
 use myth_editor::scene::runtime_sync;
 use myth_editor::scene::session::EditorSession;
-use myth_editor::viewport::controller::Viewport;
 use myth_editor::scene::workflow;
+use myth_editor::viewport::controller::Viewport;
 use myth_scene_io::{LoadedScene, SceneDocument};
 
 const WIDTH: u32 = 1280;

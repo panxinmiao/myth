@@ -522,8 +522,7 @@ fn check_preview_sdk_dependency(manifest: &Path) -> Result<()> {
     let Ok(document) = toml::from_str::<toml::Value>(&source) else {
         return Ok(());
     };
-    let Some(dependencies) = document.get("dependencies").and_then(toml::Value::as_table)
-    else {
+    let Some(dependencies) = document.get("dependencies").and_then(toml::Value::as_table) else {
         return Ok(());
     };
     for (name, dependency) in dependencies {
@@ -539,7 +538,10 @@ fn check_preview_sdk_dependency(manifest: &Path) -> Result<()> {
         if path.join("Cargo.toml").is_file() || !path.ends_with("crates/myth_preview") {
             continue;
         }
-        let sdk_root = path.parent().and_then(Path::parent).unwrap_or(Path::new("."));
+        let sdk_root = path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("."));
         let replacement = sdk_root.join(PREVIEW_SDK_DIRECTORY);
         return Err(format!(
             "The myth_preview SDK moved to {PREVIEW_SDK_DIRECTORY}. Update the {name} dependency path in {} to {} and Build again. The crate name and preview protocol are unchanged; keep your existing Rust source files. The editor has not changed your project code.",
@@ -837,7 +839,9 @@ fn initialize_template(
     let sdk_root = ordinary_absolute(sdk_root)?;
     let sdk = sdk_root.join(PREVIEW_SDK_DIRECTORY);
     if !sdk.join("Cargo.toml").is_file() {
-        return Err(format!("SDK root must contain {PREVIEW_SDK_DIRECTORY}/Cargo.toml"));
+        return Err(format!(
+            "SDK root must contain {PREVIEW_SDK_DIRECTORY}/Cargo.toml"
+        ));
     }
     let showcase_root = sdk_root.join("demo_apps/showcase");
     if showcase && !showcase_root.join("Cargo.toml").is_file() {
@@ -1256,7 +1260,11 @@ mod tests {
         // An intentional dependency on an older SDK checkout still works.
         let old_sdk = root.join("sdk/crates/myth_preview");
         std::fs::create_dir_all(&old_sdk).unwrap();
-        std::fs::write(old_sdk.join("Cargo.toml"), "[package]\nname='myth_preview'\n").unwrap();
+        std::fs::write(
+            old_sdk.join("Cargo.toml"),
+            "[package]\nname='myth_preview'\n",
+        )
+        .unwrap();
         check_preview_sdk_dependency(&manifest).unwrap();
         std::fs::write(
             &manifest,

@@ -742,7 +742,6 @@ mod tests {
         eprintln!("G11_ORBIT_DONE cases=6 input_updates=2167 cpu_pose_only=true");
     }
 
-
     #[test]
     fn authored_up_avoids_a_polar_start() {
         let position = Vec3::Y * 10.0;

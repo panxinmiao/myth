@@ -3,8 +3,11 @@ import { resolve } from 'node:path'
 import { defineConfig } from 'vitepress'
 
 const GITHUB_REPO = 'https://github.com/panxinmiao/myth'
-const SITE_URL = 'https://panxinmiao.github.io/myth/'
+const SITE_URL = process.env.DOCS_SITE_URL ?? 'https://panxinmiao.github.io/myth/'
 const SOCIAL_IMAGE_URL = new URL('images/hero.jpg', SITE_URL).href
+// Temporary presentation builds do not change the published engine version.
+const SHOWCASE = process.env.DOCS_SHOWCASE === '1'
+const SHOWCASE_VERSION = '0.4.0 beta'
 
 function normalizeBase(base: string) {
   if (!base || base === '/') return '/'
@@ -26,55 +29,14 @@ function isGalleryLink(url: string) {
   return /(?:^|\/)gallery(?:\/index)?\/?$/.test(path)
 }
 
-function sidebarEditor() {
-  return [
-    {
-      text: '开始使用',
-      items: [
-        { text: '编辑器概览', link: '/zh/editor/' },
-        { text: '快速开始', link: '/zh/editor/quick-start' },
-        { text: '项目目录与多场景', link: '/zh/editor/projects' },
-        { text: '视口、相机与快捷键', link: '/zh/editor/viewport' },
-        { text: '编辑、保存与当前边界', link: '/zh/editor/editing-saving' },
-      ]
-    },
-    {
-      text: '场景创作',
-      items: [
-        { text: '整体选择与编辑锁', link: '/zh/editor/object-groups' },
-        { text: '素材库与项目资源', link: '/zh/editor/asset-library' },
-        { text: '资源诊断、重新导入与恢复', link: '/zh/editor/resources-recovery' },
-        { text: '材质工作台', link: '/zh/editor/materials' },
-        { text: '灯光、环境与渲染设置', link: '/zh/editor/render-settings' },
-        { text: '角色与动作素材库', link: '/zh/editor/character-library' },
-        { text: '动画、录帧与关键帧', link: '/zh/editor/animation' },
-        { text: '场景动画编排', link: '/zh/editor/sequences' },
-        { text: '镜头预演与视频导出', link: '/zh/editor/previs' },
-        { text: '白模库与摄影构图', link: '/zh/editor/greybox-photography' },
-        { text: '场景创作助手', link: '/zh/editor/agent' },
-      ]
-    },
-    {
-      text: '项目扩展与示例',
-      items: [
-        { text: 'Rust 行为与项目运行', link: '/zh/editor/behavior-components' },
-        { text: '演示工程', link: '/zh/editor/showcase-projects' },
-        { text: 'Showcase 制作参考', link: '/zh/editor/showcase-authoring' },
-      ]
-    },
-  ]
+function isEditorLink(url: string) {
+  if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(url)) return false
+  const path = url.replace(/[?#].*$/, '').replace(/\\/g, '/')
+  return /(?:^|\/)editor(?:\/|$)/.test(path)
 }
 
 function sidebarEn() {
   return [
-    {
-      text: 'Editor (Chinese guides)',
-      collapsed: true,
-      items: [
-        { text: 'Overview · 中文', link: '/zh/editor/' },
-        { text: 'Quick start · 中文', link: '/zh/editor/quick-start' },
-      ]
-    },
     {
       text: 'Guide',
       collapsed: false,
@@ -122,14 +84,6 @@ function sidebarEn() {
 
 function sidebarZh() {
   return [
-    {
-      text: '编辑器',
-      collapsed: true,
-      items: [
-        { text: '概览与全部指南', link: '/zh/editor/' },
-        { text: '快速开始', link: '/zh/editor/quick-start' },
-      ]
-    },
     {
       text: '基础指南',
       collapsed: false,
@@ -267,7 +221,6 @@ function getEnThemeConfig() {
       { text: 'Architecture', link: '/architecture/rendering-pipeline', activeMatch: '/architecture/' },
       { text: 'Advanced', link: '/advanced/pbr-materials', activeMatch: '/advanced/' },
       { text: 'Articles', link: '/articles/', activeMatch: '/articles/' },
-      { text: 'Editor (中文)', link: '/zh/editor/' },
       { text: 'Myth Gaussian', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/' },
       { text: 'Gallery', link: '/gallery/', target: '_self' },
       {
@@ -324,7 +277,6 @@ function getZhThemeConfig() {
       { text: '架构', link: '/zh/architecture/rendering-pipeline', activeMatch: '/zh/architecture/' },
       { text: '进阶', link: '/zh/advanced/pbr-materials', activeMatch: '/zh/advanced/' },
       { text: '文章', link: '/zh/articles/', activeMatch: '/zh/articles/' },
-      { text: '编辑器', link: '/zh/editor/', activeMatch: '/zh/editor/' },
       { text: 'Myth Gaussian', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/zh/' },
       { text: 'Gallery', link: '/gallery/', target: '_self' },
       {
@@ -338,7 +290,6 @@ function getZhThemeConfig() {
     ],
     sidebar: {
       '/zh/articles/': sidebarArticlesZh(),
-      '/zh/editor/': sidebarEditor(),
       '/zh/': sidebarZh()
     },
     outline: { label: '本页大纲', level: [2, 3] as [number, number] },
@@ -382,6 +333,9 @@ export default defineConfig({
   base: BASE,
   lastUpdated: true,
   cleanUrls: true,
+  // Keep editor docs unpublished until the editor is ready.
+  // Excluding pages also removes them from local search and the sitemap.
+  srcExclude: ['editor/**', 'zh/editor/**'],
   // Gallery is assembled into dist/ after the VitePress build.
   ignoreDeadLinks: [isGalleryLink],
   outDir: '../dist',
@@ -408,6 +362,7 @@ export default defineConfig({
     const page = pageData.relativePath.replace(/\\/g, '/')
     const counterpart = page.startsWith('zh/') ? page.slice('zh/'.length) : `zh/${page}`
     pageData.frontmatter.hasTranslation = existsSync(resolve(siteConfig.srcDir, counterpart))
+    if (SHOWCASE) pageData.frontmatter.showcaseVersion = SHOWCASE_VERSION
   },
 
   transformHead({ page, siteConfig, pageData, title, description }) {
@@ -459,6 +414,28 @@ export default defineConfig({
 
   markdown: {
     config(md) {
+      // Links to unpublished editor docs render as plain text.
+      md.core.ruler.push('hide-editor-links', (state) => {
+        for (const block of state.tokens) {
+          let hiddenLink = false
+          for (const token of block.children ?? []) {
+            if (token.type === 'link_open') {
+              hiddenLink = isEditorLink(token.attrGet('href') ?? '')
+            } else if (token.type !== 'link_close') {
+              continue
+            }
+            if (hiddenLink) {
+              const closing = token.type === 'link_close'
+              token.type = 'text'
+              token.tag = ''
+              token.nesting = 0
+              token.attrs = null
+              token.content = ''
+              if (closing) hiddenLink = false
+            }
+          }
+        }
+      })
       const defaultFence = md.renderer.rules.fence?.bind(md.renderer.rules)
       md.renderer.rules.fence = (tokens, idx, options, env, self) => {
         const token = tokens[idx]

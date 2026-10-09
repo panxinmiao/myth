@@ -394,7 +394,13 @@ mod tests {
             unreachable!()
         };
         assert_eq!(values[0].map(f32::to_bits), [0.0_f32; 4].map(f32::to_bits));
-        assert_eq!(values[1].map(f32::to_bits), [0.0_f32, 0.0, 0.0, 1.0].map(f32::to_bits));
-        assert_eq!(values[2].map(f32::to_bits), [0.0_f32, 0.5, 0.0, 0.0].map(f32::to_bits));
+        assert_eq!(
+            values[1].map(f32::to_bits),
+            [0.0_f32, 0.0, 0.0, 1.0].map(f32::to_bits)
+        );
+        assert_eq!(
+            values[2].map(f32::to_bits),
+            [0.0_f32, 0.5, 0.0, 0.0].map(f32::to_bits)
+        );
     }
 }

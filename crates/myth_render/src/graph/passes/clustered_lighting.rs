@@ -1211,7 +1211,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn rect_area_cluster_depth_covers_both_sheared_diagonals_and_finite_cutoff() {
         use glam::{Mat4, Vec3};

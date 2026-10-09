@@ -12,10 +12,10 @@ use egui::{
 use myth_scene_io::{AnimationClipDocument, SceneDocument};
 
 use crate::animation::authoring as animation_authoring;
-use crate::ui::display_name;
-use crate::animation::keyframes::operations as operations;
+use crate::animation::keyframes::operations;
 use crate::animation::keyframes::operations::KeyClipboard;
 use crate::animation::keyframes::operations::KeyRef;
+use crate::ui::display_name;
 
 const LABEL_WIDTH: f32 = 200.0;
 const SCROLLBAR_HEIGHT: f32 = 16.0;

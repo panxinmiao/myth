@@ -1084,7 +1084,10 @@ mod tests {
         );
     }
 
-    #[expect(clippy::float_cmp, reason = "The power-of-two aspect fixture produces exactly representable dimensions.")]
+    #[expect(
+        clippy::float_cmp,
+        reason = "The power-of-two aspect fixture produces exactly representable dimensions."
+    )]
     #[test]
     fn image_preview_preserves_source_color_space_and_aspect() {
         let document = image_document(

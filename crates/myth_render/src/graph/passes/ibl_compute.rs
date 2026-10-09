@@ -1225,7 +1225,6 @@ mod tests {
         assert!(!fallback.needs_pmrem_write());
     }
 
-
     fn extract_texture(
         feature: &mut EnvironmentCacheFeature,
         registry: &mut HistoryRegistry,

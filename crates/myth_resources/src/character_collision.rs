@@ -683,7 +683,8 @@ mod tests {
             capsule: OrientedCapsule,
             displacement: Vec3,
         ) -> Result<Option<CapsuleCastHit>, CharacterCollisionQueryError> {
-            self.oriented_cast.replace(Some((center, capsule, displacement)));
+            self.oriented_cast
+                .replace(Some((center, capsule, displacement)));
             // Keep the existing vertical forwarding/bounds observations intact.
             if let Some(vertical) = capsule.vertical() {
                 self.vertical_capsule_cast(center, vertical, displacement)
@@ -811,26 +812,35 @@ mod tests {
                     oriented
                         .oriented_capsule_cast(
                             translation + Vec3::new(8.0, 4.0, -8.0),
-                            OrientedCapsule { radius: 0.5, half_axis: Vec3::Y },
+                            OrientedCapsule {
+                                radius: 0.5,
+                                half_axis: Vec3::Y
+                            },
                             Vec3::new(2.0, -2.0, 4.0),
                         )
                         .unwrap(),
                     None
                 );
-                let (_, recorded, displacement) = oriented_query.oriented_cast.borrow()
+                let (_, recorded, displacement) = oriented_query
+                    .oriented_cast
+                    .borrow()
                     .expect("recorded rotated capsule cast");
                 // Analytic inverse of +45 degrees about Z, independent of the
                 // production affine inverse / transform_vector3 calculation.
                 let tolerance = 1.0e-5 / scale;
                 assert!((recorded.radius - 0.5 / scale).abs() <= tolerance);
-                assert!(recorded.half_axis.abs_diff_eq(
-                    Vec3::new(diagonal, diagonal, 0.0) / scale, tolerance));
-                assert!(displacement.abs_diff_eq(
-                    Vec3::new(0.0, -4.0 * diagonal, 4.0) / scale, tolerance));
+                assert!(
+                    recorded
+                        .half_axis
+                        .abs_diff_eq(Vec3::new(diagonal, diagonal, 0.0) / scale, tolerance)
+                );
+                assert!(
+                    displacement
+                        .abs_diff_eq(Vec3::new(0.0, -4.0 * diagonal, 4.0) / scale, tolerance)
+                );
             }
         }
     }
-
 
     #[test]
     fn transform_accepts_rotation_but_rejects_nonuniform_shear_and_nonfinite_inverse() {

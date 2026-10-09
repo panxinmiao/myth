@@ -9,8 +9,8 @@ use myth_scene_io::{
     AssetDocument, MaterialDocument, Result, SceneDocument, SceneIoError, SssProfileDocument,
 };
 
-use crate::ui::display_name;
 use crate::assets::materials::editor::MaterialCommand;
+use crate::ui::display_name;
 
 const NAMES_KEY: &str = "myth.editor.sss-profile-names.v1";
 

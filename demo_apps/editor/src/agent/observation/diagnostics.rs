@@ -173,7 +173,10 @@ impl DiagnosticsAccumulator {
 mod tests {
     use super::*;
 
-    #[expect(clippy::float_cmp, reason = "This four-pixel fixture has exact binary count fractions and endpoint bins.")]
+    #[expect(
+        clippy::float_cmp,
+        reason = "This four-pixel fixture has exact binary count fractions and endpoint bins."
+    )]
     #[test]
     fn separates_near_white_from_single_channel_and_measures_linear_luminance() {
         let mut stats = DiagnosticsAccumulator::new(FrameReadbackColorSpace::Srgb);
@@ -211,7 +214,10 @@ mod tests {
         assert_eq!(linear.pixel_count, 1);
     }
 
-    #[expect(clippy::float_cmp, reason = "The authored channel classifications require exact count ratios and endpoint bins.")]
+    #[expect(
+        clippy::float_cmp,
+        reason = "The authored channel classifications require exact count ratios and endpoint bins."
+    )]
     #[test]
     fn thresholds_and_percentiles_include_endpoints_without_overflowing_bins() {
         let mut stats = DiagnosticsAccumulator::new(FrameReadbackColorSpace::Srgb);

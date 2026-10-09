@@ -19,6 +19,9 @@ export default {
         theme.value.i18nRouting = frontmatter.value.hasTranslation !== false
       })
       return () => h(DefaultTheme.Layout, null, {
+        'nav-bar-title-after': () => frontmatter.value.showcaseVersion
+          ? h('span', { class: 'myth-showcase-version' }, frontmatter.value.showcaseVersion)
+          : null,
         // An engine-rendered demo video in the hero image area (right side).
         'home-hero-image': () => h(HeroVideo)
       })

@@ -15,8 +15,11 @@ npm run docs:build
 echo "==> Building Gallery & demo apps (-> dist/gallery/)"
 cargo xtask build-gallery --release
 
+echo "==> Checking Gallery artifacts"
+node scripts/check-doc-site.mjs dist --gallery-only
+
 echo ""
 echo "Done. Full site is in ./dist"
 echo "  - Docs site : dist/index.html"
 echo "  - Gallery   : dist/gallery/index.html"
-echo "Preview locally with: npm run docs:preview"
+echo "Preview locally with: npm run docs:serve (serves dist/ without rebuilding)"

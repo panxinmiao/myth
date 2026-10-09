@@ -80,13 +80,8 @@ async fn actual_scene_oriented_capsule_spawn_walk_and_query_timings() {
     let load_start = Instant::now();
     let snapshot = manager.resolve(&demand).await.unwrap();
     let full_closure_ms = load_start.elapsed().as_secs_f64() * 1000.;
-    let rotation = Quat::from_array([
-        0.536_537_65,
-        0.714_540_96,
-        0.359_009_7,
-        0.269_574_8,
-    ])
-    .normalize();
+    let rotation =
+        Quat::from_array([0.536_537_65, 0.714_540_96, 0.359_009_7, 0.269_574_8]).normalize();
     let translation = Vec3::new(0.010_600_6, -0.069_498_71, 0.117_262_125);
     let source_anchor = Vec3::new(-0.871_286_5, 0.494_230_45, -0.286_866_2);
     let mut attempts = 0;

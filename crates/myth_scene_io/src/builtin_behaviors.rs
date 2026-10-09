@@ -532,14 +532,20 @@ impl BehaviorCodec for FollowCameraCodec {
             ));
         }
         // A descendant target would create feedback between camera and target poses.
-        let mut ancestor = context.scene().node(target).and_then(myth_scene::Node::parent);
+        let mut ancestor = context
+            .scene()
+            .node(target)
+            .and_then(myth_scene::Node::parent);
         while let Some(node) = ancestor {
             if node == owner {
                 return Err(SceneIoError::Invalid(
                     "follow camera cannot target its own descendant".into(),
                 ));
             }
-            ancestor = context.scene().node(node).and_then(myth_scene::Node::parent);
+            ancestor = context
+                .scene()
+                .node(node)
+                .and_then(myth_scene::Node::parent);
         }
         Ok(FollowCamera {
             owner,

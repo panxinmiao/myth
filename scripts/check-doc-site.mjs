@@ -38,12 +38,15 @@ function parseArguments(args) {
   const positional = []
   let sourceOnly = false
   let requireGallery = false
+  let galleryOnly = false
 
   for (const argument of args) {
     if (argument === '--source-only') {
       sourceOnly = true
     } else if (argument === '--require-gallery') {
       requireGallery = true
+    } else if (argument === '--gallery-only') {
+      galleryOnly = true
     } else if (argument.startsWith('--')) {
       throw new Error(`Unknown option: ${argument}`)
     } else {
@@ -52,14 +55,18 @@ function parseArguments(args) {
   }
 
   if (positional.length > 2) {
-    throw new Error('Usage: check-doc-site.mjs [dist] [base] [--source-only] [--require-gallery]')
+    throw new Error('Usage: check-doc-site.mjs [dist] [base] [--source-only] [--require-gallery] [--gallery-only]')
+  }
+  if (sourceOnly && galleryOnly) {
+    throw new Error('--source-only and --gallery-only cannot be combined')
   }
 
   return {
     dist: positional[0] ?? 'dist',
     base: positional[1] ?? process.env.DOCS_BASE ?? '/',
     sourceOnly,
-    requireGallery,
+    requireGallery: requireGallery || galleryOnly,
+    galleryOnly,
   }
 }
 
@@ -606,8 +613,8 @@ async function checkGalleryManifest(validTargets, builtFiles) {
       if (item.type === 'iframe') {
         requireGalleryFile(builtFiles, 'gallery/viewer.html', `viewer for ${item.id}`)
         if (safeId) {
-          requireGalleryFile(builtFiles, `gallery/wasm/${item.id}.js`, `JavaScript artifact for ${item.id}`)
-          requireGalleryFile(builtFiles, `gallery/wasm/${item.id}_bg.wasm`, `WebAssembly artifact for ${item.id}`)
+          requireGalleryFile(builtFiles, `gallery/wasm/${item.id}/${item.id}.js`, `JavaScript artifact for ${item.id}`)
+          requireGalleryFile(builtFiles, `gallery/wasm/${item.id}/${item.id}_bg.wasm`, `WebAssembly artifact for ${item.id}`)
         }
         continue
       }
@@ -745,6 +752,7 @@ async function checkBuiltSite() {
   if (options.requireGallery) {
     await checkGalleryManifest(validTargets, builtFiles)
   }
+  if (options.galleryOnly) return
 
   for (const page of pages) {
     const attributePattern = /\b(?:href|src)\s*=\s*["']([^"']+)["']/gi
@@ -757,19 +765,22 @@ async function checkBuiltSite() {
   await checkSitemap(validTargets, pages)
 }
 
-await checkSourceTopology()
+if (!options.galleryOnly) await checkSourceTopology()
 if (!options.sourceOnly) {
   await checkBuiltSite()
 }
 
 if (errors.size > 0) {
-  console.error(`Documentation checks failed with ${errors.size} error(s):`)
+  const label = options.galleryOnly ? 'Gallery' : 'Documentation'
+  console.error(`${label} checks failed with ${errors.size} error(s):`)
   for (const error of [...errors].sort()) {
     console.error(`- ${error}`)
   }
   process.exitCode = 1
 } else if (options.sourceOnly) {
   console.log('Documentation source topology passed.')
+} else if (options.galleryOnly) {
+  console.log(`Gallery checks passed (${base}, ${path.relative(projectRoot, distDir) || '.'}).`)
 } else {
   const gallery = options.requireGallery ? ', Gallery required' : ''
   console.log(`Documentation checks passed (${base}, ${path.relative(projectRoot, distDir) || '.'}${gallery}).`)

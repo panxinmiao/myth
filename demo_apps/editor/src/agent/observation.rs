@@ -153,7 +153,10 @@ mod tests {
             pixels: vec![1, 2, 3, 0, 100, 110, 120, 255],
         }
     }
-    #[expect(clippy::float_cmp, reason = "A crop with no dark pixels must report exactly zero dark fraction.")]
+    #[expect(
+        clippy::float_cmp,
+        reason = "A crop with no dark pixels must report exactly zero dark fraction."
+    )]
     #[test]
     fn crop_normalizes_bgra_and_excludes_other_pixels() {
         let EncodedViewport {
@@ -289,7 +292,10 @@ mod tests {
         assert!(serde_json::to_vec(&reply.value).unwrap().len() < 8 * 1024);
     }
 
-    #[expect(clippy::float_cmp, reason = "The equal black and white fixture has exact binary fractions and endpoint percentiles.")]
+    #[expect(
+        clippy::float_cmp,
+        reason = "The equal black and white fixture has exact binary fractions and endpoint percentiles."
+    )]
     #[test]
     fn measurements_exclude_outside_crop_and_precede_downsampling() {
         let mut pixels = vec![255, 255, 255, 255];

@@ -10,24 +10,24 @@ use myth::renderer::graph::core::context::ExecuteContext;
 use myth::renderer::graph::core::node::PassNode;
 use myth::renderer::graph::core::types::{RenderTargetOps, TextureNodeId};
 use myth::renderer::graph::core::{GraphBlackboard, HookStage};
-use myth_editor::animation::authoring as authoring;
+use myth_editor::animation::authoring;
 use myth_editor::animation::authoring::TrsChannels;
+use myth_editor::animation::keyframes::operations as keys;
+use myth_editor::animation::keyframes::operations::KeyRef;
 use myth_editor::animation::pose as animation_pose;
 use myth_editor::animation::pose::PoseSession;
 use myth_editor::animation::runtime_sync as animation_runtime_sync;
-use myth_editor::viewport::camera as camera_editor;
-use myth_editor::viewport::camera::CameraAspect;
-use myth_editor::viewport::camera::CameraView;
-use myth_editor::animation::keyframes::operations as keys;
-use myth_editor::animation::keyframes::operations::KeyRef;
 use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_editor::ui;
 use myth_editor::ui::DockTab;
 use myth_editor::ui::InspectorTab;
 use myth_editor::ui::UiInput;
 use myth_editor::ui::UiState;
+use myth_editor::viewport::camera as camera_editor;
+use myth_editor::viewport::camera::CameraAspect;
+use myth_editor::viewport::camera::CameraView;
 use myth_editor::viewport::controller::Viewport;
-use myth_editor::scene::workflow;
 use myth_egui::{Renderer, RendererOptions, ScreenDescriptor};
 use myth_scene_io::{LoadedScene, SceneDocument, TransformDocument};
 
@@ -177,7 +177,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(author.document, recorded_document);
     assert_eq!(author.document.nodes, original_nodes);
-    assert_eq!(myth_editor::scene::recovery::fingerprint(&author)?, fingerprint);
+    assert_eq!(
+        myth_editor::scene::recovery::fingerprint(&author)?,
+        fingerprint
+    );
     assert_identities(&authored_runtime, &posed_runtime);
 
     let removed = authoring::remove_action(&author.document, &camera, &action, true)?;

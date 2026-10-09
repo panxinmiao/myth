@@ -269,5 +269,4 @@ mod tests {
             GpuDrivenFamilyMask::SHADOW_2D
         );
     }
-
 }

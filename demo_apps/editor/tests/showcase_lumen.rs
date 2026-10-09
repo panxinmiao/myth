@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use myth::prelude::*;
-use myth_editor::scene::session::EditorSession;
 use myth_editor::demo_support::scenes as showcase_scenes;
+use myth_editor::scene::session::EditorSession;
 use myth_editor::scene::workflow;
 use myth_scene_io::{AssetDocument, BehaviorCodec, GeometryDocument, MaterialDocument};
 use showcase::editor_support::lumen::{
@@ -67,10 +67,15 @@ async fn original_presets_keep_gpu_field_and_exact_rig_settings() {
         let logic = field(&loaded.scene);
         let emitter_id = showcase_scenes::lumen::EMITTER_MATERIAL;
         assert!(
-            myth_editor::assets::materials::library::sphere_preview_unavailable(&document, emitter_id)
-                .is_some_and(|reason| reason.contains("emitter geometry"))
+            myth_editor::assets::materials::library::sphere_preview_unavailable(
+                &document, emitter_id
+            )
+            .is_some_and(|reason| reason.contains("emitter geometry"))
         );
-        assert!(myth_editor::assets::materials::library::preview_document(&document, emitter_id).is_err());
+        assert!(
+            myth_editor::assets::materials::library::preview_document(&document, emitter_id)
+                .is_err()
+        );
         let physical = document
             .assets
             .iter()
@@ -89,7 +94,10 @@ async fn original_presets_keep_gpu_field_and_exact_rig_settings() {
             })
             .expect("architecture physical material");
         assert!(
-            myth_editor::assets::materials::library::sphere_preview_unavailable(&document, physical).is_none()
+            myth_editor::assets::materials::library::sphere_preview_unavailable(
+                &document, physical
+            )
+            .is_none()
         );
         myth_editor::assets::materials::library::preview_document(&document, physical).unwrap();
         assert_eq!(logic.parameters.count, DESKTOP_LIGHT_COUNT);

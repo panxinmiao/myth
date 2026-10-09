@@ -343,6 +343,8 @@ pub struct App {
     render_settings: RendererSettings,
     #[cfg(not(target_arch = "wasm32"))]
     window_size: Option<(u32, u32)>,
+    #[cfg(target_os = "windows")]
+    transparent_child_windows: bool,
     #[cfg(target_arch = "wasm32")]
     canvas_id: Option<String>,
 }
@@ -357,6 +359,8 @@ impl App {
             render_settings: RendererSettings::default(),
             #[cfg(not(target_arch = "wasm32"))]
             window_size: None,
+            #[cfg(target_os = "windows")]
+            transparent_child_windows: false,
             #[cfg(target_arch = "wasm32")]
             canvas_id: None,
         }
@@ -387,6 +391,16 @@ impl App {
     #[must_use]
     pub fn with_inner_size(mut self, width: u32, height: u32) -> Self {
         self.window_size = Some((width, height));
+        self
+    }
+
+    /// Allows transparent native child windows to composite over the GPU surface.
+    /// Disables Windows child clipping and enables parent window transparency;
+    /// the renderer may still paint an entirely opaque background.
+    #[cfg(target_os = "windows")]
+    #[must_use]
+    pub fn with_transparent_child_windows(mut self, enabled: bool) -> Self {
+        self.transparent_child_windows = enabled;
         self
     }
 
@@ -422,6 +436,10 @@ impl App {
             self.render_settings,
             self.window_size,
         );
+        #[cfg(target_os = "windows")]
+        {
+            runner.transparent_child_windows = self.transparent_child_windows;
+        }
         event_loop
             .run_app(&mut runner)
             .map_err(|e| Error::Platform(PlatformError::EventLoop(e.to_string())))
@@ -475,6 +493,8 @@ struct AppRunner<H: AppHandler> {
 
     #[cfg(not(target_arch = "wasm32"))]
     window_size: Option<(u32, u32)>,
+    #[cfg(target_os = "windows")]
+    transparent_child_windows: bool,
 
     #[cfg(target_arch = "wasm32")]
     canvas_id: Option<String>,
@@ -548,6 +568,8 @@ impl<H: AppHandler> AppRunner<H> {
             render_settings,
             #[cfg(not(target_arch = "wasm32"))]
             window_size,
+            #[cfg(target_os = "windows")]
+            transparent_child_windows: false,
             #[cfg(target_arch = "wasm32")]
             canvas_id,
 
@@ -753,6 +775,15 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         let window_attributes = Window::default_attributes()
             .with_title(&self.title)
             .with_inner_size(winit::dpi::LogicalSize::new(width, height));
+        #[cfg(target_os = "windows")]
+        let window_attributes = if self.transparent_child_windows {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            window_attributes
+                .with_transparent(true)
+                .with_clip_children(false)
+        } else {
+            window_attributes
+        };
 
         let window = event_loop
             .create_window(window_attributes)

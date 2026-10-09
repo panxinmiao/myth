@@ -1,9 +1,9 @@
 //! Read-only plans are reviewed before their application mutates editor state.
 use egui::Context;
 
-use crate::ui::display_name;
-use crate::scene::recovery::CleanupPlan;
 use crate::assets::reimport::ReimportPlan;
+use crate::scene::recovery::CleanupPlan;
+use crate::ui::display_name;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviewChoice {

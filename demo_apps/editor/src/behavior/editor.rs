@@ -44,7 +44,12 @@ impl LogicUiState {
     #[cfg(test)]
     pub(crate) fn test_selection_and_draft(
         &self,
-    ) -> (Option<String>, Option<BehaviorDocument>, Option<String>, bool) {
+    ) -> (
+        Option<String>,
+        Option<BehaviorDocument>,
+        Option<String>,
+        bool,
+    ) {
         (
             self.selected.clone(),
             self.draft.as_ref().map(|draft| draft.source.clone()),
@@ -165,7 +170,10 @@ pub fn draw(
 ) -> Vec<LogicCommand> {
     state.reconcile(document);
     let pending = state.has_pending_changes();
-    let catalog = Arc::new(crate::scene::workflow::inspection_behavior_catalog(document, &state.catalog));
+    let catalog = Arc::new(crate::scene::workflow::inspection_behavior_catalog(
+        document,
+        &state.catalog,
+    ));
     let mut commands = Vec::new();
     ui.label(RichText::new("SCENE LOGIC").strong());
     ui.small("Behavior configuration is authored here. Code runs during Play.");
@@ -305,7 +313,11 @@ pub fn draw(
         });
         if let Some(descriptor) = descriptor {
             ui.small(&descriptor.description);
-            if find_descriptor(&crate::scene::workflow::registries().behaviors.catalog(), source).is_none()
+            if find_descriptor(
+                &crate::scene::workflow::registries().behaviors.catalog(),
+                source,
+            )
+            .is_none()
             {
                 ui.colored_label(Color32::YELLOW, "Project host metadata is available. Use Play project with that host to execute this behavior; Viewport preview retains its data without running it.");
             }

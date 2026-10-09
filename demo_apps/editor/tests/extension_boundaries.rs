@@ -2,8 +2,8 @@
 //! global creation choices or overriding metadata supplied by a project.
 
 use myth_editor::demo_support::gpu_fields;
-use myth_editor::ui::UiState;
 use myth_editor::scene::workflow;
+use myth_editor::ui::UiState;
 use myth_scene_io::{BehaviorSource, SceneDocument};
 
 #[test]

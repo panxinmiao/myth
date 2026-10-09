@@ -10,13 +10,13 @@ use myth::assets::{AssetServer, GltfLoader};
 use myth::gizmos::{GizmoMode, GizmoSpace};
 use myth::prelude::{Engine, RendererInitConfig, Scene, SceneExt};
 use myth::resources::Input;
-use myth_editor::viewport::camera::CameraAspect;
-use myth_editor::viewport::camera::CameraView;
-use myth_editor::scene::session::EditorSession;
 use myth_editor::demo_support::scenes as showcase_scenes;
 use myth_editor::demo_support::scenes::ShowcasePreset;
-use myth_editor::viewport::controller::Viewport;
+use myth_editor::scene::session::EditorSession;
 use myth_editor::scene::workflow;
+use myth_editor::viewport::camera::CameraAspect;
+use myth_editor::viewport::camera::CameraView;
+use myth_editor::viewport::controller::Viewport;
 use myth_scene_io::{
     CameraDocument, LightDocument, LoadedScene, SceneDocument, SceneSettingsDocument,
 };

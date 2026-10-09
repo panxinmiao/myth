@@ -1,7 +1,7 @@
 #![cfg(all(not(target_arch = "wasm32"), feature = "3dgs", feature = "http"))]
 
-use std::fmt::Write as _;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

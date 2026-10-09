@@ -245,8 +245,8 @@ mod macos_path_tests {
         fn new() -> Self {
             // /tmp is a system alias on macOS even when TMPDIR already uses
             // a canonical /private/var path.
-            let path = Path::new("/tmp")
-                .join(format!("myth-browser-paths-{}", uuid::Uuid::new_v4()));
+            let path =
+                Path::new("/tmp").join(format!("myth-browser-paths-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -295,14 +295,26 @@ mod macos_path_tests {
         let file = directory.0.join("file");
         std::fs::write(&file, b"not a directory").unwrap();
         let invalid = file.join("missing.glb");
-        assert_eq!(crate::project::assets::canonicalize_existing_ancestor(invalid.clone()), invalid);
+        assert_eq!(
+            crate::project::assets::canonicalize_existing_ancestor(invalid.clone()),
+            invalid
+        );
     }
 
     #[test]
     fn remote_sources_are_not_rewritten() {
-        for uri in ["http://example.com/model.glb", "https://example.com/model.glb"] {
-            assert_eq!(resolved_source(Path::new("/tmp/missing"), uri).unwrap(), uri);
-            assert_eq!(relative_source(uri, Path::new("/tmp/missing")).unwrap(), uri);
+        for uri in [
+            "http://example.com/model.glb",
+            "https://example.com/model.glb",
+        ] {
+            assert_eq!(
+                resolved_source(Path::new("/tmp/missing"), uri).unwrap(),
+                uri
+            );
+            assert_eq!(
+                relative_source(uri, Path::new("/tmp/missing")).unwrap(),
+                uri
+            );
         }
     }
 }
@@ -583,7 +595,10 @@ pub fn move_to_folder(document: &SceneDocument, key: &str, folder: &str) -> Resu
 pub async fn place_model(
     session: crate::scene::session::EditorSession,
     key: &str,
-) -> Result<(crate::scene::session::EditorSession, myth_scene_io::LoadedScene)> {
+) -> Result<(
+    crate::scene::session::EditorSession,
+    myth_scene_io::LoadedScene,
+)> {
     let entry = entries(&session.document)?
         .into_iter()
         .find(|entry| entry.key == key && entry.category == Category::Models)
@@ -681,7 +696,9 @@ fn project_category(kind: ProjectAssetKind) -> Category {
 /// command that the frontend cannot perform. Native subresources are brought in
 /// through their containing scene, preserving resource identities and settings.
 #[must_use]
-pub fn project_file_command(asset: &crate::project::assets::ProjectAsset) -> Option<ProjectCommand> {
+pub fn project_file_command(
+    asset: &crate::project::assets::ProjectAsset,
+) -> Option<ProjectCommand> {
     match asset.kind {
         ProjectAssetKind::Scene => Some(ProjectCommand::OpenScene(asset.path.clone())),
         ProjectAssetKind::Model
@@ -741,21 +758,33 @@ pub fn draw(
     draw_inner(ui, state, document, project, editable, false)
 }
 
-pub fn draw_scene_resources(ui: &mut Ui, state: &mut BrowserState, document: &SceneDocument,
-    project: &ProjectUiState, editable: bool) -> Vec<Command> {
+pub fn draw_scene_resources(
+    ui: &mut Ui,
+    state: &mut BrowserState,
+    document: &SceneDocument,
+    project: &ProjectUiState,
+    editable: bool,
+) -> Vec<Command> {
     state.project_files = false;
     draw_inner(ui, state, document, project, editable, true)
 }
 
-fn draw_inner(ui: &mut Ui, state: &mut BrowserState, document: &SceneDocument,
-    project: &ProjectUiState, editable: bool, scene_only: bool) -> Vec<Command> {
+fn draw_inner(
+    ui: &mut Ui,
+    state: &mut BrowserState,
+    document: &SceneDocument,
+    project: &ProjectUiState,
+    editable: bool,
+    scene_only: bool,
+) -> Vec<Command> {
     let mut commands = Vec::new();
     ui.horizontal_wrapped(|ui| {
-        if !scene_only && (ui
-            .selectable_value(&mut state.project_files, false, "Scene library")
-            .changed()
-            | ui.selectable_value(&mut state.project_files, true, "Project files")
-                .changed())
+        if !scene_only
+            && (ui
+                .selectable_value(&mut state.project_files, false, "Scene library")
+                .changed()
+                | ui.selectable_value(&mut state.project_files, true, "Project files")
+                    .changed())
         {
             state.group = None;
             state.selected = None;

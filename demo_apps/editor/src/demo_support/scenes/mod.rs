@@ -440,7 +440,12 @@ pub(super) async fn load_source(
 ) -> Result<LoadedScene> {
     let mut loaded = crate::scene::workflow::instantiate_document(&document, root).await?;
     crate::scene::workflow::resolve_inspector_assets(&mut document, &mut loaded)?;
-    crate::assets::reimport::record_import(&mut document, "showcase/model", &root.join(model), root)?;
+    crate::assets::reimport::record_import(
+        &mut document,
+        "showcase/model",
+        &root.join(model),
+        root,
+    )?;
     loaded.bindings.editor_metadata = document.editor_metadata;
     Ok(loaded)
 }

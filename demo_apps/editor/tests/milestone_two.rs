@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 use myth::resources::texture::TextureSource;
 use myth::resources::{ColorSpace, Input, PhysicalFeatures};
-use myth_editor::scene::session::EditorSession;
 use myth_editor::animation::editor as animation_editor;
-use myth_editor::behavior::editor as logic_editor;
 use myth_editor::assets::materials::editor as material_editor;
+use myth_editor::behavior::editor as logic_editor;
+use myth_editor::scene::session::EditorSession;
 use myth_editor::scene::workflow;
 use myth_scene_io::{
     AnimationLoopMode, AssetDocument, BehaviorDocument, DayNightCycleParams, DayNightCycleState,

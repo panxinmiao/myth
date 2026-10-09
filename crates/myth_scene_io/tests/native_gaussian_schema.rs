@@ -1,7 +1,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use myth_scene_io::{
-    BehaviorDocument, BehaviorOwner, BehaviorPhase, NodeDocument, SCENE_VERSION, SceneDocument, SceneFileDocument,
+    BehaviorDocument, BehaviorOwner, BehaviorPhase, NodeDocument, SCENE_VERSION, SceneDocument,
+    SceneFileDocument,
 };
 
 fn scene() -> SceneDocument {

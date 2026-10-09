@@ -395,7 +395,10 @@ mod tests {
                     fixture_level(index, 6.0, true).to_bits()
                 );
             } else {
-                assert_eq!(fixture_level(index, 6.0, false).to_bits(), 0.0_f32.to_bits());
+                assert_eq!(
+                    fixture_level(index, 6.0, false).to_bits(),
+                    0.0_f32.to_bits()
+                );
             }
         }
     }

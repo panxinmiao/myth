@@ -22,7 +22,10 @@ impl MotionPlayback {
         self.tick = None;
     }
 
-    #[expect(clippy::float_cmp, reason = "Resample only when the stored audition cursor actually changes.")]
+    #[expect(
+        clippy::float_cmp,
+        reason = "Resample only when the stored audition cursor actually changes."
+    )]
     pub(super) fn advance(&mut self, loaded: &mut LoadedScene, state: &mut PreviewState) {
         let now = Instant::now();
         let dt = self.tick.replace(now).map_or(0.0, |last| {

@@ -98,7 +98,10 @@ impl Drop for StagedProject {
         }
         drop(self.identity.take());
         if let Err(error) = std::fs::remove_dir_all(&self.root) {
-            log::warn!("Could not remove temporary project directory {}: {error}", self.root.display());
+            log::warn!(
+                "Could not remove temporary project directory {}: {error}",
+                self.root.display()
+            );
         }
     }
 }

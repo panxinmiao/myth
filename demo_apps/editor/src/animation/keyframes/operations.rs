@@ -93,7 +93,8 @@ fn scope<'a>(
         .and_then(|player| player.actions.get(action))
         .ok_or_else(|| invalid("player or action no longer exists"))?;
     let clip = &document.animation.clips[&action.clip];
-    if exclusive && crate::animation::authoring::clip_references(document, &action.clip).len() != 1 {
+    if exclusive && crate::animation::authoring::clip_references(document, &action.clip).len() != 1
+    {
         return Err(SceneIoError::Unsupported(
             "Make unique for this action before editing keys in a shared clip".into(),
         ));

@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 use myth::resources::{ColorSpace, PixelFormat, texture::TextureSource};
 use myth::scene::{BackgroundMode, ProceduralSkyParams, Scene};
-use myth_editor::ui::render_settings::EnvironmentImportTarget;
 use myth_editor::scene::session::AddKind;
 use myth_editor::scene::session::EditorSession;
 use myth_editor::scene::workflow;
+use myth_editor::ui::render_settings::EnvironmentImportTarget;
 use myth_scene_io::{
     AssetDocument, BackgroundDocument, BackgroundMappingDocument, LightDocument, LightKindDocument,
     LoadedScene, SceneDocument, SceneSettingsDocument, ShadowFilterDocument, TextureDocument,

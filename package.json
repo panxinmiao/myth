@@ -8,7 +8,7 @@
     "docs:build": "vitepress build docs",
     "docs:check": "node scripts/check-doc-site.mjs dist",
     "docs:check:source": "node scripts/check-doc-site.mjs --source-only",
-    "docs:preview": "npm run docs:build && vitepress preview docs",
+    "docs:preview": "vitepress preview docs",
     "docs:serve": "vitepress preview docs",
     "site:build": "vitepress build docs && cargo xtask build-gallery --release",
     "site:preview": "npm run site:build && vitepress preview docs"

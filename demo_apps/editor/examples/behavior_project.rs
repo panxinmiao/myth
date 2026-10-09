@@ -41,7 +41,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         node_refs: std::collections::BTreeMap::default(),
         asset_refs: std::collections::BTreeMap::default(),
     });
-    session.document.save_to_file(root.join("scenes/main.mythscene"))?;
+    session
+        .document
+        .save_to_file(root.join("scenes/main.mythscene"))?;
     project.save()?;
     println!("Open project: {}", root.display());
     println!(

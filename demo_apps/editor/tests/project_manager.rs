@@ -301,6 +301,14 @@ fn asset_favorites_are_persistent_and_scoped_to_the_selected_project() {
     settings.asset_favorites.insert("asset-a".into());
     settings.asset_favorites.insert("asset-b".into());
     config::save_project(first.root(), &settings).unwrap();
-    assert_eq!(config::load_project(first.root()).config.asset_favorites, settings.asset_favorites);
-    assert!(config::load_project(second.root()).config.asset_favorites.is_empty());
+    assert_eq!(
+        config::load_project(first.root()).config.asset_favorites,
+        settings.asset_favorites
+    );
+    assert!(
+        config::load_project(second.root())
+            .config
+            .asset_favorites
+            .is_empty()
+    );
 }

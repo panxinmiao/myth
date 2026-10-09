@@ -8,9 +8,9 @@ use myth::resources::PhysicalFeatures;
 use myth_editor::assets::materials::editor as material_editor;
 use myth_editor::assets::materials::editor::MaterialCommand;
 use myth_editor::assets::materials::editor::MaterialUiState;
-use myth_editor::scene::session::EditorSession;
 use myth_editor::assets::materials::sss_profiles;
 use myth_editor::assets::materials::sss_profiles::ProfileBrowserState;
+use myth_editor::scene::session::EditorSession;
 use myth_editor::scene::workflow::instantiate_document;
 use myth_scene_io::{AssetDocument, MaterialDocument, SceneDocument, SssProfileDocument};
 

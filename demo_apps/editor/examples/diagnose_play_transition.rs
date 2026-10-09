@@ -23,12 +23,12 @@ use myth::resources::Input;
 use myth_editor::animation::preview::PreviewCommand;
 use myth_editor::animation::preview::PreviewController;
 use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_editor::ui;
 use myth_editor::ui::DockTab;
 use myth_editor::ui::UiInput;
 use myth_editor::ui::UiState;
 use myth_editor::viewport::controller::Viewport;
-use myth_editor::scene::workflow;
 use myth_egui::{Renderer, RendererOptions, ScreenDescriptor};
 use myth_scene_io::LoadedScene;
 

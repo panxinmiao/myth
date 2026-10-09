@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use egui::{Color32, Ui};
 
-use crate::ui::display_name::compact_name;
-use crate::ui::display_name::short_name;
+use crate::assets::reimport::ImportSummary;
 use crate::project::assets::DependencyStatus;
 use crate::project::assets::ProjectAssetKind;
 use crate::project::assets::ProjectIndex;
 use crate::project::assets::SceneDependency;
 use crate::scene::recovery::RecoverySnapshot;
-use crate::assets::reimport::ImportSummary;
+use crate::ui::display_name::compact_name;
+use crate::ui::display_name::short_name;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProjectView {
@@ -101,7 +101,12 @@ pub fn draw_tools(ui: &mut Ui, state: &mut ProjectUiState, editable: bool) -> Ve
     draw_inner(ui, state, editable, true)
 }
 
-fn draw_inner(ui: &mut Ui, state: &mut ProjectUiState, editable: bool, tools_only: bool) -> Vec<ProjectCommand> {
+fn draw_inner(
+    ui: &mut Ui,
+    state: &mut ProjectUiState,
+    editable: bool,
+    tools_only: bool,
+) -> Vec<ProjectCommand> {
     let mut commands = Vec::new();
     ui.horizontal_wrapped(|ui| {
         ui.strong("PROJECT");

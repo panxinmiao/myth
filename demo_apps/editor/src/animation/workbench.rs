@@ -1,7 +1,7 @@
 //! Pose authoring UI. Commands target an isolated pose session or one document
 //! transaction; text fields never become implicit scene edits.
+use crate::animation::authoring;
 pub use crate::animation::authoring::TrsChannels;
-use crate::animation::authoring as authoring;
 use crate::animation::pose::PoseSession;
 use crate::ui::display_name;
 use egui::Ui;

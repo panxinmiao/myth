@@ -358,9 +358,10 @@ async fn routed_secondary_camera_controls_do_not_change_the_authored_main_camera
             myth_scene_io::create_orbit_camera_behavior(&document, camera, None).unwrap();
         document.behaviors.push(behavior);
     }
-    h.scene = myth_editor::scene::workflow::instantiate_preview(&document, std::path::Path::new("."))
-        .await
-        .unwrap();
+    h.scene =
+        myth_editor::scene::workflow::instantiate_preview(&document, std::path::Path::new("."))
+            .await
+            .unwrap();
     h.raw.inject_mouse_position(300.0, 220.0);
     h.raw
         .inject_mouse_button(MouseButton::Left, ButtonState::Pressed);

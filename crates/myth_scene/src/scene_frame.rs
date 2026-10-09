@@ -269,7 +269,9 @@ mod tests {
             scene.add_node(Node::new());
         }
         drop(scene.publish_frame());
-        let journal_bytes = scene.render_mutation_journal_stats().estimated_retained_bytes;
+        let journal_bytes = scene
+            .render_mutation_journal_stats()
+            .estimated_retained_bytes;
         let cursor = scene.render_mutations().cursor;
         let retained_transform_bytes = scene.last_transform_update_stats().retained_bytes;
         for _ in 0..120 {

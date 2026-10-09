@@ -114,7 +114,9 @@ fn directory_project_is_prepared_then_saved_and_reopened_by_root() {
         resolve_project_manifest(project.manifest_path()).unwrap()
     );
     assert_eq!(
-        reopened.resolve_scene(project.document().scenes[0].id).unwrap(),
+        reopened
+            .resolve_scene(project.document().scenes[0].id)
+            .unwrap(),
         scene_path
     );
 }
@@ -124,11 +126,9 @@ fn directory_creation_preserves_existing_assets_and_unrelated_files() {
     let directory = Directory::new();
     let source = directory.scene(&format!("{ASSETS_DIRECTORY}/original.glb"), b"asset bytes");
     let unrelated = directory.scene("notes.txt", b"project notes");
-    let mut project = ProjectSession::create_in_directory(
-        &directory.0,
-        ProjectDocument::new("Existing content"),
-    )
-    .unwrap();
+    let mut project =
+        ProjectSession::create_in_directory(&directory.0, ProjectDocument::new("Existing content"))
+            .unwrap();
     assert!(!project.manifest_path().exists());
     project.save().unwrap();
     ProjectSession::open(&directory.0).unwrap();
@@ -145,7 +145,10 @@ fn opening_a_directory_discovers_one_legacy_manifest_without_migration() {
     let reopened = ProjectSession::open(&directory.0).unwrap();
     assert_eq!(reopened.document(), project.document());
     assert_eq!(reopened.manifest_path(), project.path());
-    assert_eq!(resolve_project_manifest(&directory.0).unwrap(), project.path());
+    assert_eq!(
+        resolve_project_manifest(&directory.0).unwrap(),
+        project.path()
+    );
     assert!(!directory.0.join(PROJECT_MANIFEST_FILE).exists());
     assert_eq!(fs::read(project.path()).unwrap(), original);
 }
@@ -171,11 +174,9 @@ fn directory_discovery_accepts_an_uppercase_legacy_manifest_suffix() {
 fn mixed_case_legacy_suffixes_still_require_an_explicit_file_choice() {
     let directory = Directory::new();
     for filename in ["first.myth-project.json", "second.MYTH-PROJECT.JSON"] {
-        let mut project = ProjectSession::create(
-            directory.0.join(filename),
-            ProjectDocument::new(filename),
-        )
-        .unwrap();
+        let mut project =
+            ProjectSession::create(directory.0.join(filename), ProjectDocument::new(filename))
+                .unwrap();
         project.save().unwrap();
     }
     let error = ProjectSession::open(&directory.0).unwrap_err().to_string();
@@ -208,11 +209,9 @@ fn an_explicit_legacy_manifest_does_not_require_a_standard_filename() {
 #[test]
 fn a_standard_manifest_takes_precedence_over_legacy_candidates() {
     let directory = Directory::new();
-    let mut project = ProjectSession::create_in_directory(
-        &directory.0,
-        ProjectDocument::new("Standard"),
-    )
-    .unwrap();
+    let mut project =
+        ProjectSession::create_in_directory(&directory.0, ProjectDocument::new("Standard"))
+            .unwrap();
     project.save().unwrap();
     // Discovery does not parse or select unrelated legacy candidates when the
     // conventional manifest exists, even if those candidates are malformed.
@@ -272,19 +271,15 @@ fn directory_discovery_never_searches_nested_projects_or_unrelated_json() {
 fn directory_creation_never_overwrites_standard_or_legacy_projects() {
     for filename in [PROJECT_MANIFEST_FILE, "legacy.myth-project.json"] {
         let directory = Directory::new();
-        let mut project = ProjectSession::create(
-            directory.0.join(filename),
-            ProjectDocument::new("Original"),
-        )
-        .unwrap();
+        let mut project =
+            ProjectSession::create(directory.0.join(filename), ProjectDocument::new("Original"))
+                .unwrap();
         project.save().unwrap();
         let original = fs::read(project.path()).unwrap();
-        let error = ProjectSession::create_in_directory(
-            &directory.0,
-            ProjectDocument::new("Replacement"),
-        )
-        .unwrap_err()
-        .to_string();
+        let error =
+            ProjectSession::create_in_directory(&directory.0, ProjectDocument::new("Replacement"))
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("project manifest already exists"));
         assert_eq!(fs::read(project.path()).unwrap(), original);
     }
@@ -772,11 +767,8 @@ fn linked_scene_ancestors_and_project_roots_are_rejected() {
 fn directory_project_apis_reject_linked_roots_and_pending_linked_parents() {
     let directory = Directory::new();
     let outside = Directory::new();
-    let mut outside_project = ProjectSession::create_in_directory(
-        &outside.0,
-        ProjectDocument::new("Outside"),
-    )
-    .unwrap();
+    let mut outside_project =
+        ProjectSession::create_in_directory(&outside.0, ProjectDocument::new("Outside")).unwrap();
     outside_project.save().unwrap();
     let original = fs::read(outside_project.manifest_path()).unwrap();
     let linked = directory.0.join("linked");
@@ -784,8 +776,7 @@ fn directory_project_apis_reject_linked_roots_and_pending_linked_parents() {
     assert!(resolve_project_manifest(&linked).is_err());
     assert!(ProjectSession::open(&linked).is_err());
     assert!(
-        ProjectSession::create_in_directory(&linked, ProjectDocument::new("Replacement"))
-            .is_err()
+        ProjectSession::create_in_directory(&linked, ProjectDocument::new("Replacement")).is_err()
     );
     assert!(
         ProjectSession::create_in_directory(

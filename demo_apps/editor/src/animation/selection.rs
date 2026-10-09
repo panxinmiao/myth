@@ -5,8 +5,8 @@
 use myth_scene_io::SceneDocument;
 
 use crate::animation::editor::AnimationUiState;
-use crate::animation::workbench::WorkbenchState;
 use crate::animation::keyframes::editor::KeyframeUiState;
+use crate::animation::workbench::WorkbenchState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnimationSelection {
@@ -144,8 +144,14 @@ mod tests {
                 },
                 |ui| match panel {
                     0 => assert!(
-                        crate::animation::keyframes::editor::draw(ui, &mut inspector, &document, None, true)
-                            .is_empty()
+                        crate::animation::keyframes::editor::draw(
+                            ui,
+                            &mut inspector,
+                            &document,
+                            None,
+                            true
+                        )
+                        .is_empty()
                     ),
                     1 => assert!(
                         crate::animation::editor::draw(

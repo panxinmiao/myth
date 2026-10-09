@@ -631,7 +631,10 @@ mod tests {
         glam::Mat4::from_cols_array(params.try_into().expect("one 4x4 matrix"))
     }
 
-    #[expect(clippy::float_cmp, reason = "Authored flags and copied uniform values must remain exactly equal; reconstructed geometry retains its tolerance.")]
+    #[expect(
+        clippy::float_cmp,
+        reason = "Authored flags and copied uniform values must remain exactly equal; reconstructed geometry retains its tolerance."
+    )]
     #[test]
     fn taa_camera_history_params_preserve_layout_and_previous_projection() {
         use glam::{Mat4, Quat, Vec2, Vec3};
@@ -722,7 +725,10 @@ mod tests {
         );
     }
 
-    #[expect(clippy::float_cmp, reason = "The orthographic direction and disabled reprojection flag must stay exactly zero.")]
+    #[expect(
+        clippy::float_cmp,
+        reason = "The orthographic direction and disabled reprojection flag must stay exactly zero."
+    )]
     #[test]
     fn taa_orthographic_world_sky_has_no_perspective_history_coordinate() {
         let mut camera = Camera::new_orthographic(4.0, 1.5, 0.1, 100.0).extract_render_camera();

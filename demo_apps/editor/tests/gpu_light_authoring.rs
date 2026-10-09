@@ -68,7 +68,10 @@ async fn blank_scene_field_is_an_undoable_component_and_saves_without_showcase_r
             created.behaviors[0].owner,
             BehaviorOwner::Node(node.clone())
         );
-        assert_eq!(created.behaviors[0].type_id, myth_editor_gpu_lights::TYPE_ID);
+        assert_eq!(
+            created.behaviors[0].type_id,
+            myth_editor_gpu_lights::TYPE_ID
+        );
         assert!(
             created
                 .nodes

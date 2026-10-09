@@ -6795,11 +6795,16 @@ mod tests {
                 excluded_pixels.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]),
                 "excluding every center must remove rendered Gaussian pixels"
             );
-            scene.edit_gaussian_instance(node, |instance| instance.clip = None).unwrap();
+            scene
+                .edit_gaussian_instance(node, |instance| instance.clip = None)
+                .unwrap();
             render_frame(&mut renderer, &mut scene, make_camera(), &assets, 2);
             let restored_pixels = renderer.readback_pixels().unwrap();
             assert!(
-                restored_pixels.iter().zip(&baseline_pixels).all(|(a, b)| a.abs_diff(*b) <= 1),
+                restored_pixels
+                    .iter()
+                    .zip(&baseline_pixels)
+                    .all(|(a, b)| a.abs_diff(*b) <= 1),
                 "removing clip must restore the unclipped image"
             );
 
@@ -6821,7 +6826,10 @@ mod tests {
             let mut left_energy = 0_u64;
             let mut right_energy = 0_u64;
             for (index, pixel) in partial_pixels.chunks_exact(4).enumerate() {
-                let energy = pixel[..3].iter().map(|&channel| u64::from(channel)).sum::<u64>();
+                let energy = pixel[..3]
+                    .iter()
+                    .map(|&channel| u64::from(channel))
+                    .sum::<u64>();
                 if index % 128 < 64 {
                     left_energy += energy;
                 } else {
@@ -6833,10 +6841,14 @@ mod tests {
                 .flat_map(|pixel| &pixel[..3])
                 .map(|&channel| u64::from(channel))
                 .sum::<u64>();
-            assert!(right_energy > 0 && right_energy > left_energy,
-                "canonical positive-X clip must retain the right splat after source reflection");
-            assert!(left_energy + right_energy < baseline_energy,
-                "partial clipping must remove visible contribution, not merely repack its bounds");
+            assert!(
+                right_energy > 0 && right_energy > left_energy,
+                "canonical positive-X clip must retain the right splat after source reflection"
+            );
+            assert!(
+                left_energy + right_energy < baseline_energy,
+                "partial clipping must remove visible contribution, not merely repack its bounds"
+            );
             baseline_pixels
         };
 
@@ -6966,8 +6978,7 @@ mod tests {
         scene
             .edit_gaussian_instance(node, |instance| {
                 instance.clip = Some(
-                    myth_scene::GaussianClip::new(Vec3::splat(10.0), Vec3::splat(11.0))
-                        .unwrap(),
+                    myth_scene::GaussianClip::new(Vec3::splat(10.0), Vec3::splat(11.0)).unwrap(),
                 );
             })
             .unwrap();
@@ -6975,7 +6986,9 @@ mod tests {
             renderer.try_resolve_visual_pick(clip_request, &scene, &assets),
             Err(VisualPickError::Stale)
         );
-        scene.edit_gaussian_instance(node, |instance| instance.clip = None).unwrap();
+        scene
+            .edit_gaussian_instance(node, |instance| instance.clip = None)
+            .unwrap();
 
         let invalidated_request = renderer
             .request_visual_pick(glam::UVec2::new(64, 64), VisualPickOptions::default())
@@ -9181,9 +9194,9 @@ mod tests {
         for candidates in [32, 48] {
             let mut auto =
                 init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Auto);
-            let supported = auto
-                .gpu_driven_capabilities()
-                .is_some_and(crate::core::context::GpuDrivenCapabilities::supports_indirect_primitives);
+            let supported = auto.gpu_driven_capabilities().is_some_and(
+                crate::core::context::GpuDrivenCapabilities::supports_indirect_primitives,
+            );
             if !supported {
                 eprintln!(
                     "E11_AUTO_DEPTH_SKIPPED reason=indirect_primitives_unavailable original_off_journey_completed=true"

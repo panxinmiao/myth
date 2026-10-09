@@ -5,7 +5,10 @@ use super::super::{AssetPreviewWorkspace, IMAGE_SIDE, PreviewScene};
 use super::load_character;
 use crate::assets::workspace::{AssetSelection, PreviewState, WorkspaceState};
 
-#[expect(clippy::float_cmp, reason = "Paused and hidden audition cursors must remain exact; restart must reset exactly to zero.")]
+#[expect(
+    clippy::float_cmp,
+    reason = "Paused and hidden audition cursors must remain exact; restart must reset exactly to zero."
+)]
 #[test]
 #[ignore = "requires a native GPU and the separately installed licensed character pack"]
 fn character_motion_preview_gpu() {

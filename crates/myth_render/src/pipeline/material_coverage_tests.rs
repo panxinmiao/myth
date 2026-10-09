@@ -2,11 +2,11 @@
 //! geometry: coverage must not accidentally require an unused UV0 attribute.
 
 use crate::pipeline::shader_gen::{ShaderCompilationOptions, ShaderGenerator};
-use std::fmt::Write as _;
 use myth_resources::uniforms::{
     DynamicModelUniforms, EnvironmentUniforms, PhongUniforms, PhysicalUniforms,
     RenderStateUniforms, UnlitUniforms, WgslStruct, scene_lighting_structs_wgsl,
 };
+use std::fmt::Write as _;
 
 fn coverage_options(
     material: &str,

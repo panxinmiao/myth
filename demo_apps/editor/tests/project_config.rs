@@ -132,7 +132,10 @@ fn agent_preferences_load_legacy_defaults_and_roundtrip_without_touching_scene_f
 
     let legacy = load_project(&directory.0);
     assert!(legacy.warning.is_none());
-    assert_eq!(legacy.config.agent, myth_editor::agent::AgentConfig::default());
+    assert_eq!(
+        legacy.config.agent,
+        myth_editor::agent::AgentConfig::default()
+    );
     assert_eq!(fs::read(&preferences_path).unwrap(), legacy_bytes);
 
     let expected_agent = myth_editor::agent::AgentConfig {
@@ -191,7 +194,10 @@ fn remembering_a_manifest_keeps_its_legacy_root_and_can_return_to_folder_mode() 
         fs::canonicalize(loaded.config.last_open_project.as_ref().unwrap()).unwrap(),
         fs::canonicalize(&project_root).unwrap()
     );
-    assert_eq!(loaded.config.project_to_reopen(), loaded.config.last_manifest.as_deref());
+    assert_eq!(
+        loaded.config.project_to_reopen(),
+        loaded.config.last_manifest.as_deref()
+    );
     assert_eq!(
         fs::canonicalize(loaded.config.last_project.unwrap()).unwrap(),
         fs::canonicalize(&project_root).unwrap()
@@ -224,21 +230,35 @@ fn standard_projects_remember_directories_and_old_manifest_preferences_still_reo
     let manifest = project_root.join(myth_project::PROJECT_MANIFEST_FILE);
     let project_bytes = b"project data must not be rewritten by preferences";
     fs::write(&manifest, project_bytes).unwrap();
-    let config_path = directory.file("workspace/.myth-editor/workspace.json", &serde_json::to_vec(&serde_json::json!({
-        "schema_version": 1,
-        "last_project": "standard project",
-        "last_manifest": format!("standard project/{}", myth_project::PROJECT_MANIFEST_FILE),
-    })).unwrap());
+    let config_path = directory.file(
+        "workspace/.myth-editor/workspace.json",
+        &serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "last_project": "standard project",
+            "last_manifest": format!("standard project/{}", myth_project::PROJECT_MANIFEST_FILE),
+        }))
+        .unwrap(),
+    );
     let legacy_bytes = fs::read(&config_path).unwrap();
     let legacy = load_workspace(&startup);
     assert!(legacy.warning.is_none());
-    assert_eq!(fs::canonicalize(legacy.config.project_to_reopen().unwrap()).unwrap(), fs::canonicalize(&manifest).unwrap());
-    assert_eq!(fs::read(&config_path).unwrap(), legacy_bytes, "loading old preferences must not rewrite them");
+    assert_eq!(
+        fs::canonicalize(legacy.config.project_to_reopen().unwrap()).unwrap(),
+        fs::canonicalize(&manifest).unwrap()
+    );
+    assert_eq!(
+        fs::read(&config_path).unwrap(),
+        legacy_bytes,
+        "loading old preferences must not rewrite them"
+    );
 
     remember_project_selection(&startup, Some(&manifest), &project_root).unwrap();
     let saved = load_workspace(&startup);
     assert!(saved.warning.is_none());
-    assert_eq!(fs::canonicalize(saved.config.project_to_reopen().unwrap()).unwrap(), fs::canonicalize(&project_root).unwrap());
+    assert_eq!(
+        fs::canonicalize(saved.config.project_to_reopen().unwrap()).unwrap(),
+        fs::canonicalize(&project_root).unwrap()
+    );
     assert!(saved.config.last_manifest.is_none());
     let json: serde_json::Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert!(json.get("last_open_project").is_some());
@@ -248,7 +268,10 @@ fn standard_projects_remember_directories_and_old_manifest_preferences_still_reo
     remember_project_selection(&startup, None, &project_root).unwrap();
     let closed = load_workspace(&startup);
     assert!(closed.config.project_to_reopen().is_none());
-    assert!(closed.config.last_project.is_some(), "closing a project keeps the asset-browser folder");
+    assert!(
+        closed.config.last_project.is_some(),
+        "closing a project keeps the asset-browser folder"
+    );
 }
 
 #[test]

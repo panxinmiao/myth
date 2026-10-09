@@ -190,10 +190,19 @@ fn execute_with_camera(
     if sampled_history {
         let history = color(3, 2, (1..=6).map(|i| [i as f32, 0.0, 0.0, 1.0]).collect());
         let metadata = color(3, 2, vec![[0.5, 0.5, 11.0_f32.log2(), 0.2]; 6]);
-        views.push((1, history.create_view(&wgpu::TextureViewDescriptor::default())));
-        views.push((4, metadata.create_view(&wgpu::TextureViewDescriptor::default())));
+        views.push((
+            1,
+            history.create_view(&wgpu::TextureViewDescriptor::default()),
+        ));
+        views.push((
+            4,
+            metadata.create_view(&wgpu::TextureViewDescriptor::default()),
+        ));
         let virtual_data = color(3, 2, vec![[3.0, 0.5, 0.5, 1.0]; 6]);
-        views.push((11, virtual_data.create_view(&wgpu::TextureViewDescriptor::default())));
+        views.push((
+            11,
+            virtual_data.create_view(&wgpu::TextureViewDescriptor::default()),
+        ));
     }
     if sampled_receiver_normal {
         let normal =
@@ -215,7 +224,10 @@ fn execute_with_camera(
     }
     if sampled_upsample {
         let reflection = color(3, 2, vec![[5.0, 1.0, 0.0, 1.0]; 6]);
-        views.push((1, reflection.create_view(&wgpu::TextureViewDescriptor::default())));
+        views.push((
+            1,
+            reflection.create_view(&wgpu::TextureViewDescriptor::default()),
+        ));
     }
     if sampled_shading_normal {
         let mut specular = vec![[0.5, 0.5, 0.0, 0.5]; 15];
@@ -233,17 +245,32 @@ fn execute_with_camera(
             "merge" => (11, 3),
             _ => unreachable!(),
         };
-        views.push((bindings.0, specular.create_view(&wgpu::TextureViewDescriptor::default())));
-        views.push((bindings.1, indirect.create_view(&wgpu::TextureViewDescriptor::default())));
+        views.push((
+            bindings.0,
+            specular.create_view(&wgpu::TextureViewDescriptor::default()),
+        ));
+        views.push((
+            bindings.1,
+            indirect.create_view(&wgpu::TextureViewDescriptor::default()),
+        ));
     }
     if sampled_upsample || sampled_reactivity {
         let cache = color(3, 2, vec![[0.0, 0.5, 0.5, 1.0]; 6]);
-        views.push((12, cache.create_view(&wgpu::TextureViewDescriptor::default())));
+        views.push((
+            12,
+            cache.create_view(&wgpu::TextureViewDescriptor::default()),
+        ));
         let normals = color(5, 3, vec![[0.5, 0.5, 1.0, 1.0]; 15]);
         let depth = texture(5, 3, wgpu::TextureFormat::Depth32Float);
         depth_view = Some(depth.create_view(&wgpu::TextureViewDescriptor::default()));
-        views.push((4, depth.create_view(&wgpu::TextureViewDescriptor::default())));
-        views.push((5, normals.create_view(&wgpu::TextureViewDescriptor::default())));
+        views.push((
+            4,
+            depth.create_view(&wgpu::TextureViewDescriptor::default()),
+        ));
+        views.push((
+            5,
+            normals.create_view(&wgpu::TextureViewDescriptor::default()),
+        ));
     }
     if sampled_reactivity {
         let mut parallax = vec![[0.0; 4]; 6];
@@ -252,8 +279,14 @@ fn execute_with_camera(
         parallax[5] = [0.0, 0.0, 3.0, 3.0];
         let parallax = color(3, 2, parallax);
         let motion = color(5, 3, vec![[0.0, 0.0, 0.5, 1.0]; 15]);
-        views.push((9, parallax.create_view(&wgpu::TextureViewDescriptor::default())));
-        views.push((10, motion.create_view(&wgpu::TextureViewDescriptor::default())));
+        views.push((
+            9,
+            parallax.create_view(&wgpu::TextureViewDescriptor::default()),
+        ));
+        views.push((
+            10,
+            motion.create_view(&wgpu::TextureViewDescriptor::default()),
+        ));
     }
     let linear = device.create_sampler(&wgpu::SamplerDescriptor {
         mag_filter: wgpu::FilterMode::Linear,

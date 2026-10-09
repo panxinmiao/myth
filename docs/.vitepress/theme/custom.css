@@ -214,3 +214,15 @@
     transform: none;
   }
 }
+/* Only temporary showcase builds add this badge through page frontmatter. */
+.myth-showcase-version {
+  margin-left: 10px;
+  border: 1px solid var(--vp-c-brand-2);
+  border-radius: 999px;
+  padding: 2px 8px;
+  color: var(--vp-c-brand-1);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+}

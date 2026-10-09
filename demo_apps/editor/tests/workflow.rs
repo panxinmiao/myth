@@ -13,10 +13,10 @@ use myth::scene_io::{
     AssetDocument, GeometryDocument, MaterialDocument, SceneDocument, TextureColorSpace,
     TextureDocument,
 };
-use myth_editor::scene::session::EditorSession;
-use myth_editor::scene::workflow::instantiate_document;
 use myth_editor::scene::runtime_sync;
+use myth_editor::scene::session::EditorSession;
 use myth_editor::scene::workflow;
+use myth_editor::scene::workflow::instantiate_document;
 
 struct Directory(PathBuf);
 

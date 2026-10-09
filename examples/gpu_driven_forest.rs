@@ -1,14 +1,13 @@
-//! [gallery]
-//! name = "GPU-Driven Forest"
-//! category = "Performance"
-//! description = "A dense shared-asset forest that makes CPU-direct, adaptive, and GPU-driven scene submission easy to compare."
-//! instructions = "Use the panel to switch CPU Off / Auto / GPU Required\nCompare full CSM, no-shadow HighFidelity, and no-shadow BasicForward workloads\nDrag to orbit and scroll to zoom"
-//! order = 470
-//! web = false
-//! note = "Native performance showcase; the scene intentionally creates tens of thousands of rigid opaque render items."
-//!
-//! Run with `cargo run --release --example gpu_driven_forest`.
-//!
+// ! name = "GPU-Driven Forest"
+// ! category = "Performance"
+// ! description = "A dense shared-asset forest that makes CPU-direct, adaptive, and GPU-driven scene submission easy to compare."
+// ! instructions = "Use the panel to switch CPU Off / Auto / GPU Required\nCompare full CSM, no-shadow HighFidelity, and no-shadow BasicForward workloads\nDrag to orbit and scroll to zoom"
+// ! order = 470
+// ! web = false
+// ! note = "Native performance showcase; the scene intentionally creates tens of thousands of rigid opaque render items."
+// !
+// ! Run with `cargo run --release --example gpu_driven_forest`.
+// !
 
 use std::any::Any;
 

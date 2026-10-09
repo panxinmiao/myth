@@ -5,12 +5,12 @@
 use std::path::PathBuf;
 
 use egui::{Event, PointerButton, Pos2, Rect, Vec2};
-use myth_editor::viewport::settings as editor_camera;
-use myth_editor::viewport::settings::EditorCameraSettings;
 use myth_editor::project::config as project_config;
 use myth_editor::project::config::ProjectConfig;
 use myth_editor::project::renderer_preferences;
 use myth_editor::project::renderer_preferences::RendererPreferences;
+use myth_editor::viewport::settings as editor_camera;
+use myth_editor::viewport::settings::EditorCameraSettings;
 use myth_scene_io::{
     AntiAliasingDocument, CameraDocument, FxaaQualityDocument, NodeDocument, SceneDocument,
 };

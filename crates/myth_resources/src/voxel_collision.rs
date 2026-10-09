@@ -1766,7 +1766,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn compressed_queries_and_transformed_view_preserve_the_contract() {
         let source_point = Vec3::new(2.0, 3.0, 5.0);

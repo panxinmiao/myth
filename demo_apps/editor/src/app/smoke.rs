@@ -56,12 +56,18 @@ fn clone_smoke_ui_state(state: &UiState) -> Box<UiState> {
 // Construct scene futures and their large results outside the smoke driver.
 // Retain only owning pointers across its many scene transitions.
 #[inline(never)]
-fn load_smoke_document(document: &SceneDocument, base: &Path) -> myth_scene_io::Result<Box<LoadedScene>> {
+fn load_smoke_document(
+    document: &SceneDocument,
+    base: &Path,
+) -> myth_scene_io::Result<Box<LoadedScene>> {
     pollster::block_on(Box::pin(workflow::instantiate_document(document, base))).map(Box::new)
 }
 
 #[inline(never)]
-fn load_smoke_preview(document: &SceneDocument, base: &Path) -> myth_scene_io::Result<Box<LoadedScene>> {
+fn load_smoke_preview(
+    document: &SceneDocument,
+    base: &Path,
+) -> myth_scene_io::Result<Box<LoadedScene>> {
     pollster::block_on(Box::pin(workflow::instantiate_preview(document, base))).map(Box::new)
 }
 
@@ -157,11 +163,8 @@ pub fn run() -> myth::Result<()> {
     session
         .apply_document("Create animated smoke scene", document)
         .expect("smoke document");
-    let mut loaded = load_smoke_document(
-        &session.document,
-        &session.asset_base,
-    )
-    .expect("instantiate editor starter scene");
+    let mut loaded = load_smoke_document(&session.document, &session.asset_base)
+        .expect("instantiate editor starter scene");
     let mut engine = Engine::default();
     pollster::block_on(engine.init_headless(WIDTH, HEIGHT, None))?;
 
@@ -214,11 +217,8 @@ pub fn run() -> myth::Result<()> {
             || (60..112).contains(&frame_index)
             || (392..400).contains(&frame_index);
         if frame_index == 4 {
-            loaded = load_smoke_preview(
-                &session.document,
-                &session.asset_base,
-            )
-            .expect("instantiate animation preview");
+            loaded = load_smoke_preview(&session.document, &session.asset_base)
+                .expect("instantiate animation preview");
             let action = session.document.animation.players[&selected]
                 .actions
                 .keys()
@@ -254,11 +254,8 @@ pub fn run() -> myth::Result<()> {
                     < 1.0e-4,
                 "live timeline must advance across fractional display times"
             );
-            loaded = load_smoke_document(
-                &session.document,
-                &session.asset_base,
-            )
-            .expect("restore authored smoke scene");
+            loaded = load_smoke_document(&session.document, &session.asset_base)
+                .expect("restore authored smoke scene");
             state.inspector = InspectorTab::Keyframes;
         }
         if frame_index == 60 {
@@ -284,11 +281,8 @@ pub fn run() -> myth::Result<()> {
             state.inspector = InspectorTab::Keyframes;
         }
         if frame_index == 112 {
-            loaded = load_smoke_document(
-                &session.document,
-                &session.asset_base,
-            )
-            .expect("restore authored scene for Project panels");
+            loaded = load_smoke_document(&session.document, &session.asset_base)
+                .expect("restore authored scene for Project panels");
             state = smoke_ui_state();
             state.dock = DockTab::Project;
             state.project = project_smoke_state(&session, &base);
@@ -323,11 +317,8 @@ pub fn run() -> myth::Result<()> {
         if frame_index == 168 {
             cleanup_review = None;
             session = long_timeline_scene(&base);
-            loaded = load_smoke_document(
-                &session.document,
-                &session.asset_base,
-            )
-            .expect("instantiate long-timeline authoring scene");
+            loaded = load_smoke_document(&session.document, &session.asset_base)
+                .expect("instantiate long-timeline authoring scene");
             state = smoke_ui_state();
             state.dock = DockTab::Animation;
             state.animation_authoring = true;
@@ -460,11 +451,8 @@ pub fn run() -> myth::Result<()> {
                 },
             )
             .expect("prepare a real typed assistant candidate");
-            loaded = load_smoke_document(
-                &prepared.document,
-                &session.asset_base,
-            )
-            .expect("load assistant candidate");
+            loaded = load_smoke_document(&prepared.document, &session.asset_base)
+                .expect("load assistant candidate");
             session =
                 EditorSession::from_document(prepared.document, session.asset_base.clone(), None)
                     .unwrap();
@@ -548,16 +536,8 @@ pub fn run() -> myth::Result<()> {
                 KeyValue::Vector3(endpoint),
             )
             .unwrap();
-            loaded = load_smoke_document(
-                &session.document,
-                &session.asset_base,
-            )
-            .unwrap();
-            let isolated = load_smoke_document(
-                &session.document,
-                &session.asset_base,
-            )
-            .unwrap();
+            loaded = load_smoke_document(&session.document, &session.asset_base).unwrap();
+            let isolated = load_smoke_document(&session.document, &session.asset_base).unwrap();
             animation_candidate = Some(std::mem::replace(&mut loaded, isolated));
             animation_source = Some(session.document.clone());
             animation_selections
@@ -710,11 +690,8 @@ pub fn run() -> myth::Result<()> {
         }
         if frame_index == 388 {
             session = sequence_smoke_session(&base);
-            loaded = load_smoke_document(
-                &session.document,
-                &session.asset_base,
-            )
-            .expect("load sequence smoke scene");
+            loaded = load_smoke_document(&session.document, &session.asset_base)
+                .expect("load sequence smoke scene");
             viewport = Viewport::default();
             state = smoke_ui_state();
             state.dock = DockTab::Animation;
@@ -757,11 +734,7 @@ pub fn run() -> myth::Result<()> {
                 .apply_document("Prepare protected group smoke scene", document)
                 .unwrap();
             session.selected = members.first().cloned();
-            loaded = load_smoke_document(
-                &session.document,
-                &session.asset_base,
-            )
-            .unwrap();
+            loaded = load_smoke_document(&session.document, &session.asset_base).unwrap();
             viewport = Viewport::default();
             state = smoke_ui_state();
             state.group_scope = Some("smoke-group".into());
@@ -798,11 +771,12 @@ pub fn run() -> myth::Result<()> {
                 TextureColorSpace::Linear,
             )
             .unwrap();
-            staged_environment.entry.facts = pollster::block_on(crate::assets::library::usage::validate_import(
-                &staged_environment.entry,
-                staged_environment.path(),
-            ))
-            .unwrap();
+            staged_environment.entry.facts =
+                pollster::block_on(crate::assets::library::usage::validate_import(
+                    &staged_environment.entry,
+                    staged_environment.path(),
+                ))
+                .unwrap();
             let id = staged_environment.entry.id.clone();
             let catalog = staged_environment.publish().unwrap();
             let local = state
@@ -1756,11 +1730,8 @@ fn preview_imported_session(
             .values()
             .all(|action| !action.enabled)
     );
-    let mut loaded = load_smoke_preview(
-        &session.document,
-        &session.asset_base,
-    )
-    .expect("instantiate imported scene preview");
+    let mut loaded = load_smoke_preview(&session.document, &session.asset_base)
+        .expect("instantiate imported scene preview");
     controller.reset();
     assert!(
         !controller.status(&loaded).actions[&player][action_name].enabled,

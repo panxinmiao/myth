@@ -631,11 +631,27 @@ mod view_tests {
         assert_eq!(after.view_matrix(), before.view_matrix());
         assert_eq!(after.projection_type, before.projection_type);
         assert_eq!(
-            [after.fov, after.aspect, after.near, after.far, after.ortho_size].map(f32::to_bits),
-            [before.fov, before.aspect, before.near, before.far, before.ortho_size].map(f32::to_bits)
+            [
+                after.fov,
+                after.aspect,
+                after.near,
+                after.far,
+                after.ortho_size
+            ]
+            .map(f32::to_bits),
+            [
+                before.fov,
+                before.aspect,
+                before.near,
+                before.far,
+                before.ortho_size
+            ]
+            .map(f32::to_bits)
         );
-        let (myth_resources::AntiAliasingMode::TAA(before_taa), myth_resources::AntiAliasingMode::TAA(after_taa)) =
-            (before.aa_mode, after.aa_mode)
+        let (
+            myth_resources::AntiAliasingMode::TAA(before_taa),
+            myth_resources::AntiAliasingMode::TAA(after_taa),
+        ) = (before.aa_mode, after.aa_mode)
         else {
             panic!("output attempts must preserve the author's TAA mode");
         };

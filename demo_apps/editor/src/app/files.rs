@@ -387,7 +387,11 @@ impl EditorApp {
                 self.begin_library_import(crate::assets::library::LibraryKind::Model, None, None);
             }
             Command::ImportGaussian => {
-                self.begin_library_import(crate::assets::library::LibraryKind::Gaussian, None, None);
+                self.begin_library_import(
+                    crate::assets::library::LibraryKind::Gaussian,
+                    None,
+                    None,
+                );
             }
             Command::SelectNode(node) => {
                 self.session.selected = Some(node);

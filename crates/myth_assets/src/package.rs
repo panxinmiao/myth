@@ -1786,7 +1786,10 @@ mod tests {
         assert!(loaded.collision().is_none());
         let binding = loaded.myth_collision().unwrap();
         assert_eq!(
-            binding.resource_to_package().translation().map(f32::to_bits),
+            binding
+                .resource_to_package()
+                .translation()
+                .map(f32::to_bits),
             [3.0_f32, 4.0, 5.0].map(f32::to_bits),
         );
         assert_eq!(

@@ -432,7 +432,10 @@ fn source_browser_has_real_grid_and_list_and_hides_managed_payloads_by_default()
         harness.state.search = "chair".into();
         harness.warm();
         let expected = AssetSelection::File(harness.index.root.join("chair.glb"));
-        assert_eq!(harness.state.visible_assets, std::slice::from_ref(&expected));
+        assert_eq!(
+            harness.state.visible_assets,
+            std::slice::from_ref(&expected)
+        );
         assert_eq!(harness.click("chair.glb"), (false, None));
         assert_eq!(harness.state.selected, Some(expected));
         assert!(
@@ -562,7 +565,10 @@ fn project_manager_fits_small_screens_and_long_creation_or_recent_project_names(
     )));
 }
 
-#[expect(clippy::float_cmp, reason = "Displaying a preview without wheel input must preserve the exact zero zoom command.")]
+#[expect(
+    clippy::float_cmp,
+    reason = "Displaying a preview without wheel input must preserve the exact zero zoom command."
+)]
 #[test]
 fn square_render_outputs_keep_their_aspect_in_wide_cards_and_inspectors() {
     fn collect(shape: &egui::Shape, texture: egui::TextureId, result: &mut Vec<Rect>) {

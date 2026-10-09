@@ -5,12 +5,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use myth_editor::animation::editor as animation_editor;
+use myth_editor::demo_support::scenes as showcase_scenes;
 use myth_editor::project::assets as project_assets;
 use myth_editor::project::workspace as project_workspace;
 use myth_editor::project::workspace::WorkspaceInstall;
 use myth_editor::scene::session::EditorSession;
-use myth_editor::animation::editor as animation_editor;
-use myth_editor::demo_support::scenes as showcase_scenes;
 use myth_editor::scene::workflow;
 use myth_project::{ProjectRendererSettings, ProjectSession, SceneId};
 use myth_scene_io::{
@@ -76,7 +76,13 @@ async fn create_switch_rename_startup_and_reopen_keep_stable_scene_ids() {
     assert!(!first.session.is_dirty());
     assert_eq!(first.project.document().startup_scene, Some(first_id));
     assert_eq!(first.project.document().renderer.anisotropy_clamp, 8);
-    assert_eq!(first.project.path(), first.project.root().join(myth_project::PROJECT_MANIFEST_FILE));
+    assert_eq!(
+        first.project.path(),
+        first
+            .project
+            .root()
+            .join(myth_project::PROJECT_MANIFEST_FILE)
+    );
     assert!(first.project.root().join("assets").is_dir());
     assert!(first.project.root().join("README.md").is_file());
     assert!(first.project.root().join(".gitignore").is_file());
@@ -140,28 +146,47 @@ async fn directory_project_moves_with_scene_sidecars_and_initializes_rust_on_dem
     drop(created);
     let moved = directory.0.join("Renamed project");
     std::fs::rename(&original, &moved).unwrap();
-    let mut reopened = project_workspace::open_project(moved.clone(), None).await.unwrap();
+    let mut reopened = project_workspace::open_project(moved.clone(), None)
+        .await
+        .unwrap();
     assert_eq!(reopened.project.document().project_id, id);
     assert_eq!(reopened.session.document, document);
-    assert!(project_assets::scene_dependencies(&reopened.session.document, &reopened.session.asset_base)
-        .iter().all(|asset| asset.status == project_assets::DependencyStatus::Available));
+    assert!(
+        project_assets::scene_dependencies(
+            &reopened.session.document,
+            &reopened.session.asset_base
+        )
+        .iter()
+        .all(|asset| asset.status == project_assets::DependencyStatus::Available)
+    );
 
     let settings = myth_editor::project::runtime::initialize(
         &reopened.project,
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
-    ).unwrap();
+    )
+    .unwrap();
     reopened.project.document_mut().rust = Some(settings);
     reopened.project.save().unwrap();
     let source = moved.join("code/src/behaviors.rs");
     let original_source = std::fs::read(&source).unwrap();
     let manifest = std::fs::read(moved.join(myth_project::PROJECT_MANIFEST_FILE)).unwrap();
     let saved = ProjectSession::open(&moved).unwrap();
-    assert_eq!(saved.document().rust.as_ref().unwrap().manifest, Path::new("code/Cargo.toml"));
-    assert!(myth_editor::project::runtime::initialize(
-        &saved, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-    ).is_err());
+    assert_eq!(
+        saved.document().rust.as_ref().unwrap().manifest,
+        Path::new("code/Cargo.toml")
+    );
+    assert!(
+        myth_editor::project::runtime::initialize(
+            &saved,
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+        )
+        .is_err()
+    );
     assert_eq!(std::fs::read(source).unwrap(), original_source);
-    assert_eq!(std::fs::read(moved.join(myth_project::PROJECT_MANIFEST_FILE)).unwrap(), manifest);
+    assert_eq!(
+        std::fs::read(moved.join(myth_project::PROJECT_MANIFEST_FILE)).unwrap(),
+        manifest
+    );
 }
 
 #[tokio::test]
@@ -170,23 +195,44 @@ async fn directory_creation_preserves_existing_content_and_legacy_projects() {
     let occupied = directory.folder("occupied");
     let authored = occupied.join("notes.txt");
     std::fs::write(&authored, "user content").unwrap();
-    assert!(project_workspace::create_project(
-        occupied.clone(), "Occupied".into(), ProjectRendererSettings::default()
-    ).await.is_err());
+    assert!(
+        project_workspace::create_project(
+            occupied.clone(),
+            "Occupied".into(),
+            ProjectRendererSettings::default()
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(std::fs::read_to_string(authored).unwrap(), "user content");
     assert!(!occupied.join("scenes").exists());
     assert!(!occupied.join(myth_project::PROJECT_MANIFEST_FILE).exists());
 
     let legacy = directory.0.join("legacy/custom.myth-project.json");
     let created = project_workspace::create_project(
-        legacy.clone(), "Legacy".into(), ProjectRendererSettings::default()
-    ).await.unwrap();
+        legacy.clone(),
+        "Legacy".into(),
+        ProjectRendererSettings::default(),
+    )
+    .await
+    .unwrap();
     let bytes = std::fs::read(&legacy).unwrap();
-    let reopened = project_workspace::open_project(created.project.root().to_path_buf(), None).await.unwrap();
+    let reopened = project_workspace::open_project(created.project.root().to_path_buf(), None)
+        .await
+        .unwrap();
     assert_eq!(reopened.project.path(), legacy);
-    assert_eq!(reopened.project.document().project_id, created.project.document().project_id);
+    assert_eq!(
+        reopened.project.document().project_id,
+        created.project.document().project_id
+    );
     assert_eq!(std::fs::read(legacy).unwrap(), bytes);
-    assert!(!reopened.project.root().join(myth_project::PROJECT_MANIFEST_FILE).exists());
+    assert!(
+        !reopened
+            .project
+            .root()
+            .join(myth_project::PROJECT_MANIFEST_FILE)
+            .exists()
+    );
 }
 
 #[tokio::test]

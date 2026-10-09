@@ -66,15 +66,24 @@ pub enum HostCommand {
 }
 
 impl<'de> Deserialize<'de> for HostCommand {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Message { command: String }
+        struct Message {
+            command: String,
+        }
         let message = Message::deserialize(deserializer)?;
         match message.command.as_str() {
-            "stop" => Ok(Self::Stop), "pause" => Ok(Self::Pause),
-            "resume" => Ok(Self::Resume), "step" => Ok(Self::Step),
-            value => Err(serde::de::Error::unknown_variant(value, &["stop", "pause", "resume", "step"])),
+            "stop" => Ok(Self::Stop),
+            "pause" => Ok(Self::Pause),
+            "resume" => Ok(Self::Resume),
+            "step" => Ok(Self::Step),
+            value => Err(serde::de::Error::unknown_variant(
+                value,
+                &["stop", "pause", "resume", "step"],
+            )),
         }
     }
 }

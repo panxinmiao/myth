@@ -3,14 +3,11 @@
 use std::path::PathBuf;
 
 use egui::{Color32, Event, Key, Modifiers, PointerButton, Pos2, Rect};
-use myth_editor::viewport::camera::CameraAspect;
-use myth_editor::viewport::camera::CameraUiSnapshot;
-use myth_editor::viewport::camera::CameraView;
-use myth_editor::viewport::camera::camera_rect;
-use myth_editor::assets::materials::library as material_assets;
 use myth_editor::assets::materials::editor as material_editor;
 use myth_editor::assets::materials::editor::MaterialKind;
+use myth_editor::assets::materials::library as material_assets;
 use myth_editor::scene::session::EditorSession;
+use myth_editor::scene::workflow;
 use myth_editor::ui;
 use myth_editor::ui::DockTab;
 use myth_editor::ui::InspectorTab;
@@ -18,7 +15,10 @@ use myth_editor::ui::UiAction;
 use myth_editor::ui::UiInput;
 use myth_editor::ui::UiOutput;
 use myth_editor::ui::UiState;
-use myth_editor::scene::workflow;
+use myth_editor::viewport::camera::CameraAspect;
+use myth_editor::viewport::camera::CameraUiSnapshot;
+use myth_editor::viewport::camera::CameraView;
+use myth_editor::viewport::camera::camera_rect;
 use myth_scene_io::AnimationPlayerDocument;
 
 struct Directory(PathBuf);
@@ -540,10 +540,10 @@ fn default_animation_dock_exposes_camera_capture_controls_without_scrolling() {
 
 #[test]
 fn timeline_key_opens_matching_inspector_and_survives_playback_tab_switch() {
-    use myth_editor::animation::authoring as authoring;
+    use myth_editor::animation::authoring;
     use myth_editor::animation::authoring::TrsChannels;
-    use myth_editor::animation::workbench::WorkbenchCommand;
     use myth_editor::animation::keyframes::operations::KeyRef;
+    use myth_editor::animation::workbench::WorkbenchCommand;
 
     let mut session = EditorSession::new(std::env::temp_dir()).unwrap();
     let camera = session.document.active_camera.clone().unwrap();
@@ -620,7 +620,7 @@ fn timeline_key_opens_matching_inspector_and_survives_playback_tab_switch() {
 
 #[test]
 fn new_clip_selection_survives_busy_old_document_until_installation() {
-    use myth_editor::animation::authoring as authoring;
+    use myth_editor::animation::authoring;
     use myth_editor::animation::authoring::TrsChannels;
     use myth_editor::animation::workbench::WorkbenchCommand;
 

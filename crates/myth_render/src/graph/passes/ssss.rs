@@ -602,7 +602,6 @@ mod tests {
         assert!(shared.profiles_need_upload(&owner, 2));
     }
 
-
     #[test]
     fn equal_versions_from_different_registries_require_upload() {
         let feature = SsssFeature::new();

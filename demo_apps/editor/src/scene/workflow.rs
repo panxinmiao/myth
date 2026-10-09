@@ -255,7 +255,8 @@ pub async fn prepare_reimport(
     session: &EditorSession,
     root: &str,
 ) -> Result<(crate::assets::reimport::ReimportPlan, Option<LoadedScene>)> {
-    let plan = crate::assets::reimport::prepare(&session.document, root, &session.asset_base).await?;
+    let plan =
+        crate::assets::reimport::prepare(&session.document, root, &session.asset_base).await?;
     let loaded = if plan.can_apply() {
         let document = plan.apply(&session.document)?;
         Some(instantiate_document(&document, &session.asset_base).await?)

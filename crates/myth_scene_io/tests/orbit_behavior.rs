@@ -174,7 +174,8 @@ async fn camera_parent_rotation_and_scale_preserve_world_orbit_and_local_scale()
             .find(|node| node.id == "camera")
             .unwrap()
             .transform
-            .scale.map(f32::to_bits),
+            .scale
+            .map(f32::to_bits),
         [1.0_f32.to_bits(); 3]
     );
 }
