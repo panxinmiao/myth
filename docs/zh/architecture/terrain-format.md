@@ -2,7 +2,7 @@
 
 状态：**草案 v0.1，已有 P0/P1 CPU 实现，尚无已发布兼容承诺**。日期：2026-10-18。配套：[系统设计](/zh/architecture/terrain-system) · [实施计划](/zh/architecture/terrain-roadmap) · [实现与验证记录](/zh/architecture/terrain-p0-p2-validation)。
 
-当前 `myth_terrain` 提供根/目录/页 codec、规范化 JSON 样本导入、source→cooked 构建、完整网格检查和原子根发布工具。具体命令见[地形工具](/zh/guide/terrain-tools)。规范中的后续地表内容、运行调度和画面要求不因 CPU 工具存在而自动成立；运行时接入与验收以验证记录为准。
+当前 `myth_terrain` 提供根/目录/页 codec、规范化 JSON 样本导入、source→cooked 构建、完整网格检查和原子根发布工具。具体命令见[地形工具](/zh/guide/terrain-tools)。P3–P5 运行层继续使用本契约，见[联合验证记录](/zh/architecture/terrain-p3-p5-validation)。规范中的后续地表内容、运行调度和画面要求不因 CPU 工具存在而自动成立；运行时接入与验收以验证记录为准。
 
 本规范的 MUST（必须）、MUST NOT（禁止）、SHOULD（建议）用于约束 reader、writer 和 cooker。当前实现已通过核心夹具与独立审查，冻结的是未发布的 draft v0.1 契约。本文字段示例不代替完整有效资产；可加载夹具由 `myth-terrain fixture` 生成。
 

@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub const SCENE_FORMAT: &str = "myth-scene";
-pub const SCENE_VERSION: u32 = 9;
+pub const SCENE_VERSION: u32 = 10;
 
 /// Check wire-format feature introductions before an old document's version is
 /// upgraded. Both inline and file-description readers use the same contract.
@@ -19,6 +19,11 @@ pub(crate) fn validate_asset_source_versions(
     value: &serde_json::Value,
     original_version: u64,
 ) -> Result<()> {
+    if original_version < 10 && value.get("world_origin").is_some() {
+        return Err(SceneIoError::Invalid(
+            "world_origin requires scene version 10".into(),
+        ));
+    }
     if original_version < 9
         && value
             .get("nodes")
@@ -251,6 +256,11 @@ pub struct SceneDocument {
     pub roots: Vec<NodeId>,
     pub active_camera: Option<NodeId>,
     pub settings: SceneSettingsDocument,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::WorldOriginDocument::is_default"
+    )]
+    pub world_origin: crate::WorldOriginDocument,
     #[serde(default)]
     pub animation: crate::AnimationDocument,
     #[serde(default)]
@@ -274,6 +284,7 @@ impl Default for SceneDocument {
             roots: Vec::new(),
             active_camera: None,
             settings: SceneSettingsDocument::default(),
+            world_origin: crate::WorldOriginDocument::default(),
             animation: crate::AnimationDocument::default(),
             behaviors: Vec::new(),
             world_markers: Vec::new(),
@@ -343,7 +354,7 @@ impl SceneDocument {
             }
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
-        if matches!(original_version, Some(2..=8)) {
+        if matches!(original_version, Some(2..=9)) {
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
         if matches!(original_version, Some(1..=5)) {
@@ -370,6 +381,7 @@ impl SceneDocument {
             )));
         }
         validate_assets(&self.assets)?;
+        self.world_origin.to_runtime()?;
         let mut index = BTreeMap::new();
         let mut terrain_identities = BTreeSet::new();
         for node in &self.nodes {

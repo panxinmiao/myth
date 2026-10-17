@@ -26,6 +26,8 @@ pub mod skeleton;
 pub mod terrain;
 pub mod transform_system;
 pub mod world_marker;
+pub mod world_origin;
+pub use world_origin::{OriginToken, WorldOrigin, WorldOriginError, WorldOriginShift};
 
 // Re-exports from dependencies
 pub use myth_core::{NodeHandle, SkeletonKey, Transform};

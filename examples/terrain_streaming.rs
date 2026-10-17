@@ -82,6 +82,15 @@ struct Demo {
 
 impl Demo {
     fn create(engine: &mut Engine) -> Self {
+        // This historical P2 example deliberately exercises its Scene-Mesh
+        // adapter. The P4 renderer-owned path is demonstrated by terrain_world.
+        engine
+            .renderer
+            .set_terrain_config(myth::render::TerrainRenderConfig {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
         let options = options();
         std::fs::create_dir_all(&options.output).expect("output directory");
         let terrain = engine

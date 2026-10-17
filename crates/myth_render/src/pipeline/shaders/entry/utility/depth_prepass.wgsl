@@ -9,6 +9,9 @@
 {$ include 'modules/geometry/morphing' $}
 {$ include 'modules/geometry/skinning' $}
 {$ include 'core/alpha_test' $}
+$$ if USE_TERRAIN_MATERIAL and OUTPUT_NORMAL
+{$ include 'modules/terrain_surface' $}
+$$ endif
 
 $$ if USE_GPU_SCENE is defined
 {$ include 'modules/gpu_scene_transform' $}
@@ -16,6 +19,11 @@ $$ endif
 
 struct VertexOutput {
     @builtin(position) @invariant position: vec4<f32>,
+    $$ if USE_TERRAIN_MATERIAL and OUTPUT_NORMAL
+    @location({{ loc.next() }}) terrain_uv: vec2<f32>,
+    @location({{ loc.next() }}) terrain_world_position: vec3<f32>,
+    @location({{ loc.next() }}) terrain_phase: f32,
+    $$ endif
     $$ if HAS_MAP
     @location({{ loc.next() }}) map_uv: vec2<f32>,
     $$ endif
@@ -38,6 +46,13 @@ $$ else
 fn vs_main(in: VertexInput, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 $$ endif
     var out: VertexOutput;
+    $$ if USE_TERRAIN_MATERIAL and OUTPUT_NORMAL
+        $$ if HAS_TERRAIN_MORPH_POSITION
+    out.terrain_phase = in.terrain_morph_blend.x;
+        $$ else
+    out.terrain_phase = 1.0;
+        $$ endif
+    $$ endif
 
     var local_position = vec3<f32>(in.position.xyz);
 
@@ -47,6 +62,16 @@ $$ endif
 
     $$ if OUTPUT_NORMAL and HAS_NORMAL
     var local_normal = vec3<f32>(in.normal.xyz);
+    $$ endif
+
+    $$ if HAS_TERRAIN_MORPH_POSITION
+    local_position = mix(in.terrain_morph_position, in.position.xyz, in.terrain_morph_blend.x);
+        $$ if HAS_VELOCITY_TARGET
+    prev_local_position = mix(in.terrain_morph_position, in.position.xyz, in.terrain_morph_blend.y);
+        $$ endif
+        $$ if OUTPUT_NORMAL and HAS_NORMAL and HAS_TERRAIN_MORPH_NORMAL
+    local_normal = normalize(mix(in.terrain_morph_normal, in.normal.xyz, in.terrain_morph_blend.x));
+        $$ endif
     $$ endif
 
     // ── Morph Target Blending ────────────────────────────────────────
@@ -120,6 +145,10 @@ $$ endif
     $$ endif
 
     let world_pos = model_world_matrix * local_pos;
+    $$ if USE_TERRAIN_MATERIAL and OUTPUT_NORMAL
+    out.terrain_uv = in.uv;
+    out.terrain_world_position = world_pos.xyz / world_pos.w;
+    $$ endif
 
     $$ if SHADOW_PASS
     out.position = u_shadow_light.view_projection * world_pos;
@@ -189,7 +218,12 @@ fn fs_main(varyings: VertexOutput) -> FragmentOutput {
     var out: FragmentOutput;
 
     $$ if HAS_NORMAL
+        $$ if USE_TERRAIN_MATERIAL
+    let terrain_surface = evaluate_terrain_surface(varyings.terrain_uv, varyings.terrain_world_position, varyings.world_normal, varyings.terrain_phase);
+    let view_normal = normalize((u_render_state.view_matrix * vec4f(terrain_surface.normal, 0.0)).xyz);
+        $$ else
     let view_normal = normalize((u_render_state.view_matrix * vec4<f32>(varyings.world_normal, 0.0)).xyz);
+        $$ endif
     out.normal = vec4<f32>(view_normal * 0.5 + 0.5, 1.0);
     $$ else
     out.normal = vec4<f32>(0.5, 0.5, 1.0, 1.0);

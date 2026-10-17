@@ -1,8 +1,8 @@
 # 地形系统设计
 
-状态：**分阶段实现中的设计规范**。设计日期：2026-10-18。设计时源码基线：`945a9295480a69a410e88957a07702bda08004df`。当前实现与验证范围见 [P0–P2 记录](/zh/architecture/terrain-p0-p2-validation)。
+状态：**分阶段实现中的设计规范**。设计日期：2026-10-18。设计时源码基线：`945a9295480a69a410e88957a07702bda08004df`。当前实现与验证范围见 [P0–P2 记录](/zh/architecture/terrain-p0-p2-validation)和 [P3–P5 记录](/zh/architecture/terrain-p3-p5-validation)。
 
-本文定义 Myth 面向大世界、流式加载和丰富地表内容的地形系统。`myth_terrain`、`TerrainAsset`、`TerrainInstance` 与 `TerrainStreamManager` 已有 P0–P2 实现；完整预算调度、专用 extraction、动态原点迁移、地形角色碰撞和丰富地表层仍按后续阶段实施。下文的目标架构不等于全部能力已完成。
+本文定义 Myth 面向大世界、流式加载和丰富地表内容的地形系统。P0–P2 建立文件、构建与可见切片；P3–P5 新增权威查询与角色碰撞、预算流式、正式 extraction、受支持参与者的原点事务和四层 PBR 材质。丰富地表对象、交互编辑与生产规模能力仍按 P6–P9 实施。下文的目标架构不等于全部能力已完成。
 
 配套文档：[文件格式草案](/zh/architecture/terrain-format) · [分阶段实施计划](/zh/architecture/terrain-roadmap)。中文三篇文档共同构成此设计的权威版本。
 
@@ -39,7 +39,7 @@
 | 角色碰撞 trait 与具体几何表示分离 | `crates/myth_resources/src/character_collision.rs` | 增加地形适配器；未取得完整覆盖时返回 Unavailable |
 | 编辑器已有隔离文档事务导入 | `demo_apps/editor/src/assets/gaussian/import.rs`、`src/project/assets.rs` | 复用先构建候选、成功后替换的模式，补齐依赖收集与重定位 |
 
-设计时尚无地形实现。现有 P2 采用纯 CPU 文件层、按需读取及内部 Mesh 适配，支持固定初始原点；端到端 floating-origin 系统仍未实现。已有 Gaussian 流式、局部 f64 碰撞计算、Range 读取不能分别等同于完整地形驻留、大世界坐标或可玩的地形系统。
+设计时尚无地形实现。P2 的内部 Mesh 适配保留为原型；正式运行入口已由 P4 的 renderer-owned 驻留替代，原点迁移的参与者与明确拒绝项见[运行指南](/zh/guide/terrain-runtime)。已有 Gaussian 流式、局部 f64 碰撞计算、Range 读取不能分别等同于完整地形驻留、大世界坐标或可玩的地形系统。
 
 ## 3. 模块与依赖方向
 

@@ -1870,6 +1870,8 @@ impl RenderKey {
 /// `RenderLists` is stored in `RendererState` rather than here
 /// to avoid borrow-checker limitations.
 pub struct RenderFrame {
+    #[cfg(feature = "terrain")]
+    pub(crate) terrain_frame: Option<crate::terrain::TerrainFrameSnapshot>,
     pub(crate) render_state: RenderState,
     pub(crate) extracted_scene: ExtractedScene,
     pub(crate) view_poses: super::view_pose::ViewPoseHistory,
@@ -1887,6 +1889,8 @@ impl RenderFrame {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "terrain")]
+            terrain_frame: None,
             render_state: RenderState::new(),
             extracted_scene: ExtractedScene::with_capacity(1024),
             view_poses: super::view_pose::ViewPoseHistory::default(),
@@ -1995,6 +1999,10 @@ impl RenderFrame {
             max_extracted_lights,
             feature_config.gpu_driven != GpuDrivenMode::Off,
         );
+        #[cfg(feature = "terrain")]
+        if let Some(frame) = self.terrain_frame.take() {
+            self.extracted_scene.append_terrain(frame);
+        }
         self.view_poses
             .begin_attempt(scene.id(), camera.camera_cut != 0);
         if render_world_stats.full_rebuild_reason

@@ -1,10 +1,14 @@
 mod phong;
 mod physical;
+#[cfg(feature = "terrain")]
+mod terrain;
 mod unlit;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub use phong::{PhongMaterial, PhongUniforms};
 pub use physical::{PhysicalFeatures, PhysicalMaterial, PhysicalUniforms};
+#[cfg(feature = "terrain")]
+pub use terrain::{TerrainMaterial, TerrainMaterialTextures, TerrainPbrUniforms};
 pub use unlit::{UnlitMaterial, UnlitUniforms};
 
 use std::{

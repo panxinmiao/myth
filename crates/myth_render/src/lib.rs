@@ -16,6 +16,8 @@ pub mod pipeline;
 pub mod renderer;
 pub mod scene_input;
 pub mod settings;
+#[cfg(feature = "terrain")]
+pub mod terrain;
 pub mod view;
 #[cfg(feature = "3dgs")]
 pub mod visual_picker;
@@ -51,6 +53,10 @@ pub use settings::{
     GaussianStreamingRegionPhase, GaussianStreamingRegionStats, GaussianStreamingRepresentationKey,
     GaussianStreamingSourceKind, GaussianStreamingSourceStats, GaussianWorksetPolicy,
     GaussianWorksetStats,
+};
+#[cfg(feature = "terrain")]
+pub use terrain::{
+    ExtractedTerrainInstance, TerrainRenderConfig, TerrainRenderStats, TerrainVisualHit,
 };
 pub use view::{
     PreparedViewCamera, PresentationFit, PresentationViewport, ViewCameraSettings, ViewId,

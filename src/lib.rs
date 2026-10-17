@@ -124,6 +124,8 @@ pub mod engine {
         MythCollisionWalkState, VisualPickCoverage, VisualPickError, VisualPickOptions,
         VisualPickRequestId, VisualPickResult, VisualPickStatus,
     };
+    #[cfg(feature = "terrain")]
+    pub use myth_app::{TerrainWalkSession, rebase_terrain_world};
 }
 
 // ============================================================================
@@ -170,6 +172,10 @@ pub mod render {
         GaussianStreamingRegionPhase, GaussianStreamingRegionStats,
         GaussianStreamingRepresentationKey, GaussianStreamingSourceKind,
         GaussianStreamingSourceStats, GaussianWorksetPolicy, GaussianWorksetStats,
+    };
+    #[cfg(feature = "terrain")]
+    pub use myth_render::{
+        ExtractedTerrainInstance, TerrainRenderConfig, TerrainRenderStats, TerrainVisualHit,
     };
     #[cfg(feature = "3dgs")]
     pub use myth_render::{

@@ -825,7 +825,10 @@ impl Geometry {
         // 2. Check if index attribute exists
         if let Some(index_attr) = &self.index_attribute {
             // === Case A: Indexed Geometry ===
-            if let Some(index_bytes) = &index_attr.data {
+            // An empty byte Vec has only byte alignment, even when it came
+            // from u16/u32 indices. It represents zero triangles; do not cast
+            // its dangling pointer to a more strictly aligned slice.
+            if let Some(index_bytes) = index_attr.data.as_ref().filter(|bytes| !bytes.is_empty()) {
                 let index_bytes = index_bytes.as_ref();
 
                 match index_attr.format {

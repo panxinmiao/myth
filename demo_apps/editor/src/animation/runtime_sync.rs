@@ -158,6 +158,7 @@ fn same_non_animation(before: &SceneDocument, after: &SceneDocument) -> bool {
         roots,
         active_camera,
         settings,
+        world_origin,
         animation: _,
         behaviors,
         world_markers,
@@ -170,6 +171,7 @@ fn same_non_animation(before: &SceneDocument, after: &SceneDocument) -> bool {
         && *roots == after.roots
         && *active_camera == after.active_camera
         && *settings == after.settings
+        && *world_origin == after.world_origin
         && *behaviors == after.behaviors
         && *world_markers == after.world_markers
         && *editor_metadata == after.editor_metadata

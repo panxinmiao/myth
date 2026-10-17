@@ -1,10 +1,17 @@
-//! Terrain v0.1 range loading and the P2 Mesh adapter.
+//! Terrain v0.1 range loading, immutable collision pins, and budgeted CPU cuts.
 //!
-//! The adapter commits a complete replacement cut, then releases the previous
-//! CPU pages/geometry assets. The renderer retires deleted geometry caches at
-//! the next frame boundary. This is not the P4 streaming budget scheduler.
+//! `TerrainRuntime` prepares complete immutable cuts for renderer-owned
+//! residency. `TerrainCollisionManager` independently pins authoritative LOD0
+//! surface pages. The legacy P2 Mesh adapter remains available for compatibility.
+mod collision;
+mod material;
+pub mod runtime;
 mod source;
 mod stream;
+mod tessellation;
 
+pub use collision::*;
+pub use material::*;
+pub use runtime::*;
 pub use source::*;
 pub use stream::*;

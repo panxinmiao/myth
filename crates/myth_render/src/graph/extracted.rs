@@ -423,9 +423,16 @@ bitflags! {
 /// Cull phase where each `RenderView` (main camera, shadow cascades, etc.)
 /// performs its own culling against this shared list.
 pub struct ExtractedScene {
+    origin_token: Option<myth_scene::OriginToken>,
     /// All active render items (NOT frustum-culled).
     /// Each `RenderView` in the Cull phase filters and culls from this list.
     pub render_items: Vec<ExtractedRenderItem>,
+    #[cfg(feature = "terrain")]
+    terrain_item_start: Option<usize>,
+    #[cfg(feature = "terrain")]
+    pub(crate) terrain_instances: Vec<crate::terrain::ExtractedTerrainInstance>,
+    #[cfg(feature = "terrain")]
+    terrain_caster_bounds: Option<BoundingBox>,
     /// Cross-frame CPU authority for the dense render-item table. Scene
     /// journal acknowledgement and GPU-consumer acknowledgement are separate
     /// transactions; abandoned graph attempts therefore cannot lose deltas.
@@ -595,12 +602,19 @@ impl ExtractedScene {
     pub fn new() -> Self {
         Self {
             render_items: Vec::new(),
+            #[cfg(feature = "terrain")]
+            terrain_item_start: None,
+            #[cfg(feature = "terrain")]
+            terrain_instances: Vec::new(),
+            #[cfg(feature = "terrain")]
+            terrain_caster_bounds: None,
             render_world: PersistentRenderWorld::new(),
             render_world_pending: FxHashMap::default(),
             render_world_hierarchy_stack: Vec::new(),
             render_world_ordered_changes: Vec::new(),
             render_world_changed_sources: Vec::new(),
             submitted_previous_scratch: FxHashMap::default(),
+            origin_token: None,
             material_fact_scratch: MaterialFactScratch::default(),
             submitted_world_history: SubmittedWorldHistoryMarker::default(),
             render_world_scratch_underutilized_frames: 0,
@@ -645,12 +659,19 @@ impl ExtractedScene {
     pub fn with_capacity(item_capacity: usize) -> Self {
         Self {
             render_items: Vec::with_capacity(item_capacity),
+            #[cfg(feature = "terrain")]
+            terrain_item_start: None,
+            #[cfg(feature = "terrain")]
+            terrain_instances: Vec::new(),
+            #[cfg(feature = "terrain")]
+            terrain_caster_bounds: None,
             render_world: PersistentRenderWorld::new(),
             render_world_pending: FxHashMap::default(),
             render_world_hierarchy_stack: Vec::new(),
             render_world_ordered_changes: Vec::new(),
             render_world_changed_sources: Vec::new(),
             submitted_previous_scratch: FxHashMap::default(),
+            origin_token: None,
             material_fact_scratch: MaterialFactScratch::default(),
             submitted_world_history: SubmittedWorldHistoryMarker::default(),
             render_world_scratch_underutilized_frames: 0,
@@ -773,6 +794,14 @@ impl ExtractedScene {
         max_light_count: usize,
         capture_gpu_driven_facts: bool,
     ) -> RenderWorldSyncStats {
+        // Runtime terrain records belong to one renderer attempt. Strip them
+        // before committing or reusing the author Scene's retained node table.
+        #[cfg(feature = "terrain")]
+        if let Some(start) = self.terrain_item_start.take() {
+            self.render_items.truncate(start);
+            self.terrain_instances.clear();
+            self.terrain_caster_bounds = None;
+        }
         // Queue submission is marked through a shared reference because the
         // graph arena still owns immutable snapshot borrows. Materialize that
         // result only now, after the previous graph/arena has been cleared and
@@ -1052,6 +1081,15 @@ impl ExtractedScene {
                 self.render_world.commit_reuse(&self.render_items);
             }
         }
+        let origin_token = scene.origin_token();
+        if self
+            .origin_token
+            .is_some_and(|previous| previous != origin_token)
+        {
+            self.render_world
+                .reset_coordinate_history(&mut self.render_items);
+        }
+        self.origin_token = Some(origin_token);
         self.gpu_driven_synopsis = if capture_gpu_driven_facts {
             self.render_world.synopsis()
         } else {
@@ -1383,8 +1421,36 @@ impl ExtractedScene {
 
     #[inline]
     #[must_use]
-    pub(crate) const fn shadow_caster_bounds_union(&self) -> Option<BoundingBox> {
-        self.render_world.shadow_caster_bounds_union()
+    pub(crate) fn shadow_caster_bounds_union(&self) -> Option<BoundingBox> {
+        let bounds = self.render_world.shadow_caster_bounds_union();
+        #[cfg(feature = "terrain")]
+        if let Some(terrain) = self.terrain_caster_bounds {
+            return Some(bounds.map_or(terrain, |bounds| BoundingBox {
+                min: bounds.min.min(terrain.min),
+                max: bounds.max.max(terrain.max),
+            }));
+        }
+        bounds
+    }
+
+    #[cfg(feature = "terrain")]
+    pub(crate) fn append_terrain(&mut self, frame: crate::terrain::TerrainFrameSnapshot) {
+        self.terrain_item_start = Some(self.render_items.len());
+        self.terrain_instances = frame.instances;
+        self.terrain_caster_bounds = frame.caster_bounds;
+        self.render_items.extend(frame.items);
+    }
+
+    #[cfg(feature = "terrain")]
+    pub(crate) fn is_terrain_source(&self, index: usize) -> bool {
+        self.terrain_item_start
+            .is_some_and(|start| index >= start && index < self.render_items.len())
+    }
+
+    #[cfg(feature = "terrain")]
+    pub(crate) fn has_terrain_items(&self) -> bool {
+        self.terrain_item_start
+            .is_some_and(|start| start < self.render_items.len())
     }
 
     #[cfg(feature = "3dgs")]

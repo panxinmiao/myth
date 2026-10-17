@@ -792,6 +792,13 @@ impl RenderWorldDomain {
         Some(settled)
     }
 
+    /// An origin migration changes coordinates, not object motion. All current
+    /// rigid transforms become the new temporal baseline, including GPU-scene
+    /// records; this is an explicit discontinuity rather than a submission.
+    pub(crate) fn reset_coordinate_history(&mut self, records: &mut [ExtractedRenderItem]) {
+        let _ = self.commit_submitted_history(self.cursor(), records);
+    }
+
     pub(crate) fn delta_since(&self, cursor: RenderWorldConsumerCursor) -> RenderWorldDelta<'_> {
         let scene_id = self.scene_id.unwrap_or_default();
         let cursor_matches = cursor.scene_id == scene_id
@@ -1531,6 +1538,10 @@ impl PersistentRenderWorld {
         records: &mut [ExtractedRenderItem],
     ) -> Option<usize> {
         self.active.commit_submitted_history(cursor, records)
+    }
+
+    pub(crate) fn reset_coordinate_history(&mut self, records: &mut [ExtractedRenderItem]) {
+        self.active.reset_coordinate_history(records);
     }
 
     #[inline]

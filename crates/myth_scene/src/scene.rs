@@ -443,6 +443,8 @@ struct RenderPreparationState {
 /// scene.set_mesh(child, Mesh::new(geometry, material));
 /// ```
 pub struct Scene {
+    pub(crate) world_origin: crate::WorldOrigin,
+    pub(crate) world_origin_initialized: bool,
     /// Unique scene identifier (assigned automatically, read-only)
     id: u32,
     /// Publication identity is independent of mutation and simulation clocks.
@@ -563,6 +565,8 @@ impl Scene {
             .expect("Scene identity space exhausted");
         Self {
             id,
+            world_origin: crate::WorldOrigin::default(),
+            world_origin_initialized: false,
             published_frame_sequence: 0,
 
             nodes: SceneStorage::new(SlotMap::with_key(), id),
@@ -731,6 +735,7 @@ impl Scene {
             self.sync_morph_weights();
         }
         self.sync_shader_defines();
+        self.world_origin_initialized = true;
         self.published_frame_sequence = self
             .published_frame_sequence
             .checked_add(1)

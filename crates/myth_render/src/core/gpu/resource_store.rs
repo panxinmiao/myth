@@ -507,6 +507,16 @@ impl GpuResourceStore {
             .get_mut(handle)
             .and_then(Option::as_deref_mut)
     }
+    #[cfg(feature = "terrain")]
+    pub(super) fn retire_terrain_material(&mut self, handle: MaterialHandle) {
+        self.gpu_materials.remove(handle);
+    }
+    #[cfg(feature = "terrain")]
+    pub(super) fn retire_terrain_buffer(&mut self, id: u64) {
+        if let Some(handle) = self.buffer_index.remove(&id) {
+            self.gpu_buffers.remove(handle);
+        }
+    }
 
     #[cfg(test)]
     pub(super) fn insert_material(&mut self, handle: MaterialHandle, material: GpuMaterial) {

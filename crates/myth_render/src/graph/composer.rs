@@ -1181,6 +1181,17 @@ impl<'a> FrameComposer<'a> {
         // submission-transactional family/cohort policy. Auto's cheap synopsis
         // may reject tiny/stable CPU workloads before O(N) preflight.
         let mode = self.ctx.renderer_settings.gpu_driven;
+        #[cfg(feature = "terrain")]
+        let mode = if self.ctx.extracted_scene.has_terrain_items() {
+            if mode == GpuDrivenMode::Required {
+                log::error!("terrain currently requires the Direct scene-submission backend");
+                rdg_diagnostics.mark_gpu_driven_failed(RdgGpuDrivenFailure::UnsupportedRenderPath);
+                return;
+            }
+            GpuDrivenMode::Off
+        } else {
+            mode
+        };
         let mut synopsis = self.ctx.extracted_scene.gpu_driven_workload_synopsis();
         let mut gpu_scene_preflight = None;
         let mut selection_projection = None;

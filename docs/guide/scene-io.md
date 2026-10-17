@@ -1,6 +1,6 @@
 # Saving scenes and managing resources
 
-`myth_scene_io` saves editable scenes and rebuilds them in a later run. Enable the umbrella crate's `scene-io` feature to use `myth::scene_io`. Loading glTF/GLB, Gaussian or HTTP sources also requires the corresponding `gltf`, `3dgs` or `http` feature.
+`myth_scene_io` saves editable scenes and rebuilds them in a later run. Enable the umbrella crate's `scene-io` feature to use `myth::scene_io`. Loading glTF/GLB, Gaussian, terrain or HTTP sources also requires the corresponding `gltf`, `3dgs`, `terrain` or `http` feature.
 
 Scenes use `.myth-scene.json` files. A scene document records authored content and resource relationships; whether moving that file is enough to reopen the scene depends on the availability of its resources.
 
@@ -24,6 +24,7 @@ For example, import `assets/chair.glb`, move the chair and change its material r
 | Edited imported nodes and materials | Hierarchy, local transforms, visibility, material values, texture slots and UV transforms |
 | Imported animation | Editable curves; native binary sample files on save, with track descriptions, node bindings and startup policy in JSON |
 | Gaussian content | PLY/MGS URI and instance reveal, clipping, LOD, surface and shadow settings |
+| Terrain | Root URI and expected revision, stable instance UUID, integer tile anchor, metre offsets, material-slot bindings and shadow flags |
 
 Prefiltered environment maps, GPU allocations and temporal history are derived data and are rebuilt at runtime. Support for HDR/environment sources does not imply support for every application's proprietary `.env` format.
 
@@ -32,6 +33,16 @@ For color grading, add `AssetDocument::Texture(TextureDocument::Lut { uri })`, t
 ::: warning References do not freeze external content
 Deleting or moving a source file can break loading. Editing it in another application can change the next load. glTF locators depend on the source and importer; automatic reimport merging and stable subresource migration across source edits are not implemented.
 :::
+
+## Saving terrain and world origins
+
+With `terrain` and `scene-io`, scenes persist terrain source references and authored instances. Roots and page containers remain external dependencies; Save As only rebases the root URI. Loading validates root revisions and material slots without fetching every terrain page. The renderer rebuilds residency; LOD cuts, generated meshes, collision pins, pending requests and GPU caches are not saved.
+
+Version 10's `world_origin` stores `base_cells`, `cell_size_m` and `height_m`, which combine with local node positions to recover global positions. Omitting it means an implicit zero origin whose common spacing is inferred from terrain roots referenced by actual scene nodes; scenes without terrain use `[1, 1]`. This also lets v9 terrain scenes with nonunit spacing migrate. Conflicting referenced terrain metrics fail explicitly.
+
+An explicit `world_origin` object, `WorldOriginDocument::new`, or `From<WorldOrigin>` requires an exact terrain metric match. An explicit zero origin with `[1, 1]` is never silently changed to another spacing. Only an implicit, unchanged zero origin may be omitted. Runtime capture writes an explicit origin to fix the resolved frame; the runtime epoch is not saved. Both document readers reject `world_origin` in v1–v9 files.
+
+Origin rebasing requires a complete transaction. See the [terrain runtime guide](../zh/guide/terrain-runtime.md) for supported participants and the [P3–P5 validation record](../zh/architecture/terrain-p3-p5-validation.md) for evidence (Chinese).
 
 ## Starting from an empty scene
 
@@ -261,7 +272,7 @@ Resource filenames use SHA-256 content hashes, allowing identical encodings to r
 
 Saving finishes encoding and validation, writes resources, then atomically replaces the scene JSON last. A failure preserves the previous scene file and bindings, but successfully written unreferenced files may remain. Later saves do not delete old resources, and there is no automatic garbage collection. A resource unreferenced by one scene may still be used by another.
 
-File APIs are for native filesystems; document parsing and instantiation can also be used on other supported platforms. The destination directory must already exist; the adjacent resource directory is created as needed. New scenes use format v8; v1–v7 documents are upgraded when read, retaining existing native animation references. Version 3 introduced native geometry/images, version 4 added animation sample references, version 5 added external LUT sources, version 6 added explicit behavior identities, owners, enabled states and execution phases, version 7 added native Gaussian sources, and version 8 adds action-referencing animation sequences. Upgrading v6 preserves its explicit behavior identities and settings; legacy identity generation only applies to older behavior documents. Both document readers reject native Gaussian sources labeled as v1–v6. `.myth-geometry`, `.myth-image`, `.myth-animation` and `.myth-gaussian` each have an independent resource format version.
+File APIs are for native filesystems; document parsing and instantiation can also be used on other supported platforms. The destination directory must already exist; the adjacent resource directory is created as needed. New scenes use format v10; v1–v9 documents are upgraded when read, retaining existing native animation references. Version 3 introduced native geometry/images, version 4 added animation sample references, version 5 added external LUT sources, version 6 added explicit behavior identities, owners, enabled states and execution phases, version 7 added native Gaussian sources, version 8 action-referencing animation sequences, version 9 terrain sources and instances, and version 10 world origins. Upgrading v6 preserves its explicit behavior identities and settings; legacy identity generation only applies to older behavior documents. Both document readers reject native Gaussian sources labeled as v1–v6, terrain as v1–v8, and explicit world origins as v1–v9. `.myth-geometry`, `.myth-image`, `.myth-animation`, `.myth-gaussian` and terrain resources each have independent resource format versions.
 
 ## Scene files and runtime checkpoints
 

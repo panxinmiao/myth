@@ -19,6 +19,7 @@ myth_animation = { workspace = true }
 myth_scene     = { workspace = true }
 myth_assets    = { workspace = true }
 myth_gaussian = { workspace = true, optional = true }
+myth_terrain = { workspace = true, optional = true }
 
 wgpu = { workspace = true }
 glam = { workspace = true }
@@ -55,7 +56,7 @@ rust-embed = { workspace = true, features = ["debug-embed"] }
 
 [features]
 default = ["advanced_noise"]
-terrain = ["myth_assets/terrain"]
+terrain = ["myth_assets/terrain", "dep:myth_terrain"]
 deadlock_detection = [
     "parking_lot/deadlock_detection",
     "myth_resources/deadlock_detection",

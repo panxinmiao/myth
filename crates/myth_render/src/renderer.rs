@@ -284,6 +284,8 @@ pub struct Renderer {
     size: (u32, u32),
     init_config: RendererInitConfig,
     settings: RendererSettings,
+    #[cfg(feature = "terrain")]
+    terrain_config: crate::terrain::TerrainRenderConfig,
     /// Persistent renderer-wide override applied to the copied camera snapshot
     /// before render-path capability resolution. `Some(DebugViewMode::None)`
     /// deliberately forces the final image and is distinct from clearing the
@@ -297,6 +299,8 @@ pub struct Renderer {
 
 /// Internal renderer state
 struct RendererState {
+    #[cfg(feature = "terrain")]
+    terrain_runtime: crate::terrain::TerrainRenderRuntime,
     wgpu_ctx: WgpuContext,
     frame_readback: FrameReadbackQueue,
     resource_manager: ResourceManager,
@@ -464,6 +468,8 @@ impl Renderer {
             legacy_show_helpers: true,
             init_config,
             settings,
+            #[cfg(feature = "terrain")]
+            terrain_config: crate::terrain::TerrainRenderConfig::default(),
             #[cfg(feature = "debug_view")]
             debug_view_mode_override: None,
             #[cfg(feature = "3dgs")]
@@ -624,6 +630,8 @@ impl Renderer {
         let gaussian_shadow_raster_pass = GaussianShadowRasterFeature::new();
 
         self.context = Some(RendererState {
+            #[cfg(feature = "terrain")]
+            terrain_runtime: crate::terrain::TerrainRenderRuntime::default(),
             wgpu_ctx,
             frame_readback: FrameReadbackQueue::default(),
             resource_manager,
@@ -932,6 +940,16 @@ impl Renderer {
         let camera = camera_with_debug_view_override(camera, self.debug_view_mode_override);
         let state = self.context.as_mut()?;
         let mut camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
+        #[cfg(feature = "terrain")]
+        if state
+            .terrain_runtime
+            .origin_changed(&scene, camera.camera_id)
+        {
+            // Every view's temporal systems consume the same origin cut. The
+            // Camera also retains its explicit cut for independently rendered
+            // views; this protects a caller-supplied RenderCamera snapshot.
+            camera.camera_cut = 1;
+        }
         #[cfg(feature = "rdg_bench_support")]
         state
             .rdg_gpu_timings
@@ -1041,6 +1059,18 @@ impl Renderer {
                     .map(|mip_count| mip_count.saturating_sub(1) as f32)
             })
             .flatten();
+        #[cfg(feature = "terrain")]
+        {
+            state.render_frame.terrain_frame = Some(state.terrain_runtime.prepare(
+                &scene,
+                assets,
+                &camera,
+                surface_size,
+                f64::from(frame_time.time),
+                &self.terrain_config,
+                &mut state.resource_manager,
+            ));
+        }
         state.render_frame.extract_published(
             &mut state.resource_manager,
             &scene,
@@ -1673,6 +1703,99 @@ impl Renderer {
             let mut new = self.settings.clone();
             new.clustered_shading = mode;
             self.update_settings(new);
+        }
+    }
+
+    /// Sets global terrain residency and upload budgets.
+    #[cfg(feature = "terrain")]
+    pub fn set_terrain_config(
+        &mut self,
+        config: crate::terrain::TerrainRenderConfig,
+    ) -> std::result::Result<(), &'static str> {
+        if config.max_gpu_geometry_bytes == 0
+            || config.max_upload_bytes_per_frame == 0
+            || config.max_gpu_texture_bytes == 0
+            || config.max_gpu_material_bytes == 0
+            || config.max_material_cpu_bytes == 0
+            || config.material_profile.validate().is_err()
+            || config.max_instances == 0
+            || config.max_instances > 64
+            || config.extra_focuses.len() > 31
+        {
+            return Err("invalid terrain renderer budget or focus count");
+        }
+        if let Some(state) = &self.context {
+            let stats = state.terrain_runtime.stats();
+            if config.max_gpu_geometry_bytes
+                < stats.active_gpu_bytes + stats.staged_gpu_bytes + stats.retired_gpu_bytes
+            {
+                return Err("new terrain GPU budget is below live allocations; unload first");
+            }
+            if config.max_gpu_texture_bytes
+                < stats.active_texture_bytes
+                    + stats.staged_texture_bytes
+                    + stats.retired_texture_bytes
+                || config.max_material_cpu_bytes < stats.material_cpu_bytes
+                || config.max_gpu_material_bytes < stats.gpu_material_bytes
+            {
+                return Err(
+                    "new terrain texture/material budget is below live allocations; unload first",
+                );
+            }
+        }
+        self.terrain_config = config;
+        Ok(())
+    }
+
+    #[cfg(feature = "terrain")]
+    #[must_use]
+    pub fn terrain_config(&self) -> &crate::terrain::TerrainRenderConfig {
+        &self.terrain_config
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn set_terrain_focuses(
+        &mut self,
+        focuses: Vec<myth_assets::terrain::TerrainFocus>,
+    ) -> std::result::Result<(), &'static str> {
+        if focuses.len() > 31 {
+            return Err("at most 31 additional terrain focuses");
+        }
+        self.terrain_config.extra_focuses = focuses;
+        Ok(())
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn terrain_raycast(
+        &self,
+        scene: &Scene,
+        assets: &AssetServer,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        maximum: f64,
+    ) -> std::result::Result<
+        Option<crate::terrain::TerrainVisualHit>,
+        myth_terrain::TerrainQueryError,
+    > {
+        self.context
+            .as_ref()
+            .ok_or(myth_terrain::TerrainQueryError::Unavailable)?
+            .terrain_runtime
+            .raycast(scene, assets, origin, direction, maximum)
+    }
+
+    #[cfg(feature = "terrain")]
+    #[must_use]
+    pub fn terrain_stats(&self) -> crate::terrain::TerrainRenderStats {
+        self.context
+            .as_ref()
+            .map_or_else(Default::default, |state| state.terrain_runtime.stats())
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn retry_terrain(&mut self) {
+        if let Some(state) = &mut self.context {
+            state.terrain_runtime.retry();
         }
     }
 
@@ -2384,6 +2507,7 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    include!("terrain_tests.rs");
     use super::*;
 
     use crate::graph::core::scene_submission::SceneSubmissionPlanId;

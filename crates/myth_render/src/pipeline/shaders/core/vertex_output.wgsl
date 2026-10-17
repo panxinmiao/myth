@@ -1,6 +1,9 @@
 struct VertexOutput {
     @builtin(position) @invariant position: vec4<f32>,
     @location({{ loc.next() }}) world_position: vec3<f32>,
+    $$ if USE_TERRAIN_MATERIAL
+    @location({{ loc.next() }}) terrain_phase: f32,
+    $$ endif
     $$ if HAS_UV
     @location({{ loc.next() }}) uv: vec2<f32>,
     $$ endif

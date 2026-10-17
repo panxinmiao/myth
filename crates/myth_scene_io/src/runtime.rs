@@ -78,7 +78,47 @@ impl LoadedScene {
             &registries.materials,
         )
         .await?;
+        let origin = document.world_origin.to_runtime()?;
+        #[cfg(feature = "terrain")]
+        let origin = {
+            let mut origin = origin;
+            let mut metric = None;
+            // Resolve only terrain instances actually referenced by this Scene.
+            // Old v9 scenes (and omitted v10 origins) have no authored grid;
+            // establish it from their common terrain metric without moving any
+            // local position. Explicit v10 origins remain strict, including zero.
+            for terrain in document
+                .nodes
+                .iter()
+                .filter_map(|node| node.terrain.as_ref())
+            {
+                let asset = assets
+                    .terrains
+                    .get(resolved.terrains[&terrain.asset])
+                    .ok_or_else(|| SceneIoError::Invalid("terrain asset unavailable".into()))?;
+                let current = asset.root.grid.cell_size_m;
+                if metric.is_some_and(|previous| previous != current) {
+                    return Err(SceneIoError::Invalid(
+                        "terrain instances must share one Scene world-origin metric".into(),
+                    ));
+                }
+                metric = Some(current);
+            }
+            if let Some(metric) = metric {
+                if document.world_origin.is_default() {
+                    origin.cell_size_m = metric;
+                } else if origin.cell_size_m != metric {
+                    return Err(SceneIoError::Invalid(
+                        "explicit world-origin metric differs from referenced terrain".into(),
+                    ));
+                }
+            }
+            origin
+        };
         let mut scene = Scene::new();
+        scene
+            .set_initial_world_origin(origin)
+            .map_err(|error| SceneIoError::Invalid(error.to_string()))?;
         let mut nodes = BTreeMap::new();
         // Allocate every identity before resolving hierarchy/component references.
         for item in &document.nodes {
@@ -375,6 +415,7 @@ pub fn capture_scene(
             })
         })
         .collect::<Result<_>>()?;
+    document.world_origin = scene.world_origin().into();
     document.settings = SceneSettingsDocument::capture(scene, |handle| {
         asset_id(bindings.assets.texture_id(handle), "texture")
     })?;

@@ -12,6 +12,17 @@ use serde::Serialize;
 use super::{TerrainIoStats, TerrainPage, TerrainSource, safe_terrain_error, terrain_error};
 use crate::{AssetReadCancellation, AssetServer};
 
+/// A visual Mesh hit identifies the actually displayed approximation, not the
+/// immutable LOD0 collision/query surface. Callers can request an authoritative
+/// TerrainQuerySnapshot separately when gameplay requires it.
+#[derive(Clone, Debug)]
+pub struct TerrainVisualPickInfo {
+    pub owner: NodeHandle,
+    pub page: PageCoord,
+    pub revision_id: String,
+    pub quality: myth_terrain::TerrainQueryQuality,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct TerrainStreamStats {
     pub update: u64,
@@ -130,6 +141,22 @@ impl TerrainStreamManager {
     #[must_use]
     pub fn geometry_handles(&self) -> Vec<GeometryHandle> {
         self.resident.iter().map(|page| page.geometry).collect()
+    }
+
+    #[must_use]
+    pub fn visual_pick_info(&self, node: NodeHandle) -> Option<TerrainVisualPickInfo> {
+        let page = self
+            .resident
+            .iter()
+            .find(|page| page.node == node)?
+            .page
+            .coord;
+        Some(TerrainVisualPickInfo {
+            owner: self.owner,
+            page,
+            revision_id: self.source.as_ref()?.root.revision_id.clone(),
+            quality: myth_terrain::TerrainQueryQuality::VisualLod(page.lod),
+        })
     }
 
     #[must_use]

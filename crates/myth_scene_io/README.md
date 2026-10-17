@@ -1,14 +1,14 @@
 # Myth scene persistence
 
-`myth_scene_io` implements version 5 of Myth's authored scene document, with version 1–4 file migration. Version 3 introduced native geometry/image files; version 4 added native animation sample files; version 5 adds external 3D LUT references. It provides a CPU-side save/load boundary shared by applications and the editor, without requiring a window, renderer or GPU.
+`myth_scene_io` implements version 10 of Myth's authored scene document, with version 1–9 file migration. Version 3 introduced native geometry/image files; version 4 added native animation sample files, version 5 external 3D LUT references, version 6 explicit behavior identities and execution settings, version 7 native Gaussian sources, version 8 animation sequences, version 9 terrain sources and instances, and version 10 world origins. It provides a CPU-side save/load boundary shared by applications and the editor, without requiring a window, renderer or GPU.
 
-The umbrella crate exposes it as `myth::scene_io` when `scene-io` is enabled. The existing `gltf`, `3dgs`, `http` and `debug_view` features forward to the optional crate without enabling `scene-io` themselves. Direct users of `myth_scene_io` select those features on this crate; its default feature set is empty.
+The umbrella crate exposes it as `myth::scene_io` when `scene-io` is enabled. The existing `gltf`, `3dgs`, `terrain`, `http` and `debug_view` features forward to the optional crate without enabling `scene-io` themselves. Direct users of `myth_scene_io` select those features on this crate; its default feature set is empty.
 
 For source-file references, creating scenes from scratch and the difference between saving and packaging, see the [user guide](../../docs/guide/scene-io.md) ([中文版](../../docs/zh/guide/scene-io.md)).
 
 ## Document and runtime
 
-`SceneDocument` contains `format: "myth-scene"`, `version: 5`, ordered nodes and roots, an active-camera ID, scene settings, animation, behaviors, world markers and a typed map of logical asset IDs. Nodes store local TRS, names, visibility, ordered children and supported components. Rotations are unit XYZW quaternions; angles use radians unless explicitly named otherwise. Runtime node/resource handles and component UUIDs are reconstructed.
+`SceneDocument` contains `format: "myth-scene"`, `version: 10`, ordered nodes and roots, an active-camera ID, scene settings, `world_origin`, animation, behaviors, world markers and a typed map of logical asset IDs. Nodes store local TRS, names, visibility, ordered children and supported components. Rotations are unit XYZW quaternions; angles use radians unless explicitly named otherwise. Runtime node/resource handles and transient component UUIDs are reconstructed; authored terrain instance UUIDs are preserved.
 
 `document.instantiate(asset_base).await` validates the document and returns an isolated `LoadedScene` containing `scene`, `assets` and `bindings`. Failure does not replace an application's active scene. Keep the returned scene, asset server and bindings together: handles belong to that resource storage, and bindings retain the source provenance needed for later saves.
 
@@ -75,12 +75,22 @@ The last load creates fresh scene/resource storage; equality compares authored d
 | Materials | Unlit, Phong and Physical values, settings, supported feature flags, texture slots and UV transforms; complete overrides for imported glTF materials |
 | Textures | Image/HDR URI, checkerboard recipe, glTF texture subresource; native CPU image URI, independent image identity and complete texture settings |
 | Gaussian instances (`3dgs`) | PLY or MGS source, presentation/reveal values, clip bounds, LOD constraint, native surface/material settings and casting flag |
+| Terrain (`terrain`) | Root URI and expected revision, stable instance UUID, integer tile anchor, f64 offsets, material-slot bindings and shadow flags |
+| World origin | Integer base cells, common grid spacing and vertical origin; no runtime epoch |
 | Animation, skinning and morphs | Native curves, explicit stable target bindings, startup settings, rest poses, ordered bones, inverse bind matrices, bind modes and default morph weights |
 | Extended materials | Logical SSS profiles/references, SSR flags and registered custom Rust materials with verified shader contracts |
 | Behaviors | Registered types/versions, configuration, optional state and logical node/asset references |
 | World markers | Ordered batches, atlas references, complete marker values, occlusion, visibility and decluttering settings |
 
 Unmodified imported images and geometry retain source references. File saving writes native copies for edited CPU resources without overwriting original files. Unregistered handles, unavailable CPU data and unsupported layouts fail explicitly. Built-in material value edits are captured as authored data. In manual texture-sync mode, explicit UV matrices that differ from slot-derived transforms are retained separately. `capture_scene(scene, assets, bindings)` is document-only; `resolve_assets` provides source mappings and stamps for manual bindings.
+
+## Terrain and world origins
+
+Enable `terrain` to load `TerrainSourceDocument { uri, expected_revision }` assets and `TerrainDocument` node components. Loading validates root metadata, expected revisions and material-slot bindings without reading page containers. Runtime-created terrain can register its source through `LoadedScene::register_terrain` or `SceneBindings::register_terrain`. Save As rebases root references; roots and containers remain external dependencies. LOD cuts, generated meshes, collision pins, pending requests, decoded pages and GPU caches are not persisted.
+
+`world_origin` stores integer `base_cells`, common `cell_size_m` and vertical `height_m`. Omitting it means an implicit zero origin: loading infers a common metric from terrain roots referenced by actual scene nodes, or uses `[1, 1]` when there is no terrain. This preserves valid v9 scenes with nonunit terrain spacing. Conflicting referenced metrics fail during loading. An explicit JSON origin or `WorldOriginDocument::new` / `From<WorldOrigin>` supplies a strict metric; even explicit zero with `[1, 1]` cannot be silently changed to match nonunit terrain.
+
+Only an implicit, unchanged zero origin is omitted during serialization. Runtime capture always writes an explicit origin with the resolved metric, so rebased local positions reload in the same global frame. Runtime epochs are not saved. Inline and file-description readers apply the same rules and reject `world_origin` in v1–v9 files. See the [terrain runtime guide](../../docs/zh/guide/terrain-runtime.md) and [P3–P5 validation record](../../docs/zh/architecture/terrain-p3-p5-validation.md) for supported rebase participants and evidence (Chinese).
 
 ## Created and edited CPU resources
 
@@ -142,7 +152,7 @@ Save As materializes native resources beside the new scene, keeps remaining refe
 
 ## Explicit boundaries
 
-Unknown document versions/fields, invalid references, malformed hierarchies, nonfinite authored values and unsupported content fail explicitly. Supported readers upgrade version 1–4 documents to version 5 while preserving authored IDs, values and native animation references. Pure `from_json` accepts inline animation; disk files containing native animation references use `SceneFileDocument` and hydration, or `read_from_file` / `load_from_file`.
+Unknown document versions/fields, invalid references, malformed hierarchies, nonfinite authored values and unsupported content fail explicitly. Supported readers upgrade version 1–9 documents to version 10 while preserving authored IDs, values and native animation references. Terrain sources/instances require version 9; explicit world origins require version 10. Both document readers check feature introduction versions before upgrading. Pure `from_json` accepts inline animation; disk files containing native animation references use `SceneFileDocument` and hydration, or `read_from_file` / `load_from_file`.
 
 `TextureDocument::Lut { uri }` loads external `.cube` or engine baked `.bin` color grading tables as linear 3D textures. Bind its logical ID to `settings.tone_mapping.lut_texture`; contribution remains an independent authored value. Snapshot/Save As preserve and rebase the source URI without rewriting the LUT. Built-in material slots and marker atlases require 2D textures, environment/star sources accept 2D or cube views, and tone mapping requires a 3D LUT; mismatched bindings fail before source loading. Custom material codecs keep their own shader binding contract.
 

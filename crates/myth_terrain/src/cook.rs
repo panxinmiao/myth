@@ -270,6 +270,15 @@ pub fn import_samples(input: &SampleInput) -> Result<Dataset> {
             "explicit layer-major weights required for multiple layers",
         ));
     }
+    // The authoring planes follow input.layers, while both canonical root
+    // layers and WGHT palettes are ordered by stable ID. Preserve that mapping
+    // explicitly; sorting only the metadata would silently exchange materials.
+    let mut source_layer_order: Vec<_> = (0..layers.len()).collect();
+    source_layer_order.sort_by_key(|&index| layers[index].id);
+    layers = source_layer_order
+        .iter()
+        .map(|&index| layers[index].clone())
+        .collect();
     let max_x = input.tile_origin[0]
         .checked_add(i64::from(input.tile_count[0]))
         .ok_or_else(|| invalid("tile X overflow"))?;
@@ -340,13 +349,18 @@ pub fn import_samples(input: &SampleInput) -> Result<Dataset> {
                 );
             }
         }
-        for layer in 0..layers.len() {
+        for &source_layer in &source_layer_order {
             for j in 0..=w {
                 for i in 0..=w {
                     weights.push(
                         input
                             .weights
-                            .get(layer * (wx + 1) * (wz + 1) + (tz * w + j) * (wx + 1) + tx * w + i)
+                            .get(
+                                source_layer * (wx + 1) * (wz + 1)
+                                    + (tz * w + j) * (wx + 1)
+                                    + tx * w
+                                    + i,
+                            )
                             .copied()
                             .unwrap_or(255),
                     );

@@ -2456,6 +2456,7 @@ dependencies = [
  "myth_gizmos",
  "myth_resources",
  "myth_scene",
+ "myth_terrain",
  "parking_lot",
  "paste",
  "pollster",

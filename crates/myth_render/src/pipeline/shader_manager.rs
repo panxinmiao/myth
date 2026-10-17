@@ -41,6 +41,13 @@ mod taa_depth_bench_tests;
 #[path = "material_coverage_tests.rs"]
 mod material_coverage_tests;
 
+#[cfg(all(test, feature = "terrain", not(target_arch = "wasm32")))]
+#[path = "terrain_shader_tests.rs"]
+mod terrain_shader_tests;
+#[cfg(all(test, feature = "terrain"))]
+#[path = "terrain_surface_gpu_tests.rs"]
+mod terrain_surface_gpu_tests;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "ssr_shader_tests.rs"]
 mod ssr_shader_tests;

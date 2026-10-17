@@ -20,6 +20,9 @@ $$ endif
 {$ include 'modules/geometry/morphing' $}
 {$ include 'modules/geometry/skinning' $}
 {$ include 'core/common' $}
+$$ if USE_TERRAIN_MATERIAL
+{$ include 'modules/terrain_surface' $}
+$$ endif
 {$ include 'modules/lighting/direct' $}
 {$ include 'modules/bsdf/physical' $}
 
@@ -56,11 +59,25 @@ $$ else
 fn vs_main(in: VertexInput, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 $$ endif
     var out: VertexOutput;
+    $$ if USE_TERRAIN_MATERIAL
+        $$ if HAS_TERRAIN_MORPH_POSITION
+    out.terrain_phase = in.terrain_morph_blend.x;
+        $$ else
+    out.terrain_phase = 1.0;
+        $$ endif
+    $$ endif
 
     var local_position = vec3<f32>(in.position.xyz);
 
     $$ if HAS_NORMAL is defined
     var local_normal = vec3<f32>(in.normal.xyz);
+    $$ endif
+
+    $$ if HAS_TERRAIN_MORPH_POSITION
+    local_position = mix(in.terrain_morph_position, in.position.xyz, in.terrain_morph_blend.x);
+        $$ if HAS_NORMAL and HAS_TERRAIN_MORPH_NORMAL
+    local_normal = normalize(mix(in.terrain_morph_normal, in.normal.xyz, in.terrain_morph_blend.x));
+        $$ endif
     $$ endif
 
     $$ if HAS_TANGENT is defined
@@ -194,7 +211,13 @@ fn fs_main(
         }
     $$ endif
 
+    $$ if USE_TERRAIN_MATERIAL
+    let terrain_surface = evaluate_terrain_surface(varyings.uv, varyings.world_position, surface_normal, varyings.terrain_phase);
+    var diffuse_color = vec4f(terrain_surface.color, 1.0);
+    var opacity = 1.0;
+    $$ else
     {$ include 'mixins/material_color' $}
+    $$ endif
 
     let view = normalize(u_render_state.camera_position - varyings.world_position);
 
@@ -218,7 +241,9 @@ fn fs_main(
         tbn[1] = tbn[1] * face_direction;
     $$ endif
 
-    $$ if HAS_NORMAL_MAP is defined
+    $$ if USE_TERRAIN_MATERIAL
+        let normal = terrain_surface.normal;
+    $$ elif HAS_NORMAL_MAP is defined
         let normal_map = textureSample( t_normal_map, s_normal_map, varyings.normal_map_uv ) * 2.0 - 1.0;
         let map_n = vec3f(normal_map.xy * u_material.normal_scale, normal_map.z);
         let normal = normalize(tbn * map_n);

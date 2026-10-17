@@ -6,7 +6,7 @@ Start with [Saving scenes and managing resources](/guide/scene-io) for source re
 
 ## Authoring document and runtime
 
-`SceneDocument` stores `format: "myth-scene"`, `version: 9`, a typed asset map, nodes, ordered roots/children, the active-camera ID, scene settings, animation, behaviors and world markers. Logical node and asset IDs are document-local strings. Runtime handles, transient component UUIDs and derived render data are rebuilt during loading; an authored terrain instance's stable UUID is preserved. Supported readers upgrade version 1–8 documents while retaining authored values and IDs. Version 3 introduced native geometry/images; version 4 added native animation samples, version 5 external LUT sources, version 6 explicit behavior identities and execution settings, version 7 native resident Gaussian sources, version 8 action-referencing animation sequences, and version 9 terrain source references and authored instances.
+`SceneDocument` stores `format: "myth-scene"`, `version: 10`, a typed asset map, nodes, ordered roots/children, the active-camera ID, scene settings, the world origin, animation, behaviors and world markers. Logical node and asset IDs are document-local strings. Runtime handles, transient component UUIDs and derived render data are rebuilt during loading; an authored terrain instance's stable UUID is preserved. Supported readers upgrade version 1–9 documents to version 10 while retaining authored values and IDs. Version 3 introduced native geometry/images; version 4 added native animation samples, version 5 external LUT sources, version 6 explicit behavior identities and execution settings, version 7 native resident Gaussian sources, version 8 action-referencing animation sequences, version 9 terrain source references and authored instances, and version 10 `world_origin`.
 
 ```text
 SceneDocument + external source assets
@@ -97,6 +97,14 @@ For an existing runtime terrain loaded through `AssetServer`, use `LoadedScene::
 
 `Scene::mark_terrain_generated_node` identifies a generated subtree for exclusion from capture. Its nodes, descendants and mesh attachments do not receive persistent node IDs or enter the saved hierarchy; the streamer does not register generated Geometry as authored assets. Page payloads, residency and pending requests remain runtime state. Builds without the `terrain` codec explicitly reject authored terrain and runtime terrain enabled through dependency feature unification.
 
+## World origins and saving after rebasing
+
+Version 10's `world_origin` stores integer `base_cells`, the common `cell_size_m` grid spacing and vertical `height_m`, without the runtime epoch. Local node positions and this origin jointly define global positions, so capturing and reloading a rebased Scene preserves its global frame. Generated terrain geometry, LOD cuts, collision pins, upload queues and GPU caches remain runtime data.
+
+An omitted `world_origin` means an implicit zero origin. Loading infers its common spacing from terrain roots referenced by actual scene nodes; scenes without terrain use `[1, 1]`. This allows valid v9 terrain scenes with nonunit spacing to migrate. Conflicting referenced terrain metrics fail explicitly. An explicit JSON object, `WorldOriginDocument::new`, or `From<WorldOrigin>` supplies a strict metric: even an explicit zero origin with `[1, 1]` cannot be silently replaced by a nonunit terrain metric. Only an implicit, unchanged zero origin may be omitted during serialization. Runtime capture always writes an explicit origin, fixing the resolved spacing.
+
+Inline and file-description readers follow the same rules; v1–v9 files cannot contain `world_origin`. See the [terrain runtime guide](../zh/guide/terrain-runtime.md) for supported rebase participants and limits, and the [P3–P5 validation record](../zh/architecture/terrain-p3-p5-validation.md) for evidence (Chinese).
+
 ## Native resources and crate boundaries
 
 `myth_assets::native_geometry` and `myth_assets::native_image` provide CPU codecs independent of the scene format. `.myth-geometry` preserves attributes, buffer layouts and sharing, indices, instance attributes, topology, draw range, bounds and morph data. `.myth-image` preserves pixels, dimensions, format and dynamic mode. Each format has its own version and validation, with a 512 MiB per-file limit.
@@ -149,7 +157,7 @@ Destination directories must exist; the adjacent resource directory is created a
 
 ## Boundaries and acceptance
 
-Unknown versions/fields, malformed hierarchy, missing or wrong-kind references and unsupported state are errors. Version 1–8 files can be upgraded to version 9; arbitrary future versions are not accepted. Older files retain their inline animation semantics; native sample references require version 4, external LUT sources version 5, native Gaussian sources version 7, and terrain sources/instances version 9. Both inline and file-description readers check resource introduction versions before upgrading. Version 6 behavior IDs, ownership, enabled states and phases are preserved exactly; only version 2–5 behaviors receive deterministic legacy identities.
+Unknown versions/fields, malformed hierarchy, missing or wrong-kind references and unsupported state are errors. Version 1–9 files can be upgraded to version 10; arbitrary future versions are not accepted. Older files retain their inline animation semantics; native sample references require version 4, external LUT sources version 5, native Gaussian sources version 7, terrain sources/instances version 9, and explicit world origins version 10. Both inline and file-description readers check resource introduction versions before upgrading. Version 6 behavior IDs, ownership, enabled states and phases are preserved exactly; only version 2–5 behaviors receive deterministic legacy identities.
 
 Custom material and behavior implementations are provided by the application; scene files persist their data. Unregistered Rust material types, arbitrary closures and unknown codec versions fail explicitly. Renderer device configuration, GUI layout, selection and undo history are outside the format.
 

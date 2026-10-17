@@ -305,6 +305,10 @@ name = "terrain_streaming"
 required-features = ["terrain", "winit"]
 
 [[example]]
+name = "terrain_world"
+required-features = ["terrain", "winit"]
+
+[[example]]
 name = "gaussian_splatting"
 required-features = ["3dgs-npz"]
 
@@ -351,7 +355,7 @@ deadlock_detection = [
 winit = ["myth_app/winit"]
 gltf = ["myth_assets/gltf", "myth_scene_io?/gltf"]
 scene-io = ["dep:myth_scene_io"]
-terrain = ["dep:myth_terrain", "myth_resources/terrain", "myth_scene/terrain", "myth_assets/terrain", "myth_render/terrain", "myth_scene_io?/terrain"]
+terrain = ["dep:myth_terrain", "myth_resources/terrain", "myth_scene/terrain", "myth_assets/terrain", "myth_render/terrain", "myth_app/terrain", "myth_scene_io?/terrain"]
 3dgs = [
     "myth_scene_io?/3dgs",
     "dep:myth_gaussian",

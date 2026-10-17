@@ -349,6 +349,26 @@ pub struct WalkControls {
 }
 
 impl WalkControls {
+    /// Move the controller's complete position history into a new local frame.
+    /// Velocity, orientation, grounded state and accumulated simulation time are
+    /// invariant. The reset/spawn destination moves with the same transaction.
+    pub fn rebase_local_frame(&mut self, delta_m: Vec3) -> Result<(), WalkControlsError> {
+        if !delta_m.is_finite()
+            || !(self.position - delta_m).is_finite()
+            || !(self.previous_position - delta_m).is_finite()
+            || self
+                .spawn
+                .is_some_and(|spawn| !(spawn.position - delta_m).is_finite())
+        {
+            return Err(WalkControlsError::InvalidPose);
+        }
+        self.position -= delta_m;
+        self.previous_position -= delta_m;
+        if let Some(spawn) = &mut self.spawn {
+            spawn.position -= delta_m;
+        }
+        Ok(())
+    }
     /// Creates controls with the default parameterized character profile.
     #[must_use]
     pub fn new(eye: Vec3, target: Vec3) -> Self {

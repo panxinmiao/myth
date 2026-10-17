@@ -47,6 +47,7 @@ getrandom = { workspace = true }
 default = []
 winit = ["dep:winit"]
 advanced_noise = ["myth_render/advanced_noise"]
+terrain = ["myth_assets/terrain", "myth_resources/terrain", "myth_scene/terrain", "myth_render/terrain"]
 3dgs = [
     "myth_resources/3dgs",
     "myth_scene/3dgs",

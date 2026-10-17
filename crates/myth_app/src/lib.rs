@@ -11,6 +11,8 @@ mod gaussian_runtime;
 mod lifecycle;
 pub mod orbit_controls;
 mod platform;
+#[cfg(feature = "terrain")]
+pub mod terrain_walk;
 pub mod walk_controls;
 pub mod walk_navigation;
 #[cfg(feature = "3dgs")]
@@ -31,6 +33,8 @@ pub use myth_render::{
     VisualPickStatus,
 };
 pub use orbit_controls::OrbitControls;
+#[cfg(feature = "terrain")]
+pub use terrain_walk::{TerrainWalkSession, rebase_terrain_world};
 #[cfg(feature = "3dgs-voxel")]
 pub use walk_controls::VoxelWalkSpawnPolicy;
 pub use walk_controls::{

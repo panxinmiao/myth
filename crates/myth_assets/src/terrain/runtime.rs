@@ -1,0 +1,1733 @@
+//! Budgeted CPU terrain preparation for renderer-owned residency. Complete
+//! immutable cuts are published; no generated Mesh or node enters Scene.
+use super::{
+    TerrainIoStats, TerrainMaterialPage, TerrainPage, TerrainSource, safe_terrain_error,
+    source::index_memory_reservation,
+    terrain_error,
+    tessellation::{MeshData, adjacent, build_meshes},
+};
+use crate::{AssetReadCancellation, AssetServer};
+use myth_core::{NodeHandle, Result};
+use myth_resources::geometry::{Attribute, Geometry};
+use myth_scene::{Scene, TerrainInstance};
+use myth_terrain::{
+    COVR, Coverage, HGHT, PageCoord, PageKey, Root, TerrainQueryFrame, TerrainWeightSource, WGHT,
+    validate_weight_atlas_sources,
+};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainFocus {
+    pub position_m: [f64; 3],
+    /// Projected pixel scale, normally viewport_height/(2*tan(fov_y/2)).
+    pub pixel_scale: f64,
+    pub max_error_pixels: f64,
+    pub load_radius_m: f64,
+    pub unload_radius_m: f64,
+    pub priority: u32,
+}
+impl Default for TerrainFocus {
+    fn default() -> Self {
+        Self {
+            position_m: [0.0; 3],
+            pixel_scale: 600.0,
+            max_error_pixels: 3.0,
+            load_radius_m: 16.0,
+            unload_radius_m: 24.0,
+            priority: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerrainRuntimeConfig {
+    pub max_pages: usize,
+    pub max_material_pages: usize,
+    /// Independently keep WGHT one level finer while geometry stays coarse.
+    /// The bounded shader profile supports 0 or 1.
+    pub material_lod_bias: u32,
+    /// Active and newly prepared cuts, including retained published snapshots.
+    pub max_cpu_bytes: usize,
+    pub max_geometry_bytes: usize,
+    pub max_index_bytes: u64,
+    pub max_inflight_bytes: u64,
+    pub max_request_bytes: u64,
+    pub max_published_cuts: usize,
+    pub max_retries: u32,
+    /// Deterministic frame backoff doubles on each retry, then stops.
+    pub retry_backoff_frames: u64,
+    pub request_distance_m: f64,
+    pub morph_duration_s: f32,
+}
+impl Default for TerrainRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            max_pages: 256,
+            max_material_pages: 1024,
+            material_lod_bias: 0,
+            max_cpu_bytes: 256 * 1024 * 1024,
+            max_geometry_bytes: 64 * 1024 * 1024,
+            max_index_bytes: 16 * 1024 * 1024,
+            max_inflight_bytes: 8 * 1024 * 1024,
+            max_request_bytes: 256 * 1024 * 1024,
+            max_published_cuts: 4,
+            max_retries: 2,
+            retry_backoff_frames: 15,
+            request_distance_m: 4.0,
+            morph_duration_s: 0.2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+pub enum TerrainRuntimeState {
+    #[default]
+    Unrequested,
+    Queued,
+    Reading,
+    Decoding,
+    CpuReady,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TerrainRuntimeStats {
+    pub state: TerrainRuntimeState,
+    pub generation: u64,
+    pub active_pages: usize,
+    pub pending_pages: usize,
+    pub cpu_page_bytes: usize,
+    pub geometry_bytes: usize,
+    pub retained_cut_bytes: usize,
+    pub index_bytes: u64,
+    pub read_bytes: u64,
+    pub cancelled_requests: u64,
+    pub stale_results: u64,
+    pub retry_count: u32,
+    pub last_error: Option<String>,
+    pub io: TerrainIoStats,
+    pub cpu_high_water_bytes: u64,
+    pub inflight_high_water_bytes: u64,
+    pub index_high_water_bytes: u64,
+}
+
+#[derive(Clone)]
+pub struct PreparedTerrainPatch {
+    pub coord: PageCoord,
+    pub page: Arc<TerrainPage>,
+    pub geometry: Arc<Geometry>,
+    pub offset_m: [f64; 3],
+    pub base_cells: [i64; 2],
+    pub base_height_m: f64,
+    pub geometry_bytes: usize,
+    pub cpu_aux_bytes: usize,
+    pub morph_duration_s: f32,
+    /// Original regular-grid target positions precede seam midpoint vertices.
+    pub(crate) surface_positions: Arc<Vec<[f32; 3]>>,
+    pub(crate) normals: Arc<Vec<[f32; 3]>>,
+}
+
+#[derive(Clone)]
+pub struct PreparedTerrainCut {
+    pub scene_id: u32,
+    pub owner: NodeHandle,
+    pub asset_identity: u64,
+    pub revision_id: String,
+    pub root: Arc<Root>,
+    pub instance: TerrainInstance,
+    pub frame: TerrainQueryFrame,
+    pub origin_epoch: u64,
+    pub generation: u64,
+    pub patches: Vec<PreparedTerrainPatch>,
+    pub cpu_page_bytes: usize,
+    pub geometry_bytes: usize,
+    /// False means topology lacked a safe previous surface and switched
+    /// atomically. In particular a hole is never filled to manufacture a morph.
+    pub morph_compatible: bool,
+    /// Coarsening first uses the common refinement of both cuts while moving
+    /// from the old surface to the new one, then commits this next cut.
+    pub settle_to: Option<Arc<PreparedTerrainCut>>,
+    pub surface_pages: Vec<Arc<TerrainMaterialPage>>,
+    pub transition_from: Option<Vec<Arc<TerrainMaterialPage>>>,
+}
+impl PreparedTerrainCut {
+    pub fn is_current(&self, scene: &Scene, assets: &AssetServer) -> bool {
+        self.scene_id == scene.id()
+            && scene.terrain_instance(self.owner) == Some(&self.instance)
+            && scene.world_origin().epoch == self.origin_epoch
+            && capture_frame(scene, self.owner).is_ok_and(|(_, frame)| frame == self.frame)
+            && assets
+                .terrains
+                .get_entry_with_identity(self.instance.asset)
+                .is_some_and(|(asset, _, identity)| {
+                    identity == self.asset_identity && Arc::ptr_eq(&asset.root, &self.root)
+                })
+    }
+    pub fn retained_bytes(&self) -> usize {
+        self.cpu_page_bytes
+            + self.geometry_bytes
+            + self
+                .patches
+                .iter()
+                .map(|patch| patch.cpu_aux_bytes)
+                .sum::<usize>()
+            + self
+                .settle_to
+                .as_ref()
+                .map_or(0, |cut| cut.retained_bytes())
+    }
+}
+
+struct Pending {
+    receive: flume::Receiver<Result<PreparedTerrainCut>>,
+    cancellation: AssetReadCancellation,
+    stage: Arc<AtomicU8>,
+    bootstrap: bool,
+    meter: Arc<WorkMeter>,
+}
+
+#[derive(Default)]
+struct WorkMeter {
+    cpu: AtomicU64,
+    inflight: AtomicU64,
+    index: AtomicU64,
+    pending: AtomicU64,
+}
+impl WorkMeter {
+    fn charge(&self, cpu: usize, inflight: u64, index: u64) {
+        self.cpu.fetch_max(cpu as u64, Ordering::Relaxed);
+        self.inflight.fetch_max(inflight, Ordering::Relaxed);
+        self.index.fetch_max(index, Ordering::Relaxed);
+    }
+}
+
+pub struct TerrainRuntime {
+    assets: AssetServer,
+    owner: NodeHandle,
+    config: TerrainRuntimeConfig,
+    source: Option<Arc<TerrainSource>>,
+    scene_id: Option<u32>,
+    instance: Option<TerrainInstance>,
+    identity: Option<u64>,
+    frame: Option<TerrainQueryFrame>,
+    origin_epoch: u64,
+    active: Option<Arc<PreparedTerrainCut>>,
+    pending: Option<Pending>,
+    leases: Vec<Weak<PreparedTerrainCut>>,
+    requested_focuses: Option<Vec<TerrainFocus>>,
+    tick: u64,
+    retry_at: u64,
+    dirty: bool,
+    publication_gate: bool,
+    waiting_generation: Option<u64>,
+    stats: TerrainRuntimeStats,
+}
+
+impl TerrainRuntime {
+    pub fn new(assets: &AssetServer, owner: NodeHandle, config: TerrainRuntimeConfig) -> Self {
+        Self {
+            assets: assets.clone(),
+            owner,
+            config,
+            source: None,
+            scene_id: None,
+            instance: None,
+            identity: None,
+            frame: None,
+            origin_epoch: 0,
+            active: None,
+            pending: None,
+            leases: Vec::new(),
+            requested_focuses: None,
+            tick: 0,
+            retry_at: 0,
+            dirty: true,
+            publication_gate: false,
+            waiting_generation: None,
+            stats: TerrainRuntimeStats::default(),
+        }
+    }
+    pub fn set_config(&mut self, config: TerrainRuntimeConfig) {
+        if self.config != config {
+            self.cancel();
+            self.config = config;
+            self.requested_focuses = None;
+            self.retry();
+        }
+    }
+    pub fn retry(&mut self) {
+        self.stats.last_error = None;
+        self.stats.retry_count = 0;
+        self.retry_at = 0;
+        self.requested_focuses = None;
+        self.dirty = true;
+    }
+    pub fn ready_cut(&self) -> Option<Arc<PreparedTerrainCut>> {
+        self.active.clone()
+    }
+    /// Renderer integrations acknowledge only a fully uploaded cut whose
+    /// morph has reached its target. Later preparations then sample the
+    /// surface that was actually displayed, even after rapid focus changes.
+    pub fn set_publication_gate(&mut self, enabled: bool) {
+        self.publication_gate = enabled;
+        if !enabled {
+            self.waiting_generation = None;
+        }
+    }
+    pub fn acknowledge_cut(&mut self, generation: u64) -> bool {
+        if self.waiting_generation == Some(generation)
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|cut| cut.generation == generation && cut.settle_to.is_none())
+        {
+            self.waiting_generation = None;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn is_settled(&self) -> bool {
+        !self.dirty
+            && self.waiting_generation.is_none()
+            && self.pending.is_none()
+            && self.stats.last_error.is_none()
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|cut| cut.settle_to.is_none())
+    }
+    pub fn complete_transition(&mut self, generation: u64) -> bool {
+        let next = self
+            .active
+            .as_ref()
+            .filter(|cut| cut.generation == generation)
+            .and_then(|cut| cut.settle_to.clone());
+        if let Some(next) = next {
+            if self.publication_gate {
+                self.waiting_generation = Some(next.generation);
+            }
+            self.leases.push(Arc::downgrade(&next));
+            self.active = Some(next);
+            true
+        } else {
+            false
+        }
+    }
+    pub fn has_pending_work(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn cancel_updates(&mut self) {
+        self.clear();
+    }
+    /// Drain a cancelled worker without borrowing a removed Scene owner.
+    pub fn poll_cancelled(&mut self) -> bool {
+        let complete = self.pending.as_ref().is_some_and(|pending| {
+            pending.cancellation.is_cancelled()
+                && !matches!(pending.receive.try_recv(), Err(flume::TryRecvError::Empty))
+        });
+        if complete {
+            let pending = self.pending.take().unwrap();
+            self.stats.cpu_high_water_bytes = self
+                .stats
+                .cpu_high_water_bytes
+                .max(pending.meter.cpu.load(Ordering::Relaxed));
+            self.stats.inflight_high_water_bytes = self
+                .stats
+                .inflight_high_water_bytes
+                .max(pending.meter.inflight.load(Ordering::Relaxed));
+            self.stats.index_high_water_bytes = self
+                .stats
+                .index_high_water_bytes
+                .max(pending.meter.index.load(Ordering::Relaxed));
+            self.stats.stale_results += 1;
+        }
+        self.pending.is_none()
+    }
+    pub fn stats(&self) -> TerrainRuntimeStats {
+        let mut stats = self.stats.clone();
+        if let Some(active) = &self.active {
+            stats.active_pages = active.patches.len();
+            stats.cpu_page_bytes = active.cpu_page_bytes;
+            stats.geometry_bytes = active.geometry_bytes;
+        }
+        stats.retained_cut_bytes = self
+            .leases
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|cut| cut.retained_bytes())
+            .sum();
+        if let Some(pending) = &self.pending {
+            stats.pending_pages = pending.meter.pending.load(Ordering::Relaxed) as usize;
+            stats.state = match pending.stage.load(Ordering::Acquire) {
+                1 => TerrainRuntimeState::Reading,
+                2 => TerrainRuntimeState::Decoding,
+                _ => TerrainRuntimeState::Queued,
+            };
+            stats.cpu_high_water_bytes = stats
+                .cpu_high_water_bytes
+                .max(pending.meter.cpu.load(Ordering::Relaxed));
+            stats.inflight_high_water_bytes = stats
+                .inflight_high_water_bytes
+                .max(pending.meter.inflight.load(Ordering::Relaxed));
+            stats.index_high_water_bytes = stats
+                .index_high_water_bytes
+                .max(pending.meter.index.load(Ordering::Relaxed));
+        }
+        if let Some(source) = &self.source {
+            stats.index_bytes = source.cached_index_bytes();
+            stats.io = source.stats();
+            stats.read_bytes = stats.io.bytes_read;
+        }
+        stats
+    }
+    fn cancel(&mut self) {
+        if let Some(pending) = &self.pending {
+            if !pending.cancellation.is_cancelled() {
+                pending.cancellation.cancel();
+                self.stats.cancelled_requests += 1;
+            }
+        }
+    }
+    pub fn clear(&mut self) {
+        self.cancel();
+        self.active = None;
+        self.waiting_generation = None;
+        self.requested_focuses = None;
+        self.stats.last_error = None;
+        self.stats.state = TerrainRuntimeState::Unrequested;
+        self.dirty = true;
+    }
+
+    pub fn update(&mut self, scene: &Scene, focuses: &[TerrainFocus]) -> Result<()> {
+        self.tick = self.tick.saturating_add(1);
+        validate_config(&self.config, focuses)?;
+        if self.scene_id.is_some_and(|id| id != scene.id()) {
+            self.clear();
+            return Err(terrain_error("TerrainRuntime belongs to a different Scene"));
+        }
+        self.scene_id = Some(scene.id());
+        let (instance, frame) = match capture_frame(scene, self.owner) {
+            Ok(v) => v,
+            Err(error) => {
+                self.clear();
+                return Err(error);
+            }
+        };
+        let Some((asset, _, identity)) =
+            self.assets.terrains.get_entry_with_identity(instance.asset)
+        else {
+            self.clear();
+            return Err(terrain_error("terrain runtime asset unavailable"));
+        };
+        let source = self
+            .assets
+            .terrain_source(instance.asset)
+            .ok_or_else(|| terrain_error("terrain runtime source unavailable"))?;
+        if !Arc::ptr_eq(&asset.root, &source.root) {
+            self.clear();
+            return Err(terrain_error("terrain runtime source identity mismatch"));
+        }
+        if scene.world_origin().cell_size_m != source.root.grid.cell_size_m {
+            self.clear();
+            return Err(terrain_error(
+                "terrain metric differs from the Scene world-origin grid",
+            ));
+        }
+        let epoch = scene.world_origin().epoch;
+        if self.identity != Some(identity)
+            || self
+                .instance
+                .as_ref()
+                .is_some_and(|old| old.instance_id != instance.instance_id)
+        {
+            self.clear();
+            self.source = Some(source.clone());
+            self.identity = Some(identity);
+            self.stats.retry_count = 0;
+        }
+        if self.frame != Some(frame)
+            || self.origin_epoch != epoch
+            || self.instance.as_ref() != Some(&instance)
+        {
+            self.cancel();
+            self.requested_focuses = None;
+            // The geometry is page-local. Rebase all placements together and
+            // keep the same cut generation so GPU residency can be reused.
+            if let Some(previous) = &self.active {
+                let rebased = rebase_cut(previous, frame, epoch, &instance)?;
+                self.leases.push(Arc::downgrade(&rebased));
+                self.active = Some(rebased);
+            }
+            self.frame = Some(frame);
+            self.origin_epoch = epoch;
+            self.instance = Some(instance.clone());
+        }
+        source.set_index_cache_budget(self.config.max_index_bytes);
+        if self
+            .requested_focuses
+            .as_ref()
+            .is_none_or(|old| focuses_changed(old, focuses, self.config.request_distance_m))
+        {
+            self.cancel();
+            self.requested_focuses = Some(focuses.to_vec());
+            self.stats.last_error = None;
+            self.stats.retry_count = 0;
+            self.retry_at = 0;
+            self.dirty = true;
+        }
+        let result = self
+            .pending
+            .as_ref()
+            .and_then(|pending| match pending.receive.try_recv() {
+                Ok(result) => Some(result),
+                Err(flume::TryRecvError::Empty) => None,
+                Err(flume::TryRecvError::Disconnected) => Some(Err(terrain_error(
+                    "terrain preparation worker disconnected",
+                ))),
+            });
+        if let Some(result) = result {
+            let pending = self.pending.take().unwrap();
+            self.stats.cpu_high_water_bytes = self
+                .stats
+                .cpu_high_water_bytes
+                .max(pending.meter.cpu.load(Ordering::Relaxed));
+            self.stats.inflight_high_water_bytes = self
+                .stats
+                .inflight_high_water_bytes
+                .max(pending.meter.inflight.load(Ordering::Relaxed));
+            self.stats.index_high_water_bytes = self
+                .stats
+                .index_high_water_bytes
+                .max(pending.meter.index.load(Ordering::Relaxed));
+            if pending.cancellation.is_cancelled() {
+                self.stats.stale_results += 1;
+            } else {
+                match result {
+                    Ok(cut) if cut.is_current(scene, &self.assets) => {
+                        let cut = Arc::new(cut);
+                        self.stats.generation = cut
+                            .settle_to
+                            .as_ref()
+                            .map_or(cut.generation, |next| next.generation);
+                        self.leases.push(Arc::downgrade(&cut));
+                        if self.publication_gate {
+                            self.waiting_generation = Some(cut.generation);
+                        }
+                        self.active = Some(cut);
+                        self.stats.state = TerrainRuntimeState::CpuReady;
+                        self.stats.last_error = None;
+                        self.stats.retry_count = 0;
+                        self.dirty = pending.bootstrap && !focuses.is_empty();
+                        return Ok(());
+                    }
+                    Ok(_) => {
+                        self.stats.stale_results += 1;
+                        self.requested_focuses = None;
+                    }
+                    Err(error) => {
+                        self.stats.state = TerrainRuntimeState::Failed;
+                        self.stats.last_error = Some(safe_terrain_error(&error, &source));
+                        self.stats.retry_count += 1;
+                        self.retry_at = self.tick.saturating_add(
+                            self.config
+                                .retry_backoff_frames
+                                .saturating_mul(1u64 << self.stats.retry_count.min(16)),
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if self.pending.is_some() {
+            return Ok(());
+        }
+        if self.waiting_generation.is_some() {
+            return Ok(());
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|cut| cut.settle_to.is_some())
+        {
+            return Ok(());
+        }
+        if self.stats.last_error.is_some()
+            && (self.stats.retry_count > self.config.max_retries || self.tick < self.retry_at)
+        {
+            return Ok(());
+        }
+        // A settled unchanged demand never queues repeated work.
+        if !self.dirty
+            && self.stats.last_error.is_none()
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|cut| cut.is_current(scene, &self.assets))
+        {
+            return Ok(());
+        }
+        self.leases.retain(|lease| lease.strong_count() > 0);
+        let retained: usize = self
+            .leases
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|cut| cut.retained_bytes())
+            .sum();
+        if self.leases.len() >= self.config.max_published_cuts
+            || retained >= self.config.max_cpu_bytes
+        {
+            self.stats.last_error = Some("terrain published cut pins exceed budget".into());
+            self.stats.state = TerrainRuntimeState::Failed;
+            return Err(terrain_error("terrain published cut pins exceed budget"));
+        }
+        let previous = self.active.clone();
+        let bootstrap = previous.is_none();
+        let worker_source = source;
+        let worker_instance = instance;
+        let worker_focuses = if bootstrap {
+            Vec::new()
+        } else {
+            self.requested_focuses
+                .clone()
+                .unwrap_or_else(|| focuses.to_vec())
+        };
+        let mut config = self.config.clone();
+        config.max_cpu_bytes -= retained;
+        let generation = self
+            .stats
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| terrain_error("terrain generation exhausted"))?;
+        let scene_id = scene.id();
+        let owner = self.owner;
+        let cancellation = AssetReadCancellation::new();
+        let worker_cancel = cancellation.clone();
+        let stage = Arc::new(AtomicU8::new(0));
+        let worker_stage = stage.clone();
+        let meter = Arc::new(WorkMeter::default());
+        let worker_meter = meter.clone();
+        let (send, receive) = flume::bounded(1);
+        crate::server::spawn_asset_task(async move {
+            let result = prepare_cut(
+                worker_source,
+                scene_id,
+                owner,
+                identity,
+                worker_instance,
+                frame,
+                epoch,
+                generation,
+                worker_focuses,
+                config,
+                previous,
+                worker_cancel,
+                worker_stage,
+                worker_meter,
+                retained,
+            )
+            .await;
+            let _ = send.send(result);
+        });
+        self.pending = Some(Pending {
+            receive,
+            cancellation,
+            stage,
+            bootstrap,
+            meter,
+        });
+        self.stats.state = TerrainRuntimeState::Queued;
+        Ok(())
+    }
+}
+impl Drop for TerrainRuntime {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn validate_config(config: &TerrainRuntimeConfig, focuses: &[TerrainFocus]) -> Result<()> {
+    if config.max_pages == 0
+        || config.max_material_pages == 0
+        || config.material_lod_bias > 1
+        || config.max_cpu_bytes == 0
+        || config.max_geometry_bytes == 0
+        || config.max_index_bytes == 0
+        || config.max_inflight_bytes == 0
+        || config.max_request_bytes == 0
+        || config.max_published_cuts == 0
+        || !config.request_distance_m.is_finite()
+        || config.request_distance_m < 0.0
+        || !config.morph_duration_s.is_finite()
+        || config.morph_duration_s < 0.0
+        || focuses.len() > 32
+        || focuses.iter().any(|f| {
+            !f.position_m.into_iter().all(f64::is_finite)
+                || !f.pixel_scale.is_finite()
+                || f.pixel_scale <= 0.0
+                || !f.max_error_pixels.is_finite()
+                || f.max_error_pixels <= 0.0
+                || !f.load_radius_m.is_finite()
+                || f.load_radius_m < 0.0
+                || !f.unload_radius_m.is_finite()
+                || f.unload_radius_m < f.load_radius_m
+        })
+    {
+        return Err(terrain_error("invalid terrain runtime budget/focus"));
+    }
+    Ok(())
+}
+fn focuses_changed(a: &[TerrainFocus], b: &[TerrainFocus], distance: f64) -> bool {
+    a.len() != b.len()
+        || a.iter().zip(b).any(|(a, b)| {
+            a.pixel_scale != b.pixel_scale
+                || a.max_error_pixels != b.max_error_pixels
+                || a.load_radius_m != b.load_radius_m
+                || a.unload_radius_m != b.unload_radius_m
+                || a.priority != b.priority
+                || glam::DVec3::from_array(a.position_m)
+                    .distance(glam::DVec3::from_array(b.position_m))
+                    > distance
+        })
+}
+
+fn capture_frame(scene: &Scene, owner: NodeHandle) -> Result<(TerrainInstance, TerrainQueryFrame)> {
+    let instance = scene
+        .terrain_instance(owner)
+        .ok_or_else(|| terrain_error("terrain instance unavailable"))?
+        .clone();
+    let mut translation = glam::DVec3::ZERO;
+    let mut ancestor = Some(owner);
+    while let Some(handle) = ancestor {
+        let node = scene
+            .node(handle)
+            .ok_or_else(|| terrain_error("terrain ancestor unavailable"))?;
+        let t = &node.transform;
+        if t.rotation.x != 0.0
+            || t.rotation.y != 0.0
+            || t.rotation.z != 0.0
+            || t.rotation.w.abs() != 1.0
+            || t.scale != glam::Vec3::ONE
+            || !t.position.is_finite()
+        {
+            return Err(terrain_error(
+                "terrain supports finite translation-only ancestors",
+            ));
+        }
+        translation += t.position.as_dvec3();
+        ancestor = node.parent();
+    }
+    let origin = scene.world_origin();
+    Ok((
+        instance.clone(),
+        TerrainQueryFrame {
+            origin_base_cells: origin.base_cells,
+            origin_height_m: origin.height_m,
+            anchor_tile: instance.anchor_tile,
+            anchor_offset_m: instance.anchor_offset_m,
+            translation_m: translation.to_array(),
+        },
+    ))
+}
+fn placement(
+    root: &Root,
+    frame: TerrainQueryFrame,
+    base: [i64; 2],
+    height: f64,
+) -> Result<[f64; 3]> {
+    let mut result = [0.0; 3];
+    for axis in 0..2 {
+        let component = axis * 2;
+        let delta = i128::from(base[axis])
+            + i128::from(frame.anchor_tile[axis]) * i128::from(root.grid.tile_cells)
+            - i128::from(frame.origin_base_cells[axis]);
+        result[component] = delta as f64 * root.grid.cell_size_m[axis]
+            + frame.anchor_offset_m[component]
+            + frame.translation_m[component];
+    }
+    result[1] = height + frame.anchor_offset_m[1] + frame.translation_m[1] - frame.origin_height_m;
+    if !result.into_iter().all(f64::is_finite) {
+        return Err(terrain_error("non-finite terrain placement"));
+    }
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_cut(
+    source: Arc<TerrainSource>,
+    scene_id: u32,
+    owner: NodeHandle,
+    asset_identity: u64,
+    instance: TerrainInstance,
+    frame: TerrainQueryFrame,
+    origin_epoch: u64,
+    generation: u64,
+    focuses: Vec<TerrainFocus>,
+    config: TerrainRuntimeConfig,
+    previous: Option<Arc<PreparedTerrainCut>>,
+    cancellation: AssetReadCancellation,
+    stage: Arc<AtomicU8>,
+    meter: Arc<WorkMeter>,
+    retained: usize,
+) -> Result<PreparedTerrainCut> {
+    stage.store(1, Ordering::Release);
+    let before = source.stats().bytes_read;
+    let desired = select_cut(
+        &source,
+        frame,
+        &focuses,
+        &config,
+        previous.as_deref(),
+        cancellation.clone(),
+        before,
+        &meter,
+        retained,
+    )
+    .await?;
+    let mut ordered: Vec<_> = desired.iter().copied().collect();
+    ordered.sort_by(|a, b| {
+        priority(&source.root, frame, *b, &focuses).total_cmp(&priority(
+            &source.root,
+            frame,
+            *a,
+            &focuses,
+        ))
+    });
+    let mut pages = BTreeMap::new();
+    let mut decoded = 0usize;
+    meter.pending.store(ordered.len() as u64, Ordering::Relaxed);
+    for coord in ordered {
+        cancelled(&cancellation)?;
+        let page = if let Some(page) = previous
+            .as_ref()
+            .filter(|cut| Arc::ptr_eq(&cut.root, &source.root))
+            .and_then(|cut| cut.patches.iter().find(|patch| patch.coord == coord))
+            .map(|patch| patch.page.clone())
+        {
+            page
+        } else {
+            let location = coord.location(&source.root.grid);
+            let index = source.index(location, cancellation.clone()).await?;
+            let mut decode_workspace = 0u64;
+            let mut inflight = 0u64;
+            let mut page_bytes =
+                (source.root.grid.height_sample_count() * 8 + source.root.grid.cell_count()) as u64;
+            let mut transport_bytes = source
+                .root
+                .container(location)
+                .map_or(0, |reference| reference.index_byte_length);
+            for kind in [HGHT, COVR, WGHT] {
+                let entry = index
+                    .entries
+                    .iter()
+                    .find(|e| e.key == (PageKey { kind, coord }))
+                    .ok_or_else(|| terrain_error("missing terrain payload"))?;
+                if entry.stored_bytes > config.max_inflight_bytes
+                    || entry.decoded_bytes > config.max_cpu_bytes as u64
+                {
+                    return Err(terrain_error(
+                        "terrain single payload exceeds in-flight/decode budget",
+                    ));
+                }
+                decode_workspace = decode_workspace.max(entry.stored_bytes + entry.decoded_bytes);
+                transport_bytes = transport_bytes
+                    .checked_add(entry.stored_bytes)
+                    .ok_or_else(|| terrain_error("terrain transport size overflow"))?;
+                inflight = inflight.max(entry.stored_bytes);
+                if kind == WGHT {
+                    page_bytes = page_bytes
+                        .checked_add(entry.decoded_bytes.saturating_sub(4))
+                        .ok_or_else(|| terrain_error("terrain page size overflow"))?;
+                }
+            }
+            let reserved = (decoded as u64)
+                .checked_add(page_bytes)
+                .and_then(|v| v.checked_add(decode_workspace))
+                .ok_or_else(|| terrain_error("terrain decode reservation overflow"))?;
+            if reserved > config.max_cpu_bytes as u64 {
+                return Err(terrain_error("terrain decode workspace exceeds CPU budget"));
+            }
+            if source
+                .stats()
+                .bytes_read
+                .saturating_sub(before)
+                .checked_add(transport_bytes)
+                .is_none_or(|bytes| bytes > config.max_request_bytes)
+            {
+                return Err(terrain_error(
+                    "terrain read reservation exceeds request budget",
+                ));
+            }
+            meter.charge(
+                retained + reserved as usize,
+                inflight,
+                source.cached_index_bytes(),
+            );
+            Arc::new(source.read_page(coord, cancellation.clone()).await?)
+        };
+        decoded = decoded
+            .checked_add(page.decoded_bytes())
+            .ok_or_else(|| terrain_error("terrain decoded size overflow"))?;
+        if decoded > config.max_cpu_bytes
+            || source.stats().bytes_read.saturating_sub(before) > config.max_request_bytes
+        {
+            return Err(terrain_error(
+                "terrain preparation exceeds read/decoded budget",
+            ));
+        }
+        if page.coverage.cells.contains(&Coverage::Mixed) {
+            return Err(terrain_error(
+                "uncertain hole coverage cannot become visible",
+            ));
+        }
+        pages.insert(coord, page);
+        meter.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+    let mut material_coords = BTreeSet::new();
+    for &coord in pages.keys() {
+        if config.material_lod_bias != 0 && coord.lod > 0 {
+            material_coords.extend(children(&source.root, coord)?);
+        } else {
+            material_coords.insert(coord);
+        }
+    }
+    if material_coords.len() > config.max_material_pages {
+        return Err(terrain_error(
+            "terrain independent material pages exceed budget",
+        ));
+    }
+    let mut material_pages = Vec::with_capacity(material_coords.len());
+    meter
+        .pending
+        .store(material_coords.len() as u64, Ordering::Relaxed);
+    for coord in material_coords {
+        cancelled(&cancellation)?;
+        let material_page = if let Some(page) = previous
+            .as_ref()
+            .and_then(|cut| cut.surface_pages.iter().find(|page| page.coord == coord))
+        {
+            page.clone()
+        } else if let Some(page) = pages.get(&coord) {
+            let bytes = page.weights.palette.len() * 4 + page.weights.weights.len();
+            if decoded.saturating_add(bytes) > config.max_cpu_bytes {
+                return Err(terrain_error("terrain material copy exceeds CPU budget"));
+            }
+            Arc::new(TerrainMaterialPage {
+                coord,
+                weights: Arc::new(page.weights.clone()),
+            })
+        } else {
+            let reference = source
+                .root
+                .container(coord.location(&source.root.grid))
+                .ok_or_else(|| terrain_error("missing independent material index"))?;
+            let index_memory = index_memory_reservation(reference.index_byte_length);
+            let metadata_workspace = (decoded as u64)
+                .saturating_add(index_memory)
+                .saturating_add(reference.index_byte_length);
+            if index_memory > config.max_index_bytes
+                || reference.index_byte_length > config.max_inflight_bytes
+                || metadata_workspace > config.max_cpu_bytes as u64
+                || source
+                    .stats()
+                    .bytes_read
+                    .saturating_sub(before)
+                    .saturating_add(reference.index_byte_length)
+                    > config.max_request_bytes
+            {
+                return Err(terrain_error(
+                    "independent material metadata exceeds budget",
+                ));
+            }
+            meter.charge(
+                retained + metadata_workspace as usize,
+                reference.index_byte_length,
+                source.cached_index_bytes(),
+            );
+            let index = source
+                .index(coord.location(&source.root.grid), cancellation.clone())
+                .await?;
+            let entry = index
+                .entries
+                .iter()
+                .find(|entry| entry.key == (PageKey { kind: WGHT, coord }))
+                .ok_or_else(|| terrain_error("missing independent material weights"))?;
+            let workspace = (decoded as u64)
+                .saturating_add(entry.decoded_bytes.saturating_mul(2))
+                .saturating_add(entry.stored_bytes);
+            if entry.stored_bytes > config.max_inflight_bytes
+                || workspace > config.max_cpu_bytes as u64
+                || source
+                    .stats()
+                    .bytes_read
+                    .saturating_sub(before)
+                    .saturating_add(entry.stored_bytes)
+                    > config.max_request_bytes
+            {
+                return Err(terrain_error(
+                    "independent material read/decode exceeds budget",
+                ));
+            }
+            meter.charge(
+                retained + workspace as usize,
+                entry.stored_bytes,
+                source.cached_index_bytes(),
+            );
+            source
+                .read_material_page(coord, cancellation.clone())
+                .await?
+        };
+        decoded = decoded
+            .checked_add(material_page.decoded_bytes())
+            .ok_or_else(|| terrain_error("terrain material decoded size overflow"))?;
+        if decoded > config.max_cpu_bytes {
+            return Err(terrain_error(
+                "terrain independent material CPU budget exceeded",
+            ));
+        }
+        material_pages.push(material_page);
+        meter.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+    stage.store(2, Ordering::Release);
+    cancelled(&cancellation)?;
+    let n = source.root.grid.tile_cells as usize;
+    // Charged capacity includes mesh vectors, the shared-normal map, morph
+    // endpoints and the immutable Geometry copies while publication overlaps.
+    let mesh_workspace = pages
+        .len()
+        .checked_mul(((n + 1) * (n + 1) + 4 * n) * 192 + (6 * n * n + 12 * n) * 8)
+        .ok_or_else(|| terrain_error("terrain workspace overflow"))?;
+    if decoded
+        .checked_add(mesh_workspace)
+        .is_none_or(|bytes| bytes > config.max_cpu_bytes)
+    {
+        return Err(terrain_error(
+            "terrain mesh/morph workspace exceeds CPU budget",
+        ));
+    }
+    meter.charge(
+        retained + decoded + mesh_workspace,
+        0,
+        source.cached_index_bytes(),
+    );
+    let meshes = build_meshes(
+        &source.root,
+        &pages,
+        config
+            .max_geometry_bytes
+            .min(config.max_cpu_bytes.saturating_sub(decoded)),
+    )?;
+    let mut patches = Vec::with_capacity(meshes.len());
+    let mut geometry_bytes = 0usize;
+    let mut morph_compatible = previous.is_some() && config.morph_duration_s > 0.0;
+    let mut morphs = Vec::with_capacity(meshes.len());
+    for mesh in &meshes {
+        let morph = previous
+            .as_deref()
+            .and_then(|old| morph_positions(&source.root, mesh, old));
+        if morph.is_none() {
+            morph_compatible = false;
+        }
+        morphs.push(morph);
+    }
+    for (mesh, morph) in meshes.into_iter().zip(morphs) {
+        cancelled(&cancellation)?;
+        let mut geometry = mesh.geometry(None);
+        let mut bytes = mesh.bytes();
+        if morph_compatible {
+            let (positions, normals) = morph.unwrap();
+            for &position in &positions {
+                let position = glam::Vec3::from_array(position);
+                geometry.bounding_box.min = geometry.bounding_box.min.min(position);
+                geometry.bounding_box.max = geometry.bounding_box.max.max(position);
+            }
+            geometry.bounding_sphere.center = geometry.bounding_box.center();
+            geometry.bounding_sphere.radius = geometry.bounding_box.size().length() * 0.5;
+            geometry.set_attribute(
+                "terrain_morph_position",
+                Attribute::new_planar(&positions, wgpu::VertexFormat::Float32x3),
+            );
+            geometry.set_attribute(
+                "terrain_morph_normal",
+                Attribute::new_planar(&normals, wgpu::VertexFormat::Float32x3),
+            );
+            bytes += mesh.positions.len() * 32;
+        }
+        geometry_bytes = geometry_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| terrain_error("terrain geometry size overflow"))?;
+        if geometry_bytes > config.max_geometry_bytes
+            || geometry_bytes + decoded > config.max_cpu_bytes
+        {
+            return Err(terrain_error("terrain morph/geometry exceeds CPU budget"));
+        }
+        patches.push(PreparedTerrainPatch {
+            coord: mesh.coord,
+            page: mesh.page,
+            geometry: Arc::new(geometry),
+            offset_m: placement(&source.root, frame, mesh.base_cells, mesh.base_height_m)?,
+            base_cells: mesh.base_cells,
+            base_height_m: mesh.base_height_m,
+            geometry_bytes: bytes,
+            cpu_aux_bytes: mesh.positions.len() * 24,
+            morph_duration_s: if morph_compatible {
+                config.morph_duration_s
+            } else {
+                0.0
+            },
+            surface_positions: Arc::new(mesh.positions),
+            normals: Arc::new(mesh.normals),
+        });
+    }
+    let mut candidate = PreparedTerrainCut {
+        scene_id,
+        owner,
+        asset_identity,
+        revision_id: source.root.revision_id.clone(),
+        root: source.root.clone(),
+        instance,
+        frame,
+        origin_epoch,
+        generation,
+        patches,
+        cpu_page_bytes: decoded,
+        geometry_bytes,
+        morph_compatible,
+        settle_to: None,
+        surface_pages: material_pages,
+        transition_from: previous.as_ref().map(|cut| cut.surface_pages.clone()),
+    };
+    candidate.cpu_page_bytes = cut_page_bytes(&candidate);
+    if candidate.retained_bytes() > config.max_cpu_bytes {
+        return Err(terrain_error(
+            "terrain material field pins exceed CPU budget",
+        ));
+    }
+    if let Some(previous) = previous
+        .as_deref()
+        .filter(|previous| has_coarsening(previous, &candidate))
+    {
+        if config.morph_duration_s > 0.0 {
+            // Moving the focus can refine one region while coarsening another.
+            // Keep the finer topology in each region, rather than making an old
+            // coarse patch cover arbitrarily many new material pages.
+            let common_pages = common_refinement_pages(previous, &candidate);
+            if common_pages.len() > config.max_pages {
+                return Err(terrain_error(
+                    "terrain transition common refinement exceeds page budget",
+                ));
+            }
+            // Reserve both published stages and their temporary endpoint
+            // vectors before allocating either coarsening mesh. The currently
+            // visible cut is already charged separately by the caller.
+            let common_vertices = common_pages
+                .len()
+                .checked_mul((n + 1) * (n + 1) + 4 * n)
+                .ok_or_else(|| terrain_error("terrain transition vertex overflow"))?;
+            let common_indices = common_pages
+                .len()
+                .checked_mul(6 * n * n + 12 * n)
+                .ok_or_else(|| terrain_error("terrain transition index overflow"))?;
+            let new_vertices: usize = candidate
+                .patches
+                .iter()
+                .map(|p| p.surface_positions.len())
+                .sum();
+            let final_geometry: usize = candidate
+                .patches
+                .iter()
+                .map(|p| {
+                    p.surface_positions.len() * 64
+                        + p.geometry
+                            .index_attribute()
+                            .map_or(0, |i| i.count as usize * 4)
+                })
+                .sum();
+            let common_geometry = common_vertices * 64 + common_indices * 4;
+            let stage_geometry = common_geometry
+                .checked_add(final_geometry)
+                .ok_or_else(|| terrain_error("terrain transition geometry overflow"))?;
+            let working = candidate
+                .retained_bytes()
+                .checked_add(previous.cpu_page_bytes)
+                .and_then(|v| v.checked_add(candidate.cpu_page_bytes))
+                .and_then(|v| v.checked_add(stage_geometry))
+                .and_then(|v| v.checked_add((common_vertices + new_vertices) * 49))
+                // Tessellation vectors, shared normals and endpoint samples
+                // coexist while the immutable common mesh is assembled.
+                .and_then(|v| v.checked_add(common_vertices * 192 + common_indices * 8))
+                .ok_or_else(|| terrain_error("terrain coarsening reservation overflow"))?;
+            if working > config.max_cpu_bytes || stage_geometry > config.max_geometry_bytes {
+                return Err(terrain_error("two-phase terrain workspace exceeds budget"));
+            }
+            meter.charge(retained + working, 0, source.cached_index_bytes());
+            if let Some(transition) = coarsening_transition(
+                previous,
+                candidate.clone(),
+                &common_pages,
+                common_geometry,
+                config.morph_duration_s,
+            )? {
+                let bytes = transition.retained_bytes();
+                if bytes > config.max_cpu_bytes {
+                    return Err(terrain_error(
+                        "two-phase terrain transition exceeds CPU budget",
+                    ));
+                }
+                meter.charge(retained + bytes, 0, source.cached_index_bytes());
+                validate_cut_material_fields(&transition)?;
+                return Ok(transition);
+            }
+        }
+    }
+    validate_cut_material_fields(&candidate)?;
+    Ok(candidate)
+}
+
+/// Reject a structurally unrenderable field before publication. Renderer byte
+/// and texture-dimension budgets remain its responsibility; the fixed shader
+/// source/layer bounds and complete field coverage are known here. This does
+/// not allocate the RGBA atlases or leave a published cut waiting for an ack
+/// that its renderer can never produce.
+fn validate_cut_material_fields(cut: &PreparedTerrainCut) -> Result<()> {
+    let current: Vec<_> = cut
+        .surface_pages
+        .iter()
+        .map(|page| TerrainWeightSource {
+            coord: page.coord,
+            weights: &page.weights,
+        })
+        .collect();
+    let previous: Vec<_> = cut
+        .transition_from
+        .iter()
+        .filter(|_| cut.morph_compatible)
+        .flatten()
+        .map(|page| TerrainWeightSource {
+            coord: page.coord,
+            weights: &page.weights,
+        })
+        .collect();
+    for patch in &cut.patches {
+        validate_weight_atlas_sources(&cut.root, patch.coord, &current, &previous, 4)
+            .map_err(terrain_error)?;
+    }
+    if let Some(next) = &cut.settle_to {
+        validate_cut_material_fields(next)?;
+    }
+    Ok(())
+}
+
+/// Pages can be pinned by the geometry, the current material field, and the
+/// previous material field. Count each allocation once within this cut.
+fn cut_page_bytes(cut: &PreparedTerrainCut) -> usize {
+    let mut seen = BTreeSet::new();
+    let geometry = cut
+        .patches
+        .iter()
+        .map(|patch| &patch.page)
+        .filter(|page| seen.insert(Arc::as_ptr(page) as usize))
+        .map(|page| page.decoded_bytes())
+        .sum::<usize>();
+    let mut seen = BTreeSet::new();
+    geometry
+        + cut
+            .surface_pages
+            .iter()
+            .chain(cut.transition_from.iter().flatten())
+            .filter(|page| seen.insert(Arc::as_ptr(&page.weights) as usize))
+            .map(|page| page.decoded_bytes())
+            .sum::<usize>()
+}
+
+fn rebase_cut(
+    cut: &PreparedTerrainCut,
+    frame: TerrainQueryFrame,
+    epoch: u64,
+    instance: &TerrainInstance,
+) -> Result<Arc<PreparedTerrainCut>> {
+    let mut rebased = cut.clone();
+    rebased.frame = frame;
+    rebased.origin_epoch = epoch;
+    rebased.instance = instance.clone();
+    for patch in &mut rebased.patches {
+        patch.offset_m = placement(&cut.root, frame, patch.base_cells, patch.base_height_m)?;
+    }
+    rebased.settle_to = cut
+        .settle_to
+        .as_ref()
+        .map(|next| rebase_cut(next, frame, epoch, instance))
+        .transpose()?;
+    Ok(Arc::new(rebased))
+}
+
+fn has_coarsening(old: &PreparedTerrainCut, new: &PreparedTerrainCut) -> bool {
+    old.patches.iter().any(|old| {
+        new.patches.iter().any(|new| {
+            old.coord.lod < new.coord.lod
+                && old
+                    .coord
+                    .x
+                    .div_euclid(1i64 << (new.coord.lod - old.coord.lod))
+                    == new.coord.x
+                && old
+                    .coord
+                    .z
+                    .div_euclid(1i64 << (new.coord.lod - old.coord.lod))
+                    == new.coord.z
+        })
+    })
+}
+
+/// Dyadic quadtree pages are either disjoint or nested. Removing every page
+/// with a finer descendant in either cut leaves exactly their common cover.
+/// Rebuild seams for this cover: an existing mesh's neighbour topology may no
+/// longer match after combining the two independently balanced cuts.
+fn common_refinement_pages(
+    old: &PreparedTerrainCut,
+    new: &PreparedTerrainCut,
+) -> BTreeMap<PageCoord, Arc<TerrainPage>> {
+    let mut pages: BTreeMap<_, _> = old
+        .patches
+        .iter()
+        .chain(&new.patches)
+        .map(|patch| (patch.coord, patch.page.clone()))
+        .collect();
+    let coords: Vec<_> = pages.keys().copied().collect();
+    pages.retain(|coarse, _| {
+        !coords.iter().any(|fine| {
+            fine.lod < coarse.lod
+                && fine.x.div_euclid(1i64 << (coarse.lod - fine.lod)) == coarse.x
+                && fine.z.div_euclid(1i64 << (coarse.lod - fine.lod)) == coarse.z
+        })
+    });
+    pages
+}
+
+fn clone_geometry(geometry: &Geometry) -> Geometry {
+    let mut result = Geometry::new();
+    for (name, attribute) in geometry.attributes() {
+        result.set_attribute(name, attribute.clone());
+    }
+    *result.index_attribute_mut() = geometry.index_attribute().cloned();
+    result.bounding_box = geometry.bounding_box;
+    result.bounding_sphere = geometry.bounding_sphere;
+    result
+}
+
+fn referenced_vertices(geometry: &Geometry, count: usize) -> Vec<bool> {
+    let mut referenced = vec![false; count];
+    if let Some(data) = geometry
+        .index_attribute()
+        .and_then(|index| index.data.as_ref())
+    {
+        for bytes in data.chunks_exact(4) {
+            referenced[u32::from_le_bytes(bytes.try_into().unwrap()) as usize] = true;
+        }
+    }
+    referenced
+}
+
+fn mapped_patch_surface(
+    root: &Root,
+    patch: &PreparedTerrainPatch,
+    target: &PreparedTerrainCut,
+) -> Option<(Vec<[f32; 3]>, Vec<[f32; 3]>)> {
+    let mut positions = (*patch.surface_positions).clone();
+    let mut normals = (*patch.normals).clone();
+    let referenced = referenced_vertices(&patch.geometry, positions.len());
+    for i in 0..positions.len() {
+        if !referenced[i] {
+            continue;
+        }
+        let key = [
+            patch.base_cells[0]
+                + (f64::from(positions[i][0]) / root.grid.cell_size_m[0]).round() as i64,
+            patch.base_cells[1]
+                + (f64::from(positions[i][2]) / root.grid.cell_size_m[1]).round() as i64,
+        ];
+        let (y, normal) = sample_cut_vertex(target, key)?;
+        positions[i][1] = (y - patch.base_height_m) as f32;
+        normals[i] = normal;
+    }
+    Some((positions, normals))
+}
+
+fn install_morph(geometry: &mut Geometry, from: &[[f32; 3]], normals: &[[f32; 3]]) {
+    geometry.set_attribute(
+        "terrain_morph_position",
+        Attribute::new_planar(from, wgpu::VertexFormat::Float32x3),
+    );
+    geometry.set_attribute(
+        "terrain_morph_normal",
+        Attribute::new_planar(normals, wgpu::VertexFormat::Float32x3),
+    );
+    for &position in from {
+        let position = glam::Vec3::from_array(position);
+        geometry.bounding_box.min = geometry.bounding_box.min.min(position);
+        geometry.bounding_box.max = geometry.bounding_box.max.max(position);
+    }
+    geometry.bounding_sphere.center = geometry.bounding_box.center();
+    geometry.bounding_sphere.radius = geometry.bounding_box.size().length() * 0.5;
+}
+
+fn coarsening_transition(
+    previous: &PreparedTerrainCut,
+    mut candidate: PreparedTerrainCut,
+    common_pages: &BTreeMap<PageCoord, Arc<TerrainPage>>,
+    common_geometry_budget: usize,
+    duration: f32,
+) -> Result<Option<PreparedTerrainCut>> {
+    let mut transition = candidate.clone();
+    transition.patches.clear();
+    transition.geometry_bytes = 0;
+    transition.morph_compatible = true;
+    for mut mesh in build_meshes(&candidate.root, common_pages, common_geometry_budget)? {
+        let Some((from_positions, from_normals)) =
+            morph_positions(&candidate.root, &mesh, previous)
+        else {
+            return Ok(None);
+        };
+        let Some((positions, normals)) = morph_positions(&candidate.root, &mesh, &candidate) else {
+            return Ok(None);
+        };
+        mesh.positions = positions;
+        mesh.normals = normals;
+        let mut geometry = mesh.geometry(None);
+        install_morph(&mut geometry, &from_positions, &from_normals);
+        let bytes = mesh.positions.len() * 64
+            + geometry
+                .index_attribute()
+                .map_or(0, |indices| indices.count as usize * 4);
+        let patch = PreparedTerrainPatch {
+            coord: mesh.coord,
+            page: mesh.page,
+            geometry: Arc::new(geometry),
+            geometry_bytes: bytes,
+            cpu_aux_bytes: mesh.positions.len() * 24,
+            surface_positions: Arc::new(mesh.positions),
+            normals: Arc::new(mesh.normals),
+            morph_duration_s: duration,
+            base_cells: mesh.base_cells,
+            base_height_m: mesh.base_height_m,
+            offset_m: placement(
+                &candidate.root,
+                candidate.frame,
+                mesh.base_cells,
+                mesh.base_height_m,
+            )?,
+        };
+        transition.geometry_bytes += bytes;
+        transition.patches.push(patch);
+    }
+    // The second stage begins at the fully coarsened first-stage surface.
+    for patch in &mut candidate.patches {
+        let Some((positions, normals)) = mapped_patch_surface(&candidate.root, patch, &transition)
+        else {
+            return Ok(None);
+        };
+        let mut geometry = clone_geometry(&patch.geometry);
+        install_morph(&mut geometry, &positions, &normals);
+        patch.geometry = Arc::new(geometry);
+        patch.morph_duration_s = duration;
+        patch.geometry_bytes = patch.surface_positions.len() * 64
+            + patch
+                .geometry
+                .index_attribute()
+                .map_or(0, |indices| indices.count as usize * 4);
+    }
+    candidate.geometry_bytes = candidate
+        .patches
+        .iter()
+        .map(|patch| patch.geometry_bytes)
+        .sum();
+    candidate.morph_compatible = true;
+    // Stage one already reached this material field. A duplicate previous
+    // field adds no transition and can exceed the bounded atlas source count.
+    candidate.transition_from = None;
+    candidate.cpu_page_bytes = cut_page_bytes(&candidate);
+    candidate.generation = candidate
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| terrain_error("terrain transition generation exhausted"))?;
+    transition.cpu_page_bytes = cut_page_bytes(&transition);
+    transition.settle_to = Some(Arc::new(candidate));
+    Ok(Some(transition))
+}
+
+fn cancelled(token: &AssetReadCancellation) -> Result<()> {
+    if token.is_cancelled() {
+        Err(terrain_error("terrain preparation cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_cut(
+    source: &TerrainSource,
+    frame: TerrainQueryFrame,
+    focuses: &[TerrainFocus],
+    config: &TerrainRuntimeConfig,
+    previous: Option<&PreparedTerrainCut>,
+    token: AssetReadCancellation,
+    initial_read_bytes: u64,
+    meter: &WorkMeter,
+    retained: usize,
+) -> Result<BTreeSet<PageCoord>> {
+    let root = &source.root;
+    let bounds = root
+        .base_tile_bounds
+        .at_lod(root.grid.max_lod)
+        .map_err(terrain_error)?;
+    if bounds.count().map_err(terrain_error)? as usize > config.max_pages {
+        return Err(terrain_error("coarsest terrain cover exceeds page budget"));
+    }
+    let mut queue = Vec::new();
+    for z in bounds.min_z..bounds.max_z_exclusive {
+        for x in bounds.min_x..bounds.max_x_exclusive {
+            queue.push(PageCoord {
+                lod: root.grid.max_lod,
+                x,
+                z,
+            });
+        }
+    }
+    let mut cut = BTreeSet::new();
+    while let Some(coord) = queue.pop() {
+        cancelled(&token)?;
+        let reference = root
+            .container(coord.location(&root.grid))
+            .ok_or_else(|| terrain_error("missing terrain index"))?;
+        let index_memory = index_memory_reservation(reference.index_byte_length);
+        if index_memory > config.max_index_bytes
+            || reference.index_byte_length > config.max_inflight_bytes
+        {
+            return Err(terrain_error(
+                "terrain index exceeds metadata/in-flight budget",
+            ));
+        }
+        if source
+            .stats()
+            .bytes_read
+            .saturating_sub(initial_read_bytes)
+            .checked_add(reference.index_byte_length)
+            .is_none_or(|bytes| bytes > config.max_request_bytes)
+        {
+            return Err(terrain_error(
+                "terrain metadata request exceeds read budget",
+            ));
+        }
+        let workspace = reference.index_byte_length.saturating_add(index_memory);
+        if workspace > config.max_cpu_bytes as u64 {
+            return Err(terrain_error(
+                "terrain metadata decode workspace exceeds CPU budget",
+            ));
+        }
+        meter.charge(
+            retained + workspace as usize,
+            reference.index_byte_length,
+            source.cached_index_bytes(),
+        );
+        let index = source
+            .index(coord.location(&root.grid), token.clone())
+            .await?;
+        meter
+            .index
+            .fetch_max(source.cached_index_bytes(), Ordering::Relaxed);
+        let height = index
+            .entries
+            .iter()
+            .find(|e| e.key == (PageKey { kind: HGHT, coord }))
+            .ok_or_else(|| terrain_error("missing terrain height metadata"))?
+            .metadata;
+        let coverage = index
+            .entries
+            .iter()
+            .find(|e| e.key == (PageKey { kind: COVR, coord }))
+            .ok_or_else(|| terrain_error("missing terrain coverage metadata"))?
+            .metadata;
+        let previously_refined = previous.is_some_and(|cut| {
+            cut.patches.iter().any(|patch| {
+                patch.coord.lod < coord.lod
+                    && patch
+                        .coord
+                        .x
+                        .div_euclid(1i64 << (coord.lod - patch.coord.lod))
+                        == coord.x
+                    && patch
+                        .coord
+                        .z
+                        .div_euclid(1i64 << (coord.lod - patch.coord.lod))
+                        == coord.z
+            })
+        });
+        let refine = coord.lod > 0
+            && (coverage.coverage_error_m > 0.0
+                || focuses.iter().any(|focus| {
+                    let distance = page_distance(root, frame, coord, focus.position_m);
+                    let radius = if previously_refined {
+                        focus.unload_radius_m
+                    } else {
+                        focus.load_radius_m
+                    };
+                    distance <= radius
+                        || height.height_error_m * focus.pixel_scale / distance.max(1.0)
+                            > focus.max_error_pixels * if previously_refined { 0.75 } else { 1.0 }
+                }));
+        if refine {
+            queue.extend(children(root, coord)?);
+        } else {
+            cut.insert(coord);
+        }
+        if queue.len() + cut.len() > config.max_pages {
+            return Err(terrain_error(
+                "terrain error/coverage closure exceeds page budget",
+            ));
+        }
+    }
+    loop {
+        let coarse = cut.iter().find_map(|a| {
+            cut.iter()
+                .find(|b| a.lod > b.lod + 1 && adjacent(*a, **b, i64::from(root.grid.tile_cells)))
+                .map(|_| *a)
+        });
+        let Some(coarse) = coarse else {
+            break;
+        };
+        cut.remove(&coarse);
+        cut.extend(children(root, coarse)?);
+        if cut.len() > config.max_pages {
+            return Err(terrain_error(
+                "balanced terrain closure exceeds page budget",
+            ));
+        }
+    }
+    Ok(cut)
+}
+fn children(root: &Root, coord: PageCoord) -> Result<Vec<PageCoord>> {
+    let mut result = Vec::with_capacity(4);
+    for z in 0..2 {
+        for x in 0..2 {
+            let child = PageCoord {
+                lod: coord.lod - 1,
+                x: coord.x * 2 + x,
+                z: coord.z * 2 + z,
+            };
+            if root.contains_page(child).map_err(terrain_error)? {
+                result.push(child);
+            }
+        }
+    }
+    Ok(result)
+}
+fn page_distance(
+    root: &Root,
+    frame: TerrainQueryFrame,
+    coord: PageCoord,
+    position: [f64; 3],
+) -> f64 {
+    let size = i64::from(root.grid.tile_cells) << coord.lod;
+    let base = [coord.x * size, coord.z * size];
+    let offset = placement(root, frame, base, 0.0).unwrap_or([f64::INFINITY; 3]);
+    let dx = (offset[0] - position[0])
+        .max(0.0)
+        .max(position[0] - offset[0] - size as f64 * root.grid.cell_size_m[0]);
+    let dz = (offset[2] - position[2])
+        .max(0.0)
+        .max(position[2] - offset[2] - size as f64 * root.grid.cell_size_m[1]);
+    dx.hypot(dz)
+}
+fn priority(
+    root: &Root,
+    frame: TerrainQueryFrame,
+    coord: PageCoord,
+    focuses: &[TerrainFocus],
+) -> f64 {
+    focuses
+        .iter()
+        .map(|focus| {
+            f64::from(focus.priority) * 1e9
+                + 1e6 / (1.0 + page_distance(root, frame, coord, focus.position_m))
+        })
+        .fold(0.0, f64::max)
+}
+
+fn morph_positions(
+    root: &Arc<Root>,
+    mesh: &MeshData,
+    previous: &PreparedTerrainCut,
+) -> Option<(Vec<[f32; 3]>, Vec<[f32; 3]>)> {
+    if !Arc::ptr_eq(&previous.root, root) {
+        return None;
+    }
+    let mut positions = mesh.positions.clone();
+    let mut normals = mesh.normals.clone();
+    let mut referenced = vec![false; positions.len()];
+    for &vertex in &mesh.indices {
+        referenced[vertex as usize] = true;
+    }
+    for (i, key) in mesh.keys.iter().enumerate() {
+        if !referenced[i] {
+            continue;
+        }
+        let (y, normal) = sample_cut_vertex(previous, *key)?;
+        positions[i][1] = (y - mesh.base_height_m) as f32;
+        normals[i] = normal;
+    }
+    Some((positions, normals))
+}
+
+fn sample_cut_vertex(previous: &PreparedTerrainCut, key: [i64; 2]) -> Option<(f64, [f32; 3])> {
+    let n = previous.root.grid.tile_cells as usize;
+    let stride = n + 1;
+    for old in previous.patches.iter().filter(|patch| {
+        let size = (n as i64) << patch.coord.lod;
+        key[0] >= patch.base_cells[0]
+            && key[0] <= patch.base_cells[0] + size
+            && key[1] >= patch.base_cells[1]
+            && key[1] <= patch.base_cells[1] + size
+    }) {
+        let step = (1i64 << old.coord.lod) as f64;
+        let u = (i128::from(key[0]) - i128::from(old.base_cells[0])) as f64 / step;
+        let v = (i128::from(key[1]) - i128::from(old.base_cells[1])) as f64 / step;
+        let x0 = (u.floor() as usize).min(n - 1);
+        let z0 = (v.floor() as usize).min(n - 1);
+        for z in [z0, z0.saturating_sub(1)] {
+            for x in [x0, x0.saturating_sub(1)] {
+                if u < x as f64
+                    || u > x as f64 + 1.0
+                    || v < z as f64
+                    || v > z as f64 + 1.0
+                    || old.page.coverage.cells[z * n + x] != Coverage::Solid
+                {
+                    continue;
+                }
+                let fx = u - x as f64;
+                let fz = v - z as f64;
+                let a = z * stride + x;
+                let (indices, weights) = if fx >= fz {
+                    ([a, a + 1, a + stride + 1], [1.0 - fx, fx - fz, fz])
+                } else {
+                    ([a, a + stride, a + stride + 1], [1.0 - fz, fz - fx, fx])
+                };
+                let mut y = old.base_height_m;
+                let mut normal = glam::DVec3::ZERO;
+                for corner in 0..3 {
+                    y += f64::from(old.surface_positions[indices[corner]][1]) * weights[corner];
+                    normal += glam::Vec3::from_array(old.normals[indices[corner]]).as_dvec3()
+                        * weights[corner];
+                }
+                return Some((y, normal.normalize_or_zero().as_vec3().to_array()));
+            }
+        }
+    }
+    None
+}

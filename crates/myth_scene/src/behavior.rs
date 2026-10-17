@@ -200,6 +200,11 @@ impl BehaviorStorage {
 }
 
 impl Scene {
+    pub(crate) fn has_origin_sensitive_behaviors(&self) -> bool {
+        !self.behaviors.instances.is_empty()
+            || self.behaviors.active.is_some()
+            || !self.behaviors.pending.is_empty()
+    }
     /// Register an already constructed native instance. Construction and adding
     /// it do not execute lifecycle callbacks. Duplicate identities are rejected.
     pub fn add_behavior<L: SceneLogic>(

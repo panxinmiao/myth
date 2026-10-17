@@ -1,10 +1,17 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use myth_core::{AssetError, Error, Result};
 use myth_resources::{TerrainAsset, TerrainHandle};
 use myth_terrain::{
-    COVR, ContainerIndex, ContainerLocation, CoveragePage, HGHT, HeightPage, MAX_ROOT_BYTES,
-    PageCoord, PageKey, PagePayload, Root, WGHT, WeightPage,
+    COVR, ContainerIndex, ContainerLocation, CoveragePage, DIRECTORY_ENTRY_BYTES, DirectoryEntry,
+    HEADER_BYTES, HGHT, HeightPage, MAX_ROOT_BYTES, PageCoord, PageKey, PagePayload, Root, WGHT,
+    WeightPage,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -19,6 +26,17 @@ use crate::{
 
 pub(crate) fn terrain_error(error: impl std::fmt::Display) -> Error {
     Error::Asset(AssetError::InvalidData(format!("terrain: {error}")))
+}
+
+fn index_memory_bytes(index: &ContainerIndex) -> u64 {
+    (std::mem::size_of::<ContainerIndex>()
+        + index.entries.capacity() * std::mem::size_of::<DirectoryEntry>()) as u64
+}
+
+pub(crate) fn index_memory_reservation(prefix_bytes: u64) -> u64 {
+    std::mem::size_of::<ContainerIndex>() as u64
+        + prefix_bytes.saturating_sub(HEADER_BYTES as u64) / DIRECTORY_ENTRY_BYTES as u64
+            * std::mem::size_of::<DirectoryEntry>() as u64
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -74,6 +92,18 @@ impl TerrainPage {
     }
 }
 
+/// Material residency is independent of geometry and collision LOD.
+#[derive(Debug)]
+pub struct TerrainMaterialPage {
+    pub coord: PageCoord,
+    pub weights: Arc<WeightPage>,
+}
+impl TerrainMaterialPage {
+    pub fn decoded_bytes(&self) -> usize {
+        self.weights.palette.len() * 4 + self.weights.weights.len()
+    }
+}
+
 /// Immutable root and range reader. Only visited container indices are cached.
 pub struct TerrainSource {
     pub root: Arc<Root>,
@@ -81,6 +111,7 @@ pub struct TerrainSource {
     reader: AssetReaderVariant,
     indices: Mutex<BTreeMap<ContainerLocation, Arc<ContainerIndex>>>,
     stats: Mutex<TerrainIoStats>,
+    index_cache_budget: AtomicU64,
 }
 
 impl TerrainSource {
@@ -103,6 +134,7 @@ impl TerrainSource {
             reader,
             indices: Mutex::new(BTreeMap::new()),
             stats: Mutex::new(stats),
+            index_cache_budget: AtomicU64::new(64 * 1024 * 1024),
         })
     }
 
@@ -120,15 +152,40 @@ impl TerrainSource {
     pub fn cached_index_bytes(&self) -> u64 {
         self.indices
             .lock()
-            .keys()
-            .filter_map(|location| self.root.container(*location))
-            .map(|container| container.index_byte_length)
+            .values()
+            .map(|index| index_memory_bytes(index))
             .sum()
     }
 
     /// Discards metadata cache without changing the immutable root or counters.
     pub fn clear_index_cache(&self) {
         self.indices.lock().clear();
+    }
+
+    /// Bounds shared cached metadata. Existing immutable index users retain
+    /// their allocations until their read completes; payload pins are separate.
+    pub fn set_index_cache_budget(&self, bytes: u64) {
+        self.index_cache_budget.store(bytes, Ordering::Release);
+        let mut indices = self.indices.lock();
+        self.trim_indices(&mut indices, bytes);
+    }
+
+    fn trim_indices(
+        &self,
+        indices: &mut BTreeMap<ContainerLocation, Arc<ContainerIndex>>,
+        budget: u64,
+    ) {
+        let mut bytes: u64 = indices
+            .values()
+            .map(|index| index_memory_bytes(index))
+            .sum();
+        while bytes > budget {
+            let Some((&location, index)) = indices.first_key_value() else {
+                break;
+            };
+            bytes = bytes.saturating_sub(index_memory_bytes(index));
+            indices.remove(&location);
+        }
     }
 
     pub async fn index(
@@ -165,7 +222,12 @@ impl TerrainSource {
             stats.record(&reference.uri, 0, read.bytes().len() as u64, "index");
             stats.indices_decoded += 1;
         }
-        self.indices.lock().insert(location, index.clone());
+        let mut indices = self.indices.lock();
+        indices.insert(location, index.clone());
+        self.trim_indices(
+            &mut indices,
+            self.index_cache_budget.load(Ordering::Acquire),
+        );
         Ok(index)
     }
 
@@ -224,6 +286,109 @@ impl TerrainSource {
             coverage,
             weights,
         })
+    }
+
+    /// Reads only the independently selected weight payload.
+    pub async fn read_material_page(
+        &self,
+        coord: PageCoord,
+        cancellation: AssetReadCancellation,
+    ) -> Result<Arc<TerrainMaterialPage>> {
+        let location = coord.location(&self.root.grid);
+        let index = self.index(location, cancellation.clone()).await?;
+        let reference = self
+            .root
+            .container(location)
+            .ok_or_else(|| terrain_error("missing material container"))?;
+        let entry = index
+            .entries
+            .iter()
+            .find(|entry| entry.key == (PageKey { kind: WGHT, coord }))
+            .ok_or_else(|| terrain_error("missing material weight payload"))?;
+        let PagePayload::Weight(weights) = read_terrain_payload(
+            &self.reader,
+            &reference.uri,
+            reference.byte_length,
+            &self.root,
+            entry,
+            cancellation,
+        )
+        .await?
+        else {
+            return Err(terrain_error("invalid material WGHT type"));
+        };
+        let mut stats = self.stats.lock();
+        stats.record(
+            &reference.uri,
+            entry.payload_offset,
+            entry.stored_bytes,
+            "material-WGHT",
+        );
+        stats.payloads_decoded += 1;
+        Ok(Arc::new(TerrainMaterialPage {
+            coord,
+            weights: Arc::new(weights),
+        }))
+    }
+
+    /// Loads the authoritative LOD0 surface used by collision. Material
+    /// weights are deliberately not requested, decoded, or retained.
+    pub async fn read_surface_page(
+        &self,
+        coord: PageCoord,
+        cancellation: AssetReadCancellation,
+    ) -> Result<Arc<myth_terrain::TerrainSurfacePage>> {
+        if coord.lod != 0 {
+            return Err(terrain_error("collision pages must be LOD0"));
+        }
+        let location = coord.location(&self.root.grid);
+        let index = self.index(location, cancellation.clone()).await?;
+        let reference = self
+            .root
+            .container(location)
+            .ok_or_else(|| terrain_error("missing collision container"))?;
+        let mut payloads = Vec::with_capacity(2);
+        for (kind, purpose) in [(HGHT, "collision-HGHT"), (COVR, "collision-COVR")] {
+            if cancellation.is_cancelled() {
+                return Err(terrain_error("collision page read cancelled"));
+            }
+            let entry = index
+                .entries
+                .iter()
+                .find(|entry| entry.key == (PageKey { kind, coord }))
+                .ok_or_else(|| terrain_error("missing collision surface payload"))?;
+            let payload = read_terrain_payload(
+                &self.reader,
+                &reference.uri,
+                reference.byte_length,
+                &self.root,
+                entry,
+                cancellation.clone(),
+            )
+            .await?;
+            {
+                let mut stats = self.stats.lock();
+                stats.record(
+                    &reference.uri,
+                    entry.payload_offset,
+                    entry.stored_bytes,
+                    purpose,
+                );
+                stats.payloads_decoded += 1;
+            }
+            payloads.push(payload);
+        }
+        let PagePayload::Coverage(coverage) = payloads.pop().unwrap() else {
+            return Err(terrain_error("invalid collision COVR type"));
+        };
+        let PagePayload::Height(height) = payloads.pop().unwrap() else {
+            return Err(terrain_error("invalid collision HGHT type"));
+        };
+        Ok(Arc::new(myth_terrain::TerrainSurfacePage {
+            coord,
+            height: Arc::new(height),
+            coverage: Arc::new(coverage),
+        }))
     }
 }
 

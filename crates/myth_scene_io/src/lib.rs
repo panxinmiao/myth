@@ -8,7 +8,8 @@
 //! enable state and selectable execution phases. Version 7 adds native resident
 //! Gaussian sources. Version 8 adds action-referencing scene sequences.
 //! Version 9 adds portable terrain sources and authored terrain instances.
-//! Versions 1 through 8 are upgraded while retaining authored
+//! Version 10 persists the integer world origin for rebased local coordinates.
+//! Versions 1 through 9 are upgraded while retaining authored
 //! identities, values and animation sample references; v6 behavior IDs stay intact.
 
 pub mod animation;
@@ -31,6 +32,7 @@ mod runtime;
 pub mod sequence;
 pub mod terrain;
 pub mod world_marker;
+pub mod world_origin;
 
 pub use animation::*;
 pub use animation_storage::*;
@@ -49,6 +51,7 @@ pub use runtime::*;
 pub use sequence::*;
 pub use terrain::*;
 pub use world_marker::*;
+pub use world_origin::*;
 
 /// Application-provided factories/codecs for executable behavior and custom
 /// Rust material types. Registry implementations are never stored in a scene.

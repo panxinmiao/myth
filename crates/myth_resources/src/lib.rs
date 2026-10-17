@@ -25,6 +25,7 @@ pub mod bloom;
 pub mod buffer;
 pub mod builder;
 pub mod character_collision;
+pub mod composite_collision;
 pub mod fxaa;
 #[cfg(feature = "3dgs")]
 pub mod gaussian_splat;
@@ -48,8 +49,11 @@ pub mod ssss;
 pub mod taa;
 #[cfg(feature = "terrain")]
 pub mod terrain;
+#[cfg(feature = "terrain")]
+pub mod terrain_collision;
 pub mod texture;
 pub mod tone_mapping;
+pub mod triangle_collision;
 pub mod uniforms;
 pub mod version_tracker;
 #[cfg(feature = "3dgs-voxel")]
@@ -90,6 +94,7 @@ pub use character_collision::{
     CharacterCollisionQueryError, CharacterCollisionTransform, CharacterCollisionTransformError,
     OrientedCapsule, TransformedCollision, VerticalCapsule,
 };
+pub use composite_collision::{CollisionRecoveryLimits, CompositeCollision};
 pub use fxaa::{FxaaQuality, FxaaSettings};
 #[cfg(feature = "3dgs")]
 pub use gaussian_splat::{
@@ -115,8 +120,11 @@ pub use ssss::{FeatureId, SssProfile, SssProfileData, SssRegistry, SsssSettings}
 pub use taa::TaaSettings;
 #[cfg(feature = "terrain")]
 pub use terrain::TerrainAsset;
+#[cfg(feature = "terrain")]
+pub use terrain_collision::TerrainCollisionQuery;
 pub use texture::{Texture, TextureSampler};
 pub use tone_mapping::{AgxLook, ToneMappingMode, ToneMappingSettings};
+pub use triangle_collision::TriangleMeshCollider;
 pub use uniforms::{Mat3Uniform, WgslType};
 #[cfg(feature = "3dgs-voxel")]
 pub use voxel_collision::{

@@ -22,12 +22,20 @@
 //   - roughness_factor: f32
 //   - material: SurfaceContext
 
+$$ if USE_TERRAIN_MATERIAL
+var metalness_factor: f32 = terrain_surface.metalness;
+$$ else
 var metalness_factor: f32 = u_material.metalness;
+$$ endif
 $$ if HAS_METALNESS_MAP is defined
     metalness_factor *= textureSample( t_metalness_map, s_metalness_map, varyings.metalness_map_uv ).b;
 $$ endif
 
+$$ if USE_TERRAIN_MATERIAL
+var roughness_factor: f32 = terrain_surface.roughness;
+$$ else
 var roughness_factor: f32 = u_material.roughness;
+$$ endif
 $$ if HAS_ROUGHNESS_MAP is defined
     roughness_factor *= textureSample( t_roughness_map, s_roughness_map, varyings.roughness_map_uv ).g;
 $$ endif

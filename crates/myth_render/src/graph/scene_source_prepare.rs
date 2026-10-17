@@ -85,6 +85,8 @@ pub(crate) struct SceneSourceRecipe {
     material: MaterialFrameId,
     skeleton: Option<SkeletonKey>,
     model_uniform: DynamicModelUniforms,
+    #[cfg(feature = "terrain")]
+    terrain_runtime: bool,
 }
 
 /// Model-arena result produced in the same stable order as gathered recipes.
@@ -313,6 +315,8 @@ impl SceneSourcePrepareStore {
                 material: material.id(),
                 skeleton: item.skeleton,
                 model_uniform,
+                #[cfg(feature = "terrain")]
+                terrain_runtime: extracted_scene.is_terrain_source(extracted_source.index()),
             });
         }
 
@@ -406,7 +410,17 @@ impl SceneSourcePrepareStore {
                 continue;
             };
             let skeleton = recipe.skeleton.and_then(|key| skeleton_pool.get(key));
-            let Some(mesh) = meshes.get(recipe.node_handle) else {
+            #[cfg(feature = "terrain")]
+            let terrain_mesh = recipe
+                .terrain_runtime
+                .then(|| myth_resources::Mesh::new(geometry.key.handle, material.handle()));
+            #[cfg(feature = "terrain")]
+            let mesh = terrain_mesh
+                .as_ref()
+                .or_else(|| meshes.get(recipe.node_handle));
+            #[cfg(not(feature = "terrain"))]
+            let mesh = meshes.get(recipe.node_handle);
+            let Some(mesh) = mesh else {
                 continue;
             };
             if (mesh.geometry, mesh.material) != (geometry.key.handle, material.handle()) {
@@ -626,6 +640,8 @@ impl SceneSourcePrepareStore {
             material: MaterialFrameId::from_index(index),
             skeleton,
             model_uniform: DynamicModelUniforms::default(),
+            #[cfg(feature = "terrain")]
+            terrain_runtime: false,
         });
         self.phase = SceneSourcePreparePhase::Gathered;
         id

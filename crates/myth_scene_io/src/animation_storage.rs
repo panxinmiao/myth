@@ -101,6 +101,11 @@ pub struct SceneFileDocument {
     roots: Vec<NodeId>,
     active_camera: Option<NodeId>,
     settings: SceneSettingsDocument,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::WorldOriginDocument::is_default"
+    )]
+    world_origin: crate::WorldOriginDocument,
     #[serde(default)]
     animation: StoredAnimation,
     #[serde(default)]
@@ -137,7 +142,7 @@ impl SceneFileDocument {
                     .map(|(id, clip)| (id.clone(), StoredClip::Inline(clip.clone())))
                     .collect(),
             )
-        } else if matches!(version, 4..=8) {
+        } else if matches!(version, 4..=9) {
             let mut value: serde_json::Value = serde_json::from_str(json)?;
             crate::document::validate_asset_source_versions(&value, u64::from(version))?;
             if version <= 5 {
@@ -384,6 +389,7 @@ impl SceneFileDocument {
             roots: document.roots.clone(),
             active_camera: document.active_camera.clone(),
             settings: document.settings.clone(),
+            world_origin: document.world_origin.clone(),
             animation: StoredAnimation {
                 skeletons: document.animation.skeletons.clone(),
                 skins: document.animation.skins.clone(),
@@ -409,6 +415,7 @@ impl SceneFileDocument {
             roots: self.roots.clone(),
             active_camera: self.active_camera.clone(),
             settings: self.settings.clone(),
+            world_origin: self.world_origin.clone(),
             animation: AnimationDocument {
                 skeletons: self.animation.skeletons.clone(),
                 skins: self.animation.skins.clone(),

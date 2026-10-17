@@ -47,6 +47,7 @@ fn terrain_wire_contract_requires_version_nine_and_decimal_string_addresses() {
     for version in 1..=8 {
         let mut legacy = value.clone();
         legacy["version"] = version.into();
+        legacy.as_object_mut().unwrap().remove("world_origin");
         for error in [
             SceneDocument::from_json(&legacy.to_string()).unwrap_err(),
             SceneFileDocument::from_json(&legacy.to_string()).unwrap_err(),
