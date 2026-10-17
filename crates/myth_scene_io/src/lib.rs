@@ -9,7 +9,8 @@
 //! Gaussian sources. Version 8 adds action-referencing scene sequences.
 //! Version 9 adds portable terrain sources and authored terrain instances.
 //! Version 10 persists the integer world origin for rebased local coordinates.
-//! Versions 1 through 9 are upgraded while retaining authored
+//! Version 11 adds authored terrain content prototype bindings.
+//! Versions 1 through 10 are upgraded while retaining authored
 //! identities, values and animation sample references; v6 behavior IDs stay intact.
 
 pub mod animation;

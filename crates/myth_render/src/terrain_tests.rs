@@ -616,4 +616,335 @@ mod terrain_gpu {
         assert!(renderer.terrain_stats().is_settled);
         renderer.readback_pixels().unwrap();
     }
+
+    #[test]
+    fn terrain_content_live_budget_and_visibility_changes_revoke_old_interactions() {
+        use myth_scene::TerrainContentPrototypeBinding;
+        use myth_terrain::content::*;
+        let fixture = Fixture::new();
+        let source =
+            myth_terrain::cook::read_dataset(&fixture.0.join("source.myth-terrain")).unwrap();
+        let base = [
+            source.root.base_tile_bounds.min_x * i64::from(source.root.grid.tile_cells),
+            source.root.base_tile_bounds.min_z * i64::from(source.root.grid.tile_cells),
+        ];
+        let description = ContentSource {
+            version: CONTENT_VERSION,
+            dataset_id: source.root.dataset_id.clone(),
+            terrain_grid_id: source.root.grid_id.clone(),
+            kind: ContentKind::Tree,
+            cell_span: 16,
+            recipe: ContentRecipe {
+                namespace: "88888888-8888-4888-8888-888888888881".into(),
+                version: 1,
+                seed: 7,
+            },
+            prototypes: vec![ContentPrototype {
+                id: 1,
+                kind: ContentKind::Tree,
+                resource_uri: "fixture/box".into(),
+                binding_slot: "tree".into(),
+                interactive: true,
+                load_distance_m: 90.,
+            }],
+            rules: Vec::new(),
+            cells: (0..2)
+                .map(|x| ContentSourceCell {
+                    cell: ContentCellKey {
+                        x: base[0].div_euclid(16) + x,
+                        z: base[1].div_euclid(16),
+                    },
+                    field_resolution: 1,
+                    density: vec![0],
+                    exclusion: vec![0],
+                    authored: vec![ContentAuthoredInstance {
+                        id: format!("99999999-9999-4999-8999-99999999999{}", x + 1),
+                        prototype_id: 1,
+                        position_base_cell: [base[0] + x * 16 + 8, base[1] + 8],
+                        offset_m: [0., 3., 0.],
+                        yaw_radians: 0.,
+                        scale: 1.,
+                    }],
+                })
+                .collect(),
+        };
+        let bake = bake_content(&description, &source, None).unwrap();
+        let path = publish_content(&bake, &fixture.0.join("content")).unwrap();
+        let mut runtime = cook(&source, &CookRecipe::default()).unwrap();
+        runtime.root.content_refs.push(
+            bake.manifest
+                .content_ref(format!(
+                    "content/{}",
+                    path.file_name().unwrap().to_str().unwrap()
+                ))
+                .unwrap(),
+        );
+        publish(
+            &mut runtime,
+            &fixture.0.join("world.myth-terrain"),
+            3,
+            PublishFault::None,
+        )
+        .unwrap();
+        let (assets, mut scene, owner, camera) = fixture.scene();
+        let prototype = scene.meshes.iter().next().unwrap().1.clone();
+        let mut instance = scene.terrain_instance(owner).unwrap().clone();
+        instance.content_bindings.insert(
+            "tree".into(),
+            TerrainContentPrototypeBinding {
+                geometry: prototype.geometry,
+                material: prototype.material,
+            },
+        );
+        scene.set_terrain_instance(owner, instance.clone());
+        instance.instance_id = uuid::Uuid::new_v4();
+        scene.add_terrain_instance("second-content-owner", instance);
+        scene
+            .edit_node(camera)
+            .set_position(8., 25., 8.)
+            .look_at(Vec3::new(9., 0., 8.));
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut config = renderer.terrain_config().clone();
+        config.content.max_streams = 2;
+        config.content.residency.max_pages = 1;
+        config.content.residency.load_distance_m = Some(2.);
+        config.content.residency.unload_distance_m = Some(2.);
+        renderer.set_terrain_config(config.clone()).unwrap();
+        let settle_content = |renderer: &mut Renderer, scene: &mut Scene| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            for index in 0..10000 {
+                draw(renderer, scene, camera, &assets, index, 0);
+                let stats = renderer.terrain_content_stats();
+                if stats.is_settled && stats.draw_instances == 2 {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "content timeout: {stats:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            unreachable!()
+        };
+        settle_content(&mut renderer, &mut scene);
+        let captured = renderer.terrain_content_visible_objects()[0].clone();
+        assert!(captured.is_current(&scene, &assets));
+        renderer
+            .set_terrain_content_state(ContentSuppressionSnapshot {
+                instance_id: captured.instance_id,
+                dataset_id: bake.manifest.dataset_id.clone(),
+                namespace: captured.namespace,
+                recipe_version: bake.manifest.recipe.version,
+                recipe_hash: bake.manifest.recipe_hash.clone(),
+                suppressed_ids: std::sync::Arc::new(
+                    [captured.object_id.clone()].into_iter().collect(),
+                ),
+            })
+            .unwrap();
+        assert!(
+            !captured.is_current(&scene, &assets),
+            "suppression must revoke an interaction before the next frame"
+        );
+        draw(&mut renderer, &mut scene, camera, &assets, 10001, 0);
+        assert_eq!(renderer.terrain_content_stats().draw_instances, 1);
+        renderer.clear_terrain_content_state(captured.instance_id, captured.namespace);
+        settle_content(&mut renderer, &mut scene);
+        let previous_frame = renderer.terrain_content_visible_objects()[0].clone();
+        config.content.trees = false;
+        renderer.set_terrain_config(config.clone()).unwrap();
+        draw(&mut renderer, &mut scene, camera, &assets, 10002, 0);
+        assert_eq!(renderer.terrain_content_stats().draw_instances, 0);
+        assert!(!previous_frame.is_current(&scene, &assets));
+        config.content.trees = true;
+        config.content.max_streams = 1;
+        renderer.set_terrain_config(config.clone()).unwrap();
+        draw(&mut renderer, &mut scene, camera, &assets, 10003, 0);
+        assert!(renderer.terrain_content_stats().streams <= 1);
+        config.content.max_streams = 2;
+        renderer.set_terrain_config(config).unwrap();
+        settle_content(&mut renderer, &mut scene);
+        let previous_focus = renderer.terrain_content_visible_objects()[0].clone();
+        // Both adjacent cells enter demand, exceeding the one-cell per-stream
+        // budget. The previous, still-resident page cannot authorize stale draws.
+        scene
+            .edit_node(camera)
+            .set_position(16., 25., 8.)
+            .look_at(Vec3::new(17., 0., 8.));
+        draw(&mut renderer, &mut scene, camera, &assets, 10004, 0);
+        let stats = renderer.terrain_content_stats();
+        assert_eq!(stats.draw_instances, 0);
+        assert!(
+            stats
+                .last_error
+                .as_ref()
+                .is_some_and(|e| e.contains("budget"))
+        );
+        assert!(!stats.is_settled && !previous_focus.is_current(&scene, &assets));
+    }
+
+    #[test]
+    fn terrain_linear_gpu_resources_are_released_on_renderer_drop_and_reconstructed() {
+        use myth_scene::TerrainContentPrototypeBinding;
+        use myth_terrain::linear_content::{
+            LinearContentSource, LinearFeature, LinearKind, LinearPoint, bake_linear_content,
+            publish_linear_content,
+        };
+        let fixture = Fixture::new();
+        let source =
+            myth_terrain::cook::read_dataset(&fixture.0.join("source.myth-terrain")).unwrap();
+        let base = [
+            source.root.base_tile_bounds.min_x * i64::from(source.root.grid.tile_cells),
+            source.root.base_tile_bounds.min_z * i64::from(source.root.grid.tile_cells),
+        ];
+        let point = |x, z, y| LinearPoint {
+            base_cell: [base[0] + x, base[1] + z],
+            offset_m: [0., y, 0.],
+        };
+        let description = LinearContentSource {
+            version: 1,
+            dataset_id: source.root.dataset_id.clone(),
+            terrain_grid_id: source.root.grid_id.clone(),
+            namespace: "88888888-8888-4888-8888-888888888888".into(),
+            features: vec![
+                LinearFeature {
+                    id: "99999999-9999-4999-8999-999999999991".into(),
+                    kind: LinearKind::Bridge,
+                    points: vec![point(10, 18, 8.), point(54, 18, 8.)],
+                    width_m: 6.,
+                    shoulder_m: 0.,
+                    bed_depth_m: 0.,
+                    wall_height_m: 0.,
+                    layer_id: None,
+                    binding_slot: "bridge".into(),
+                },
+                LinearFeature {
+                    id: "99999999-9999-4999-8999-999999999992".into(),
+                    kind: LinearKind::River,
+                    points: vec![point(10, 36, 0.), point(54, 36, 0.)],
+                    width_m: 8.,
+                    shoulder_m: 2.,
+                    bed_depth_m: 2.,
+                    wall_height_m: 0.,
+                    layer_id: None,
+                    binding_slot: "water".into(),
+                },
+            ],
+        };
+        let mut bake = bake_linear_content(&source, &description).unwrap();
+        let path = publish_linear_content(&bake, &fixture.0.join("linear")).unwrap();
+        publish(
+            &mut bake.terrain,
+            &fixture.0.join("linear-source.myth-terrain"),
+            3,
+            PublishFault::None,
+        )
+        .unwrap();
+        let mut runtime = cook(&bake.terrain, &CookRecipe::default()).unwrap();
+        runtime.root.content_refs.push(
+            bake.manifest
+                .content_ref(format!(
+                    "linear/{}",
+                    path.file_name().unwrap().to_str().unwrap()
+                ))
+                .unwrap(),
+        );
+        publish(
+            &mut runtime,
+            &fixture.0.join("world.myth-terrain"),
+            3,
+            PublishFault::None,
+        )
+        .unwrap();
+        let (assets, mut scene, owner, camera) = fixture.scene();
+        let prototype = scene.meshes.iter().next().unwrap().1.geometry;
+        let bridge_material = assets
+            .materials
+            .add(PhysicalMaterial::new(Vec4::new(0.9, 0.65, 0.02, 1.)));
+        let water_material = assets
+            .materials
+            .add(PhysicalMaterial::new(Vec4::new(0.02, 0.1, 0.95, 1.)));
+        let mut instance = scene.terrain_instance(owner).unwrap().clone();
+        instance.content_bindings.insert(
+            "bridge".into(),
+            TerrainContentPrototypeBinding {
+                geometry: prototype,
+                material: bridge_material,
+            },
+        );
+        instance.content_bindings.insert(
+            "water".into(),
+            TerrainContentPrototypeBinding {
+                geometry: prototype,
+                material: water_material,
+            },
+        );
+        scene.set_terrain_instance(owner, instance);
+        let author_meshes = scene.meshes.len();
+        let settle_linear = |renderer: &mut Renderer, scene: &mut Scene| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            for frame in 0..10000 {
+                draw(renderer, scene, camera, &assets, frame, 0);
+                let stats = renderer.terrain_linear_stats();
+                if stats.is_settled && stats.drawn_meshes > 0 && renderer.terrain_stats().is_settled
+                {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "linear resource reconstruction timeout: {stats:?}"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            unreachable!()
+        };
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        settle_linear(&mut renderer, &mut scene);
+        let owned: Vec<_> = renderer
+            .context
+            .as_ref()
+            .unwrap()
+            .render_frame
+            .extracted_scene
+            .render_items
+            .iter()
+            .filter(|item| {
+                item.node_handle == owner
+                    && (item.material == bridge_material || item.material == water_material)
+            })
+            .map(|item| item.geometry)
+            .collect();
+        assert!(owned.len() >= 2 && renderer.terrain_linear_stats().active_gpu_bytes > 0);
+        assert_eq!(scene.meshes.len(), author_meshes);
+        drop(renderer);
+        assert!(
+            owned
+                .iter()
+                .all(|handle| assets.geometries.get(*handle).is_none()),
+            "renderer-owned linear Geometry must not survive device teardown in AssetServer"
+        );
+        assert!(assets.geometries.get(prototype).is_some());
+        assert!(
+            assets.materials.get(bridge_material).is_some()
+                && assets.materials.get(water_material).is_some()
+        );
+        let mut replacement =
+            init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        settle_linear(&mut replacement, &mut scene);
+        let pixels = replacement.readback_pixels().unwrap();
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .filter(|p| p[2] > p[0].saturating_add(20) && p[2] > p[1].saturating_add(20))
+                .count()
+                > 20,
+            "recreated independent water must produce visible blue pixels"
+        );
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .filter(|p| p[0] > p[2].saturating_add(20) && p[1] > p[2].saturating_add(15))
+                .count()
+                > 20,
+            "recreated bridge must produce visible warm pixels"
+        );
+        assert!(replacement.terrain_linear_stats().active_gpu_bytes > 0);
+        assert_eq!(scene.meshes.len(), author_meshes);
+    }
 }

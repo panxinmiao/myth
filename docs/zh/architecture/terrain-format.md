@@ -127,7 +127,7 @@ recipe_sha256: 本次规范化配方文件原始字节的 SHA-256
 
 `content_refs` 条目为 `{id, kind, version, required, uri, sha256, bounds_base_cells}`。id 为 UUID；kind 为命名空间字符串；version 为正 u32；required 为 bool。bounds_base_cells 为具名对象 `{min_x, min_z, max_x_exclusive, max_z_exclusive}`，各值为 i64 字符串，表示使用本地基础 cell 地址的非空、数值域有效的半开矩形。该范围仅用于依赖与候选筛选，不证明资源内部所有物体都严格限制在地表高度范围。
 
-未知且 required 的内容类型阻止完整资产激活；未知 optional 内容可在明确报告后跳过。已知但暂未加载的内容不等于不存在。具体树木、水体和道路 codec 不在 v0.1 中定义；预留引用不构成这些能力已经实现的声明。
+未知且 required 的内容类型阻止完整资产激活；未知 optional 内容可在明确报告后跳过。已知但暂未加载的内容不等于不存在。核心 v0.1 的三个 payload codec 保持不变；P6–P8 实现另行版本化的 `myth.surface-content` version 1 和 `myth.linear-content` version 1，两者均允许 `required: true`。其他 kind/version 组合不会因为名称相似而获准。两个 sidecar 的具体合同见本文第 13 节；原有 reader 若不支持它们，应按 required 规则拒绝，而不是假装已经加载草木或桥梁。
 
 ### 3.5 根结构示意
 
@@ -496,3 +496,79 @@ v0.1 的 source→cooked 转换必须保留 dataset_id、grid_id、基础域、N
 未来可增加压缩 codec、过滤权重、精细洞边界几何、物理稀疏索引及内容页类型，但必须明确版本和旧 reader 行为。虚拟纹理、具体 GPU buffer 布局、渲染算法和业务存档不应成为此格式的隐含依赖。
 
 实施顺序和测试证据要求见[分阶段计划](/zh/architecture/terrain-roadmap)。
+
+## 13. 已实现的外部内容合同
+
+P6/P8 sidecar 为独立 UTF-8 JSON，使用严格字段校验和独立整数 `version: 1`。它们不使用 Region 的 FourCC/HGHT/COVR/WGHT 布局，不改变核心容器版本。所有摘要均为原始文件字节的 SHA-256，编码为 64 个小写十六进制字符。UUID 必须非空且为规范小写带连字符形式；整数地址使用规范十进制字符串，避免 JSON 使用者先将大地址转换为浮点。
+
+每份 manifest 对应 root 中一个 ContentRef。`id` 等于 manifest 的 namespace；`uri` 指向 manifest；`sha256` 绑定其字节；`bounds_base_cells` 等于所有内容页半开范围的包围矩形。`dataset_id`、`terrain_grid_id` 和 `cell_size_m` 必须匹配所绑定地形。独立几何可以有桥面/洞壁等垂直范围，root 的水平关联范围不声明其高度。
+
+### 13.1 草石树 source 与 cooked
+
+`ContentSource` 字段为 `{version,dataset_id,terrain_grid_id,kind,cell_span,recipe,prototypes,rules,cells}`。`kind` 为 `grass`、`rock` 或 `tree`，每份 source/manifest 只允许一种 kind。
+
+| 对象 | 字段与语义 |
+| --- | --- |
+| `ContentRecipe` | `{namespace,version,seed}`；namespace 是稳定集合 UUID，version 为正 u32，seed 为 u64 十进制字符串 |
+| `ContentPrototype` | `{id,kind,resource_uri,binding_slot,interactive,load_distance_m}`；id 为稳定 u32；资源 URI 属于制作依赖，binding_slot 由 Scene 显式提供 Geometry/Material |
+| `ContentScatterRule` | `{id,prototype_id,candidate_stride,slots_per_candidate,density_multiplier,min_normal_y,scale_range}`；id 为稳定规则编号，不是排序后下标 |
+| `ContentSourceCell` | `{cell,field_resolution,density,exclusion,authored}`；cell 为 `{x,z}` 十进制 i64 字符串；density/exclusion 为独立行主序 raster |
+| `ContentAuthoredInstance` | `{id,prototype_id,position_base_cell,offset_m,yaw_radians,scale}`；id 为作者 UUID；XZ offset 属于一个基础 cell，Y 是相对地表偏移 |
+
+`cell_span` 是每个内容单元沿 X/Z 覆盖的基础 cell 数，取 1–256 的 2 次幂；范围为 `[x*span,(x+1)*span) × [z*span,(z+1)*span)`。它可以小于 terrain Tile。field_resolution 为 1–256，数组长度严格为其平方；density 为 0–255，exclusion 只允许 0/1。candidate_stride 必须整除 cell_span，slots 为 1–16。源规范化按 prototype/rule ID、cell 和手工 UUID 排序，并拒绝重复身份。
+
+`ContentManifest` 字段为 `{version,dataset_id,terrain_grid_id,kind,cell_span,cell_size_m,recipe,recipe_hash,prototypes,pages}`。prototypes 按稳定 ID 排序；pages 按 `(cell.x,cell.z)` 排序，无重复 cell。
+
+每个 `ContentPageRef` 为 `{cell,uri,sha256,bytes,instance_count,input_digest,surface_digest}`。bytes 是 u64 十进制字符串。`input_digest` 绑定规则语义、该单元完整作者输入和 surface_digest；`surface_digest` 绑定该单元实际 LOD0 高度样本、覆盖、格距和高度量化，包含共享边样本。它不绑定全局 revision 或整份 terrain 页文件，因而可以证明局部缓存复用。
+
+每个 `ContentPage` 为 `{version,cell,input_digest,instances}`。实例按 object_id 排序、无重复。实例字段为：
+
+```text
+object_id: 64 个小写十六进制字符的 ObjectId
+prototype_id: u32
+position_base_cell: [十进制 i64 字符串, 十进制 i64 字符串]
+offset_m: [基础 cell 内 X 米偏移, 烘焙后 Y 高度, 基础 cell 内 Z 米偏移]
+normal: 归一化向上 f32 三维法线
+yaw_radians: 有限 f32
+scale: 0.0001..=10000 的 f32
+authored: bool
+```
+
+ObjectId 不由加载顺序、最终幸存候选列表或 worker 索引生成。程序化身份域为 `dataset + namespace + recipe version + stable rule ID + integer candidate grid + slot`；手工身份域为 `dataset + namespace + author UUID`。seed、过滤和姿态影响烘焙记录，兼容性通过 recipe_hash 单独约束。recipe_hash 包含算法标识、配方、规则以及 prototype `(id,kind,binding_slot,interactive)`；局部分布、资源 URI 重定位和加载距离不进入该状态兼容摘要。改变制作资源内容仍应由作者更新稳定 prototype 语义或配方版本，不能借路径复用暗中改变交互对象。
+
+单 source 上限 64 MiB、4096 cells、256 prototypes、256 rules；候选工作量单 cell 不超过 1,048,576，单 bake 不超过 64M。单 manifest 上限 16 MiB、65,536 页；单 cooked cell 文件上限 4 MiB、16,384 实例；完整离线产物和依赖验证使用 512 MiB 页字节预算。运行的 source/CPU/在途限制可以更严格。先检查字节限额，再解码；不能仅检查最终实例数。
+
+### 13.2 线性作者源与独立运行几何
+
+`LinearContentSource` 字段为 `{version,dataset_id,terrain_grid_id,namespace,features}`；features 按作者 UUID 排序，定义重叠烘焙的稳定优先级。每个 `LinearFeature` 为：
+
+```text
+id: author UUID
+kind: road | river | bridge | cave_wall
+points: [{base_cell: [i64字符串,i64字符串], offset_m: [X偏移,Y高度,Z偏移]}]
+width_m, shoulder_m, bed_depth_m, wall_height_m: 有限 f64
+layer_id: 可选稳定 terrain LayerId
+binding_slot: Scene 材质槽
+```
+
+控制点 XZ offset 必须留在基础 cell 内。Road 使用 width/shoulder，并可写地表权重；River 额外要求正 bed_depth，控制点 Y 定义水面；Bridge 只使用正 width；CaveWall 的 width/shoulder/bed_depth 为 0，以正 wall_height 向上延伸。Bridge/CaveWall 不接受地表 layer_id，不修改高度场。Road/river 不改 COVR；Road 可见面按基础 SOLID cell 裁分，不能默默填掉洞。
+
+`LinearManifest` 字段为 `{version,dataset_id,terrain_grid_id,namespace,source_sha256,region_span,cell_size_m,pages}`。`source_sha256` 绑定规范化完整作者源；`region_span = tile_cells * 2^region_lod`。每个 `LinearPageRef` 为 `{region,uri,sha256,bytes,terrain_digest,vertex_count,triangle_count}`，region 同样采用 `{x,z}` 十进制 i64 字符串。counts 用于读取前预算准入，解码后必须与实际几何总数相等。
+
+`LinearRegionPage` 字段为 `{version,region,meshes}`。每个 mesh 保存 `{author_id,source_segment,kind,binding_slot,collidable,origin_base_cell,origin_height_m,vertices,normals,indices}`。source_segment 是该作者折线段下标，author_id 在跨 Region 裁分后保持不变；共享端点由同一作者三角形裁分，不重新采样独立曲线。
+
+vertices/normals 为 f32 三元组，indices 为 u32 三角索引。顶点 XZ 相对 Region 的整数 origin_base_cell，Y 相对独立 f64 origin_height_m。顶点必须处于所属 Region 闭边界，只有共享边界可重合，三角形面积不能通过重复所有权产生重叠复制。`collidable` 只允许 Bridge/CaveWall 为 true；Road 使用 terrain 权威地面，River 水面恒为 false。
+
+`terrain_digest` 绑定 Region 的 LOD0 HGHT/COVR/WGHT 及 tile/weight 分辨率、格距、量化。它不包含 publication revision、压缩或 max_lod。地形局部编辑后，旧 composition 不能凭原始页 SHA 正确就继续发布，必须重新验证这份地表依赖。
+
+线性 source 与 manifest 各最多 16 MiB；source 最多 1024 features、每 feature 2–4096 点、总点数 16,384。水平作者范围相对首点不超过 1000 km，Region 每轴物理范围不超过 16,384 m。单 Region 页最多 16 MiB、262,144 顶点及 262,144 三角形；离线输出最多 512 MiB，总采样/裁分工作量预算为 32M。当前是有界折线 ribbon/壁面 profile，没有水动力、道路导航或通用体积格式。
+
+### 13.3 发布、迁移与应用状态边界
+
+两个已知内容类型通过同一 root-last 发布规则接入：先原子安装不可变 sidecar 页及 manifest，验证所有依赖，再发布 terrain root。native offline publication 只接受无路径回退的相对本地引用；网络读取沿用 AssetReader 的地址和访问范围规则。未知 optional 引用可被 reader 识别为未知，但 cooker 不会猜测其重写方式，仍拒绝重写未知内容依赖。
+
+草石树页名为 `<sha256>.myth-content-cell`，manifest 为 `<sha256>.myth-content`；线性页为 `<sha256>.myth-linear-region`，manifest 为 `<sha256>.myth-linear-content`。runtime 页面真实独立读取和释放，不通过读取完整世界后筛选实例来实现流式接口。
+
+Scene IO v11 负责 terrain 实例 UUID 和内容资源绑定；应用状态文件为独立 `myth-terrain-content-state` version 1。采集/禁用集合按持久 terrain instance UUID 和内容 namespace 隔离。P6 键使用 recipe.version/hash；线性作者状态使用 manifest.version/source_sha256，ObjectId 由 namespace 和 author UUID 的固定域 SHA-256 生成。一座桥的所有 Region 片段共享一个禁用身份。来源升级不兼容时明确拒绝旧状态，应用必须显式迁移，不能静默删除记录。
+
+这些记录不是 HGHT 的运行时编辑层，也不会写入不可变内容页。运行快照、origin epoch、GPU handle、取消 generation、碰撞 pins 均不属于作者文件或游戏持久身份。

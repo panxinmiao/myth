@@ -77,6 +77,10 @@ impl EditorApp {
         saved: bool,
     ) {
         self.close_shot_preview();
+        self.terrain = super::terrain::TerrainWorkspace::default();
+        self.ui_state.terrain.pending = false;
+        self.ui_state.terrain.bindings_target = None;
+        self.sync_terrain_ui();
         if !saved
             && !session.can_undo()
             && session
@@ -213,6 +217,10 @@ impl EditorApp {
         if self.task.is_some() || self.modal.is_some() || self.review.is_some() {
             return;
         }
+        if let UiAction::Terrain(command) = action {
+            self.terrain_action(command);
+            return;
+        }
         if let UiAction::Workbench(command) = action {
             if self.preview.is_none() && !self.block_unapplied() {
                 self.workbench_action(command);
@@ -303,6 +311,7 @@ impl EditorApp {
         }
         match action {
             UiAction::Sequence(_) => unreachable!("handled sequence command"),
+            UiAction::Terrain(_) => unreachable!("handled terrain command"),
             UiAction::Previs(_) => unreachable!("handled shot command"),
             UiAction::Agent(_) => unreachable!("handled assistant command"),
             UiAction::Content(_)

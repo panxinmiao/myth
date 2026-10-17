@@ -55,7 +55,7 @@ fn io_at(operation: &str, path: &Path, error: &std::io::Error) -> Error {
 
 /// Documented exchange input: row-major meter heights, cell coverage, and
 /// layer-major byte weights. Geometry and weights have separate resolutions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SampleInput {
     pub tile_cells: u32,
@@ -90,6 +90,10 @@ pub struct Dataset {
     pub root_bytes: Vec<u8>,
     pub pages: BTreeMap<PageKey, PageInput>,
     published_seal: Option<[u8; 32]>,
+    // Private proof for exactly these geometry inputs/outputs. Public edits
+    // invalidate it by hash; content references and publication URIs are not
+    // geometric dependencies and retain their own validation gates.
+    derived_seal: Option<[u8; 32]>,
 }
 
 // A Dataset is editable, but source proof is only valid for the exact snapshot
@@ -128,7 +132,34 @@ fn verify_published_source(source: &Dataset) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn geometry_seal(dataset: &Dataset) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(
+        &dataset.root.profile,
+        &dataset.root.grid,
+        &dataset.root.base_tile_bounds,
+        &dataset.root.layers,
+    ))?);
+    for (key, page) in &dataset.pages {
+        hash.update(key.kind.0);
+        hash.update(key.coord.lod.to_le_bytes());
+        hash.update(key.coord.x.to_le_bytes());
+        hash.update(key.coord.z.to_le_bytes());
+        hash.update((page.compression as u32).to_le_bytes());
+        hash.update(page.metadata.min_height_tick.to_le_bytes());
+        hash.update(page.metadata.max_height_tick.to_le_bytes());
+        hash.update(page.metadata.height_error_m.to_le_bytes());
+        hash.update(page.metadata.coverage_error_m.to_le_bytes());
+        hash.update(sha256(&encode_page_payload(
+            &dataset.root,
+            *key,
+            &page.payload,
+        )?));
+    }
+    Ok(hash.finalize().into())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CookRecipe {
     pub max_lod: u32,
@@ -405,13 +436,15 @@ pub fn import_samples(input: &SampleInput) -> Result<Dataset> {
             Compression::Raw,
         );
     }
-    let dataset = Dataset {
+    let mut dataset = Dataset {
         root,
         root_bytes: Vec::new(),
         pages,
         published_seal: None,
+        derived_seal: None,
     };
     validate_dataset(&dataset, None)?;
+    dataset.derived_seal = Some(geometry_seal(&dataset)?);
     Ok(dataset)
 }
 
@@ -446,6 +479,80 @@ fn insert_page(
             compression,
         },
     );
+}
+
+/// Export the single authoritative global sample arrays. Shared tile borders
+/// are read through one canonical owner; validation rejects disagreeing copies.
+pub fn export_samples(dataset: &Dataset) -> Result<SampleInput> {
+    validate_dataset(dataset, None)?;
+    if dataset.root.profile != Profile::Source {
+        return Err(invalid(
+            "editing requires a source snapshot, not a cooked terrain",
+        ));
+    }
+    let base = Base::new(dataset)?;
+    let root = &dataset.root;
+    let bounds = root.base_tile_bounds;
+    let tile_count = [
+        u32::try_from(bounds.max_x_exclusive - bounds.min_x)
+            .map_err(|_| invalid("source width"))?,
+        u32::try_from(bounds.max_z_exclusive - bounds.min_z)
+            .map_err(|_| invalid("source depth"))?,
+    ];
+    bounded_size(
+        (base.max[0] - base.min[0]) as usize + 1,
+        (base.max[1] - base.min[1]) as usize + 1,
+        1,
+    )?;
+    let mut heights_m = Vec::new();
+    let mut coverage = Vec::new();
+    for z in base.min[1]..=base.max[1] {
+        for x in base.min[0]..=base.max[0] {
+            heights_m.push(base.height(x, z)? as f64 * root.grid.height_quantum_m);
+        }
+    }
+    for z in base.min[1]..base.max[1] {
+        for x in base.min[0]..base.max[0] {
+            coverage.push(match base.coverage(x, z)? {
+                Coverage::Solid => 0,
+                Coverage::Hole => 1,
+                Coverage::Outside => 2,
+                Coverage::Mixed => return Err(invalid("source contains mixed coverage")),
+            });
+        }
+    }
+    let samples = bounded_size(
+        (base.weight_max[0] - base.weight_min[0]) as usize + 1,
+        (base.weight_max[1] - base.weight_min[1]) as usize + 1,
+        1,
+    )?;
+    bounded_size(samples, 1, root.layers.len())?;
+    let mut weights = vec![0; samples * root.layers.len()];
+    let mut index = 0;
+    for z in base.weight_min[1]..=base.weight_max[1] {
+        for x in base.weight_min[0]..=base.weight_max[0] {
+            let values = base.weight(x, z)?;
+            for (layer, info) in root.layers.iter().enumerate() {
+                weights[layer * samples + index] = values.get(&info.id).copied().unwrap_or(0);
+            }
+            index += 1;
+        }
+    }
+    Ok(SampleInput {
+        tile_cells: root.grid.tile_cells,
+        weight_cells: root.grid.weight_cells,
+        tile_origin: [bounds.min_x, bounds.min_z],
+        tile_count,
+        cell_size_m: root.grid.cell_size_m,
+        height_quantum_m: root.grid.height_quantum_m,
+        heights_m,
+        coverage,
+        layers: root.layers.clone(),
+        weights,
+        dataset_id: Some(root.dataset_id.clone()),
+        grid_id: Some(root.grid_id.clone()),
+        region_lod: root.grid.region_lod,
+    })
 }
 
 struct Base<'a> {
@@ -645,6 +752,104 @@ impl<'a> Base<'a> {
 
 /// Build the prescribed nested pyramid from a validated, published source.
 pub fn cook(source: &Dataset, recipe: &CookRecipe) -> Result<Dataset> {
+    cook_internal(source, recipe, None).map(|(dataset, _)| dataset)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CookWork {
+    pub rebuilt: Vec<PageCoord>,
+    pub reused: Vec<PageCoord>,
+}
+
+/// Authenticate previous snapshots and compare real source payloads. Dirty
+/// source tiles propagate through closed shared edges to every ancestor LOD;
+/// unaffected pages skip derivation, reduction and geometric-error scans.
+pub fn cook_incremental(
+    source: &Dataset,
+    recipe: &CookRecipe,
+    previous_source: &Dataset,
+    previous: &Dataset,
+) -> Result<(Dataset, CookWork)> {
+    validate_dataset(source, None)?;
+    verify_published_source(source)?;
+    let mut expected_grid = source.root.grid.clone();
+    expected_grid.max_lod = recipe.max_lod;
+    let recipe_hash = sha256_hex(&serde_json::to_vec(recipe)?);
+    let compatible = previous_source.root.profile == Profile::Source
+        && previous.root.profile == Profile::Cooked
+        && previous_source.root.dataset_id == source.root.dataset_id
+        && previous_source.root.grid_id == source.root.grid_id
+        && previous_source.root.grid == source.root.grid
+        && previous_source.root.layers == source.root.layers
+        && previous_source.root.base_tile_bounds == source.root.base_tile_bounds
+        && previous.root.dataset_id == source.root.dataset_id
+        && previous.root.grid_id == source.root.grid_id
+        && previous.root.grid == expected_grid
+        && previous.root.layers == source.root.layers
+        && previous.root.base_tile_bounds == source.root.base_tile_bounds
+        && previous.root.build.as_ref().is_some_and(|build| {
+            build.recipe_sha256 == recipe_hash
+                && build.source_root_sha256 == sha256_hex(&previous_source.root_bytes)
+        });
+    if !compatible {
+        return cook_internal(source, recipe, None);
+    }
+    verify_published_source(previous_source)?;
+    verify_published_source(previous)?;
+    validate_dataset(previous_source, None)?;
+    validate_dataset(previous, None)?;
+    // A source hash written into metadata is a declaration, not proof that the
+    // cached LOD0 really came from it. Compare all actual authoritative payloads.
+    // External content may have been attached after cook and is validated by
+    // its separate publication gate, so it is not part of this geometry test.
+    for (key, page) in &previous_source.pages {
+        let cached = previous
+            .pages
+            .get(key)
+            .ok_or_else(|| invalid("incremental cache missing source page"))?;
+        let same = match (&page.payload, &cached.payload) {
+            (PagePayload::Weight(a), PagePayload::Weight(b)) => {
+                equal_weights(a, b, previous_source.root.grid.weight_sample_count())
+            }
+            (a, b) => a == b,
+        };
+        if !same {
+            return Err(invalid(
+                "incremental cache LOD0 differs from authenticated source",
+            ));
+        }
+    }
+    let mut affected = BTreeSet::new();
+    for (key, page) in &source.pages {
+        let changed = previous_source
+            .pages
+            .get(key)
+            .is_none_or(|old| old.payload != page.payload || old.metadata != page.metadata);
+        if changed {
+            for lod in 0..=recipe.max_lod {
+                let span = 1i64 << lod;
+                let x = key.coord.x.div_euclid(span);
+                let z = key.coord.z.div_euclid(span);
+                for dx in 0..=i64::from(key.coord.x.rem_euclid(span) == 0) {
+                    for dz in 0..=i64::from(key.coord.z.rem_euclid(span) == 0) {
+                        affected.insert(PageCoord {
+                            lod,
+                            x: x - dx,
+                            z: z - dz,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    cook_internal(source, recipe, Some((previous, &affected)))
+}
+
+fn cook_internal(
+    source: &Dataset,
+    recipe: &CookRecipe,
+    reuse: Option<(&Dataset, &BTreeSet<PageCoord>)>,
+) -> Result<(Dataset, CookWork)> {
     validate_dataset(source, None)?;
     if source.root.profile != Profile::Source || source.root_bytes.is_empty() {
         return Err(invalid(
@@ -652,9 +857,15 @@ pub fn cook(source: &Dataset, recipe: &CookRecipe) -> Result<Dataset> {
         ));
     }
     verify_published_source(source)?;
-    if !source.root.content_refs.is_empty() || !source.root.extensions.is_empty() {
+    if source.root.content_refs.iter().any(|reference| {
+        !((reference.kind == crate::content::CONTENT_REF_KIND
+            && reference.version == crate::content::CONTENT_VERSION)
+            || (reference.kind == crate::linear_content::LINEAR_CONTENT_REF_KIND
+                && reference.version == crate::linear_content::LINEAR_CONTENT_VERSION))
+    }) || !source.root.extensions.is_empty()
+    {
         return Err(invalid(
-            "P1 cooker cannot rewrite external content or extension dependencies",
+            "cooker cannot rewrite unknown external content or extension dependencies",
         ));
     }
     let compression = recipe.compression_value()?;
@@ -675,8 +886,24 @@ pub fn cook(source: &Dataset, recipe: &CookRecipe) -> Result<Dataset> {
     }
     let base = Base::new(source)?;
     let mut pages = BTreeMap::new();
+    let mut work = CookWork::default();
     let mut decoded_bytes = 0;
     for coord in coordinates(&root)? {
+        if let Some((previous, affected)) = reuse
+            && !affected.contains(&coord)
+        {
+            for kind in [HGHT, COVR, WGHT] {
+                let page = previous
+                    .pages
+                    .get(&key(kind, coord))
+                    .ok_or_else(|| invalid("incremental cache missing payload"))?;
+                charge_decoded(&mut decoded_bytes, payload_memory(&page.payload))?;
+                pages.insert(page.key, page.clone());
+            }
+            work.reused.push(coord);
+            continue;
+        }
+        work.rebuilt.push(coord);
         let (height, coverage, weight, height_meta, coverage_meta) = derive_page(&base, coord)?;
         charge_decoded(
             &mut decoded_bytes,
@@ -707,14 +934,19 @@ pub fn cook(source: &Dataset, recipe: &CookRecipe) -> Result<Dataset> {
             compression,
         );
     }
-    let result = Dataset {
+    let mut result = Dataset {
         root,
         root_bytes: Vec::new(),
         pages,
         published_seal: None,
+        derived_seal: None,
     };
+    if reuse.is_some() {
+        result.derived_seal = Some(geometry_seal(&result)?);
+    }
     validate_dataset(&result, Some(source))?;
-    Ok(result)
+    result.derived_seal = Some(geometry_seal(&result)?);
+    Ok((result, work))
 }
 
 fn required_payloads(compression: Compression) -> Result<Vec<RequiredPayload>> {
@@ -1003,7 +1235,8 @@ pub fn validate_dataset(dataset: &Dataset, source: Option<&Dataset>) -> Result<V
         }
     }
     let base = Base::new(dataset)?;
-    for coord in &coords {
+    let needs_derivation = dataset.derived_seal != Some(geometry_seal(dataset)?);
+    for coord in coords.iter().filter(|_| needs_derivation) {
         let (height, coverage, weight, hm, cm) = derive_page(&base, *coord)?;
         let height_page = &dataset.pages[&key(HGHT, *coord)];
         let c = &dataset.pages[&key(COVR, *coord)];
@@ -1258,7 +1491,7 @@ fn install_without_replacement(temp: &Path, path: &Path) -> std::io::Result<()> 
     fs::hard_link(temp, path)
 }
 
-fn write_immutable(path: &Path, bytes: &[u8]) -> Result<bool> {
+pub(crate) fn write_immutable(path: &Path, bytes: &[u8]) -> Result<bool> {
     if verify_existing_object(path, bytes)? {
         return Ok(true);
     }
@@ -1287,7 +1520,8 @@ pub fn publish(
     fault: PublishFault,
 ) -> Result<PublishReport> {
     validate_dataset(dataset, None)?;
-    if !dataset.root.extensions.is_empty() || !dataset.root.content_refs.is_empty() {
+    dataset.derived_seal = Some(geometry_seal(dataset)?);
+    if !dataset.root.extensions.is_empty() {
         return Err(Error::Unsupported(
             "publishing dependencies with unknown rewrite rules".into(),
         ));
@@ -1296,6 +1530,7 @@ pub fn publish(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    crate::content::validate_content_dependencies(dataset, parent)?;
     fs::create_dir_all(parent).map_err(io_error)?;
     let objects = parent.join("terrain-objects");
     fs::create_dir_all(&objects).map_err(io_error)?;
@@ -1344,7 +1579,7 @@ pub fn publish(
     let temp = parent.join(format!(".terrain-root-{}.pending", new_uuid()));
     write_synced_new(&temp, &bytes)?;
     // Read the prospective root through the same native decoder before commit.
-    let candidate = read_dataset(&temp)?;
+    let candidate = read_dataset_with_geometry(&temp, dataset.derived_seal)?;
     validate_dataset(&candidate, None)?;
     if fault == PublishFault::BeforeRootReplace {
         let _ = fs::remove_file(&temp);
@@ -1381,6 +1616,10 @@ fn resolve_local(parent: &Path, uri: &str) -> Result<PathBuf> {
 /// Full offline read. Each payload is read with a seek and a bounded allocation;
 /// it never reads an entire region into one contiguous buffer.
 pub fn read_dataset(path: &Path) -> Result<Dataset> {
+    read_dataset_with_geometry(path, None)
+}
+
+fn read_dataset_with_geometry(path: &Path, derived_seal: Option<[u8; 32]>) -> Result<Dataset> {
     let root_file = File::open(path).map_err(|e| io_at("open root", path, &e))?;
     if root_file.metadata().map_err(io_error)?.len() > 16 * 1024 * 1024 {
         return Err(invalid("root exceeds size limit"));
@@ -1474,7 +1713,10 @@ pub fn read_dataset(path: &Path) -> Result<Dataset> {
         root_bytes,
         pages,
         published_seal: None,
+        derived_seal,
     };
     dataset.published_seal = Some(snapshot_seal(&dataset)?);
+    validate_dataset(&dataset, None)?;
+    dataset.derived_seal = Some(geometry_seal(&dataset)?);
     Ok(dataset)
 }

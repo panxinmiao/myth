@@ -10,5 +10,6 @@ pub mod demo_support;
 pub mod previs;
 pub mod project;
 pub mod scene;
+pub mod terrain;
 pub mod ui;
 pub mod viewport;

@@ -18,6 +18,10 @@ myth_animation = { workspace = true }
 myth_scene     = { workspace = true }
 myth_assets    = { workspace = true }
 myth_render    = { workspace = true }
+myth_terrain   = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 
 glam = { workspace = true }
 bitflags = { workspace = true }
@@ -47,7 +51,7 @@ getrandom = { workspace = true }
 default = []
 winit = ["dep:winit"]
 advanced_noise = ["myth_render/advanced_noise"]
-terrain = ["myth_assets/terrain", "myth_resources/terrain", "myth_scene/terrain", "myth_render/terrain"]
+terrain = ["myth_assets/terrain", "myth_resources/terrain", "myth_scene/terrain", "myth_render/terrain", "dep:myth_terrain", "dep:serde", "dep:serde_json", "dep:uuid"]
 3dgs = [
     "myth_resources/3dgs",
     "myth_scene/3dgs",

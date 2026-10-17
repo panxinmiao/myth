@@ -114,9 +114,12 @@ function sidebarZh() {
         { text: '地形实施计划', link: '/zh/architecture/terrain-roadmap' },
         { text: '地形 P0–P2 验证', link: '/zh/architecture/terrain-p0-p2-validation' },
         { text: '地形 P3–P5 验证', link: '/zh/architecture/terrain-p3-p5-validation' },
+        { text: '地形 P6–P8 验证', link: '/zh/architecture/terrain-p6-p8-validation' },
         { text: '地形离线工具', link: '/zh/guide/terrain-tools' },
         { text: '地形运行与原点迁移', link: '/zh/guide/terrain-runtime' },
-        { text: '地形材质', link: '/zh/guide/terrain-materials' }
+        { text: '地形材质', link: '/zh/guide/terrain-materials' },
+        { text: '地表内容、道路与河流', link: '/zh/guide/terrain-content' },
+        { text: '地形编辑与恢复', link: '/zh/guide/terrain-editing' }
       ]
     },
     {

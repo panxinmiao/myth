@@ -12,6 +12,8 @@ mod lifecycle;
 pub mod orbit_controls;
 mod platform;
 #[cfg(feature = "terrain")]
+pub mod terrain_content_state;
+#[cfg(feature = "terrain")]
 pub mod terrain_walk;
 pub mod walk_controls;
 pub mod walk_navigation;
@@ -33,6 +35,11 @@ pub use myth_render::{
     VisualPickStatus,
 };
 pub use orbit_controls::OrbitControls;
+#[cfg(feature = "terrain")]
+pub use terrain_content_state::{
+    TerrainContentState, TerrainContentStateError, TerrainContentStateKey,
+    TerrainContentStateLimits,
+};
 #[cfg(feature = "terrain")]
 pub use terrain_walk::{TerrainWalkSession, rebase_terrain_world};
 #[cfg(feature = "3dgs-voxel")]

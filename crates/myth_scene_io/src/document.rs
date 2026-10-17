@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub const SCENE_FORMAT: &str = "myth-scene";
-pub const SCENE_VERSION: u32 = 10;
+pub const SCENE_VERSION: u32 = 11;
 
 /// Check wire-format feature introductions before an old document's version is
 /// upgraded. Both inline and file-description readers use the same contract.
@@ -19,6 +19,22 @@ pub(crate) fn validate_asset_source_versions(
     value: &serde_json::Value,
     original_version: u64,
 ) -> Result<()> {
+    if original_version < 11
+        && value
+            .get("nodes")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|nodes| {
+                nodes.iter().any(|node| {
+                    node.get("terrain")
+                        .and_then(|terrain| terrain.get("content_bindings"))
+                        .is_some()
+                })
+            })
+    {
+        return Err(SceneIoError::Invalid(
+            "terrain content bindings require scene version 11".into(),
+        ));
+    }
     if original_version < 10 && value.get("world_origin").is_some() {
         return Err(SceneIoError::Invalid(
             "world_origin requires scene version 10".into(),
@@ -354,7 +370,7 @@ impl SceneDocument {
             }
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
-        if matches!(original_version, Some(2..=9)) {
+        if matches!(original_version, Some(2..=10)) {
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
         if matches!(original_version, Some(1..=5)) {
@@ -408,6 +424,10 @@ impl SceneDocument {
                 self.require_asset(&terrain.asset, "terrain")?;
                 for material in terrain.material_bindings.values() {
                     self.require_asset(material, "material")?;
+                }
+                for binding in terrain.content_bindings.values() {
+                    self.require_asset(&binding.geometry, "geometry")?;
+                    self.require_asset(&binding.material, "material")?;
                 }
             }
             if let Some(mesh) = &node.mesh {

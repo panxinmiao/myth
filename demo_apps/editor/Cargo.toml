@@ -9,7 +9,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-myth = { workspace = true, features = ["scene-io", "gltf-meshopt", "3dgs"] }
+myth = { workspace = true, features = ["scene-io", "gltf-meshopt", "3dgs", "terrain"] }
+myth_terrain = { workspace = true }
 myth_scene_io = { workspace = true }
 myth_project = { workspace = true }
 myth_preview = { path = "crates/preview" }

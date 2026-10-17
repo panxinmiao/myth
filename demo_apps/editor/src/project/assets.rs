@@ -22,6 +22,8 @@ pub enum ProjectAssetKind {
     NativeImage,
     NativeAnimation,
     Gaussian,
+    Terrain,
+    TerrainSource,
 }
 
 impl ProjectAssetKind {
@@ -38,6 +40,8 @@ impl ProjectAssetKind {
             Self::NativeImage => "Native image",
             Self::NativeAnimation => "Native animation",
             Self::Gaussian => "Gaussian",
+            Self::Terrain => "Terrain",
+            Self::TerrainSource => "Terrain source",
         }
     }
 }
@@ -154,6 +158,9 @@ fn excluded_directory(path: &Path) -> bool {
 
 fn classify(path: &Path) -> Option<ProjectAssetKind> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    if name.ends_with(".myth-terrain-edit.json") {
+        return Some(ProjectAssetKind::TerrainSource);
+    }
     if name == "scene.json"
         || name.ends_with(".scene.json")
         || name.ends_with(".myth-scene.json")
@@ -185,6 +192,7 @@ fn classify(path: &Path) -> Option<ProjectAssetKind> {
         "myth-geometry" => Some(ProjectAssetKind::NativeGeometry),
         "myth-image" => Some(ProjectAssetKind::NativeImage),
         "myth-animation" => Some(ProjectAssetKind::NativeAnimation),
+        "myth-terrain" => Some(ProjectAssetKind::Terrain),
         "ply" | "mgs" | "myth-gaussian" | "surfels" => Some(ProjectAssetKind::Gaussian),
         _ => None,
     }
@@ -488,6 +496,26 @@ pub fn scene_dependencies(document: &SceneDocument, asset_base: &Path) -> Vec<Sc
             dependencies.push(value);
         }
     }
+    dependencies.extend(super::terrain_assets::dependencies(document, asset_base));
+    let mut merged = BTreeMap::<String, SceneDependency>::new();
+    for mut entry in dependencies {
+        let key = entry.path.as_ref().map_or_else(
+            || entry.uri.clone(),
+            |path| path.to_string_lossy().into_owned(),
+        );
+        if let Some(existing) = merged.get_mut(&key) {
+            existing.assets.append(&mut entry.assets);
+            existing.assets.sort();
+            existing.assets.dedup();
+            if entry.status != DependencyStatus::Available {
+                existing.status = entry.status;
+                existing.detail = entry.detail;
+            }
+        } else {
+            merged.insert(key, entry);
+        }
+    }
+    let mut dependencies: Vec<_> = merged.into_values().collect();
     dependencies.sort_by(|left, right| left.uri.cmp(&right.uri));
     dependencies
 }

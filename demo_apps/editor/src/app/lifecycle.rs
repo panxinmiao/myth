@@ -34,6 +34,30 @@ use std::sync::Arc;
 use std::time::Instant;
 use winit::event::WindowEvent;
 
+/// Use one scene priority for camera/UI preparation, viewport updates and GPU
+/// publication. A candidate must be rendered with the camera prepared for it.
+pub(super) fn visible_scene<T>(
+    agent_animation: Option<T>,
+    agent: Option<T>,
+    terrain: Option<T>,
+    material: Option<T>,
+    play: Option<T>,
+    pose: Option<T>,
+    authored: T,
+) -> T {
+    agent_animation
+        .or(agent)
+        .or(terrain)
+        .or(material)
+        .or(play)
+        .or(pose)
+        .unwrap_or(authored)
+}
+
+#[cfg(test)]
+#[path = "terrain_preview_tests.rs"]
+mod terrain_preview_tests;
+
 impl AppHandler for EditorApp {
     fn init(engine: &mut Engine, window: &dyn Window) -> Self {
         let native = native_window(window);
@@ -56,6 +80,7 @@ impl AppHandler for EditorApp {
         ))
         .expect("instantiate built-in editor scene");
         let mut app = Self {
+            terrain: super::terrain::TerrainWorkspace::default(),
             previs: super::previs::PrevisWorkspace::default(),
             agent: super::agent::AgentWorkspace::default(),
             agent_preview: None,
@@ -201,14 +226,15 @@ impl AppHandler for EditorApp {
         } else {
             self.ui_state.pose_document = None;
         }
-        let visible = self
-            .agent_animation_preview
-            .as_ref()
-            .or(self.agent_preview.as_ref())
-            .or(self.material_preview.as_ref())
-            .or(self.preview.as_ref())
-            .or(self.pose.as_ref().map(|pose| &pose.loaded))
-            .unwrap_or(&self.loaded);
+        let visible = visible_scene(
+            self.agent_animation_preview.as_ref(),
+            self.agent_preview.as_ref(),
+            self.terrain.preview.as_ref(),
+            self.material_preview.as_ref(),
+            self.preview.as_ref(),
+            self.pose.as_ref().map(|pose| &pose.loaded),
+            &self.loaded,
+        );
         self.ui_state.runtime_cameras = Some(camera_editor::camera_ui_snapshot(visible));
         if self.ui_state.camera_monitor.rendered_scene != Some(visible.scene.id()) {
             self.ui_state.camera_monitor.clear_image();
@@ -339,6 +365,9 @@ impl AppHandler for EditorApp {
             }
         }
         self.loaded.assets.process_loading_events();
+        if let Some(candidate) = &mut self.terrain.preview {
+            candidate.assets.process_loading_events();
+        }
         if let Some(candidate) = &mut self.agent_preview {
             candidate.assets.process_loading_events();
         }
@@ -419,14 +448,15 @@ impl AppHandler for EditorApp {
                 self.ui_state.camera_aspect
             });
         let pose_interactive = self.pose.as_ref().is_none_or(|pose| !pose.session.playing);
-        let visible = self
-            .agent_animation_preview
-            .as_mut()
-            .or(self.agent_preview.as_mut())
-            .or(self.material_preview.as_mut())
-            .or(self.preview.as_mut())
-            .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
-            .unwrap_or(&mut self.loaded);
+        let visible = visible_scene(
+            self.agent_animation_preview.as_mut(),
+            self.agent_preview.as_mut(),
+            self.terrain.preview.as_mut(),
+            self.material_preview.as_mut(),
+            self.preview.as_mut(),
+            self.pose.as_mut().map(|pose| &mut pose.loaded),
+            &mut self.loaded,
+        );
         let posed_document = self.ui_state.pose_document.clone();
         let (width, height) = engine.size();
         self.viewport
@@ -463,6 +493,7 @@ impl AppHandler for EditorApp {
             posed_document
                 .as_deref()
                 .or(self.agent.document())
+                .or(self.terrain.document.as_ref())
                 .unwrap_or(&self.session.document),
             &ctx,
             output.viewport,
@@ -478,6 +509,7 @@ impl AppHandler for EditorApp {
                 TransformSpace::World => GizmoSpace::World,
             },
             !material_preview_open
+                && !self.ui_state.terrain.pending
                 && !agent_loading
                 && self.task.is_none()
                 && self.modal.is_none()
@@ -492,6 +524,7 @@ impl AppHandler for EditorApp {
         );
         self.ui_state.camera_status = self.viewport.camera_status().map(str::to_owned);
         if !playing
+            && !self.ui_state.terrain.pending
             && !agent_reviewing
             && self.material_preview.is_none()
             && self.task.is_none()
@@ -610,14 +643,15 @@ impl AppHandler for EditorApp {
         let monitor_enabled = self.preview.is_none()
             && self.material_preview.is_none()
             && self.ui_state.camera_view == CameraView::Editor;
-        let loaded = self
-            .agent_animation_preview
-            .as_mut()
-            .or(self.agent_preview.as_mut())
-            .or(self.material_preview.as_mut())
-            .or(self.preview.as_mut())
-            .or(self.pose.as_mut().map(|pose| &mut pose.loaded))
-            .unwrap_or(&mut self.loaded);
+        let loaded = visible_scene(
+            self.agent_animation_preview.as_mut(),
+            self.agent_preview.as_mut(),
+            self.terrain.preview.as_mut(),
+            self.material_preview.as_mut(),
+            self.preview.as_mut(),
+            self.pose.as_mut().map(|pose| &mut pose.loaded),
+            &mut self.loaded,
+        );
         // The update authority evaluates once. Both views then borrow exactly
         // one publication; neither rendering order nor redraw advances it.
         loaded.scene.prepare_render();

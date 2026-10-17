@@ -309,6 +309,10 @@ name = "terrain_world"
 required-features = ["terrain", "winit"]
 
 [[example]]
+name = "terrain_ecosystem"
+required-features = ["terrain", "winit"]
+
+[[example]]
 name = "gaussian_splatting"
 required-features = ["3dgs-npz"]
 

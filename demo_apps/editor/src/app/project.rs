@@ -643,6 +643,10 @@ impl EditorApp {
             }
             ProjectCommand::Import {
                 path,
+                kind: ProjectAssetKind::TerrainSource | ProjectAssetKind::Terrain,
+            } => self.import_terrain_source(path),
+            ProjectCommand::Import {
+                path,
                 kind: ProjectAssetKind::Model,
             } => self.begin_library_import(
                 crate::assets::library::LibraryKind::Model,

@@ -29,6 +29,7 @@ fn scene() -> SceneDocument {
         anchor_tile: [-9_007_199_254_740_993, 9_007_199_254_740_993],
         anchor_offset_m: [0.125, -125.25, 0.000_000_01],
         material_bindings: [("ground".into(), "ground-material".into())].into(),
+        content_bindings: Default::default(),
         cast_shadows: true,
         receive_shadows: false,
     });
@@ -312,7 +313,25 @@ mod enabled {
     async fn save_reload_keeps_authored_identity_anchors_and_bindings_but_excludes_runtime_meshes()
     {
         let directory = Directory::new();
-        let authored = scene();
+        let mut authored = scene();
+        authored.assets.insert(
+            "tree-mesh".into(),
+            AssetDocument::Geometry(myth_scene_io::GeometryDocument::Box {
+                size: [1.0, 7.0, 1.0],
+            }),
+        );
+        authored.nodes[0]
+            .terrain
+            .as_mut()
+            .unwrap()
+            .content_bindings
+            .insert(
+                "oak".into(),
+                myth_scene_io::TerrainContentPrototypeDocument {
+                    geometry: "tree-mesh".into(),
+                    material: "ground-material".into(),
+                },
+            );
         let mut loaded = authored.instantiate(&directory.0).await.unwrap();
         let owner = loaded.node("terrain-owner").unwrap();
         let instance = loaded.scene.terrain_instance(owner).unwrap().clone();
@@ -348,6 +367,23 @@ mod enabled {
         assert_eq!(new_instance.instance_id, instance.instance_id);
         assert_eq!(new_instance.anchor_tile, instance.anchor_tile);
         assert_eq!(new_instance.anchor_offset_m, instance.anchor_offset_m);
+        let binding = new_instance.content_bindings["oak"];
+        assert_eq!(
+            reopened
+                .bindings
+                .assets
+                .geometry_id(binding.geometry)
+                .map(String::as_str),
+            Some("tree-mesh")
+        );
+        assert_eq!(
+            reopened
+                .bindings
+                .assets
+                .material_id(binding.material)
+                .map(String::as_str),
+            Some("ground-material")
+        );
         assert!(
             reopened
                 .scene
@@ -356,6 +392,86 @@ mod enabled {
                 .children()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn same_source_instances_keep_distinct_identities_across_scene_restart() {
+        let directory = Directory::new();
+        let mut authored = scene();
+        let mut second = authored.nodes[0].clone();
+        second.id = "second-terrain".into();
+        let identity = uuid::Uuid::new_v4().to_string();
+        second
+            .terrain
+            .as_mut()
+            .unwrap()
+            .instance_id
+            .clone_from(&identity);
+        second.terrain.as_mut().unwrap().anchor_offset_m[0] += 64.0;
+        authored.roots.push(second.id.clone());
+        authored.nodes.push(second);
+        let mut first = authored.instantiate(&directory.0).await.unwrap();
+        let path = directory.0.join("two-instances.myth-scene.json");
+        first.save_to_file(&path).unwrap();
+        drop(first);
+        let second = SceneDocument::load_from_file(&path).await.unwrap();
+        let a = second
+            .scene
+            .terrain_instance(second.node("terrain-owner").unwrap())
+            .unwrap();
+        let b = second
+            .scene
+            .terrain_instance(second.node("second-terrain").unwrap())
+            .unwrap();
+        assert_eq!(a.instance_id.to_string(), INSTANCE);
+        assert_eq!(b.instance_id.to_string(), identity);
+        assert_eq!(a.asset, b.asset);
+        assert_ne!(a.instance_id, b.instance_id);
+    }
+
+    #[test]
+    fn version_eleven_content_bindings_validate_references_and_migrate_old_empty_bindings() {
+        let legacy = scene();
+        let mut value = serde_json::to_value(&legacy).unwrap();
+        value["version"] = 10.into();
+        for migrated in [
+            SceneDocument::from_json(&value.to_string()).unwrap(),
+            SceneFileDocument::from_json(&value.to_string())
+                .unwrap()
+                .hydrate(std::path::Path::new("."))
+                .unwrap(),
+        ] {
+            assert!(
+                migrated.nodes[0]
+                    .terrain
+                    .as_ref()
+                    .unwrap()
+                    .content_bindings
+                    .is_empty()
+            );
+            assert_eq!(migrated.version, myth_scene_io::SCENE_VERSION);
+        }
+        value["nodes"][0]["terrain"]["content_bindings"] =
+            serde_json::json!({"oak":{"geometry":"missing", "material":"ground-material"}});
+        assert!(
+            SceneDocument::from_json(&value.to_string())
+                .unwrap_err()
+                .to_string()
+                .contains("version 11")
+        );
+        assert!(
+            SceneFileDocument::from_json(&value.to_string())
+                .unwrap_err()
+                .to_string()
+                .contains("version 11")
+        );
+        value["version"] = 11.into();
+        assert!(SceneDocument::from_json(&value.to_string()).is_err());
+        value["assets"]["missing"] = serde_json::to_value(AssetDocument::Geometry(
+            myth_scene_io::GeometryDocument::Box { size: [1.0; 3] },
+        ))
+        .unwrap();
+        SceneDocument::from_json(&value.to_string()).unwrap();
     }
 
     #[tokio::test]

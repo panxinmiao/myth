@@ -182,11 +182,21 @@ impl LoadedScene {
                 data.validate_material_slots(&metadata)?;
                 scene.set_terrain_instance(
                     handle,
-                    data.to_runtime(asset, |id| {
-                        resolved.materials.get(id).copied().ok_or_else(|| {
-                            SceneIoError::Invalid(format!("missing terrain material '{id}'"))
-                        })
-                    })?,
+                    data.to_runtime(
+                        asset,
+                        |id| {
+                            resolved.materials.get(id).copied().ok_or_else(|| {
+                                SceneIoError::Invalid(format!("missing terrain material '{id}'"))
+                            })
+                        },
+                        |id| {
+                            resolved.geometries.get(id).copied().ok_or_else(|| {
+                                SceneIoError::Invalid(format!(
+                                    "missing terrain content geometry '{id}'"
+                                ))
+                            })
+                        },
+                    )?,
                 );
             }
         }
@@ -477,6 +487,12 @@ pub fn capture_scene(
                 instance,
                 asset_id(bindings.assets.terrain_id(instance.asset), "terrain")?,
                 |handle| asset_id(bindings.assets.material_id(handle), "terrain material"),
+                |handle| {
+                    asset_id(
+                        bindings.assets.geometry_id(handle),
+                        "terrain content geometry",
+                    )
+                },
             )?;
             let metadata = assets
                 .terrains

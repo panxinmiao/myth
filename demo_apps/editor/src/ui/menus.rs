@@ -205,6 +205,7 @@ pub(super) fn menu_bar(
                 ("Asset Library", DockTab::Library),
                 ("Project Tools", DockTab::Project),
                 ("Materials", DockTab::Materials),
+                ("Terrain", DockTab::Terrain),
                 ("Animation", DockTab::Animation),
                 ("Previs", DockTab::Previs),
                 ("Log", DockTab::Log),

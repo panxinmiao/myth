@@ -18,6 +18,10 @@ pub mod scene_input;
 pub mod settings;
 #[cfg(feature = "terrain")]
 pub mod terrain;
+#[cfg(feature = "terrain")]
+pub mod terrain_content;
+#[cfg(feature = "terrain")]
+pub mod terrain_linear;
 pub mod view;
 #[cfg(feature = "3dgs")]
 pub mod visual_picker;

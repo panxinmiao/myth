@@ -351,6 +351,20 @@ impl EditorApp {
         let result = pollster::block_on(self.task.take().expect("finished task"));
         let was_applying_proposal = std::mem::take(&mut self.ui_state.agent.applying_proposal);
         match result {
+            Ok(Ok(TaskResult::TerrainLoaded(edits))) => {
+                self.ui_state.terrain.bindings_target = None;
+                self.terrain = super::terrain::TerrainWorkspace {
+                    edits: Some(*edits),
+                    base_revision: self.session.revision(),
+                    ..Default::default()
+                };
+                self.ui_state.terrain.pending = true;
+                self.ui_state.terrain.status =
+                    "Terrain source loaded. Brush edits remain separate until preview and apply."
+                        .into();
+                self.sync_terrain_ui();
+            }
+            Ok(Ok(TaskResult::TerrainPrepared(prepared))) => self.accept_terrain_preview(*prepared),
             Ok(Ok(TaskResult::LibraryReferences {
                 root,
                 id,

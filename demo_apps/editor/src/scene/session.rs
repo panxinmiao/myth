@@ -196,6 +196,9 @@ impl EditorSession {
             }
         }
         for document in documents {
+            paths.extend(crate::project::terrain_assets::protection_paths(
+                document, &base,
+            )?);
             let mut uris = BTreeSet::new();
             for asset in document.assets.values() {
                 asset.clone().visit_uris_mut(&mut |uri| {
@@ -390,6 +393,11 @@ impl EditorSession {
         let mut redo = self.redo.clone();
         if self.asset_base != asset_base {
             for entry in undo.iter_mut().chain(redo.iter_mut()) {
+                crate::project::terrain_assets::rebase_metadata(
+                    &mut entry.snapshot.document,
+                    &self.asset_base,
+                    &asset_base,
+                )?;
                 crate::assets::browser::rebase_sources(
                     &mut entry.snapshot.document,
                     &self.asset_base,
@@ -528,6 +536,9 @@ impl EditorSession {
                 continue;
             }
             let mut copy = original.clone();
+            if let Some(terrain) = &mut copy.terrain {
+                terrain.instance_id = uuid::Uuid::new_v4().to_string();
+            }
             copy.id.clone_from(&mapping[&original.id]);
             copy.children = original
                 .children
@@ -577,6 +588,17 @@ impl EditorSession {
             document.roots.insert(index + 1, new_root.clone());
         }
         node_policy::copy_flags(&mut document, &mapping)?;
+        if let Some(records) = document
+            .editor_metadata
+            .get_mut(crate::terrain::workflow::TERRAIN_EDIT_METADATA)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for (original, copy) in &mapping {
+                if let Some(source) = records.get(original).cloned() {
+                    records.insert(copy.clone(), source);
+                }
+            }
+        }
         self.apply_document("Duplicate subtree", document)?;
         self.selected = Some(new_root.clone());
         Ok(Some(new_root))

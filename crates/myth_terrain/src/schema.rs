@@ -490,7 +490,12 @@ impl Root {
             }
             parse_digest(&c.sha256)?;
             c.bounds_base_cells.validate()?;
-            if c.required {
+            if c.required
+                && !((c.kind == crate::content::CONTENT_REF_KIND
+                    && c.version == crate::content::CONTENT_VERSION)
+                    || (c.kind == crate::linear_content::LINEAR_CONTENT_REF_KIND
+                        && c.version == crate::linear_content::LINEAR_CONTENT_VERSION))
+            {
                 return Err(Error::Unsupported(format!(
                     "required external content {}",
                     c.kind

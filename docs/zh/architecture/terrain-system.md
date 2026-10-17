@@ -2,7 +2,7 @@
 
 状态：**分阶段实现中的设计规范**。设计日期：2026-10-18。设计时源码基线：`945a9295480a69a410e88957a07702bda08004df`。当前实现与验证范围见 [P0–P2 记录](/zh/architecture/terrain-p0-p2-validation)和 [P3–P5 记录](/zh/architecture/terrain-p3-p5-validation)。
 
-本文定义 Myth 面向大世界、流式加载和丰富地表内容的地形系统。P0–P2 建立文件、构建与可见切片；P3–P5 新增权威查询与角色碰撞、预算流式、正式 extraction、受支持参与者的原点事务和四层 PBR 材质。丰富地表对象、交互编辑与生产规模能力仍按 P6–P9 实施。下文的目标架构不等于全部能力已完成。
+本文定义 Myth 面向大世界、流式加载和丰富地表内容的地形系统。P0–P2 建立文件、构建与可见切片；P3–P5 新增权威查询与角色碰撞、预算流式、正式 extraction、受支持参与者的原点事务和四层 PBR 材质；P6–P8 新增独立草石树、持久状态、可恢复编辑与增量构建、道路河流及独立几何。实现范围和限制见 [P6–P8 验证记录](/zh/architecture/terrain-p6-p8-validation)，生产规模能力留待 P9。下文的目标架构不等于全部能力已完成。
 
 配套文档：[文件格式草案](/zh/architecture/terrain-format) · [分阶段实施计划](/zh/architecture/terrain-roadmap)。中文三篇文档共同构成此设计的权威版本。
 

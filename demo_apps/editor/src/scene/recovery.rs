@@ -241,6 +241,7 @@ fn read_snapshot(
     validate_animation_sources(&file, &directory)?;
     let document = file.hydrate(&directory)?;
     validate_native_sources(&document, &directory)?;
+    crate::project::terrain_assets::authenticated_package_files(&document, &directory)?;
     Ok((
         RecoverySnapshot {
             directory,
@@ -275,6 +276,7 @@ pub async fn create(project_root: &Path, session: &EditorSession) -> Result<Reco
     validate_animation_sources(&file, &directory)?;
     let document = file.hydrate(&directory)?;
     validate_native_sources(&document, &directory)?;
+    crate::project::terrain_assets::authenticated_package_files(&document, &directory)?;
     let validation = workflow::instantiate_document(&document, &directory).await?;
     drop(validation);
     let saved_at_unix_ms = u64::try_from(
@@ -360,16 +362,24 @@ pub fn list(project_root: &Path) -> Result<Vec<RecoverySnapshot>> {
 pub async fn restore(snapshot: &RecoverySnapshot) -> Result<(EditorSession, LoadedScene)> {
     // Re-read disk instead of trusting potentially stale UI list metadata.
     let (snapshot, mut document) = read_snapshot(&snapshot.directory, None)?;
-    crate::assets::browser::rebase_sources(
+    // An independently owned snapshot remains editable if the original source
+    // directory was removed. Keep the formal destination, but do not recreate
+    // the missing directory merely to interpret relative resource paths.
+    let asset_base =
+        crate::project::assets::ordinary_path(if snapshot.manifest.original_asset_base.is_dir() {
+            snapshot.manifest.original_asset_base.clone()
+        } else {
+            snapshot.directory.clone()
+        });
+    crate::assets::browser::rebase_sources(&mut document, &snapshot.directory, &asset_base)?;
+    crate::project::terrain_assets::rebase_metadata(
         &mut document,
         &snapshot.directory,
-        &snapshot.manifest.original_asset_base,
+        &asset_base,
     )?;
-    document.rebase_assets(&snapshot.directory, &snapshot.manifest.original_asset_base)?;
-    let loaded =
-        workflow::instantiate_document(&document, &snapshot.manifest.original_asset_base).await?;
-    let mut session =
-        EditorSession::from_document(document, snapshot.manifest.original_asset_base, None)?;
+    document.rebase_assets(&snapshot.directory, &asset_base)?;
+    let loaded = workflow::instantiate_document(&document, &asset_base).await?;
+    let mut session = EditorSession::from_document(document, asset_base, None)?;
     session.path = snapshot.manifest.original_scene_path;
     session.selected = snapshot.manifest.selected_node.filter(|selected| {
         session
@@ -542,6 +552,18 @@ fn checked_snapshot_files(
     let (snapshot, document) = read_snapshot(&directory, Some(root))?;
     let mut expected = BTreeSet::from([PathBuf::from(MANIFEST_FILE), PathBuf::from(SCENE_FILE)]);
     let mut directories = BTreeSet::new();
+    for relative in
+        crate::project::terrain_assets::authenticated_package_files(&document, &directory)?
+    {
+        for parent in relative
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            directories.insert(parent.to_path_buf());
+        }
+        expected.insert(relative);
+    }
     for source in SceneFileDocument::read_from_file(snapshot.scene_path())?
         .animation_sources()
         .values()
@@ -631,6 +653,9 @@ fn snapshot_references(
     document: &SceneDocument,
 ) -> Result<Vec<PathBuf>> {
     let mut references = Vec::new();
+    for path in crate::project::terrain_assets::protection_paths(document, &snapshot.directory)? {
+        references.push(protection_path(&path)?);
+    }
     for source in SceneFileDocument::read_from_file(snapshot.scene_path())?
         .animation_sources()
         .values()

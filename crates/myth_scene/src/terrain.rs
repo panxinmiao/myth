@@ -2,8 +2,16 @@
 
 use std::collections::BTreeMap;
 
-use myth_resources::{MaterialHandle, TerrainHandle};
+use myth_resources::{GeometryHandle, MaterialHandle, TerrainHandle};
 use uuid::Uuid;
+
+/// Author-owned resources for a surface-content prototype slot. Generated
+/// placements reference these handles but never become persisted scene nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerrainContentPrototypeBinding {
+    pub geometry: GeometryHandle,
+    pub material: MaterialHandle,
+}
 
 /// Scene-owned instance of a shared terrain dataset.
 ///
@@ -18,6 +26,7 @@ pub struct TerrainInstance {
     pub anchor_tile: [i64; 2],
     pub anchor_offset_m: [f64; 3],
     pub material_bindings: BTreeMap<String, MaterialHandle>,
+    pub content_bindings: BTreeMap<String, TerrainContentPrototypeBinding>,
     pub cast_shadows: bool,
     pub receive_shadows: bool,
 }
@@ -31,6 +40,7 @@ impl TerrainInstance {
             anchor_tile: [0; 2],
             anchor_offset_m: [0.0; 3],
             material_bindings: BTreeMap::new(),
+            content_bindings: BTreeMap::new(),
             cast_shadows: true,
             receive_shadows: true,
         }

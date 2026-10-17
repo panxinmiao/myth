@@ -706,6 +706,8 @@ pub fn project_file_command(
         | ProjectAssetKind::Gaussian
         | ProjectAssetKind::Image
         | ProjectAssetKind::Environment
+        | ProjectAssetKind::Terrain
+        | ProjectAssetKind::TerrainSource
         | ProjectAssetKind::Lut => Some(ProjectCommand::Import {
             path: asset.path.clone(),
             kind: asset.kind,

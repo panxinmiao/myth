@@ -112,7 +112,7 @@ pub use scene_hit::{
 };
 pub use skeleton::{BindMode, Skeleton, SkinBinding};
 #[cfg(feature = "terrain")]
-pub use terrain::TerrainInstance;
+pub use terrain::{TerrainContentPrototypeBinding, TerrainInstance};
 pub use transform_system::TransformUpdateStats;
 pub use world_marker::{
     WorldMarker, WorldMarkerBatch, WorldMarkerHit, WorldMarkerOcclusion, WorldMarkerScreenRegion,

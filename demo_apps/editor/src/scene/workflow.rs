@@ -332,9 +332,18 @@ pub async fn save(
 ) -> Result<(EditorSession, LoadedScene)> {
     let path = std::path::absolute(path)?;
     crate::assets::reimport::compact_baselines(&mut session.document)?;
-    let mut loaded = instantiate_document(&session.document, &session.asset_base).await?;
     let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    if base != session.asset_base {
+        session.document =
+            crate::project::terrain_assets::package(&session.document, &session.asset_base, &path)?;
+    }
+    let mut loaded = instantiate_document(&session.document, &session.asset_base).await?;
     crate::assets::browser::rebase_sources(&mut session.document, &session.asset_base, &base)?;
+    crate::project::terrain_assets::rebase_metadata(
+        &mut session.document,
+        &session.asset_base,
+        &base,
+    )?;
     loaded
         .bindings
         .editor_metadata

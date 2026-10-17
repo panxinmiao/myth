@@ -9,4 +9,5 @@ pub mod panel;
 pub mod renderer_preferences;
 pub mod runtime;
 pub mod source_watch;
+pub mod terrain_assets;
 pub mod workspace;

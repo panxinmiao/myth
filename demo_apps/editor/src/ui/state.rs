@@ -28,6 +28,7 @@ pub enum DockTab {
     Library,
     Project,
     Materials,
+    Terrain,
     Animation,
     Previs,
     Log,
@@ -48,6 +49,7 @@ pub enum InspectorTab {
 
 #[derive(Clone, Debug, Default)]
 pub struct UiState {
+    pub terrain: crate::terrain::panel::TerrainUiState,
     pub agent: crate::agent::panel::AgentUiState,
     pub previs: crate::previs::panel::PrevisUiState,
     pub mode: TransformMode,
@@ -118,6 +120,9 @@ impl UiState {
     #[must_use]
     pub fn pending_panels(&self) -> Vec<&'static str> {
         let mut panels = Vec::new();
+        if self.terrain.pending {
+            panels.push("Terrain");
+        }
         if self.asset_library.has_pending_changes() {
             panels.push("Asset metadata");
         }
@@ -203,6 +208,7 @@ pub struct UiInput<'a> {
 
 #[derive(Debug)]
 pub enum UiAction {
+    Terrain(crate::terrain::panel::TerrainCommand),
     Agent(crate::agent::panel::AgentCommand),
     Previs(crate::previs::panel::PrevisAction),
     Content(crate::assets::browser::Command),

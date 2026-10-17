@@ -298,6 +298,7 @@ mod terrain_metric {
                     .iter()
                     .map(|layer| (layer.material_slot.clone(), "material".into()))
                     .collect(),
+                content_bindings: Default::default(),
                 cast_shadows: true,
                 receive_shadows: true,
             });

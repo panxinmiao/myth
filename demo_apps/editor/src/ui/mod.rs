@@ -374,6 +374,7 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
             ui.selectable_value(&mut state.dock, DockTab::Library, "Asset Library");
             ui.selectable_value(&mut state.dock, DockTab::Project, "Project Tools");
             ui.selectable_value(&mut state.dock, DockTab::Materials, "Materials");
+            ui.selectable_value(&mut state.dock, DockTab::Terrain, "Terrain");
             ui.selectable_value(&mut state.dock, DockTab::Animation, "Animation");
             ui.selectable_value(&mut state.dock, DockTab::Previs, "Previs");
             ui.selectable_value(&mut state.dock, DockTab::Log, "Log");
@@ -404,6 +405,11 @@ pub fn draw(root_ui: &mut Ui, state: &mut UiState, input: UiInput<'_>) -> UiOutp
         });
         ui.separator();
         match state.dock {
+            DockTab::Terrain => actions.extend(
+                crate::terrain::panel::draw(ui, &mut state.terrain, input.document, editable)
+                    .into_iter()
+                    .map(UiAction::Terrain),
+            ),
             DockTab::Library => {
                 asset_workspace::asset_library(ui, state, &input, editable, &mut actions);
             }

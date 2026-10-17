@@ -15,6 +15,7 @@ mod previs;
 mod project;
 mod sequence;
 pub mod smoke;
+mod terrain;
 
 #[cfg(test)]
 mod tests;
@@ -76,6 +77,8 @@ impl Intent {
 }
 
 enum TaskResult {
+    TerrainLoaded(Box<myth_terrain::edit::TerrainEditSession>),
+    TerrainPrepared(Box<crate::terrain::workflow::PreparedTerrain>),
     LocalLibraries(crate::assets::library::local::LocalLibraries),
     LibraryImported {
         root: PathBuf,
@@ -196,6 +199,7 @@ enum UnsavedChoice {
     reason = "Refresh flags, editing and exit are independent states"
 )]
 pub struct EditorApp {
+    terrain: terrain::TerrainWorkspace,
     previs: previs::PrevisWorkspace,
     agent: agent::AgentWorkspace,
     agent_preview: Option<LoadedScene>,

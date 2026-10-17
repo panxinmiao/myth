@@ -109,6 +109,8 @@ impl TerrainVisualHit {
 #[derive(Clone, Debug)]
 pub struct TerrainRenderConfig {
     pub enabled: bool,
+    pub content: crate::terrain_content::TerrainContentRenderConfig,
+    pub linear: crate::terrain_linear::TerrainLinearRenderConfig,
     pub runtime: TerrainRuntimeConfig,
     /// Geometry allocations, including staging and retired submissions.
     pub max_gpu_geometry_bytes: u64,
@@ -125,6 +127,8 @@ impl Default for TerrainRenderConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            content: Default::default(),
+            linear: Default::default(),
             runtime: TerrainRuntimeConfig::default(),
             max_gpu_geometry_bytes: 128 * 1024 * 1024,
             max_upload_bytes_per_frame: 16 * 1024 * 1024,
@@ -230,6 +234,8 @@ struct Retired {
 
 #[derive(Default)]
 pub(crate) struct TerrainRenderRuntime {
+    pub(crate) content: crate::terrain_content::TerrainContentRenderRuntime,
+    pub(crate) linear: crate::terrain_linear::TerrainLinearRenderRuntime,
     assets: Option<AssetServer>,
     entries: BTreeMap<(u32, NodeHandle), Entry>,
     retiring_runtimes: Vec<TerrainRuntime>,
@@ -428,6 +434,8 @@ impl TerrainRenderRuntime {
         {
             if let Some(old) = self.assets.clone() {
                 self.retire_all(&old, resources);
+                self.content.clear();
+                self.linear.clear(resources);
             }
         }
         self.assets = Some(assets.clone());
@@ -437,6 +445,8 @@ impl TerrainRenderRuntime {
             || config.max_upload_bytes_per_frame == 0
         {
             self.retire_all(assets, resources);
+            self.content.clear();
+            self.linear.clear(resources);
             self.refresh_stats();
             return TerrainFrameSnapshot::default();
         }
@@ -693,6 +703,10 @@ impl TerrainRenderRuntime {
             }
         }
         self.refresh_stats();
+        self.content
+            .prepare(scene, assets, camera, &config.content, &mut frame);
+        self.linear
+            .prepare(scene, assets, camera, &config.linear, &mut frame, resources);
         frame
     }
 

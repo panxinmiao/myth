@@ -231,6 +231,8 @@ fn draw_inner(
                                         | ProjectAssetKind::Environment
                                         | ProjectAssetKind::Lut
                                         | ProjectAssetKind::Gaussian
+                                        | ProjectAssetKind::Terrain
+                                        | ProjectAssetKind::TerrainSource
                                 );
                                 if ui
                                     .add_enabled(editable && can_import, egui::Button::new(label))

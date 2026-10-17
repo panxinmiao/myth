@@ -30,8 +30,17 @@ pub struct TerrainDocument {
     pub anchor_tile: [i64; 2],
     pub anchor_offset_m: [f64; 3],
     pub material_bindings: BTreeMap<String, AssetId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub content_bindings: BTreeMap<String, TerrainContentPrototypeDocument>,
     pub cast_shadows: bool,
     pub receive_shadows: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerrainContentPrototypeDocument {
+    pub geometry: AssetId,
+    pub material: AssetId,
 }
 
 fn validate_uuid(value: &str, field: &str) -> Result<()> {
@@ -80,6 +89,11 @@ impl TerrainDocument {
             crate::document::validate_id(slot)?;
             crate::document::validate_id(asset)?;
         }
+        for (slot, binding) in &self.content_bindings {
+            crate::document::validate_id(slot)?;
+            crate::document::validate_id(&binding.geometry)?;
+            crate::document::validate_id(&binding.material)?;
+        }
         Ok(())
     }
 
@@ -88,6 +102,7 @@ impl TerrainDocument {
         instance: &myth_scene::TerrainInstance,
         asset: AssetId,
         mut material_id: impl FnMut(myth_resources::MaterialHandle) -> Result<AssetId>,
+        mut geometry_id: impl FnMut(myth_resources::GeometryHandle) -> Result<AssetId>,
     ) -> Result<Self> {
         let document = Self {
             asset,
@@ -98,6 +113,19 @@ impl TerrainDocument {
                 .material_bindings
                 .iter()
                 .map(|(slot, handle)| Ok((slot.clone(), material_id(*handle)?)))
+                .collect::<Result<_>>()?,
+            content_bindings: instance
+                .content_bindings
+                .iter()
+                .map(|(slot, binding)| {
+                    Ok((
+                        slot.clone(),
+                        TerrainContentPrototypeDocument {
+                            geometry: geometry_id(binding.geometry)?,
+                            material: material_id(binding.material)?,
+                        },
+                    ))
+                })
                 .collect::<Result<_>>()?,
             cast_shadows: instance.cast_shadows,
             receive_shadows: instance.receive_shadows,
@@ -111,6 +139,7 @@ impl TerrainDocument {
         &self,
         asset: myth_resources::TerrainHandle,
         mut material: impl FnMut(&str) -> Result<myth_resources::MaterialHandle>,
+        mut geometry: impl FnMut(&str) -> Result<myth_resources::GeometryHandle>,
     ) -> Result<myth_scene::TerrainInstance> {
         self.validate()?;
         Ok(myth_scene::TerrainInstance {
@@ -123,6 +152,19 @@ impl TerrainDocument {
                 .material_bindings
                 .iter()
                 .map(|(slot, id)| Ok((slot.clone(), material(id)?)))
+                .collect::<Result<_>>()?,
+            content_bindings: self
+                .content_bindings
+                .iter()
+                .map(|(slot, binding)| {
+                    Ok((
+                        slot.clone(),
+                        myth_scene::TerrainContentPrototypeBinding {
+                            geometry: geometry(&binding.geometry)?,
+                            material: material(&binding.material)?,
+                        },
+                    ))
+                })
                 .collect::<Result<_>>()?,
             cast_shadows: self.cast_shadows,
             receive_shadows: self.receive_shadows,

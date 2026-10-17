@@ -1721,6 +1721,16 @@ impl Renderer {
             || config.max_instances == 0
             || config.max_instances > 64
             || config.extra_focuses.len() > 31
+            || config.content.max_streams == 0
+            || config.content.max_streams > 64
+            || config.content.max_draw_instances == 0
+            || config.content.max_draw_instances > 100_000
+            || config.linear.max_streams == 0
+            || config.linear.max_streams > 64
+            || config.linear.max_meshes == 0
+            || config.linear.max_meshes > 16_384
+            || config.linear.max_gpu_bytes == 0
+            || config.linear.max_upload_bytes_per_frame == 0
         {
             return Err("invalid terrain renderer budget or focus count");
         }
@@ -1790,6 +1800,73 @@ impl Renderer {
         self.context
             .as_ref()
             .map_or_else(Default::default, |state| state.terrain_runtime.stats())
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn terrain_content_stats(&self) -> crate::terrain_content::TerrainContentRenderStats {
+        self.context
+            .as_ref()
+            .map_or_else(Default::default, |state| {
+                state.terrain_runtime.content.stats()
+            })
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn terrain_linear_stats(&self) -> crate::terrain_linear::TerrainLinearRenderStats {
+        self.context
+            .as_ref()
+            .map_or_else(Default::default, |state| {
+                state.terrain_runtime.linear.stats()
+            })
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn terrain_content_visible_objects(
+        &self,
+    ) -> &[crate::terrain_content::TerrainContentVisibleObject] {
+        self.context
+            .as_ref()
+            .map_or(&[], |state| state.terrain_runtime.content.visible())
+    }
+
+    /// Bind the application's durable harvest/destruction snapshot. Recipe
+    /// mismatches withhold content until the application migrates or clears it.
+    #[cfg(feature = "terrain")]
+    pub fn set_terrain_content_state(
+        &mut self,
+        snapshot: myth_terrain::content::ContentSuppressionSnapshot,
+    ) -> std::result::Result<(), &'static str> {
+        let state = self.context.as_mut().ok_or("renderer is not initialized")?;
+        state.terrain_runtime.content.set_state(snapshot)
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn clear_terrain_content_state(&mut self, instance: uuid::Uuid, namespace: uuid::Uuid) {
+        if let Some(state) = &mut self.context {
+            state
+                .terrain_runtime
+                .content
+                .clear_state(instance, namespace);
+        }
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn set_terrain_linear_state(
+        &mut self,
+        snapshot: myth_terrain::content::ContentSuppressionSnapshot,
+    ) -> std::result::Result<(), &'static str> {
+        let state = self.context.as_mut().ok_or("renderer is not initialized")?;
+        state.terrain_runtime.linear.set_state(snapshot)
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn clear_terrain_linear_state(&mut self, instance: uuid::Uuid, namespace: uuid::Uuid) {
+        if let Some(state) = &mut self.context {
+            state
+                .terrain_runtime
+                .linear
+                .clear_state(instance, namespace);
+        }
     }
 
     #[cfg(feature = "terrain")]
