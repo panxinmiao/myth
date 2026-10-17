@@ -12,7 +12,7 @@ use myth::terrain::{
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -21,9 +21,25 @@ struct Options {
     headless: bool,
     high: bool,
     basic: bool,
+    settled_frames: u32,
+    warmup_frames: u32,
+    warmup_ms: u64,
+    sleep_ms: u64,
+    stationary: bool,
 }
 fn options() -> Options {
     let args: Vec<_> = std::env::args().collect();
+    let number = |flag: &str, default| {
+        args.iter().position(|s| s == flag).map_or(default, |i| {
+            args.get(i + 1)
+                .expect("missing numeric argument")
+                .parse::<u32>()
+                .expect("invalid numeric argument")
+        })
+    };
+    let settled_frames = number("--settled-frames", 60);
+    let warmup_frames = number("--warmup-frames", 20);
+    assert!(settled_frames > warmup_frames && settled_frames <= 100_000);
     Options {
         output: args
             .iter()
@@ -33,6 +49,11 @@ fn options() -> Options {
         headless: args.iter().any(|s| s == "--headless"),
         high: args.iter().any(|s| s == "--high-address"),
         basic: args.iter().any(|s| s == "--basic"),
+        settled_frames,
+        warmup_frames,
+        warmup_ms: u64::from(number("--warmup-ms", 0)),
+        sleep_ms: u64::from(number("--sleep-ms", 2)),
+        stationary: args.iter().any(|s| s == "--stationary"),
     }
 }
 fn fixture(
@@ -302,6 +323,9 @@ struct Demo {
     shift: Vec3,
     phase: usize,
     started: Instant,
+    frame_started: Instant,
+    rendered_frames: u64,
+    stable_started: Option<Instant>,
     settled: u32,
     capture: Option<FrameReadbackRequestId>,
     linear_manifest: myth::terrain::linear_content::LinearManifest,
@@ -423,6 +447,9 @@ impl Demo {
             shift: Vec3::ZERO,
             phase: 0,
             started: Instant::now(),
+            frame_started: Instant::now(),
+            rendered_frames: 0,
+            stable_started: None,
             settled: 0,
             capture: None,
             observations: Vec::new(),
@@ -434,6 +461,7 @@ impl Demo {
         }
     }
     fn update_scene(&mut self, engine: &mut Engine) {
+        self.frame_started = Instant::now();
         if self.done {
             return;
         }
@@ -469,9 +497,15 @@ impl Demo {
             "linear content error {linear:?}"
         );
         if stats.is_settled && linear.is_settled && engine.renderer.terrain_stats().is_settled {
-            self.settled += 1;
+            let stable = self.stable_started.get_or_insert_with(Instant::now);
+            // Warm every phase in wall time before collecting comparable samples.
+            // Short frame-count-only windows can mix adaptive GPU power states.
+            if stable.elapsed() >= Duration::from_millis(self.options.warmup_ms) {
+                self.settled += 1;
+            }
         } else {
             self.settled = 0;
+            self.stable_started = None;
         }
     }
     fn harvest(&mut self, engine: &mut Engine) {
@@ -529,19 +563,33 @@ impl Demo {
             return;
         }
         if self.capture.is_none()
-            && self.settled >= 60
+            && self.settled >= self.options.settled_frames
             && (self.options.headless || self.started.elapsed() >= Duration::from_secs(2))
         {
             self.capture = Some(engine.request_frame_readback().unwrap());
         }
         assert!(engine.render_active_scene());
         engine.poll_device();
+        let _submission_wall_ms = self.frame_started.elapsed().as_secs_f64() * 1000.;
+        self.rendered_frames += 1;
+        let queue_wait_started = Instant::now();
+        // Keep timestamps/readbacks close to the observed phase even when the
+        // empty or grass-disabled scene can be submitted faster than the GPU.
+        if self.rendered_frames.is_multiple_of(3) {
+            engine
+                .renderer
+                .device()
+                .unwrap()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+        let _gpu_queue_wait_ms = queue_wait_started.elapsed().as_secs_f64() * 1000.;
         #[cfg(feature = "rdg_bench_support")]
-        if self.settled >= 20 {
+        if self.settled >= self.options.warmup_frames {
             if let Some(t) = engine.renderer.latest_rdg_gpu_timings() {
                 if t.renderer_frame() != self.last_timing {
                     self.last_timing = t.renderer_frame();
-                    self.timings.push(json!({"frame":t.renderer_frame(),"lag":t.sample_lag(),"total_ms":t.gpu_total_ms(),"passes":t.passes().iter().map(|p|json!({"name":p.name(),"ms":p.duration_ms()})).collect::<Vec<_>>()}));
+                    self.timings.push(json!({"frame":t.renderer_frame(),"lag":t.sample_lag(),"total_ms":t.gpu_total_ms(),"map_errors":t.map_errors(),"dropped_samples":t.dropped_samples(),"observed_unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis(),"submission_wall_ms":_submission_wall_ms,"gpu_queue_wait_ms":_gpu_queue_wait_ms,"passes":t.passes().iter().map(|p|json!({"name":p.name(),"ms":p.duration_ms()})).collect::<Vec<_>>()}));
                 }
             }
         }
@@ -629,6 +677,7 @@ impl Demo {
                 self.capture = None;
                 self.phase += 1;
                 self.settled = 0;
+                self.stable_started = None;
                 self.started = Instant::now();
                 if self.phase == 3 {
                     self.harvest(engine);
@@ -650,9 +699,9 @@ impl Demo {
                     scene.remove_node(self.owner);
                     scene.remove_node(self.other);
                 }
-                if self.phase == PHASES.len() {
+                if self.phase == PHASES.len() || self.options.stationary {
                     std::fs::write(self.options.output.join("validation.json"),serde_json::to_vec_pretty(&json!({"milestone":"P6-P8","headless":self.options.headless,"high_address":self.options.high,"basic":self.options.basic,
-                    "observations":self.observations,"checks":{"independent_content_residency":true,"harvest_restart_and_instance_isolation":true,"no_generated_author_nodes":true,"unload_reload":true,"owner_removal":true},
+                    "observations":self.observations,"gpu_queue_limit_frames":3,"stationary":self.options.stationary,"settled_frames":self.options.settled_frames,"warmup_frames":self.options.warmup_frames,"warmup_ms":self.options.warmup_ms,"sleep_ms":self.options.sleep_ms,"optimized":!cfg!(debug_assertions),"checks":{"independent_content_residency":true,"harvest_restart_and_instance_isolation":!self.options.stationary,"no_generated_author_nodes":true,"unload_reload":!self.options.stationary,"owner_removal":!self.options.stationary},
                     "measurement_scope":"Fixed-camera grass on/off includes coverage/overdraw and geometry cost; GPU pass timings are not a pipeline fragment invocation counter. Prototypes are shared author-owned resources."})).unwrap()).unwrap();
                     self.done = true;
                 }
@@ -685,7 +734,9 @@ fn main() -> myth::Result<()> {
             demo.update_scene(&mut engine);
             engine.update(1. / 60.);
             demo.render_frame(&mut engine);
-            std::thread::sleep(Duration::from_millis(2));
+            if demo.options.sleep_ms > 0 {
+                std::thread::sleep(Duration::from_millis(demo.options.sleep_ms));
+            }
         }
         Ok(())
     } else {

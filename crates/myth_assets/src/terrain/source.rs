@@ -4,6 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use myth_core::{AssetError, Error, Result};
@@ -41,10 +42,27 @@ pub(crate) fn index_memory_reservation(prefix_bytes: u64) -> u64 {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct TerrainIoStats {
+    /// Attempts include failed/cancelled reads; `requests` counts completed
+    /// responses whose bytes were available to this layer.
+    pub read_attempts: u64,
+    pub read_errors: u64,
     pub requests: u64,
     pub bytes_read: u64,
     pub indices_decoded: u64,
     pub payloads_decoded: u64,
+    /// Exact stored payload ranges returned by the reader, including ranges
+    /// subsequently rejected by cancellation or validation. Metadata is separate.
+    pub payload_bytes_read: u64,
+    pub metadata_bytes_read: u64,
+    /// Uncompressed format bytes of successfully authenticated payloads.
+    pub decoded_payload_bytes: u64,
+    /// Worker wall time awaiting range reads, including errors; excludes the
+    /// initial whole-root read and is not physical disk time.
+    pub read_wait_ns: u64,
+    pub payload_decode_ns: u64,
+    /// Successful index parse/authentication time. Invalid indices are not cached.
+    pub index_decode_ns: u64,
+    pub failed_payload_decodes: u64,
     /// Last 256 successful reads, for diagnostics rather than an unbounded log.
     pub recent_reads: Vec<TerrainReadEvent>,
 }
@@ -61,6 +79,11 @@ impl TerrainIoStats {
     fn record(&mut self, uri: &str, offset: u64, length: u64, purpose: &str) {
         self.requests += 1;
         self.bytes_read += length;
+        if purpose == "root" || purpose == "index" {
+            self.metadata_bytes_read += length;
+        } else {
+            self.payload_bytes_read += length;
+        }
         if self.recent_reads.len() == 256 {
             self.recent_reads.remove(0);
         }
@@ -126,7 +149,10 @@ impl TerrainSource {
             .read_bytes_limited(&filename, MAX_ROOT_BYTES as u64)
             .await?;
         let root = Root::from_json(&bytes).map_err(terrain_error)?;
-        let mut stats = TerrainIoStats::default();
+        let mut stats = TerrainIoStats {
+            read_attempts: 1,
+            ..Default::default()
+        };
         stats.record(&uri, 0, bytes.len() as u64, "root");
         Ok(Self {
             root: Arc::new(root),
@@ -201,6 +227,8 @@ impl TerrainSource {
             .container(location)
             .ok_or_else(|| terrain_error("page has no container"))?;
         let range = AssetByteRange::new(0, reference.index_byte_length)?;
+        let read_started = Instant::now();
+        self.stats.lock().read_attempts += 1;
         let read = self
             .reader
             .read_bytes_range_cancellable(
@@ -209,18 +237,29 @@ impl TerrainSource {
                 AssetFullResponsePolicy::Reject,
                 cancellation,
             )
-            .await?;
+            .await;
+        {
+            let mut stats = self.stats.lock();
+            stats.read_wait_ns += elapsed_ns(read_started);
+            stats.read_errors += u64::from(read.is_err());
+        }
+        let read = read?;
+        {
+            let mut stats = self.stats.lock();
+            stats.record(&reference.uri, 0, read.bytes().len() as u64, "index");
+        }
         if read.complete_length() != reference.byte_length {
             return Err(terrain_error("container length differs from root"));
         }
+        let decode_started = Instant::now();
         let index = Arc::new(
             ContainerIndex::parse(read.bytes(), &self.root, reference, location)
                 .map_err(terrain_error)?,
         );
         {
             let mut stats = self.stats.lock();
-            stats.record(&reference.uri, 0, read.bytes().len() as u64, "index");
             stats.indices_decoded += 1;
+            stats.index_decode_ns += elapsed_ns(decode_started);
         }
         let mut indices = self.indices.lock();
         indices.insert(location, index.clone());
@@ -250,25 +289,16 @@ impl TerrainSource {
                 .iter()
                 .find(|entry| entry.key == key)
                 .ok_or_else(|| terrain_error("missing required page"))?;
-            let payload = read_terrain_payload(
+            let payload = read_terrain_payload_profiled(
                 &self.reader,
                 &reference.uri,
                 reference.byte_length,
                 &self.root,
                 entry,
                 cancellation.clone(),
+                Some((&self.stats, "payload")),
             )
             .await?;
-            {
-                let mut stats = self.stats.lock();
-                stats.record(
-                    &reference.uri,
-                    entry.payload_offset,
-                    entry.stored_bytes,
-                    "payload",
-                );
-                stats.payloads_decoded += 1;
-            }
             payloads.push(payload);
         }
         let PagePayload::Weight(weights) = payloads.pop().unwrap() else {
@@ -305,26 +335,19 @@ impl TerrainSource {
             .iter()
             .find(|entry| entry.key == (PageKey { kind: WGHT, coord }))
             .ok_or_else(|| terrain_error("missing material weight payload"))?;
-        let PagePayload::Weight(weights) = read_terrain_payload(
+        let PagePayload::Weight(weights) = read_terrain_payload_profiled(
             &self.reader,
             &reference.uri,
             reference.byte_length,
             &self.root,
             entry,
             cancellation,
+            Some((&self.stats, "material-WGHT")),
         )
         .await?
         else {
             return Err(terrain_error("invalid material WGHT type"));
         };
-        let mut stats = self.stats.lock();
-        stats.record(
-            &reference.uri,
-            entry.payload_offset,
-            entry.stored_bytes,
-            "material-WGHT",
-        );
-        stats.payloads_decoded += 1;
         Ok(Arc::new(TerrainMaterialPage {
             coord,
             weights: Arc::new(weights),
@@ -357,25 +380,16 @@ impl TerrainSource {
                 .iter()
                 .find(|entry| entry.key == (PageKey { kind, coord }))
                 .ok_or_else(|| terrain_error("missing collision surface payload"))?;
-            let payload = read_terrain_payload(
+            let payload = read_terrain_payload_profiled(
                 &self.reader,
                 &reference.uri,
                 reference.byte_length,
                 &self.root,
                 entry,
                 cancellation.clone(),
+                Some((&self.stats, purpose)),
             )
             .await?;
-            {
-                let mut stats = self.stats.lock();
-                stats.record(
-                    &reference.uri,
-                    entry.payload_offset,
-                    entry.stored_bytes,
-                    purpose,
-                );
-                stats.payloads_decoded += 1;
-            }
             payloads.push(payload);
         }
         let PagePayload::Coverage(coverage) = payloads.pop().unwrap() else {
@@ -402,7 +416,36 @@ pub async fn read_terrain_payload<R: AssetReader>(
     entry: &myth_terrain::DirectoryEntry,
     cancellation: AssetReadCancellation,
 ) -> Result<PagePayload> {
+    read_terrain_payload_profiled(
+        reader,
+        uri,
+        container_length,
+        root,
+        entry,
+        cancellation,
+        None,
+    )
+    .await
+}
+
+fn elapsed_ns(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+async fn read_terrain_payload_profiled<R: AssetReader>(
+    reader: &R,
+    uri: &str,
+    container_length: u64,
+    root: &Root,
+    entry: &myth_terrain::DirectoryEntry,
+    cancellation: AssetReadCancellation,
+    telemetry: Option<(&Mutex<TerrainIoStats>, &str)>,
+) -> Result<PagePayload> {
+    let read_started = Instant::now();
     let range = AssetByteRange::new(entry.payload_offset, entry.stored_bytes)?;
+    if let Some((stats, _)) = telemetry {
+        stats.lock().read_attempts += 1;
+    }
     let response = reader
         .read_bytes_range_cancellable(
             uri,
@@ -410,7 +453,22 @@ pub async fn read_terrain_payload<R: AssetReader>(
             AssetFullResponsePolicy::Reject,
             cancellation.clone(),
         )
-        .await?;
+        .await;
+    if let Some((stats, _)) = telemetry {
+        let mut stats = stats.lock();
+        stats.read_wait_ns += elapsed_ns(read_started);
+        stats.read_errors += u64::from(response.is_err());
+    }
+    let response = response?;
+    if let Some((stats, purpose)) = telemetry {
+        let mut stats = stats.lock();
+        stats.record(
+            uri,
+            entry.payload_offset,
+            response.bytes().len() as u64,
+            purpose,
+        );
+    }
     if response.used_full_response() || response.complete_length() != container_length {
         return Err(terrain_error(
             "range response length or mode does not match container",
@@ -419,7 +477,19 @@ pub async fn read_terrain_payload<R: AssetReader>(
     if cancellation.is_cancelled() {
         return Err(terrain_error("page read cancelled"));
     }
-    myth_terrain::decode_page(root, entry, response.bytes()).map_err(terrain_error)
+    let decode_started = Instant::now();
+    let result = myth_terrain::decode_page(root, entry, response.bytes()).map_err(terrain_error);
+    if let Some((stats, _)) = telemetry {
+        let mut stats = stats.lock();
+        stats.payload_decode_ns += elapsed_ns(decode_started);
+        if result.is_ok() {
+            stats.payloads_decoded += 1;
+            stats.decoded_payload_bytes += entry.decoded_bytes;
+        } else {
+            stats.failed_payload_decodes += 1;
+        }
+    }
+    result
 }
 
 impl AssetServer {

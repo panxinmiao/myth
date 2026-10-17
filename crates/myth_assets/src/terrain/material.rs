@@ -17,16 +17,69 @@ use myth_terrain::{
     Root, TerrainMaterialProfile, TerrainWeightAtlas, TerrainWeightSource, prepare_weight_atlas,
     stable_page_uv,
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
+
+/// Renderer-owned lookup table. Weak entries cannot keep abandoned allocations
+/// alive; live arrays are owned by active, staging and retired page materials.
+#[derive(Default)]
+pub struct TerrainLayerCache {
+    entries: Vec<Weak<PreparedTerrainLayers>>,
+}
+impl TerrainLayerCache {
+    #[must_use]
+    pub fn texture_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|layers| layers.texture_bytes)
+            .sum()
+    }
+    #[must_use]
+    pub fn cpu_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|layers| layers.cpu_bytes)
+            .sum()
+    }
+}
+
+struct PreparedTerrainLayers {
+    textures: [TextureHandle; 2],
+    images: [ImageHandle; 2],
+    texture_bytes: u64,
+    cpu_bytes: u64,
+    palette: Vec<u32>,
+    dependencies: Vec<Dependency>,
+    assets: AssetServer,
+}
+impl Drop for PreparedTerrainLayers {
+    fn drop(&mut self) {
+        for handle in self.textures {
+            self.assets.textures.remove(handle);
+        }
+        for handle in self.images {
+            self.assets.images.remove(handle);
+        }
+    }
+}
 
 pub struct PreparedTerrainMaterial {
     pub material: MaterialHandle,
     pub textures: [TextureHandle; 3],
     pub images: [ImageHandle; 3],
+    /// Per-page weight allocation; shared layer arrays are accounted separately.
     pub texture_bytes: u64,
     pub cpu_bytes: u64,
+    /// New CPU texture bytes requiring upload, including newly compiled arrays.
+    pub upload_bytes: u64,
+    /// Additional GPU texture storage admitted by this preparation.
+    pub allocated_texture_bytes: u64,
     assets: AssetServer,
-    dependencies: Vec<Dependency>,
+    layers: Arc<PreparedTerrainLayers>,
 }
 impl std::fmt::Debug for PreparedTerrainMaterial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,6 +89,7 @@ impl std::fmt::Debug for PreparedTerrainMaterial {
             .finish_non_exhaustive()
     }
 }
+#[derive(Clone, PartialEq, Eq)]
 enum Dependency {
     Material(
         MaterialHandle,
@@ -50,38 +104,55 @@ impl PreparedTerrainMaterial {
     /// A false value requires a newly compiled page material before publication.
     #[must_use]
     pub fn is_current(&self) -> bool {
-        self.dependencies.iter().all(|dependency| match dependency {
-            Dependency::Material(handle, stamp, binding) => {
-                self.assets.materials.get_version_and_identity(*handle) == Some(*stamp)
-                    && self.assets.materials.get(*handle).is_some_and(|material| {
-                        material.as_renderable().canonical_binding_stamp() == *binding
-                    })
-            }
-            Dependency::Texture(handle, stamp) => {
-                self.assets.textures.get_version_and_identity(*handle) == Some(*stamp)
-            }
-            Dependency::Image(handle, stamp) => {
-                self.assets.images.get_version_and_identity(*handle) == Some(*stamp)
-            }
-        })
+        self.layers
+            .dependencies
+            .iter()
+            .all(|dependency| match dependency {
+                Dependency::Material(handle, stamp, binding) => {
+                    self.assets.materials.get_version_and_identity(*handle) == Some(*stamp)
+                        && self.assets.materials.get(*handle).is_some_and(|material| {
+                            material.as_renderable().canonical_binding_stamp() == *binding
+                        })
+                }
+                Dependency::Texture(handle, stamp) => {
+                    self.assets.textures.get_version_and_identity(*handle) == Some(*stamp)
+                }
+                Dependency::Image(handle, stamp) => {
+                    self.assets.images.get_version_and_identity(*handle) == Some(*stamp)
+                }
+            })
+    }
+    #[must_use]
+    pub fn shared_allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.layers) as usize
+    }
+    #[must_use]
+    pub fn shared_texture_bytes(&self) -> u64 {
+        self.layers.texture_bytes
+    }
+    #[must_use]
+    pub fn shared_cpu_bytes(&self) -> u64 {
+        self.layers.cpu_bytes
+    }
+    /// The renderer checks this only while consuming a fence-completed owner.
+    /// Cache lookups hold weak references and cannot prolong the allocation.
+    #[must_use]
+    pub fn owns_last_layer_reference(&self) -> bool {
+        Arc::strong_count(&self.layers) == 1
     }
 }
 impl Drop for PreparedTerrainMaterial {
     fn drop(&mut self) {
         self.assets.materials.remove(self.material);
-        for handle in self.textures {
-            self.assets.textures.remove(handle);
-        }
-        for handle in self.images {
-            self.assets.images.remove(handle);
-        }
+        self.assets.textures.remove(self.textures[0]);
+        self.assets.images.remove(self.images[0]);
     }
 }
 
 struct Rgba {
     width: u32,
     height: u32,
-    bytes: Vec<u8>,
+    image: Arc<Image>,
 }
 struct LayerInput {
     color: Vec4,
@@ -101,6 +172,24 @@ pub fn prepare_terrain_material(
     bindings: &BTreeMap<String, MaterialHandle>,
     profile: TerrainMaterialProfile,
 ) -> Result<PreparedTerrainMaterial> {
+    prepare_terrain_material_cached(
+        assets,
+        root,
+        page,
+        bindings,
+        profile,
+        &mut TerrainLayerCache::default(),
+    )
+}
+
+pub fn prepare_terrain_material_cached(
+    assets: &AssetServer,
+    root: &Root,
+    page: &TerrainPage,
+    bindings: &BTreeMap<String, MaterialHandle>,
+    profile: TerrainMaterialProfile,
+    cache: &mut TerrainLayerCache,
+) -> Result<PreparedTerrainMaterial> {
     let weights = prepare_weight_atlas(
         root,
         page.coord,
@@ -112,7 +201,7 @@ pub fn prepare_terrain_material(
         profile,
     )
     .map_err(terrain_error)?;
-    prepare_material(assets, root, page, bindings, profile, weights)
+    prepare_material(assets, root, page, bindings, profile, weights, cache)
 }
 
 /// Compile both temporal fields and their spatial neighbours. The cut owns all
@@ -122,6 +211,22 @@ pub fn prepare_terrain_cut_material(
     cut: &PreparedTerrainCut,
     patch: &PreparedTerrainPatch,
     profile: TerrainMaterialProfile,
+) -> Result<PreparedTerrainMaterial> {
+    prepare_terrain_cut_material_cached(
+        assets,
+        cut,
+        patch,
+        profile,
+        &mut TerrainLayerCache::default(),
+    )
+}
+
+pub fn prepare_terrain_cut_material_cached(
+    assets: &AssetServer,
+    cut: &PreparedTerrainCut,
+    patch: &PreparedTerrainPatch,
+    profile: TerrainMaterialProfile,
+    cache: &mut TerrainLayerCache,
 ) -> Result<PreparedTerrainMaterial> {
     let current: Vec<_> = cut
         .surface_pages
@@ -150,6 +255,7 @@ pub fn prepare_terrain_cut_material(
         &cut.instance.material_bindings,
         profile,
         weights,
+        cache,
     )
 }
 
@@ -160,11 +266,10 @@ fn prepare_material(
     bindings: &BTreeMap<String, MaterialHandle>,
     profile: TerrainMaterialProfile,
     weights: TerrainWeightAtlas,
+    cache: &mut TerrainLayerCache,
 ) -> Result<PreparedTerrainMaterial> {
     let mut dependencies = Vec::new();
     let mut inputs = Vec::new();
-    // Charge the already allocated temporal atlas while copying author maps.
-    let mut source_bytes = weights.rgba.len() as u64;
     for id in &weights.palette {
         let layer = root
             .layers
@@ -268,7 +373,6 @@ fn prepare_material(
                     },
                     profile,
                     &mut dependencies,
-                    &mut source_bytes,
                 )?);
             }
         }
@@ -299,8 +403,33 @@ fn prepare_material(
     let (width, height) = dimensions;
     let sample_count = width as usize * height as usize;
     let array_bytes = sample_count * 4 * inputs.len();
-    let cpu_bytes = weights.rgba.len() as u64 + array_bytes as u64 * 2;
-    if source_bytes + array_bytes as u64 * 2 > profile.max_preparation_bytes {
+    // Static author Images are borrowed through their exact allocation Arcs.
+    // Their bytes are not copied for every terrain page.
+    cache.entries.retain(|entry| entry.strong_count() > 0);
+    let cached = cache
+        .entries
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|layers| {
+            layers.palette == weights.palette
+                && layers.dependencies == dependencies
+                && Arc::ptr_eq(&layers.assets.materials, &assets.materials)
+                && Arc::ptr_eq(&layers.assets.textures, &assets.textures)
+                && Arc::ptr_eq(&layers.assets.images, &assets.images)
+        });
+    if cached.is_none() && cache.entries.len() >= 64 {
+        return Err(terrain_error(
+            "terrain shared layer array cache exceeds 64 live allocations",
+        ));
+    }
+    let cpu_bytes = weights.rgba.len() as u64;
+    let upload_bytes = cpu_bytes
+        + if cached.is_none() {
+            array_bytes as u64 * 2
+        } else {
+            0
+        };
+    if upload_bytes > profile.max_preparation_bytes {
         return Err(terrain_error(
             "terrain material preparation memory budget exceeded",
         ));
@@ -316,29 +445,78 @@ fn prepare_material(
         mip_width = (mip_width / 2).max(1);
         mip_height = (mip_height / 2).max(1);
     }
-    let texture_bytes = weights.rgba.len() as u64 + mip_texels * 4 * inputs.len() as u64 * 2;
-    if texture_bytes > profile.max_page_texture_bytes {
+    let texture_bytes = weights.rgba.len() as u64;
+    let shared_texture_bytes = mip_texels * 4 * inputs.len() as u64 * 2;
+    let allocated_texture_bytes = texture_bytes
+        + if cached.is_none() {
+            shared_texture_bytes
+        } else {
+            0
+        };
+    if allocated_texture_bytes > profile.max_page_texture_bytes {
         return Err(terrain_error("terrain page texture budget exceeded"));
     }
-    let mut albedo = Vec::with_capacity(array_bytes);
-    let mut normal_pbr = Vec::with_capacity(array_bytes);
-    for layer in &inputs {
-        for sample in 0..sample_count {
-            let rgba = |index: usize, default: [u8; 4]| -> [u8; 4] {
-                layer.maps[index].as_ref().map_or(default, |image| {
-                    image.bytes[sample * 4..sample * 4 + 4]
-                        .try_into()
-                        .expect("validated RGBA image")
-                })
-            };
-            let color = rgba(0, [255; 4]);
-            // Opaque albedo's alpha is available for linear metalness (sRGB
-            // conversion affects RGB only), leaving the full normal XYZ intact.
-            albedo.extend_from_slice(&[color[0], color[1], color[2], rgba(3, [255; 4])[2]]);
-            let normal = rgba(1, [128, 128, 255, 255]);
-            normal_pbr.extend_from_slice(&[normal[0], normal[1], normal[2], rgba(2, [255; 4])[1]]);
+    let layers = if let Some(cached) = cached {
+        cached
+    } else {
+        let mut albedo = Vec::with_capacity(array_bytes);
+        let mut normal_pbr = Vec::with_capacity(array_bytes);
+        for layer in &inputs {
+            let maps: [Option<_>; 4] = std::array::from_fn(|index| {
+                layer.maps[index].as_ref().and_then(|map| map.image.data())
+            });
+            for sample in 0..sample_count {
+                let rgba = |index: usize, default: [u8; 4]| -> [u8; 4] {
+                    maps[index].as_ref().map_or(default, |bytes| {
+                        bytes[sample * 4..sample * 4 + 4]
+                            .try_into()
+                            .expect("validated RGBA image")
+                    })
+                };
+                let color = rgba(0, [255; 4]);
+                // Opaque albedo alpha stores linear metalness; RGB stays sRGB.
+                albedo.extend_from_slice(&[color[0], color[1], color[2], rgba(3, [255; 4])[2]]);
+                let normal = rgba(1, [128, 128, 255, 255]);
+                normal_pbr.extend_from_slice(&[
+                    normal[0],
+                    normal[1],
+                    normal[2],
+                    rgba(2, [255; 4])[1],
+                ]);
+            }
         }
-    }
+        let (albedo_image, albedo_texture) = add_texture(
+            assets,
+            width,
+            height,
+            inputs.len() as u32,
+            albedo,
+            ColorSpace::Srgb,
+            true,
+            true,
+        );
+        let (normal_image, normal_texture) = add_texture(
+            assets,
+            width,
+            height,
+            inputs.len() as u32,
+            normal_pbr,
+            ColorSpace::Linear,
+            true,
+            true,
+        );
+        let layers = Arc::new(PreparedTerrainLayers {
+            textures: [albedo_texture, normal_texture],
+            images: [albedo_image, normal_image],
+            texture_bytes: shared_texture_bytes,
+            cpu_bytes: array_bytes as u64 * 2,
+            palette: weights.palette.clone(),
+            dependencies,
+            assets: assets.clone(),
+        });
+        cache.entries.push(Arc::downgrade(&layers));
+        layers
+    };
     let mut uniforms = TerrainPbrUniforms {
         color: Vec4::ONE,
         opacity: 1.,
@@ -384,26 +562,8 @@ fn prepare_material(
         true,
         false,
     );
-    let (albedo_image, albedo_texture) = add_texture(
-        assets,
-        width,
-        height,
-        inputs.len() as u32,
-        albedo,
-        ColorSpace::Srgb,
-        true,
-        true,
-    );
-    let (normal_image, normal_texture) = add_texture(
-        assets,
-        width,
-        height,
-        inputs.len() as u32,
-        normal_pbr,
-        ColorSpace::Linear,
-        true,
-        true,
-    );
+    let [albedo_texture, normal_texture] = layers.textures;
+    let [albedo_image, normal_image] = layers.images;
     let material = assets
         .materials
         .add(Material::new_custom(TerrainMaterial::new(
@@ -420,8 +580,10 @@ fn prepare_material(
         images: [weight_image, albedo_image, normal_image],
         texture_bytes,
         cpu_bytes,
+        upload_bytes,
+        allocated_texture_bytes,
         assets: assets.clone(),
-        dependencies,
+        layers,
     };
     if !prepared.is_current() {
         return Err(terrain_error(
@@ -436,7 +598,6 @@ fn read_rgba(
     space: ColorSpace,
     profile: TerrainMaterialProfile,
     dependencies: &mut Vec<Dependency>,
-    source_bytes: &mut u64,
 ) -> Result<Rgba> {
     let (texture, version, identity) = assets
         .textures
@@ -463,20 +624,13 @@ fn read_rgba(
             "terrain source image must be bounded static RGBA8",
         ));
     }
-    let expected = u64::from(image.width) * u64::from(image.height) * 4;
-    if *source_bytes + expected > profile.max_preparation_bytes {
-        return Err(terrain_error(
-            "terrain source-map preparation memory budget exceeded",
-        ));
-    }
-    *source_bytes += expected;
     let pixels = image
         .data()
         .ok_or_else(|| terrain_error("terrain image pixels are unavailable"))?;
     if pixels.len() != image.width as usize * image.height as usize * 4 {
         return Err(terrain_error("terrain source image byte length"));
     }
-    let bytes = pixels.to_vec();
+    drop(pixels);
     dependencies.push(Dependency::Texture(handle, (version, identity)));
     dependencies.push(Dependency::Image(
         texture.image,
@@ -485,7 +639,7 @@ fn read_rgba(
     Ok(Rgba {
         width: image.width,
         height: image.height,
-        bytes,
+        image,
     })
 }
 #[allow(clippy::too_many_arguments)]

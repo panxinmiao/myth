@@ -5,10 +5,12 @@ use crate::{Error, Grid, PageCoord, Result, Root, WeightPage, error::invalid};
 pub struct TerrainMaterialProfile {
     pub max_active_layers: usize,
     pub max_texture_dimension: u32,
-    /// Includes weight, albedo and normal/roughness/metalness arrays, including
-    /// their declared mip storage. The standard profile uses no weight mips.
+    /// Newly allocated weight and layer texture storage, including declared
+    /// mips. Shared immutable layer arrays are charged only on cache misses;
+    /// the renderer additionally enforces its total live texture budget.
     pub max_page_texture_bytes: u64,
-    /// Source-map copies plus generated arrays during one synchronous compile.
+    /// Generated arrays during one synchronous compile. Static author images
+    /// are borrowed, and already-resident shared arrays need no new allocation.
     pub max_preparation_bytes: u64,
     pub detail_fade_start_m: f32,
     pub detail_fade_end_m: f32,

@@ -22,7 +22,9 @@ use myth_scene::{Scene, TerrainInstance, camera::RenderCamera};
 use myth_terrain::{
     ContentRef,
     content::ContentSuppressionSnapshot,
-    linear_content::{LINEAR_CONTENT_REF_KIND, LinearMesh, LinearRegionKey, linear_object_id},
+    linear_content::{
+        LINEAR_CONTENT_REF_KIND, LinearKind, LinearMesh, LinearRegionKey, linear_object_id,
+    },
 };
 use serde::Serialize;
 use slotmap::Key as _;
@@ -33,6 +35,111 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+// Linear v1 carries positions/normals, not artist-authored UVs. Its renderer
+// profile repeats once per 4 dataset-local metres. Reduce the integer address
+// before combining the region-local float, exactly as stable_page_uv does for
+// heightfields; converting a distant address to world-space f32 loses phase.
+const LINEAR_UV_PERIOD_M: f64 = 4.0;
+fn linear_uv_phase(cell: i64, metric: f64) -> f64 {
+    let mut count = cell.unsigned_abs();
+    let mut term = metric.rem_euclid(LINEAR_UV_PERIOD_M);
+    let mut value = 0.;
+    while count != 0 {
+        if count & 1 != 0 {
+            value = (value + term).rem_euclid(LINEAR_UV_PERIOD_M);
+        }
+        term = (term + term).rem_euclid(LINEAR_UV_PERIOD_M);
+        count >>= 1;
+    }
+    if cell < 0 {
+        (-value).rem_euclid(LINEAR_UV_PERIOD_M) / LINEAR_UV_PERIOD_M
+    } else {
+        value / LINEAR_UV_PERIOD_M
+    }
+}
+
+fn linear_mesh_uvs(mesh: &LinearMesh, cell_size_m: [f64; 2]) -> Vec<[f32; 2]> {
+    let phase = [
+        linear_uv_phase(mesh.origin_base_cell[0], cell_size_m[0]),
+        mesh.origin_height_m.rem_euclid(LINEAR_UV_PERIOD_M) / LINEAR_UV_PERIOD_M,
+        linear_uv_phase(mesh.origin_base_cell[1], cell_size_m[1]),
+    ];
+    mesh.vertices
+        .iter()
+        .zip(&mesh.normals)
+        .map(|(position, normal)| {
+            // Roads, bridges and water use XZ projection. Vertical cave walls
+            // use ZY for X-facing faces, XY otherwise. A change of dominant
+            // face axis is an intentional projection seam, not an atlas unwrap.
+            let axes = if mesh.kind == LinearKind::CaveWall {
+                [
+                    if normal[0].abs() > normal[2].abs() {
+                        2
+                    } else {
+                        0
+                    },
+                    1,
+                ]
+            } else {
+                [0, 2]
+            };
+            axes.map(|axis| (phase[axis] + f64::from(position[axis]) / LINEAR_UV_PERIOD_M) as f32)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod uv_tests {
+    use super::*;
+
+    fn mesh(kind: LinearKind, origin: [i64; 2], normal: [f32; 3]) -> LinearMesh {
+        LinearMesh {
+            author_id: String::new(),
+            source_segment: 0,
+            kind,
+            binding_slot: String::new(),
+            collidable: false,
+            origin_base_cell: origin,
+            origin_height_m: 1_000_000_000_000.25,
+            vertices: vec![[0., 0., 0.], [1., 0., 1.], [0., 2., 0.]],
+            normals: vec![normal; 3],
+            indices: vec![0, 1, 2],
+        }
+    }
+
+    #[test]
+    fn distant_signed_linear_uvs_keep_subcell_detail_and_cross_region_phase() {
+        // The exact phase of (2^49 + 3) * 1.25 is 3.75 m. Direct world f32
+        // conversion loses both this phase and the one-metre vertex offset.
+        for sign in [-1, 1] {
+            let cell = sign * ((1_i64 << 49) + 3);
+            let current = mesh(LinearKind::Bridge, [cell, -cell], [0., 1., 0.]);
+            let uv = linear_mesh_uvs(&current, [1.25, 1.25]);
+            let expected = if sign > 0 { 0.9375 } else { 0.0625 };
+            assert_eq!(uv[0], [expected, 1. - expected]);
+            assert_eq!(uv[1][0] - uv[0][0], 0.25);
+
+            let mut boundary = current.clone();
+            boundary.vertices[0][0] = 32. * 1.25;
+            let mut next = current;
+            next.origin_base_cell[0] += 32;
+            let left = linear_mesh_uvs(&boundary, [1.25, 1.25])[0];
+            let right = linear_mesh_uvs(&next, [1.25, 1.25])[0];
+            assert_eq!(left[0].rem_euclid(1.), right[0].rem_euclid(1.));
+            assert_eq!(left[1], right[1]);
+        }
+    }
+
+    #[test]
+    fn vertical_wall_uvs_preserve_height_and_both_wall_directions() {
+        for normal in [[1., 0., 0.], [0., 0., -1.]] {
+            let wall = mesh(LinearKind::CaveWall, [0, 0], normal);
+            let uv = linear_mesh_uvs(&wall, [1., 1.]);
+            assert_eq!(uv, vec![[0., 0.0625], [0.25, 0.0625], [0., 0.5625]]);
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TerrainLinearRenderConfig {
@@ -586,6 +693,13 @@ impl TerrainLinearRenderRuntime {
                                     "normal",
                                     Attribute::new_planar(&mesh.normals, VertexFormat::Float32x3),
                                 );
+                                geometry.set_attribute(
+                                    "uv",
+                                    Attribute::new_planar(
+                                        &linear_mesh_uvs(mesh, source.root.grid.cell_size_m),
+                                        VertexFormat::Float32x2,
+                                    ),
+                                );
                                 geometry.set_indices_u32(&mesh.indices);
                                 let handle = assets.geometries.add(geometry);
                                 let (asset, version, identity) =
@@ -613,7 +727,7 @@ impl TerrainLinearRenderRuntime {
                                         &snapshot.source.manifest.namespace,
                                     ),
                                     bytes,
-                                    cpu_bytes: (mesh.vertices.len() * 24 + mesh.indices.len() * 4)
+                                    cpu_bytes: (mesh.vertices.len() * 32 + mesh.indices.len() * 4)
                                         as u64,
                                 });
                             }

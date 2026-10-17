@@ -2,7 +2,7 @@
 //! samples; bridge decks, water and cave walls remain independent geometry.
 //! Region clipping never creates a new author identity.
 use crate::{
-    ContentRef, Error, HGHT, MAX_ADDRESS, PageCoord, Result, TileBounds, WGHT,
+    ContentRef, Error, HGHT, MAX_ADDRESS, PageCoord, PagePayload, Result, TileBounds, WGHT,
     content::ContentCellKey,
     cook::{Dataset, SampleInput, export_samples, import_samples},
     encode_page_payload,
@@ -1018,6 +1018,15 @@ fn region_bounds(region: LinearRegionKey, span: u32) -> Result<TileBounds> {
     })
 }
 fn region_terrain_digest(terrain: &Dataset, region: LinearRegionKey, span: u32) -> Result<String> {
+    region_terrain_digest_with_palette(terrain, region, span, true)
+}
+
+fn region_terrain_digest_with_palette(
+    terrain: &Dataset,
+    region: LinearRegionKey,
+    span: u32,
+    canonical: bool,
+) -> Result<String> {
     let bounds = region_bounds(region, span)?;
     let n = i64::from(terrain.root.grid.tile_cells);
     let mut bytes = Vec::new();
@@ -1035,11 +1044,43 @@ fn region_terrain_digest(terrain: &Dataset, region: LinearRegionKey, span: u32) 
             bytes.extend_from_slice(&key.kind.0);
             bytes.extend_from_slice(&key.coord.x.to_le_bytes());
             bytes.extend_from_slice(&key.coord.z.to_le_bytes());
-            bytes.extend_from_slice(&sha256(&encode_page_payload(
-                &terrain.root,
-                *key,
-                &page.payload,
-            )?));
+            // Source authoring keeps every declared layer, whereas cooking
+            // drops all-zero planes from each page palette. Hash the same
+            // nonzero planes in both representations. Do not expand against
+            // the global layer table: page palettes are already bounded.
+            let normalized;
+            let payload = if canonical {
+                if let PagePayload::Weight(weight) = &page.payload {
+                    let count = terrain.root.grid.weight_sample_count();
+                    if weight
+                        .weights
+                        .chunks_exact(count)
+                        .any(|p| p.iter().all(|v| *v == 0))
+                    {
+                        let mut palette = Vec::new();
+                        let mut weights = Vec::new();
+                        for (id, plane) in weight
+                            .palette
+                            .iter()
+                            .zip(weight.weights.chunks_exact(count))
+                        {
+                            if plane.iter().any(|v| *v != 0) {
+                                palette.push(*id);
+                                weights.extend_from_slice(plane);
+                            }
+                        }
+                        normalized = PagePayload::Weight(crate::WeightPage { palette, weights });
+                        &normalized
+                    } else {
+                        &page.payload
+                    }
+                } else {
+                    &page.payload
+                }
+            } else {
+                &page.payload
+            };
+            bytes.extend_from_slice(&sha256(&encode_page_payload(&terrain.root, *key, payload)?));
         }
     }
     Ok(sha256_hex(&bytes))
@@ -1112,6 +1153,11 @@ pub fn validate_linear_dependency(
         )?;
         LinearRegionPage::from_json(&bytes, &manifest, page)?;
         if region_terrain_digest(terrain, page.region, manifest.region_span)? != page.terrain_digest
+            // Preserve existing v1 sidecars on their exact original payloads.
+            // Rebuilding an old source sidecar adopts canonical zero-plane
+            // handling before its first Source -> Cooked transition.
+            && region_terrain_digest_with_palette(terrain, page.region, manifest.region_span, false)?
+                != page.terrain_digest
         {
             return Err(invalid(
                 "stale linear composition; rebuild before publication",

@@ -338,6 +338,119 @@ mod terrain_gpu {
     }
 
     #[test]
+    fn terrain_shared_layer_gpu_generation_survives_other_owner_retirement() {
+        use myth_resources::{
+            ColorSpace, Image, ImageDimension, PixelFormat, Texture, texture::TextureSource,
+        };
+        let fixture = Fixture::new();
+        let (assets, mut scene, owner, camera) = fixture.scene();
+        let image = assets.images.add(Image::new(
+            256,
+            256,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some([48, 160, 32, 255].repeat(256 * 256)),
+        ));
+        let mut texture = Texture::new_2d(Some("shared terrain author map"), image);
+        texture.color_space = ColorSpace::Srgb;
+        let texture = assets.textures.add(texture);
+        let ground = assets
+            .materials
+            .add(PhysicalMaterial::new(Vec4::ONE).with_map(texture));
+        scene.edit_terrain_instance(owner, |instance| {
+            instance.material_bindings.insert("ground".into(), ground);
+        });
+        let mut instance = scene.terrain_instance(owner).unwrap().clone();
+        instance.instance_id = uuid::Uuid::new_v4();
+        instance.anchor_offset_m[0] = 4.;
+        let second = scene.add_terrain_instance("shared owner", instance);
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut config = renderer.terrain_config().clone();
+        config.camera_focus.load_radius_m = 80.;
+        config.camera_focus.unload_radius_m = 90.;
+        config.max_gpu_texture_bytes = 8 * 1024 * 1024;
+        renderer.set_terrain_config(config).unwrap();
+        let index = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+        let state = renderer.context.as_ref().unwrap();
+        let mut shared = None;
+        let mut observed_owners = std::collections::BTreeSet::new();
+        for item in &state.render_frame.extracted_scene.render_items {
+            if item.node_handle != owner && item.node_handle != second {
+                continue;
+            }
+            observed_owners.insert(item.node_handle);
+            let material = assets.materials.get(item.material).unwrap();
+            let mut textures = Vec::new();
+            material.visit_textures(&mut |source| {
+                if let TextureSource::Asset(handle) = source {
+                    textures.push(*handle);
+                }
+            });
+            assert_eq!(textures.len(), 3);
+            let layers = [textures[1], textures[2]];
+            if let Some(expected) = shared {
+                assert_eq!(layers, expected);
+            } else {
+                shared = Some(layers);
+            }
+        }
+        assert_eq!(observed_owners.len(), 2);
+        let shared = shared.expect("terrain arrays visible");
+        let generations = shared.map(|handle| {
+            state
+                .resource_manager
+                .get_texture_image(handle)
+                .unwrap()
+                .generation_id
+        });
+        scene.remove_node(owner);
+        // Queue-completed old surfaces must retire their WGHT only. Evicting
+        // shared layer images would silently upload replacements outside the
+        // terrain upload ledger; exact physical generations expose that error.
+        for frame in index..index + 10 {
+            draw(&mut renderer, &mut scene, camera, &assets, frame, 0);
+            renderer.readback_pixels().unwrap();
+            let state = renderer.context.as_ref().unwrap();
+            for (handle, generation) in shared.into_iter().zip(generations) {
+                assert_eq!(
+                    state
+                        .resource_manager
+                        .get_texture_image(handle)
+                        .unwrap()
+                        .generation_id,
+                    generation
+                );
+            }
+            assert!(renderer.terrain_stats().last_error.is_none());
+        }
+        scene.remove_node(second);
+        for frame in index + 10..index + 20 {
+            draw(&mut renderer, &mut scene, camera, &assets, frame, 0);
+            renderer.readback_pixels().unwrap();
+        }
+        let stats = renderer.terrain_stats();
+        assert_eq!(
+            stats.active_texture_bytes + stats.staged_texture_bytes + stats.retired_texture_bytes,
+            0
+        );
+        assert_eq!(stats.material_cpu_bytes, 0);
+        for handle in shared {
+            assert!(
+                renderer
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .resource_manager
+                    .get_texture_image(handle)
+                    .is_none()
+            );
+            assert!(assets.textures.get(handle).is_none());
+        }
+        assert!(assets.images.get(image).is_some());
+    }
+
+    #[test]
     fn terrain_gpu_budget_source_identity_and_required_mode_are_explicit() {
         let fixture = Fixture::new();
         let (assets, mut scene, owner, camera) = fixture.scene();
@@ -854,12 +967,30 @@ mod terrain_gpu {
         .unwrap();
         let (assets, mut scene, owner, camera) = fixture.scene();
         let prototype = scene.meshes.iter().next().unwrap().1.geometry;
+        // Textured author bindings exercise the physical shader's UV path on
+        // generated P8 geometry, including reconstruction after device teardown.
+        let map_image = assets.images.add(myth_resources::Image::new(
+            2,
+            2,
+            1,
+            myth_resources::ImageDimension::D2,
+            myth_resources::PixelFormat::Rgba8Unorm,
+            Some(
+                [
+                    255, 255, 255, 255, 224, 224, 224, 255, 224, 224, 224, 255, 255, 255, 255, 255,
+                ]
+                .to_vec(),
+            ),
+        ));
+        let mut map = myth_resources::Texture::new_2d(Some("linear author checker"), map_image);
+        map.color_space = myth_resources::ColorSpace::Srgb;
+        let map = assets.textures.add(map);
         let bridge_material = assets
             .materials
-            .add(PhysicalMaterial::new(Vec4::new(0.9, 0.65, 0.02, 1.)));
+            .add(PhysicalMaterial::new(Vec4::new(0.9, 0.65, 0.02, 1.)).with_map(map));
         let water_material = assets
             .materials
-            .add(PhysicalMaterial::new(Vec4::new(0.02, 0.1, 0.95, 1.)));
+            .add(PhysicalMaterial::new(Vec4::new(0.02, 0.1, 0.95, 1.)).with_map(map));
         let mut instance = scene.terrain_instance(owner).unwrap().clone();
         instance.content_bindings.insert(
             "bridge".into(),

@@ -2,7 +2,9 @@
 use glam::Vec4;
 use myth_assets::{
     AssetServer,
-    terrain::{TerrainPage, prepare_terrain_material},
+    terrain::{
+        TerrainLayerCache, TerrainPage, prepare_terrain_material, prepare_terrain_material_cached,
+    },
 };
 use myth_resources::{
     ColorSpace, Image, ImageDimension, Material, PhysicalMaterial, PixelFormat, Texture,
@@ -184,4 +186,140 @@ fn missing_binding_bad_color_space_and_preparation_budget_fail_explicitly() {
         ..Default::default()
     };
     assert!(prepare_terrain_material(&assets, &root, &page, &bindings, profile).is_err());
+}
+
+#[test]
+fn shared_layer_arrays_survive_page_unload_and_fit_weight_only_remaining_budget() {
+    let assets = AssetServer::new();
+    let (root, page) = fixture();
+    let image = assets.images.add(Image::new(
+        256,
+        256,
+        1,
+        ImageDimension::D2,
+        PixelFormat::Rgba8Unorm,
+        Some([60, 120, 40, 255].repeat(256 * 256)),
+    ));
+    let mut map = Texture::new_2d(Some("large author surface"), image);
+    map.color_space = ColorSpace::Srgb;
+    let map = assets.textures.add(map);
+    let material = assets
+        .materials
+        .add(PhysicalMaterial::new(Vec4::ONE).with_map(map));
+    let bindings = BTreeMap::from([("grass".into(), material), ("rock".into(), material)]);
+    let mut cache = TerrainLayerCache::default();
+    let first = prepare_terrain_material_cached(
+        &assets,
+        &root,
+        &page,
+        &bindings,
+        TerrainMaterialProfile::default(),
+        &mut cache,
+    )
+    .unwrap();
+    let tight = TerrainMaterialProfile {
+        max_preparation_bytes: first.cpu_bytes,
+        max_page_texture_bytes: first.texture_bytes,
+        ..Default::default()
+    };
+    // A duplicate compilation cannot fit: only page-specific weight allocation
+    // remains in the budget after the first layer arrays have been admitted.
+    assert!(prepare_terrain_material(&assets, &root, &page, &bindings, tight).is_err());
+    let second =
+        prepare_terrain_material_cached(&assets, &root, &page, &bindings, tight, &mut cache)
+            .unwrap();
+    assert_eq!(&first.textures[1..], &second.textures[1..]);
+    assert_ne!(first.textures[0], second.textures[0]);
+    assert_ne!(first.material, second.material);
+    assert_eq!(second.upload_bytes, second.cpu_bytes);
+    assert_eq!(cache.texture_bytes(), first.shared_texture_bytes());
+    let layer_images = [first.images[1], first.images[2]];
+    let first_weight = first.images[0];
+    drop(first);
+    assert!(assets.images.get(first_weight).is_none());
+    assert!(second.is_current());
+    assert!(
+        layer_images
+            .iter()
+            .all(|handle| assets.images.get(*handle).is_some())
+    );
+    drop(second);
+    assert_eq!(cache.texture_bytes(), 0);
+    assert_eq!(cache.cpu_bytes(), 0);
+    assert!(
+        layer_images
+            .iter()
+            .all(|handle| assets.images.get(*handle).is_none())
+    );
+    assert!(
+        assets.images.get(image).is_some(),
+        "author source remains author-owned"
+    );
+}
+
+#[test]
+fn shared_layers_distinguish_root_palettes_and_material_publications() {
+    let assets = AssetServer::new();
+    let (root, page) = fixture();
+    let grass = assets.materials.add(PhysicalMaterial::new(Vec4::ONE));
+    let rock = assets
+        .materials
+        .add(PhysicalMaterial::new(Vec4::new(0.3, 0.2, 0.1, 1.0)));
+    let bindings = BTreeMap::from([("grass".into(), grass), ("rock".into(), rock)]);
+    let mut cache = TerrainLayerCache::default();
+    let first = prepare_terrain_material_cached(
+        &assets,
+        &root,
+        &page,
+        &bindings,
+        TerrainMaterialProfile::default(),
+        &mut cache,
+    )
+    .unwrap();
+    let mut other_root = root.clone();
+    other_root.layers[0].id = 8;
+    other_root.layers[1].id = 30;
+    let mut other_page = TerrainPage {
+        coord: page.coord,
+        heights: page.heights.clone(),
+        coverage: page.coverage.clone(),
+        weights: page.weights.clone(),
+    };
+    other_page.weights.palette = vec![8, 30];
+    let other = prepare_terrain_material_cached(
+        &assets,
+        &other_root,
+        &other_page,
+        &bindings,
+        TerrainMaterialProfile::default(),
+        &mut cache,
+    )
+    .unwrap();
+    assert_ne!(first.shared_allocation_id(), other.shared_allocation_id());
+    assets
+        .materials
+        .get(grass)
+        .unwrap()
+        .as_physical()
+        .unwrap()
+        .uniforms_mut()
+        .roughness = 0.4;
+    assert!(!first.is_current());
+    assert!(!other.is_current());
+    let updated = prepare_terrain_material_cached(
+        &assets,
+        &root,
+        &page,
+        &bindings,
+        TerrainMaterialProfile::default(),
+        &mut cache,
+    )
+    .unwrap();
+    assert!(updated.is_current());
+    assert_ne!(updated.shared_allocation_id(), first.shared_allocation_id());
+    let updated_image = updated.images[1];
+    drop(first);
+    drop(other);
+    assert!(assets.images.get(updated_image).is_some());
+    assert_eq!(cache.texture_bytes(), updated.shared_texture_bytes());
 }

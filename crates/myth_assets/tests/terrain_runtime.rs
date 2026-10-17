@@ -487,6 +487,231 @@ fn coarsening_keeps_the_fine_interior_spike_until_its_morph_finishes() {
 }
 
 #[test]
+fn atomic_refinement_and_coarsening_fit_a_bounded_workspace_without_morphs() {
+    let fixture = Fixture::new(false, true);
+    let (assets, scene, owner) = fixture.setup();
+    // This is an application-level residency constraint for a 32-page cut.
+    // The old all-purpose morph workspace rejected it despite atomic mode.
+    let config = TerrainRuntimeConfig {
+        max_cpu_bytes: 6 * 1024 * 1024,
+        max_geometry_bytes: 4 * 1024 * 1024,
+        morph_duration_s: 0.0,
+        ..TerrainRuntimeConfig::default()
+    };
+    let mut runtime = TerrainRuntime::new(&assets, owner, config.clone());
+    let coarse = settle(&mut runtime, &scene, &[]);
+    let demands = [TerrainFocus {
+        load_radius_m: 1000.0,
+        unload_radius_m: 1000.0,
+        ..focus(128.0, 64.0)
+    }];
+    runtime.update(&scene, &demands).unwrap();
+    assert!(
+        Arc::ptr_eq(&runtime.ready_cut().unwrap(), &coarse),
+        "the verified old cover remains visible while the new cut is built"
+    );
+    let fine = settle(&mut runtime, &scene, &demands);
+    assert_eq!(fine.patches.len(), 32);
+    assert!(fine.patches.iter().all(|patch| patch.coord.lod == 0));
+    assert!((inspect_edges(&fine, "position") - 256.0 * 128.0).abs() < 1e-5);
+    assert!(coarse.is_current(&scene, &assets));
+    runtime.update(&scene, &[]).unwrap();
+    assert!(Arc::ptr_eq(&runtime.ready_cut().unwrap(), &fine));
+    let coarsened = settle(&mut runtime, &scene, &[]);
+    assert!(coarsened.patches.len() < fine.patches.len());
+    assert!(fine.is_current(&scene, &assets));
+    for cut in [&fine, &coarsened] {
+        assert!(!cut.morph_compatible);
+        assert!(cut.settle_to.is_none());
+        assert!(cut.transition_from.is_none());
+        assert!(cut.patches.iter().all(|patch| {
+            patch.morph_duration_s == 0.0
+                && patch
+                    .geometry
+                    .get_attribute("terrain_morph_position")
+                    .is_none()
+                && patch
+                    .geometry
+                    .get_attribute("terrain_morph_normal")
+                    .is_none()
+        }));
+    }
+    assert!(runtime.stats().cpu_high_water_bytes <= config.max_cpu_bytes as u64);
+    assert!(runtime.stats().last_error.is_none());
+}
+
+#[test]
+fn center_refinement_degrades_within_geometry_and_live_cut_cpu_budgets() {
+    let mut input = fixture_input(false);
+    input.tile_origin = [0, 0];
+    input.tile_count = [8, 8];
+    input.weight_cells = 32;
+    let width = input.tile_cells as usize * 8;
+    input.heights_m = (0..=width)
+        .flat_map(|z| (0..=width).map(move |x| (x as f64 * 0.17).sin() + (z as f64 * 0.23).cos()))
+        .collect();
+    input.coverage = vec![0; width * width];
+    input.weights.clear();
+    let fixture = Fixture::from_input(input);
+    for (max_geometry_bytes, max_cpu_bytes) in [
+        (2 * 1024 * 1024, 16 * 1024 * 1024),
+        (16 * 1024 * 1024, 5 * 1024 * 1024),
+    ] {
+        let (assets, scene, owner) = fixture.setup();
+        let config = TerrainRuntimeConfig {
+            max_geometry_bytes,
+            max_cpu_bytes,
+            morph_duration_s: 0.0,
+            ..TerrainRuntimeConfig::default()
+        };
+        let mut runtime = TerrainRuntime::new(&assets, owner, config.clone());
+        let coarse = settle(&mut runtime, &scene, &[]);
+        assert_eq!(
+            coarse.patches.len(),
+            4,
+            "the center spans four overview pages"
+        );
+        let demand = [TerrainFocus {
+            load_radius_m: 512.0,
+            unload_radius_m: 512.0,
+            ..focus(width as f64 / 2.0, width as f64 / 2.0)
+        }];
+        runtime.update(&scene, &demand).unwrap();
+        assert!(Arc::ptr_eq(&runtime.ready_cut().unwrap(), &coarse));
+        let fine = settle(&mut runtime, &scene, &demand);
+        assert!(fine.patches.len() > coarse.patches.len());
+        assert!(fine.patches.len() < 64);
+        assert!(runtime.stats().budget_limited_refinements > 0);
+        assert!(fine.geometry_bytes <= max_geometry_bytes);
+        assert_complete_balanced_cover(&fine);
+        assert!((inspect_edges(&fine, "position") - (width * width) as f64).abs() < 1e-5);
+        assert!(coarse.is_current(&scene, &assets));
+        // Keep both snapshots pinned while moving: admission must subtract
+        // their live storage before preparing a new complete cover.
+        let moved = [focus(8.0, 8.0)];
+        runtime.update(&scene, &moved).unwrap();
+        assert!(Arc::ptr_eq(&runtime.ready_cut().unwrap(), &fine));
+        let moved = settle(&mut runtime, &scene, &moved);
+        assert_complete_balanced_cover(&moved);
+        assert!((inspect_edges(&moved, "position") - (width * width) as f64).abs() < 1e-5);
+        assert!(runtime.stats().cpu_high_water_bytes <= max_cpu_bytes as u64);
+        assert!(runtime.stats().last_error.is_none());
+    }
+}
+
+fn assert_complete_balanced_cover(cut: &PreparedTerrainCut) {
+    let bounds = cut.root.base_tile_bounds;
+    for z in bounds.min_z..bounds.max_z_exclusive {
+        for x in bounds.min_x..bounds.max_x_exclusive {
+            assert_eq!(
+                cut.patches
+                    .iter()
+                    .filter(|patch| {
+                        let scale = 1i64 << patch.coord.lod;
+                        x.div_euclid(scale) == patch.coord.x && z.div_euclid(scale) == patch.coord.z
+                    })
+                    .count(),
+                1,
+                "every base tile has exactly one owner"
+            );
+        }
+    }
+    for a in &cut.patches {
+        let sa = 1i64 << a.coord.lod;
+        let (ax, az) = (a.coord.x * sa, a.coord.z * sa);
+        assert!(ax >= bounds.min_x && az >= bounds.min_z);
+        assert!(ax + sa <= bounds.max_x_exclusive && az + sa <= bounds.max_z_exclusive);
+        for b in &cut.patches {
+            let sb = 1i64 << b.coord.lod;
+            let (bx, bz) = (b.coord.x * sb, b.coord.z * sb);
+            let adjacent = ((ax + sa == bx || bx + sb == ax) && az < bz + sb && bz < az + sa)
+                || ((az + sa == bz || bz + sb == az) && ax < bx + sb && bx < ax + sa);
+            if adjacent {
+                assert!(a.coord.lod.abs_diff(b.coord.lod) <= 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn mandatory_hole_coverage_is_not_coarsened_to_satisfy_a_geometry_budget() {
+    let fixture = Fixture::new(true, false);
+    let (assets, scene, owner) = fixture.setup();
+    let config = TerrainRuntimeConfig {
+        morph_duration_s: 0.0,
+        max_retries: 0,
+        ..TerrainRuntimeConfig::default()
+    };
+    let mut runtime = TerrainRuntime::new(&assets, owner, config.clone());
+    let verified = settle(&mut runtime, &scene, &[]);
+    assert!(verified.patches.len() > 4);
+    assert_complete_balanced_cover(&verified);
+    assert!(verified.patches.iter().all(|patch| {
+        !patch
+            .page
+            .coverage
+            .cells
+            .contains(&myth_terrain::Coverage::Mixed)
+    }));
+    // This hole touches a page edge: its open triangle boundary is required,
+    // so the closed-surface seam helper would incorrectly reject it.
+    let rendered_area = |cut: &PreparedTerrainCut| -> f64 {
+        cut.patches
+            .iter()
+            .map(|patch| {
+                let positions = attr3(patch, "position");
+                indices(patch)
+                    .chunks_exact(3)
+                    .map(|triangle| {
+                        let [a, b, c] = std::array::from_fn::<_, 3, _>(|i| positions[triangle[i]]);
+                        let world = [a, b, c].map(|vertex| {
+                            [
+                                patch.base_cells[0] as f64 + f64::from(vertex[0]),
+                                patch.base_cells[1] as f64 + f64::from(vertex[2]),
+                            ]
+                        });
+                        let sides: [f64; 3] = std::array::from_fn(|i| {
+                            let start = world[i];
+                            let end = world[(i + 1) % 3];
+                            (end[0] - start[0]) * (17.5 - start[1])
+                                - (end[1] - start[1]) * (31.5 - start[0])
+                        });
+                        assert!(
+                            !(sides.iter().all(|&side| side >= 0.0)
+                                || sides.iter().all(|&side| side <= 0.0)),
+                            "no emitted triangle may cover the authored hole center"
+                        );
+                        let signed = f64::from(b[2] - a[2]) * f64::from(c[0] - a[0])
+                            - f64::from(b[0] - a[0]) * f64::from(c[2] - a[2]);
+                        assert!(signed > 0.0);
+                        signed * 0.5
+                    })
+                    .sum::<f64>()
+            })
+            .sum()
+    };
+    assert!((rendered_area(&verified) - (256.0 * 128.0 - 1.0)).abs() < 1e-5);
+    // Four ordinary coarse pages fit, but cannot describe this one-cell hole.
+    runtime.set_config(TerrainRuntimeConfig {
+        max_geometry_bytes: 256 * 1024,
+        ..config
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Err(error) = runtime.update(&scene, &[]) {
+            assert!(error.to_string().contains("mandatory coverage"));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(Arc::ptr_eq(&runtime.ready_cut().unwrap(), &verified));
+    assert!(verified.is_current(&scene, &assets));
+    assert!(!runtime.is_settled());
+    assert!((rendered_area(&verified) - (256.0 * 128.0 - 1.0)).abs() < 1e-5);
+}
+
+#[test]
 fn rebase_reuses_ready_geometry_while_budget_failure_preserves_verified_cover() {
     let fixture = Fixture::new(false, true);
     let (assets, mut scene, owner) = fixture.setup();
@@ -518,7 +743,7 @@ fn rebase_reuses_ready_geometry_while_budget_failure_preserves_verified_cover() 
     let generation = current.generation;
     drop(current);
     runtime.set_config(TerrainRuntimeConfig {
-        max_pages: 3,
+        max_pages: 1,
         ..config.clone()
     });
     let demands = [focus(-48.0, 48.0)];

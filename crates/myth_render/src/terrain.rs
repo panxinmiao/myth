@@ -4,7 +4,9 @@ use crate::{
     graph::extracted::{ExtractedRenderItem, ItemShaderFeatures, capture_coherent_material_facts},
 };
 use glam::{Affine3A, Mat4, Vec3};
-use myth_assets::terrain::{PreparedTerrainMaterial, prepare_terrain_cut_material};
+use myth_assets::terrain::{
+    PreparedTerrainMaterial, TerrainLayerCache, prepare_terrain_cut_material_cached,
+};
 use myth_assets::{
     AssetServer,
     terrain::{
@@ -158,6 +160,8 @@ pub struct TerrainRenderStats {
     pub gpu_material_bytes: u64,
     pub material_cpu_bytes: u64,
     pub active_lods: BTreeMap<u32, usize>,
+    /// Coordinates of the exact published cuts, captured only when stats are requested.
+    pub active_cuts: Vec<TerrainActiveCutStats>,
     pub morphing_pages: usize,
     pub upload_bytes_this_frame: u64,
     pub high_water_gpu_bytes: u64,
@@ -170,6 +174,24 @@ pub struct TerrainRenderStats {
     pub runtime: Vec<TerrainRuntimeStats>,
     /// Cancelled workers remain admitted until their allocations are drained.
     pub retiring_runtime: Vec<TerrainRuntimeStats>,
+}
+
+/// Read-only publication evidence; owner keys are process-local diagnostics.
+#[derive(Clone, Debug, Serialize)]
+pub struct TerrainActiveCutStats {
+    pub scene_id: u32,
+    pub owner_key: u64,
+    pub generation: u64,
+    pub root_bounds: myth_terrain::TileBounds,
+    pub pages: Vec<TerrainActiveCutPage>,
+}
+
+/// Serializable coordinates for publication diagnostics, separate from the file format.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct TerrainActiveCutPage {
+    pub lod: u32,
+    pub x: i64,
+    pub z: i64,
 }
 
 #[derive(Default)]
@@ -240,6 +262,7 @@ pub(crate) struct TerrainRenderRuntime {
     entries: BTreeMap<(u32, NodeHandle), Entry>,
     retiring_runtimes: Vec<TerrainRuntime>,
     retired: Vec<Retired>,
+    layer_cache: TerrainLayerCache,
     stats: TerrainRenderStats,
     view_origins: BTreeMap<u128, (u32, u64, u64)>,
     frame: u64,
@@ -376,7 +399,29 @@ impl TerrainRenderRuntime {
         Ok(best)
     }
     pub(crate) fn stats(&self) -> TerrainRenderStats {
-        self.stats.clone()
+        let mut stats = self.stats.clone();
+        stats.active_cuts = self
+            .entries
+            .values()
+            .filter_map(|entry| entry.active.as_ref())
+            .map(|active| TerrainActiveCutStats {
+                scene_id: active.cut.scene_id,
+                owner_key: active.cut.owner.data().as_ffi(),
+                generation: active.cut.generation,
+                root_bounds: active.cut.root.base_tile_bounds,
+                pages: active
+                    .cut
+                    .patches
+                    .iter()
+                    .map(|patch| TerrainActiveCutPage {
+                        lod: patch.coord.lod,
+                        x: patch.coord.x,
+                        z: patch.coord.z,
+                    })
+                    .collect(),
+            })
+            .collect();
+        stats
     }
     pub(crate) fn retry(&mut self) {
         for entry in self.entries.values_mut() {
@@ -414,10 +459,20 @@ impl TerrainRenderRuntime {
         self.frame += 1;
         self.retiring_runtimes
             .retain_mut(|runtime| !runtime.poll_cancelled());
-        self.retired.retain(|retired| {
+        self.retired.retain_mut(|retired| {
             if retired.complete.load(Ordering::Acquire) && self.frame > retired.frame + 1 {
-                for surface in &retired.surfaces {
-                    resources.retire_terrain_surface(surface.material, &surface.textures);
+                // Consume owners in sequence: another active/staging/retired
+                // page may still use the same immutable GPU layer arrays.
+                // The final fence-completed owner retires those arrays once.
+                for surface in retired.surfaces.drain(..) {
+                    let textures = if Arc::strong_count(&surface) == 1
+                        && surface.owns_last_layer_reference()
+                    {
+                        &surface.textures[..]
+                    } else {
+                        &surface.textures[..1]
+                    };
+                    resources.retire_terrain_surface(surface.material, textures);
                 }
                 for &(id, _) in &retired.uniforms {
                     resources.retire_terrain_buffer(id);
@@ -614,6 +669,7 @@ impl TerrainRenderRuntime {
                     match prepare_patch(
                         assets,
                         resources,
+                        &mut self.layer_cache,
                         &staging.cut,
                         patch,
                         config,
@@ -626,14 +682,14 @@ impl TerrainRenderRuntime {
                     ) {
                         Ok(draw) => {
                             self.stats.upload_bytes_this_frame +=
-                                draw.bytes + draw.surface.cpu_bytes + draw.uniform.1;
+                                draw.bytes + draw.surface.upload_bytes + draw.uniform.1;
                             staging.patches.push(draw);
                         }
                         Err(error) => {
                             self.stats.last_error = Some(error.message);
                             if let Some(draw) = error.retire {
                                 self.stats.upload_bytes_this_frame +=
-                                    draw.bytes + draw.surface.cpu_bytes + draw.uniform.1;
+                                    draw.bytes + draw.surface.upload_bytes + draw.uniform.1;
                                 self.retire_patches(vec![draw], assets, resources);
                             }
                             break;
@@ -719,7 +775,8 @@ impl TerrainRenderRuntime {
                 .sum::<u64>()
     }
     fn texture_allocations(&self) -> u64 {
-        self.entries.values().map(entry_texture_bytes).sum::<u64>()
+        self.layer_cache.texture_bytes()
+            + self.entries.values().map(entry_texture_bytes).sum::<u64>()
             + self
                 .retired
                 .iter()
@@ -728,7 +785,8 @@ impl TerrainRenderRuntime {
                 .sum::<u64>()
     }
     fn material_allocations(&self) -> u64 {
-        self.entries.values().map(entry_material_bytes).sum::<u64>()
+        self.layer_cache.cpu_bytes()
+            + self.entries.values().map(entry_material_bytes).sum::<u64>()
             + self
                 .retired
                 .iter()
@@ -858,6 +916,35 @@ impl TerrainRenderRuntime {
             .flat_map(|retired| &retired.surfaces)
             .map(|surface| surface.texture_bytes)
             .sum();
+        // Shared arrays have one allocation even while several cuts reference
+        // them. Attribute each to active, otherwise staging, otherwise retired
+        // ownership, preserving an additive and exact retirement ledger.
+        let mut shared = BTreeSet::new();
+        for entry in self.entries.values() {
+            if let Some(cut) = &entry.active {
+                for patch in &cut.patches {
+                    if shared.insert(patch.surface.shared_allocation_id()) {
+                        self.stats.active_texture_bytes += patch.surface.shared_texture_bytes();
+                    }
+                }
+            }
+        }
+        for entry in self.entries.values() {
+            if let Some(cut) = &entry.staging {
+                for patch in &cut.patches {
+                    if shared.insert(patch.surface.shared_allocation_id()) {
+                        self.stats.staged_texture_bytes += patch.surface.shared_texture_bytes();
+                    }
+                }
+            }
+        }
+        for retired in &self.retired {
+            for surface in &retired.surfaces {
+                if shared.insert(surface.shared_allocation_id()) {
+                    self.stats.retired_texture_bytes += surface.shared_texture_bytes();
+                }
+            }
+        }
         self.stats.material_cpu_bytes = self.material_allocations();
         self.stats.gpu_material_bytes = self.uniform_allocations();
         self.stats.is_settled &= self.stats.morphing_pages == 0;
@@ -959,6 +1046,7 @@ fn source_current(cut: &PreparedTerrainCut, scene: &Scene, assets: &AssetServer)
 fn prepare_patch(
     assets: &AssetServer,
     resources: &mut ResourceManager,
+    layer_cache: &mut TerrainLayerCache,
     cut: &PreparedTerrainCut,
     patch: &PreparedTerrainPatch,
     config: &TerrainRenderConfig,
@@ -984,7 +1072,7 @@ fn prepare_patch(
         .min(upload_budget.saturating_sub(estimate));
     profile.max_page_texture_bytes = profile.max_page_texture_bytes.min(texture_budget);
     let surface = Arc::new(
-        prepare_terrain_cut_material(assets, cut, patch, profile)
+        prepare_terrain_cut_material_cached(assets, cut, patch, profile, layer_cache)
             .map_err(|error| error.to_string())?,
     );
     let material_asset = assets
@@ -993,10 +1081,10 @@ fn prepare_patch(
         .ok_or("terrain material disappeared")?;
     let uniform = material_asset.data.uniform_buffer();
     let uniform_info = (uniform.id(), uniform.size() as u64);
-    if surface.texture_bytes > texture_budget
-        || surface.cpu_bytes > cpu_budget
+    if surface.allocated_texture_bytes > texture_budget
+        || surface.upload_bytes > cpu_budget
         || uniform_info.1 > uniform_budget
-        || estimate + surface.cpu_bytes + uniform_info.1 > upload_budget
+        || estimate + surface.upload_bytes + uniform_info.1 > upload_budget
     {
         return Err("terrain surface/upload budget holds the previous complete cut".into());
     }

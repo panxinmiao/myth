@@ -559,7 +559,11 @@ binding_slot: Scene 材质槽
 
 vertices/normals 为 f32 三元组，indices 为 u32 三角索引。顶点 XZ 相对 Region 的整数 origin_base_cell，Y 相对独立 f64 origin_height_m。顶点必须处于所属 Region 闭边界，只有共享边界可重合，三角形面积不能通过重复所有权产生重叠复制。`collidable` 只允许 Bridge/CaveWall 为 true；Road 使用 terrain 权威地面，River 水面恒为 false。
 
+v1 线性文件不保存作者展开 UV。当前 renderer 为全部线性网格生成 `uv`：Road/Bridge/River 使用数据集局部 XZ 投影，每 4 米重复；CaveWall 按面法线主轴使用 ZY 或 XY 垂直投影，同样每 4 米重复，主轴切换处允许投影接缝。XZ 相位先对整数 cell 地址做周期约减，再叠加 Region 内顶点；Y 从独立高度锚点取周期相位。跨 Region 与 origin rebase 不改变采样，远距离正负地址不会先转为绝对 f32。材质使用 Repeat 采样和保留整数重复周期的 UV 变换；任意非整数缩放、旋转或 Clamp 采样不在此无缝 profile 内。该 profile 支持已有带贴图 PhysicalMaterial，但不承诺沿曲线连续的弧长 UV 或艺术家专用展开；这些需要另行版本化的作者属性。
+
 `terrain_digest` 绑定 Region 的 LOD0 HGHT/COVR/WGHT 及 tile/weight 分辨率、格距、量化。它不包含 publication revision、压缩或 max_lod。地形局部编辑后，旧 composition 不能凭原始页 SHA 正确就继续发布，必须重新验证这份地表依赖。
+
+P9 修正 WGHT 的语义规范化：计算此摘要前移除页内全零的权重 plane，保留剩余层的稳定 ID 与权重字节。Source 保留的空层与 Cooked 压缩后的 palette 因此产生相同摘要，实际重绘仍会失效。无空层的旧 v1 摘要保持不变；验证器也接受旧 sidecar 对原始 payload 的精确摘要。旧 sidecar 若包含空层，在首次 Source→Cooked 转换前从原始未烘焙作者快照重新 bake composition 即可迁移，无需修改作者身份或 Region 几何。
 
 线性 source 与 manifest 各最多 16 MiB；source 最多 1024 features、每 feature 2–4096 点、总点数 16,384。水平作者范围相对首点不超过 1000 km，Region 每轴物理范围不超过 16,384 m。单 Region 页最多 16 MiB、262,144 顶点及 262,144 三角形；离线输出最多 512 MiB，总采样/裁分工作量预算为 32M。当前是有界折线 ribbon/壁面 profile，没有水动力、道路导航或通用体积格式。
 

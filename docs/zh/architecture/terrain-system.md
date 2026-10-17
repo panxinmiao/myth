@@ -1,8 +1,8 @@
 # 地形系统设计
 
-状态：**分阶段实现中的设计规范**。设计日期：2026-10-18。设计时源码基线：`945a9295480a69a410e88957a07702bda08004df`。当前实现与验证范围见 [P0–P2 记录](/zh/architecture/terrain-p0-p2-validation)和 [P3–P5 记录](/zh/architecture/terrain-p3-p5-validation)。
+状态：**P9 固定 profile 验证完成的设计规范**。设计日期：2026-10-18。设计时源码基线：`945a9295480a69a410e88957a07702bda08004df`。各阶段实现与当前支持边界见 [P0–P2 记录](/zh/architecture/terrain-p0-p2-validation)、[P3–P5 记录](/zh/architecture/terrain-p3-p5-validation)、[P6–P8 记录](/zh/architecture/terrain-p6-p8-validation)和 [P9 记录](/zh/architecture/terrain-p9-validation)。
 
-本文定义 Myth 面向大世界、流式加载和丰富地表内容的地形系统。P0–P2 建立文件、构建与可见切片；P3–P5 新增权威查询与角色碰撞、预算流式、正式 extraction、受支持参与者的原点事务和四层 PBR 材质；P6–P8 新增独立草石树、持久状态、可恢复编辑与增量构建、道路河流及独立几何。实现范围和限制见 [P6–P8 验证记录](/zh/architecture/terrain-p6-p8-validation)，生产规模能力留待 P9。下文的目标架构不等于全部能力已完成。
+本文定义 Myth 面向大世界、流式加载和丰富地表内容的地形系统。P0–P2 建立文件、构建与可见切片；P3–P5 新增权威查询与角色碰撞、预算流式、正式 extraction、受支持参与者的原点事务和四层 PBR 材质；P6–P8 新增独立草石树、持久状态、可恢复编辑与增量构建、道路河流及独立几何。P9 已用真实 2/16/64 km 数据包完成最终 schema 3 固定预算矩阵，64 km 中央与末端也完成同源码的独立工作流；HF 重载性能诊断、内存工作区、共享材质和预算选择修复均有记录。可选细化受限时保留完整平衡覆盖并报告降级，强制覆盖不足仍明确失败。该规模配置为 N=256、单 ground 层、无方向光阴影和原子 LOD，覆盖的是实际运行路径；丰富地表内容由独立场景验证，不等于全域每个位置、任意内容密度或 64 km 全植被商业地图已验证，也不代替人工美术、用户验收。下文的目标架构不等于全部能力已完成，实测范围以 [P9 验证记录](/zh/architecture/terrain-p9-validation)为准。
 
 配套文档：[文件格式草案](/zh/architecture/terrain-format) · [分阶段实施计划](/zh/architecture/terrain-roadmap)。中文三篇文档共同构成此设计的权威版本。
 

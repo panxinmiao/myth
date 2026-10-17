@@ -66,6 +66,10 @@ def main():
     timings = {}
     for o in observations:
         samples = o['timings']
+        if data.get('optimized') and data.get('warmup_ms', 0) >= 12000:
+            assert len(samples) >= 30, f"Insufficient steady GPU samples: {o['phase']}"
+            assert all(s.get('map_errors') == 0 for s in samples), f"GPU readback failed: {o['phase']}"
+            assert all(s['lag'] <= 3 for s in samples), f"GPU queue was not bounded: {o['phase']}"
         totals = [s['total_ms'] for s in samples]
         passes = {}
         for sample in samples:
@@ -77,6 +81,8 @@ def main():
                                'content_prepare_high_water_ms': o['stats']['prepare_high_water_ms']}
     delta = abs(images[6].astype(float) - images[7].astype(float))
     assert delta.mean() < .1, f'Rebase image changed: mean {delta.mean()}'
+    reload_delta = abs(images[3].astype(float) - images[5].astype(float))
+    assert reload_delta.mean() < .1, f'Reload image changed: mean {reload_delta.mean()}'
     before = { (o['instance'], o['id']): o for o in observations[3]['objects'] }
     after = { (o['instance'], o['id']): o for o in observations[5]['objects'] }
     assert before.keys() == after.keys(), 'Unload/reload changed surviving identity'
@@ -85,6 +91,7 @@ def main():
         assert observations[index]['linear']['active_gpu_bytes'] == 0
         assert observations[index]['linear']['retired_gpu_bytes'] == 0
     result = {'grass_coverage': pressure, 'timings': timings, 'rebase_rgba_mean': float(delta.mean()),
+              'reload_rgba_mean': float(reload_delta.mean()), 'reload_rgba_max': float(reload_delta.max()),
               'rebase_rgba_max': float(delta.max()), 'survivors_preserved': len(before),
               'grass_on_off_rgba_changed_pixels': int(np.any(images[0] != images[1], axis=2).sum())}
     if len(sys.argv) > 2:
