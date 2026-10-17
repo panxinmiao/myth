@@ -2150,6 +2150,7 @@ dependencies = [
  "myth_resources",
  "myth_scene",
  "myth_scene_io",
+ "myth_terrain",
  "parking_lot",
  "pollster",
  "rfd",
@@ -2265,6 +2266,7 @@ dependencies = [
  "myth_gaussian",
  "myth_resources",
  "myth_scene",
+ "myth_terrain",
  "parking_lot",
  "rustc-hash 2.1.2",
  "serde",
@@ -2483,6 +2485,7 @@ dependencies = [
  "myth_core",
  "myth_gaussian",
  "myth_macros",
+ "myth_terrain",
  "parking_lot",
  "paste",
  "rand",
@@ -2526,6 +2529,7 @@ dependencies = [
  "myth_gaussian",
  "myth_resources",
  "myth_scene",
+ "myth_terrain",
  "parking_lot",
  "serde",
  "serde_json",
@@ -2534,6 +2538,19 @@ dependencies = [
  "tokio",
  "uuid",
  "wgpu",
+]
+
+[[package]]
+name = "myth_terrain"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zstd",
 ]
 
 [[package]]

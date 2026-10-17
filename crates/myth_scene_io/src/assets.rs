@@ -34,6 +34,7 @@ pub enum AssetDocument {
     Geometry(GeometryDocument),
     Material(MaterialDocument),
     Gaussian(GaussianSourceDocument),
+    Terrain(crate::TerrainSourceDocument),
     SssProfile(SssProfileDocument),
 }
 
@@ -403,6 +404,7 @@ pub struct ResolvedAssets {
     pub materials: BTreeMap<AssetId, MaterialHandle>,
     pub textures: BTreeMap<AssetId, TextureHandle>,
     pub gaussians: BTreeMap<AssetId, GaussianAssetHandle>,
+    pub terrains: BTreeMap<AssetId, myth_resources::TerrainHandle>,
     pub sss_profiles: BTreeMap<AssetId, FeatureId>,
     /// Cached imports are also available to the scene's static glTF import helper.
     pub prefabs: BTreeMap<String, Arc<Prefab>>,
@@ -418,6 +420,8 @@ pub struct ResolvedAssets {
     pub(crate) native_texture_ids: HashMap<TextureHandle, String>,
     #[cfg(feature = "3dgs")]
     pub(crate) gaussian_stamps: BTreeMap<AssetId, (u32, u64)>,
+    #[cfg(feature = "terrain")]
+    pub(crate) terrain_stamps: BTreeMap<AssetId, (u32, u64)>,
 }
 
 macro_rules! reverse_id {
@@ -435,6 +439,7 @@ impl ResolvedAssets {
     reverse_id!(material_id, materials, MaterialHandle);
     reverse_id!(texture_id, textures, TextureHandle);
     reverse_id!(gaussian_id, gaussians, GaussianAssetHandle);
+    reverse_id!(terrain_id, terrains, myth_resources::TerrainHandle);
     reverse_id!(sss_profile_id, sss_profiles, FeatureId);
 }
 
@@ -628,6 +633,11 @@ pub fn validate_assets(assets: &BTreeMap<AssetId, AssetDocument>) -> Result<()> 
                 "Gaussian assets require the '3dgs' feature".into(),
             ));
         }
+        if !cfg!(feature = "terrain") && matches!(asset, AssetDocument::Terrain(_)) {
+            return Err(SceneIoError::Unsupported(
+                "terrain assets require the 'terrain' feature".into(),
+            ));
+        }
         if let AssetDocument::Texture(TextureDocument::Gltf { slot, .. }) = asset
             && !PHYSICAL_SLOTS.contains(&slot.as_str())
         {
@@ -719,6 +729,10 @@ pub fn validate_assets(assets: &BTreeMap<AssetId, AssetDocument>) -> Result<()> 
                 {
                     return Err(invalid("invalid sphere radius or segment budget"));
                 }
+            }
+            AssetDocument::Terrain(source) => {
+                validate_uri(&source.uri)?;
+                source.validate()?;
             }
             AssetDocument::Material(material) => validate_material(material, assets)?,
             AssetDocument::SssProfile(profile) => profile.validate()?,
@@ -1349,6 +1363,35 @@ pub async fn resolve_assets_with_codecs(
                     ));
                 }
             }
+            AssetDocument::Terrain(source) => {
+                #[cfg(feature = "terrain")]
+                {
+                    let handle = server
+                        .load_terrain_async(resolve_asset_uri(base, &source.uri)?)
+                        .await
+                        .map_err(|error| SceneIoError::Asset(error.to_string()))?;
+                    let (asset, version, identity) = server
+                        .terrains
+                        .get_entry_with_identity(handle)
+                        .ok_or_else(|| invalid("terrain metadata is unavailable after loading"))?;
+                    if asset.root.revision_id != source.expected_revision {
+                        return Err(invalid(format!(
+                            "terrain '{id}' revision differs from its persisted source reference"
+                        )));
+                    }
+                    resolved
+                        .terrain_stamps
+                        .insert(id.clone(), (version, identity));
+                    resolved.terrains.insert(id.clone(), handle);
+                }
+                #[cfg(not(feature = "terrain"))]
+                {
+                    let _ = source;
+                    return Err(SceneIoError::Unsupported(
+                        "terrain assets require the 'terrain' feature".into(),
+                    ));
+                }
+            }
             AssetDocument::Texture(_) | AssetDocument::SssProfile(_) => {}
         }
     }
@@ -1580,6 +1623,17 @@ pub fn snapshot_assets_with_codecs(
         }
     }
 
+    #[cfg(feature = "terrain")]
+    for (id, handle) in &resolved.terrains {
+        if server.terrains.get_version_and_identity(*handle)
+            != resolved.terrain_stamps.get(id).copied()
+        {
+            return Err(SceneIoError::Unsupported(format!(
+                "terrain '{id}' metadata changed; register the new immutable source reference before saving"
+            )));
+        }
+    }
+
     let mut candidate = assets.clone();
     for (id, feature) in &resolved.sss_profiles {
         if !matches!(candidate.get(id), Some(AssetDocument::SssProfile(_))) {
@@ -1653,6 +1707,7 @@ impl AssetDocument {
     /// Useful for save-as rebasing and resource dependency collection.
     pub fn visit_uris_mut(&mut self, visitor: &mut impl FnMut(&mut String)) {
         match self {
+            Self::Terrain(source) => visitor(&mut source.uri),
             Self::Texture(
                 TextureDocument::Native { uri, .. }
                 | TextureDocument::Image { uri, .. }

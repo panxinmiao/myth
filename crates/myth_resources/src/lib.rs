@@ -46,6 +46,8 @@ pub mod ssgi;
 pub mod ssr;
 pub mod ssss;
 pub mod taa;
+#[cfg(feature = "terrain")]
+pub mod terrain;
 pub mod texture;
 pub mod tone_mapping;
 pub mod uniforms;
@@ -56,7 +58,7 @@ pub mod voxel_collision;
 // Re-export handle types
 pub use handles::{
     GaussianAssetHandle, GeometryHandle, GpuBufferHandle, ImageHandle, MaterialHandle,
-    PrefabHandle, TextureHandle, VoxelCollisionHandle,
+    PrefabHandle, TerrainHandle, TextureHandle, VoxelCollisionHandle,
 };
 
 // Re-export common resource types
@@ -111,6 +113,8 @@ pub use ssgi::{SsgiQuality, SsgiSettings};
 pub use ssr::{SsrQuality, SsrSettings};
 pub use ssss::{FeatureId, SssProfile, SssProfileData, SssRegistry, SsssSettings};
 pub use taa::TaaSettings;
+#[cfg(feature = "terrain")]
+pub use terrain::TerrainAsset;
 pub use texture::{Texture, TextureSampler};
 pub use tone_mapping::{AgxLook, ToneMappingMode, ToneMappingSettings};
 pub use uniforms::{Mat3Uniform, WgslType};

@@ -442,6 +442,7 @@ fn asset_uri(asset: &AssetDocument) -> Option<&str> {
             | GaussianSourceDocument::Native { uri },
         )
         | AssetDocument::Material(MaterialDocument::Gltf { uri, .. }) => Some(uri),
+        AssetDocument::Terrain(source) => Some(&source.uri),
         _ => None,
     }
 }
@@ -525,7 +526,7 @@ pub fn entries(document: &SceneDocument) -> Result<Vec<Entry>> {
         let source = asset_uri(asset).unwrap_or_default().to_owned();
         let category = match asset {
             AssetDocument::Gaussian(_) => Category::Gaussian,
-            AssetDocument::Geometry(_) => Category::Geometry,
+            AssetDocument::Geometry(_) | AssetDocument::Terrain(_) => Category::Geometry,
             AssetDocument::Material(_) => Category::Materials,
             AssetDocument::Texture(_) => Category::Textures,
             AssetDocument::SssProfile(_) => Category::Profiles,

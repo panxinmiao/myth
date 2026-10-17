@@ -17,6 +17,7 @@ myth_resources = { workspace = true }
 myth_scene     = { workspace = true }
 myth_animation = { workspace = true }
 myth_gaussian = { workspace = true, optional = true }
+myth_terrain = { workspace = true, optional = true }
 
 glam = { workspace = true }
 slotmap = { workspace = true }
@@ -74,6 +75,7 @@ wasm-bindgen-test = { workspace = true }
 
 [features]
 default = []
+terrain = ["dep:myth_terrain", "myth_resources/terrain", "myth_scene/terrain"]
 deadlock_detection = [
     "parking_lot/deadlock_detection",
     "myth_resources/deadlock_detection",

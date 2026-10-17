@@ -29,6 +29,7 @@ rustc-hash = { workspace = true }
 
 [features]
 default = []
+terrain = ["myth_resources/terrain"]
 deadlock_detection = [
     "parking_lot/deadlock_detection",
     "myth_resources/deadlock_detection",

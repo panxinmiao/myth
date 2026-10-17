@@ -14,6 +14,7 @@ homepage.workspace = true
 [dependencies]
 myth_core = { workspace = true }
 myth_gaussian = { workspace = true, optional = true }
+myth_terrain = { workspace = true, optional = true }
 myth_macros = { workspace = true }
 
 wgpu = { workspace = true }
@@ -39,6 +40,7 @@ getrandom = { workspace = true }
 
 [features]
 default = []
+terrain = ["dep:myth_terrain"]
 deadlock_detection = ["parking_lot/deadlock_detection"]
 3dgs = ["dep:myth_gaussian"]
 3dgs-voxel = ["3dgs"]

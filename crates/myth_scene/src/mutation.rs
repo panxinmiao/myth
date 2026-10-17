@@ -164,6 +164,8 @@ pub(crate) struct SceneStorageGenerations {
     pub split_primitive_tags: SceneStorageStamp,
     #[cfg(feature = "3dgs")]
     pub gaussian_instances: SceneStorageStamp,
+    #[cfg(feature = "terrain")]
+    pub terrain_instances: SceneStorageStamp,
 }
 
 /// An acknowledgement token for a stable mutation snapshot.
@@ -245,6 +247,16 @@ fn storage_generations_cover(
         };
     }
     covered!(nodes)
+        && {
+            #[cfg(feature = "terrain")]
+            {
+                covered!(terrain_instances)
+            }
+            #[cfg(not(feature = "terrain"))]
+            {
+                true
+            }
+        }
         && covered!(meshes)
         && covered!(skeletons)
         && covered!(skins)
@@ -275,6 +287,16 @@ fn storage_generations_at_or_before(
         };
     }
     at_or_before!(nodes)
+        && {
+            #[cfg(feature = "terrain")]
+            {
+                at_or_before!(terrain_instances)
+            }
+            #[cfg(not(feature = "terrain"))]
+            {
+                true
+            }
+        }
         && at_or_before!(meshes)
         && at_or_before!(skeletons)
         && at_or_before!(skins)
@@ -610,6 +632,12 @@ impl SceneMutationJournal {
                 cursor.storage_generations.gaussian_instances,
             );
         }
+
+        #[cfg(feature = "terrain")]
+        acknowledge_storage_stamp(
+            &mut self.acknowledged_storage_generations.terrain_instances,
+            cursor.storage_generations.terrain_instances,
+        );
 
         if cursor.sequence >= self.full_rebuild_sequence {
             self.suppress_deltas_until_ack = false;

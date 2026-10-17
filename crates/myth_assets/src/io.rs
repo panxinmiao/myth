@@ -2522,6 +2522,22 @@ impl AssetReaderVariant {
     }
 }
 
+impl AssetReader for AssetReaderVariant {
+    async fn read_bytes(&self, uri: &str) -> Result<Vec<u8>> {
+        AssetReaderVariant::read_bytes(self, uri).await
+    }
+
+    async fn read_bytes_range_cancellable<'a>(
+        &'a self,
+        uri: &'a str,
+        range: AssetByteRange,
+        full_response: AssetFullResponsePolicy,
+        cancellation: AssetReadCancellation,
+    ) -> Result<AssetRangeRead> {
+        AssetReaderVariant::read_bytes_range_cancellable(self, uri, range, full_response, cancellation).await
+    }
+}
+
 pub trait AssetSource: std::fmt::Debug + Send + Sync {
     fn uri(&self) -> Cow<'_, str>;
 

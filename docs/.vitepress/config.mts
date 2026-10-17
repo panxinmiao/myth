@@ -59,7 +59,8 @@ function sidebarEn() {
         { text: 'Async Asset Pipeline', link: '/architecture/asset-pipeline' },
         { text: 'Scene Persistence', link: '/architecture/scene-persistence' },
         { text: 'Material System', link: '/architecture/material-system' },
-        { text: 'Gaussian Runtime', link: '/architecture/gaussian-runtime' }
+        { text: 'Gaussian Runtime', link: '/architecture/gaussian-runtime' },
+        { text: 'Terrain System Proposal', link: '/architecture/terrain-system' }
       ]
     },
     {
@@ -107,7 +108,12 @@ function sidebarZh() {
         { text: '异步资源与加载管线', link: '/zh/architecture/asset-pipeline' },
         { text: '场景保存与加载', link: '/zh/architecture/scene-persistence' },
         { text: '高性能材质系统', link: '/zh/architecture/material-system' },
-        { text: 'Gaussian Runtime 架构', link: '/zh/architecture/gaussian-runtime' }
+        { text: 'Gaussian Runtime 架构', link: '/zh/architecture/gaussian-runtime' },
+        { text: '地形系统设计（草案）', link: '/zh/architecture/terrain-system' },
+        { text: '地形文件格式（草案）', link: '/zh/architecture/terrain-format' },
+        { text: '地形实施计划', link: '/zh/architecture/terrain-roadmap' },
+        { text: '地形 P0–P2 验证', link: '/zh/architecture/terrain-p0-p2-validation' },
+        { text: '地形离线工具', link: '/zh/guide/terrain-tools' }
       ]
     },
     {

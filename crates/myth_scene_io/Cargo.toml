@@ -25,6 +25,7 @@ sha2.workspace = true
 
 [features]
 default = []
+terrain = ["myth_scene/terrain", "myth_resources/terrain", "myth_assets/terrain"]
 gltf = ["myth_assets/gltf"]
 http = ["myth_assets/http"]
 3dgs = ["myth_scene/3dgs", "myth_resources/3dgs", "myth_assets/3dgs", "dep:myth_gaussian"]
@@ -33,7 +34,8 @@ debug_view = ["myth_scene/debug_view"]
 [dev-dependencies]
 # Exercise the real Cargo feature-unification boundary: runtime features may be
 # enabled by another consumer even when this crate's matching codecs are off.
-myth_scene = { workspace = true, features = ["3dgs", "debug_view"] }
+myth_scene = { workspace = true, features = ["3dgs", "debug_view", "terrain"] }
+myth_terrain.workspace = true
 image.workspace = true
 bytemuck.workspace = true
 parking_lot.workspace = true

@@ -17,6 +17,7 @@ members = [
     "crates/myth_project",
     "crates/myth_assets",
     "crates/myth_gaussian",
+    "crates/myth_terrain",
     "crates/myth_render",
     "crates/myth_app",
     "demo_apps/showcase",
@@ -62,6 +63,7 @@ myth_scene_io  = { path = "crates/myth_scene_io", version = "0.3.0" }
 myth_project   = { path = "crates/myth_project", version = "0.3.0" }
 myth_assets    = { path = "crates/myth_assets", version = "0.3.0" }
 myth_gaussian = { path = "crates/myth_gaussian", version = "0.3.0" }
+myth_terrain = { path = "crates/myth_terrain", version = "0.3.0" }
 myth_render    = { path = "crates/myth_render", version = "0.3.0", default-features = false }
 myth_app       = { path = "crates/myth_app", version = "0.3.0" }
 
@@ -210,6 +212,7 @@ myth_scene     = { workspace = true }
 myth_scene_io  = { workspace = true, optional = true }
 myth_assets    = { workspace = true }
 myth_gaussian = { workspace = true, optional = true }
+myth_terrain = { workspace = true, optional = true }
 myth_render    = { workspace = true }
 myth_app       = { workspace = true }
 myth_egui      = { workspace = true, optional = true }
@@ -298,6 +301,10 @@ harness = false
 required-features = ["rdg_bench_support"]
 
 [[example]]
+name = "terrain_streaming"
+required-features = ["terrain", "winit"]
+
+[[example]]
 name = "gaussian_splatting"
 required-features = ["3dgs-npz"]
 
@@ -344,6 +351,7 @@ deadlock_detection = [
 winit = ["myth_app/winit"]
 gltf = ["myth_assets/gltf", "myth_scene_io?/gltf"]
 scene-io = ["dep:myth_scene_io"]
+terrain = ["dep:myth_terrain", "myth_resources/terrain", "myth_scene/terrain", "myth_assets/terrain", "myth_render/terrain", "myth_scene_io?/terrain"]
 3dgs = [
     "myth_scene_io?/3dgs",
     "dep:myth_gaussian",

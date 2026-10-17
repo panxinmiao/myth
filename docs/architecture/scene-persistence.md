@@ -1,12 +1,12 @@
 # Scene persistence
 
-`myth_scene_io` is an independent CPU-side document layer for applications and a future visual editor. Enable the umbrella crate's optional `scene-io` feature to use `myth::scene_io`. Existing `gltf`, `3dgs`, `http` and `debug_view` features forward to it when enabled; they do not enable scene persistence by themselves.
+`myth_scene_io` is an independent CPU-side document layer for applications and a future visual editor. Enable the umbrella crate's optional `scene-io` feature to use `myth::scene_io`. Existing `gltf`, `3dgs`, `terrain`, `http` and `debug_view` features forward to it when enabled; they do not enable scene persistence by themselves.
 
 Start with [Saving scenes and managing resources](/guide/scene-io) for source references, creating scenes from scratch, Save As and packaging. This page describes document structure, runtime bindings, validation and extension contracts.
 
 ## Authoring document and runtime
 
-`SceneDocument` stores `format: "myth-scene"`, `version: 8`, a typed asset map, nodes, ordered roots/children, the active-camera ID, scene settings, animation, behaviors and world markers. Logical node and asset IDs are document-local strings. Runtime handles, component UUIDs and derived render data are rebuilt during loading. Supported readers upgrade version 1–7 documents while retaining authored values and IDs. Version 3 introduced native geometry/images; version 4 added native animation samples, version 5 external LUT sources, version 6 explicit behavior identities and execution settings, version 7 native resident Gaussian sources, and version 8 action-referencing animation sequences.
+`SceneDocument` stores `format: "myth-scene"`, `version: 9`, a typed asset map, nodes, ordered roots/children, the active-camera ID, scene settings, animation, behaviors and world markers. Logical node and asset IDs are document-local strings. Runtime handles, transient component UUIDs and derived render data are rebuilt during loading; an authored terrain instance's stable UUID is preserved. Supported readers upgrade version 1–8 documents while retaining authored values and IDs. Version 3 introduced native geometry/images; version 4 added native animation samples, version 5 external LUT sources, version 6 explicit behavior identities and execution settings, version 7 native resident Gaussian sources, version 8 action-referencing animation sequences, and version 9 terrain source references and authored instances.
 
 ```text
 SceneDocument + external source assets
@@ -75,6 +75,7 @@ This compares authored state after rebuilding all runtime storage. It does not d
 | Geometry and materials | Box/sphere/plane recipes, glTF primitive locators, native CPU geometry files; Unlit/Phong/Physical values, texture slots, UV transforms and imported material overrides |
 | Textures | Image/HDR sources, checkerboards and glTF subresources; native CPU images, shared image identities and independent complete texture settings |
 | Gaussian (`3dgs`) | External PLY/MGS or native resident source, instance presentation/reveal, clipping, LOD constraints, native surface/material and shadow-casting state |
+| Terrain (`terrain`) | Root URI and expected revision, stable instance UUID, integer tile anchor and f64 metre offsets, material-slot bindings and shadow flags |
 | Animation and deformation | Native curves, stable target bindings, startup settings, rest poses, ordered bones, inverse bind matrices, skin binding modes and default morph weights |
 | Material extensions | Logical SSS profiles and material references, SSR flags; registered custom material versions, parameters and shader contracts |
 | SceneLogic | Registered behavior types/versions, parameters, optional state and logical node/asset references in execution order |
@@ -85,6 +86,16 @@ Transforms use unit XYZW quaternions. Camera `far: null` represents an infinite 
 Built-in material changes are captured, including explicit UV-matrix overrides in manual texture-sync mode. Register created resources with `LoadedScene::register_geometry`, `register_texture`, `register_material` and, with `3dgs`, `register_gaussian`; textures include their image dependency automatically. File saves convert edits to source-described geometry/images/textures into native copies without changing the original source. Registered resident Gaussian data and changes to native Gaussian assets are saved as native copies; external PLY/MGS files retain their original references and are never rewritten. Unregistered handles, unsupported CPU layouts and GPU-only data remain errors.
 
 Use `resolve_assets` and retain its `ResolvedAssets` provenance when constructing custom `SceneBindings`. The corresponding `SceneBindings::register_*` methods additionally take `&AssetServer`. `capture_scene` remains a document-only operation; use `save_scene_to_file(scene, assets, bindings, asset_base, path)` to write native resources.
+
+## Terrain references
+
+Enable `terrain` together with `scene-io` on the umbrella crate, or enable `myth_scene_io/terrain` directly. `AssetDocument::Terrain(TerrainSourceDocument { uri, expected_revision })` refers to a terrain root and its immutable revision UUID. `NodeDocument.terrain` stores a `TerrainDocument` with the source asset ID, stable `instance_id`, `anchor_tile`, `anchor_offset_m`, material bindings and shadow flags. Tile anchors serialize as canonical decimal strings, preserving all i64 bits; metre offsets remain f64. These authored anchors are independent of the streaming manager's runtime render origin.
+
+Each material binding maps a slot declared by a root layer to an existing material `AssetId`; the binding keys must match the root's declared slots exactly. Loading reads and validates the root metadata, checks the expected revision, and restores the component and material handles. It does not fetch terrain page containers or create a streaming manager. Instance UUIDs must be unique within the scene. The current terrain adapter supports translation only, so validation rejects rotation or scale on the owner and its ancestors.
+
+For an existing runtime terrain loaded through `AssetServer`, use `LoadedScene::register_terrain` or `SceneBindings::register_terrain` to retain its registered URI and revision. Capturing after replacing that root allocation fails until a new source reference is registered; saving never silently binds the scene to changed metadata. Save As rebases the root URI, while the root and its page containers remain external dependencies and are not copied or rewritten.
+
+`Scene::mark_terrain_generated_node` identifies a generated subtree for exclusion from capture. Its nodes, descendants and mesh attachments do not receive persistent node IDs or enter the saved hierarchy; the streamer does not register generated Geometry as authored assets. Page payloads, residency and pending requests remain runtime state. Builds without the `terrain` codec explicitly reject authored terrain and runtime terrain enabled through dependency feature unification.
 
 ## Native resources and crate boundaries
 
@@ -138,7 +149,7 @@ Destination directories must exist; the adjacent resource directory is created a
 
 ## Boundaries and acceptance
 
-Unknown versions/fields, malformed hierarchy, missing or wrong-kind references and unsupported state are errors. Version 1–7 files can be upgraded to version 8; arbitrary future versions are not accepted. Older files retain their inline animation semantics; native sample references require version 4, external LUT sources version 5, and native Gaussian sources version 7. Both inline and file-description readers check resource introduction versions before upgrading. Version 6 behavior IDs, ownership, enabled states and phases are preserved exactly; only version 2–5 behaviors receive deterministic legacy identities.
+Unknown versions/fields, malformed hierarchy, missing or wrong-kind references and unsupported state are errors. Version 1–8 files can be upgraded to version 9; arbitrary future versions are not accepted. Older files retain their inline animation semantics; native sample references require version 4, external LUT sources version 5, native Gaussian sources version 7, and terrain sources/instances version 9. Both inline and file-description readers check resource introduction versions before upgrading. Version 6 behavior IDs, ownership, enabled states and phases are preserved exactly; only version 2–5 behaviors receive deterministic legacy identities.
 
 Custom material and behavior implementations are provided by the application; scene files persist their data. Unregistered Rust material types, arbitrary closures and unknown codec versions fail explicitly. Renderer device configuration, GUI layout, selection and undo history are outside the format.
 

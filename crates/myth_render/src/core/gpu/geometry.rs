@@ -33,6 +33,18 @@ pub struct GpuGeometry {
 }
 
 impl ResourceManager {
+    /// Cached geometry count and unique vertex/index buffer allocation bytes.
+    /// In-flight command buffers and unrelated renderer allocations are excluded.
+    #[must_use]
+    pub fn geometry_cache_stats(&self) -> (usize, u64) {
+        self.resources.geometry_cache_stats()
+    }
+
+    #[cfg(feature = "terrain")]
+    pub(crate) fn retire_removed_geometries(&mut self, assets: &myth_assets::AssetServer) {
+        self.resources.retire_removed_geometries(assets);
+    }
+
     /// Prepare one exact, already-retained Geometry asset revision.
     ///
     /// Post-DPE draw preparation uses the same retained asset for validation,

@@ -17,6 +17,8 @@ use myth_resources::ssr::SsrSettings;
 use myth_resources::ssss::SsssSettings;
 use myth_resources::tone_mapping::ToneMappingSettings;
 
+#[cfg(feature = "terrain")]
+use crate::TerrainInstance;
 use crate::background::{BackgroundMode, BackgroundSettings};
 use crate::camera::Camera;
 use crate::environment::Environment;
@@ -494,6 +496,12 @@ pub struct Scene {
     /// [`Scene::gaussian_instance`] and [`Scene::edit_gaussian_presentation`].
     /// Direct mutable access forces a conservative RenderWorld rebuild.
     pub gaussian_instances: SceneStorage<SparseSecondaryMap<NodeHandle, GaussianInstance>>,
+    /// Authored terrain instances. Direct storage writes trigger a conservative rebuild.
+    #[cfg(feature = "terrain")]
+    pub terrain_instances: SceneStorage<SparseSecondaryMap<NodeHandle, TerrainInstance>>,
+    /// Generated subtree roots, associated with their authored terrain owner.
+    #[cfg(feature = "terrain")]
+    terrain_generated_owners: SparseSecondaryMap<NodeHandle, NodeHandle>,
     /// Camera-facing annotation and point-of-interest batches.  They bypass
     /// the persistent mesh RenderWorld and are consumed as a small dynamic
     /// overlay at the current camera extraction boundary.
@@ -578,6 +586,10 @@ impl Scene {
             split_primitive_tags: SceneStorage::new(SparseSecondaryMap::new(), id),
             #[cfg(feature = "3dgs")]
             gaussian_instances: SceneStorage::new(SparseSecondaryMap::new(), id),
+            #[cfg(feature = "terrain")]
+            terrain_instances: SceneStorage::new(SparseSecondaryMap::new(), id),
+            #[cfg(feature = "terrain")]
+            terrain_generated_owners: SparseSecondaryMap::new(),
             world_marker_batches: Vec::new(),
             helper_batches: Vec::new(),
 
@@ -796,6 +808,8 @@ impl Scene {
             split_primitive_tags: self.split_primitive_tags.external_mutation_generation(),
             #[cfg(feature = "3dgs")]
             gaussian_instances: self.gaussian_instances.external_mutation_generation(),
+            #[cfg(feature = "terrain")]
+            terrain_instances: self.terrain_instances.external_mutation_generation(),
         }
     }
 
@@ -906,6 +920,24 @@ impl Scene {
         let mut to_remove = Vec::new();
         self.collect_subtree(handle, &mut to_remove);
 
+        // Runtime ownership survives reparenting. Remove generated subtrees
+        // whose terrain owner is being removed even if they were detached.
+        #[cfg(feature = "terrain")]
+        {
+            let generated: Vec<_> = self
+                .terrain_generated_owners
+                .iter()
+                .filter_map(|(node, owner)| {
+                    (to_remove.contains(owner) && !to_remove.contains(&node)).then_some(node)
+                })
+                .collect();
+            for node in generated {
+                if self.node(node).is_some() {
+                    self.remove_node(node);
+                }
+            }
+        }
+
         // 2. Handle parent relationship
         if let Some(node) = self.nodes.get(handle) {
             if let Some(parent_handle) = node.parent {
@@ -919,6 +951,13 @@ impl Scene {
 
         // 3. Remove all nodes and their components
         for &node_handle in &to_remove {
+            #[cfg(feature = "terrain")]
+            {
+                self.terrain_instances
+                    .inner_mut_for(self.id)
+                    .remove(node_handle);
+                self.terrain_generated_owners.remove(node_handle);
+            }
             self.transform_update_state.remove_handle(node_handle);
             self.meshes.inner_mut_for(self.id).remove(node_handle);
             self.cameras.remove(node_handle);
@@ -1164,6 +1203,137 @@ impl Scene {
     /// Returns the name of a node.
     pub fn name(&self, handle: NodeHandle) -> Option<&str> {
         self.names.get(handle).map(std::convert::AsRef::as_ref)
+    }
+
+    /// Attaches or replaces authored terrain metadata. Generated meshes are separate nodes.
+    #[cfg(feature = "terrain")]
+    pub fn set_terrain_instance(&mut self, handle: NodeHandle, instance: TerrainInstance) {
+        if self.node(handle).is_none() {
+            return;
+        }
+        if self
+            .terrain_instances
+            .get(handle)
+            .is_some_and(|old| old.asset != instance.asset)
+        {
+            self.remove_terrain_generated_nodes(handle);
+        }
+        self.terrain_instances
+            .inner_mut_for(self.id)
+            .insert(handle, instance);
+        self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
+    }
+
+    #[cfg(feature = "terrain")]
+    #[must_use]
+    pub fn terrain_instance(&self, handle: NodeHandle) -> Option<&TerrainInstance> {
+        self.terrain_instances.get(handle)
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn edit_terrain_instance<R>(
+        &mut self,
+        handle: NodeHandle,
+        edit: impl FnOnce(&mut TerrainInstance) -> R,
+    ) -> Option<R> {
+        let before = self.terrain_instances.get(handle)?.clone();
+        let mut after = before.clone();
+        let result = edit(&mut after);
+        if before != after {
+            self.set_terrain_instance(handle, after);
+        }
+        Some(result)
+    }
+
+    #[cfg(feature = "terrain")]
+    /// Creates a named root node with a terrain instance.
+    pub fn add_terrain_instance(&mut self, name: &str, instance: TerrainInstance) -> NodeHandle {
+        let node = self.create_node_with_name(name);
+        self.root_nodes.push(node);
+        self.set_terrain_instance(node, instance);
+        node
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn remove_terrain_instance(&mut self, handle: NodeHandle) -> Option<TerrainInstance> {
+        self.remove_terrain_generated_nodes(handle);
+        let removed = self.terrain_instances.inner_mut_for(self.id).remove(handle);
+        if removed.is_some() {
+            self.record_render_mutation(handle, SceneMutationFlags::RENDERABLE);
+        }
+        removed
+    }
+
+    /// Marks a generated subtree as runtime-only. Its root must descend from a
+    /// live terrain instance, so the ordinary node lifetime owns its cleanup.
+    #[cfg(feature = "terrain")]
+    pub fn mark_terrain_generated_node(&mut self, node: NodeHandle, owner: NodeHandle) -> bool {
+        if node == owner || self.terrain_instance(owner).is_none() {
+            return false;
+        }
+        let mut ancestor = self.node(node).and_then(Node::parent);
+        for _ in 0..self.nodes.len() {
+            let Some(current) = ancestor else {
+                return false;
+            };
+            if current == owner {
+                self.terrain_generated_owners.insert(node, owner);
+                return true;
+            }
+            ancestor = self.node(current).and_then(Node::parent);
+        }
+        false
+    }
+
+    /// Returns the authored owner of a runtime-only generated subtree.
+    /// Available even without terrain so persistence can detect feature unification.
+    #[must_use]
+    pub fn terrain_generated_owner(&self, node: NodeHandle) -> Option<NodeHandle> {
+        #[cfg(feature = "terrain")]
+        {
+            let mut current = Some(node);
+            for _ in 0..self.nodes.len() {
+                let handle = current?;
+                if let Some(owner) = self.terrain_generated_owners.get(handle) {
+                    return Some(*owner);
+                }
+                current = self.node(handle).and_then(Node::parent);
+            }
+        }
+        #[cfg(not(feature = "terrain"))]
+        let _ = node;
+        None
+    }
+
+    #[must_use]
+    pub fn is_terrain_generated_node(&self, node: NodeHandle) -> bool {
+        self.terrain_generated_owner(node).is_some()
+    }
+
+    #[cfg(feature = "terrain")]
+    pub fn remove_terrain_generated_nodes(&mut self, owner: NodeHandle) {
+        let roots: Vec<_> = self
+            .terrain_generated_owners
+            .iter()
+            .filter_map(|(node, candidate)| (*candidate == owner).then_some(node))
+            .collect();
+        for root in roots {
+            if self.node(root).is_some() {
+                self.remove_node(root);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn has_terrain_instances(&self) -> bool {
+        #[cfg(feature = "terrain")]
+        {
+            !self.terrain_instances.is_empty()
+        }
+        #[cfg(not(feature = "terrain"))]
+        {
+            false
+        }
     }
 
     /// Sets the mesh component for a node.

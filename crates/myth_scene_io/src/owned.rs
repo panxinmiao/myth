@@ -8,6 +8,43 @@ use myth_resources::{GeometryHandle, MaterialHandle, TextureHandle};
 use crate::{AssetDocument, AssetId, LoadedScene, Result, SceneBindings, SceneIoError};
 
 impl SceneBindings {
+    /// Registers a loaded immutable terrain root, retaining its actual source URI
+    /// and revision. Page caches and generated mesh resources are never authored.
+    #[cfg(feature = "terrain")]
+    pub fn register_terrain(
+        &mut self,
+        id: impl Into<AssetId>,
+        handle: myth_resources::TerrainHandle,
+        server: &AssetServer,
+    ) -> Result<()> {
+        let id = id.into();
+        self.check_new_asset_id(&id)?;
+        if self.assets.terrain_id(handle).is_some() {
+            return Err(SceneIoError::Invalid(
+                "terrain handle is already registered; reuse its asset ID".into(),
+            ));
+        }
+        let (asset, version, identity) = server
+            .terrains
+            .get_entry_with_identity(handle)
+            .ok_or_else(|| SceneIoError::Asset("terrain metadata is unavailable".into()))?;
+        let uri = server.terrain_source_uri(handle).ok_or_else(|| {
+            SceneIoError::Unsupported("terrain has no registered portable source URI".into())
+        })?;
+        let source = crate::TerrainSourceDocument {
+            uri,
+            expected_revision: asset.root.revision_id.clone(),
+        };
+        source.validate()?;
+        self.asset_documents
+            .insert(id.clone(), AssetDocument::Terrain(source));
+        self.assets
+            .terrain_stamps
+            .insert(id.clone(), (version, identity));
+        self.assets.terrains.insert(id, handle);
+        Ok(())
+    }
+
     /// Register resident packed Gaussian data for native persistence on save.
     #[cfg(feature = "3dgs")]
     pub fn register_gaussian(
@@ -41,6 +78,7 @@ impl SceneBindings {
             || self.assets.textures.contains_key(id)
             || self.assets.materials.contains_key(id)
             || self.assets.gaussians.contains_key(id)
+            || self.assets.terrains.contains_key(id)
             || self.assets.sss_profiles.contains_key(id)
         {
             return Err(SceneIoError::Invalid(format!(
@@ -132,6 +170,7 @@ impl SceneBindings {
                 || self.assets.pending_geometries.contains(generated_id)
                 || self.assets.pending_textures.contains(generated_id)
                 || self.assets.gaussians.contains_key(generated_id)
+                || self.assets.terrains.contains_key(generated_id)
                 || (!registered_profile_update
                     && self
                         .asset_documents
@@ -152,6 +191,15 @@ impl SceneBindings {
 }
 
 impl LoadedScene {
+    #[cfg(feature = "terrain")]
+    pub fn register_terrain(
+        &mut self,
+        id: impl Into<AssetId>,
+        handle: myth_resources::TerrainHandle,
+    ) -> Result<()> {
+        self.bindings.register_terrain(id, handle, &self.assets)
+    }
+
     #[cfg(feature = "3dgs")]
     pub fn register_gaussian(
         &mut self,

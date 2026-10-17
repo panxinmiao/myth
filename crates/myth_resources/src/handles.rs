@@ -24,6 +24,8 @@ new_key_type! {
     pub struct GaussianAssetHandle;
     /// Handle to a compressed voxel collision companion asset.
     pub struct VoxelCollisionHandle;
+    /// Handle to immutable terrain source metadata; page residency is separate.
+    pub struct TerrainHandle;
 }
 
 const DUMMY_ENV_MAP_ID: u64 = 0xFFFF_FFFF_FFFF_FFFF;

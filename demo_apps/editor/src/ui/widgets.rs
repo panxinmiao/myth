@@ -155,6 +155,7 @@ pub(super) fn asset_description(asset: &AssetDocument) -> (&'static str, String)
                 | myth_scene_io::GaussianSourceDocument::Mgs { uri } => uri.clone(),
             },
         ),
+        AssetDocument::Terrain(source) => ("Terrain", source.uri.clone()),
         AssetDocument::SssProfile(_) => ("SSS profile", "Authored parameters".into()),
     }
 }

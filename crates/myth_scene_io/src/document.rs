@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub const SCENE_FORMAT: &str = "myth-scene";
-pub const SCENE_VERSION: u32 = 8;
+pub const SCENE_VERSION: u32 = 9;
 
 /// Check wire-format feature introductions before an old document's version is
 /// upgraded. Both inline and file-description readers use the same contract.
@@ -19,6 +19,20 @@ pub(crate) fn validate_asset_source_versions(
     value: &serde_json::Value,
     original_version: u64,
 ) -> Result<()> {
+    if original_version < 9
+        && value
+            .get("nodes")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|node| node.get("terrain").is_some_and(|v| !v.is_null()))
+            })
+    {
+        return Err(SceneIoError::Invalid(
+            "terrain instances require scene version 9".into(),
+        ));
+    }
     if original_version < 8
         && let Some(animation) = value.get("animation")
         && (animation
@@ -43,6 +57,9 @@ pub(crate) fn validate_asset_source_versions(
             .and_then(|data| data.get("type"))
             .and_then(serde_json::Value::as_str);
         let unsupported = match (kind, source) {
+            (Some("terrain"), _) if original_version < 9 => {
+                Some("terrain assets require scene version 9")
+            }
             (Some("gaussian"), Some("native")) if matches!(original_version, 1..=6) => {
                 Some("native Gaussian resources require scene version 7")
             }
@@ -201,6 +218,8 @@ pub struct NodeDocument {
     /// Retain enough information to reject, never silently omit, feature data.
     #[cfg(not(feature = "3dgs"))]
     pub gaussian: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<crate::TerrainDocument>,
 }
 
 impl NodeDocument {
@@ -215,6 +234,7 @@ impl NodeDocument {
             camera: None,
             light: None,
             gaussian: None,
+            terrain: None,
             split_primitive: false,
         }
     }
@@ -323,7 +343,7 @@ impl SceneDocument {
             }
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
-        if matches!(original_version, Some(2..=7)) {
+        if matches!(original_version, Some(2..=8)) {
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
         if matches!(original_version, Some(1..=5)) {
@@ -351,6 +371,7 @@ impl SceneDocument {
         }
         validate_assets(&self.assets)?;
         let mut index = BTreeMap::new();
+        let mut terrain_identities = BTreeSet::new();
         for node in &self.nodes {
             validate_id(&node.id)?;
             if index.insert(node.id.as_str(), node).is_some() {
@@ -360,6 +381,23 @@ impl SceneDocument {
                 )));
             }
             node.transform.validate()?;
+            if let Some(terrain) = &node.terrain {
+                if !cfg!(feature = "terrain") {
+                    return Err(SceneIoError::Unsupported(
+                        "terrain nodes require the 'terrain' feature".into(),
+                    ));
+                }
+                terrain.validate()?;
+                if !terrain_identities.insert(terrain.instance_id.as_str()) {
+                    return Err(SceneIoError::Invalid(
+                        "duplicate terrain instance identity".into(),
+                    ));
+                }
+                self.require_asset(&terrain.asset, "terrain")?;
+                for material in terrain.material_bindings.values() {
+                    self.require_asset(material, "material")?;
+                }
+            }
             if let Some(mesh) = &node.mesh {
                 self.require_asset(&mesh.geometry, "geometry")?;
                 self.require_asset(&mesh.material, "material")?;
@@ -419,6 +457,24 @@ impl SceneDocument {
             return Err(SceneIoError::Invalid(
                 "hierarchy contains a cycle or nodes missing from roots".into(),
             ));
+        }
+        for node in &self.nodes {
+            if node.terrain.is_none() {
+                continue;
+            }
+            let mut ancestor = Some(node.id.as_str());
+            while let Some(id) = ancestor {
+                let transform = &index[id].transform;
+                if transform.scale != [1.0; 3]
+                    || transform.rotation[..3] != [0.0; 3]
+                    || transform.rotation[3].abs() != 1.0
+                {
+                    return Err(SceneIoError::Unsupported(
+                        "terrain instances require translation-only ancestor transforms".into(),
+                    ));
+                }
+                ancestor = parents.get(id).copied();
+            }
         }
         if let Some(id) = &self.active_camera
             && index
@@ -516,6 +572,7 @@ impl SceneDocument {
                 | (Some(AssetDocument::Material(_)), "material")
                 | (Some(AssetDocument::Texture(_)), "texture")
                 | (Some(AssetDocument::Gaussian(_)), "gaussian")
+                | (Some(AssetDocument::Terrain(_)), "terrain")
         );
         if matches {
             Ok(())

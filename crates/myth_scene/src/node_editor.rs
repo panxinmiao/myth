@@ -131,7 +131,7 @@ impl<'a> NodeEditor<'a> {
         self
     }
 
-    /// Sets mesh and Gaussian cast-shadows state. Each attachment is updated
+    /// Sets mesh, terrain and Gaussian cast-shadows state. Each attachment is updated
     /// independently, so this remains a no-op for absent components.
     #[inline]
     pub fn set_cast_shadows(self, cast: bool) -> Self {
@@ -139,15 +139,23 @@ impl<'a> NodeEditor<'a> {
             .set_mesh_shadow_flags_tracked(self.handle, Some(cast), None);
         #[cfg(feature = "3dgs")]
         let _ = self.scene.set_gaussian_cast_shadows(self.handle, cast);
+        #[cfg(feature = "terrain")]
+        let _ = self
+            .scene
+            .edit_terrain_instance(self.handle, |instance| instance.cast_shadows = cast);
         self
     }
 
-    /// Sets mesh and native Gaussian receive-shadows state. Each attachment is
+    /// Sets mesh, terrain and native Gaussian receive-shadows state. Each attachment is
     /// updated independently, so this remains a no-op for absent components.
     #[inline]
     pub fn set_receive_shadows(self, receive: bool) -> Self {
         self.scene
             .set_mesh_shadow_flags_tracked(self.handle, None, Some(receive));
+        #[cfg(feature = "terrain")]
+        let _ = self
+            .scene
+            .edit_terrain_instance(self.handle, |instance| instance.receive_shadows = receive);
         #[cfg(feature = "3dgs")]
         let _ = self
             .scene
@@ -157,12 +165,17 @@ impl<'a> NodeEditor<'a> {
         self
     }
 
-    /// Convenience: enable/disable mesh and native Gaussian cast/receive
+    /// Convenience: enable/disable mesh, terrain and native Gaussian cast/receive
     /// shadows together. Each attachment is updated independently.
     #[inline]
     pub fn set_shadows(self, cast: bool, receive: bool) -> Self {
         self.scene
             .set_mesh_shadow_flags_tracked(self.handle, Some(cast), Some(receive));
+        #[cfg(feature = "terrain")]
+        let _ = self.scene.edit_terrain_instance(self.handle, |instance| {
+            instance.cast_shadows = cast;
+            instance.receive_shadows = receive;
+        });
         #[cfg(feature = "3dgs")]
         {
             let _ = self.scene.set_gaussian_cast_shadows(self.handle, cast);

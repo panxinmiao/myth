@@ -98,6 +98,10 @@ pub use myth_assets as assets;
 #[cfg(feature = "3dgs")]
 pub use myth_gaussian as gaussian;
 
+/// Heightfield files, validation, and CPU terrain tools.
+#[cfg(feature = "terrain")]
+pub use myth_terrain as terrain;
+
 /// Renderer internals – core, graph, pipeline.
 pub use myth_render as renderer;
 

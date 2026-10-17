@@ -22,6 +22,8 @@ pub mod scene_frame;
 pub mod scene_hit;
 pub mod sequence;
 pub mod skeleton;
+#[cfg(feature = "terrain")]
+pub mod terrain;
 pub mod transform_system;
 pub mod world_marker;
 
@@ -107,6 +109,8 @@ pub use scene_hit::{
     SceneRaycastOptions, SceneRaycastOutcome,
 };
 pub use skeleton::{BindMode, Skeleton, SkinBinding};
+#[cfg(feature = "terrain")]
+pub use terrain::TerrainInstance;
 pub use transform_system::TransformUpdateStats;
 pub use world_marker::{
     WorldMarker, WorldMarkerBatch, WorldMarkerHit, WorldMarkerOcclusion, WorldMarkerScreenRegion,

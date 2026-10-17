@@ -206,6 +206,7 @@ fn summarize(
                 AssetDocument::Geometry(_) => ("geometry", None, None),
                 AssetDocument::Texture(_) => ("texture", None, None),
                 AssetDocument::Gaussian(_) => ("gaussian", None, None),
+                AssetDocument::Terrain(_) => ("terrain", None, None),
                 AssetDocument::SssProfile(_) => ("sss_profile", None, None),
             };
             QueryItem::Asset {

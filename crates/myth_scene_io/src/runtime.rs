@@ -132,6 +132,23 @@ impl LoadedScene {
                     data.to_runtime(resolved.gaussians[&data.asset])?,
                 );
             }
+            #[cfg(feature = "terrain")]
+            if let Some(data) = &item.terrain {
+                let asset = resolved.terrains[&data.asset];
+                let metadata = assets
+                    .terrains
+                    .get(asset)
+                    .ok_or_else(|| SceneIoError::Asset("terrain metadata is unavailable".into()))?;
+                data.validate_material_slots(&metadata)?;
+                scene.set_terrain_instance(
+                    handle,
+                    data.to_runtime(asset, |id| {
+                        resolved.materials.get(id).copied().ok_or_else(|| {
+                            SceneIoError::Invalid(format!("missing terrain material '{id}'"))
+                        })
+                    })?,
+                );
+            }
         }
         for root in &document.roots {
             scene.push_root_node(nodes[root]);
@@ -242,7 +259,9 @@ pub fn capture_scene(
     }
     reject_unsupported(scene)?;
     let mut identities = bindings.nodes.clone();
-    identities.retain(|_, handle| scene.node(*handle).is_some());
+    identities.retain(|_, handle| {
+        scene.node(*handle).is_some() && !scene.is_terrain_generated_node(*handle)
+    });
     let mut reverse: HashMap<NodeHandle, String> = HashMap::new();
     for (id, handle) in &identities {
         crate::document::validate_id(id)?;
@@ -253,6 +272,9 @@ pub fn capture_scene(
         }
     }
     for (handle, _) in scene.nodes() {
+        if scene.is_terrain_generated_node(handle) {
+            continue;
+        }
         if let std::collections::hash_map::Entry::Vacant(entry) = reverse.entry(handle) {
             let id = uuid::Uuid::new_v4().to_string();
             entry.insert(id.clone());
@@ -359,11 +381,15 @@ pub fn capture_scene(
     document.roots = scene
         .root_nodes()
         .iter()
+        .filter(|&&handle| !scene.is_terrain_generated_node(handle))
         .map(|&h| id_for(h))
         .collect::<Result<_>>()?;
     document.active_camera = scene.active_camera.map(id_for).transpose()?;
     // Slot allocation order survives loading; hierarchy order is explicit.
     for (handle, node) in scene.nodes() {
+        if scene.is_terrain_generated_node(handle) {
+            continue;
+        }
         let mut item = NodeDocument::new(id_for(handle)?);
         item.name = scene.name(handle).map(str::to_owned);
         item.transform = TransformDocument::from_runtime(&node.transform)?;
@@ -374,6 +400,7 @@ pub fn capture_scene(
         item.children = node
             .children()
             .iter()
+            .filter(|&&handle| !scene.is_terrain_generated_node(handle))
             .map(|&h| id_for(h))
             .collect::<Result<_>>()?;
         item.split_primitive = scene.split_primitive_tags.contains_key(handle);
@@ -403,6 +430,20 @@ pub fn capture_scene(
                 asset_id(bindings.assets.gaussian_id(instance.asset), "Gaussian")?,
             )?);
         }
+        #[cfg(feature = "terrain")]
+        if let Some(instance) = scene.terrain_instance(handle) {
+            let terrain = crate::TerrainDocument::from_runtime(
+                instance,
+                asset_id(bindings.assets.terrain_id(instance.asset), "terrain")?,
+                |handle| asset_id(bindings.assets.material_id(handle), "terrain material"),
+            )?;
+            let metadata = assets
+                .terrains
+                .get(instance.asset)
+                .ok_or_else(|| SceneIoError::Asset("terrain metadata is unavailable".into()))?;
+            terrain.validate_material_slots(&metadata)?;
+            item.terrain = Some(terrain);
+        }
         document.nodes.push(item);
     }
     document.validate()?;
@@ -428,6 +469,12 @@ fn asset_id(id: Option<&String>, kind: &str) -> Result<String> {
 }
 
 fn reject_unsupported(scene: &Scene) -> Result<()> {
+    #[cfg(not(feature = "terrain"))]
+    if scene.has_terrain_instances() {
+        return Err(SceneIoError::Unsupported(
+            "terrain components require the myth_scene_io 'terrain' feature".into(),
+        ));
+    }
     // Dependency feature unification may enable runtime content without its
     // corresponding document codec. Never silently omit that content.
     #[cfg(not(feature = "3dgs"))]
@@ -452,6 +499,8 @@ fn reject_unsupported(scene: &Scene) -> Result<()> {
     check_owners!(names, meshes, cameras, lights, split_primitive_tags);
     #[cfg(feature = "3dgs")]
     check_owners!(gaussian_instances);
+    #[cfg(feature = "terrain")]
+    check_owners!(terrain_instances);
     // Helper batches are documented editor overlays, intentionally not authored scene data.
     Ok(())
 }

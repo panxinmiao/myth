@@ -1,12 +1,12 @@
 # 场景保存与加载
 
-Myth 的 `myth_scene_io` 提供独立的场景文档层，供应用和未来的可视化编辑器共同使用。它只处理 CPU 侧数据，不需要窗口、渲染器或 GPU。总入口 crate 启用可选的 `scene-io` 后，通过 `myth::scene_io` 访问；现有的 `gltf`、`3dgs`、`http`、`debug_view` 会向该可选 crate 转发功能，但不会单独启用场景持久化。
+Myth 的 `myth_scene_io` 提供独立的场景文档层，供应用和未来的可视化编辑器共同使用。它只处理 CPU 侧数据，不需要窗口、渲染器或 GPU。总入口 crate 启用可选的 `scene-io` 后，通过 `myth::scene_io` 访问；现有的 `gltf`、`3dgs`、`terrain`、`http`、`debug_view` 会向该可选 crate 转发功能，但不会单独启用场景持久化。
 
 第一次使用时，先阅读[场景保存与资源管理指南](/zh/guide/scene-io)，了解源文件引用、从空场景开始、另存为和资源打包的区别。本页说明文档结构、运行时绑定、校验及扩展契约。
 
 ## 编辑文档与运行时
 
-`SceneDocument` 保存 `format: "myth-scene"`、`version: 8`、带类型的资源表、节点、有序根节点和子节点、活动相机 ID，以及场景设置、动画、行为和 world-marker。节点与资源使用文档范围内的字符串 ID；运行时句柄、组件 UUID 和派生渲染数据在加载时重新建立。受支持的读取器将第一至七版文件升级到第八版，保留原有 ID 和作者参数。第三版引入原生几何/图片，第四版新增原生动画样本，第五版新增外部 LUT，第六版新增显式行为身份和执行设置，第七版新增常驻原生 Gaussian，第八版新增引用既有动作的动画序列。
+`SceneDocument` 保存 `format: "myth-scene"`、`version: 9`、带类型的资源表、节点、有序根节点和子节点、活动相机 ID，以及场景设置、动画、行为和 world-marker。节点与资源使用文档范围内的字符串 ID；运行时句柄、临时组件 UUID 和派生渲染数据在加载时重新建立，地形实例的持久 UUID 则按作者数据保留。受支持的读取器将第一至八版文件升级到第九版，保留原有 ID 和作者参数。第三版引入原生几何/图片，第四版新增原生动画样本，第五版新增外部 LUT，第六版新增显式行为身份和执行设置，第七版新增常驻原生 Gaussian，第八版新增引用既有动作的动画序列，第九版新增地形来源引用及作者实例。
 
 ```text
 SceneDocument + 外部源资源
@@ -77,6 +77,7 @@ async fn main() -> Result<()> {
 | 几何与材质 | Box/Sphere/Plane 生成参数、glTF 几何定位信息、原生 CPU 几何文件；Unlit/Phong/Physical 参数、纹理槽、UV 变换及导入材质覆盖 |
 | 纹理 | 图片/HDR 来源、棋盘纹理、glTF 纹理子资源；原生 CPU 图片、共享 Image 身份和独立的完整纹理配置 |
 | Gaussian（`3dgs`） | PLY/MGS 来源、实例显现参数、裁剪范围、LOD 约束、原生表面/材质及投射阴影设置 |
+| 地形（`terrain`） | root URI 与预期修订、持久实例 UUID、整数 tile 锚点和 f64 米制偏移、材质槽绑定及阴影标志 |
 | 动画与变形 | 原生动画曲线、稳定节点绑定、启动设置、默认姿态、有序骨骼、逆绑定矩阵、蒙皮模式和 Morph 默认权重 |
 | 注册表与自定义材质 | 具有逻辑 ID 的 SSS profile、材质 SSS 引用和 SSR 标记；已注册自定义材质的版本、参数及着色器契约 |
 | SceneLogic | 已注册行为的类型、版本、参数、可选状态及节点/资源引用，保留执行顺序 |
@@ -87,6 +88,16 @@ async fn main() -> Result<()> {
 内置材质的参数修改可以直接捕获，包括关闭自动纹理同步时显式设置的 UV 矩阵覆盖。通过 `LoadedScene::register_geometry`、`register_texture`、`register_material` 登记新建资源；纹理入口自动包含 Image 依赖。已有来源的几何/图片/纹理发生修改时，文件保存将其转为原生资源副本，保留源文件。未登记句柄、不支持的 CPU 布局和 GPU-only 数据仍然报错。
 
 需要自行构建绑定时，可通过 `resolve_assets` 获得包含资源来源和版本记录的 `ResolvedAssets`，再配合 `SceneBindings` 使用。对应的 `SceneBindings::register_*` 方法额外接收 `&AssetServer`。`capture_scene` 保持纯文档捕获语义；原生资源落盘使用 `save_scene_to_file(scene, assets, bindings, asset_base, path)`。
+
+## 地形引用
+
+总入口 crate 同时启用 `terrain` 与 `scene-io`，或直接启用 `myth_scene_io/terrain`。`AssetDocument::Terrain(TerrainSourceDocument { uri, expected_revision })` 引用地形 root 及其不可变修订 UUID。`NodeDocument.terrain` 中的 `TerrainDocument` 保存来源资源 ID、持久 `instance_id`、`anchor_tile`、`anchor_offset_m`、材质槽绑定及阴影标志。tile 锚点序列化为规范十进制字符串，完整保留 i64；米制偏移使用 f64。这些作者锚点独立于流式管理器的运行时渲染原点。
+
+材质绑定将 root 图层声明的槽名映射到已有材质 `AssetId`，绑定键必须与 root 声明的槽集合完全一致。加载读取并校验 root 元数据、检查预期修订，再恢复组件与材质句柄；不会读取地形页容器或自动创建流式管理器。实例 UUID 在场景内必须唯一。当前地形适配器仅支持平移，文档校验会拒绝地形节点及祖先上的旋转或缩放。
+
+已经由 `AssetServer` 加载的运行时地形，可通过 `LoadedScene::register_terrain` 或 `SceneBindings::register_terrain` 登记其真实来源 URI 与修订。替换 root 资源分配后，原绑定的捕获会报错，需要显式登记新的来源引用；保存不会静默改绑到变化后的元数据。另存为调整 root URI，root 与页容器继续作为外部依赖，不复制或改写。
+
+`Scene::mark_terrain_generated_node` 将生成的子树标记为不参与捕获。其节点、后代及 Mesh 附件不会获得持久节点 ID，也不会进入保存后的层级；流式管理器不会将生成 Geometry 登记为作者资源。页 payload、驻留状态和在途请求留在运行时。未启用 `terrain` 编解码功能的构建，会明确拒绝地形文档，以及因依赖特性合并而出现的运行时地形组件。
 
 ## 原生资源与 crate 边界
 
@@ -144,7 +155,7 @@ cargo run -p myth_scene_io --example scene_roundtrip --features gltf,3dgs -- <ou
 
 ## 明确的边界与验收
 
-未知版本/字段、非法层级、丢失或类型错误的引用，以及不支持的内容都会报错。兼容入口支持第一至七版到第八版的升级，不承诺任意未来版本可读。旧文件保留内联动画语义，原生动画样本引用需要第四版。
+未知版本/字段、非法层级、丢失或类型错误的引用，以及不支持的内容都会报错。兼容入口支持第一至八版到第九版的升级，不承诺任意未来版本可读。旧文件保留内联动画语义；原生动画样本引用需要第四版，外部 LUT 需要第五版，原生 Gaussian 需要第七版，地形来源与实例需要第九版。内联和磁盘描述读取器均在升级前检查功能引入版本。
 
 自定义材质和行为的代码由应用提供，文件保存可恢复的数据。未注册的 Rust 材质类型、任意闭包及未知编解码器版本会明确报错。渲染器设备配置、GUI 布局、选择状态和撤销历史不属于本格式。
 

@@ -947,6 +947,8 @@ impl Renderer {
         // Invalidate every arena node before GPU Scene maintenance can clear
         // or shrink slices borrowed by the previous graph's pass payloads.
         state.graph_storage.clear();
+        #[cfg(feature = "terrain")]
+        state.resource_manager.retire_removed_geometries(assets);
         // Preserve per-view CPU history by moving retained caches, never
         // cloning scene tables. The common one-view path does not allocate a
         // map entry or scan objects for this switch.

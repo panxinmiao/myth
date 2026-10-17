@@ -63,7 +63,7 @@ pub(crate) fn get_asset_runtime() -> &'static Runtime {
 // ────────────────────────────────────────────────────────────────────────────
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_asset_task<F>(f: F)
+pub(crate) fn spawn_asset_task<F>(f: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
@@ -71,7 +71,7 @@ where
 }
 
 #[cfg(target_arch = "wasm32")]
-fn spawn_asset_task<F>(f: F)
+pub(crate) fn spawn_asset_task<F>(f: F)
 where
     F: std::future::Future<Output = ()> + 'static,
 {
@@ -246,6 +246,10 @@ const MYTH_ASSET_NAMESPACE: Uuid = uuid::uuid!("6ba7b810-9dad-11d1-80b4-00c04fd4
 /// spawning a redundant background task.
 #[derive(Clone)]
 pub struct AssetServer {
+    #[cfg(feature = "terrain")]
+    pub terrains: Arc<AssetStorage<myth_resources::TerrainHandle, myth_resources::TerrainAsset>>,
+    #[cfg(feature = "terrain")]
+    pub(crate) terrain_sources: Arc<RwLock<std::collections::HashMap<myth_resources::TerrainHandle, Arc<crate::terrain::TerrainSource>>>>,
     pub geometries: Arc<AssetStorage<GeometryHandle, Geometry>>,
     pub materials: Arc<AssetStorage<MaterialHandle, Material>>,
     pub images: Arc<AssetStorage<ImageHandle, Image>>,
@@ -408,6 +412,12 @@ impl AssetServer {
     /// so a dropped storage cannot be mistaken for a later allocation.
     #[must_use]
     pub fn same_namespace(&self, other: &Self) -> bool {
+        #[cfg(feature = "terrain")]
+        if !Arc::ptr_eq(&self.terrains, &other.terrains)
+            || !Arc::ptr_eq(&self.terrain_sources, &other.terrain_sources)
+        {
+            return false;
+        }
         if !Arc::ptr_eq(&self.geometries, &other.geometries)
             || !Arc::ptr_eq(&self.materials, &other.materials)
             || !Arc::ptr_eq(&self.images, &other.images)
@@ -458,6 +468,10 @@ impl AssetServer {
         let default_normal_texture = textures.add(normal_tex);
 
         Self {
+            #[cfg(feature = "terrain")]
+            terrains: Arc::new(AssetStorage::new()),
+            #[cfg(feature = "terrain")]
+            terrain_sources: Arc::new(RwLock::new(std::collections::HashMap::new())),
             geometries: Arc::new(AssetStorage::new()),
             materials: Arc::new(AssetStorage::new()),
             images,

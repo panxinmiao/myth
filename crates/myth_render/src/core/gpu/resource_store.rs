@@ -263,6 +263,14 @@ struct PhysicalImageEntry {
     members: SmallVec<[TextureHandle; 2]>,
 }
 
+#[cfg(feature = "terrain")]
+struct GeometryRetirementStamp {
+    // Retain only the allocation identity. Weak keeps its address from being
+    // reused without keeping all CPU geometry assets alive with the renderer.
+    storage: std::sync::Weak<myth_assets::AssetStorage<GeometryHandle, myth_resources::Geometry>>,
+    version: u64,
+}
+
 /// GPU-side asset arenas and reverse indices.
 ///
 /// This is the part of `ResourceManager` that mirrors CPU asset handles to
@@ -270,6 +278,8 @@ struct PhysicalImageEntry {
 /// storage independently from bind-group and environment state.
 pub(crate) struct GpuResourceStore {
     gpu_geometries: SecondaryMap<GeometryHandle, GpuGeometry>,
+    #[cfg(feature = "terrain")]
+    geometry_retirement_stamp: Option<GeometryRetirementStamp>,
     /// Slotmap-compatible generation ordering with pointer-sized sparse slots.
     /// `GpuMaterial` owners are boxed during cold candidate construction so a
     /// high Material handle never allocates an array of large owner values.
@@ -311,6 +321,8 @@ impl GpuResourceStore {
     ) -> Self {
         Self {
             gpu_geometries: SecondaryMap::new(),
+            #[cfg(feature = "terrain")]
+            geometry_retirement_stamp: None,
             gpu_materials: SparseSecondaryMap::with_hasher(FxBuildHasher),
             physical_images: slotmap::SlotMap::with_key(),
             physical_image_index: FxHashMap::default(),
@@ -403,7 +415,84 @@ impl GpuResourceStore {
 
     #[inline]
     pub(super) fn insert_geometry(&mut self, handle: GeometryHandle, geometry: GpuGeometry) {
+        // A newly materialized cache entry has not participated in the previous
+        // sweep, including when it came from an earlier retained asset snapshot.
+        #[cfg(feature = "terrain")]
+        {
+            self.geometry_retirement_stamp = None;
+        }
         self.gpu_geometries.insert(handle, geometry);
+    }
+
+    /// Streaming deletion must not retain geometry for the generic 6000-frame
+    /// idle-cache TTL. Drop cache owners, never destroy buffers still referenced
+    /// by an already submitted frame or another geometry.
+    #[cfg(feature = "terrain")]
+    pub(super) fn retire_removed_geometries(&mut self, assets: &myth_assets::AssetServer) {
+        let version = assets.geometries.global_version();
+        if self
+            .geometry_retirement_stamp
+            .as_ref()
+            .is_some_and(|stamp| {
+                stamp.version == version
+                    && std::ptr::eq(
+                        stamp.storage.as_ptr(),
+                        std::sync::Arc::as_ptr(&assets.geometries),
+                    )
+            })
+        {
+            return;
+        }
+        let mut retired = FxHashSet::default();
+        self.gpu_geometries.retain(|handle, geometry| {
+            if assets.geometries.get_version_and_identity(handle).is_some() {
+                return true;
+            }
+            retired.extend(geometry.vertex_buffer_ids.iter().copied());
+            if let Some((_, _, _, id)) = &geometry.index_buffer {
+                retired.insert(*id);
+            }
+            false
+        });
+        if !retired.is_empty() {
+            for (_, geometry) in &self.gpu_geometries {
+                for id in &geometry.vertex_buffer_ids {
+                    retired.remove(id);
+                }
+                if let Some((_, _, _, id)) = &geometry.index_buffer {
+                    retired.remove(id);
+                }
+            }
+            self.gpu_buffers
+                .retain(|_, buffer| !retired.contains(&buffer.id));
+            self.buffer_index
+                .retain(|_, handle| self.gpu_buffers.contains_key(*handle));
+        }
+        // AssetStorage advances its epoch before every protected mutation. A
+        // concurrent edit may fall behind the sweep; never acknowledge its new
+        // epoch here. The next frame must scan again in that case.
+        self.geometry_retirement_stamp =
+            (assets.geometries.global_version() == version).then(|| GeometryRetirementStamp {
+                storage: std::sync::Arc::downgrade(&assets.geometries),
+                version,
+            });
+    }
+
+    pub(super) fn geometry_cache_stats(&self) -> (usize, u64) {
+        let mut buffers = FxHashMap::default();
+        for (_, geometry) in &self.gpu_geometries {
+            for (buffer, id) in geometry
+                .vertex_buffers
+                .iter()
+                .zip(&geometry.vertex_buffer_ids)
+            {
+                buffers.insert(*id, buffer.size());
+            }
+            if let Some((buffer, _, _, id)) = &geometry.index_buffer {
+                buffers.insert(*id, buffer.size());
+            }
+        }
+        (self.gpu_geometries.len(), buffers.values().sum())
     }
 
     #[inline]
