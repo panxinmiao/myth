@@ -166,6 +166,8 @@ impl TerrainContentStreamer {
     pub fn source(&self) -> &Arc<TerrainContentSource> {
         &self.source
     }
+    /// Current verified resident pages, including while other desired cells
+    /// are pending. `Ready` / `stats().is_settled` indicates full residency.
     pub fn snapshot(&self) -> Option<Arc<TerrainContentSnapshot>> {
         self.published.clone()
     }
@@ -313,6 +315,11 @@ impl TerrainContentStreamer {
             self.desired = desired;
             self.stats.last_error = None;
         }
+        // A changed demand revokes stale interactions, but retained verified
+        // pages remain drawable while neighboring cells are being loaded.
+        if !self.resident.is_empty() {
+            self.publish()?;
+        }
         if self
             .desired
             .iter()
@@ -402,6 +409,9 @@ impl TerrainContentStreamer {
             } else {
                 match result {
                     Ok(page) => {
+                        // Publish the expanded resident set on the next update;
+                        // immutable snapshots cannot acquire the arriving page.
+                        self.invalidate();
                         self.resident.insert(pending.key, page);
                         self.stats.loaded_pages += 1;
                         self.stats.last_error = None;

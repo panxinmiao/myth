@@ -36,6 +36,18 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 
 独立编辑副本验证了 52° 视场、0.35 米近裁面、相机 roll、平移父节点后的世界位置及活动相机顺序，并完成恢复 0.1 米近裁面的透视相机与文件内关闭 SSAO 的加载检查。正交机位能够加载和捕获，实图中的 HDR 天空投影仍有拉伸，未通过视觉验收；本次交付地图的三个机位均为透视相机。原有程序生成路径也完成了三机位捕获，其活动地形页和植被提交数量与直接加载地图一致。证据位于 `E:/3dgs/output/myth-terrain-showcase-map-load-20261018` 的 `validation-summary.json`、`edited-map-validation.json` 和 `generated-compatibility-validation.json`。这些结果覆盖实际加载与自动捕获，不代表手工飞行、新的 P9 规模验证或美术质量验收。
 
+### 移动时内容连续性验证
+
+此前相机移动改变加载范围时，对应的草、岩石等内容流会先撤销整批可绘制内容，再等待范围内所有新页完成加载。已有数据仍在内存中，画面却暂时不画它们，因而出现移动时成片消失、重新出现的闪烁。修复后继续绘制已驻留且仍在范围内的数据，新页验证就绪后逐页加入；旧交互快照仍会失效，超出范围的内容仍会卸载，驻留和内存预算继续生效。
+
+```powershell
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --motion-capture --headless --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --output .local-showcase/map-motion
+```
+
+该模式等待初始流送稳定后，通过引擎的 Input 接口依次按住 `W/D/S/A` 各 90 帧，复用交互示例的同一套相机更新和渲染流程。它不操作系统键鼠，也不等同于手工漫游。输出的 `showcase-motion.json` 逐帧记录高度场、植被和线性内容三条流送路径的状态、相邻帧可见对象 ID 的交集及异常；定期与异常帧保留为 `motion-*.png`，便于核对草石是否整批消失。回读过程会等待 GPU，结果用于验证移动时内容连续性，不作为帧率基准；静态三机位记录不能替代这一检查。
+
+2026-10-18 的同地图、同机位、同输入 Release 对照运行均完成 360 帧。旧实现有 97 帧出现整组内容消失；修复后为 0 帧，对象位置未漂移。同一输入帧的原始截图 `baseline/motion-00015.png` 与 `candidate/motion-00015.png` 显示草丛由整片缺失恢复为持续绘制。此前在旧代码上失败的驻留连续性回归用例修复后通过，完整内容流送测试共 6 项通过；修复版原生窗口的三个透视机位也均达到 HF/P6/P8 settled 且无错误。证据位于 `E:/3dgs/output/myth-terrain-content-motion-20261018`；本轮没有调整素材、地图、抗锯齿参数或绘制距离来掩盖闪烁，也不作为大世界性能或远处物体淡入淡出的验收。
+
 ## 准备素材
 
 下列素材准备和程序生成流程适用于从头构建示例或导出新地图；直接打开已有完整地图包时可跳过。

@@ -11,6 +11,8 @@ mod haze;
 #[cfg(feature = "scene-io")]
 #[path = "terrain_showcase_support/map.rs"]
 mod map;
+#[path = "terrain_showcase_support/motion.rs"]
+mod motion;
 #[path = "terrain_showcase_support/river.rs"]
 mod river;
 #[path = "terrain_showcase_support/mod.rs"]
@@ -812,7 +814,9 @@ fn main() -> myth::Result<()> {
         .enable_all()
         .build()?;
     let _runtime_guard = runtime.enter();
-    if options().headless {
+    if std::env::args().any(|arg| arg == "--motion-capture") {
+        motion::run()
+    } else if options().headless {
         let mut engine = Engine::default();
         pollster::block_on(engine.init_headless(1600, 900, None))?;
         let mut demo = Showcase::create(&mut engine);

@@ -188,6 +188,71 @@ fn independent_kind_distance_high_addresses_and_reload_preserve_baked_identity()
 }
 
 #[test]
+fn resident_content_stays_visible_while_crossing_into_a_new_cell() {
+    let fixture = Fixture::new(ContentKind::Grass, 8, false);
+    let mut runtime =
+        TerrainContentStreamer::new(fixture.open(), "moving-camera".into(), config(1.0)).unwrap();
+    let cell0 = fixture.manifest.pages[0].cell;
+    let cell1 = fixture.manifest.pages[1].cell;
+    let first = settle(&mut runtime, fixture.focus(4));
+    assert_eq!(first.pages.len(), 1);
+    let retained_id = first.pages[&cell0].instances[0].object_id.clone();
+
+    // Crossing the boundary admits cell1 while the already-visible cell0
+    // remains in range. Its objects must survive the asynchronous load gap.
+    assert_eq!(
+        runtime.update(&[fixture.focus(8)]).unwrap(),
+        TerrainContentState::Pending
+    );
+    assert!(
+        !first.is_current(),
+        "old interaction snapshot must be revoked"
+    );
+    assert_eq!(runtime.stats().resident_pages, 1);
+    assert_eq!(runtime.stats().pending_pages, 1);
+    let loading = runtime
+        .snapshot()
+        .expect("resident content disappeared while a neighboring cell loads");
+    assert!(loading.is_current());
+    assert_eq!(loading.pages.len(), 1);
+    assert_eq!(loading.pages[&cell0].instances[0].object_id, retained_id);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let expanded = loop {
+        let state = runtime.update(&[fixture.focus(8)]).unwrap();
+        assert_ne!(state, TerrainContentState::Failed, "{:?}", runtime.stats());
+        let visible = runtime
+            .snapshot()
+            .expect("resident content lost during load");
+        assert!(visible.is_current());
+        assert_eq!(visible.pages[&cell0].instances[0].object_id, retained_id);
+        if state == TerrainContentState::Ready {
+            break visible;
+        }
+        assert!(Instant::now() < deadline, "{:?}", runtime.stats());
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(expanded.pages.len(), 2);
+    assert!(expanded.pages.contains_key(&cell1));
+    assert!(
+        !loading.is_current(),
+        "page arrival must refresh the snapshot"
+    );
+
+    // Moving farther keeps cell1 and removes cell0 without retaining stale
+    // interactions or restoring objects that have left the residency radius.
+    let advanced = settle(&mut runtime, fixture.focus(12));
+    assert!(!expanded.is_current());
+    assert_eq!(advanced.pages.len(), 1);
+    assert!(advanced.pages.contains_key(&cell1));
+    assert_eq!(runtime.stats().unloaded_pages, 1);
+    runtime.remove();
+    assert!(!advanced.is_current());
+    assert!(runtime.snapshot().is_none());
+    assert_eq!(runtime.stats().resident_pages, 0);
+}
+
+#[test]
 fn admission_rejects_overbudget_demand_before_reading_any_cell() {
     let fixture = Fixture::new(ContentKind::Rock, 8, false);
     let source = fixture.open();
