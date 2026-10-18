@@ -1190,6 +1190,7 @@ impl WalkControls {
         project_horizontal_velocity(
             &mut velocity,
             &horizontal_result.normals[..horizontal_result.normal_count],
+            self.config,
         );
         if horizontal_result.blocked && horizontal_result.normal_count == 0 {
             velocity.x = 0.0;
@@ -2249,12 +2250,17 @@ fn add_contact_normal<const N: usize>(normals: &mut [Vec3; N], count: &mut usize
     }
 }
 
-fn project_horizontal_velocity(velocity: &mut Vec3, normals: &[Vec3]) {
+fn project_horizontal_velocity(velocity: &mut Vec3, normals: &[Vec3], config: WalkControlsConfig) {
     let vertical = velocity.y;
     let mut horizontal = Vec3::new(velocity.x, 0.0, velocity.z);
     for _ in 0..normals.len() {
         let mut changed = false;
         for &normal in normals {
+            // A walkable support plane is not a wall. Flattening even a
+            // gentle floor normal into XZ removes all uphill momentum.
+            if is_walkable(normal, config) {
+                continue;
+            }
             let Some(planar_normal) = Vec3::new(normal.x, 0.0, normal.z).try_normalize() else {
                 continue;
             };
@@ -2295,6 +2301,147 @@ fn recovery_slop(capsule: VerticalCapsule) -> f32 {
 
 fn wrap_angle(angle: f32) -> f32 {
     (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+#[cfg(test)]
+mod triangle_walk_tests {
+    use super::*;
+    use myth_resources::TriangleMeshCollider;
+
+    #[test]
+    fn walking_up_a_gentle_triangle_slope_preserves_grounded_forward_progress() {
+        // A continuous 5.4-degree floor at scene-scale coordinates. This is
+        // ordinary walkable ground, not a sequence of discrete step obstacles.
+        let slope = 5.4_f32.to_radians().tan();
+        let point = |x, z| Vec3::new(x, 10.0 + (x - 240.0) * slope, z);
+        let a = point(220.0, 200.0);
+        let b = point(290.0, 200.0);
+        let c = point(290.0, 232.0);
+        let d = point(220.0, 232.0);
+        let collision = TriangleMeshCollider::new(vec![[a, c, b], [a, d, c]]).unwrap();
+        let config = WalkControlsConfig {
+            capsule: VerticalCapsule {
+                radius: 0.25,
+                half_height: 0.65,
+            },
+            skin: 0.015,
+            eye_height: 1.6,
+            walk_speed: 3.0,
+            ..WalkControlsConfig::default()
+        };
+        let eye = Vec3::new(240.0, 22.0, 216.0);
+        let mut controls = WalkControls::try_with_config(eye, eye + Vec3::X, config).unwrap();
+        controls
+            .spawn_from_clean_eye_candidates(&collision, &[eye], 25.0, 1)
+            .unwrap();
+        let start = controls.capsule_center();
+        let mut minimum_clearance = f32::INFINITY;
+        let normal = Vec3::new(-slope, 1.0, 0.0).normalize();
+        for _ in 0..360 {
+            assert!(matches!(
+                controls
+                    .advance_streamed(
+                        &collision,
+                        WalkCommand {
+                            movement: Vec2::Y,
+                            ..Default::default()
+                        },
+                        config.fixed_dt
+                    )
+                    .unwrap(),
+                StreamedWalkAdvance::Ready(_)
+            ));
+            assert_eq!(controls.mode(), WalkMode::Grounded);
+            let center = controls.capsule_center();
+            assert!(
+                collision
+                    .vertical_capsule_overlap(center, inflated_capsule(config))
+                    .unwrap()
+                    .is_none()
+            );
+            // The lower capsule segment endpoint must remain at least one
+            // inflated radius above the analytically known support plane.
+            let endpoint = center - Vec3::Y * config.capsule.half_height;
+            let clearance = (endpoint - point(center.x, center.z)).dot(normal)
+                - (config.capsule.radius + config.skin);
+            minimum_clearance = minimum_clearance.min(clearance);
+        }
+        let progress = controls.capsule_center().x - start.x;
+        println!(
+            "gentle slope: progress={progress:.6}m, final_velocity={:?}, min_clearance={minimum_clearance:.6}m",
+            controls.velocity()
+        );
+        assert!(minimum_clearance >= -0.0001);
+        assert!(
+            progress > 16.0 && progress < 18.1,
+            "six seconds at 3m/s should retain normal forward progress: {progress}m"
+        );
+    }
+
+    #[test]
+    fn a_triangle_ramp_above_the_ground_angle_limit_still_blocks_uphill_walking() {
+        let mut triangles = vec![];
+        for (x0, x1, slope) in [
+            (220.0, 245.0, 0.0),
+            (245.0, 260.0, 55.0_f32.to_radians().tan()),
+        ] {
+            let point = |x, z| Vec3::new(x, 10.0 + (x - 245.0) * slope, z);
+            let (a, b, c, d) = (
+                point(x0, 200.0),
+                point(x1, 200.0),
+                point(x1, 232.0),
+                point(x0, 232.0),
+            );
+            triangles.extend([[a, c, b], [a, d, c]]);
+        }
+        let collision = TriangleMeshCollider::new(triangles).unwrap();
+        let config = WalkControlsConfig {
+            capsule: VerticalCapsule {
+                radius: 0.25,
+                half_height: 0.65,
+            },
+            skin: 0.015,
+            eye_height: 1.6,
+            walk_speed: 3.0,
+            min_ground_normal_y: 45_f32.to_radians().cos(),
+            ..Default::default()
+        };
+        let eye = Vec3::new(240.0, 22.0, 216.0);
+        let mut controls = WalkControls::try_with_config(eye, eye + Vec3::X, config).unwrap();
+        controls
+            .spawn_from_clean_eye_candidates(&collision, &[eye], 25.0, 1)
+            .unwrap();
+        for _ in 0..360 {
+            controls
+                .advance_streamed(
+                    &collision,
+                    WalkCommand {
+                        movement: Vec2::Y,
+                        ..Default::default()
+                    },
+                    config.fixed_dt,
+                )
+                .unwrap();
+            assert_ne!(controls.mode(), WalkMode::Stuck);
+            assert!(
+                collision
+                    .vertical_capsule_overlap(controls.capsule_center(), inflated_capsule(config))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let end = controls.capsule_center();
+        println!(
+            "steep ramp: end={end:?}, velocity={:?}, mode={:?}",
+            controls.velocity(),
+            controls.mode()
+        );
+        assert!(
+            end.x > 244.0 && end.x < 245.5,
+            "the capsule must reach the ramp without climbing its unwalkable slope: {end:?}"
+        );
+        assert_eq!(controls.mode(), WalkMode::Grounded);
+    }
 }
 
 #[cfg(all(test, feature = "3dgs-voxel"))]
