@@ -3,6 +3,7 @@
 //! --assets CACHE --output FOLDER [--headless|--capture] [--camera 0|1|2] [--no-ssao]
 //! Native map: --features terrain,scene-io -- --headless --export-map FOLDER --assets CACHE
 //! Open map: --features terrain,scene-io -- --map FOLDER/CedarCrossing.mythscene
+//! Play: add --play (WASD, Shift, Space, right mouse, R reset, Tab fly).
 //! Interactive: right mouse look, WASD fly, Q/E down/up, Shift sprint, 1/2/3 views.
 #[path = "terrain_showcase_support/bridge.rs"]
 mod bridge;
@@ -13,6 +14,14 @@ mod haze;
 mod map;
 #[path = "terrain_showcase_support/motion.rs"]
 mod motion;
+#[path = "terrain_showcase_support/native_play.rs"]
+mod native_play;
+#[path = "terrain_showcase_support/player.rs"]
+mod player;
+#[path = "terrain_showcase_support/player_collision.rs"]
+mod player_collision;
+#[path = "terrain_showcase_support/playtest.rs"]
+mod playtest;
 #[path = "terrain_showcase_support/river.rs"]
 mod river;
 #[path = "terrain_showcase_support/mod.rs"]
@@ -38,6 +47,8 @@ struct Options {
     ssao: bool,
     map: Option<PathBuf>,
     export_map: Option<PathBuf>,
+    play: bool,
+    character: PathBuf,
 }
 fn options() -> Options {
     let args: Vec<_> = std::env::args().collect();
@@ -48,8 +59,34 @@ fn options() -> Options {
             .cloned()
     };
     let headless = args.iter().any(|s| s == "--headless");
+    let capture_modes = [
+        "--motion-capture",
+        "--play-capture",
+        "--play-native-capture",
+    ];
+    assert!(
+        capture_modes
+            .iter()
+            .filter(|mode| args.iter().any(|arg| arg == **mode))
+            .count()
+            <= 1,
+        "Choose one motion or character capture mode"
+    );
     let map = value("--map").map(PathBuf::from);
     let export_map = value("--export-map").map(PathBuf::from);
+    let play_capture = args
+        .iter()
+        .any(|arg| arg == "--play-capture" || arg == "--play-native-capture");
+    let play = play_capture || args.iter().any(|arg| arg == "--play");
+    assert!(
+        !play || !args.iter().any(|arg| arg == "--motion-capture"),
+        "--motion-capture is the free-flight check; use --play-capture for the character"
+    );
+    assert!(!play || map.is_some(), "--play requires a native --map");
+    assert!(
+        !play || play_capture || (!headless && !args.iter().any(|arg| arg == "--capture")),
+        "Use --play-capture for character validation; --capture is for the authored map cameras"
+    );
     assert!(
         map.is_none() || export_map.is_none(),
         "--map and --export-map are mutually exclusive"
@@ -91,6 +128,11 @@ fn options() -> Options {
         ssao: !args.iter().any(|s| s == "--no-ssao"),
         map,
         export_map,
+        play,
+        character: value("--character").map(PathBuf::from).unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("examples/assets/characters/kaykit-knight/Knight-locomotion.glb")
+        }),
     }
 }
 const VIEWS: [(&str, [f32; 3], [f32; 3]); 3] = [
@@ -259,6 +301,8 @@ struct Showcase {
     submitted_frames: u64,
     haze: Option<myth::renderer::graph::core::TemplateFullscreenPass>,
     haze_near: Option<f32>,
+    player: Option<player::Player>,
+    player_active: bool,
 }
 impl Showcase {
     fn create(engine: &mut Engine) -> Self {
@@ -491,10 +535,41 @@ impl Showcase {
             submitted_frames: 0,
             haze: None,
             haze_near: None,
+            player: None,
+            player_active: false,
         };
         demo.view(engine, demo.phase);
+        if demo.options.play {
+            demo.set_player_active(engine, true);
+        }
         println!("Right mouse: look | WASD: move | Q/E: down/up | Shift: sprint | 1/2/3: views");
         demo
+    }
+    fn set_player_active(&mut self, engine: &mut Engine, active: bool) {
+        if active {
+            if self.player.is_none() {
+                self.player = Some(
+                    player::Player::new(engine, &self.options.character)
+                        .expect("Character initialization failed"),
+                );
+            }
+            self.camera = self.player.as_ref().unwrap().camera();
+            engine
+                .scene_manager
+                .active_scene_mut()
+                .unwrap()
+                .active_camera = Some(self.camera);
+            if self.haze_near != Some(0.1) {
+                self.haze = Some(haze::create(engine, 0.1));
+                self.haze_near = Some(0.1);
+            }
+            println!(
+                "Character: WASD walk | Shift run | Space jump | right mouse look | R reset | Tab fly"
+            );
+        } else {
+            self.view(engine, self.phase);
+        }
+        self.player_active = active;
     }
     fn view(&mut self, engine: &mut Engine, index: usize) {
         let view = &self.views[index];
@@ -583,7 +658,21 @@ impl Showcase {
                 self.started = Instant::now();
             }
         }
-        if !self.options.capture {
+        if !self.options.capture
+            && self.options.map.is_some()
+            && engine.input.get_key_down(Key::Tab)
+        {
+            self.set_player_active(engine, !self.player_active);
+        }
+        if let Some(player) = &mut self.player {
+            player
+                .update(engine, dt, self.player_active)
+                .expect("Character update failed");
+            if self.player_active {
+                self.camera = player.camera();
+            }
+        }
+        if !self.options.capture && !self.player_active {
             let mut selected = None;
             for (i, key) in [Key::Key1, Key::Key2, Key::Key3].into_iter().enumerate() {
                 if i < self.views.len() && engine.input.get_key_down(key) {
@@ -794,10 +883,25 @@ impl AppHandler for Showcase {
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         self.update(engine, frame.dt);
         let stats = engine.renderer.terrain_content_stats();
-        window.set_title(&format!(
-            "Cedar Crossing | Myth Terrain | {} vegetation draws | WASD + right mouse",
-            stats.draw_instances
-        ));
+        if self.player_active {
+            let state = self.player.as_ref().unwrap().state(engine);
+            window.set_title(&format!(
+                "Cedar Crossing | Character {}{} | WASD Shift Space | RMB look | R reset | Tab fly",
+                state["mode"].as_str().unwrap_or("loading"),
+                if state["last_error"].is_string() {
+                    " (collision unavailable; R reset)"
+                } else if state["pending"].as_bool().unwrap_or(true) {
+                    " (collision loading)"
+                } else {
+                    ""
+                }
+            ));
+        } else {
+            window.set_title(&format!(
+                "Cedar Crossing | Myth Terrain | {} vegetation draws | WASD + right mouse | Tab character",
+                stats.draw_instances
+            ));
+        }
     }
     fn render(&mut self, engine: &mut Engine, _: &dyn Window) {
         self.render_frame(engine);
@@ -814,7 +918,11 @@ fn main() -> myth::Result<()> {
         .enable_all()
         .build()?;
     let _runtime_guard = runtime.enter();
-    if std::env::args().any(|arg| arg == "--motion-capture") {
+    if std::env::args().any(|arg| arg == "--play-native-capture") {
+        native_play::run()
+    } else if std::env::args().any(|arg| arg == "--play-capture") {
+        playtest::run()
+    } else if std::env::args().any(|arg| arg == "--motion-capture") {
         motion::run()
     } else if options().headless {
         let mut engine = Engine::default();

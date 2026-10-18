@@ -12,6 +12,9 @@ tests/fixtures/sog-v2/** -text
 crates/myth_assets/tests/fixtures/sog_v2/** -text
 crates/myth_assets/tests/fixtures/spz_v4_producer_pair/** -text
 
+# Character provenance and prepared payloads are verified byte for byte.
+examples/assets/characters/kaykit-knight/** -text
+
 # === 3D Models ===
 *.gltf binary linguist-vendored=true
 *.glb binary linguist-vendored=true
