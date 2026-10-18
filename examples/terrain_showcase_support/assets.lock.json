@@ -96,6 +96,17 @@
         "Rob Tuytel": "All"
       },
       "name": "Castle Wall Variation"
+    },
+    {
+      "id": "fern_02",
+      "page": "https://polyhaven.com/a/fern_02",
+      "license": "CC0-1.0",
+      "license_url": "https://polyhaven.com/license",
+      "authors": {
+        "Rob Tuytel": "scanning",
+        "Rico Cilliers": "modeling"
+      },
+      "name": "Fern 02"
     }
   ],
   "files": [
@@ -254,10 +265,10 @@
     {
       "asset": "kloofendal_48d_partly_cloudy_puresky",
       "file": "environment.hdr",
-      "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/kloofendal_48d_partly_cloudy_puresky_1k.hdr",
-      "bytes": 1435119,
-      "sha256": "fd94c84997b8a3c353b62c2125a9b44e19509956986a126e472684432a02d798",
-      "upstream_md5": "c69498687e876bf68d2a8b8a62234eb9"
+      "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/4k/kloofendal_48d_partly_cloudy_puresky_4k.hdr",
+      "bytes": 20674857,
+      "sha256": "3061c00a16ecae748e84fd6c44c04804f539c118bb66325db858bad87b11bf88",
+      "upstream_md5": "816340c969d2e60d659051d13ac3c4dc"
     },
     {
       "asset": "fir_sapling_medium",
@@ -386,6 +397,62 @@
       "bytes": 922380,
       "sha256": "0f7ab5a92a3b48058ff2a85d40986b4e2ded1694eaecceae86048408061e6a04",
       "upstream_md5": "f9a02f854276847889fbcc0517371d26"
+    },
+    {
+      "asset": "fern_02",
+      "file": "source/fern_02/fern_02.gltf",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/gltf/1k/fern_02/fern_02_1k.gltf",
+      "bytes": 6899,
+      "sha256": "33974295ee19670af4877705fc7d91f33f42d6302f0d44a625e072271223031f",
+      "upstream_md5": "cf276874d37bfb73c299504a6b355b77"
+    },
+    {
+      "asset": "fern_02",
+      "file": "source/fern_02/textures/fern_02_arm_1k.jpg",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/fern_02/fern_02_arm_1k.jpg",
+      "bytes": 280359,
+      "sha256": "ebfb5d76ce9cbdaec20bcd22dce9b755f0b1b8650ef29ca13555e3e6961025d7",
+      "upstream_md5": "1bbb2b22951f450720d28e17d93a2987"
+    },
+    {
+      "asset": "fern_02",
+      "file": "source/fern_02/textures/fern_02_diff_1k.jpg",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/fern_02/fern_02_diff_1k.jpg",
+      "bytes": 315705,
+      "sha256": "a828a6e7b4c01c826911e2eac4b3afc7457dab7b3b392a31c681ed88b7d50029",
+      "upstream_md5": "82c18a6cfd5ae91c37c0e078f591181c"
+    },
+    {
+      "asset": "fern_02",
+      "file": "source/fern_02/textures/fern_02_nor_gl_1k.jpg",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/fern_02/fern_02_nor_gl_1k.jpg",
+      "bytes": 367222,
+      "sha256": "45bce132c6e96a0864bc89ab5da51361ab3f4afa83a6669ae499ab5ca811f621",
+      "upstream_md5": "43aed63dff79554f6064627515afd9d7"
+    },
+    {
+      "asset": "fern_02",
+      "file": "source/fern_02/fern_02.bin",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/gltf/8k/fern_02/fern_02.bin",
+      "bytes": 176176,
+      "sha256": "fe1abb762bcbbc7ad9e86925c8080437a62add257d9280e9142fdc85c226e64c",
+      "upstream_md5": "c061e9255f7d36ae9ce0e92ef3e100b2"
+    },
+    {
+      "asset": "grass_medium_01",
+      "file": "source/grass_medium_01/textures/grass_medium_01_alpha_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/grass_medium_01/grass_medium_01_alpha_1k.png",
+      "bytes": 648718,
+      "sha256": "711a8e49af758d6a6ce1f610db858899a27be19da6d1866bd35c13bc7b8ffeff",
+      "upstream_md5": "6b5b251ef1ca9a69ab9f49def66d758a"
+    },
+    {
+      "asset": "fern_02",
+      "file": "source/fern_02/textures/fern_02_alpha_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fern_02/fern_02_alpha_1k.png",
+      "bytes": 114589,
+      "sha256": "ea3c64284c7ebdeedf484d2d816eae92825ec526140c3bb83859ddc7a64001f9",
+      "upstream_md5": "1421e5e36946c23a7ddcc907de89025c"
     }
   ]
 }

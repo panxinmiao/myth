@@ -2,14 +2,18 @@
 //! heightfield, vegetation and river/bridge streams. See docs/zh/guide/terrain-showcase.md.
 //! --assets CACHE --output FOLDER [--headless|--capture] [--camera 0|1|2]
 //! Interactive: right mouse look, WASD fly, Q/E down/up, Shift sprint, 1/2/3 views.
+#[path = "terrain_showcase_support/bridge.rs"]
+mod bridge;
 #[path = "terrain_showcase_support/haze.rs"]
 mod haze;
+#[path = "terrain_showcase_support/river.rs"]
+mod river;
 #[path = "terrain_showcase_support/mod.rs"]
 mod world;
 use myth::prelude::*;
 use myth::render::core::{FrameReadbackPixelFormat, FrameReadbackRequestId};
 use myth::render::{RenderPath, TerrainRenderConfig};
-use myth::resources::{Attribute, ImageDimension, Key, MouseButton, PixelFormat, VertexFormat};
+use myth::resources::{ImageDimension, Key, MouseButton, PixelFormat};
 use myth::scene::{TerrainContentPrototypeBinding, TerrainInstance, WorldOrigin};
 use serde_json::{Value, json};
 use std::{
@@ -79,114 +83,36 @@ fn physical(assets: &myth::assets::AssetServer, path: &Path, id: &str) -> Materi
     let normal = texture("nor_gl", ColorSpace::Linear);
     let arm = texture("arm", ColorSpace::Linear);
     let tint = match id {
-        "leafy_grass" => Vec4::new(0.45, 0.73, 0.48, 1.),
-        "aerial_rocks_02" => Vec4::new(0.38, 0.43, 0.46, 1.),
-        "castle_wall_varriation" => Vec4::new(0.85, 0.86, 0.85, 1.),
-        "rocky_gravel" => Vec4::new(0.45, 0.48, 0.44, 1.),
-        _ => Vec4::new(0.40, 0.45, 0.38, 1.),
+        "leafy_grass" => Vec4::new(0.38, 0.60, 0.42, 1.),
+        "aerial_rocks_02" => Vec4::new(0.52, 0.56, 0.55, 1.),
+        "castle_wall_varriation" => Vec4::new(0.62, 0.65, 0.60, 1.),
+        "rocky_gravel" => Vec4::new(0.27, 0.52, 0.80, 1.),
+        _ => Vec4::new(0.38, 0.40, 0.31, 1.),
     };
-    assets.materials.add(
-        PhysicalMaterial::new(tint)
-            .with_map(map)
-            .with_normal_map(normal)
-            .with_roughness_map(arm)
-            .with_roughness(0.96),
-    )
-}
-fn bridge_detail(scene: &mut Scene, assets: &myth::assets::AssetServer, stone: MaterialHandle) {
-    // Ornament and silhouette surround the P8 streamed, collidable bridge deck.
-    // Kept in the author scene deliberately: this example also demonstrates
-    // terrain content composition with conventional reusable scene geometry.
-    let center = world::river_x(world::BRIDGE_Z) as f32;
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut uvs = Vec::new();
-    let mut indices = Vec::new();
-    let mut quad = |points: [[f32; 3]; 4], axes: [usize; 2]| {
-        let base = positions.len() as u32;
-        let normal = (Vec3::from_array(points[1]) - Vec3::from_array(points[0]))
-            .cross(Vec3::from_array(points[2]) - Vec3::from_array(points[0]))
-            .normalize()
-            .to_array();
-        for point in points {
-            positions.push(point);
-            normals.push(normal);
-            uvs.push([point[axes[0]] / 2., point[axes[1]] / 2.]);
-        }
-        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    let material = PhysicalMaterial::new(tint)
+        .with_map(map)
+        .with_normal_map(normal)
+        .with_roughness_map(arm)
+        .with_metalness(0.)
+        .with_normal_scale(Vec2::splat(if id == "aerial_rocks_02" {
+            0.85
+        } else {
+            1.1
+        }))
+        .with_roughness(if id == "brown_mud_leaves_01" {
+            0.72
+        } else {
+            0.94
+        });
+    // Terrain's base-PBR profile deliberately excludes AO. Conventional bridge
+    // geometry supports the source ARM's red occlusion channel directly.
+    let material = if id == "castle_wall_varriation" {
+        material.with_ao_map(arm)
+    } else {
+        material
     };
-    for side in [-1., 1.] {
-        let z0 = world::BRIDGE_Z as f32 + side * 2.75 - 0.425;
-        let z1 = z0 + 0.85;
-        for segment in 0..80 {
-            let x0 = -19. + segment as f32 * 38. / 80.;
-            let x1 = -19. + (segment + 1) as f32 * 38. / 80.;
-            let arch = |x: f32| 5.7 + 6.4 * (1. - (x / 19.).powi(2)).max(0.).sqrt();
-            let (y0, y1) = (arch(x0), arch(x1));
-            let (x0, x1) = (center + x0, center + x1);
-            quad(
-                [[x0, y0, z1], [x1, y1, z1], [x1, 13.35, z1], [x0, 13.35, z1]],
-                [0, 1],
-            );
-            quad(
-                [[x0, y0, z0], [x0, 13.35, z0], [x1, 13.35, z0], [x1, y1, z0]],
-                [0, 1],
-            );
-            quad(
-                [[x0, y0, z0], [x1, y1, z0], [x1, y1, z1], [x0, y0, z1]],
-                [0, 2],
-            );
-            quad(
-                [
-                    [x0, 13.35, z0],
-                    [x0, 13.35, z1],
-                    [x1, 13.35, z1],
-                    [x1, 13.35, z0],
-                ],
-                [0, 2],
-            );
-        }
-    }
-    let mut arch = Geometry::new();
-    arch.set_attribute(
-        "position",
-        Attribute::new_planar(&positions, VertexFormat::Float32x3),
-    );
-    arch.set_attribute(
-        "normal",
-        Attribute::new_planar(&normals, VertexFormat::Float32x3),
-    );
-    arch.set_attribute("uv", Attribute::new_planar(&uvs, VertexFormat::Float32x2));
-    arch.set_indices_u32(&indices);
-    let arch = scene.add_mesh(Mesh::new(assets.geometries.add(arch), stone));
-    scene.edit_node(arch).set_shadows(true, true);
-    for side in [-1., 1.] {
-        for segment in 0..24 {
-            let x = -19. + (segment as f32 + 0.5) * (38. / 24.);
-            let cap = assets
-                .geometries
-                .add(Geometry::new_box(38. / 24. - 0.035, 0.8, 0.7));
-            let node = scene.add_mesh(Mesh::new(cap, stone));
-            scene.edit_node(node).set_shadows(true, true);
-            scene.edit_node(node).set_position(
-                center + x,
-                13.8,
-                world::BRIDGE_Z as f32 + side * 2.75,
-            );
-        }
-    }
-    for x in [-18.5, 18.5] {
-        for z in [-2.75, 2.75] {
-            let geometry = assets.geometries.add(Geometry::new_box(1.35, 1.35, 1.35));
-            let node = scene.add_mesh(Mesh::new(geometry, stone));
-            scene.edit_node(node).set_shadows(true, true);
-            scene
-                .edit_node(node)
-                .set_position(center + x, 14.05, world::BRIDGE_Z as f32 + z);
-        }
-    }
+    assets.materials.add(material)
 }
-
 fn water_normal(assets: &myth::assets::AssetServer) -> TextureHandle {
     // A periodic normal field for small river ripples, independent of the
     // photographed stone normals used by the terrain and bridge.
@@ -198,21 +124,25 @@ fn water_normal(assets: &myth::assets::AssetServer) -> TextureHandle {
             let mut dx = 0.;
             let mut dy = 0.;
             for (i, [kx, ky]) in [
-                [1., 3.],
-                [3., -2.],
-                [-2., 5.],
-                [6., 1.],
-                [-4., -7.],
-                [9., -5.],
-                [11., 3.],
-                [-3., 13.],
+                [1., 5.],
+                [-1., 9.],
+                [2., 13.],
+                [-2., 19.],
+                [1., 23.],
+                [3., 29.],
+                [-1., 31.],
+                [2., 37.],
             ]
             .into_iter()
             .enumerate()
             {
-                let amplitude = 0.022 / Vec2::new(kx, ky).length();
-                let wave = (u * kx + v * ky + i as f32 * 2.39996).cos() * amplitude;
-                dx += kx * wave;
+                // Flow-aligned, unequal wave bands avoid the crossed,
+                // equal-amplitude grid seen in the first captured candidate.
+                // Integer harmonics keep both texture boundaries periodic.
+                let amplitude = 0.028 / ((1. + i as f32 * 0.31) * Vec2::new(kx, ky).length());
+                let phase = i as f32 * 2.39996;
+                let wave = (u * kx + v * ky + phase + 0.6 * (u + phase).sin()).cos() * amplitude;
+                dx += (kx + 0.6 * (u + phase).cos()) * wave;
                 dy += ky * wave;
             }
             let normal = Vec3::new(-dx, -dy, 1.).normalize();
@@ -261,6 +191,10 @@ impl Showcase {
     fn create(engine: &mut Engine) -> Self {
         let options = options();
         let runtime: world::RuntimeAssets = serde_json::from_slice(&std::fs::read(options.assets.join("runtime.json")).expect("Missing showcase assets. Run fetch-terrain-showcase-assets.py and prepare-terrain-showcase-assets.py; see the showcase guide.")).unwrap();
+        assert!(
+            runtime.models.iter().any(|model| model.kind == "fern"),
+            "Showcase assets need the fern/alpha update. Run the fetch and prepare scripts again; see the showcase guide."
+        );
         std::fs::create_dir_all(&options.output).unwrap();
         println!("Cedar Crossing | building 512 m terrain and independent content datasets");
         let path = world::build(
@@ -273,13 +207,17 @@ impl Showcase {
         #[cfg(feature = "rdg_bench_support")]
         engine.renderer.set_rdg_gpu_timing_sample_interval(1);
         let mut config = TerrainRenderConfig::default();
-        config.camera_focus.load_radius_m = 350.;
-        config.camera_focus.unload_radius_m = 420.;
+        config.camera_focus.load_radius_m = 180.;
+        config.camera_focus.unload_radius_m = 230.;
         config.camera_focus.max_error_pixels = 2.;
         config.runtime.max_pages = 512;
         config.runtime.max_material_pages = 1024;
         // Four 2K photographed layers share the immutable layer arrays across
         // patches. Allow the first compilation's source + packed array peak.
+        config.material_profile.detail_fade_start_m = 80.;
+        config.material_profile.detail_fade_end_m = 320.;
+        config.material_profile.macro_period_m = [96., 112.];
+        config.material_profile.macro_strength = 0.065;
         config.material_profile.max_preparation_bytes = 512 * 1024 * 1024;
         config.material_profile.max_page_texture_bytes = 256 * 1024 * 1024;
         config.max_material_cpu_bytes = 384 * 1024 * 1024;
@@ -308,12 +246,12 @@ impl Showcase {
             // Absorbing deep-water surface: opaque dielectric participates in
             // HF SSR, with HDR reflection fallback outside the screen. This
             // is intentionally not a volume-transmission simulation.
-            PhysicalMaterial::new(Vec4::new(0.009, 0.028, 0.021, 1.0))
-                .with_roughness(0.12)
+            PhysicalMaterial::new(Vec4::new(0.008, 0.023, 0.019, 1.0))
+                .with_roughness(0.19)
                 .with_metalness(0.0)
                 .with_ior(1.333)
                 .with_normal_map(water_normal)
-                .with_normal_scale(Vec2::splat(0.65))
+                .with_normal_scale(Vec2::new(1.25, 0.8))
                 .with_side(Side::Double),
         );
         for (slot, material) in [
@@ -350,12 +288,12 @@ impl Showcase {
         let scene = engine.scene_manager.create_active();
         scene
             .set_initial_world_origin(WorldOrigin {
-                cell_size_m: [2., 2.],
+                cell_size_m: [world::CELL_M, world::CELL_M],
                 ..Default::default()
             })
             .unwrap();
         scene.environment.set_env_map(Some(sky));
-        scene.environment.set_intensity(0.80);
+        scene.environment.set_intensity(0.68);
         scene
             .environment
             .set_ambient_light(Vec3::new(0.020, 0.027, 0.040));
@@ -365,7 +303,7 @@ impl Showcase {
         scene
             .tone_mapping
             .set_mode(myth::ToneMappingMode::AgX(myth::AgxLook::Punchy));
-        scene.tone_mapping.set_exposure(0.85);
+        scene.tone_mapping.set_exposure(0.87);
         scene.ssao.set_enabled(true);
         scene.ssao.set_radius(0.8);
         scene.ssao.set_intensity(0.7);
@@ -376,14 +314,15 @@ impl Showcase {
         scene.bloom.set_enabled(true);
         scene.bloom.set_strength(0.06);
         scene.bloom.set_radius(0.003);
-        let mut sun = Light::new_directional(Vec3::ONE, 4.2);
+        let mut sun = Light::new_directional(Vec3::new(1., 0.93, 0.82), 4.6);
         sun.cast_shadows = true;
         let light = scene.add_light(sun);
         scene
             .edit_node(light)
-            .set_position(400., 300., 140.)
+            .set_position(125., 205., 85.)
             .look_at(Vec3::new(250., 10., 260.));
-        bridge_detail(scene, &engine.assets, stone);
+        bridge::build(scene, &engine.assets, stone);
+        river::build(scene, &engine.assets);
         let mut camera = Camera::new_perspective(44., 16. / 9., 0.1);
         camera.set_aa_mode(myth::AntiAliasingMode::TAA_FXAA(
             TaaSettings {
@@ -601,7 +540,7 @@ impl Showcase {
                         .poll(wgpu::PollType::wait_indefinitely())
                         .unwrap();
                     self.done = true;
-                    std::fs::write(self.options.output.join("showcase.json"), serde_json::to_vec_pretty(&json!({"name":"Cedar Crossing", "extent_m":[512,512],"headless":self.options.headless,"assets": self.options.assets,"views":self.observations, "scope":"Art-directed terrain showcase; CC0 author LOD1 trees and simplified photographed grass/rocks. Production limits and visual acceptance are recorded separately in the P9 validation report."})).unwrap()).unwrap();
+                    std::fs::write(self.options.output.join("showcase.json"), serde_json::to_vec_pretty(&json!({"name":"Cedar Crossing", "extent_m":[512,512],"headless":self.options.headless,"assets": self.options.assets,"views":self.observations, "scope":"Art-directed terrain showcase; CC0 author LOD1 trees, alpha-correct grass/ferns and simplified photographed rocks. Production limits and visual acceptance are recorded separately in the P9 validation report."})).unwrap()).unwrap();
                 } else {
                     self.view(self.phase);
                 }

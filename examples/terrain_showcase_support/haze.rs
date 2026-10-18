@@ -26,7 +26,7 @@ struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) uv: vec2
     // This example fixes the camera near plane to 0.1 m and uses Myth's
     // infinite reverse-Z perspective. Sky retains its HDR panorama unchanged.
     let distance = 0.1 / reverse_depth;
-    let haze = 1. - exp(-max(distance - 120., 0.) * 0.00035);
+    let haze = 1. - exp(-max(distance - 120., 0.) * 0.0008);
     let atmosphere = vec3<f32>(0.27, 0.36, 0.44);
     return vec4<f32>(mix(color.rgb, atmosphere, haze), color.a);
 }

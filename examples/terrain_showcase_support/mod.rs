@@ -1,4 +1,6 @@
 //! Deterministic authoring for the Cedar Crossing terrain showcase.
+mod vegetation;
+
 use myth::terrain::{
     Layer,
     content::*,
@@ -23,7 +25,8 @@ pub struct RuntimeAssets {
     pub models: Vec<Model>,
 }
 pub const EXTENT: u32 = 512;
-pub const CELLS: u32 = 256;
+pub const CELL_M: f64 = 1.;
+pub const CELLS: u32 = EXTENT;
 pub const BRIDGE_Z: f64 = 216.;
 pub fn river_x(z: f64) -> f64 {
     256. + 33. * (z * 0.014).sin() + 11. * (z * 0.037).sin() + 1.6 * (z * 0.065).sin()
@@ -86,8 +89,8 @@ fn habitat(x: f64, z: f64) -> f64 {
 }
 fn point(x: f64, z: f64, y: f64) -> LinearPoint {
     LinearPoint {
-        base_cell: [(x / 2.).floor() as i64, (z / 2.).floor() as i64],
-        offset_m: [x.rem_euclid(2.), y, z.rem_euclid(2.)],
+        base_cell: [(x / CELL_M).floor() as i64, (z / CELL_M).floor() as i64],
+        offset_m: [x.rem_euclid(CELL_M), y, z.rem_euclid(CELL_M)],
     }
 }
 pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
@@ -96,8 +99,8 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
         tile_cells: 32,
         weight_cells: 32,
         tile_origin: [0, 0],
-        tile_count: [8, 8],
-        cell_size_m: [2., 2.],
+        tile_count: [16, 16],
+        cell_size_m: [CELL_M, CELL_M],
         height_quantum_m: 0.005,
         region_lod: 2,
         dataset_id: Some("00000000-0000-4000-8000-000000000901".into()),
@@ -105,10 +108,10 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
         heights_m: Vec::new(),
         coverage: vec![0; (CELLS * CELLS) as usize],
         layers: [
-            (1, "forest", 4.),
-            (2, "rock", 64.),
-            (3, "gravel", 4.),
-            (4, "mud", 6.),
+            (1, "forest", 2.5),
+            (2, "rock", 48.),
+            (3, "gravel", 2.),
+            (4, "mud", 2.),
         ]
         .into_iter()
         .map(|(id, slot, period)| Layer {
@@ -123,20 +126,27 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
     let plane = ((CELLS + 1) * (CELLS + 1)) as usize;
     for z in 0..=CELLS {
         for x in 0..=CELLS {
-            let (xm, zm) = (f64::from(x * 2), f64::from(z * 2));
+            let (xm, zm) = (f64::from(x) * CELL_M, f64::from(z) * CELL_M);
             let h = height(xm, zm);
             input.heights_m.push(h);
             let slope = ((height(xm + 1., zm) - height(xm - 1., zm)).powi(2)
                 + (height(xm, zm + 1.) - height(xm, zm - 1.)).powi(2))
             .sqrt()
                 * 0.5;
-            let rock = ((slope - 0.32) * 1.7 + (h - 54.).max(0.) * 0.016).clamp(0., 1.);
-            let wet = (1. - ((xm - river_x(zm)).abs() - 5.).max(0.) / 10.).clamp(0., 1.);
+            let patch = noise(xm / 17., zm / 23.);
+            let rock = ((slope - 0.36) * 1.65 + (h - 62.).max(0.) * 0.012 + (patch - 0.5) * 0.24)
+                .clamp(0., 1.);
+            let d = (xm - river_x(zm)).abs();
+            let wet = (1. - (d - 6.).max(0.) / 12.).clamp(0., 1.);
+            let litter = ((habitat(xm, zm) - 0.37) * 1.8).clamp(0., 0.6);
+            // Low-frequency soil islands break up the meadow independently of
+            // the photographed two-metre micro-detail. All four weights remain
+            // a normalized source field; bank grading preserves this mixture.
             let weights = [
-                (1. - wet) * (1. - rock),
+                (1. - wet) * (1. - rock) * (1. - litter),
                 rock * (1. - wet),
-                wet * 0.65,
-                wet * 0.35,
+                wet * (0.28 + patch * 0.18),
+                wet * (0.72 - patch * 0.18) + (1. - wet) * (1. - rock) * litter,
             ];
             let p = (z * (CELLS + 1) + x) as usize;
             let mut remaining = 255_u16;
@@ -151,7 +161,7 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
     let mut recovery = myth::terrain::edit::TerrainEditSnapshot::new(
         input.clone(),
         CookRecipe {
-            max_lod: 3,
+            max_lod: 4,
             ..Default::default()
         },
     )
@@ -177,7 +187,7 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
                 shoulder_m: 5.,
                 bed_depth_m: 1.5,
                 wall_height_m: 0.,
-                layer_id: Some(3),
+                layer_id: None,
                 binding_slot: "water".into(),
             },
             LinearFeature {
@@ -215,8 +225,8 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
     };
     // The P8 v1 river profile has a constant width. Two authored grading
     // polylines raise irregular muddy banks through its wider water surface.
-    // This deliberately reuses Road's terrain grading profile. A six-metre
-    // mud bank spans several height samples; a sub-cell ridge would alias
+    // This deliberately reuses Road's terrain grading profile. A four-metre
+    // bank spans four one-metre samples; a sub-cell ridge would alias
     // into disconnected triangular dams. Both the actual
     // HGHT shoreline and the linear records survive save/rebuild/reload.
     for (id, side) in [(916, -1.), (917, 1.)] {
@@ -228,14 +238,15 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
                     let z = f64::from(i * 4);
                     let width =
                         9.4 + 1.1 * (z * 0.07 + side).sin() + 0.7 * (z * 0.11 - side * 2.).sin();
-                    point(river_x(z) + side * width, z, floor(z) + 0.15)
+                    let bank_y = floor(z) + 0.08 + (noise(z / 15., side + 5.) - 0.5) * 0.24;
+                    point(river_x(z) + side * width, z, bank_y)
                 })
                 .collect(),
-            width_m: 6.,
-            shoulder_m: 4.,
+            width_m: 4.,
+            shoulder_m: 3.,
             bed_depth_m: 0.,
             wall_height_m: 0.,
-            layer_id: Some(4),
+            layer_id: None,
             binding_slot: "bank".into(),
         });
     }
@@ -269,7 +280,7 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
     let mut terrain = cook::cook(
         &terrain,
         &CookRecipe {
-            max_lod: 3,
+            max_lod: 4,
             ..Default::default()
         },
     )
@@ -281,10 +292,11 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
             .content_ref(path.file_name().unwrap().to_str().unwrap().into())
             .unwrap(),
     );
-    for (kind_index, label, kind, span, stride, distance) in [
-        (1, "tree", ContentKind::Tree, 32, 12, 270.),
-        (2, "rock", ContentKind::Rock, 16, 7, 300.),
-        (3, "grass", ContentKind::Grass, 8, 1, 85.),
+    for (kind_index, label, kind, span, distance) in [
+        (1, "tree", ContentKind::Tree, 64, 310.),
+        (2, "rock", ContentKind::Rock, 32, 300.),
+        (3, "grass", ContentKind::Grass, 16, 85.),
+        (4, "fern", ContentKind::Grass, 16, 105.),
     ] {
         let parts: Vec<_> = models.iter().filter(|m| m.kind == label).collect();
         let mut cells = BTreeMap::new();
@@ -306,133 +318,10 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
                 );
             }
         }
-        let mut placements = Vec::new();
-        for z in (4..EXTENT - 4).step_by(stride) {
-            for x in (4..EXTENT - 4).step_by(stride) {
-                let seed = u64::from(x) * 73856093 ^ u64::from(z) * 19349663;
-                let xm = f64::from(x) + (hash(seed) - 0.5) * stride as f64 * 0.9;
-                let zm = f64::from(z) + (hash(seed ^ 0xa324) - 0.5) * stride as f64 * 0.9;
-                // Jitter is wider than the four-metre inset for large tree
-                // strides. Ownership is half-open, exactly like the root.
-                if !(0. ..f64::from(EXTENT)).contains(&xm)
-                    || !(0. ..f64::from(EXTENT)).contains(&zm)
-                {
-                    continue;
-                }
-                let d = (xm - river_x(zm)).abs();
-                let h = height(xm, zm);
-                let slope = (height(xm + 1., zm) - height(xm - 1., zm)).abs() * 0.5;
-                let ecology = habitat(xm, zm);
-                let hero_distance = (xm - 257.).hypot(zm - 165.);
-                if d < if label == "rock" { 7. } else { 12. }
-                    || (xm - river_x(zm) + 27.).abs() < 5.
-                    || ((zm - BRIDGE_Z).abs() < 6. && d < 42.)
-                {
-                    continue;
-                }
-                if label == "tree" {
-                    let vista_x = 257. + (zm - 151.) / (BRIDGE_Z - 151.) * (bridge_x - 257.);
-                    if d > 135.
-                        || slope > 0.72
-                        || h > 76.
-                        || ecology < 0.40
-                        || hash(seed ^ 73) > (ecology - 0.31) * 3.2
-                        || ((145. ..240.).contains(&zm) && (xm - vista_x).abs() < 9.)
-                    {
-                        continue;
-                    }
-                }
-                if label == "rock" && (zm - BRIDGE_Z).abs() < 35. && d < 21. {
-                    continue;
-                }
-                if label == "grass" {
-                    // A near-bank meadow overlaps its clumps, while correlated
-                    // empty patches remain beyond it. Distant sparse coverage
-                    // no longer turns into an even grid of identical tufts.
-                    let near = hero_distance < 47.;
-                    let meadow = ecology + if d < 23. { 0.14 } else { 0. };
-                    if slope > 0.55
-                        || d > 95.
-                        || (!near && (x % 2 != 0 || z % 2 != 0))
-                        || meadow < if near { 0.35 } else { 0.57 }
-                        || hash(seed ^ 91) > if near { 0.94 } else { 0.78 }
-                    {
-                        continue;
-                    }
-                }
-                if label == "rock" {
-                    let shoal = noise(xm / 10., zm / 16.);
-                    if slope > 0.5
-                        || hash(seed ^ 41)
-                            > if d < 22. {
-                                shoal * 0.8
-                            } else {
-                                (shoal - 0.6).max(0.) * 0.55
-                            }
-                    {
-                        continue;
-                    }
-                }
-                let scale = match label {
-                    "tree" => 1.15 + hash(seed ^ 13) * 1.0,
-                    "grass" => 3.8 + hash(seed ^ 31) * 2.6,
-                    _ => 0.65 + hash(seed ^ 23) * 1.8,
-                };
-                placements.push((
-                    xm,
-                    zm,
-                    scale,
-                    hash(seed ^ 103) * std::f64::consts::TAU,
-                    if label == "rock" { -scale * 0.45 } else { 0. },
-                ));
-            }
-        }
-        if label == "rock" {
-            // Reuse the scanned rock as interlocking outcrops. These are P6
-            // instances, with the same residency and terrain anchor as debris.
-            for (cluster, (side, cz, size)) in [
-                (-1., 270., 4.),
-                (-1., 295., 4.5),
-                (1., 280., 4.),
-                (1., 324., 5.),
-                (-1., 370., 4.5),
-                (1., 408., 4.),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                for member in 0..3 {
-                    let seed = (cluster * 3 + member) as u64 + 5061;
-                    let cx = river_x(cz) + side * 42.;
-                    placements.push((
-                        cx + (hash(seed) - 0.5) * size * 2.,
-                        cz + (hash(seed ^ 7) - 0.5) * size * 1.5,
-                        size * (0.75 + hash(seed ^ 11) * 0.4),
-                        hash(seed ^ 19) * std::f64::consts::TAU,
-                        -size * 0.8,
-                    ));
-                }
-            }
-            // A small asymmetric foreground group frames the river without
-            // occluding the bridge's arch opening.
-            placements.extend([
-                (265.2, 157., 1.6, 0.8, -0.7),
-                (267., 160., 0.9, 2.1, -0.4),
-                (262.4, 153.5, 0.8, 1.4, -0.35),
-                (292., 188., 2.2, 0.4, -0.5),
-            ]);
-        }
-        if label == "tree" {
-            placements.extend([
-                (246., 167., 1.65, 1.2, 0.),
-                (241., 176., 1.35, 2.7, 0.),
-                (292., 198., 1.35, 0.5, 0.),
-                (297., 207., 1.8, 2.0, 0.),
-            ]);
-        }
+        let placements = vegetation::placements(label);
         let mut authored_id = 1_u64;
         for (xm, zm, scale, yaw, height_offset) in placements {
-            let position = [(xm / 2.).floor() as i64, (zm / 2.).floor() as i64];
+            let position = [(xm / CELL_M).floor() as i64, (zm / CELL_M).floor() as i64];
             let cell = ContentCellKey {
                 x: position[0].div_euclid(i64::from(span)),
                 z: position[1].div_euclid(i64::from(span)),
@@ -449,7 +338,7 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
                         ),
                         prototype_id: part_index as u32 + 1,
                         position_base_cell: position,
-                        offset_m: [xm.rem_euclid(2.), height_offset, zm.rem_euclid(2.)],
+                        offset_m: [xm.rem_euclid(CELL_M), height_offset, zm.rem_euclid(CELL_M)],
                         yaw_radians: yaw as f32,
                         scale: scale as f32,
                     });

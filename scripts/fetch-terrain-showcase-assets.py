@@ -14,7 +14,11 @@ import time
 import urllib.request
 
 TEXTURES = ["aerial_rocks_02", "leafy_grass", "rocky_gravel", "brown_mud_leaves_01", "castle_wall_varriation"]
-MODELS = ["fir_sapling_medium", "rock_moss_set_01", "grass_medium_01"]
+MODELS = ["fir_sapling_medium", "rock_moss_set_01", "grass_medium_01", "fern_02"]
+# Upstream glTF files reference RGB JPEG diffuse images even when their
+# materials request alpha masking. Keep the separately published alpha sources
+# so preparation can pack the original RGB and linear mask into actual RGBA.
+SEPARATE_ALPHA_MODELS = {"grass_medium_01", "fern_02"}
 ENVIRONMENT = "kloofendal_48d_partly_cloudy_puresky"
 
 
@@ -98,8 +102,10 @@ def main():
                 if path.is_absolute() or ".." in path.parts:
                     raise ValueError("Unsafe upstream dependency path")
                 tasks.append((root / "source" / asset / path, dependency, asset))
+            if asset in SEPARATE_ALPHA_MODELS:
+                tasks.append((root / "source" / asset / "textures" / f"{asset}_alpha_1k.png", files["Alpha"]["1k"]["png"], asset))
         else:
-            tasks.append((root / "environment.hdr", files["hdri"]["1k"]["hdr"], asset))
+            tasks.append((root / "environment.hdr", files["hdri"]["4k"]["hdr"], asset))
     print(f"Source payload: {sum(t[1]['size'] for t in tasks) / (1024 ** 2):.1f} MiB", flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         downloaded = list(pool.map(fetch_file, tasks))
