@@ -120,84 +120,96 @@ fn trees() -> Vec<Placement> {
 fn grass() -> Vec<Placement> {
     let mut near = Vec::new();
     let mut distant = Vec::new();
-    for z in (4..EXTENT - 4).step_by(3) {
-        for x in (4..EXTENT - 4).step_by(3) {
-            let seed = u64::from(x) * 73856093 ^ u64::from(z) * 19349663;
-            let xm = f64::from(x) + (hash(seed) - 0.5) * 2.7;
-            let zm = f64::from(z) + (hash(seed ^ 0xa324) - 0.5) * 2.7;
-            let d = (xm - river_x(zm)).abs();
-            let close = hero_distance(xm, zm) < 63. && d < 30. && (137. ..238.).contains(&zm);
-            if !(13. ..98.).contains(&d)
-                || path_distance(xm, zm) < 3.6
-                || bridge_approach(xm, zm)
-                || slope(xm, zm) > 0.62
-                || height(xm, zm) - floor(zm) > 33.
-            {
+    let river_foreground_distance = |x: f64, z: f64| {
+        [(265., 169.), (287., 190.)]
+            .into_iter()
+            .map(|(cx, cz)| (x - cx).hypot(z - cz))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let foreground_distance =
+        |x: f64, z: f64| river_foreground_distance(x, z).min((x - 197.).hypot(z - 176.));
+    let suitable = |x: f64, z: f64| {
+        let d = (x - river_x(z)).abs();
+        inside(x, z)
+            && (13. ..112.).contains(&d)
+            && path_distance(x, z) > 3.35
+            && !bridge_approach(x, z)
+            && slope(x, z) < 0.62
+            && height(x, z) - floor(z) < 33.
+    };
+    // Distribute the low layer itself, rather than scattering circular groups
+    // of full-height tufts. Sub-metre offsets overlap the photographed grass
+    // footprints while leaving individual alpha-masked blades unchanged.
+    // The three foregrounds receive the detail budget; a gradual density falloff
+    // continues into the meadow instead of exposing a hard colony perimeter.
+    for row in 0..165_u64 {
+        for column in 0..257_u64 {
+            let seed = column * 73856093 ^ row * 19349663 ^ 0x7053;
+            let x = 174. + column as f64 * 0.60 + (hash(seed) - 0.5) * 0.54;
+            let z = 136. + row as f64 * 0.60 + (hash(seed ^ 0xa324) - 0.5) * 0.54;
+            let distance = foreground_distance(x, z);
+            let fade = ((36. - distance) / 16.).clamp(0., 1.);
+            if fade == 0. || !suitable(x, z) {
                 continue;
             }
-            // Broad, correlated colonies have ragged boundaries and narrow
-            // bare-soil channels. Each centre emits many overlapping members,
-            // rather than exposing the circular outline of isolated models.
-            let patch = noise(xm / 11., zm / 16.) * 0.56
-                + noise(xm / 4.3, zm / 5.9) * 0.29
-                + habitat(xm, zm) * 0.15;
-            let wet_margin = (1. - ((d - 18.).abs() / 13.)).clamp(0., 1.);
-            let growth = patch + wet_margin * 0.08;
-            if growth < if close { 0.43 } else { 0.59 }
-                || hash(seed ^ 91) > if close { 0.92 } else { 0.24 }
-            {
+            let meadow = noise(x / 8., z / 10.) * 0.64 + noise(x / 2.4, z / 3.1) * 0.36;
+            // A high overlook sees these as small surface accents; reserve
+            // the overlapping low cover for the two ground-level cameras.
+            let river_distance = river_foreground_distance(x, z);
+            let overlook_reduction = ((river_distance - 25.) / 18.).clamp(0., 1.);
+            let density = (0.69 + meadow * 0.28) * fade * (1. - overlook_reduction * 0.75);
+            if hash(seed ^ 91) > density {
                 continue;
             }
-            let members = if close {
-                14 + (hash(seed ^ 37) * 13.) as u64
+            // Most blades rise 28–42 cm. An occasional taller individual
+            // breaks the canopy without replacing the low continuous layer.
+            let scale = if hash(seed ^ 37) < 0.09 {
+                3.15 + hash(seed ^ 31) * 1.05
             } else {
-                4 + (hash(seed ^ 37) * 5.) as u64
+                1.9 + hash(seed ^ 31) * 0.95
             };
-            for member in 0..members {
-                let member_seed = seed ^ (member + 1).wrapping_mul(0x9e3779b97f4a7c15);
-                let angle = hash(member_seed ^ 3) * std::f64::consts::TAU;
-                let radius = hash(member_seed ^ 7).sqrt() * 1.85;
-                let x = xm + angle.cos() * radius;
-                let z = zm + angle.sin() * radius * 1.24;
-                let d = (x - river_x(z)).abs();
-                if !inside(x, z)
-                    || d < 13.
-                    || path_distance(x, z) < 3.6
-                    || bridge_approach(x, z)
-                    || slope(x, z) > 0.62
-                {
-                    continue;
-                }
-                // The source is 14.7 cm tall. Irregular edge members are
-                // shorter; the densest sheltered centres reach about 60 cm.
-                let edge = (radius / 1.85).powi(3);
-                let scale =
-                    (2.15 + hash(member_seed ^ 31) * 1.8 + wet_margin * 0.25) * (1. - edge * 0.15);
-                let placement = (
+            near.push((
+                distance + overlook_reduction * 12. + hash(seed ^ 0xc3d7) * 6.,
+                (
                     x,
                     z,
                     scale,
-                    hash(member_seed ^ 103) * std::f64::consts::TAU,
+                    hash(seed ^ 103) * std::f64::consts::TAU,
                     -0.012,
-                );
-                // Rank entire communities together. If the budget is reached,
-                // keep a complete colony rather than thinning every colony
-                // back into the same uniform sprinkling of separate tufts.
-                let priority = hash(seed ^ 0xc3d7);
-                if close {
-                    near.push((priority, placement));
-                } else {
-                    distant.push((priority, placement));
-                }
-            }
+                ),
+            ));
         }
     }
-    // A fixed per-community cap keeps artwork deterministic and bounded as
-    // habitat tuning changes. Random ranks preserve the full spatial extent.
+    // Farther meadow hints use a small remainder of the same fixed budget.
+    // They never displace the low foreground layer when habitat is retuned.
+    for z in (4..EXTENT - 4).step_by(4) {
+        for x in (4..EXTENT - 4).step_by(4) {
+            let seed = u64::from(x) * 73856093 ^ u64::from(z) * 19349663;
+            let x = f64::from(x) + (hash(seed) - 0.5) * 3.6;
+            let z = f64::from(z) + (hash(seed ^ 0xa324) - 0.5) * 3.6;
+            if foreground_distance(x, z) < 31.
+                || !suitable(x, z)
+                || habitat(x, z) < 0.47
+                || hash(seed ^ 91) > 0.25
+            {
+                continue;
+            }
+            distant.push((
+                hash(seed ^ 0xc3d7),
+                (
+                    x,
+                    z,
+                    2.5 + hash(seed ^ 31) * 1.0,
+                    hash(seed ^ 103) * std::f64::consts::TAU,
+                    -0.012,
+                ),
+            ));
+        }
+    }
     near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     distant.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    near.truncate(4_900);
-    distant.truncate(1_500);
+    near.truncate(4_700);
+    distant.truncate(300);
     near.into_iter()
         .chain(distant)
         .map(|(_, placement)| placement)
@@ -258,10 +270,10 @@ fn rocks() -> Vec<Placement> {
         }
     }
     result.extend([
-        (265.2, 157., 1.06, 0.8, -0.44),
+        (265.2, 157., 1.40, 0.8, -0.55),
         (267., 160., 0.53, 2.1, -0.24),
         (262.4, 153.5, 0.41, 1.4, -0.18),
-        (292., 188., 1.46, 0.4, -0.52),
+        (292., 188., 2.12, 0.4, -0.76),
         (291.4, 186., 0.48, 1.9, -0.23),
         (264.0, 159.5, 0.28, 2.6, -0.12),
     ]);

@@ -22,6 +22,8 @@ pub struct Model {
 }
 #[derive(Deserialize)]
 pub struct RuntimeAssets {
+    #[serde(default)]
+    pub preparation_version: u32,
     pub models: Vec<Model>,
 }
 pub const EXTENT: u32 = 512;

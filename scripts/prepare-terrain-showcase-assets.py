@@ -13,8 +13,10 @@ import os
 from pathlib import Path
 import struct
 import sys
+import zlib
 
 import bpy
+import numpy as np
 from mathutils import Vector
 
 
@@ -25,12 +27,17 @@ def verify_sources(root):
     if lock.get("schema") != 1 or not lock.get("files"):
         raise ValueError("Missing or unsupported source asset lock")
     locked_paths = {entry["file"] for entry in lock["files"]}
-    required_alpha = {
-        f"source/{asset}/textures/{asset}_alpha_1k.png"
+    required_cutouts = {
+        f"source/{asset}/textures/{asset}_{role}_1k.{extension}"
         for asset in ("grass_medium_01", "fern_02")
+        for role, extension in (("diff", "jpg"), ("alpha", "png"))
     }
-    if not required_alpha.issubset(locked_paths):
-        raise ValueError("The source lock must authenticate separate grass and fern alpha maps; rerun the fetch script")
+    required_cutouts.update(
+        f"source/fir_sapling_medium/textures/fir_sapling_medium_twigs_{role}_1k.png"
+        for role in ("diff", "alpha")
+    )
+    if not required_cutouts.issubset(locked_paths):
+        raise ValueError("The source lock must authenticate tree, grass and fern color/alpha maps; rerun the fetch script")
     for entry in lock["files"]:
         relative = Path(entry["file"])
         path = (root / relative).resolve()
@@ -47,40 +54,116 @@ def verify_sources(root):
     return hashlib.sha256(lock_bytes).hexdigest()
 
 
-def restore_separate_alpha(obj, root, asset):
-    """Pack authenticated RGB + linear alpha using the same source UV mapping.
+def encoded_source_pixels(path):
+    """Read encoded channels, without sRGB decoding or alpha premultiplication.
 
-    The official grass/fern glTF files name their diffuse image "diff-alpha"
-    but actually reference RGB JPEGs. AlphaMode by itself cannot recover the
-    missing mask. Blender's glTF exporter composes the untouched base RGB and
-    this explicit red-channel mask into a single RGBA PNG in the runtime GLB.
+    This temporary image never participates in shading. Non-Color is required
+    here because source tree PNGs contain 16-bit sRGB samples: reading those as
+    sRGB image.pixels returns scene-linear RGB, whereas JPEG pixels stay byte
+    encoded. CHANNEL_PACKED also preserves RGB under transparent source pixels.
     """
-    if asset not in {"grass_medium_01", "fern_02"}:
-        return
-    alpha = bpy.data.images.load(str(root / "source" / asset / "textures" / f"{asset}_alpha_1k.png"), check_existing=True)
-    alpha.colorspace_settings.name = "Non-Color"
+    image = bpy.data.images.load(str(path), check_existing=False)
+    try:
+        image.colorspace_settings.name = "Non-Color"
+        image.alpha_mode = "CHANNEL_PACKED"
+        image.reload()
+        width, height = image.size
+        pixels = np.empty(width * height * 4, np.float32)
+        image.pixels.foreach_get(pixels)
+        return np.rint(pixels.reshape(height, width, 4)[::-1] * 65535).clip(0, 65535).astype(np.uint16)
+    finally:
+        bpy.data.images.remove(image)
+
+
+def pack_source_cutout(root, runtime, asset, base_path, alpha_path):
+    """Write source-encoded RGB + linear coverage directly to a 16-bit PNG.
+
+    Blender 5.2's multi-image glTF packing path copies linearized 16-bit sRGB
+    image.pixels into a temporary byte image. That made the exported tree's
+    foliage RGB roughly 23/21/8 instead of the source 88/85/51. Prepacking one
+    authenticated RGBA image makes glTF copy its original PNG bytes directly.
+    No gamma curve, artistic tint, exposure or render color transform is baked.
+    """
+    rgba = encoded_source_pixels(base_path)
+    alpha = encoded_source_pixels(alpha_path)
+    if rgba.shape != alpha.shape:
+        raise ValueError(f"Source diffuse/alpha dimensions differ: {asset}")
+    rgba[:, :, 3] = alpha[:, :, 0]
+    height, width, _ = rgba.shape
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+
+    rows = rgba.astype(">u2").tobytes()
+    stride = width * 8
+    scanlines = b"".join(b"\0" + rows[start:start + stride] for start in range(0, len(rows), stride))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 16, 6, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(scanlines, 9))
+           + chunk(b"IEND", b""))
+    digest = hashlib.sha256(png).hexdigest()
+    path = runtime / f"{asset}-source-cutout-{digest}.png"
+    if path.exists():
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Conflicting immutable runtime image: {path}")
+    else:
+        temporary = runtime / f"{asset}-source-cutout.pending.png"
+        temporary.write_bytes(png)
+        os.replace(temporary, path)
+    image = bpy.data.images.load(str(path), check_existing=True)
+    image.colorspace_settings.name = "sRGB"
+    image.alpha_mode = "STRAIGHT"
+    return image, {"source_rgb": base_path.relative_to(root).as_posix(), "source_alpha": alpha_path.relative_to(root).as_posix(), "file": path.relative_to(root).as_posix(), "sha256": digest, "rgb_encoding": "source sRGB", "alpha_encoding": "source linear coverage", "channel_bits": 16}
+
+
+def restore_source_cutouts(obj, root, runtime, asset):
+    """Adapt the authenticated color and coverage images to glTF PBR cutouts.
+
+    Grass/fern glTF files name RGB JPEGs "diff-alpha" but omit the separate
+    alpha map. The author's tree material has a procedural Blender shader;
+    its translucency cannot be represented by the current glTF PBR adapter.
+    Keep the source RGB/normal/roughness, UV mapping and material sidedness,
+    and provide explicit unmodified coverage to the existing cutout renderer.
+    """
+    if asset not in {"fir_sapling_medium", "grass_medium_01", "fern_02"}:
+        return []
+    packed = []
     for material in obj.data.materials:
         if material is None or not material.use_nodes:
             raise ValueError(f"Expected a source PBR node material: {asset}")
+        if asset == "fir_sapling_medium" and material.name != "fir_sapling_medium_twigs":
+            continue
         tree = material.node_tree
         shaders = [node for node in tree.nodes if node.type == "BSDF_PRINCIPLED"]
         if len(shaders) != 1 or not shaders[0].inputs["Base Color"].is_linked:
-            raise ValueError(f"Expected one directly textured PBR shader: {asset}")
+            raise ValueError(f"Expected one source PBR shader: {asset}")
         shader = shaders[0]
-        base = shader.inputs["Base Color"].links[0].from_node
-        if base.type != "TEX_IMAGE" or base.image is None or tuple(base.image.size) != tuple(alpha.size):
-            raise ValueError(f"Source diffuse/alpha dimensions or mapping differ: {asset}")
-        mask = tree.nodes.new("ShaderNodeTexImage")
-        mask.label = "Authenticated source alpha (linear)"
-        mask.image = alpha
-        mask.extension = base.extension
-        mask.interpolation = base.interpolation
-        if base.inputs["Vector"].is_linked:
-            tree.links.new(base.inputs["Vector"].links[0].from_socket, mask.inputs["Vector"])
-        separate = tree.nodes.new("ShaderNodeSeparateColor")
-        separate.mode = "RGB"
-        tree.links.new(mask.outputs["Color"], separate.inputs["Color"])
-        tree.links.new(separate.outputs["Red"], shader.inputs["Alpha"])
+        if asset == "fir_sapling_medium":
+            basename = "fir_sapling_medium_twigs"
+            candidates = [node for node in tree.nodes if node.type == "TEX_IMAGE" and node.image is not None and "twigs_diff" in node.image.name]
+            if len(candidates) != 1:
+                raise ValueError("Expected one authenticated tree foliage color texture")
+            base = candidates[0]
+        else:
+            basename = asset
+            base = shader.inputs["Base Color"].links[0].from_node
+        if base.type != "TEX_IMAGE" or base.image is None:
+            raise ValueError(f"Source color texture or mapping differs: {asset}")
+        textures = root / "source" / asset / "textures"
+        diffuse = textures / f"{basename}_diff_1k.{'png' if asset == 'fir_sapling_medium' else 'jpg'}"
+        alpha = textures / f"{basename}_alpha_1k.png"
+        base.image, record = pack_source_cutout(root, runtime, asset, diffuse, alpha)
+        tree.links.new(base.outputs["Color"], shader.inputs["Base Color"])
+        tree.links.new(base.outputs["Alpha"], shader.inputs["Alpha"])
+        outputs = [node for node in tree.nodes if node.type == "OUTPUT_MATERIAL" and node.is_active_output]
+        if len(outputs) != 1:
+            raise ValueError(f"Expected one material output: {asset}")
+        tree.links.new(shader.outputs["BSDF"], outputs[0].inputs["Surface"])
+        material.surface_render_method = "DITHERED"
+        packed.append(record)
+    if not packed:
+        raise ValueError(f"Missing authenticated source cutout: {asset}")
+    return packed
 
 
 def main():
@@ -89,6 +172,7 @@ def main():
     runtime = root / "runtime"
     runtime.mkdir(exist_ok=True)
     result = []
+    packed_cutouts = []
     for kind, asset, triangle_budget in [
         ("tree", "fir_sapling_medium", None),
         ("rock", "rock_moss_set_01", 3000),
@@ -122,7 +206,7 @@ def main():
                 bpy.data.objects.remove(obj, do_unlink=True)
         selected.select_set(True)
         bpy.context.view_layer.objects.active = selected
-        restore_separate_alpha(selected, root, asset)
+        packed_cutouts.extend(restore_source_cutouts(selected, root, runtime, asset))
         bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
         coordinates = [vertex.co for vertex in selected.data.vertices]
         lo = Vector([min(v[i] for v in coordinates) for i in range(3)])
@@ -159,7 +243,7 @@ def main():
                 data = temporary.read_bytes()
                 json_length = struct.unpack_from("<I", data, 12)[0]
                 gltf = json.loads(data[20:20 + json_length])
-                if kind in {"grass", "fern"}:
+                if kind in {"grass", "fern"} or (kind == "tree" and index == 2):
                     # AlphaMode alone is not evidence that image alpha exists.
                     # Reject an exporter result that drops the repaired mask
                     # before publishing any new runtime manifest.
@@ -188,7 +272,7 @@ def main():
             else:
                 temporary.rename(path)
             result.append({"slot": obj.name, "kind": kind, "file": path.relative_to(root).as_posix(), "triangles": sum(len(p.vertices) - 2 for p in obj.data.polygons), "sha256": digest, "source": asset, "source_object": "fir_sapling_medium_a_LOD1" if kind == "tree" else "first model variant", "source_triangles": original_triangles, "source_extent_m": list(hi - lo)})
-    manifest = {"schema": 1, "blender_version": bpy.app.version_string, "source_lock_sha256": source_lock_sha256, "models": result, "derivation": "Exact author object fir_sapling_medium_a_LOD1, retain full author alpha-card geometry. Other models use first variant and material split before simplification (3000 rock, 2500 grass, 3500 fern triangles). Grass/fern source RGB plus separate linear alpha are packed to RGBA using the same source UVs. Recenter base; vegetation BLEND or MASK is normalized to MASK 0.28 without changing source alpha or sidedness. Source files authenticated by sources.lock.json."}
+    manifest = {"schema": 1, "preparation_version": 2, "blender_version": bpy.app.version_string, "source_lock_sha256": source_lock_sha256, "models": result, "packed_cutouts": packed_cutouts, "derivation": "Exact author object fir_sapling_medium_a_LOD1, retain full author alpha-card geometry. Other models use first variant and material split before simplification (3000 rock, 2500 grass, 3500 fern triangles). Tree foliage/grass/fern source-encoded RGB and separate linear coverage are prepacked losslessly into one 16-bit RGBA PNG before glTF export, avoiding Blender's multi-image packing of linearized 16-bit sRGB into byte RGB. Preserve source normal/roughness/ARM and UV mapping. Tree foliage uses the explicit source-image glTF PBR subset; author procedural tint/translucent shaders are not baked. Recenter base; vegetation BLEND or MASK is normalized to MASK 0.28 without changing source coverage or sidedness. Source files authenticated by sources.lock.json."}
     with (root / "runtime.pending.json").open("w", encoding="utf-8") as output:
         output.write(json.dumps(manifest, indent=2) + "\n")
         output.flush()

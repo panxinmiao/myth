@@ -1,6 +1,6 @@
 //! Cedar Crossing: a photographed-material terrain showcase with independent
 //! heightfield, vegetation and river/bridge streams. See docs/zh/guide/terrain-showcase.md.
-//! --assets CACHE --output FOLDER [--headless|--capture] [--camera 0|1|2]
+//! --assets CACHE --output FOLDER [--headless|--capture] [--camera 0|1|2] [--no-ssao]
 //! Interactive: right mouse look, WASD fly, Q/E down/up, Shift sprint, 1/2/3 views.
 #[path = "terrain_showcase_support/bridge.rs"]
 mod bridge;
@@ -28,6 +28,7 @@ struct Options {
     headless: bool,
     capture: bool,
     camera: usize,
+    ssao: bool,
 }
 fn options() -> Options {
     let args: Vec<_> = std::env::args().collect();
@@ -61,6 +62,7 @@ fn options() -> Options {
         camera: value("--camera")
             .map(|s| s.parse::<usize>().expect("camera 0-2").min(2))
             .unwrap_or(0),
+        ssao: !args.iter().any(|s| s == "--no-ssao"),
     }
 }
 const VIEWS: [(&str, [f32; 3], [f32; 3]); 3] = [
@@ -83,11 +85,11 @@ fn physical(assets: &myth::assets::AssetServer, path: &Path, id: &str) -> Materi
     let normal = texture("nor_gl", ColorSpace::Linear);
     let arm = texture("arm", ColorSpace::Linear);
     let tint = match id {
-        "leafy_grass" => Vec4::new(0.38, 0.60, 0.42, 1.),
+        "leafy_grass" => Vec4::new(0.18, 0.30, 0.16, 1.),
         "aerial_rocks_02" => Vec4::new(0.52, 0.56, 0.55, 1.),
         "castle_wall_varriation" => Vec4::new(0.62, 0.65, 0.60, 1.),
         "rocky_gravel" => Vec4::new(0.27, 0.52, 0.80, 1.),
-        _ => Vec4::new(0.38, 0.40, 0.31, 1.),
+        _ => Vec4::new(0.30, 0.32, 0.23, 1.),
     };
     let material = PhysicalMaterial::new(tint)
         .with_map(map)
@@ -124,26 +126,30 @@ fn water_normal(assets: &myth::assets::AssetServer) -> TextureHandle {
             let mut dx = 0.;
             let mut dy = 0.;
             for (i, [kx, ky]) in [
-                [1., 5.],
-                [-1., 9.],
-                [2., 13.],
-                [-2., 19.],
-                [1., 23.],
-                [3., 29.],
-                [-1., 31.],
-                [2., 37.],
+                [3., 5.],
+                [-4., 9.],
+                [9., 7.],
+                [-7., 19.],
+                [13., 23.],
+                [-17., 11.],
+                [2., 31.],
+                [23., 17.],
             ]
             .into_iter()
             .enumerate()
             {
-                // Flow-aligned, unequal wave bands avoid the crossed,
-                // equal-amplitude grid seen in the first captured candidate.
-                // Integer harmonics keep both texture boundaries periodic.
-                let amplitude = 0.028 / ((1. + i as f32 * 0.31) * Vec2::new(kx, ky).length());
+                // Unequal directions and two-dimensional phase distortion
+                // interrupt long parallel crests without creating a crossed
+                // equal-amplitude grid. Integer harmonics remain periodic.
+                let amplitude = 0.022 / ((1. + i as f32 * 0.31) * Vec2::new(kx, ky).length());
                 let phase = i as f32 * 2.39996;
-                let wave = (u * kx + v * ky + phase + 0.6 * (u + phase).sin()).cos() * amplitude;
-                dx += (kx + 0.6 * (u + phase).cos()) * wave;
-                dy += ky * wave;
+                let warp_a = u + v + phase;
+                let warp_b = 2. * u - v + phase * 0.7;
+                let wave = (u * kx + v * ky + phase + 1.4 * warp_a.sin() + 0.8 * warp_b.sin())
+                    .cos()
+                    * amplitude;
+                dx += (kx + 1.4 * warp_a.cos() + 1.6 * warp_b.cos()) * wave;
+                dy += (ky + 1.4 * warp_a.cos() - 0.8 * warp_b.cos()) * wave;
             }
             let normal = Vec3::new(-dx, -dy, 1.).normalize();
             pixels.extend(
@@ -191,6 +197,10 @@ impl Showcase {
     fn create(engine: &mut Engine) -> Self {
         let options = options();
         let runtime: world::RuntimeAssets = serde_json::from_slice(&std::fs::read(options.assets.join("runtime.json")).expect("Missing showcase assets. Run fetch-terrain-showcase-assets.py and prepare-terrain-showcase-assets.py; see the showcase guide.")).unwrap();
+        assert_eq!(
+            runtime.preparation_version, 2,
+            "Showcase assets need source-color preparation v2. Rerun Blender with scripts/prepare-terrain-showcase-assets.py -- CACHE; existing locked source files can be reused."
+        );
         assert!(
             runtime.models.iter().any(|model| model.kind == "fern"),
             "Showcase assets need the fern/alpha update. Run the fetch and prepare scripts again; see the showcase guide."
@@ -304,7 +314,7 @@ impl Showcase {
             .tone_mapping
             .set_mode(myth::ToneMappingMode::AgX(myth::AgxLook::Punchy));
         scene.tone_mapping.set_exposure(0.87);
-        scene.ssao.set_enabled(true);
+        scene.ssao.set_enabled(options.ssao);
         scene.ssao.set_radius(0.8);
         scene.ssao.set_intensity(0.7);
         scene.ssr.set_enabled(true);
@@ -526,7 +536,7 @@ impl Showcase {
                         "Near views must exercise the grass stream"
                     );
                 }
-                self.observations.push(json!({"view": VIEWS[self.phase].0, "image": path, "size": [image.width,image.height], "eye": self.eye.to_array(), "terrain": engine.renderer.terrain_stats(), "content": content, "linear": engine.renderer.terrain_linear_stats(), "gpu_total_ms": std::mem::take(&mut self.timings)}));
+                self.observations.push(json!({"view": VIEWS[self.phase].0, "image": path, "size": [image.width,image.height], "eye": self.eye.to_array(), "target": VIEWS[self.phase].2, "fov_y_degrees": 44., "terrain": engine.renderer.terrain_stats(), "content": content, "linear": engine.renderer.terrain_linear_stats(), "gpu_total_ms": std::mem::take(&mut self.timings)}));
                 println!("Captured {}", VIEWS[self.phase].0);
                 self.phase += 1;
                 self.capture = None;
@@ -540,7 +550,7 @@ impl Showcase {
                         .poll(wgpu::PollType::wait_indefinitely())
                         .unwrap();
                     self.done = true;
-                    std::fs::write(self.options.output.join("showcase.json"), serde_json::to_vec_pretty(&json!({"name":"Cedar Crossing", "extent_m":[512,512],"headless":self.options.headless,"assets": self.options.assets,"views":self.observations, "scope":"Art-directed terrain showcase; CC0 author LOD1 trees, alpha-correct grass/ferns and simplified photographed rocks. Production limits and visual acceptance are recorded separately in the P9 validation report."})).unwrap()).unwrap();
+                    std::fs::write(self.options.output.join("showcase.json"), serde_json::to_vec_pretty(&json!({"name":"Cedar Crossing", "extent_m":[512,512],"headless":self.options.headless,"ssao":self.options.ssao,"assets": self.options.assets,"views":self.observations, "scope":"Art-directed terrain showcase; CC0 author LOD1 trees, alpha-correct grass/ferns and simplified photographed rocks. Production limits and visual acceptance are recorded separately in the P9 validation report."})).unwrap()).unwrap();
                 } else {
                     self.view(self.phase);
                 }
