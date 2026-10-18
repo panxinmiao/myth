@@ -74,7 +74,9 @@ pub struct WalkControlsConfig {
     pub air_movement_gain: f32,
     /// Maximum obstacle height considered by the transactional step path.
     pub step_height: f32,
-    /// Maximum distance used to retain or reacquire ground support.
+    /// Maximum downward distance used to retain established ground support
+    /// while following slopes or steps. An airborne capsule must reach ground
+    /// through its vertical sweep; its extra support probe is limited to `skin`.
     pub ground_snap: f32,
     /// Minimum upward component for a surface to count as walkable.
     pub min_ground_normal_y: f32,
@@ -1234,7 +1236,15 @@ impl WalkControls {
         }
 
         if !jumping && velocity.y <= 0.0 {
-            let down = Vec3::NEG_Y * self.config.ground_snap;
+            // Snap follows nearby ground after support has been established.
+            // Applying that whole range while falling skips the last part of
+            // the descent and reports LANDED before the vertical sweep touches.
+            let snap_distance = if was_grounded || has_walkable_support {
+                self.config.ground_snap
+            } else {
+                self.config.skin
+            };
+            let down = Vec3::NEG_Y * snap_distance;
             match cast_with_recovery(
                 collision,
                 position,
@@ -1284,7 +1294,7 @@ impl WalkControls {
                     // The pre-snap position remains the last-known-clean state.
                     // Preserve established support for this tick rather than
                     // turning a local numerical ambiguity into mode failure.
-                    has_walkable_support = was_grounded;
+                    has_walkable_support |= was_grounded;
                 }
             }
         }
@@ -2307,6 +2317,69 @@ fn wrap_angle(angle: f32) -> f32 {
 mod triangle_walk_tests {
     use super::*;
     use myth_resources::TriangleMeshCollider;
+
+    fn flat_floor() -> TriangleMeshCollider {
+        let a = Vec3::new(-5.0, 0.0, -5.0);
+        let b = Vec3::new(5.0, 0.0, -5.0);
+        let c = Vec3::new(5.0, 0.0, 5.0);
+        let d = Vec3::new(-5.0, 0.0, 5.0);
+        TriangleMeshCollider::new(vec![[a, c, b], [a, d, c]]).unwrap()
+    }
+
+    #[test]
+    fn airborne_ground_snap_waits_for_contact_instead_of_skipping_the_final_descent() {
+        let collision = flat_floor();
+        let config = WalkControlsConfig::default();
+        for clearance in [0.04, 0.10, 0.18] {
+            // Start falling with the inflated capsule still above the floor.
+            // Each gap fits inside ground_snap but exceeds the contact skin.
+            let eye = Vec3::new(0.0, config.eye_height + config.skin + clearance, 0.0);
+            let mut controls =
+                WalkControls::try_with_config(eye, eye + Vec3::NEG_Z, config).unwrap();
+            controls.velocity.y = -0.3;
+            let before = controls.capsule_center();
+            let expected_velocity = -0.3 - config.gravity * config.fixed_dt;
+            let expected_descent = expected_velocity * config.fixed_dt;
+            let update = controls
+                .advance(&collision, WalkCommand::default(), config.fixed_dt)
+                .unwrap();
+
+            assert_eq!(controls.mode(), WalkMode::Airborne, "clearance {clearance}");
+            assert!(!update.events.contains(WalkEvents::LANDED));
+            assert!(
+                (controls.capsule_center().y - before.y - expected_descent).abs() < 1.0e-5,
+                "a fall without contact must integrate velocity, not snap to the floor"
+            );
+            assert!((controls.velocity().y - expected_velocity).abs() < 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn airborne_vertical_sweep_lands_when_the_integrated_motion_reaches_the_floor() {
+        let collision = flat_floor();
+        let config = WalkControlsConfig::default();
+        let eye = Vec3::new(0.0, config.eye_height + config.skin + 0.04, 0.0);
+        let mut controls = WalkControls::try_with_config(eye, eye + Vec3::NEG_Z, config).unwrap();
+        controls.velocity.y = -6.0;
+        let before = controls.capsule_center();
+        let update = controls
+            .advance(&collision, WalkCommand::default(), config.fixed_dt)
+            .unwrap();
+
+        assert_eq!(controls.mode(), WalkMode::Grounded);
+        assert!(update.events.contains(WalkEvents::LANDED));
+        assert_eq!(controls.velocity().y, 0.0);
+        let capsule = inflated_capsule(config);
+        let clearance = controls.capsule_center().y - capsule.half_height - capsule.radius;
+        assert!((0.0..0.005).contains(&clearance));
+        assert!(controls.capsule_center().y < before.y);
+        assert!(
+            collision
+                .vertical_capsule_overlap(controls.capsule_center(), capsule)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn walking_up_a_gentle_triangle_slope_preserves_grounded_forward_progress() {
