@@ -76,6 +76,7 @@ fn options() -> Options {
         "--play-native-capture",
         "--experience-capture",
         "--locomotion-capture",
+        "--slope-capture",
         "--gait-review-capture",
         "--experience-native-capture",
     ];
@@ -96,6 +97,7 @@ fn options() -> Options {
                 | "--play-native-capture"
                 | "--experience-capture"
                 | "--locomotion-capture"
+                | "--slope-capture"
                 | "--gait-review-capture"
                 | "--experience-native-capture"
         )
@@ -1087,9 +1089,12 @@ fn main() -> myth::Result<()> {
         experience_native::run()
     } else if std::env::args().any(|arg| arg == "--play-native-capture") {
         native_play::run()
-    } else if std::env::args()
-        .any(|arg| matches!(arg.as_str(), "--play-capture" | "--experience-capture"))
-    {
+    } else if std::env::args().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--play-capture" | "--experience-capture" | "--slope-capture"
+        )
+    }) {
         playtest::run()
     } else if std::env::args().any(|arg| arg == "--motion-capture") {
         motion::run()

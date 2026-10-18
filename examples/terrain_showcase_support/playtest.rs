@@ -411,6 +411,71 @@ impl Harness {
         Ok(())
     }
 
+    // Read local TRS for every bound bone, rather than relying on the display
+    // pose hash or a few named foot joints. No simulation/update occurs here.
+    fn contact_snapshot(&self) -> Value {
+        let state = self.state();
+        let mut bones = BTreeMap::new();
+        let mut mixers = BTreeMap::new();
+        let mut wrapper = Value::Null;
+        if let Some(scene) = self.engine.scene_manager.active_scene() {
+            for (root, mixer) in &scene.animation_mixers {
+                let actions: BTreeMap<_, _> = mixer
+                    .actions()
+                    .map(|(handle, action)| {
+                        (
+                            format!("{handle:?}"),
+                            json!({"time":action.time,"time_scale":action.time_scale,
+                        "weight":action.weight,"enabled":action.enabled,"paused":action.paused,
+                        "loop_mode":format!("{:?}",action.loop_mode)}),
+                        )
+                    })
+                    .collect();
+                mixers.insert(
+                    format!("{root:?}"),
+                    json!({"time":mixer.time,"time_scale":mixer.time_scale,
+                    "enabled":mixer.enabled,"registered_actions":actions}),
+                );
+            }
+            for (_, skin) in &scene.skins {
+                if let Some(skeleton) = scene.skeleton_pool.get(skin.skeleton) {
+                    for &bone in &skeleton.bones {
+                        if let Some(node) = scene.node(bone) {
+                            let pose = &node.transform;
+                            bones.insert(format!("{bone:?}"), json!({
+                                "position":pose.position.to_array(),
+                                "rotation":pose.rotation.to_array(),"scale":pose.scale.to_array(),
+                            }));
+                        }
+                    }
+                }
+            }
+            if let Some(placement) = scene.find_node_by_name("Player placement")
+                && let Some(node) = scene.node(placement)
+                && let Some(root) = node.children().first().and_then(|&root| scene.node(root))
+            {
+                wrapper = json!({"position":root.transform.position.to_array(),
+                    "rotation":root.transform.rotation.to_array(),"scale":root.transform.scale.to_array()});
+            }
+        }
+        let bone_trs_finite = bones.values().all(|pose| {
+            ["position", "rotation", "scale"].iter().all(|key| {
+                pose[*key].as_array().is_some_and(|values| {
+                    values
+                        .iter()
+                        .all(|value| value.as_f64().is_some_and(f64::is_finite))
+                })
+            })
+        });
+        json!({"controller":subset(&state,&["center","eye","feet","forward","velocity",
+            "ground_normal","mode","events","event_bits","displacement","contacts",
+            "total_contacts","jumped","landed","accepted_frames","pending_frames",
+            "ready","spawned","pending","placement_feet","camera_world"]),
+            "bone_local_trs":bones,"bone_local_trs_finite":bone_trs_finite,
+            "actual_mixer_actions":mixers,
+            "wrapper":wrapper,"grounding":state["grounding"]})
+    }
+
     fn check(&mut self, name: &str, passed: bool, observed: Value, expected: &str) {
         self.checks.push(
             json!({"name": name, "passed": passed, "observed": observed, "expected": expected}),
@@ -455,7 +520,30 @@ impl Harness {
             .map(|_| self.engine.request_frame_readback())
             .transpose()
             .map_err(error)?;
+        let contact_before = std::env::args()
+            .any(|arg| arg == "--slope-capture")
+            .then(|| self.contact_snapshot());
         self.demo.render_frame(&mut self.engine);
+        let contact_evidence = contact_before.map(|before| {
+            let after = self.contact_snapshot();
+            let bound = after["grounding"]["bound"] == true;
+            let wrapper_y_only = !bound || (before["wrapper"]["position"][0] == after["wrapper"]["position"][0]
+                && before["wrapper"]["position"][2] == after["wrapper"]["position"][2]
+                && before["wrapper"]["rotation"] == after["wrapper"]["rotation"]
+                && before["wrapper"]["scale"] == after["wrapper"]["scale"]);
+            let pending_held = after["controller"]["pending"] != true || !bound
+                || (after["grounding"]["held"] == true
+                    && before["grounding"]["offset"] == after["grounding"]["offset"]
+                    && before["wrapper"] == after["wrapper"]);
+            json!({"bound":bound,"bone_count":after["bone_local_trs"].as_object().map_or(0,|rows|rows.len()),
+                "controller_unchanged":before["controller"]==after["controller"],
+                "all_bone_local_trs_finite":before["bone_local_trs_finite"]==true&&after["bone_local_trs_finite"]==true,
+                "all_bone_local_trs_unchanged":before["bone_local_trs"]==after["bone_local_trs"],
+                "actual_mixer_actions_unchanged":before["actual_mixer_actions"]==after["actual_mixer_actions"],
+                "wrapper_y_only":wrapper_y_only,"pending_visual_held":pending_held,
+                "before_wrapper":before["wrapper"],"after_wrapper":after["wrapper"],
+                "scope":"Immediately around normal render_frame/finish_presentation, after the single ordinary Engine update. All bound local bone TRS and real action time/weight/state are compared exactly; private controller accumulator state is not exported."})
+        });
         if request.is_some() || self.frames.len().is_multiple_of(3) {
             self.wait_gpu()?;
         }
@@ -482,6 +570,9 @@ impl Harness {
                 "linear": {"drawn_meshes": linear.drawn_meshes, "settled": linear.is_settled, "last_error": linear.last_error},
             },
         }));
+        if let Some(evidence) = contact_evidence {
+            self.frames.last_mut().unwrap()["visual_contact_invariance"] = evidence;
+        }
         if let (Some(request), Some(image_name)) = (request, image_name) {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut image = loop {
@@ -524,6 +615,11 @@ impl Harness {
         let mut stable = 0;
         for _ in 0..1800 {
             let state = self.step(scenario, None)?;
+            if state["spawned"] == false && state["collision"]["spawn_rejected"] == true {
+                return Err(error(format!(
+                    "{scenario}: initial spawn candidate was rejected; this is not a streaming wait"
+                )));
+            }
             let ready = self.demo.player.as_ref().unwrap().ready()
                 && state["pending"] == false
                 && mode(&state) == "Grounded"
@@ -3582,7 +3678,229 @@ impl Harness {
         Ok(())
     }
 
+    fn slope_route(&mut self, side: &str, x: f32, z: f32, display_hz: u32) -> myth::Result<()> {
+        let prefix = format!("slope-{side}-{display_hz}hz");
+        // The height estimate only proposes an initial spawn above a natural
+        // slope. After reset, every position/contact comes from normal input.
+        let eye_y = (super::world::height(f64::from(x), f64::from(z)) as f32 + 12.).max(24.);
+        let initial = self.reset(
+            &format!("{prefix}-spawn"),
+            Vec3::new(x, eye_y, z),
+            Vec3::new(x - 10., eye_y, z),
+        )?;
+        self.check_character_ready(&initial)?;
+        let first = self.frames.len();
+        let dt = 1. / display_hz as f32;
+        let phases: [(&str, u32, &[Key], bool); 12] = [
+            ("walk-forward", 45, &[Key::W], false),
+            ("run-forward", 60, &[Key::W], true),
+            ("run-reverse", 60, &[Key::S], true),
+            ("walk-reverse", 45, &[Key::S], false),
+            ("cross-left", 60, &[Key::A], false),
+            ("cross-right", 60, &[Key::D], false),
+            ("run-turn", 60, &[Key::W, Key::D], true),
+            ("stop", 45, &[], false),
+            ("jump", 1, &[Key::Space], false),
+            ("land", 90, &[], false),
+            ("walk-return", 60, &[Key::S], false),
+            ("final-stop", 30, &[], false),
+        ];
+        let mut held = Vec::new();
+        let mut previous = initial.clone();
+        let mut limited = Vec::new();
+        let mut slope_frames = 0;
+        let mut pending = 0;
+        let mut pending_valid = true;
+        let mut recovered = false;
+        let mut maximum_required = 0_f64;
+        let mut minimum_residual = f64::INFINITY;
+        let mut invalid = Vec::new();
+        let mut maximum_travel = 0_f64;
+        for (stage, nominal, keys, running) in phases {
+            for &key in &held {
+                if !keys.contains(&key) {
+                    self.engine.input.inject_key(key, ButtonState::Released);
+                }
+            }
+            for &key in keys {
+                if !held.contains(&key) {
+                    self.engine.input.inject_key(key, ButtonState::Pressed);
+                }
+            }
+            held = keys.to_vec();
+            self.select_running_input(running);
+            // One documented source-cache eviction exercises real missing-page
+            // holds. It does not change controls, transforms or animation data.
+            if stage == "cross-left" {
+                self.demo.player.as_mut().unwrap().clear_collision();
+            }
+            let count = if stage == "jump" {
+                1
+            } else {
+                (nominal * display_hz).div_ceil(60)
+            };
+            for local in 0..count {
+                let image = (local == count - 1).then(|| format!("{prefix}-{stage}"));
+                let state = self.step_dt(&format!("{prefix}-{stage}"), image.as_deref(), dt)?;
+                self.engine
+                    .input
+                    .inject_key(Key::ShiftLeft, ButtonState::Released);
+                let grounding = &state["grounding"];
+                let offset = grounding["offset"].as_f64();
+                let required = grounding["required_offset"].as_f64();
+                let residual = grounding["sample_min_plane_distance"].as_f64();
+                let feet = vector(&state, "feet")?;
+                let start = vector(&initial, "feet")?;
+                maximum_travel = maximum_travel.max((feet[0] - start[0]).hypot(feet[2] - start[2]));
+                if state["pending"] == true {
+                    pending += 1;
+                    let keys = &[
+                        "center",
+                        "eye",
+                        "feet",
+                        "velocity",
+                        "mode",
+                        "placement_feet",
+                        "camera_world",
+                        "bone_pose_hash",
+                        "accepted_frames",
+                    ];
+                    pending_valid &= subset(&state, keys) == subset(&previous, keys)
+                        && grounding["held"] == true
+                        && grounding["offset"] == previous["grounding"]["offset"];
+                } else {
+                    recovered |= previous["pending"] == true && state["ready"] == true;
+                    if mode(&state) == "Grounded" {
+                        let normal = vector(&state, "ground_normal")?;
+                        slope_frames += usize::from(normal[1] < 0.9);
+                        maximum_required = maximum_required.max(required.unwrap_or(0.));
+                        minimum_residual = minimum_residual.min(residual.unwrap_or(f64::INFINITY));
+                        let is_limited = grounding["limited"] == true;
+                        let valid = grounding["bound"] == true
+                            && grounding["held"] == false
+                            && offset
+                                .is_some_and(|v| v.is_finite() && (0. ..=0.180_001).contains(&v))
+                            && required.is_some_and(|v| v.is_finite() && v >= 0.)
+                            && residual.is_some_and(|v| v.is_finite())
+                            && required.is_some_and(|v| {
+                                if is_limited { v > 0.18 } else { v <= 0.180_001 }
+                            })
+                            && (!is_limited || offset.is_some_and(|v| (v - 0.18).abs() < 0.000_01))
+                            && (is_limited || residual.is_some_and(|v| v >= -0.001));
+                        if !valid {
+                            invalid.push(json!({"frame":self.frames.len()-1,"stage":stage,"grounding":grounding}));
+                        }
+                        if is_limited {
+                            limited.push(json!({"frame":self.frames.len()-1,"stage":stage,
+                            "feet":state["feet"],"normal":state["ground_normal"],"required_offset":required,
+                            "offset":offset,"residual":residual,"animation":state["animation"]}));
+                        }
+                    }
+                }
+                if mode(&state) == "Stuck"
+                    || !state["last_error"].is_null()
+                    || !state["collision"]["last_error"].is_null()
+                {
+                    invalid.push(json!({"frame":self.frames.len()-1,"mode":state["mode"],"error":state["last_error"],"collision_error":state["collision"]["last_error"]}));
+                }
+                previous = state;
+            }
+        }
+        self.engine.input.release_all_inputs();
+        let invariance: Vec<_> = self.frames[first..]
+            .iter()
+            .map(|frame| &frame["visual_contact_invariance"])
+            .collect();
+        let invariant = !invariance.is_empty()
+            && invariance.iter().all(|row| {
+                row["bound"] == true
+                    && row["bone_count"].as_u64().is_some_and(|n| n >= 10)
+                    && row["controller_unchanged"] == true
+                    && row["all_bone_local_trs_unchanged"] == true
+                    && row["all_bone_local_trs_finite"] == true
+                    && row["actual_mixer_actions_unchanged"] == true
+                    && row["wrapper_y_only"] == true
+                    && row["pending_visual_held"] == true
+            });
+        let invariant_observed = json!({"compared_frames":invariance.len(),"failures":invariance.iter().filter(|row|
+            row["controller_unchanged"]!=true||row["all_bone_local_trs_unchanged"]!=true||row["all_bone_local_trs_finite"]!=true
+                ||row["actual_mixer_actions_unchanged"]!=true||row["wrapper_y_only"]!=true||row["pending_visual_held"]!=true).take(8).collect::<Vec<_>>()});
+        let route = &self.frames[first..];
+        let jump_pulse = route
+            .iter()
+            .position(|frame| frame["scenario"] == format!("{prefix}-jump"));
+        let takeoff = jump_pulse.and_then(|pulse| {
+            route
+                .iter()
+                .enumerate()
+                .skip(pulse)
+                .find_map(|(index, frame)| (frame["player"]["jumped"] == true).then_some(index))
+        });
+        let contact = takeoff.and_then(|jump| {
+            route
+                .iter()
+                .enumerate()
+                .skip(jump + 1)
+                .find_map(|(index, frame)| (frame["player"]["landed"] == true).then_some(index))
+        });
+        let airborne = takeoff.zip(contact).is_some_and(|(jump, land)| {
+            route[jump..=land]
+                .iter()
+                .any(|frame| mode(&frame["player"]) == "Airborne")
+        });
+        let jump_valid = takeoff.is_some()
+            && contact.is_some()
+            && airborne
+            && mode(&previous) == "Grounded"
+            && previous["pending"] == false
+            && previous["ready"] == true;
+        let jump_observed = json!({"space_pulse_frame":jump_pulse.map(|index|first+index),
+            "actual_takeoff_frame":takeoff.map(|index|first+index),
+            "actual_contact_frame":contact.map(|index|first+index),
+            "airborne_between_takeoff_and_contact":airborne,
+            "jumped_event_count_after_space":jump_pulse.map(|pulse|route[pulse..].iter().filter(|frame|frame["player"]["jumped"]==true).count()),
+            "landed_event_count_after_takeoff":takeoff.map(|jump|route[jump..].iter().filter(|frame|frame["player"]["landed"]==true).count()),
+            "takeoff_to_contact_seconds":takeoff.zip(contact).map(|(jump,land)|route[jump+1..=land].iter().map(|frame|frame["display_dt"].as_f64().unwrap_or(0.)).sum::<f64>()),
+            "maximum_feet_height_after_takeoff":takeoff.map(|jump|route[jump..contact.map_or(route.len(),|land|land+1)].iter().filter_map(|frame|frame["player"]["feet"][1].as_f64()).fold(f64::NEG_INFINITY,f64::max)),
+            "takeoff_feet":takeoff.map(|index|&route[index]["player"]["feet"]),
+            "contact_feet":contact.map(|index|&route[index]["player"]["feet"]),
+            "final_mode":previous["mode"],"final_ready":previous["ready"],"final_pending":previous["pending"]});
+        self.check(&format!("{prefix}-bounded-presentation"),invalid.is_empty()&&slope_frames>10&&maximum_travel>2.,
+            json!({"grounded_slope_frames":slope_frames,"maximum_travel_m":maximum_travel,
+                "maximum_required_offset_m":maximum_required,"minimum_plane_residual_m":minimum_residual,
+                "limited_frames":limited.len(),"limited_samples":limited.iter().take(12).collect::<Vec<_>>(),
+                "invalid_frames":invalid.iter().take(12).collect::<Vec<_>>()}),
+            "real input reaches walkable slopes; all Ready contact calculations remain finite and wrapper lift stays within 18cm. Limited frames report their residual explicitly and are NOT accepted as sole clearance, per-foot contact or absence of penetration");
+        self.check(&format!("{prefix}-render-is-observation-only-for-physics-and-animation"),invariant,
+            invariant_observed,
+            "around finish_presentation, exported controller state/events, every bound bone local TRS and actual mixer clocks/weights remain exactly equal; only model-wrapper Y and derived world/skin transforms may change");
+        self.check(&format!("{prefix}-real-missing-page-hold-and-recovery"),pending>0&&pending_valid&&recovered&&previous["pending"]==false,
+            json!({"pending_frames":pending,"strict_exported_pose_and_offset_held":pending_valid,"recovered_ready":recovered}),
+            "a source cache eviction yields genuine Pending with frozen exported physical pose, animated pose, camera and visual offset, then resumes through ordinary streaming");
+        self.check(&format!("{prefix}-actual-jump-airborne-landing"),jump_valid,jump_observed,
+            "after the Space input pulse, a real JUMPED event precedes observable Airborne and a later LANDED event; the route finishes Ready/Grounded. A zero-substep display frame may defer takeoff to the next fixed step; sending Space alone cannot pass");
+        self.scenarios.push(json!({"name":prefix,"display_hz":display_hz,"first_frame":first,"last_frame":self.frames.len()-1,
+            "initial":compact_state(&initial,true),"final":compact_state(&previous,true),
+            "limited_rows":limited,"maximum_required_offset_m":maximum_required,
+            "scope":"One initial reset from a source-height estimate, followed exclusively by W/S/A/D, one-frame Shift selection edges, stop and Space. One source-cache eviction exercises actual missing-page behavior. No teleport, force pose, controller mutation, bone changes or animation clock assignment in the route; input harness, not OS input or a naturalness/clearance acceptance."}));
+        Ok(())
+    }
+
     fn validate(&mut self) -> myth::Result<()> {
+        if std::env::args().any(|arg| arg == "--slope-capture") {
+            for hz in [60, 30, 120] {
+                self.slope_route("west", 178., 270., hz)?;
+                self.slope_route("east", 366., 322., hz)?;
+            }
+            let exceed: Vec<_> = self.frames.iter().filter(|frame|
+                frame["player"]["grounding"]["required_offset"].as_f64().is_some_and(|v|v>0.5)).map(|frame|
+                json!({"frame":frame["frame"],"scenario":frame["scenario"],"feet":frame["player"]["feet"],
+                    "grounding":frame["player"]["grounding"]})).collect();
+            self.check("slope-route-exercises-former-fatal-lift",!exceed.is_empty(),
+                json!({"frames_above_old_0_5m_fatal_threshold":exceed.len(),"samples":exceed.iter().take(8).collect::<Vec<_>>()}),
+                "the actual input route reaches a finite support-plane requirement above the former 0.5m panic threshold; merely staying on flat bridge ground cannot pass");
+            return self.wait_gpu();
+        }
         if std::env::args().any(|arg| arg == "--gait-review-capture") {
             self.gait_review()?;
             return self.wait_gpu();
@@ -3770,17 +4088,22 @@ pub fn run() -> myth::Result<()> {
         && !harness.checks.is_empty()
         && harness.checks.iter().all(|check| check["passed"] == true);
     let locomotion = std::env::args().any(|arg| arg == "--locomotion-capture");
+    let slope = std::env::args().any(|arg| arg == "--slope-capture");
     let output = harness.demo.options.output.join(if gait_review {
         "gait-review.json"
     } else if locomotion {
         "locomotion-validation.json"
+    } else if slope {
+        "slope-validation.json"
     } else {
         "play-validation.json"
     });
     let experience = std::env::args().any(|arg| arg == "--experience-capture");
     let map_migration = harness.demo.map_migration.clone();
     let graphics = harness.demo.graphics.snapshot(&harness.engine);
-    let scope = if gait_review {
+    let scope = if slope {
+        "Two natural valley slopes, each at 60/30/120Hz. One initial source-height spawn estimate, ordinary W/S/A/D and Shift-toggle walk/run, turning/stopping and Space jump/landing. One documented real source-cache eviction per route proves Pending hold/recovery. Exact exported controller/events, every bound bone local TRS and actual action clocks/weights are compared immediately before and after normal finish_presentation. Finite whole-model lift is limited to 18cm; larger local-plane requirements and unresolved negative residuals are explicitly recorded and are not accepted as per-foot contact or absence of terrain penetration. Source-plane approximation stability only, not naturalness, full foot IK, OS/manual operation or an FPS benchmark. Original map remains unchanged; known Cedar bridge-clearance migration is reported separately."
+    } else if gait_review {
         "Continuous native idle/walk/run/walk/stop footage at 60Hz simulation with 30fps engine readbacks. No jump or landing animation acceptance. Human visual review and an independent source/export pose audit are required; collision and pose-change checks cannot establish naturalness. Not OS input or an FPS benchmark."
     } else if locomotion {
         "Three uninterrupted walk/run/walk/stop/rapid-Shift-reversals/moving-jump/landing-resume/stop routes at 60, 30 and 120 Hz. Each route resets only before its initial settle and preserves held key states throughout adjacent phases. Actual steady feet travel/time and velocity are checked against configured speeds, and actual dominant gait clock advances including wraps are compared with travel divided by unchanged source stride; tuned ground playback is distinct from native 1x air timing. Two rapid Shift on/off rounds interrupt unfinished blends; actual enabled mixer action contributions are summed independently of the presentation's mirror weights. Physical travel, jump/contact and continued movement are checked independently of requested clip names. Actual evaluated named joint world positions and local quaternions are sampled after rendering; loose delta limits detect broken poses, not naturalness. Real dominant gait loop boundaries and foot/toe joint trajectories are recorded. Foot joint origins are not verified sole contact markers, so this report makes no foot locking or foot-slide threshold claim. Selected raw GPU screenshots require visual review. This is not an FPS benchmark, OS/manual input playtest, complete gameplay acceptance or an independent validation of the collision algorithm. The original map remains unchanged; any known Cedar bridge-clearance derivation is recorded separately."
@@ -3790,7 +4113,7 @@ pub fn run() -> myth::Result<()> {
         "Bridge traversal, masonry parapet blocking, jumping, real missing-page transaction recovery, selected source-triangle rock and mature fir/broadleaf trunk contact/slide resolution when those families are bound by the map (legacy maps retain explicit trunk-box clearance), a legal 100 ms sprint display frame and 120 Hz ordinary walking across zero-substep display updates. Source triangle checks replay recorded capsule poses with the canonical collision query to validate adapter registration/placement, not the underlying algorithm independently; mature trunks are approached using their actual 0.5..1.5m bark cross-section. Required bound families without a reachable current source fail explicitly. Original map unchanged; any known Cedar bridge-clearance derivation is recorded separately. Selected raw GPU screenshots; all simulation steps and display deltas recorded. This is not a performance baseline, complete gameplay acceptance or an OS/manual playtest."
     };
     std::fs::write(&output, serde_json::to_vec_pretty(&json!({
-        "name": if gait_review { "Cedar Crossing native gait visual review" } else if locomotion { "Cedar Crossing continuous character locomotion validation" } else if experience { "Cedar Crossing character experience validation" } else { "Cedar Crossing grounded character validation" },
+        "name": if slope { "Cedar Crossing slope presentation safety validation" } else if gait_review { "Cedar Crossing native gait visual review" } else if locomotion { "Cedar Crossing continuous character locomotion validation" } else if experience { "Cedar Crossing character experience validation" } else { "Cedar Crossing grounded character validation" },
         "map": harness.demo.options.map,
         "map_migration": map_migration,
         "graphics": graphics,
@@ -3798,8 +4121,8 @@ pub fn run() -> myth::Result<()> {
         "headless": true,
         "input_source": "Myth Input::inject_key -> Showcase::update -> Player -> shared WalkControls and current collision providers; no OS input automation",
         "scope": scope,
-        "fixed_dt": (!locomotion).then_some(DT),
-        "display_rates_hz": locomotion.then_some([60, 30, 120]),
+        "fixed_dt": (!locomotion&&!slope).then_some(DT),
+        "display_rates_hz": (locomotion||slope).then_some([60, 30, 120]),
         "physics_fixed_dt": DT,
         "passed": passed,
         "visual_quality_accepted": false,

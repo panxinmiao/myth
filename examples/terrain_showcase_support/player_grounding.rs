@@ -207,8 +207,12 @@ impl Grounding {
             if !world.is_finite() {
                 return Err(error("non-finite evaluated contact point"));
             }
+            let plane_distance = (world - support).dot(normal);
+            if !plane_distance.is_finite() {
+                return Err(error("non-finite evaluated support-plane distance"));
+            }
             min_y = min_y.min(world.y);
-            min_plane_distance = min_plane_distance.min((world - support).dot(normal));
+            min_plane_distance = min_plane_distance.min(plane_distance);
         }
         Ok(Sample {
             min_y,
@@ -240,7 +244,8 @@ impl Grounding {
                 .ok_or_else(|| error("contact placement missing"))?,
         );
         let parent_up = parent_world.transform_vector3(Vec3::Y);
-        if !parent_up.is_finite()
+        if !parent_world.is_finite()
+            || !parent_up.is_finite()
             || parent_up.x.abs() > 0.000_1
             || parent_up.z.abs() > 0.000_1
             || !(0.1..=10.).contains(&parent_up.y)
@@ -267,15 +272,16 @@ impl Grounding {
         } else {
             0.
         };
-        if !required.is_finite() || required > 0.5 || (normal.y >= 0.98 && required > MAX_LIFT) {
-            return Err(error(format!(
-                "contact requires {required:.4}m lift, outside the supported visual range (normal.y={:.4})",
-                normal.y
-            )));
+        if !required.is_finite() {
+            return Err(error("non-finite support-plane correction"));
         }
-        // A finite local tangent plane is only an approximation to terrain
-        // under the two separate feet. Preserve play on steep slopes without
-        // pretending a bounded whole-body lift provides per-foot IK there.
+        // This infinite plane is an approximation at the interpolated model
+        // placement, using the current physical support normal. A valid stride
+        // can extend beyond that local surface, especially across slope seams.
+        // Exceeding the visual budget is therefore a limited fit, not evidence
+        // of invalid skinning or a collision failure. Keep the wrapper bounded
+        // and report the remaining plane error; never manufacture physical
+        // support or claim per-foot terrain contact from this approximation.
         let limited = required > MAX_LIFT;
         let desired = required.min(MAX_LIFT);
         let dt = dt.clamp(0., 0.1);
@@ -312,6 +318,8 @@ impl Grounding {
             "sample_audit_max_error_mm": self.contract.max_support_error_mm,
             "offset": self.offset, "required_offset": required,
             "desired_offset": desired, "max_offset": MAX_LIFT, "limited": limited,
+            "fit": if limited { "limited-support-plane" } else { "within-visual-budget" },
+            "unresolved_plane_clearance_m": (clearance - after.min_plane_distance).max(0.),
             "clearance": clearance,
             "sample_min_world_y": after.min_y,
             "uncorrected_min_plane_distance": uncorrected,

@@ -64,6 +64,19 @@ python scripts/prepare-terrain-showcase-mixamo.py --manifest .local-showcase/mix
 
 足底合同绑定最终 GLB 哈希及实际衣靴蒙皮点。正常动画更新后，以实际骨骼矩阵和 inverse bind 计算接触范围，仅对独立模型根节点作有界竖直视觉修正，最多抬升 18cm；不再推进动画，不修改胶囊、相机、地图或碰撞覆盖。它不是逐脚 IK，也不保证任意坡面双脚贴合或无滑步。
 
+合法坡面的平面外推不再作为致命错误。此前 `normal.y=0.7972`（约 37°）的正常跑步姿态便可触发 `contact requires ... lift`：独立求值原始 Run 在 0.5 秒、朝向 +X、法线 `[0.6037153, 0.7972, 0]` 时，仅真实脚趾顶点就需要约 0.521m 的整身竖直修正，超过旧版 0.5m 错误阈值。这不表示模型损坏，也不是实际地形穿透量；局部无限平面和整身抬升不能保证跨坡步幅的双脚贴合。
+
+当前保留 18cm 上限，需求超限时记录 `fit=limited-support-plane`、`required_offset`、`limited` 和 `unresolved_plane_clearance_m`，继续正常物理与动画。剩余平面间隙不足不会计为贴地通过；模型哈希、骨骼绑定、变换及非有限数值仍严格检查。以下专用入口使用真实引擎输入，覆盖河谷两侧坡面、30/60/120Hz、走跑转向和起落，并逐帧比较视觉修正前后的控制器、全部本地骨骼 TRS 及真实 mixer/action 时钟；不是系统键盘或逐脚 IK 验收：
+
+```powershell
+$map = "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene"
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --map $map --slope-capture --headless --output .local-showcase/slope-contact
+```
+
+2026-10-19 使用用户实际的 `target/release/examples/terrain_showcase.exe` 验证：原地图与 `CedarCrossingMixedForestV2` 的最终坡面路线均为 **39/39 项通过、6,098 帧、78 张图**，各有 31 个 Ready/Grounded 帧实际超过旧 0.5m 阈值，最大需求为 0.596679m。两侧自然坡面初始候选位于 `[178,270]` 与 `[366,322]`，随后只使用正常输入。逐帧核对控制器、67 个骨骼本地 TRS 和全部真实 mixer/action 状态均不被视觉完成阶段改变；从首个修正前模型节点 Y 独立测得实际最大抬升为 0.180000007m，未只依赖日志中的 offset 数值。
+
+最终记录位于本机 `E:/3dgs/output/myth-terrain-contact-20261019/original-slope-v3/` 与 `mixed-forest-slope/`，各有 `slope-validation.json`、实际引擎 PNG 及 `actual-wrapper-audit.json`。同次原地图桥面连续回归 `original-flat-locomotion/locomotion-validation.json` **64/64 项通过**，共 3,758 帧、400 张图；Ready 平地帧没有 `limited`，原严格接触、走跑切换与起落判据继续生效。两张输入地图哈希保持不变。以上为离屏引擎输入检查，不是新一轮系统键盘操作、FPS 测量或陡坡逐脚贴合验收。
+
 接触检查将真实动画鞋底与正常插值位置分开记录，按物理 feet 参照平面检查 **35mm** 范围，并明确允许现有一固定步的渲染插值延迟。该参照本身包含胶囊 skin 和接触余量形成的约 16mm 离地间隔，不能称为独立测得的几何地板。旧 v2 的 42 项基础检查曾遗漏鞋底悬空和提前吸地，最终结果使用补齐接触检查并修复后的实际引擎重跑。
 
 ## 原速版本的实际引擎验证（2026-10-18）
