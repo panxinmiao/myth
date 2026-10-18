@@ -2,6 +2,7 @@
 //! heightfield, vegetation and river/bridge streams. See docs/zh/guide/terrain-showcase.md.
 //! --assets CACHE --output FOLDER [--headless|--capture] [--camera 0|1|2] [--no-ssao]
 //! Native map: --features terrain,scene-io -- --headless --export-map FOLDER --assets CACHE
+//! Open map: --features terrain,scene-io -- --map FOLDER/CedarCrossing.mythscene
 //! Interactive: right mouse look, WASD fly, Q/E down/up, Shift sprint, 1/2/3 views.
 #[path = "terrain_showcase_support/bridge.rs"]
 mod bridge;
@@ -33,6 +34,7 @@ struct Options {
     capture: bool,
     camera: usize,
     ssao: bool,
+    map: Option<PathBuf>,
     export_map: Option<PathBuf>,
 }
 fn options() -> Options {
@@ -44,10 +46,15 @@ fn options() -> Options {
             .cloned()
     };
     let headless = args.iter().any(|s| s == "--headless");
+    let map = value("--map").map(PathBuf::from);
     let export_map = value("--export-map").map(PathBuf::from);
     assert!(
-        export_map.is_none() || cfg!(feature = "scene-io"),
-        "Native map export requires --features terrain,scene-io"
+        map.is_none() || export_map.is_none(),
+        "--map and --export-map are mutually exclusive"
+    );
+    assert!(
+        (map.is_none() && export_map.is_none()) || cfg!(feature = "scene-io"),
+        "Native map loading/export requires --features terrain,scene-io"
     );
     let assets: PathBuf = value("--assets")
         .or_else(|| std::env::var("MYTH_TERRAIN_SHOWCASE_ASSETS").ok())
@@ -56,12 +63,16 @@ fn options() -> Options {
     // Content prototype URIs are published into sidecars. Bind them to the
     // actual asset directory, not to the caller's working directory or the
     // eventual Save As destination of the editable terrain document.
-    let assets = assets.canonicalize().unwrap_or_else(|error| {
-        panic!(
-            "Showcase asset directory {}: {error}. Run the fetch and prepare scripts first.",
-            assets.display()
-        )
-    });
+    let assets = if map.is_none() {
+        assets.canonicalize().unwrap_or_else(|error| {
+            panic!(
+                "Showcase asset directory {}: {error}. Run the fetch and prepare scripts first.",
+                assets.display()
+            )
+        })
+    } else {
+        assets
+    };
     Options {
         assets,
         output: value("--output")
@@ -70,9 +81,13 @@ fn options() -> Options {
         headless,
         capture: headless || args.iter().any(|s| s == "--capture"),
         camera: value("--camera")
-            .map(|s| s.parse::<usize>().expect("camera 0-2").min(2))
+            .map(|s| {
+                s.parse::<usize>()
+                    .expect("camera index must be a non-negative integer")
+            })
             .unwrap_or(0),
         ssao: !args.iter().any(|s| s == "--no-ssao"),
+        map,
         export_map,
     }
 }
@@ -81,6 +96,43 @@ const VIEWS: [(&str, [f32; 3], [f32; 3]); 3] = [
     ("river-walk", [297., 8.7, 174.], [269., 10., 224.]),
     ("valley-overlook", [176., 72., 147.], [270., 20., 280.]),
 ];
+
+struct View {
+    name: String,
+    camera: NodeHandle,
+    eye: Vec3,
+    target: Vec3,
+    near: f32,
+    projection: ProjectionType,
+    local_transform: Option<Transform>,
+}
+
+fn configure_renderer(engine: &mut Engine) {
+    engine.renderer.set_render_path(RenderPath::HighFidelity);
+    #[cfg(feature = "rdg_bench_support")]
+    engine.renderer.set_rdg_gpu_timing_sample_interval(1);
+    let mut config = TerrainRenderConfig::default();
+    config.camera_focus.load_radius_m = 180.;
+    config.camera_focus.unload_radius_m = 230.;
+    config.camera_focus.max_error_pixels = 2.;
+    config.runtime.max_pages = 512;
+    config.runtime.max_material_pages = 1024;
+    // Four 2K photographed layers share immutable arrays across patches.
+    // Allow the source + packed array peak during first compilation.
+    config.material_profile.detail_fade_start_m = 80.;
+    config.material_profile.detail_fade_end_m = 320.;
+    config.material_profile.macro_period_m = [96., 112.];
+    config.material_profile.macro_strength = 0.065;
+    config.material_profile.max_preparation_bytes = 512 * 1024 * 1024;
+    config.material_profile.max_page_texture_bytes = 256 * 1024 * 1024;
+    config.max_material_cpu_bytes = 384 * 1024 * 1024;
+    config.max_gpu_texture_bytes = 512 * 1024 * 1024;
+    config.max_upload_bytes_per_frame = 192 * 1024 * 1024;
+    config.content.residency.max_pages = 512;
+    config.linear.residency.load_distance_m = 350.;
+    config.linear.residency.unload_distance_m = 420.;
+    engine.renderer.set_terrain_config(config).unwrap();
+}
 fn physical(assets: &myth::assets::AssetServer, path: &Path, id: &str) -> MaterialHandle {
     let texture = |suffix: &str, color| {
         assets.load_texture(
@@ -187,6 +239,7 @@ fn water_normal(assets: &myth::assets::AssetServer) -> TextureHandle {
 
 struct Showcase {
     options: Options,
+    views: Vec<View>,
     camera: NodeHandle,
     pending: Option<TerrainInstance>,
     prefabs: Vec<(world::Model, PrefabHandle)>,
@@ -202,11 +255,41 @@ struct Showcase {
     phase: usize,
     done: bool,
     submitted_frames: u64,
-    haze: myth::renderer::graph::core::TemplateFullscreenPass,
+    haze: Option<myth::renderer::graph::core::TemplateFullscreenPass>,
+    haze_near: Option<f32>,
 }
 impl Showcase {
     fn create(engine: &mut Engine) -> Self {
         let options = options();
+        #[cfg(feature = "scene-io")]
+        if let Some(path) = &options.map {
+            let path = path.canonicalize().expect("Native map file not found");
+            println!("Opening native map: {}", path.display());
+            let loaded = map::load(engine, &path).expect("Native map loading failed");
+            configure_renderer(engine);
+            if !options.ssao {
+                engine
+                    .scene_manager
+                    .active_scene_mut()
+                    .unwrap()
+                    .ssao
+                    .set_enabled(false);
+            }
+            let views = loaded
+                .cameras
+                .into_iter()
+                .map(|camera| View {
+                    name: camera.name,
+                    camera: camera.node,
+                    eye: camera.eye,
+                    target: camera.target,
+                    near: camera.near,
+                    projection: camera.projection,
+                    local_transform: Some(camera.local_transform),
+                })
+                .collect();
+            return Self::ready(engine, options, views, None, vec![]);
+        }
         let runtime: world::RuntimeAssets = serde_json::from_slice(&std::fs::read(options.assets.join("runtime.json")).expect("Missing showcase assets. Run fetch-terrain-showcase-assets.py and prepare-terrain-showcase-assets.py; see the showcase guide.")).unwrap();
         assert_eq!(
             runtime.preparation_version, 2,
@@ -240,31 +323,7 @@ impl Showcase {
             &runtime.models,
             options.export_map.as_ref().map(|_| "../assets"),
         );
-        engine.renderer.set_render_path(RenderPath::HighFidelity);
-        let haze = haze::create(engine);
-        #[cfg(feature = "rdg_bench_support")]
-        engine.renderer.set_rdg_gpu_timing_sample_interval(1);
-        let mut config = TerrainRenderConfig::default();
-        config.camera_focus.load_radius_m = 180.;
-        config.camera_focus.unload_radius_m = 230.;
-        config.camera_focus.max_error_pixels = 2.;
-        config.runtime.max_pages = 512;
-        config.runtime.max_material_pages = 1024;
-        // Four 2K photographed layers share the immutable layer arrays across
-        // patches. Allow the first compilation's source + packed array peak.
-        config.material_profile.detail_fade_start_m = 80.;
-        config.material_profile.detail_fade_end_m = 320.;
-        config.material_profile.macro_period_m = [96., 112.];
-        config.material_profile.macro_strength = 0.065;
-        config.material_profile.max_preparation_bytes = 512 * 1024 * 1024;
-        config.material_profile.max_page_texture_bytes = 256 * 1024 * 1024;
-        config.max_material_cpu_bytes = 384 * 1024 * 1024;
-        config.max_gpu_texture_bytes = 512 * 1024 * 1024;
-        config.max_upload_bytes_per_frame = 192 * 1024 * 1024;
-        config.content.residency.max_pages = 512;
-        config.linear.residency.load_distance_m = 350.;
-        config.linear.residency.unload_distance_m = 420.;
-        engine.renderer.set_terrain_config(config).unwrap();
+        configure_renderer(engine);
         let handle = engine.assets.load_terrain(path).unwrap();
         let mut terrain = TerrainInstance::new(handle);
         for (slot, id) in [
@@ -382,11 +441,40 @@ impl Showcase {
         let camera = scene.add_camera(camera);
         scene.set_name(camera, VIEWS[0].0);
         scene.active_camera = Some(camera);
+        let views = VIEWS
+            .into_iter()
+            .map(|(name, eye, target)| View {
+                name: name.into(),
+                camera,
+                eye: Vec3::from_array(eye),
+                target: Vec3::from_array(target),
+                near: 0.1,
+                projection: ProjectionType::Perspective,
+                local_transform: None,
+            })
+            .collect();
+        Self::ready(engine, options, views, Some(terrain), prefabs)
+    }
+    fn ready(
+        engine: &mut Engine,
+        options: Options,
+        views: Vec<View>,
+        pending: Option<TerrainInstance>,
+        prefabs: Vec<(world::Model, PrefabHandle)>,
+    ) -> Self {
+        assert!(
+            options.camera < views.len(),
+            "--camera {} is out of range for {} map cameras",
+            options.camera,
+            views.len()
+        );
+        std::fs::create_dir_all(&options.output).unwrap();
         let mut demo = Self {
             phase: options.camera,
+            camera: views[options.camera].camera,
             options,
-            camera,
-            pending: Some(terrain),
+            views,
+            pending,
             prefabs,
             eye: Vec3::ZERO,
             yaw: 0.,
@@ -399,17 +487,46 @@ impl Showcase {
             last_timing: 0,
             done: false,
             submitted_frames: 0,
-            haze,
+            haze: None,
+            haze_near: None,
         };
-        demo.view(demo.phase);
+        demo.view(engine, demo.phase);
         println!("Right mouse: look | WASD: move | Q/E: down/up | Shift: sprint | 1/2/3: views");
         demo
     }
-    fn view(&mut self, index: usize) {
-        self.eye = Vec3::from_array(VIEWS[index].1);
-        let dir = (Vec3::from_array(VIEWS[index].2) - self.eye).normalize();
+    fn view(&mut self, engine: &mut Engine, index: usize) {
+        let view = &self.views[index];
+        self.phase = index;
+        self.camera = view.camera;
+        let scene = engine.scene_manager.active_scene_mut().unwrap();
+        scene.active_camera = Some(self.camera);
+        scene
+            .edit_node_transform(self.camera, |transform| {
+                if let Some(authored) = view.local_transform {
+                    transform.position = authored.position;
+                    transform.rotation = authored.rotation;
+                    transform.scale = authored.scale;
+                } else {
+                    transform.position = view.eye;
+                    transform.look_at(view.target, Vec3::Y);
+                }
+            })
+            .unwrap();
+        scene.update_matrix_world();
+        let world = scene.world_transform(self.camera).unwrap();
+        self.eye = Vec3::from(world.translation);
+        let dir = world.transform_vector3(Vec3::NEG_Z).normalize();
         self.yaw = dir.x.atan2(dir.z);
-        self.pitch = dir.y.asin();
+        self.pitch = dir.y.clamp(-1., 1.).asin();
+        if view.projection == ProjectionType::Perspective {
+            if self.haze_near != Some(view.near) {
+                self.haze = Some(haze::create(engine, view.near));
+                self.haze_near = Some(view.near);
+            }
+        } else {
+            self.haze = None;
+            self.haze_near = None;
+        }
     }
     fn forward(&self) -> Vec3 {
         Vec3::new(
@@ -465,20 +582,38 @@ impl Showcase {
             }
         }
         if !self.options.capture {
-            let input = &engine.input;
+            let mut selected = None;
             for (i, key) in [Key::Key1, Key::Key2, Key::Key3].into_iter().enumerate() {
-                if input.get_key_down(key) {
-                    self.view(i);
+                if i < self.views.len() && engine.input.get_key_down(key) {
+                    selected = Some(i);
                 }
             }
-            if input.get_mouse_button(MouseButton::Right) {
-                let delta = input.mouse_delta();
+            if let Some(index) = selected {
+                self.view(engine, index);
+            }
+            // Read the current hierarchy before moving. Idle frames retain the
+            // exact authored TRS, including camera roll and parent transforms.
+            let scene = engine.scene_manager.active_scene_mut().unwrap();
+            scene.update_matrix_world();
+            let world = scene.world_transform(self.camera).unwrap();
+            self.eye = Vec3::from(world.translation);
+            let direction = world.transform_vector3(Vec3::NEG_Z).normalize();
+            self.yaw = direction.x.atan2(direction.z);
+            self.pitch = direction.y.clamp(-1., 1.).asin();
+            let input = &engine.input;
+            let delta = input.mouse_delta();
+            let rotating =
+                input.get_mouse_button(MouseButton::Right) && delta.length_squared() > 0.;
+            if rotating {
                 self.yaw -= delta.x * 0.003;
                 self.pitch = (self.pitch - delta.y * 0.003).clamp(-1.45, 1.45);
             }
             let axis = |a, b| f32::from(input.get_key(a)) - f32::from(input.get_key(b));
             let forward = self.forward();
-            let right = forward.cross(Vec3::Y).normalize();
+            let right = forward
+                .cross(Vec3::Y)
+                .try_normalize()
+                .unwrap_or_else(|| world.transform_vector3(Vec3::X).normalize());
             let movement = forward * axis(Key::W, Key::S)
                 + right * axis(Key::D, Key::A)
                 + Vec3::Y * axis(Key::E, Key::Q);
@@ -489,15 +624,29 @@ impl Showcase {
                 } else {
                     18.
                 };
+            if rotating || movement.length_squared() > 0. {
+                let inverse_parent = scene
+                    .node(self.camera)
+                    .unwrap()
+                    .parent()
+                    .map(|parent| scene.world_transform(parent).unwrap().inverse());
+                let position =
+                    inverse_parent.map_or(self.eye, |inverse| inverse.transform_point3(self.eye));
+                let target = self.eye + self.forward();
+                let up = world.transform_vector3(Vec3::Y).normalize();
+                let target =
+                    inverse_parent.map_or(target, |inverse| inverse.transform_point3(target));
+                let up = inverse_parent.map_or(up, |inverse| inverse.transform_vector3(up));
+                scene
+                    .edit_node_transform(self.camera, |transform| {
+                        transform.position = position;
+                        if rotating {
+                            transform.look_at(target, up);
+                        }
+                    })
+                    .unwrap();
+            }
         }
-        let target = self.eye + self.forward();
-        engine
-            .scene_manager
-            .active_scene_mut()
-            .unwrap()
-            .edit_node(self.camera)
-            .set_position_vec(self.eye)
-            .look_at(target);
         let terrain = engine.renderer.terrain_stats();
         let content = engine.renderer.terrain_content_stats();
         let linear = engine.renderer.terrain_linear_stats();
@@ -545,7 +694,11 @@ impl Showcase {
         {
             self.capture = Some(engine.request_frame_readback().unwrap());
         }
-        haze::render(engine, &self.haze);
+        if let Some(pass) = &self.haze {
+            haze::render(engine, pass);
+        } else {
+            assert!(engine.render_active_scene(), "showcase frame render failed");
+        }
         engine.poll_device();
         self.submitted_frames += 1;
         if self.options.capture && self.submitted_frames.is_multiple_of(3) {
@@ -572,10 +725,20 @@ impl Showcase {
                         pixel.swap(0, 2);
                     }
                 }
-                let path = self
-                    .options
-                    .output
-                    .join(format!("{:02}-{}.png", self.phase, VIEWS[self.phase].0));
+                let path = self.options.output.join(format!(
+                    "{:02}-{}.png",
+                    self.phase,
+                    self.views[self.phase]
+                        .name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        })
+                        .take(80)
+                        .collect::<String>()
+                ));
                 image::save_buffer(
                     &path,
                     &image.pixels,
@@ -585,20 +748,28 @@ impl Showcase {
                 )
                 .unwrap();
                 let content = engine.renderer.terrain_content_stats();
-                assert!(content.tree_instances > 0 && content.rock_instances > 0);
-                if self.phase < 2 {
-                    assert!(
-                        content.grass_instances > 0,
-                        "Near views must exercise the grass stream"
-                    );
+                if self.options.map.is_none() {
+                    assert!(content.tree_instances > 0 && content.rock_instances > 0);
+                    if self.phase < 2 {
+                        assert!(
+                            content.grass_instances > 0,
+                            "Near views must exercise the grass stream"
+                        );
+                    }
                 }
-                self.observations.push(json!({"view": VIEWS[self.phase].0, "image": path, "size": [image.width,image.height], "eye": self.eye.to_array(), "target": VIEWS[self.phase].2, "fov_y_degrees": 44., "terrain": engine.renderer.terrain_stats(), "content": content, "linear": engine.renderer.terrain_linear_stats(), "gpu_total_ms": std::mem::take(&mut self.timings)}));
-                println!("Captured {}", VIEWS[self.phase].0);
+                let scene = engine.scene_manager.active_scene().unwrap();
+                let camera = scene.cameras.get(self.camera).unwrap();
+                let world = scene.world_transform(self.camera).unwrap();
+                let eye = Vec3::from(world.translation);
+                let forward = world.transform_vector3(Vec3::NEG_Z).normalize();
+                let perspective = camera.projection_type() == ProjectionType::Perspective;
+                self.observations.push(json!({"view": self.views[self.phase].name, "image": path, "size": [image.width,image.height], "eye": eye.to_array(), "forward": forward.to_array(), "up": world.transform_vector3(Vec3::Y).normalize().to_array(), "target": if self.options.map.is_some() { eye + forward } else { self.views[self.phase].target }.to_array(), "projection": if perspective { "perspective" } else { "orthographic" }, "near": camera.near(), "fov_y_degrees": perspective.then(|| camera.fov().to_degrees()), "ssao": scene.ssao.enabled, "terrain": engine.renderer.terrain_stats(), "content": content, "linear": engine.renderer.terrain_linear_stats(), "gpu_total_ms": std::mem::take(&mut self.timings)}));
+                println!("Captured {}", self.views[self.phase].name);
                 self.phase += 1;
                 self.capture = None;
                 self.settled = 0;
                 self.started = Instant::now();
-                if self.phase == VIEWS.len() {
+                if self.phase == self.views.len() {
                     engine
                         .renderer
                         .device()
@@ -606,9 +777,9 @@ impl Showcase {
                         .poll(wgpu::PollType::wait_indefinitely())
                         .unwrap();
                     self.done = true;
-                    std::fs::write(self.options.output.join("showcase.json"), serde_json::to_vec_pretty(&json!({"name":"Cedar Crossing", "extent_m":[512,512],"headless":self.options.headless,"ssao":self.options.ssao,"assets": self.options.assets,"views":self.observations, "scope":"Art-directed terrain showcase; CC0 author LOD1 trees, alpha-correct grass/ferns and simplified photographed rocks. Production limits and visual acceptance are recorded separately in the P9 validation report."})).unwrap()).unwrap();
+                    std::fs::write(self.options.output.join("showcase.json"), serde_json::to_vec_pretty(&json!({"name":"Cedar Crossing", "map":self.options.map,"extent_m":self.options.map.is_none().then_some([512,512]),"headless":self.options.headless,"ssao":engine.scene_manager.active_scene().unwrap().ssao.enabled,"assets": self.options.map.is_none().then_some(&self.options.assets),"views":self.observations, "scope":"Terrain showcase host with example aerial perspective. Map mode uses authored native scene state; renderer residency budgets belong to this example. Production limits and visual acceptance are recorded separately in the P9 validation report."})).unwrap()).unwrap();
                 } else {
-                    self.view(self.phase);
+                    self.view(engine, self.phase);
                 }
             }
         }
@@ -635,6 +806,12 @@ impl AppHandler for Showcase {
 }
 fn main() -> myth::Result<()> {
     env_logger::init();
+    // Native SceneIO's asynchronous filesystem needs an entered runtime. Keep
+    // it alive through streaming and the native window event loop as well.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let _runtime_guard = runtime.enter();
     if options().headless {
         let mut engine = Engine::default();
         pollster::block_on(engine.init_headless(1600, 900, None))?;

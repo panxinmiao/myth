@@ -8,7 +8,37 @@
 
 预览为 Myth 的 Release 构建在 1600 × 900 分辨率下直接输出的原始画面。地表纹理、杉树、苔石、草丛、蕨类和 HDR 天空来自下列 CC0 素材；地形高度、河道、道路、桥梁几何、内容分布及光照由本示例生成。完整源素材由锁定清单下载到独立缓存。
 
+## 打开已有原生地图
+
+已有完整地图包时，`terrain_showcase` 可以直接读取 `.mythscene`，也可用于预览编辑器保存后的地图：
+
+```powershell
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene"
+```
+
+此模式从地图及其相对引用加载资源，不需要 `--assets`、原始素材缓存或重新准备 Blender 素材，不调用示例的程序生成和地形构建，也不改写输入地图及资源。移动或分享时需要保留完整 `CedarCrossing` 目录，不能只复制 `.mythscene`。默认保留文件中的相机、材质、灯光、环境和标准效果设置；`--no-ssao` 可显式关闭本次预览的 SSAO。
+
+右键拖动视角，`W/A/S/D` 飞行，`Q/E` 降低/抬高，`Shift` 加速。机位按文件中的活动相机在前、其余相机按文档节点顺序排列；`1/2/3` 切换前三个机位，`--camera N` 以从零开始的同一顺序选择起始机位。当前 Cedar Crossing 地图包的顺序为主镜头、沿河镜头、山谷俯瞰镜头；编辑文件的活动相机和节点顺序后，示例会使用编辑后的顺序。
+
+```powershell
+# 离屏：1600 × 900，从选定的起始机位依次捕获地图内机位，完成后退出。
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --headless --output .local-showcase/map-showcase-captures
+
+# 原生窗口：依次捕获地图内机位，完成后退出。
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --capture --output .local-showcase/map-showcase-native
+```
+
+捕获结果为指定输出目录中的 PNG 和 `showcase.json`，记录实际相机和地形流送状态；可附加 `rdg_bench_support` feature 记录 GPU 时间。使用独立输出目录保存不同预览结果。此模式不会重新写出源快照或地形 Cook 数据。`--map` 和 `--export-map` 互斥：前者读取已有地图，后者按下文从程序生成场景导出新地图。
+
+示例宿主仍为透视相机添加自身的空气透视，并使用当前相机的实际近裁面重建距离；正交相机跳过该效果。这一 pass 不属于地图内保存的标准效果，编辑器打开同一文件时远山雾感仍可能不同。
+
+2026-10-18 的 Release `--map` 验证完成离屏与跨盘副本的原生窗口三机位捕获，并以退出码 0 结束；回读尺寸分别为 1600 × 900 和 2000 × 1125。各机位 HF、P6、P8 均达到 settled 且无错误，P6 最终累计加载 798 页、卸载 183 页；P8 加载 7 页，本路线未触发其卸载。传入不存在的 `--assets` 路径仍成功，输出仅有 PNG 和 JSON，没有重建地形；原交付包 2,472 个文件的路径、长度与 SHA256 均保持不变。
+
+独立编辑副本验证了 52° 视场、0.35 米近裁面、相机 roll、平移父节点后的世界位置及活动相机顺序，并完成恢复 0.1 米近裁面的透视相机与文件内关闭 SSAO 的加载检查。正交机位能够加载和捕获，实图中的 HDR 天空投影仍有拉伸，未通过视觉验收；本次交付地图的三个机位均为透视相机。原有程序生成路径也完成了三机位捕获，其活动地形页和植被提交数量与直接加载地图一致。证据位于 `E:/3dgs/output/myth-terrain-showcase-map-load-20261018` 的 `validation-summary.json`、`edited-map-validation.json` 和 `generated-compatibility-validation.json`。这些结果覆盖实际加载与自动捕获，不代表手工飞行、新的 P9 规模验证或美术质量验收。
+
 ## 准备素材
+
+下列素材准备和程序生成流程适用于从头构建示例或导出新地图；直接打开已有完整地图包时可跳过。
 
 源素材全部来自 [Poly Haven](https://polyhaven.com/)，遵循其 [CC0 许可](https://polyhaven.com/license)。源码仓库保存下载脚本和锁定清单，43 项上游文件共 149,361,623 字节，约 142.44 MiB，另存于缓存；天空采用 4K HDR。默认缓存 `.local-showcase/terrain-assets` 已被仓库忽略，也可以使用外部磁盘。
 
@@ -31,7 +61,7 @@ Blender 以后台模式选取一个模型变体、将基部放回原点、树木
 
 发布前检查 GLB 内确实包含 RGBA PNG，避免只设置 MASK 却仍然绘制整张叶片卡。所有植被的透明材质统一为 MASK 0.28，保持源覆盖、双面设置、深度写入与阴影。作者 Blender 程序 tint 与 Translucent/Transparent 组合没有烘焙到当前 glTF PBR；树叶仍缺少真实薄叶透射。当前使用固定作者 LOD，并非按相机距离切换的多档植被 LOD 系统。
 
-## 运行与截图
+## 程序生成、运行与截图
 
 ```powershell
 cargo run --release --example terrain_showcase --features terrain -- --assets .local-showcase/terrain-assets
@@ -73,7 +103,7 @@ cargo run --release -p myth_editor -- "D:/myth/output/maps/CedarCrossing/CedarCr
 
 请整体复制或移动 `CedarCrossing` 文件夹。主文件使用相对引用，依赖包括 `CedarCrossing.mythscene.assets/` 内的原生几何与图片、`assets/` 内复制的植被原型，以及 `terrain/` 内发布的高度场、P6/P8 清单、数据页、源高度场和编辑恢复快照。只复制 `.mythscene` 会丢失资源；完整地图包打开时不再依赖原始素材缓存。源高度场及 `.myth-terrain-edit.json` 保留后续地形编辑和重建所需数据。
 
-原生场景保留标准 HDR 环境、阴影、SSAO、SSR、Bloom、色调映射和相机 AA。示例专用的空气透视 RDG pass 属于示例宿主代码，没有序列化进地图，因此远山雾感可能与 `terrain_showcase` 截图不同；原生地图不承诺与带该 pass 的示例逐像素一致。
+原生场景保留标准 HDR 环境、阴影、SSAO、SSR、Bloom、色调映射和相机 AA。示例专用的空气透视 RDG pass 属于示例宿主代码，没有序列化进地图；`terrain_showcase --map` 会由宿主继续添加该效果，编辑器预览不会，因此编辑器远山雾感可能不同。原生地图不承诺与带该 pass 的示例逐像素一致。
 
 可使用真实编辑器加载路径做离屏验证，遍历地图内全部相机，等待 HF、P6、P8 稳定后输出 PNG 和驻留报告：
 
@@ -103,7 +133,7 @@ Physical 材质按完整渲染视口归一化片元像素位置，再采样半�
 
 地表的重复周期按素材真实尺度设置：林地 2.5 米、岩壁 48 米、碎石 2 米、湿土 2 米。岩壁原素材记录的覆盖范围约为 50 米，48 米周期用于当前山坡构图；把它压成几米的小贴片会产生失真的密集重复。宏观权重噪声形成较大的土壤和岩石斑块，96 × 112 米的轻微宏观调制补充变化。法线细节从 80 米开始渐弱，到 320 米结束，远景轮廓仍来自真实地形。
 
-桥梁装饰不等同于新的碰撞几何；P8 仍提供高 13.4 米、长 38 米、宽 5.2 米的桥面。场景没有船只、水流物理、交互砍树、动态天气或体积雾。水面是不透明的深水近似，借助真实屏幕空间反射呈现桥与岸边，屏幕外由 HDR 环境反射补足；局部泡沫是静态透明饰面，没有水体透射、折射、体积吸收或流体模拟。空气透视是示例自有的 HDR 后处理 pass，使用当前采样深度和固定 0.1 米近裁面重建视距，增强远山层次；它没有体积散射或光束。树木仍采用同一模型的尺度和朝向变体；大规模项目需要更多品种、经过人工检查的 LOD 与按平台制定的植被阴影预算。
+桥梁装饰不等同于新的碰撞几何；P8 仍提供高 13.4 米、长 38 米、宽 5.2 米的桥面。场景没有船只、水流物理、交互砍树、动态天气或体积雾。水面是不透明的深水近似，借助真实屏幕空间反射呈现桥与岸边，屏幕外由 HDR 环境反射补足；局部泡沫是静态透明饰面，没有水体透射、折射、体积吸收或流体模拟。空气透视是示例自有的 HDR 后处理 pass，使用当前采样深度和透视相机的实际近裁面重建视距，程序生成的三个镜头使用 0.1 米近裁面；正交相机跳过此效果。它没有体积散射或光束。树木仍采用同一模型的尺度和朝向变体；大规模项目需要更多品种、经过人工检查的 LOD 与按平台制定的植被阴影预算。
 
 ## 首轮打磨验证（历史）
 

@@ -5,7 +5,9 @@ use myth::renderer::graph::core::{
     GraphBlackboard, HookStage, RenderPassBuilder, RenderTargetOps, TemplateFullscreenPass,
     TextureDesc,
 };
-use myth::renderer::{HDR_TEXTURE_FORMAT, core::gpu::CommonSampler};
+use myth::renderer::{
+    HDR_TEXTURE_FORMAT, core::gpu::CommonSampler, pipeline::ShaderCompilationOptions,
+};
 
 const SHADER: &str = r#"
 struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> };
@@ -23,18 +25,30 @@ struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) uv: vec2
     let pixel = clamp(vec2<i32>(in.uv * vec2<f32>(size)), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
     let reverse_depth = textureLoad(depth_map, pixel, 0);
     if reverse_depth <= 0.0000001 { return color; }
-    // This example fixes the camera near plane to 0.1 m and uses Myth's
-    // infinite reverse-Z perspective. Sky retains its HDR panorama unchanged.
-    let distance = 0.1 / reverse_depth;
+    // The host supplies the active perspective camera's near plane for Myth's
+    // infinite reverse-Z projection. Sky retains its HDR panorama unchanged.
+    let distance = {{ camera_near }} / reverse_depth;
     let haze = 1. - exp(-max(distance - 120., 0.) * 0.0008);
     let atmosphere = vec3<f32>(0.27, 0.36, 0.44);
     return vec4<f32>(mix(color.rgb, atmosphere, haze), color.a);
 }
 "#;
 
-pub fn create(engine: &mut Engine) -> TemplateFullscreenPass {
+/// Create a perspective haze pass for a finite, positive camera near plane.
+/// Orthographic cameras must bypass this example-owned depth effect.
+pub fn create(engine: &mut Engine, near: f32) -> TemplateFullscreenPass {
+    assert!(
+        near.is_finite() && near > 0.,
+        "invalid haze camera near plane"
+    );
+    let mut shader_options = ShaderCompilationOptions::default();
+    // Debug formatting round-trips f32, including small values, and emits a
+    // WGSL float literal for whole numbers. The template options participate
+    // in the shader cache key, so distinct near planes cannot reuse old code.
+    shader_options.inject_code("camera_near", format!("{near:?}"));
     RenderPassBuilder::fullscreen("Cedar Crossing aerial perspective")
         .inline_shader_template("examples/terrain_showcase/haze", SHADER)
+        .shader_options(shader_options)
         .bind_texture_2d(0, 0, wgpu::ShaderStages::FRAGMENT, true)
         .bind_sampler(
             0,
