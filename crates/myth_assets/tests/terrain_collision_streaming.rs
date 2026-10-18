@@ -225,6 +225,266 @@ fn high_address_pins_survive_visual_unload_and_collision_cache_eviction() {
 }
 
 #[test]
+fn fluctuating_sweep_bounds_reuse_warm_pages_without_loading_pauses() {
+    let fixture = Fixture::new(long_plane());
+    let (assets, scene, owner, origin) = setup(&fixture);
+    let mut manager = TerrainCollisionManager::new(&assets, owner, origin, 0.0);
+    // The position stays at x=60. A long frame's conservative movement envelope
+    // spans four pages; a short frame's envelope needs only the current page.
+    let wide = bounds(2.0, 118.0);
+    let narrow = bounds(58.0, 62.0);
+    let pinned = settle(&mut manager, &scene, wide);
+    assert_eq!(pinned.surface().page_count(), 4);
+    let before = manager.stats();
+    for frame in 0..100 {
+        let closure = if frame % 2 == 0 { narrow } else { wide };
+        assert_eq!(
+            manager.update(&scene, closure),
+            Ok(TerrainCollisionState::Ready),
+            "already warm collision pages must not stall a variable-dt frame {frame}: {:?}",
+            manager.stats()
+        );
+        let snapshot = manager.snapshot(&scene).unwrap();
+        assert!((hit_ground(&snapshot, 60.0).center.y - 0.9).abs() < 0.001);
+        assert_eq!(
+            snapshot.surface().page_count(),
+            if frame % 2 == 0 { 1 } else { 4 }
+        );
+        if frame % 2 == 0 {
+            assert!(
+                snapshot.surface().sample_height([112.0, 8.0]).is_err(),
+                "cached neighbors must not silently expand the published query coverage"
+            );
+        }
+    }
+    let after = manager.stats();
+    assert_eq!(after.loaded_pages, before.loaded_pages);
+    assert_eq!(after.io.requests, before.io.requests);
+    assert_eq!(after.io.payloads_decoded, before.io.payloads_decoded);
+    assert_eq!(after.resident_pages, 4);
+    assert!(pinned.is_current());
+    assert!((hit_ground(&pinned, 112.0).center.y - 0.9).abs() < 0.001);
+}
+
+#[test]
+fn shrinking_demands_do_not_starve_an_in_flight_wider_closure() {
+    let fixture = Fixture::new(long_plane());
+    let (assets, scene, owner, origin) = setup(&fixture);
+    let narrow = bounds(58.0, 62.0);
+    let page_bytes = {
+        let mut probe = TerrainCollisionManager::new(&assets, owner, origin, 0.0);
+        settle(&mut probe, &scene, narrow).surface().pinned_bytes()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+    let mut manager = TerrainCollisionManager::with_config(
+        &assets,
+        owner,
+        origin,
+        0.0,
+        TerrainCollisionConfig {
+            max_pages: 4,
+            max_decoded_bytes: page_bytes * 4,
+            ..TerrainCollisionConfig::default()
+        },
+    );
+    let wide = bounds(2.0, 118.0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while manager.update(&scene, narrow).unwrap() != TerrainCollisionState::Ready {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let before = manager.stats();
+    assert_eq!(before.resident_pages, 1);
+    let mut ready_wide = false;
+    // The current-thread runtime does not run the worker between these two
+    // updates. The next short frame therefore arrives during a genuine read,
+    // rather than accidentally warming the wide closure before testing it.
+    for _ in 0..100 {
+        let state = manager.update(&scene, wide).unwrap();
+        assert_eq!(manager.update(&scene, narrow), Ok(TerrainCollisionState::Ready));
+        let snapshot = manager.snapshot(&scene).unwrap();
+        assert_eq!(snapshot.surface().page_count(), 1);
+        assert!(snapshot.surface().sample_height([112.0, 8.0]).is_err());
+        let stats = manager.stats();
+        assert!(stats.resident_pages + stats.pending_pages <= 4);
+        assert!(stats.resident_bytes + stats.pending_bytes <= page_bytes * 4);
+        if state == TerrainCollisionState::Ready {
+            ready_wide = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let after = manager.stats();
+    assert!(
+        ready_wide,
+        "compatible short frames repeatedly cancelled wider reads: loaded {} -> {}, cancelled {} -> {}",
+        before.loaded_pages, after.loaded_pages, before.cancelled_requests, after.cancelled_requests,
+    );
+    assert_eq!(after.loaded_pages, before.loaded_pages + 3);
+    assert_eq!(after.cancelled_requests, before.cancelled_requests);
+    assert_eq!(after.resident_pages, 4);
+    assert_eq!(manager.update(&scene, wide), Ok(TerrainCollisionState::Ready));
+    let snapshot = manager.snapshot(&scene).unwrap();
+    assert_eq!(snapshot.surface().page_count(), 4);
+    assert!((hit_ground(&snapshot, 112.0).center.y - 0.9).abs() < 0.001);
+    });
+}
+
+#[test]
+fn incompatible_demands_cancel_prefetch_without_admitting_its_late_pages() {
+    let fixture = Fixture::new(long_plane());
+    let (assets, scene, owner, origin) = setup(&fixture);
+    let narrow = bounds(42.0, 52.0);
+    let mut manager = TerrainCollisionManager::with_config(
+        &assets,
+        owner,
+        origin,
+        0.0,
+        TerrainCollisionConfig {
+            max_pages: 3,
+            ..TerrainCollisionConfig::default()
+        },
+    );
+    let pinned = settle(&mut manager, &scene, narrow);
+    let before = manager.stats();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Do not let this three-page worker run before changing the demand.
+        assert_eq!(
+            manager.update(&scene, bounds(2.0, 84.0)),
+            Ok(TerrainCollisionState::Pending)
+        );
+        assert_eq!(
+            manager.update(&scene, narrow),
+            Ok(TerrainCollisionState::Ready)
+        );
+        assert_eq!(
+            manager.stats().cancelled_requests,
+            before.cancelled_requests
+        );
+        assert_eq!(manager.stats().pending_pages, 2);
+        let disjoint = bounds(108.0, 118.0);
+        assert_eq!(
+            manager.update(&scene, disjoint),
+            Ok(TerrainCollisionState::Pending)
+        );
+        assert_eq!(
+            manager.stats().cancelled_requests,
+            before.cancelled_requests + 1
+        );
+        assert!(manager.snapshot(&scene).is_err());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while manager.update(&scene, disjoint).unwrap() != TerrainCollisionState::Ready {
+            let stats = manager.stats();
+            assert!(stats.resident_pages + stats.pending_pages <= 3);
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            manager.stats().loaded_pages,
+            before.loaded_pages + 1,
+            "cancelled wider results must not enter the cache"
+        );
+        assert_eq!(manager.stats().resident_pages, 2);
+        let current = manager.snapshot(&scene).unwrap();
+        assert_eq!(current.surface().page_count(), 1);
+        assert!(current.surface().sample_height([8.0, 8.0]).is_err());
+        assert!((hit_ground(&current, 112.0).center.y - 0.9).abs() < 0.001);
+        assert!(pinned.is_current());
+        assert!((hit_ground(&pinned, 48.0).center.y - 0.9).abs() < 0.001);
+    });
+}
+
+#[test]
+fn collision_cache_reserves_missing_pages_and_evicts_lru_within_both_budgets() {
+    let fixture = Fixture::new(long_plane());
+    let (assets, scene, owner, origin) = setup(&fixture);
+    let left_bounds = bounds(2.0, 12.0);
+    let middle_bounds = bounds(42.0, 52.0);
+    let right_bounds = bounds(74.0, 84.0);
+    let page_bytes = {
+        let mut probe = TerrainCollisionManager::new(&assets, owner, origin, 0.0);
+        settle(&mut probe, &scene, left_bounds)
+            .surface()
+            .pinned_bytes()
+    };
+    // Enforce the count limit and the decoded-byte limit independently. The
+    // second case allows 64 pages, so only actual byte admission can evict.
+    for (max_pages, max_decoded_bytes) in [(2, page_bytes * 4), (64, page_bytes * 2)] {
+        let mut manager = TerrainCollisionManager::with_config(
+            &assets,
+            owner,
+            origin,
+            0.0,
+            TerrainCollisionConfig {
+                max_pages,
+                max_decoded_bytes,
+                ..TerrainCollisionConfig::default()
+            },
+        );
+        let left = settle(&mut manager, &scene, left_bounds);
+        let middle = settle(&mut manager, &scene, middle_bounds);
+        assert_eq!(manager.stats().resident_pages, 2);
+        assert_eq!(manager.stats().resident_bytes, page_bytes * 2);
+        // Refresh the older left page; a FIFO or address-ordered cache would
+        // incorrectly remove it when the right page needs admission.
+        assert_eq!(
+            manager.update(&scene, left_bounds),
+            Ok(TerrainCollisionState::Ready)
+        );
+        let loaded = manager.stats().loaded_pages;
+        assert_eq!(
+            manager.update(&scene, right_bounds),
+            Ok(TerrainCollisionState::Pending)
+        );
+        assert_eq!(
+            manager.stats().resident_pages,
+            1,
+            "reserve space before reading a missing page"
+        );
+        assert_eq!(manager.stats().resident_bytes, page_bytes);
+        assert!(
+            manager.snapshot(&scene).is_err(),
+            "a new demand is not covered by its warm neighbor"
+        );
+        let right = settle(&mut manager, &scene, right_bounds);
+        assert_eq!(manager.stats().resident_pages, 2);
+        assert_eq!(manager.stats().resident_bytes, page_bytes * 2);
+        assert_eq!(manager.stats().loaded_pages, loaded + 1);
+        assert_eq!(manager.stats().evicted_pages, 1);
+        let reads = manager.stats().io.requests;
+        assert_eq!(
+            manager.update(&scene, left_bounds),
+            Ok(TerrainCollisionState::Ready)
+        );
+        assert_eq!(manager.stats().io.requests, reads);
+        assert_eq!(manager.stats().loaded_pages, loaded + 1);
+        assert!(
+            middle.is_current(),
+            "cache eviction does not revoke an authenticated pinned snapshot"
+        );
+        assert!((hit_ground(&middle, 48.0).center.y - 0.9).abs() < 0.001);
+        assert!((hit_ground(&left, 8.0).center.y - 0.9).abs() < 0.001);
+        assert!((hit_ground(&right, 80.0).center.y - 0.9).abs() < 0.001);
+        assert_eq!(
+            manager.update(&scene, middle_bounds),
+            Ok(TerrainCollisionState::Pending),
+            "the least recently used middle page must actually have been evicted"
+        );
+        settle(&mut manager, &scene, middle_bounds);
+        assert!(manager.stats().resident_pages <= max_pages);
+        assert!(manager.stats().resident_bytes <= max_decoded_bytes);
+    }
+}
+
+#[test]
 fn whole_sweep_waits_for_middle_pages_and_corruption_is_not_empty_space() {
     let fixture = Fixture::new(long_plane());
     let (assets, scene, owner, origin) = setup(&fixture);

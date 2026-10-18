@@ -56,15 +56,20 @@ pub enum TerrainCollisionState {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct TerrainCollisionStats {
+    /// Decoded cache pages, including recently used pages outside this demand.
     pub resident_pages: usize,
     pub resident_bytes: usize,
+    /// Reserved decoded space for the one outstanding worker, including a
+    /// compatible wider prefetch or a cancelled worker that is still draining.
     pub pending_pages: usize,
+    pub pending_bytes: usize,
     pub published_snapshots: usize,
     /// Logical bytes charged to externally held snapshots; shared pages may
     /// occur in more than one snapshot and are conservatively charged twice.
     pub published_bytes: usize,
     pub cancelled_requests: u64,
     pub loaded_pages: u64,
+    pub evicted_pages: u64,
     pub last_error: Option<String>,
     pub io: TerrainIoStats,
 }
@@ -131,8 +136,15 @@ impl CharacterCollisionQuery for TerrainCollisionSnapshot {
 
 struct Pending {
     desired: BTreeSet<PageCoord>,
+    reserved_pages: usize,
+    reserved_bytes: usize,
     receive: flume::Receiver<myth_core::Result<Vec<Arc<TerrainSurfacePage>>>>,
     cancellation: AssetReadCancellation,
+}
+
+struct ResidentPage {
+    page: Arc<TerrainSurfacePage>,
+    last_used: u64,
 }
 
 /// One collision demand per Scene terrain instance. `update` does no blocking
@@ -158,7 +170,8 @@ pub struct TerrainCollisionManager {
     source: Option<Arc<TerrainSource>>,
     valid: Arc<AtomicBool>,
     desired: BTreeSet<PageCoord>,
-    resident: BTreeMap<PageCoord, Arc<TerrainSurfacePage>>,
+    resident: BTreeMap<PageCoord, ResidentPage>,
+    usage_epoch: u64,
     pending: Option<Pending>,
     published: Option<Arc<TerrainCollisionSnapshot>>,
     leases: Vec<Weak<TerrainCollisionSnapshot>>,
@@ -206,6 +219,7 @@ impl TerrainCollisionManager {
             valid: Arc::new(AtomicBool::new(true)),
             desired: BTreeSet::new(),
             resident: BTreeMap::new(),
+            usage_epoch: 0,
             pending: None,
             published: None,
             leases: Vec::new(),
@@ -219,8 +233,9 @@ impl TerrainCollisionManager {
     pub fn stats(&self) -> TerrainCollisionStats {
         let mut stats = self.stats.clone();
         stats.resident_pages = self.resident.len();
-        stats.resident_bytes = self.resident.values().map(|p| page_bytes(p)).sum();
-        stats.pending_pages = self.pending.as_ref().map_or(0, |p| p.desired.len());
+        stats.resident_bytes = self.resident.values().map(|p| page_bytes(&p.page)).sum();
+        stats.pending_pages = self.pending.as_ref().map_or(0, |p| p.reserved_pages);
+        stats.pending_bytes = self.pending.as_ref().map_or(0, |p| p.reserved_bytes);
         let live = self
             .leases
             .iter()
@@ -239,6 +254,7 @@ impl TerrainCollisionManager {
     pub fn clear(&mut self) {
         self.cancel_pending();
         self.resident.clear();
+        self.usage_epoch = 0;
         self.desired.clear();
         self.published = None;
         self.stats.last_error = None;
@@ -406,9 +422,16 @@ impl TerrainCollisionManager {
             return Err(self.fail("collision page closure exceeds admission budget"));
         }
         if desired != self.desired {
-            self.cancel_pending();
+            // A short frame often needs a subset of the wider frame's closure.
+            // Cancelling that useful worker every short frame can starve its
+            // neighbors indefinitely, even with an otherwise warm LRU cache.
+            let compatible = self.pending.as_ref().is_some_and(|pending| {
+                !pending.cancellation.is_cancelled() && desired.is_subset(&pending.desired)
+            });
+            if !compatible {
+                self.cancel_pending();
+            }
             self.desired = desired.clone();
-            self.resident.retain(|coord, _| desired.contains(coord));
             self.published = None;
             self.stats.last_error = None;
         }
@@ -424,11 +447,17 @@ impl TerrainCollisionManager {
                 });
         if let Some(result) = completed {
             let pending = self.pending.take().unwrap();
-            if !pending.cancellation.is_cancelled() && pending.desired == desired {
+            if !pending.cancellation.is_cancelled() && desired.is_subset(&pending.desired) {
                 match result {
                     Ok(pages) => {
                         for page in pages {
-                            self.resident.insert(page.coord, page);
+                            self.resident.insert(
+                                page.coord,
+                                ResidentPage {
+                                    page,
+                                    last_used: self.usage_epoch,
+                                },
+                            );
                             self.stats.loaded_pages += 1;
                         }
                     }
@@ -441,11 +470,30 @@ impl TerrainCollisionManager {
         if self.stats.last_error.is_some() {
             return Err(CharacterCollisionQueryError::Unavailable);
         }
+        self.usage_epoch = self.usage_epoch.saturating_add(1);
+        for coord in &desired {
+            if let Some(resident) = self.resident.get_mut(coord) {
+                resident.last_used = self.usage_epoch;
+            }
+        }
         let missing: Vec<_> = desired
             .iter()
             .filter(|coord| !self.resident.contains_key(coord))
             .copied()
             .collect();
+        // Frame duration and camera sweeps can make a stationary demand grow
+        // and shrink every frame. Keep those warm neighbors, but reserve the
+        // entire incoming closure before starting its worker. Only non-demanded
+        // pages may be evicted; current movement coverage is never sacrificed.
+        // Until it completes, retain the original worker's reservation rather
+        // than shrinking it to the current short-frame demand. No replacement
+        // worker starts while a cancelled request is draining, so its original
+        // reservation also remains the correct bound across source changes.
+        let (incoming_pages, incoming_bytes) = self.pending.as_ref().map_or_else(
+            || (missing.len(), bytes_per_page.unwrap() * missing.len()),
+            |pending| (pending.reserved_pages, pending.reserved_bytes),
+        );
+        self.reserve_missing(incoming_pages, incoming_bytes)?;
         if missing.is_empty() {
             self.publish()?;
             return Ok(TerrainCollisionState::Ready);
@@ -474,11 +522,46 @@ impl TerrainCollisionManager {
             });
             self.pending = Some(Pending {
                 desired,
+                reserved_pages: incoming_pages,
+                reserved_bytes: incoming_bytes,
                 receive,
                 cancellation,
             });
         }
         Ok(TerrainCollisionState::Pending)
+    }
+
+    fn reserve_missing(
+        &mut self,
+        incoming_pages: usize,
+        incoming_bytes: usize,
+    ) -> Result<(), CharacterCollisionQueryError> {
+        let mut resident_bytes: usize = self.resident.values().map(|p| page_bytes(&p.page)).sum();
+        loop {
+            let fits_pages = self
+                .resident
+                .len()
+                .checked_add(incoming_pages)
+                .is_some_and(|count| count <= self.config.max_pages);
+            let fits_bytes = resident_bytes
+                .checked_add(incoming_bytes)
+                .is_some_and(|bytes| bytes <= self.config.max_decoded_bytes);
+            if fits_pages && fits_bytes {
+                return Ok(());
+            }
+            let victim = self
+                .resident
+                .iter()
+                .filter(|(coord, _)| !self.desired.contains(coord))
+                .min_by_key(|(coord, resident)| (resident.last_used, **coord))
+                .map(|(coord, _)| *coord);
+            let Some(victim) = victim else {
+                return Err(self.fail("collision decoded cache exceeds admission budget"));
+            };
+            let removed = self.resident.remove(&victim).unwrap();
+            resident_bytes -= page_bytes(&removed.page);
+            self.stats.evicted_pages += 1;
+        }
     }
 
     /// Validates Scene ownership and the fixed query frame at the handoff to
@@ -522,7 +605,15 @@ impl TerrainCollisionManager {
             return Ok(());
         }
         self.leases.retain(|lease| lease.strong_count() > 0);
-        let bytes: usize = self.resident.values().map(|p| page_bytes(p)).sum();
+        let pages: Vec<_> = self
+            .desired
+            .iter()
+            .filter_map(|coord| self.resident.get(coord).map(|p| p.page.clone()))
+            .collect();
+        if pages.len() != self.desired.len() {
+            return Err(self.fail("collision demand is not fully resident"));
+        }
+        let bytes: usize = pages.iter().map(|p| page_bytes(p)).sum();
         let existing: usize = self
             .leases
             .iter()
@@ -542,7 +633,7 @@ impl TerrainCollisionManager {
         let surface = TerrainQuerySnapshot::new(
             source.root.clone(),
             self.frame.unwrap(),
-            self.resident.values().cloned(),
+            pages,
             self.config.query_limits,
         )
         .map_err(|error| self.fail(error.to_string()))?;
