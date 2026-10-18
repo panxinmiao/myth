@@ -2,13 +2,13 @@
 
 `terrain_showcase --play` 以 Mixamo 官方 Erika Archer 无弓版作为本机准备的游侠角色。显式 `--character PATH` 优先；未指定时，示例检查忽略目录 `.local-showcase/characters/erika-archer/Mixamo-locomotion.glb`，存在则使用 Erika，不存在则回退到公开随附的 CC0 Mudeater Traveler。Erika 原始 FBX、纹理及可复用 GLB 不在公开仓库中，新检出工程不会自动获得该角色。
 
-当前六动作、衣靴接触合同、连续路线和额外体验检查均已完成，完整哈希锁定资源已安装到本机默认目录。用户已在真实窗口完成 W 行走、Shift+W 持续跑动及三次移动跳跃落地，本轮代码与对应操作验证完成。素材保真、接触检查、连续画面与系统窗口操作分别记录，用户对动作自然度的视觉验收仍待查看影片后确认；不据此宣称商业 3A 品质或 FPS 改善。
+六动作、衣靴接触合同及本地默认资源已在 `e90df260` / `18d0bd5e` 阶段接入。下文影片、48 项连续路线、58 项体验路线及用户三次移动起落，均属于该阶段的原速、按住 Shift 跑步版本，不能作为当前提速与按下切换的检查结果。当前默认目标为行走 1.75m/s、跑步 6.0m/s，混合林地图已导出并重新打开三个机位；本轮连续动作 **64 项**、移动碰撞 **39 项**、桥头/高落差/相机体验 **58 项**自动检查均通过。最新实际引擎录像、源树干接触及安全出生拒绝记录见 [混合林与角色移动节奏](./terrain-showcase-forest)，尚无新版系统键盘操作验收。素材保真、接触检查、连续画面与系统窗口操作分别记录，不据此宣称商业 3A 品质或 FPS 改善。
 
 <video controls playsinline preload="metadata" src="/videos/terrain-erika-native-locomotion.mp4" style="width:100%"></video>
 
 ![Erika Archer 的 Myth 实际引擎画面](/images/terrain-erika-adventurer.png)
 
-影片和图片均为当前地图中的 Myth 引擎输出，不是 Mixamo 网页预览。影片覆盖一组连续动作，独立编码核对为 1600×900、30fps、382帧、12.733333秒，共 6,701,577 字节；另抽取 12 个解码帧与源 PNG 比较，最大单帧平均 RGB 误差为 2.4705/255。压缩影片用于动作观感审查，细节仍可检查原始 PNG。
+以上影片和图片是原速阶段的 Myth 引擎输出，不是 Mixamo 网页预览，也未展示当前 1.75/6.0m/s 的新节奏。历史影片覆盖一组连续动作，独立编码核对为 1600×900、30fps、382帧、12.733333秒，共 6,701,577 字节；另抽取 12 个解码帧与源 PNG 比较，最大单帧平均 RGB 误差为 2.4705/255。压缩影片用于对应版本的动作观感审查，细节仍可检查原始 PNG。
 
 ## 素材与本地准备
 
@@ -35,7 +35,11 @@ python scripts/prepare-terrain-showcase-mixamo.py --manifest .local-showcase/mix
 
 ## 六动作与衔接
 
-标准 Walk/Run 的根位移和完整周期分别对应约 **1.087757 m/s** 行走、**4.415978 m/s** 跑步，通过 `movement.walk_speed_mps`、`movement.run_speed_mps` 配置控制器。切换走跑共用实际播放相位，中途反复切换仍保留未退完的贡献，权重持续归一化；不靠整体压缩或拉长源动作适配预先固定的速度。
+标准 Walk/Run 的根位移和完整周期分别对应约 **1.087757m/s** 行走、**4.415978m/s** 跑步；`character-profile.json` 的 `movement.walk_speed_mps`、`movement.run_speed_mps` 保留这些源测量参考，步幅也保持原值。当前控制器的体验目标由独立设置提供，默认为 **1.75m/s** 和 **6.0m/s**，可通过 `--walk-speed`、`--run-speed` 以 m/s 覆盖；参数须在 0.1–12m/s 内且跑速高于走速。
+
+当前角色模式从走路开始，按一次左或右 **Shift** 切换走/跑，松开保持选择，再按一次切回。**R** 重置出生点时恢复走路；设置面板打开、失焦或角色输入失效时不接收此切换。自由飞行仍沿用按住 Shift 加速，不使用角色的持久步态选择。
+
+地面动画按实际水平速度除以测量步幅推进，目标匀速时行走节奏约为源动作的 **1.609 倍**，跑步约为 **1.359 倍**。切换走跑共用实际播放相位，中途反复切换仍保留未退完的贡献，权重持续归一化；加速与碰撞期间依据实际已提交速度变化。起跳、空中与落地恢复仍保持各自原生 **1×** 时间，未随着地面提速压缩。下表是原始片段时长，地面循环的实际播放周期受当前速度影响。
 
 | 运行时角色 | 官方源片段 | 原生时长（秒） |
 | --- | --- | ---: |
@@ -50,7 +54,7 @@ python scripts/prepare-terrain-showcase-mixamo.py --manifest .local-showcase/mix
 
 临近接地时，独立碰撞世界只推进真实控制器的克隆，最多执行 8 个固定物理步、5 个流送事务，预估近期真实 `LANDED`。预测覆盖提前预热，并保留自己的驻留缓存；克隆结果不改写真身位置或事件，预测覆盖不可用时放弃本次预混。预测接近地面时，仅预混并保持 Land 的接触首帧；**真实 `LANDED` 发生后才播放完整 0.8667 秒恢复**。移动落地仍保留走跑贡献。
 
-共享控制器将完整 `ground_snap` 限于已有支撑或竖直扫掠真实取得的支撑面，以保留坡面、台阶跟地；仍在空中时只允许 skin 级额外接触容差，继续依靠真实竖直扫掠落地。对应 `myth_app` 定向检查 15 项通过，包括慢降不提前落地、实际触地、坡面、台阶及事务恢复；实际角色 GPU 结果见下文。
+共享控制器将完整 `ground_snap` 限于已有支撑或竖直扫掠真实取得的支撑面，以保留坡面、台阶跟地；仍在空中时只允许 skin 级额外接触容差，继续依靠真实竖直扫掠落地。原速阶段对应 `myth_app` 定向检查 15 项通过，包括慢降不提前落地、实际触地、坡面、台阶及事务恢复；本轮包含安全出生点碰撞包装层修复的定向检查为 16 项通过。当前速度的三种显示步长连续路线另有 64 项通过，见混合林记录；下文保留原速历史数据。
 
 碰撞覆盖尚未就绪时，真实运动事务、角色放置、相机和动画时间一起保持。跳跃初速为 5.4 m/s，重力为 18 m/s²。显示位置使用正常固定步插值，不能把上一物理步到接触帧的插值滞后误称为动画自身的鞋底间隙。
 
@@ -62,7 +66,9 @@ python scripts/prepare-terrain-showcase-mixamo.py --manifest .local-showcase/mix
 
 接触检查将真实动画鞋底与正常插值位置分开记录，按物理 feet 参照平面检查 **35mm** 范围，并明确允许现有一固定步的渲染插值延迟。该参照本身包含胶囊 skin 和接触余量形成的约 16mm 离地间隔，不能称为独立测得的几何地板。旧 v2 的 42 项基础检查曾遗漏鞋底悬空和提前吸地，最终结果使用补齐接触检查并修复后的实际引擎重跑。
 
-## 实际引擎验证（2026-10-18）
+## 原速版本的实际引擎验证（2026-10-18）
+
+本节为 `e90df260` / `18d0bd5e` 阶段记录，使用约 1.087757/4.415978m/s 的原速目标，当时按住 Shift 跑、释放恢复走路。48/58 项通过不代表当前 1.75/6.0m/s、Shift 按下切换或新混合林动态路线已经验证。
 
 最终连续路线报告为本机 `E:/3dgs/output/myth-terrain-adventurer-20261018/erika-locomotion-v5/locomotion-validation.json`：**48 项检查通过，0 失败，0 跳过**，共 3,398 个显示帧和 399 张实际 GPU 回读图。路线分别使用 60、30、120Hz 显示步长，物理固定 60Hz；每组只在开始前重置，持续经过走跑、Shift 反转、移动跳跃、落地续走和停下。
 
@@ -84,36 +90,38 @@ python scripts/prepare-terrain-showcase-mixamo.py --manifest .local-showcase/mix
 
 两组高落差的最终接地预测误差均为 0。接触帧的动画鞋底局部间隙约为 2.99mm、2.98mm；渲染位置仍分别落后物理 feet 约 353.67mm、233.69mm，并在一显示帧内恢复。这是高速下落时正常固定步插值的显示滞后，不能表述为高落差接触帧已全贴地，也不能把局部鞋底检查称为任意地形双脚 IK。
 
-## 原生窗口操作
+## 原速版本的原生窗口操作
 
-用户在普通 `--play --record-controls` 窗口中实际长按 W、Shift+W 并按 Space，使用本地默认 Erika。原始记录共 22 条，其中 17 条来自本轮用户操作；较早的 5 条工具短点按保留在源记录中，不计为持续移动证据。报告为本机 `E:/3dgs/output/myth-terrain-adventurer-20261018/erika-native-operations-v5/native-operation-review.json`，记录原始输入文件的 SHA-256。
+用户当时在普通 `--play --record-controls` 窗口中实际长按 W、Shift+W 并按 Space，使用本地默认 Erika；原版本按住 Shift 跑，不能把持续按键记录称为当前切换模式的操作验证。原始记录共 22 条，其中 17 条来自该次用户操作；较早的 5 条工具短点按保留在源记录中，不计为持续移动证据。报告为本机 `E:/3dgs/output/myth-terrain-adventurer-20261018/erika-native-operations-v5/native-operation-review.json`，记录原始输入文件的 SHA-256。
 
 实际观察到 3 次移动起跳和 3 次落地，最终恢复 Grounded，模型与碰撞无错误。行走起跳时的水平速度为 **1.0877552m/s**；Shift+W 持续 **2.1649298秒**，水平移动 **8.4167175米**，含加速阶段的平均速度为 **3.8877554m/s**。这是该区间平均值，不是峰值 4.415978m/s 的实测证明。操作完成后只关闭本次新开的验证窗口。
 
-这证明当前默认角色接收了系统输入并完成对应位移、起跳与落地，未通过引擎注入按键替代用户操作。边沿日志不记录每一帧姿态，连续动画保真和接触仍使用前述 GPU 画面与数值检查；本次有限操作不是长期试玩、任意地形接触、FPS 基准或用户对动作自然度的视觉验收。
+这证明原速版本的默认角色接收了系统输入并完成对应位移、起跳与落地，未通过引擎注入按键替代用户操作。它未检查当前 1.75/6.0m/s 设置的系统窗口操作。边沿日志不记录每一帧姿态，连续动画保真和接触仍使用对应阶段的 GPU 画面与数值检查；这次有限操作不是长期试玩、任意地形接触、FPS 基准或用户对动作自然度的视觉验收。
 
 ## 重跑引擎与操作验证
 
+以下命令使用已导出的混合林 V2 与当前默认目标速度，输出到新目录；自动路线通过一次 Shift 按下选择步态，释放后继续保持。若仅对照原速度，可显式加 `--walk-speed 1.087757 --run-speed 4.415978`；完整复现本页历史数字仍需对应 `18d0bd5e` 代码、旧地图与原按住逻辑。混合林的独立结果见 [混合林与角色移动节奏](./terrain-showcase-forest)。
+
 ```powershell
 $character = ".local-showcase/characters/erika-archer/Mixamo-locomotion.glb"
-$map = "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene"
+$map = "D:/myth/output/maps/CedarCrossingMixedForestV2/CedarCrossing.mythscene"
 
-# 三组连续走跑、Shift反转、移动跳跃与落地续走；显示30/60/120Hz。
-cargo run --release --example terrain_showcase --features terrain,scene-io,rdg_bench_support -- --map $map --character $character --locomotion-capture --headless --output .local-showcase/erika-locomotion
+# 三组连续走跑、Shift按下切换、移动跳跃与落地续走；显示30/60/120Hz。
+cargo run --release --example terrain_showcase --features terrain,scene-io,rdg_bench_support -- --map $map --character $character --locomotion-capture --headless --output .local-showcase/erika-current-locomotion
 
 # 仅地面连续影片：1280×720，60Hz更新，每两帧回读，按30fps检查。
-cargo run --release --example terrain_showcase --features terrain,scene-io,rdg_bench_support -- --map $map --character $character --gait-review-capture --headless --output .local-showcase/erika-gait-review
+cargo run --release --example terrain_showcase --features terrain,scene-io,rdg_bench_support -- --map $map --character $character --gait-review-capture --headless --output .local-showcase/erika-current-gait-review
 
 # 额外桥头、转向、30m/70m下落和相机路线；同时验证本机默认角色选择。
-cargo run --release --example terrain_showcase --features terrain,scene-io,rdg_bench_support -- --map $map --experience-capture --headless --output .local-showcase/erika-experience
+cargo run --release --example terrain_showcase --features terrain,scene-io,rdg_bench_support -- --map $map --experience-capture --headless --output .local-showcase/erika-current-experience
 
 # 系统键盘操作；不注入输入，只记录实际按键边沿和起落事件。
-cargo run --release --example terrain_showcase --features terrain,scene-io -- --map $map --character $character --play --record-controls --output .local-showcase/erika-operations
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --map $map --character $character --play --record-controls --output .local-showcase/erika-current-operations
 ```
 
 自动路线使用 Myth Input 注入按键，阶段之间保持持续输入，每个显示帧只推进一次正常引擎更新。`--locomotion-capture` 检查连续走跑、移动起落和缺页保持，`--gait-review-capture` 仅覆盖地面动作。两者都需要查看连续画面及独立姿态对照，不能以关节变化或碰撞检查数量认定动作自然，也不能代替系统窗口操作。
 
-本轮对应的代码、自动路线和有限原生系统操作验证已完成，**用户视觉验收仍待确认**；这些结果不代表长期试玩、所有地形组合或商业品质验收。`--record-controls` 的骨骼快照发生在正常动画更新前，不冒充同帧动画采样。诊断写盘和 GPU 回读区间不进入 FPS 样本；历史 Mudeater 配置测量仍见 [画面设置与帧率观察](./terrain-showcase-settings)。
+当前三条自动路线的结果集中在混合林记录，尚未重做新版系统键盘操作。用户对动作自然度的视觉验收仍需新连续影片和操作观察，这些检查不代表长期试玩、所有地形组合或商业品质验收。`--record-controls` 的骨骼快照发生在正常动画更新前，不冒充同帧动画采样。诊断写盘和 GPU 回读区间不进入 FPS 样本；历史 Mudeater 配置测量仍见 [画面设置与帧率观察](./terrain-showcase-settings)。
 
 ## 既有素材与历史诊断
 

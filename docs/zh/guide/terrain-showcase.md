@@ -2,9 +2,11 @@
 
 `terrain_showcase` 是一张 512 × 512 米的杉林河谷：四层实拍地表、山脊、蜿蜒河床、林间道路、分块砌石拱桥，以及独立流送的树木、苔石、草丛和蕨类。它使用真实 Heightfield、P6 内容流送和 P8 线性内容，支持在场景中自由飞行、观察加载与卸载。
 
+当前作者侧新增两种成熟杉树和一种宽冠阔叶树，与保留的幼杉组成四树形混合林，维持原种植位置与株数；角色默认目标速度改为行走 1.75m/s、跑步 6.0m/s，Shift 改为按一次切换走/跑。独立地图 `CedarCrossingMixedForestV2` 已导出并完成直接重新打开的三机位检查；新速度、切换与连续起落的 64 项自动检查、移动碰撞的 39 项、桥头/高落差/相机体验的 58 项均通过。同机位新旧图、新录像、源内容核对和准备方法见 [混合林与角色移动节奏](./terrain-showcase-forest)。自动输入不代表新版系统键盘操作验收，本页历史检查不能代替本轮结果。
+
 场景以写实地图展示为目标。第三方照片与几何经过离线处理，镜头构图、材质、曝光与轮廓以引擎的实际输出检查；“3A”是美术方向，不是未经人工验收的质量等级。当前源颜色、接触遮蔽、法线坐标架和地被衔接的同机位证据见 [真实感修正记录](./terrain-showcase-realism)；[首轮打磨记录](./terrain-showcase-polish) 保留此前结果与历史数据。大世界规模、驻留预算和性能结论见 [P9 验证记录](../architecture/terrain-p9-validation)。
 
-![Cedar Crossing 实际引擎截图](/images/terrain-cedar-crossing.png)
+![Cedar Crossing 新版混合林实际引擎截图](/images/terrain-forest-after.png)
 
 预览为 Myth 的 Release 构建在 1600 × 900 分辨率下直接输出的原始画面。地表纹理、杉树、苔石、草丛、蕨类和 HDR 天空来自下列 CC0 素材；地形高度、河道、道路、桥梁几何、内容分布及光照由本示例生成。完整源素材由锁定清单下载到独立缓存。
 
@@ -13,19 +15,19 @@
 已有完整地图包时，`terrain_showcase` 可以直接读取 `.mythscene`，也可用于预览编辑器保存后的地图：
 
 ```powershell
-cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene"
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossingMixedForestV2/CedarCrossing.mythscene"
 ```
 
-此模式从地图及其相对引用加载资源，不需要 `--assets`、原始素材缓存或重新准备 Blender 素材，也不改写输入地图及资源。它不运行整张示例的程序生成；下文所述的已知旧包桥头兼容会单独派生地形缓存。移动或分享时需要保留完整 `CedarCrossing` 目录，不能只复制 `.mythscene`。默认保留文件中的相机、材质、灯光、环境和标准效果设置；`--no-ssao` 可显式关闭本次预览的 SSAO，其他选项见 [画面设置与帧率观察](./terrain-showcase-settings)。
+此模式从地图及其相对引用加载资源，不需要 `--assets`、原始素材缓存或重新准备 Blender 素材，也不改写输入地图及资源。它不运行整张示例的程序生成；下文所述的已知旧包桥头兼容会单独派生地形缓存。移动或分享时需要保留完整地图目录，本轮为 `CedarCrossingMixedForestV2`，不能只复制 `.mythscene`。默认保留文件中的相机、材质、灯光、环境和标准效果设置；`--no-ssao` 可显式关闭本次预览的 SSAO，其他选项见 [画面设置与帧率观察](./terrain-showcase-settings)。
 
-右键拖动视角，`W/A/S/D` 飞行，`Q/E` 降低/抬高，`Shift` 加速。机位按文件中的活动相机在前、其余相机按文档节点顺序排列；`1/2/3` 切换前三个机位，`--camera N` 以从零开始的同一顺序选择起始机位。当前 Cedar Crossing 地图包的顺序为主镜头、沿河镜头、山谷俯瞰镜头；编辑文件的活动相机和节点顺序后，示例会使用编辑后的顺序。
+右键拖动视角，`W/A/S/D` 飞行，`Q/E` 降低/抬高，按住 `Shift` 加速。机位按文件中的活动相机在前、其余相机按文档节点顺序排列；`1/2/3` 切换前三个机位，`--camera N` 以从零开始的同一顺序选择起始机位。当前 Cedar Crossing 地图包的顺序为主镜头、沿河镜头、山谷俯瞰镜头；编辑文件的活动相机和节点顺序后，示例会使用编辑后的顺序。
 
 ```powershell
 # 离屏：1600 × 900，从选定的起始机位依次捕获地图内机位，完成后退出。
-cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --headless --output .local-showcase/map-showcase-captures
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossingMixedForestV2/CedarCrossing.mythscene" --headless --output .local-showcase/map-showcase-captures
 
 # 原生窗口：依次捕获地图内机位，完成后退出。
-cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --capture --output .local-showcase/map-showcase-native
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossingMixedForestV2/CedarCrossing.mythscene" --capture --output .local-showcase/map-showcase-native
 ```
 
 捕获结果为指定输出目录中的 PNG 和 `showcase.json`，记录实际相机和地形流送状态；可附加 `rdg_bench_support` feature 记录 GPU 时间。使用独立输出目录保存不同预览结果。此模式不会重新写出源快照或地形 Cook 数据。`--map` 和 `--export-map` 互斥：前者读取已有地图，后者按下文从程序生成场景导出新地图。
@@ -53,16 +55,16 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 直接以角色模式打开 Cedar Crossing：
 
 ```powershell
-cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --play
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossingMixedForestV2/CedarCrossing.mythscene" --play
 ```
 
-单独使用 `--map` 仍从飞行预览开始，`Tab` 可进入或退出角色模式。角色从西侧引桥出生，使用 `W/A/S/D` 行走、`Shift` 跑步、`Space` 跳跃、右键拖动视角；`R` 重新在初始西侧引桥寻找安全落脚点。左上角 HUD 显示 `Grounded`、`Airborne` 或碰撞加载、不可用状态；系统窗口标题只在角色与飞行模式切换时变化。角色移动所需的碰撞数据尚未就绪时，保留移动事务之前的控制器状态，跳跃请求保留到可执行的帧；查询失败时安全暂停并显示错误，可等待重试或按 `R` 重置。
+单独使用 `--map` 仍从飞行预览开始，`Tab` 可进入或退出角色模式。角色从西侧引桥出生，使用 `W/A/S/D` 移动、`Space` 跳跃、右键拖动视角。默认选择走路，按一次左或右 `Shift` 切换走/跑，松开保持，再按一次切回；`R` 重新寻找初始西侧引桥的安全落脚点，同时恢复走路。飞行模式的 Shift 仍为按住加速。左上角 HUD 显示 `Grounded`、`Airborne` 或碰撞加载、不可用状态；系统窗口标题只在角色与飞行模式切换时变化。角色移动所需的碰撞数据尚未就绪时，保留移动事务之前的控制器状态，跳跃请求保留到可执行的帧；查询失败时安全暂停并显示错误，可等待重试或按 `R` 重置。
 
 按 **F1** 打开画面设置，使用可点击的质量、抗锯齿、阴影、SSAO、SSR、SSGI、Bloom、距离雾等选项观察差异。面板打开期间屏蔽移动、跳跃、重置、视角与模式切换输入，世界模拟仍继续。命令行配置、JSON 保存和真实墙钟 FPS/GPU 时间的区别见 [画面设置与帧率观察](./terrain-showcase-settings)。
 
 ### 人类角色素材与动作
 
-显式 `--character PATH` 优先于本地默认角色。未指定时，示例先检查忽略目录 `.local-showcase/characters/erika-archer/Mixamo-locomotion.glb`；存在则使用本机准备的 Erika Archer，不存在则使用公开随附的 `examples/assets/characters/mudeater-traveler/Traveler-locomotion.glb`。Erika 原始 FBX、纹理和可复用 GLB 不随公开源码分发，新检出工程仍使用 CC0 旅行者回退。本机 Erika 完整包已安装，修复后的三组连续路线 48 项、桥头/转向/高落差/相机体验路线 58 项检查均通过，无跳过；用户也在普通窗口完成 W 行走、Shift+W 持续跑动与三次移动起落。本轮代码与操作验证完成，用户对动作观感的验收仍待查看影片后确认。影片、接入方法与验收边界见 [Erika Archer 角色与连续动作](./terrain-showcase-adventurer)。
+显式 `--character PATH` 优先于本地默认角色。未指定时，示例先检查忽略目录 `.local-showcase/characters/erika-archer/Mixamo-locomotion.glb`；存在则使用本机准备的 Erika Archer，不存在则使用公开随附的 `examples/assets/characters/mudeater-traveler/Traveler-locomotion.glb`。Erika 原始 FBX、纹理和可复用 GLB 不随公开源码分发，新检出工程仍使用 CC0 旅行者回退。本机 Erika 完整包已安装；`e90df260` / `18d0bd5e` 原速阶段的连续路线 48 项与体验路线 58 项均通过，用户也完成过 W、Shift+W 和三次移动起落。上述数字、影片及系统操作属于约 1.087757/4.415978m/s 的历史版本，不能作为当前 1.75/6.0m/s 的验证。接入、历史证据与边界见 [Erika Archer 角色与连续动作](./terrain-showcase-adventurer)，新配置见 [混合林与角色移动节奏](./terrain-showcase-forest)。
 
 公开回退模型具有正常人体比例、布料、皮肤与行囊纹理，来自 CDmir 与 TinyWorlds 为 Kelgar 制作的 [Mudeater Animated](https://opengameart.org/content/mudeater-animated)，跑步和跳跃动作来自 Quaternius 的 [Universal Animation Library Standard](https://opengameart.org/content/universal-animation-library)，保留 Gonzalo Furnier 的动作贡献署名。两套来源均按 CC0 分发，目录内保存许可证、来源与哈希清单。本地 Soldier 仅作动作导入测试，不是游侠美术交付；其旧六动作候选已因画面异常被否决，修复后的原生三动作证据也不属于 Erika。
 
@@ -77,7 +79,7 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 | `Jump_Idle` | 空中与下落姿态 |
 | `Jump_Land` | 落地恢复 |
 
-这些动作经过离线骨架重定向、FK 烘焙与脚底高度修正，并去除根节点的水平及跳跃位移；运行时的位移只由胶囊控制器和真实碰撞决定。角色普通行走速度为 1.8 m/s，跑步为 4.2 m/s，重力为 18 m/s²，跳跃初速为 5.4 m/s。物理使用 60Hz 固定步长，显示位置沿固定步状态插值，朝向平滑追随实际移动方向。走跑共享步态相位，依据角色配置的步幅和实际速度调整节奏，旧角色缺少实测步幅时使用兼容估算；六个动作保持连续且归一化的权重，中途反复切换也保留尚未退完的贡献。起跳和落地为单次动作，移动落地同时保留走跑贡献。碰撞加载暂停时保留骨骼时间，恢复后继续。这些处理不代替碰撞判定，也不包含运行时脚部 IK。
+这些 Traveler 动作经过离线骨架重定向、FK 烘焙与脚底高度修正，并去除根节点的水平及跳跃位移；运行时的位移只由胶囊控制器和真实碰撞决定。Traveler 配方保留原有参考速度，当前示例的独立目标设置统一默认为行走 **1.75m/s**、跑步 **6.0m/s**，可用 `--walk-speed`、`--run-speed` 以 m/s 覆盖。重力仍为 18m/s²，跳跃初速为 5.4m/s。物理使用 60Hz 固定步长，显示位置沿固定步状态插值，朝向平滑追随实际移动方向。走跑共享步态相位，依据角色配置的步幅和实际速度调整地面节奏，旧角色缺少实测步幅时使用兼容估算；六个动作保持连续且归一化的权重，中途反复切换也保留尚未退完的贡献。Erika 的起跳、空中与落地保留原生 1× 时间，不随地面提速改变。起跳和落地为单次动作，移动落地同时保留走跑贡献。碰撞加载暂停时保留骨骼时间，恢复后继续。这些处理不代替碰撞判定，也不包含运行时脚部 IK。
 
 Traveler 回退模型已随示例提供。复现其准备流程需要固定版本的 Blender 5.2.1 LTS：
 
@@ -87,7 +89,7 @@ python scripts/prepare-terrain-showcase-traveler.py --blender "<Blender 5.2.1 ex
 
 脚本验证两个固定哈希的上游文件，执行重定向和导出，并检查派生 GLB 的哈希。同目录 `character-profile.json` 记录名称、缩放、身高、六个动作与骨架检查值；完整配方见 `asset-lock.json` 和 `preparation-audit.json`。匹配的现有产物会复用，冲突文件不会被静默覆盖。
 
-可用 `--character PATH` 指定其他 GLB。同目录 `character-profile.json` 可映射站立、行走、跑步、起跳、空中、落地六种动作；未配置时使用上表名称。至少需要前三种，跳跃三种均存在时启用完整空中与落地表现。自定义资源须满足朝向、脚底和原地动作约定，可用配置的 `scale` 指定缩放，并用 `movement.walk_speed_mps`、`movement.run_speed_mps` 匹配实测原生步态；示例不会在运行时自动重定向任意骨架。本地 Soldier 由 `scripts/prepare-terrain-showcase-soldier.py --native-only` 准备到忽略的 `.local-showcase/` 或仓库外，只保留源 `Idle/Walk/Run`，不能用于起落动画验收。Erika 的复现须使用自己从官方取得的 FBX，通过 `scripts/prepare-terrain-showcase-mixamo.py` 准备到本地默认目录或独立候选目录；这些模型及动作不随源码分发。旧 KayKit 骑士仍可作为独立素材加载：
+可用 `--character PATH` 指定其他 GLB。同目录 `character-profile.json` 可映射站立、行走、跑步、起跳、空中、落地六种动作；未配置时使用上表名称。至少需要前三种，跳跃三种均存在时启用完整空中与落地表现。自定义资源须满足朝向、脚底和原地动作约定，可用配置的 `scale` 指定缩放；`movement.walk_speed_mps`、`movement.run_speed_mps` 及步幅保存实测原生步态参考，体验目标速度由前述 CLI 独立设置。Erika 源参考约 1.087757/4.415978m/s，在当前目标下地面行走、跑步节奏约为源动作的 1.609/1.359 倍。示例不会在运行时自动重定向任意骨架。本地 Soldier 由 `scripts/prepare-terrain-showcase-soldier.py --native-only` 准备到忽略的 `.local-showcase/` 或仓库外，只保留源 `Idle/Walk/Run`，不能用于起落动画验收。Erika 的复现须使用自己从官方取得的 FBX，通过 `scripts/prepare-terrain-showcase-mixamo.py` 准备到本地默认目录或独立候选目录；这些模型及动作不随源码分发。旧 KayKit 骑士仍可作为独立素材加载：
 
 ```powershell
 cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --play --character examples/assets/characters/kaykit-knight/Knight-locomotion.glb
@@ -97,7 +99,7 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 
 ### 碰撞与第三人称相机
 
-碰撞单独加载 LOD0 地形，不受画面远近 LOD 或可见页卸载控制；桥面使用独立 P8 数据。当前 Cedar Crossing 的四个桥梁显示批次显式注册其实际三角形，因此石栏和桥体也参与阻挡；P6 岩石使用运行原型的实际三角形，树木仅以 `tree-0` 对应的简化树干盒参与碰撞。草丛、树叶和水面不阻挡角色，水体尚无游泳或浮力；角色可落到河床地形。缺少所需地形、P8 或障碍物数据时暂停移动事务，不把未知区域当成空气。
+碰撞单独加载 LOD0 地形，不受画面远近 LOD 或可见页卸载控制；桥面使用独立 P8 数据。Cedar Crossing 的四个桥梁显示批次显式注册其实际三角形，因此石栏和桥体也参与阻挡；P6 岩石使用运行原型的实际三角形。旧地图树木保留 `tree-0` 简化树干盒，新混合林将明确的 `tree-{variant}-trunk` 活干分件注册为实际运行几何三角形，不把树冠包围盒当成实心；被划入该分件的木质枝条同样参与。其余叶卡、未注册木质分件、草丛和水面不自动阻挡角色。水体尚无游泳或浮力，角色可落到河床地形。缺少所需地形、P8 或障碍物数据时暂停移动事务，不把未知区域当成空气。
 
 第三人称相机使用半径 0.20 米的球形探测，并保留 0.04 米接触余量，独立验证角色眼点到期望相机位置的完整覆盖。遇到地形、桥体、栏杆、岩石或已注册树干时立即缩短镜头距离，障碍解除后按时间平滑恢复。相机碰撞页尚未就绪时保持上一份已验证的镜头；首次尚无有效镜头时从角色眼点安全回退。相机的未知覆盖不会回滚、重定位或暂停已经可以执行的角色移动。树叶和草丛仍不属于相机障碍，水面也不阻挡相机。
 
@@ -167,26 +169,31 @@ CPU 验证包括 11 项碰撞流送与缓存测试、7 项地形/P8 行走集成
 
 下列素材准备和程序生成流程适用于从头构建示例或导出新地图；直接打开已有完整地图包时可跳过。
 
-源素材全部来自 [Poly Haven](https://polyhaven.com/)，遵循其 [CC0 许可](https://polyhaven.com/license)。源码仓库保存下载脚本和锁定清单，43 项上游文件共 149,361,623 字节，约 142.44 MiB，另存于缓存；天空采用 4K HDR。默认缓存 `.local-showcase/terrain-assets` 已被仓库忽略，也可以使用外部磁盘。
+源素材全部来自 [Poly Haven](https://polyhaven.com/)，遵循其 [CC0 许可](https://polyhaven.com/license)。源码仓库保存下载脚本和锁定清单，当前 **73 项**上游文件共 **508,310,398 字节**，另存于缓存；原 43 项保持字节不变，新增成熟杉树 19 项与阔叶树 11 项，天空仍采用 4K HDR。默认缓存 `.local-showcase/terrain-assets` 已被仓库忽略，也可以使用外部磁盘。
 
 ```powershell
 python scripts/fetch-terrain-showcase-assets.py .local-showcase/terrain-assets
-blender --background --factory-startup --disable-autoexec --python scripts/prepare-terrain-showcase-assets.py -- .local-showcase/terrain-assets
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/prepare-terrain-showcase-assets.py -- .local-showcase/terrain-assets
+if ($LASTEXITCODE -ne 0) { throw "Base asset preparation failed" }
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python scripts/prepare-terrain-showcase-forest.py -- .local-showcase/terrain-assets
+if ($LASTEXITCODE -ne 0) { throw "Forest preparation failed" }
 ```
 
-下载器默认读取 `examples/terrain_showcase_support/assets.lock.json`，验证官方长度、MD5 和锁定 SHA256；中断后可重跑。`--refresh-metadata` 是显式更新上游版本的入口，更新后应重新审查素材和锁定清单。较旧缓存需要重新执行下载和准备命令，补齐蕨类、独立 Alpha 图和 4K HDR。已拥有全部 43 项源文件的首轮缓存也要使用当前准备脚本重建，才能修正树叶 RGB 编码；只更新示例二进制不会更新旧 GLB。
+下载器默认读取 `examples/terrain_showcase_support/assets.lock.json`，验证官方长度、MD5 和锁定 SHA256；中断后可重跑。`--refresh-metadata` 是显式更新上游版本的入口，更新后应重新审查素材和锁定清单。旧缓存需要补齐新的 30 项树木源文件，再依次运行两步 Blender 准备：`assets.py` 生成地表、岩石、草蕨及原树基线，`forest.py` 从已认证基线派生四树形。更早的缓存也需要补齐蕨类、独立 Alpha 图、4K HDR 并修正树叶 RGB 编码；只更新示例二进制不会更新旧 GLB。
 
 准备脚本新增按内容哈希命名的图片和 GLB，全部成功后原子更新 `runtime.json`。需要复现历史图时，先完整复制旧缓存，再重建新副本；保留旧缓存及其清单，不删除旧的内容文件。
 
-当前示例要求运行清单包含 `preparation_version: 2`。旧清单会在启动时被拒绝并提示重新准备，避免源码已更新却继续加载压暗的树叶 GLB。源文件齐全时，执行上面的 Blender 准备命令即可生成新清单；无需刷新上游元数据。
+示例接受源颜色修正的 `preparation_version: 2` 和四树形的 `preparation_version: 3`；更旧清单会在启动时拒绝。两步准备完成后使用 v3，保留 v2 缓存仍可复现单幼杉场景。源文件齐全时无需刷新上游元数据。
 
-Blender 以后台模式选取一个模型变体、将基部放回原点、树木选用作者 LOD1 并完整保留所有几何，岩石、草丛与蕨类先按材质拆分再按部件预算简化，生成六个独立 GLB，其中树木占三个材质部件。每个树木部件在 P6 中共享相同位置、旋转和尺度；材质采用源颜色、法线、粗糙度和覆盖的明确 glTF PBR 子集。
+Blender 以后台模式只附加明确指定的作者对象，不开启或执行源文件脚本。四树形使用幼杉 A、成熟杉树 B/C、阔叶树，统一以实际活干底部截面定义枢轴，按材质拆分后在部件预算内简化木质网格；杉树针叶卡保留完整作者选定 LOD 几何。每棵树选择一个完整 `variant`，同家族部件在 P6 中共享相同位置、旋转和尺度。材质采用源颜色、法线、粗糙度和覆盖的明确 glTF PBR 子集。
 
-`runtime.json` 记录实际 Blender 版本、源模型三角数、运行几何三角数和每个 GLB 的 SHA256。准备脚本在导入前重新核对锁定清单中每个源文件的实际长度与 SHA256，全部处理成功才原子替换运行清单；校验或导出失败时保留旧运行清单。当前运行几何为一棵树 19,016 三角（完整枝干 10,300、作者叶簇贴片 8,716）、岩石 3,000 三角、草丛 2,500 三角、蕨类 784 三角；蕨类低于 3,500 三角的简化上限，保留源几何。树木直接采用官方 `.blend` 中的 `fir_sapling_medium_a_LOD1`，不再对针叶做整体自动减面；脚本只附加这个指定的数据对象，不开启或执行源文件脚本。
+`runtime.json` 记录实际 Blender 版本、家族、源模型与运行几何三角数、来源纹理和每个 GLB 的 SHA256。准备脚本在导入前重新核对锁定清单中每个源文件的实际长度与 SHA256，全部处理成功才原子替换运行清单；失败时保留旧清单。当前候选整树三角数分别为：幼杉 **14,654**、成熟 B 杉 **44,649**、成熟 C 杉 **18,838**、阔叶树 **69,718**；岩石 3,000、草丛 2,500、蕨类 784，未变化的三类 runtime 字节继续校验复用。实际引擎同机位对照见混合林记录，三角数不是视觉质量验收。
+
+阔叶叶片使用约 60k 三角的 collapse 候选，多视角 CPU alpha 对照中最差源覆盖保留率为 **86.42%**。该候选存在覆盖损失，不能表述为无损或“96% 检查通过”；保边界的另一减面方法已被拒绝。杉树针叶几何完整保留与阔叶叶片减面是两种不同处理，具体限制及实际引擎对照见 [混合林与角色移动节奏](./terrain-showcase-forest)。
 
 草与蕨类的官方 glTF 引用 RGB 漫反射图，透明度来自另一张独立 Alpha 图。树叶还存在 16-bit sRGB PNG 经 Blender 多图通道合并后被额外线性化的问题。当前脚本先把经过认证的源编码 RGB 与线性 Alpha 按原 UV 预打包成单张 16-bit RGBA PNG，让 glTF 直接复制图片原字节；着色时颜色按 sRGB 解码一次，Alpha、Normal 和 ARM/roughness 按线性用途读取，避免用 tint 或曝光抵消转换错误。`runtime.json` 同时记录预打包图片的源路径、编码、位深和哈希。
 
-发布前检查 GLB 内确实包含 RGBA PNG，避免只设置 MASK 却仍然绘制整张叶片卡。所有植被的透明材质统一为 MASK 0.28，保持源覆盖、双面设置、深度写入与阴影。作者 Blender 程序 tint 与 Translucent/Transparent 组合没有烘焙到当前 glTF PBR；树叶仍缺少真实薄叶透射。当前使用固定作者 LOD，并非按相机距离切换的多档植被 LOD 系统。
+发布前检查 GLB 内确实包含 RGBA PNG，避免只设置 MASK 却仍然绘制整张叶片卡。植被透明材质统一为 MASK 0.28，保留源 alpha 图、双面设置、深度写入与阴影；保留 alpha 纹理不代表减面后的阔叶几何覆盖无损。作者 Blender 程序 tint 与 Translucent/Transparent 组合没有烘焙到当前 glTF PBR，树叶仍缺少真实薄叶透射。当前使用离线选定的作者 LOD 与部件预算，并非按相机距离切换的多档植被 LOD 系统。
 
 ## 程序生成、运行与截图
 
@@ -208,7 +215,7 @@ cargo run --release --example terrain_showcase --features terrain,rdg_bench_supp
 
 主镜头使用岸上约 2 米的视高与 44° 视场，近处的草甸、蕨叶、苔石和杉树框出中景石桥。另两个镜头分别检查沿河细节和山谷全貌。低草采用抖动分布形成连续基底，其上穿插较高草和蕨类，避免把地面分割成清晰的椭圆草团。树与岸石由低频生态分布场形成疏密变化；较大扫描岩体位于坡脚并埋入地表，前景岩石保留足够的体量，仍是 P6 内容实例。
 
-整张地图编排 386 棵树（1,158 个同步材质部件）、217 个岩石、5,000 丛草和 537 丛蕨类。这些是源内容数量；某个镜头实际提交的数量还取决于各类独立的加载距离、相机位置和驻留状态。
+旧单幼杉地图编排 386 棵树（1,158 个同步材质部件）、217 个岩石、5,000 丛草和 537 丛蕨类。新版独立源内容回放确认原 386 个树木锚点完全相同，其中幼杉 67、成熟 B 杉 116、成熟 C 杉 117、阔叶树 86，共 1,391 个同族同步变换的材质部件。树木株数保持，不能把分件增加称作更多棵树。这些是源内容数量，某个镜头实际提交的数量仍取决于各类独立的加载距离、相机位置和驻留状态。
 
 ## 导出原生地图
 
@@ -220,22 +227,22 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 
 导出器等待资源和三条地形流送路径就绪后保存文件并退出。目标目录内不能已有 `CedarCrossing.mythscene`；再次导出请换一个新目录，保留此前地图的手工编辑。
 
-本次工作区的地图包位于 `D:/myth/output/maps/CedarCrossing`。使用当前源码构建的编辑器打开：
+本轮已导出的地图包位于 `D:/myth/output/maps/CedarCrossingMixedForestV2`，原 `CedarCrossing` 与混合林首版均保留。使用当前源码构建的编辑器打开新版：
 
 ```powershell
-cargo run --release -p myth_editor -- "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene"
+cargo run --release -p myth_editor -- "D:/myth/output/maps/CedarCrossingMixedForestV2/CedarCrossing.mythscene"
 ```
 
 也可启动编辑器，选择 **File → Open**，打开同一个 `.mythscene` 文件。首次加载会通过已有的 showcase 元数据选择 **Active scene camera**；在视口相机菜单中可切换主镜头、沿河镜头和山谷俯瞰镜头。地形和植被异步加载，打开后等待流送完成。编辑器已配置通用桌面地形预览预算，以支持原始四层 2K 地表与独立植被内容；旧版编辑器需要重新构建。
 
-请整体复制或移动 `CedarCrossing` 文件夹。主文件使用相对引用，依赖包括 `CedarCrossing.mythscene.assets/` 内的原生几何与图片、`assets/` 内复制的植被原型，以及 `terrain/` 内发布的高度场、P6/P8 清单、数据页、源高度场和编辑恢复快照。只复制 `.mythscene` 会丢失资源；完整地图包打开时不再依赖原始素材缓存。源高度场及 `.myth-terrain-edit.json` 保留后续地形编辑和重建所需数据。
+请整体复制或移动 `CedarCrossingMixedForestV2` 文件夹。主文件使用相对引用，依赖包括 `CedarCrossing.mythscene.assets/` 内的原生几何与图片、`assets/` 内复制的植被原型，以及 `terrain/` 内发布的高度场、P6/P8 清单、数据页、源高度场和编辑恢复快照。只复制 `.mythscene` 会丢失资源；完整地图包打开时不再依赖原始素材缓存。源高度场及 `.myth-terrain-edit.json` 保留后续地形编辑和重建所需数据。
 
 原生场景保留标准 HDR 环境、阴影、SSAO、SSR、Bloom、色调映射和相机 AA。示例专用的空气透视 RDG pass 属于示例宿主代码，没有序列化进地图；`terrain_showcase --map` 会由宿主继续添加该效果，编辑器预览不会，因此编辑器远山雾感可能不同。原生地图不承诺与带该 pass 的示例逐像素一致。
 
 可使用真实编辑器加载路径做离屏验证，遍历地图内全部相机，等待 HF、P6、P8 稳定后输出 PNG 和驻留报告：
 
 ```powershell
-cargo run --release -p myth_editor --example terrain_map -- --scene "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --output .local-showcase/map-validation --require-streaming
+cargo run --release -p myth_editor --example terrain_map -- --scene "D:/myth/output/maps/CedarCrossingMixedForestV2/CedarCrossing.mythscene" --output .local-showcase/map-validation --require-streaming
 ```
 
 `--require-streaming` 要求实际出现树木、岩石、草蕨和线性内容，并观察到内容页加载与卸载。输出的 `terrain-map-validation.json` 记录每个相机的渲染结果、文件哈希和流送状态；该程序不修改地图。
@@ -260,7 +267,7 @@ Physical 材质按完整渲染视口归一化片元像素位置，再采样半�
 
 地表的重复周期按素材真实尺度设置：林地 2.5 米、岩壁 48 米、碎石 2 米、湿土 2 米。岩壁原素材记录的覆盖范围约为 50 米，48 米周期用于当前山坡构图；把它压成几米的小贴片会产生失真的密集重复。宏观权重噪声形成较大的土壤和岩石斑块，96 × 112 米的轻微宏观调制补充变化。法线细节从 80 米开始渐弱，到 320 米结束，远景轮廓仍来自真实地形。
 
-原生地图中的普通桥梁显示网格不会自动成为碰撞体；本示例的角色宿主显式注册四个桥梁批次的三角形，用于石栏和桥体阻挡。P8 独立提供高 13.4 米、长 38 米、宽 5.2 米的桥面。场景没有船只、水流物理、交互砍树、动态天气或体积雾。水面是不透明的深水近似，借助真实屏幕空间反射呈现桥与岸边，屏幕外由 HDR 环境反射补足；局部泡沫是静态透明饰面，没有水体透射、折射、体积吸收或流体模拟。空气透视是示例自有的 HDR 后处理 pass，使用当前采样深度和透视相机的实际近裁面重建视距，程序生成的三个镜头使用 0.1 米近裁面；正交相机跳过此效果。它没有体积散射或光束。树木仍采用同一模型的尺度和朝向变体；大规模项目需要更多品种、经过人工检查的 LOD 与按平台制定的植被阴影预算。
+原生地图中的普通桥梁显示网格不会自动成为碰撞体；本示例的角色宿主显式注册四个桥梁批次的三角形，用于石栏和桥体阻挡。P8 独立提供高 13.4 米、长 38 米、宽 5.2 米的桥面。场景没有船只、水流物理、交互砍树、动态天气或体积雾。水面是不透明的深水近似，借助真实屏幕空间反射呈现桥与岸边，屏幕外由 HDR 环境反射补足；局部泡沫是静态透明饰面，没有水体透射、折射、体积吸收或流体模拟。空气透视是示例自有的 HDR 后处理 pass，使用当前采样深度和透视相机的实际近裁面重建视距，程序生成的三个镜头使用 0.1 米近裁面；正交相机跳过此效果。它没有体积散射或光束。新作者侧提供四种树形，旧地图仍保留其单幼杉资源；大规模项目还需要更丰富的品种、经过人工检查的 LOD 与按平台制定的植被阴影预算。
 
 ## 首轮打磨验证（历史）
 
@@ -292,6 +299,8 @@ Physical 材质按完整渲染视口归一化片元像素位置，再采样半�
 | [Rocky Gravel](https://polyhaven.com/a/rocky_gravel) | Dario Barresi、Dimitrios Savva | 道路、河岸 |
 | [Brown Mud Leaves 01](https://polyhaven.com/a/brown_mud_leaves_01) | Rob Tuytel | 湿土 |
 | [Fir Sapling Medium](https://polyhaven.com/a/fir_sapling_medium) | Rob Tuytel、Rico Cilliers | 杉树 |
+| [Fir Tree 01](https://polyhaven.com/a/fir_tree_01) | Rob Tuytel、Rico Cilliers | 成熟杉树 B/C 家族 |
+| [Tree Small 02](https://polyhaven.com/a/tree_small_02) | Rico Cilliers | 宽冠阔叶家族 |
 | [Rock Moss Set 01](https://polyhaven.com/a/rock_moss_set_01) | Kless Gyzen | 苔石 |
 | [Grass Medium 01](https://polyhaven.com/a/grass_medium_01) | Rob Tuytel、Rico Cilliers | 草丛 |
 | [Fern 02](https://polyhaven.com/a/fern_02) | Rob Tuytel、Rico Cilliers | 林下与岸边蕨类 |

@@ -107,6 +107,29 @@
         "Rico Cilliers": "modeling"
       },
       "name": "Fern 02"
+    },
+    {
+      "id": "fir_tree_01",
+      "page": "https://polyhaven.com/a/fir_tree_01",
+      "license": "CC0-1.0",
+      "license_url": "https://polyhaven.com/license",
+      "name": "Fir Tree 01",
+      "authors": {
+        "Rob Tuytel": "photography",
+        "Rico Cilliers": "modeling"
+      },
+      "source_metadata": "fir_tree_01-info.json"
+    },
+    {
+      "id": "tree_small_02",
+      "page": "https://polyhaven.com/a/tree_small_02",
+      "license": "CC0-1.0",
+      "license_url": "https://polyhaven.com/license",
+      "name": "Tree Small 02",
+      "authors": {
+        "Rico Cilliers": "All"
+      },
+      "source_metadata": "tree_small_02-info.json"
     }
   ],
   "files": [
@@ -453,6 +476,246 @@
       "bytes": 114589,
       "sha256": "ea3c64284c7ebdeedf484d2d816eae92825ec526140c3bb83859ddc7a64001f9",
       "upstream_md5": "1421e5e36946c23a7ddcc907de89025c"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/fir_tree_01.blend",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/blend/1k/fir_tree_01/fir_tree_01_1k.blend",
+      "bytes": 218986261,
+      "sha256": "153d20aae6d7c63a4c52689d91e8bead78f6d17a70e11ef4d03d19953383de00",
+      "upstream_md5": "a08031ea8ffb49711b294e1c8213a909"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_bark_diff_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_bark_diff_1k.png",
+      "bytes": 5652976,
+      "sha256": "508ca0a40d118beec98e8375b4611e8a16123eec94b5d2b4870617cf4d24e6fa",
+      "upstream_md5": "3a0fa82c548618135f9d64af79a3fcd1"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_bark_disp_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_bark_disp_1k.png",
+      "bytes": 1561378,
+      "sha256": "ab08f400d208487b7bfd5d9cd4386456ed8e5fbcfdd045eca1705e3ed4b3dab8",
+      "upstream_md5": "ca8b268477c8e08e0b7d8ef89495e991"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_bark_nor_gl_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_bark_nor_gl_1k.png",
+      "bytes": 5778805,
+      "sha256": "b889e7080d6efb0592f83e64cc5a5afa5fb7787b4b7d1ae13a65602689e793e8",
+      "upstream_md5": "2210cba4d4f7474a3e195c81f3b47093"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_bark_rough_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_bark_rough_1k.png",
+      "bytes": 1778413,
+      "sha256": "b198105d3022db6c459ae9c307ecdb7b644832ee20bcbfd89c3741cecc77881f",
+      "upstream_md5": "cf3118cd7ab3e3993f7a8e60d01903a5"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_trunk_a_diff_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_trunk_a_diff_1k.png",
+      "bytes": 5013819,
+      "sha256": "50e8911ac39d8eeb720d7412495d00f8639f2a0ad01dec1c22aa79efc16e9f08",
+      "upstream_md5": "8fa66dc48ee624dcfe30ad68fe0d8724"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_trunk_a_nor_gl_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_trunk_a_nor_gl_1k.png",
+      "bytes": 4338077,
+      "sha256": "e1dfe1dcfd4d92eb7dd732cff98ac32c8a3aa5a36b9eea220e22030ea604ec09",
+      "upstream_md5": "6c6f69ce3ce2ab332e92366fbbe7b95a"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_trunk_a_rough_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_trunk_a_rough_1k.png",
+      "bytes": 1656557,
+      "sha256": "ebda61e833608c3df8d65018330c9e0bb80ec39b30d9416de0cc088c520ca8b6",
+      "upstream_md5": "9228f23b16bed747765f65fe9263e767"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_trunk_b_diff_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_trunk_b_diff_1k.png",
+      "bytes": 4847111,
+      "sha256": "41bd8a65e0a827646b3a33dc1607eba2082ddc25fe714752259447c49d0600cc",
+      "upstream_md5": "a3e4cc704875d7d8795a2b7949927952"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_trunk_b_nor_gl_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_trunk_b_nor_gl_1k.png",
+      "bytes": 4129931,
+      "sha256": "fe5f1dafe611a7f04142abf7878622a6212ed7c1737711d548ec3301b3210cf7",
+      "upstream_md5": "944aed03478cf0590469c7de834b4ec4"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_trunk_b_rough_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_trunk_b_rough_1k.png",
+      "bytes": 1626272,
+      "sha256": "ff399f6d054f903deee0e4d455c09f12ac3441f5c9547a0e9d06c163e6958dee",
+      "upstream_md5": "b251b18420d550baa7a1e81a2c19d8a3"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_trunk_c_diff_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_trunk_c_diff_1k.png",
+      "bytes": 5140137,
+      "sha256": "edbceb8657a036e98831a3550433ab2d78928fcf9060e400ca84748cedcaf962",
+      "upstream_md5": "bbf00b9de62c4d7c7b3d66a9f74d57d4"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_trunk_c_nor_gl_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_trunk_c_nor_gl_1k.png",
+      "bytes": 4450875,
+      "sha256": "08a40a7486ad3a8d97cf3da0afe5951f1a038cb51395020e2c4a2113f46d1610",
+      "upstream_md5": "023ad88ebc76989ccbe1e3476174d997"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_trunk_c_rough_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_trunk_c_rough_1k.png",
+      "bytes": 1722380,
+      "sha256": "48fcced840b4beed4e03e09a352a67dd36185c9cd4247090069391bfb9746de9",
+      "upstream_md5": "bb1f564376e3863ffa0fe91564f146e9"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_twig_alpha_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_twig_alpha_1k.png",
+      "bytes": 371026,
+      "sha256": "3f399629337e7ac3af27a01b08ffb9c0d60224a9dd374a1427761a5c2eea9d6e",
+      "upstream_md5": "02ab808c8b2ff77ad9fdb2f92892db80"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_twig_diff_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_twig_diff_1k.png",
+      "bytes": 3411459,
+      "sha256": "76f6d0c0044d76bac08fbbd3d2ac1c9b66bb046de7d0b1a22aa9b319308f3833",
+      "upstream_md5": "3791a2e595b63410ed0bd054633373de"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_twig_mask_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_twig_mask_1k.png",
+      "bytes": 1388205,
+      "sha256": "67ac3d141278c0e21dbca3e821683fc618240c51ace7cf34d37aeb42a5aeba52",
+      "upstream_md5": "bffb132164ba6325c8846d71436eeae2"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_twig_nor_gl_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_twig_nor_gl_1k.png",
+      "bytes": 1825146,
+      "sha256": "cbb6b8179a9f7f6e84fd15d1f422bc342841d20845b2bad437612f03fb0067de",
+      "upstream_md5": "300954dfeee0541ad8512db4616de3c1"
+    },
+    {
+      "asset": "fir_tree_01",
+      "file": "source/fir_tree_01/textures/fir_tree_01_twig_rough_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/fir_tree_01/fir_tree_01_twig_rough_1k.png",
+      "bytes": 1155354,
+      "sha256": "a4f0a4c8bc93946dea229def779ffe5d32c555c717e4bf7b0e4b4d86bc21987a",
+      "upstream_md5": "2b0e9158d4038029171651371668a8ee"
+    },
+    {
+      "asset": "tree_small_02",
+      "file": "source/tree_small_02/tree_small_02.blend",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/blend/1k/tree_small_02/tree_small_02_1k.blend",
+      "bytes": 63805841,
+      "sha256": "af3fef6da3eb97057d9d4d3c4281c5944696b8d518715deddd8500482d30b1bd",
+      "upstream_md5": "d602d9e4df77457454ac427fd37d0b53"
+    },
+    {
+      "asset": "tree_small_02",
+      "file": "source/tree_small_02/textures/tree_small_02_branch_diff_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/tree_small_02/tree_small_02_branch_diff_1k.png",
+      "bytes": 1277270,
+      "sha256": "a93ce54213c4a98cd01cb5c5f7ab46b77defcd66e1dd082e6912f6e60632e630",
+      "upstream_md5": "2da9ea379228636c4fda2fde9a11d760"
+    },
+    {
+      "asset": "tree_small_02",
+      "file": "source/tree_small_02/textures/tree_small_02_branch_nor_gl_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/tree_small_02/tree_small_02_branch_nor_gl_1k.png",
+      "bytes": 5754879,
+      "sha256": "0338a1400391893fdf6c6cbd1c22a573d6ab2300ad771d4916184bf206e1a671",
+      "upstream_md5": "4b6ae81428061986d42f205d03ec1989"
+    },
+    {
+      "asset": "tree_small_02",
+      "file": "source/tree_small_02/textures/tree_small_02_branch_rough_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/tree_small_02/tree_small_02_branch_rough_1k.png",
+      "bytes": 421614,
+      "sha256": "f285a54d141f30e39c7741e84a813c5cbccd9e9ee397af687176213f77d3e9a5",
+      "upstream_md5": "6189ac57979c248f9eb362ca04c5619e"
+    },
+    {
+      "asset": "tree_small_02",
+      "file": "source/tree_small_02/textures/tree_small_02_diff_1k.jpg",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/jpg/1k/tree_small_02/tree_small_02_diff_1k.jpg",
+      "bytes": 863246,
+      "sha256": "4e0093f407b3a1120a36de49a48ebe5a465a9a9b77e361c7a3e66866e115e404",
+      "upstream_md5": "a7287a3f4e7f0d4577cb949b245f5b14"
+    },
+    {
+      "asset": "tree_small_02",
+      "file": "source/tree_small_02/textures/tree_small_02_leaves_alpha_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/tree_small_02/tree_small_02_leaves_alpha_1k.png",
+      "bytes": 264711,
+      "sha256": "4f143e2dda8a6a572f427ac378b92255d21761e4611de0d26e21816c01aa533b",
+      "upstream_md5": "63199ba87a9e8928424bd8c3b8017bd0"
+    },
+    {
+      "asset": "tree_small_02",
+      "file": "source/tree_small_02/textures/tree_small_02_leaves_diff_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/tree_small_02/tree_small_02_leaves_diff_1k.png",
+      "bytes": 2338424,
+      "sha256": "d3fc48522c76aa1f91076c6b86f302669822ebe4e2acabd67d42c4d57eaa5ba0",
+      "upstream_md5": "2c667193084725e8553062ddbdc73c7d"
+    },
+    {
+      "asset": "tree_small_02",
+      "file": "source/tree_small_02/textures/tree_small_02_leaves_nor_gl_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/tree_small_02/tree_small_02_leaves_nor_gl_1k.png",
+      "bytes": 4903387,
+      "sha256": "fa4ad390f2e68b745db8f568cad64c3272696c5e01312ae564795e37724d79b8",
+      "upstream_md5": "e81c5d7e7fc09af321e8c5ac5b4948f2"
+    },
+    {
+      "asset": "tree_small_02",
+      "file": "source/tree_small_02/textures/tree_small_02_leaves_rough_1k.png",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/tree_small_02/tree_small_02_leaves_rough_1k.png",
+      "bytes": 1043665,
+      "sha256": "f005213467e38bcb355b00c9a6eb9896b8d810ee885d5c7fa308d9f3326ef602",
+      "upstream_md5": "49c08fb74ed781e9632b543b8e19c8cb"
+    },
+    {
+      "asset": "tree_small_02",
+      "file": "source/tree_small_02/textures/tree_small_02_nor_gl_1k.exr",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/exr/1k/tree_small_02/tree_small_02_nor_gl_1k.exr",
+      "bytes": 2462999,
+      "sha256": "cf999e30663267b55b6fab43ca97c1e96176bdc67268e6c25854d53f15267d64",
+      "upstream_md5": "eccf7df1617a8d6d841dff98bf58dc3a"
+    },
+    {
+      "asset": "tree_small_02",
+      "file": "source/tree_small_02/textures/tree_small_02_rough_1k.exr",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/exr/1k/tree_small_02/tree_small_02_rough_1k.exr",
+      "bytes": 978557,
+      "sha256": "1ed5ad24397c065beb2b2d3521470730f24e957cbd5fb323ad3f9b6d267b4585",
+      "upstream_md5": "af3b33e4b262b8ac40a94ee5d93ce13e"
     }
   ]
 }

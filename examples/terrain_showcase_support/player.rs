@@ -12,7 +12,7 @@ use myth::resources::{Key, MouseButton, VerticalCapsule};
 use serde_json::{Value, json};
 
 use crate::player_camera::FollowCamera;
-use crate::player_collision::CollisionWorld;
+use crate::player_collision::{CollisionWorld, SpawnOutcome};
 
 #[path = "player_locomotion.rs"]
 mod locomotion;
@@ -23,6 +23,10 @@ use grounding::Grounding;
 #[path = "player_landing.rs"]
 mod landing;
 use landing::LandingPrediction;
+#[path = "player_speed.rs"]
+mod speed;
+pub use speed::PlayerSpeedSettings;
+use speed::ResolvedMovementSpeed;
 
 const SPAWN_EYE: Vec3 = Vec3::new(240., 22., 216.);
 const SPAWN_TARGET: Vec3 = Vec3::new(272.359, 22., 216.);
@@ -58,6 +62,7 @@ pub struct Player {
     collision: CollisionWorld,
     follow_camera: FollowCamera,
     controls: WalkControls,
+    movement_speed: ResolvedMovementSpeed,
     prefab: PrefabHandle,
     model_path: PathBuf,
     model_scale: f32,
@@ -69,9 +74,11 @@ pub struct Player {
     camera: NodeHandle,
     camera_initialized: bool,
     was_active: bool,
+    sprint_toggled: bool,
     spawn_eye: Vec3,
     spawn_target: Vec3,
     spawned: bool,
+    spawn_blocked: bool,
     pending: bool,
     last_error: Option<String>,
     jump_buffered: bool,
@@ -91,7 +98,12 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(engine: &mut Engine, model: &Path) -> myth::Result<Self> {
+    pub fn with_speed_settings(
+        engine: &mut Engine,
+        model: &Path,
+        speed_settings: PlayerSpeedSettings,
+    ) -> myth::Result<Self> {
+        speed_settings.validate().map_err(error)?;
         // Capture explicitly supported map colliders before creating any
         // additional character meshes in the same scene.
         let collision = CollisionWorld::new(engine)?;
@@ -110,23 +122,9 @@ impl Player {
             Value::Null
         };
         let mut movement = config();
-        let default_run_speed = movement.walk_speed * movement.sprint_multiplier;
-        let speed = |key: &str, fallback: f32| -> myth::Result<f32> {
-            let Some(value) = profile["movement"].get(key) else {
-                return Ok(fallback);
-            };
-            value
-                .as_f64()
-                .map(|number| number as f32)
-                .filter(|number| number.is_finite() && (0.1..=12.).contains(number))
-                .ok_or_else(|| error(format!("invalid character movement.{key}")))
-        };
-        movement.walk_speed = speed("walk_speed_mps", movement.walk_speed)?;
-        let run_speed = speed("run_speed_mps", default_run_speed)?;
-        if run_speed <= movement.walk_speed {
-            return Err(error("character run speed must exceed walk speed"));
-        }
-        movement.sprint_multiplier = run_speed / movement.walk_speed;
+        let movement_speed = speed_settings
+            .apply(&profile, &mut movement)
+            .map_err(error)?;
         let controls =
             WalkControls::try_with_config(SPAWN_EYE, SPAWN_TARGET, movement).map_err(error)?;
         let model_scale = profile["scale"]
@@ -178,6 +176,7 @@ impl Player {
             collision,
             follow_camera,
             controls,
+            movement_speed,
             prefab,
             model_path: model.to_path_buf(),
             model_scale,
@@ -189,9 +188,11 @@ impl Player {
             camera,
             camera_initialized: false,
             was_active: false,
+            sprint_toggled: false,
             spawn_eye: SPAWN_EYE,
             spawn_target: SPAWN_TARGET,
             spawned: false,
+            spawn_blocked: false,
             pending: true,
             last_error: None,
             jump_buffered: false,
@@ -222,6 +223,10 @@ impl Player {
         self.ready() && !self.pending
     }
 
+    pub fn run_selected(&self) -> bool {
+        self.sprint_toggled
+    }
+
     pub fn motion_events(&self) -> WalkEvents {
         self.events
     }
@@ -229,12 +234,16 @@ impl Player {
     pub fn status(&self) -> &'static str {
         if self.last_error.is_some() {
             "Collision unavailable"
+        } else if self.spawn_blocked {
+            "Spawn position blocked | R to retry"
         } else if self.pending || !self.ready() {
             "Collision loading"
         } else {
             match self.controls.mode() {
-                WalkMode::Grounded => "Grounded",
-                WalkMode::Airborne => "Airborne",
+                WalkMode::Grounded if self.sprint_toggled => "Grounded | Run mode",
+                WalkMode::Grounded => "Grounded | Walk mode",
+                WalkMode::Airborne if self.sprint_toggled => "Airborne | Run mode",
+                WalkMode::Airborne => "Airborne | Walk mode",
                 WalkMode::Stuck => "Stuck",
                 WalkMode::FreeFlight => "Free flight",
             }
@@ -296,9 +305,11 @@ impl Player {
         self.spawn_eye = eye;
         self.spawn_target = target;
         self.spawned = false;
+        self.spawn_blocked = false;
         self.pending = true;
         self.last_error = None;
         self.jump_buffered = false;
+        self.sprint_toggled = false;
         self.camera_initialized = false;
         self.follow_camera.reset();
         self.camera_height = None;
@@ -353,41 +364,75 @@ impl Player {
             self.camera_height = None;
         }
         self.was_active = active;
-        if active && input_enabled && engine.input.get_key_down(Key::R) {
+        let movement_input_enabled = active
+            && input_enabled
+            && engine.input.is_focused()
+            && !engine.input.focus_lost_this_frame();
+        if movement_input_enabled && engine.input.get_key_down(Key::R) {
             self.reset(engine, self.spawn_eye, self.spawn_target)?;
+        } else if movement_input_enabled
+            && (engine.input.get_key_down(Key::ShiftLeft)
+                || engine.input.get_key_down(Key::ShiftRight))
+        {
+            // One edge changes the selected gait. Holding either Shift,
+            // repeated platform key-downs and releasing it do not change it.
+            self.sprint_toggled = !self.sprint_toggled;
         }
-        let mut command = if active && input_enabled {
+        let mut command = if movement_input_enabled {
             WalkCommand::from_input(&engine.input, false, self.controls.config())
         } else {
             WalkCommand::default()
         };
+        if movement_input_enabled {
+            let slow =
+                engine.input.get_key(Key::ControlLeft) || engine.input.get_key(Key::ControlRight);
+            command.speed_multiplier = if self.sprint_toggled {
+                self.controls.config().sprint_multiplier
+            } else if slow {
+                self.controls.config().slow_multiplier
+            } else {
+                1.
+            };
+        }
         // The showcase uses ordinary right-button mouse deltas instead of
         // requiring cursor lock. Movement and jump mapping remain shared.
-        if active && input_enabled && engine.input.get_mouse_button(MouseButton::Right) {
+        if movement_input_enabled && engine.input.get_mouse_button(MouseButton::Right) {
             command.look_delta = engine.input.mouse_delta();
         }
         self.jump_buffered |= command.jump_requested;
-        command.jump_requested = active && input_enabled && self.jump_buffered;
+        command.jump_requested = movement_input_enabled && self.jump_buffered;
         self.displacement = Vec3::ZERO;
         self.events = WalkEvents::empty();
         self.contacts = 0;
 
         if !self.spawned {
-            match self
-                .collision
-                .spawn(engine, &mut self.controls, &[self.spawn_eye])
-            {
-                Ok(spawn) => {
-                    self.spawned = spawn.is_some();
-                    self.pending = !self.spawned;
-                    if self.spawned {
+            if !self.spawn_blocked {
+                match self
+                    .collision
+                    .spawn(engine, &mut self.controls, &[self.spawn_eye])
+                {
+                    Ok(SpawnOutcome::Spawned) => {
+                        self.spawned = true;
+                        self.pending = false;
                         self.last_error = None;
                     }
-                }
-                Err(failure) => {
-                    self.hold_collision_error(failure);
-                    self.hold_animation(engine, true);
-                    return Ok(());
+                    Ok(SpawnOutcome::Pending) => {
+                        self.pending = true;
+                    }
+                    Ok(SpawnOutcome::Rejected) => {
+                        // An occupied candidate is a completed spawn decision,
+                        // not a provider failure or a request to keep loading.
+                        // Hold the reset transaction until R/external reset
+                        // supplies another explicit attempt.
+                        self.spawn_blocked = true;
+                        self.pending = true;
+                        self.last_error = None;
+                    }
+                    Err(failure) => {
+                        self.hold_collision_error(failure);
+                        self.hold_animation(engine, true);
+                        return Ok(());
+                    }
                 }
             }
         } else {
@@ -763,6 +808,7 @@ impl Player {
             "accepted_frames": self.accepted_frames,
             "pending_frames": self.pending_frames,
             "jump_buffered": self.jump_buffered,
+            "input_run_toggled": self.sprint_toggled,
             "placement_feet": placement,
             "camera_world": camera_world,
             "animation": self.locomotion.label(),
@@ -791,6 +837,7 @@ impl Player {
         state["air_animations"] = json!(self.air_animations);
         state["last_impact_speed"] = json!(self.last_impact_speed);
         state["locomotion"] = json!({"walk_speed":self.controls.config().walk_speed,"run_speed":self.controls.config().walk_speed*self.controls.config().sprint_multiplier,"gravity":self.controls.config().gravity,"jump_speed":self.controls.config().jump_speed});
+        state["movement_speed"] = self.movement_speed.state();
         state["follow_camera"] = self.follow_camera.state();
         state["landing_prediction"] = self
             .landing_prediction

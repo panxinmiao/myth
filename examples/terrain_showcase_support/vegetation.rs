@@ -117,6 +117,80 @@ fn trees() -> Vec<Placement> {
     result
 }
 
+fn sapling_variant(variant: &str) -> bool {
+    variant.contains("sapling") || variant.contains("young")
+}
+
+fn broadleaf_variant(variant: &str) -> bool {
+    ["broadleaf", "deciduous", "oak", "maple", "beech"]
+        .into_iter()
+        .any(|name| variant.contains(name))
+}
+
+/// Choose a complete tree family at an existing planting position. Material
+/// slots are never selected independently. Species follow broad habitat patches,
+/// with a small regeneration layer rather than more copies on a denser grid.
+pub fn tree_variant<'a>(x: f64, z: f64, age_scale: f64, variants: &[&'a str]) -> &'a str {
+    let seed = (x * 100.).round() as u64 ^ ((z * 100.).round() as u64).wrapping_mul(19349663);
+    // Keep an understory even where the original age field favours mature
+    // trees. The same existing planting sites carry mixed ages; no extra grid
+    // samples or roadside/camera encroachment are introduced.
+    let regeneration_chance = if age_scale < 1.2 { 0.36 } else { 0.10 };
+    let regeneration = hash(seed ^ 0x7a13) < regeneration_chance;
+    let river_terrace = (x - river_x(z)).abs() < 65.;
+    let broadleaf_chance = if river_terrace { 0.35 } else { 0.20 };
+    let broadleaf = hash(seed ^ 0xa72d) < broadleaf_chance;
+    let select = |sapling: bool, broadleaf: bool| {
+        variants
+            .iter()
+            .copied()
+            .filter(|variant| {
+                sapling_variant(variant) == sapling
+                    && (sapling || broadleaf_variant(variant) == broadleaf)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut candidates = select(regeneration, broadleaf);
+    // Partial asset sets remain usable; a missing species falls back to mature
+    // trees before considering any available complete family.
+    if candidates.is_empty() {
+        candidates = select(false, false);
+    }
+    if candidates.is_empty() {
+        candidates.extend_from_slice(variants);
+    }
+    let patch = noise(x / 43., z / 39.) * 0.58 + hash(seed ^ 0x431d) * 0.42;
+    candidates[((patch * candidates.len() as f64) as usize).min(candidates.len() - 1)]
+}
+
+/// New variants already contain their native mature trunk/crown proportions.
+/// Mature firs keep their native proportions. The small source broadleaf is
+/// enlarged into a shorter, wider canopy tier. Legacy manifests retain their
+/// original authored scale.
+pub fn tree_variant_scale(x: f64, z: f64, age_scale: f64, variant: &str) -> f64 {
+    let age = ((age_scale - 0.62) / 1.34).clamp(0., 1.);
+    let scale = if sapling_variant(variant) {
+        0.85 + age * 0.35
+    } else if broadleaf_variant(variant) {
+        // The author's small broadleaf is 4.56m tall. This places its wider
+        // crown at 7.5–10.3m, with a 25–34cm trunk instead of sapling thickness.
+        1.65 + age * 0.60
+    } else {
+        0.85 + age * 0.35
+    };
+    // Preserve the open bridge compositions and the camera shoulder; distant
+    // terraces carry the taller crowns rather than closing the foreground.
+    if hero_distance(x, z) < 43. {
+        scale.min(if broadleaf_variant(variant) {
+            1.95
+        } else {
+            1.06
+        })
+    } else {
+        scale
+    }
+}
+
 fn grass() -> Vec<Placement> {
     let mut near = Vec::new();
     let mut distant = Vec::new();

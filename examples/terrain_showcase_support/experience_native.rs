@@ -1,6 +1,7 @@
 //! Finite native-window settings comparison and input-capture validation.
 //! App owns simulation timing and Engine::update. Measurement never waits for
 //! the GPU or reads pixels; screenshots happen in separate excluded stages.
+//! Stage controls use Engine Input injection, not OS keyboard/mouse operation.
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::OnceLock,
@@ -574,6 +575,11 @@ impl Experience {
                             .unwrap_or(f64::INFINITY),
                     );
                     self.panel_jump_seen |= state["jumped"] == true || state["mode"] != "Grounded";
+                    if before["input_run_toggled"] != state["input_run_toggled"] {
+                        self.fail(
+                            "Shift changed selected gait while graphics panel captured input",
+                        );
+                    }
                     self.panel_last = Some(state);
                     if !self.demo.player_active {
                         self.fail("Tab switched to fly while graphics panel captured input");
@@ -800,7 +806,7 @@ impl Experience {
         let report = json!({"name":"Cedar Crossing native character experience and graphics comparison","run_id":RUN_ID.get(),"passed":passed,
             "checks":checks,"failures":self.failures,"map":self.demo.options.map,"character":self.demo.options.character,"headless":false,
             "host":"Myth App / actual winit native window; App advances Engine exactly once per frame",
-            "input_source":"Engine Input injection; graphics panel opened programmatically, not OS keyboard/mouse or manual playtesting",
+            "input_source":"Engine Input injection; Shift is a single press/release when a stage needs a different selected gait; graphics panel opened programmatically, not OS keyboard/mouse or manual playtesting",
             "measurement_scope":"Stationary native-window wall-clock comparison with VSync off, same camera and viewport; warmup excluded; no GPU waits/readback/sleep in measurement; lightweight status/camera guards and UI remain enabled",
             "gpu_scope":"Independent asynchronous GPU samples during eligible measurement intervals; medians are encoder durations, never reciprocal FPS",
             "screenshot_scope":"Engine final-LDR scene-only pixels, before terminal AfterPostProcess UI. Screenshots are requested only after measurements or in the separate input test; non-blocking readback. The panel scene-only image verifies simulation state, not visible UI pixels.",
@@ -931,10 +937,18 @@ impl AppHandler for Experience {
                 self.stage,
                 Stage::PanelApproach | Stage::ResumeWalk | Stage::WalkCapture
             ) {
+                // These stages require walking. Match the actual persistent
+                // selection with one Shift edge, then release it next frame;
+                // never write the Player mode or pulse Shift every frame.
+                if engine.input.is_focused() && self.demo.player.as_ref().unwrap().run_selected() {
+                    engine
+                        .input
+                        .inject_key(Key::ShiftLeft, ButtonState::Pressed);
+                }
                 engine.input.inject_key(Key::W, ButtonState::Pressed);
             }
             if matches!(self.stage, Stage::PanelHeld | Stage::PanelCapture) {
-                for key in [Key::W, Key::Space, Key::R, Key::Tab] {
+                for key in [Key::W, Key::Space, Key::R, Key::Tab, Key::ShiftLeft] {
                     engine.input.inject_key(key, ButtonState::Pressed);
                 }
                 engine
@@ -945,10 +959,11 @@ impl AppHandler for Experience {
                     350.0 + self.panel_input_frames as f32,
                 );
                 self.panel_input_frames += 1;
-                self.panel_held_inputs_seen |= [Key::W, Key::Space, Key::R, Key::Tab]
-                    .iter()
-                    .all(|key| engine.input.get_key(*key))
-                    && engine.input.get_mouse_button(MouseButton::Right);
+                self.panel_held_inputs_seen |=
+                    [Key::W, Key::Space, Key::R, Key::Tab, Key::ShiftLeft]
+                        .iter()
+                        .all(|key| engine.input.get_key(*key))
+                        && engine.input.get_mouse_button(MouseButton::Right);
                 self.panel_mouse_delta_seen |= engine.input.mouse_delta().length_squared() > 1.0;
             }
             if self.stage == Stage::Jump {

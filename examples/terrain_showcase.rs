@@ -58,6 +58,7 @@ struct Options {
     export_map: Option<PathBuf>,
     play: bool,
     character: PathBuf,
+    movement_speed: player::PlayerSpeedSettings,
     record_controls: bool,
 }
 fn options() -> Options {
@@ -134,6 +135,20 @@ fn options() -> Options {
     } else {
         assets
     };
+    let defaults = player::PlayerSpeedSettings::default();
+    let speed = |flag: &str, fallback: f32| {
+        value(flag).map_or(fallback, |value| {
+            value
+                .parse::<f32>()
+                .unwrap_or_else(|_| panic!("{flag} requires a speed in m/s"))
+        })
+    };
+    let movement_speed = player::PlayerSpeedSettings {
+        walk_speed_mps: speed("--walk-speed", defaults.walk_speed_mps),
+        run_speed_mps: speed("--run-speed", defaults.run_speed_mps),
+    }
+    .validate()
+    .unwrap_or_else(|error| panic!("Character movement settings: {error}"));
     Options {
         assets,
         output: value("--output")
@@ -151,6 +166,7 @@ fn options() -> Options {
         map,
         export_map,
         play,
+        movement_speed,
         record_controls: args.iter().any(|arg| arg == "--record-controls"),
         character: value("--character").map(PathBuf::from).unwrap_or_else(|| {
             let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -323,6 +339,7 @@ struct Showcase {
     capture: Option<FrameReadbackRequestId>,
     observations: Vec<Value>,
     timings: Vec<f64>,
+    #[cfg(feature = "rdg_bench_support")]
     last_timing: u64,
     phase: usize,
     done: bool,
@@ -351,6 +368,7 @@ impl Showcase {
             Key::S,
             Key::D,
             Key::ShiftLeft,
+            Key::ShiftRight,
             Key::Space,
             Key::R,
             Key::Tab,
@@ -431,9 +449,9 @@ impl Showcase {
             return demo;
         }
         let runtime: world::RuntimeAssets = serde_json::from_slice(&std::fs::read(options.assets.join("runtime.json")).expect("Missing showcase assets. Run fetch-terrain-showcase-assets.py and prepare-terrain-showcase-assets.py; see the showcase guide.")).unwrap();
-        assert_eq!(
-            runtime.preparation_version, 2,
-            "Showcase assets need source-color preparation v2. Rerun Blender with scripts/prepare-terrain-showcase-assets.py -- CACHE; existing locked source files can be reused."
+        assert!(
+            matches!(runtime.preparation_version, 2 | 3),
+            "Showcase assets need source-color preparation v2 or four-family forest preparation v3. Rerun the corresponding Blender preparation script; existing locked source files can be reused."
         );
         assert!(
             runtime.models.iter().any(|model| model.kind == "fern"),
@@ -626,6 +644,7 @@ impl Showcase {
             capture: None,
             observations: vec![],
             timings: vec![],
+            #[cfg(feature = "rdg_bench_support")]
             last_timing: 0,
             done: false,
             submitted_frames: 0,
@@ -647,15 +666,21 @@ impl Showcase {
         demo.graphics
             .apply(engine)
             .expect("Graphics settings failed");
-        println!("Right mouse: look | WASD: move | Q/E: down/up | Shift: sprint | 1/2/3: views");
+        println!(
+            "Fly camera: right mouse look | WASD move | Q/E down/up | hold Shift to boost | 1/2/3 views"
+        );
         demo
     }
     fn set_player_active(&mut self, engine: &mut Engine, active: bool) {
         if active {
             if self.player.is_none() {
                 self.player = Some(
-                    player::Player::new(engine, &self.options.character)
-                        .expect("Character initialization failed"),
+                    player::Player::with_speed_settings(
+                        engine,
+                        &self.options.character,
+                        self.options.movement_speed,
+                    )
+                    .expect("Character initialization failed"),
                 );
             }
             self.camera = self.player.as_ref().unwrap().camera();
@@ -669,7 +694,7 @@ impl Showcase {
                 self.haze_near = Some(0.1);
             }
             println!(
-                "Character: WASD walk | Shift run | Space jump | right mouse look | R reset | Tab fly"
+                "Character: WASD move | Shift toggle walk/run | Space jump | right mouse look | R reset | Tab fly"
             );
         } else {
             self.view(engine, self.phase);

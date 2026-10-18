@@ -420,6 +420,9 @@ impl Locomotion {
         // Read the phase actually evaluated by the engine on the preceding
         // frame. Both gaits then advance at one common cadence in the engine's
         // one normal animation update, even when Shift reverses mid-transition.
+        // `speed` is the controller's actual horizontal velocity, including
+        // showcase speed tuning and collision limits. Keep authored strides
+        // unchanged: speeding up movement also speeds up the matching gait.
         let phase = mixer.get_action(&self.clips[1]).map_or(0., |action| {
             (action.time / self.durations[1] - self.phase_offsets[0]).rem_euclid(1.)
         });
@@ -494,6 +497,8 @@ impl Locomotion {
             "weight_sum": self.weights.iter().sum::<f32>(), "actions": actions,
             "gait_phase": phase, "gait_cycles_per_second": self.gait_cycles_per_second,
             "walk_meters_per_cycle": self.walk_stride, "run_meters_per_cycle": self.run_stride,
+            "stride_walk_speed_at_1x_mps": self.walk_stride.and_then(|stride| (self.durations[1] > 0.).then_some(stride / self.durations[1])),
+            "stride_run_speed_at_1x_mps": self.run_stride.and_then(|stride| (self.durations[2] > 0.).then_some(stride / self.durations[2])),
             "walk_phase_offset": self.phase_offsets[0], "run_phase_offset": self.phase_offsets[1],
             "transition_count": self.transitions, "held": self.held,
             "native_timing": self.native_timing,

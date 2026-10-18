@@ -19,6 +19,10 @@ pub struct Model {
     pub kind: String,
     pub file: String,
     pub triangles: u32,
+    /// Material parts with the same variant form one complete authored tree.
+    /// Old manifests omit this and retain the original single-tree grouping.
+    #[serde(default)]
+    pub variant: Option<String>,
 }
 #[derive(Deserialize)]
 pub struct RuntimeAssets {
@@ -315,14 +319,32 @@ pub fn build(
             }
         }
         let placements = vegetation::placements(label);
+        let tree_variants: Vec<_> = parts
+            .iter()
+            .filter_map(|part| part.variant.as_deref())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut variant_counts = BTreeMap::<&str, usize>::new();
         let mut authored_id = 1_u64;
-        for (xm, zm, scale, yaw, height_offset) in placements {
+        for (xm, zm, mut scale, yaw, height_offset) in placements {
+            let variant = if label == "tree" && !tree_variants.is_empty() {
+                let selected = vegetation::tree_variant(xm, zm, scale, &tree_variants);
+                scale = vegetation::tree_variant_scale(xm, zm, scale, selected);
+                *variant_counts.entry(selected).or_default() += 1;
+                Some(selected)
+            } else {
+                None
+            };
             let position = [(xm / CELL_M).floor() as i64, (zm / CELL_M).floor() as i64];
             let cell = ContentCellKey {
                 x: position[0].div_euclid(i64::from(span)),
                 z: position[1].div_euclid(i64::from(span)),
             };
-            for (part_index, _) in parts.iter().enumerate() {
+            for (part_index, part) in parts.iter().enumerate() {
+                if variant.is_some() && part.variant.as_deref() != variant {
+                    continue;
+                }
                 cells
                     .get_mut(&cell)
                     .unwrap()
@@ -382,6 +404,9 @@ pub fn build(
         );
         recovery.content_sources.push(content);
         println!("Baked {label}: {} material-part instances", authored_id - 1);
+        if !variant_counts.is_empty() {
+            println!("Tree families: {variant_counts:?}");
+        }
     }
     // Publish the complete source before cooking, including both content
     // families. Source/cooked correspondence covers their reference tables too.

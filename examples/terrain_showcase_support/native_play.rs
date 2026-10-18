@@ -363,7 +363,7 @@ impl NativeCapture {
             "headless": false,
             "host": "Myth App / winit native window",
             "input_source": "Engine Input::inject_key; no OS keyboard or mouse automation",
-            "timing": "App FrameState.dt; 90 walking, 90 running, one Space press, then 180 released display frames; not fixed-step display timing",
+            "timing": "App FrameState.dt; 90 walking, 90 running, one Space press, then 180 released display frames; one Shift press/release only when the selected stage gait differs; not fixed-step display timing",
             "scope": "Native window, real showcase character input/update/render and raw engine screenshots; not manual playtesting or a performance benchmark",
             "warmup_stable_frames": self.stable_frames,
             "wall_seconds": self.started.elapsed().as_secs_f64(),
@@ -430,7 +430,18 @@ impl AppHandler for NativeCapture {
         if engine.input.is_focused() && matches!(self.stage, Stage::Walking | Stage::Running) {
             engine.input.inject_key(Key::W, ButtonState::Pressed);
         }
-        if engine.input.is_focused() && self.stage == Stage::Running {
+        let desired_run = match self.stage {
+            Stage::Walking => Some(false),
+            Stage::Running => Some(true),
+            _ => None,
+        };
+        // Shift selects a persistent gait. Do not press it on every running
+        // frame: the next frame's normal release ends this single edge while
+        // the actual Player selection remains in effect.
+        if engine.input.is_focused()
+            && desired_run
+                .is_some_and(|desired| self.demo.player.as_ref().unwrap().run_selected() != desired)
+        {
             engine
                 .input
                 .inject_key(Key::ShiftLeft, ButtonState::Pressed);

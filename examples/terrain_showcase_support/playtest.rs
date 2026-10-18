@@ -19,6 +19,19 @@ const DT: f32 = 1. / 60.;
 const BRIDGE_X: f32 = 272.359_47;
 const BRIDGE_Y: f64 = 13.4;
 const SKIN: f64 = 0.015;
+// Observable controller fields captured immediately before the actual spawn
+// update, including immediately after a reset. Private accumulator state is
+// not exported and is not claimed as independently observed by this harness.
+const SPAWN_TRANSACTION_KEYS: &[&str] = &[
+    "eye",
+    "center",
+    "feet",
+    "forward",
+    "velocity",
+    "ground_normal",
+    "mode",
+    "accepted_frames",
+];
 
 fn error(message: impl std::fmt::Display) -> myth::Error {
     myth::Error::General(format!("character validation: {message}"))
@@ -186,6 +199,38 @@ fn trunk_distance(target: &Value, state: &Value) -> myth::Result<f64> {
     ) * f64::from(scales[0]))
 }
 
+/// Read the actual bark cross-section near a standing capsule, rather than
+/// the centre or radius of a mature tree's complete branch/canopy bounds.
+fn source_trunk_section(target: &Value, triangles: &[[Vec3; 3]]) -> myth::Result<(Vec3, Vec3)> {
+    let world = object_matrix(target)?;
+    let base = world.transform_point3(Vec3::new(0., vec3(target, "local_min")?.y, 0.));
+    let levels = [base.y + 0.5, base.y + 1., base.y + 1.5];
+    let mut low = Vec3::splat(f32::INFINITY);
+    let mut high = Vec3::splat(f32::NEG_INFINITY);
+    for triangle in triangles {
+        for level in levels {
+            for edge in 0..3 {
+                let a = triangle[edge];
+                let b = triangle[(edge + 1) % 3];
+                let dy = b.y - a.y;
+                if dy.abs() < 0.000_001 {
+                    continue;
+                }
+                let t = (level - a.y) / dy;
+                if (0. ..=1.).contains(&t) {
+                    let point = a.lerp(b, t);
+                    low = low.min(point);
+                    high = high.max(point);
+                }
+            }
+        }
+    }
+    if !low.is_finite() || !high.is_finite() || high.x <= low.x || high.z <= low.z {
+        return Err(error("source trunk has no usable 0.5..1.5 m bark section"));
+    }
+    Ok((low, high))
+}
+
 fn subset(value: &Value, keys: &[&str]) -> Value {
     let mut result = serde_json::Map::new();
     for &key in keys {
@@ -233,6 +278,8 @@ fn compact_state(state: &Value, detailed: bool) -> Value {
             "nearby_obstacle_instances",
             "ready_frames",
             "pending_frames",
+            "spawn_rejected",
+            "rejected_spawns",
             "last_error",
         ],
     );
@@ -380,9 +427,20 @@ impl Harness {
         image_name: Option<&str>,
         dt: f32,
     ) -> myth::Result<Value> {
+        let spawn_before = (!self.demo.player.as_ref().unwrap().ready()).then(|| self.state());
         self.demo.update(&mut self.engine, dt);
         self.engine.update(dt);
-        self.finish_frame(scenario, image_name, dt)
+        let state = self.finish_frame(scenario, image_name, dt)?;
+        if state["collision"]["spawn_rejected"] == true {
+            self.frames.last_mut().unwrap()["spawn_rejection_before_update"] = spawn_before.map_or(Value::Null, |before| json!({
+                "controller":subset(&before,SPAWN_TRANSACTION_KEYS),
+                "presentation":subset(&before,&["placement_feet","camera_world"]),
+                "actual_animation_actions":before["animation_blend"]["actions"],
+                "spawned":before["spawned"],
+                "capture_point":"Immediately before Showcase::update, after any caller reset; not the previous rendered candidate's state. Observable fields only, not private controller accumulator state.",
+            }));
+        }
+        Ok(state)
     }
 
     /// Capture a frame after the owning host has completed exactly one engine
@@ -500,12 +558,14 @@ impl Harness {
         scenario: &str,
         count: usize,
         keys: &[Key],
+        running: bool,
         images: &[(usize, &str)],
     ) -> myth::Result<Vec<Value>> {
         self.engine.input.release_all_inputs();
         for &key in keys {
             self.engine.input.inject_key(key, ButtonState::Pressed);
         }
+        self.select_running_input(running);
         let mut states = Vec::with_capacity(count);
         for frame in 0..count {
             let image = images
@@ -513,11 +573,30 @@ impl Harness {
                 .find(|(index, _)| *index == frame)
                 .map(|(_, name)| *name);
             states.push(self.step(scenario, image)?);
+            // The desired mode is selected through a real one-frame edge;
+            // releasing the key must preserve it for the remaining frames.
+            self.engine
+                .input
+                .inject_key(Key::ShiftLeft, ButtonState::Released);
         }
         for &key in keys {
             self.engine.input.inject_key(key, ButtonState::Released);
         }
         Ok(states)
+    }
+
+    fn select_running_input(&mut self, running: bool) {
+        self.engine
+            .input
+            .inject_key(Key::ShiftLeft, ButtonState::Released);
+        self.engine
+            .input
+            .inject_key(Key::ShiftRight, ButtonState::Released);
+        if self.demo.player.as_ref().unwrap().run_selected() != running {
+            self.engine
+                .input
+                .inject_key(Key::ShiftLeft, ButtonState::Pressed);
+        }
     }
 
     fn check_character_ready(&mut self, state: &Value) -> myth::Result<()> {
@@ -562,16 +641,16 @@ impl Harness {
             }),
             "ready character's actual imported mesh/skin/joint counts match the verified asset profile; six-clip profiles have real takeoff, airborne and landing clips (legacy Knight: 8 meshes, 6 skins, 41 joints)",
         );
-        if let (Some(walk), Some(run)) = (
-            profile["movement"]["walk_speed_mps"].as_f64(),
-            profile["movement"]["run_speed_mps"].as_f64(),
-        ) {
-            self.check("character-profile-movement-after-reset",
+        let settings = self.demo.options.movement_speed;
+        let walk = f64::from(settings.walk_speed_mps);
+        let run = f64::from(settings.run_speed_mps);
+        self.check("character-configured-movement-after-reset",
                 state["locomotion"]["walk_speed"].as_f64().is_some_and(|actual| (actual-walk).abs()<0.0001)
-                    && state["locomotion"]["run_speed"].as_f64().is_some_and(|actual| (actual-run).abs()<0.0001),
-                json!({"expected_walk_speed_mps":walk,"expected_run_speed_mps":run,"actual_controller":state["locomotion"]}),
-                "the real controller retains the selected asset's movement settings through the initial spawn/reset, rather than reverting to the default character speeds");
-        }
+                    && state["locomotion"]["run_speed"].as_f64().is_some_and(|actual| (actual-run).abs()<0.0001)
+                    && state["movement_speed"]["source_walk_speed_mps"].as_f64().is_some_and(|actual| profile["movement"]["walk_speed_mps"].as_f64().is_none_or(|source| (actual-source).abs()<0.0001))
+                    && state["movement_speed"]["source_run_speed_mps"].as_f64().is_some_and(|actual| profile["movement"]["run_speed_mps"].as_f64().is_none_or(|source| (actual-source).abs()<0.0001)),
+                json!({"expected_walk_speed_mps":walk,"expected_run_speed_mps":run,"actual_controller":state["locomotion"],"speed_settings":state["movement_speed"],"asset_source_movement":profile["movement"]}),
+                "the real controller retains configured showcase speeds through spawn/reset while the source profile speeds remain unchanged as reference data; ground cadence follows physical speed and the original stride");
         Ok(())
     }
 
@@ -586,15 +665,17 @@ impl Harness {
             "bridge-walk",
             600,
             &[Key::W],
+            false,
             &[(300, "walking-approach"), (599, "walking-on-deck")],
         )?;
         states.extend(self.frames(
             "bridge-run",
             700,
-            &[Key::W, Key::ShiftLeft],
+            &[Key::W],
+            true,
             &[(200, "running-bridge-center"), (699, "running-east-bank")],
         )?);
-        states.extend(self.frames("bridge-stop", 60, &[], &[(59, "stopped-east-bank")])?);
+        states.extend(self.frames("bridge-stop", 60, &[], false, &[(59, "stopped-east-bank")])?);
         let final_state = states.last().unwrap();
         let final_feet = vector(final_state, "feet")?;
         self.check(
@@ -651,6 +732,7 @@ impl Harness {
             "parapet-walk",
             180,
             &[Key::W],
+            false,
             &[(45, "approaching-parapet"), (179, "blocked-by-parapet")],
         )?;
         let start = vector(&initial, "feet")?;
@@ -682,11 +764,13 @@ impl Harness {
             Vec3::new(BRIDGE_X, 18., 216.),
             Vec3::new(BRIDGE_X, 18., 217.),
         )?;
-        let mut states = self.frames("jump-press", 1, &[Key::Space], &[(0, "jump-start")])?;
+        let mut states =
+            self.frames("jump-press", 1, &[Key::Space], false, &[(0, "jump-start")])?;
         states.extend(self.frames(
             "jump-release",
             180,
             &[],
+            false,
             &[(23, "jump-apex"), (179, "jump-landed")],
         )?);
         self.check_jump("bridge-jump", &initial, &states)?;
@@ -1122,12 +1206,14 @@ impl Harness {
             "pending-input",
             1,
             &[Key::W, Key::Space],
+            false,
             &[(0, "pending-input")],
         )?;
         states.extend(self.frames(
             "pending-recovery",
             240,
             &[],
+            false,
             &[(25, "buffered-jump"), (239, "restored-and-landed")],
         )?);
         let pending: Vec<_> = states
@@ -1155,30 +1241,30 @@ impl Harness {
         Ok(())
     }
 
-    fn source_rock(&self, target: &Value) -> myth::Result<TriangleMeshCollider> {
+    fn source_obstacle_triangles(&self, target: &Value) -> myth::Result<Vec<[Vec3; 3]>> {
         let slot = target["prototype_slot"]
             .as_str()
-            .ok_or_else(|| error("missing rock prototype slot"))?;
+            .ok_or_else(|| error("missing obstacle prototype slot"))?;
         let scene = self.engine.scene_manager.active_scene().unwrap();
         let binding = scene
             .terrain_instances
             .iter()
             .find_map(|(_, instance)| instance.content_bindings.get(slot))
-            .ok_or_else(|| error("rock target is not bound to the map"))?;
+            .ok_or_else(|| error("obstacle target is not bound to the map"))?;
         let geometry = self
             .engine
             .assets
             .geometries
             .get(binding.geometry)
-            .ok_or_else(|| error("rock source geometry unavailable"))?;
+            .ok_or_else(|| error("obstacle source geometry unavailable"))?;
         let positions = geometry
             .get_attribute("position")
-            .ok_or_else(|| error("rock source has no positions"))?;
+            .ok_or_else(|| error("obstacle source has no positions"))?;
         if geometry.topology != wgpu::PrimitiveTopology::TriangleList
             || geometry.has_morph_targets()
             || positions.format != wgpu::VertexFormat::Float32x3
         {
-            return Err(error("unsupported rock source geometry"));
+            return Err(error("unsupported obstacle source geometry"));
         }
         let world = object_matrix(target)?;
         let indices = geometry.index_attribute();
@@ -1186,14 +1272,14 @@ impl Harness {
         let start = geometry.draw_range.start.min(count);
         let end = geometry.draw_range.end.min(count);
         if (end - start) % 3 != 0 || (end - start) / 3 > 8192 {
-            return Err(error("rock verification triangle budget exceeded"));
+            return Err(error("obstacle verification triangle budget exceeded"));
         }
         let point = |element: u32| -> myth::Result<Vec3> {
             let vertex = if let Some(indices) = indices {
                 let data = indices
                     .data
                     .as_ref()
-                    .ok_or_else(|| error("rock indices lack CPU data"))?;
+                    .ok_or_else(|| error("obstacle indices lack CPU data"))?;
                 let width = match indices.format {
                     wgpu::IndexFormat::Uint16 => 2,
                     wgpu::IndexFormat::Uint32 => 4,
@@ -1201,7 +1287,7 @@ impl Harness {
                 let offset = element as usize * width;
                 let bytes = data
                     .get(offset..offset + width)
-                    .ok_or_else(|| error("rock index out of range"))?;
+                    .ok_or_else(|| error("obstacle index out of range"))?;
                 if width == 2 {
                     u32::from(u16::from_ne_bytes(bytes.try_into().unwrap()))
                 } else {
@@ -1212,7 +1298,7 @@ impl Harness {
             };
             let position = positions
                 .read_vec3(vertex)
-                .ok_or_else(|| error("rock source vertex unavailable"))?;
+                .ok_or_else(|| error("obstacle source vertex unavailable"))?;
             Ok(world.transform_point3(position))
         };
         let mut triangles = Vec::new();
@@ -1226,10 +1312,15 @@ impl Harness {
                 triangles.push(triangle);
             }
         }
-        TriangleMeshCollider::new(triangles).map_err(error)
+        Ok(triangles)
     }
 
-    fn obstacle_spawn(&mut self, kind: &str, eye: Vec3, target: Vec3) -> myth::Result<Value> {
+    fn obstacle_spawn(
+        &mut self,
+        kind: &str,
+        eye: Vec3,
+        target: Vec3,
+    ) -> myth::Result<Option<Value>> {
         self.engine.input.release_all_inputs();
         self.demo
             .player
@@ -1239,24 +1330,32 @@ impl Harness {
         let mut stable = 0;
         for _ in 0..360 {
             let state = self.step(&format!("{kind}-candidate-spawn"), None)?;
-            if !state["last_error"].is_null() {
+            if !state["last_error"].is_null() || !state["collision"]["last_error"].is_null() {
                 return Err(error(format!(
-                    "{kind} candidate provider error: {}",
-                    state["last_error"]
+                    "{kind} candidate provider error: player={}, collision={}",
+                    state["last_error"], state["collision"]["last_error"]
                 )));
+            }
+            if state["collision"]["spawn_rejected"] == true {
+                // The source is complete but this candidate is occupied. The
+                // typed result is recorded independently from provider errors;
+                // the bounded caller can now supply another explicit reset.
+                return Ok(None);
             }
             let ready =
                 state["ready"] == true && state["pending"] == false && mode(&state) == "Grounded";
             stable = if ready { stable + 1 } else { 0 };
             if stable >= 12 {
-                return self.step(
-                    &format!("{kind}-candidate-spawn"),
-                    Some(if kind == "rock" {
-                        "rock-spawn"
-                    } else {
-                        "trunk-spawn"
-                    }),
-                );
+                return self
+                    .step(
+                        &format!("{kind}-candidate-spawn"),
+                        Some(if kind == "rock" {
+                            "rock-spawn"
+                        } else {
+                            "trunk-spawn"
+                        }),
+                    )
+                    .map(Some);
             }
         }
         Err(error(format!(
@@ -1264,9 +1363,10 @@ impl Harness {
         )))
     }
 
-    fn obstacle(&mut self, kind: &str) -> myth::Result<()> {
+    fn obstacle(&mut self, kind: &str, family: Option<&str>) -> myth::Result<()> {
+        let label = family.map_or(kind, |family| family.trim_end_matches('-'));
         self.reset(
-            &format!("{kind}-target-discovery"),
+            &format!("{label}-target-discovery"),
             Vec3::new(240., 22., 216.),
             Vec3::new(BRIDGE_X, 22., 216.),
         )?;
@@ -1277,18 +1377,30 @@ impl Harness {
             .unwrap()
             .obstacle_targets(&self.engine)?;
         targets.retain(|target| {
-            target["kind"] == kind && target["ready"] == true && target["current"] == true
+            target["kind"] == kind
+                && target["ready"] == true
+                && target["current"] == true
+                && family.is_none_or(|family| {
+                    target["prototype_slot"]
+                        .as_str()
+                        .is_some_and(|slot| slot.starts_with(family))
+                })
         });
         let road = Vec3::new(240., 0., 216.);
         let score = |target: &Value| -> f64 {
             let center = vector(target, "center").unwrap_or([f64::INFINITY; 3]);
             let low = vector(target, "min").unwrap_or([0.; 3]);
             let high = vector(target, "max").unwrap_or([0.; 3]);
-            (center[0] - 240.).hypot(center[2] - 216.) + (high[1] - low[1] - 2.).abs() * 3.
+            (center[0] - 240.).hypot(center[2] - 216.)
+                + if target["collision_shape"] == "source_trunk_triangles" {
+                    0.
+                } else {
+                    (high[1] - low[1] - 2.).abs() * 3.
+                }
         };
         targets.sort_by(|a, b| score(a).total_cmp(&score(b)));
         let available = targets.len();
-        self.scenarios.push(json!({"name": format!("{kind}-current-source-candidates"), "available": available, "sample": targets.iter().take(8).collect::<Vec<_>>(), "maximum_spawn_attempts": 4}));
+        self.scenarios.push(json!({"name": format!("{label}-current-source-candidates"), "required_family":family, "available": available, "sample": targets.iter().take(8).collect::<Vec<_>>(), "maximum_spawn_attempts": 4}));
         let mut attempts = Vec::new();
         let mut selected = None;
         // Four attempts per kind bounds the combined rock/tree search to eight.
@@ -1306,10 +1418,11 @@ impl Harness {
                 };
                 let height = high[1] - low[1];
                 let width = (high[0] - low[0]).max(high[2] - low[2]);
+                let source_trunk = target["collision_shape"] == "source_trunk_triangles";
                 height > 0.8
-                    && height < 9.
-                    && width < 9.
-                    && center[1] < 40.
+                    && height < if source_trunk { 50. } else { 9. }
+                    && width < if source_trunk { 50. } else { 9. }
+                    && low[1] < 40.
                     && !((center[2] - 216.).abs() < 7. && (230.0..315.0).contains(&center[0]))
             })
             .take(4)
@@ -1318,9 +1431,27 @@ impl Harness {
             let high = vec3(&target, "max")?;
             let center = vec3(&target, "center")?;
             let world = object_matrix(&target)?;
+            let source_trunk = target["collision_shape"] == "source_trunk_triangles";
+            let source_triangles = (kind == "rock" || source_trunk)
+                .then(|| self.source_obstacle_triangles(&target))
+                .transpose()?;
+            let section = source_trunk
+                .then(|| source_trunk_section(&target, source_triangles.as_ref().unwrap()))
+                .transpose()?;
             let toward_road =
                 Vec3::new(road.x - center.x, 0., road.z - center.z).normalize_or_zero();
-            let (aim, outward, extent) = if kind == "tree" {
+            let (aim, outward, extent) = if let Some((section_low, section_high)) = section {
+                let aim = (section_low + section_high) * 0.5;
+                let toward_road = Vec3::new(road.x - aim.x, 0., road.z - aim.z).normalize_or_zero();
+                let outward = if toward_road.length_squared() > 0.5 {
+                    toward_road
+                } else {
+                    Vec3::X
+                };
+                let extent = (section_high.x - section_low.x) * outward.x.abs() * 0.5
+                    + (section_high.z - section_low.z) * outward.z.abs() * 0.5;
+                (aim, outward, extent)
+            } else if kind == "tree" {
                 let local_low = vec3(&target, "local_min")?;
                 let local_high = vec3(&target, "local_max")?;
                 let scale = world.x_axis.truncate().length();
@@ -1358,16 +1489,24 @@ impl Harness {
             let stand_off = extent + 1.5;
             let eye = Vec3::new(
                 aim.x + outward.x * stand_off,
-                high.y + 4.,
+                if source_trunk {
+                    aim.y + 4.
+                } else {
+                    high.y + 4.
+                },
                 aim.z + outward.z * stand_off,
             );
             let look = Vec3::new(aim.x, eye.y, aim.z);
-            let initial = match self.obstacle_spawn(kind, eye, look) {
-                Ok(state) => state,
+            let initial = match self.obstacle_spawn(label, eye, look) {
+                Ok(Some(state)) => state,
+                Ok(None) => {
+                    attempts.push(json!({"source":target,"spawn_eye":eye.to_array(),
+                        "typed_spawn_rejected":true,"spawned":compact_state(&self.state(),true)}));
+                    continue;
+                }
                 Err(failure) => {
                     attempts.push(json!({"source": target, "spawn_eye": eye.to_array(), "failure": failure.to_string()}));
-                    self.scenarios.push(json!({"name": format!("{kind}-obstacle-search"), "available_current_targets": available, "attempts": attempts}));
-                    return Err(failure);
+                    continue;
                 }
             };
             let feet = vec3(&initial, "feet")?;
@@ -1387,11 +1526,10 @@ impl Harness {
                 });
             let vertical_overlap = high.y - feet.y > 0.7 && feet.y > low.y - 1.5;
             let direction = -outward;
-            let collider = if kind == "rock" {
-                Some(self.source_rock(&target)?)
-            } else {
-                None
-            };
+            let collider = source_triangles
+                .map(TriangleMeshCollider::new)
+                .transpose()
+                .map_err(error)?;
             let mut reference = Value::Null;
             let route_hits_wall = if let Some(collider) = &collider {
                 let shape = capsule(&initial)?;
@@ -1406,7 +1544,11 @@ impl Harness {
                     .map_err(error)?
                 {
                     reference = json!({"distance_m": hit.distance, "normal": hit.normal.to_array(), "capsule_center": hit.center.to_array(), "triangles": collider.triangle_count()});
-                    hit.distance > 0.2 && hit.distance < 6. && hit.normal.y.abs() < 0.65
+                    let route_distance =
+                        initial["locomotion"]["walk_speed"].as_f64().unwrap_or(0.) as f32 * 3.;
+                    hit.distance > 0.2
+                        && hit.distance < 6_f32.min(route_distance - 0.25)
+                        && hit.normal.y.abs() < 0.65
                 } else {
                     false
                 }
@@ -1418,24 +1560,25 @@ impl Harness {
                 continue;
             }
             attempts.push(json!({"source": target, "spawn_eye": eye.to_array(), "spawned": compact_state(&initial, true), "selected": true, "source_cast": reference}));
-            selected = Some((target, initial, direction, aim, collider));
+            selected = Some((target, initial, direction, aim, collider, section));
             break;
         }
-        let Some((target, initial, direction, aim, collider)) = selected else {
+        let Some((target, initial, direction, aim, collider, section)) = selected else {
             self.check(
-                &format!("{kind}-reachable-source-selected"),
+                &format!("{label}-reachable-source-selected"),
                 false,
                 json!({"available_current_targets": available, "attempts": attempts.len()}),
                 "select a current, reachable obstacle through finite normal spawn transactions",
             );
-            self.scenarios.push(json!({"name": format!("{kind}-obstacle-search"), "available_current_targets": available, "attempts": attempts}));
+            self.scenarios.push(json!({"name": format!("{label}-obstacle-search"), "required_family":family, "available_current_targets": available, "attempts": attempts}));
             return Ok(());
         };
         let motion_trace_start = self.frames.len();
         let states = self.frames(
-            &format!("{kind}-obstacle-walk"),
+            &format!("{label}-obstacle-walk"),
             180,
             &[Key::W],
+            false,
             &[
                 (
                     0,
@@ -1509,7 +1652,7 @@ impl Harness {
                         source_slide_lateral_travel += lateral_step.abs();
                     }
                 }
-                self.frames[motion_trace_start + index]["rock_source_probe"] = json!({
+                self.frames[motion_trace_start + index]["obstacle_source_probe"] = json!({
                     "source_object_id": target["object_id"],
                     "query": "replay of recorded capsule pose against unchanged selected source; canonical cast along requested input, 0.35 m maximum",
                     "source_cast": hit.map(|hit| json!({"distance_m": hit.distance, "normal": hit.normal.to_array(), "center": hit.center.to_array()})),
@@ -1548,9 +1691,27 @@ impl Harness {
                 .vertical_capsule_cast(final_center, shape, direction * 0.25)
                 .map_err(error)?;
             let near = hit.is_some_and(|hit| hit.distance < 0.15 && hit.normal.y.abs() < 0.7072);
+            let trunk_exit_plane = section.map(|(low, high)| {
+                center_plane
+                    + (high.x - low.x) * direction.x.abs() * 0.5
+                    + (high.z - low.z) * direction.z.abs() * 0.5
+                    + shape.radius
+            });
+            // A narrow trunk's near-contact arc is much shorter than a rock's.
+            // Require actual selected-source SLID/contact and meaningful
+            // capsule-scale sideways travel, followed by passing the complete
+            // observed bark section. Merely remaining nonpenetrating is not
+            // evidence that this source caused the movement to resolve.
+            let lateral_threshold = if section.is_some() {
+                shape.radius * 0.5
+            } else {
+                0.3
+            };
+            let passed_trunk = trunk_exit_plane.is_none_or(|exit| final_progress > exit);
             let slid_around = source_slide_frames > 0
-                && source_slide_lateral_travel > 0.3
-                && maximum_lateral > 0.3;
+                && source_slide_lateral_travel > lateral_threshold
+                && maximum_lateral > lateral_threshold
+                && passed_trunk;
             let safe = overlap_frames == 0
                 && mode(final_state) == "Grounded"
                 && states
@@ -1558,33 +1719,36 @@ impl Harness {
                     .all(|state| mode(state) != "Stuck" && state["last_error"].is_null());
             let stopped_at_source = blocked && near;
             let details = json!({
-                "resolution": if slid_around { "source-confirmed sliding around irregular rock" } else if stopped_at_source { "stopped at selected rock surface" } else { "unverified" },
+                "resolution": if slid_around { "source-confirmed sliding around original obstacle" } else if stopped_at_source { "stopped at selected source surface" } else { "unverified" },
                 "source_contact_frames": source_contact_frames,
                 "source_slide_frames": source_slide_frames,
                 "lateral_travel_during_source_sliding_m": source_slide_lateral_travel,
                 "maximum_lateral_offset_m": maximum_lateral,
+                "source_slide_lateral_threshold_m":lateral_threshold,
+                "trunk_section_exit_plane_including_capsule_radius_m":trunk_exit_plane,
+                "passed_complete_trunk_section":passed_trunk,
                 "source_overlap_frames": overlap_frames,
                 "maximum_surface_overlap_m": maximum_overlap,
-                "unconstrained_intended_travel_m": 9.,
+                "unconstrained_intended_travel_m": initial["locomotion"]["walk_speed"].as_f64().unwrap_or(0.) * 3.,
                 "maximum_progress_m": maximum_progress,
                 "final_progress_m": final_progress,
                 "target_center_plane_m": center_plane,
                 "last_30_frames_horizontal_travel_m": tail_travel,
                 "final_source_cast": hit.map(|hit| json!({"distance_m": hit.distance, "normal": hit.normal.to_array(), "center": hit.center.to_array()})),
                 "source_triangles": collider.triangle_count(),
-                "acceptance": "stopping or source-confirmed sliding is valid; a character that safely slides around a curved rock need not remain in final contact or behind its centre plane",
+                "acceptance": "stopping or source-confirmed sliding is valid; a character that safely slides around a curved rock or trunk need not remain in final contact or behind its centre plane",
             });
-            self.check("rock-source-resolves-walking", safe && source_contact_frames > 0 && (stopped_at_source || slid_around), details.clone(), "actual input movement stops at the selected source or records SLID with >0.3 m lateral travel while that same source surface is near; no penetration or Stuck/provider error");
-            self.check("rock-exact-source-surface-clearance", overlap_frames == 0 && source_contact_frames > 0, details.clone(), "selected-source casts observe actual blocking contact during the path and every recorded capsule remains clear of the true source triangle surface");
+            self.check(&format!("{label}-source-resolves-walking"), safe && source_contact_frames > 0 && (stopped_at_source || slid_around), details.clone(), "actual input movement stops at the selected source or records selected-source contact with SLID and sideways travel: rocks retain >0.3m; source trunks require >half the physical capsule radius plus passing their complete 0.5..1.5m bark section including capsule clearance. Every recorded capsule remains nonpenetrating, without Stuck/provider error");
+            self.check(&format!("{label}-exact-source-surface-clearance"), overlap_frames == 0 && source_contact_frames > 0, details.clone(), "selected-source casts observe actual blocking contact during the path and every recorded capsule remains clear of the true source triangle surface");
             details
         } else {
-            self.check(&format!("{kind}-source-blocks-walking"), blocked, json!({"contacts": contacts, "unconstrained_intended_travel_m": 9., "maximum_progress_m": maximum_progress, "final_progress_m": final_progress, "target_center_plane_m": center_plane, "last_30_frames_horizontal_travel_m": tail_travel}), "actual input-driven advance approaches the chosen source, is blocked before its centre, and settles without Stuck/provider errors");
+            self.check(&format!("{label}-source-blocks-walking"), blocked, json!({"contacts": contacts, "unconstrained_intended_travel_m": initial["locomotion"]["walk_speed"].as_f64().unwrap_or(0.)*3., "maximum_progress_m": maximum_progress, "final_progress_m": final_progress, "target_center_plane_m": center_plane, "last_30_frames_horizontal_travel_m": tail_travel}), "actual input-driven advance approaches the chosen source, is blocked before its centre, and settles without Stuck/provider errors");
             let final_distance = trunk_distance(&target, final_state)?;
             let details = json!({"physical_capsule_radius_m": shape.radius, "minimum_axis_segment_to_obb_m": minimum_trunk_distance, "final_axis_segment_to_obb_m": final_distance});
             self.check("trunk-independent-obb-clearance", minimum_trunk_distance >= f64::from(shape.radius) - 0.02 && final_distance <= f64::from(shape.radius) + 0.12, details.clone(), "independent segment-to-OBB distance preserves capsule radius and ends within contact clearance of the explicit trunk proxy");
             details
         };
-        self.scenarios.push(json!({"name": format!("{kind}-obstacle"), "source": target, "available_current_targets": available, "search_attempts": attempts, "initial": compact_state(&initial, true), "final": compact_state(final_state, true), "verification": verification, "oracle_scope": if kind == "rock" { "same canonical CharacterCollisionQuery applied to selected original triangles verifies adapter registration and placement; not an independent proof of the core collision algorithm" } else { "independent analytic vertical-capsule axis segment to transformed trunk-box distance; leaves and branches are not colliders" }}));
+        self.scenarios.push(json!({"name": format!("{label}-obstacle"), "required_family":family, "source": target, "available_current_targets": available, "search_attempts": attempts, "initial": compact_state(&initial, true), "final": compact_state(final_state, true), "verification": verification, "oracle_scope": if collider.is_some() { "same canonical CharacterCollisionQuery applied to selected original rock/bark triangles verifies adapter registration and placement; not an independent proof of the core collision algorithm. Foliage is nonblocking." } else { "independent analytic vertical-capsule axis segment to transformed legacy trunk-box distance; leaves and branches are not colliders" }}));
         Ok(())
     }
 
@@ -1607,9 +1771,7 @@ impl Harness {
         let accepted_before = initial["accepted_frames"].as_u64().unwrap_or(0);
         self.engine.input.release_all_inputs();
         self.engine.input.inject_key(Key::W, ButtonState::Pressed);
-        self.engine
-            .input
-            .inject_key(Key::ShiftLeft, ButtonState::Pressed);
+        self.select_running_input(true);
         let mut attempts = Vec::new();
         let mut pending_frames = 0;
         let mut pending_unchanged = true;
@@ -1619,6 +1781,9 @@ impl Harness {
             // steps. Pending retries retain that same command and frame delta;
             // stop immediately after the first accepted transaction.
             let state = self.step_dt("long-frame-sprint", Some("long-frame"), 0.1)?;
+            self.engine
+                .input
+                .inject_key(Key::ShiftLeft, ButtonState::Released);
             let pending = state["pending"] == true;
             let unchanged = subset(&state, &frozen_keys) == frozen
                 && state["accepted_frames"].as_u64() == Some(accepted_before);
@@ -2467,6 +2632,107 @@ impl Harness {
         Ok(())
     }
 
+    fn shift_toggle_input(&mut self) -> myth::Result<()> {
+        let initial = self.reset(
+            "shift-toggle-spawn",
+            Vec3::new(258., 18., 216.),
+            Vec3::new(278., 18., 216.),
+        )?;
+        self.engine.input.inject_key(Key::W, ButtonState::Pressed);
+        // Simultaneous left/right Shift edges are one request, not two.
+        self.engine
+            .input
+            .inject_key(Key::ShiftLeft, ButtonState::Pressed);
+        self.engine
+            .input
+            .inject_key(Key::ShiftRight, ButtonState::Pressed);
+        let first = self.step("shift-toggle-first-press", None)?;
+        let mut held = Vec::new();
+        for _ in 0..30 {
+            // Model OS repeated Pressed events while the keys remain held.
+            self.engine
+                .input
+                .inject_key(Key::ShiftLeft, ButtonState::Pressed);
+            self.engine
+                .input
+                .inject_key(Key::ShiftRight, ButtonState::Pressed);
+            held.push(self.step("shift-toggle-held-repeat", None)?);
+        }
+        self.engine
+            .input
+            .inject_key(Key::ShiftLeft, ButtonState::Released);
+        self.engine
+            .input
+            .inject_key(Key::ShiftRight, ButtonState::Released);
+        let mut released = Vec::new();
+        for _ in 0..90 {
+            released.push(self.step("shift-toggle-released-running", None)?);
+        }
+        self.engine
+            .input
+            .inject_key(Key::ShiftRight, ButtonState::Pressed);
+        let second = self.step("shift-toggle-second-press", None)?;
+        self.engine
+            .input
+            .inject_key(Key::ShiftRight, ButtonState::Released);
+        let mut walking = Vec::new();
+        for _ in 0..90 {
+            walking.push(self.step("shift-toggle-released-walking", None)?);
+        }
+        self.engine.input.release_all_inputs();
+        let run = released.last().unwrap();
+        let walk = walking.last().unwrap();
+        let run_velocity = vector(run, "velocity")?;
+        let walk_velocity = vector(walk, "velocity")?;
+        let expected = self.demo.options.movement_speed;
+        self.check("shift-toggle-hold-and-repeat-change-only-once",
+            initial["input_run_toggled"]==false && first["input_run_toggled"]==true
+                && held.iter().all(|state|state["input_run_toggled"]==true),
+            json!({"default_after_reset":initial["input_run_toggled"],"after_both_shift_press_edges":first["input_run_toggled"],
+                "held_updates_with_repeated_pressed_events":held.len(),"every_held_update_kept_run":held.iter().all(|state|state["input_run_toggled"]==true)}),
+            "the default mode is Walk; simultaneous left/right Shift edges select Run once, and thirty updates with held keys/repeated Pressed events never toggle it again");
+        self.check("shift-toggle-release-keeps-real-running",
+            released.iter().all(|state|state["input_run_toggled"]==true)
+                && (run_velocity[0].hypot(run_velocity[2])-f64::from(expected.run_speed_mps)).abs()<0.025
+                && run["animation"]=="Running_A" && run["bone_pose_hash"]!=released[0]["bone_pose_hash"],
+            json!({"released_updates":released.len(),"held_shift_during_observation":false,
+                "actual_run_velocity_mps":run_velocity[0].hypot(run_velocity[2]),"expected_run_speed_mps":expected.run_speed_mps,
+                "actual_action":animation_action(run,"Running_A"),"final_selected_running":run["input_run_toggled"]}),
+            "releasing both Shift keys preserves Run through ninety ordinary W updates; actual physical velocity reaches configured run speed and the imported run pose continues changing");
+        self.check("shift-toggle-second-press-restores-real-walking",
+            second["input_run_toggled"]==false && walking.iter().all(|state|state["input_run_toggled"]==false)
+                && (walk_velocity[0].hypot(walk_velocity[2])-f64::from(expected.walk_speed_mps)).abs()<0.025
+                && walk["animation"]=="Walking_A" && walk["bone_pose_hash"]!=walking[0]["bone_pose_hash"],
+            json!({"after_second_right_shift_press":second["input_run_toggled"],"released_updates":walking.len(),
+                "actual_walk_velocity_mps":walk_velocity[0].hypot(walk_velocity[2]),"expected_walk_speed_mps":expected.walk_speed_mps,
+                "actual_action":animation_action(walk,"Walking_A"),"final_selected_running":walk["input_run_toggled"]}),
+            "a second Shift press returns to Walk and releasing it keeps Walk; actual physical velocity and changing imported gait settle to the configured walking mode");
+        self.engine.input.inject_focus(false);
+        self.engine
+            .input
+            .inject_key(Key::ShiftLeft, ButtonState::Pressed);
+        let unfocused = self.step("shift-toggle-unfocused-edge", None)?;
+        self.engine.input.inject_focus(true);
+        let regained = self.step("shift-toggle-regained-with-held-key", None)?;
+        self.engine.input.inject_focus(false);
+        self.engine.input.inject_focus(true);
+        self.engine
+            .input
+            .inject_key(Key::ShiftRight, ButtonState::Pressed);
+        let transient_loss = self.step("shift-toggle-loss-and-regain-same-frame", None)?;
+        self.engine.input.release_all_inputs();
+        self.check("shift-toggle-focus-boundaries-ignore-edges",
+            [&unfocused,&regained,&transient_loss].into_iter().all(|state|state["input_run_toggled"]==false),
+            json!({"unfocused_press_selected_run":unfocused["input_run_toggled"],
+                "regained_while_shift_held_selected_run":regained["input_run_toggled"],
+                "loss_regain_same_frame_selected_run":transient_loss["input_run_toggled"]}),
+            "an unfocused Shift press, focus regain while it remains held, and a loss/regain boundary in one update never change the selected gait");
+        self.scenarios.push(json!({"name":"shift-toggle-real-input",
+            "initial":compact_state(&initial,true),"released_running":compact_state(run,true),"released_walking":compact_state(walk,true),
+            "scope":"Real Input::inject_key/focus through ordinary Showcase::update and rendering. No direct controller, animation, speed or selected-mode mutation. Separate continuous-route checks compare actual animation clocks and unchanged source stride to physical travel. This is not OS/native input or native F1 panel-event verification."}));
+        Ok(())
+    }
+
     fn continuous_locomotion(&mut self, display_hz: u32) -> myth::Result<()> {
         let prefix = format!("locomotion-{display_hz}hz");
         let initial = self.reset(
@@ -2475,6 +2741,18 @@ impl Harness {
             Vec3::new(278., 18., 216.),
         )?;
         self.check_character_ready(&initial)?;
+        let source_profile_path = self
+            .demo
+            .options
+            .character
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("character-profile.json");
+        let source_profile: Value = if source_profile_path.is_file() {
+            serde_json::from_slice(&std::fs::read(&source_profile_path)?).map_err(error)?
+        } else {
+            Value::Null
+        };
         let dt = 1. / display_hz as f32;
         let native_recovery_end = native_landing_duration(&initial)
             .map(|duration| (duration * f64::from(display_hz)).ceil() as usize);
@@ -2507,21 +2785,21 @@ impl Harness {
         let mut minimum_contact_residual = f64::INFINITY;
         // Counts are authored at 60 Hz and scaled to keep the same wall-time
         // sequence. Only the Space pulse is one display frame at every rate.
-        let phases: [(&str, u32, &[Key]); 14] = [
-            ("idle", 30, &[]),
-            ("walk", 160, &[Key::W]),
-            ("run", 120, &[Key::W, Key::ShiftLeft]),
-            ("walk-again", 80, &[Key::W]),
-            ("stop", 60, &[]),
-            ("jump-approach", 60, &[Key::W]),
-            ("rapid-run-1", 3, &[Key::W, Key::ShiftLeft]),
-            ("rapid-walk-1", 3, &[Key::W]),
-            ("rapid-run-2", 3, &[Key::W, Key::ShiftLeft]),
-            ("rapid-walk-2", 3, &[Key::W]),
-            ("jump-press", 1, &[Key::W, Key::Space]),
-            ("moving-air-and-land", 120, &[Key::W]),
-            ("resume-walk", 60, &[Key::W]),
-            ("final-stop", 60, &[]),
+        let phases: [(&str, u32, &[Key], bool); 14] = [
+            ("idle", 30, &[], false),
+            ("walk", 160, &[Key::W], false),
+            ("run", 120, &[Key::W], true),
+            ("walk-again", 80, &[Key::W], false),
+            ("stop", 60, &[], false),
+            ("jump-approach", 60, &[Key::W], false),
+            ("rapid-run-1", 3, &[Key::W], true),
+            ("rapid-walk-1", 3, &[Key::W], false),
+            ("rapid-run-2", 3, &[Key::W], true),
+            ("rapid-walk-2", 3, &[Key::W], false),
+            ("jump-press", 1, &[Key::W, Key::Space], false),
+            ("moving-air-and-land", 120, &[Key::W], false),
+            ("resume-walk", 60, &[Key::W], false),
+            ("final-stop", 60, &[], false),
         ];
         let first_frame = self.frames.len();
         let mut held: Vec<Key> = Vec::new();
@@ -2562,7 +2840,8 @@ impl Harness {
         let mut pending_contract_valid = true;
         let mut pending_evidence = Vec::new();
         let mut pending_recoveries = Vec::new();
-        for (stage, nominal_frames, keys) in phases {
+        let mut steady_gaits: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        for (stage, nominal_frames, keys, running) in phases {
             // Preserve held inputs across adjacent stages. Releasing all keys
             // each display frame would manufacture fresh key-down edges.
             for &key in &held {
@@ -2576,6 +2855,7 @@ impl Harness {
                 }
             }
             held = keys.to_vec();
+            self.select_running_input(running);
             let count = if stage == "jump-press" {
                 1
             } else {
@@ -2650,6 +2930,49 @@ impl Harness {
                         .then(|| format!("{prefix}-film-{frame:05}"))
                 });
                 let state = self.finish_frame(&scenario, image_name.as_deref(), dt)?;
+                self.engine
+                    .input
+                    .inject_key(Key::ShiftLeft, ButtonState::Released);
+                if matches!(stage, "walk" | "run")
+                    && local_frame >= display_hz
+                    && state["pending"] == false
+                    && previous["pending"] == false
+                    && mode(&state) == "Grounded"
+                    && mode(&previous) == "Grounded"
+                {
+                    let role = if stage == "walk" {
+                        "Walking_A"
+                    } else {
+                        "Running_A"
+                    };
+                    let action = animation_action(&state, role);
+                    let previous_action = animation_action(&previous, role);
+                    let velocity = vector(&state, "velocity")?;
+                    let feet = vector(&state, "feet")?;
+                    let previous_feet = vector(&previous, "feet")?;
+                    let time = action.and_then(|action| action["time"].as_f64());
+                    let previous_time = previous_action.and_then(|action| action["time"].as_f64());
+                    let duration = action.and_then(|action| action["duration"].as_f64());
+                    let cycles = time
+                        .zip(previous_time)
+                        .zip(duration)
+                        .filter(|((time, before), duration)| {
+                            time.is_finite()
+                                && before.is_finite()
+                                && duration.is_finite()
+                                && *duration > 0.
+                        })
+                        .map(|((time, before), duration)| {
+                            (time - before).rem_euclid(duration) / duration
+                        });
+                    steady_gaits.entry(stage).or_default().push(json!({
+                        "sequence_frame":frame,"display_dt_seconds":dt,
+                        "horizontal_velocity_mps":velocity[0].hypot(velocity[2]),
+                        "horizontal_travel_m":(feet[0]-previous_feet[0]).hypot(feet[2]-previous_feet[2]),
+                        "actual_action_cycle_advance":cycles,
+                        "previous_action_time":previous_time,"action":action,
+                    }));
+                }
                 if let Some(contract) = &grounding_contract {
                     let grounding = &state["grounding"];
                     let offset = grounding["offset"].as_f64();
@@ -2887,6 +3210,120 @@ impl Harness {
                 "maximum_pending_wall_seconds_after_first_observation":maximum_pending_wall_seconds,
                 "pending_recoveries":pending_recoveries,"pending_source_and_hold_evidence":pending_evidence}),
             "one uninterrupted input route reaches the same bridge destination and stops without Stuck or provider errors. Initial streaming-demand expansion may Pending only with explicit source evidence, strict physical/placement/camera/evaluated-bone/actual-action hold and complete recovery within both 60 display frames and 1 observed wall second per streak");
+        for (stage, role, configured_speed, stride_key) in [
+            (
+                "walk",
+                "Walking_A",
+                self.demo.options.movement_speed.walk_speed_mps,
+                "walk_meters_per_cycle",
+            ),
+            (
+                "run",
+                "Running_A",
+                self.demo.options.movement_speed.run_speed_mps,
+                "run_meters_per_cycle",
+            ),
+        ] {
+            let samples = steady_gaits.get(stage).map_or(&[][..], Vec::as_slice);
+            let expected_speed = f64::from(configured_speed);
+            let elapsed: f64 = samples
+                .iter()
+                .filter_map(|row| row["display_dt_seconds"].as_f64())
+                .sum();
+            let travel: f64 = samples
+                .iter()
+                .filter_map(|row| row["horizontal_travel_m"].as_f64())
+                .sum();
+            let measured_speed = travel / elapsed;
+            let velocity_matches = samples.iter().all(|row| {
+                row["horizontal_velocity_mps"]
+                    .as_f64()
+                    .is_some_and(|speed| (speed - expected_speed).abs() < 0.025)
+            });
+            self.check(&format!("{prefix}-{stage}-actual-steady-speed"),
+                samples.len()>=display_hz as usize/2 && elapsed>0.4 && velocity_matches && (measured_speed-expected_speed).abs()<0.04,
+                json!({"configured_speed_mps":expected_speed,"ready_grounded_samples":samples.len(),
+                    "observed_seconds":elapsed,"physical_feet_travel_m":travel,"travel_divided_by_time_mps":measured_speed,
+                    "all_actual_horizontal_velocities_within_0025_mps":velocity_matches,
+                    "sample_scope":"Only continuous W after one full second in a mode selected by a Shift press/release; no held sprint modifier, reset, velocity injection or animation assignment."}),
+                "actual collision-constrained feet travel divided by elapsed display time and every observed steady velocity match the configured walk/run speed; configuration echoes alone cannot satisfy this check");
+            let stride = source_profile["animation"][stride_key]
+                .as_f64()
+                .filter(|value| value.is_finite() && *value > 0.);
+            let clip_name = source_profile["clips"][stage].as_str();
+            let source_duration = clip_name
+                .and_then(|name| source_profile["durations_seconds"][name].as_f64())
+                .filter(|value| value.is_finite() && *value > 0.);
+            if let Some((stride, source_duration)) = stride.zip(source_duration) {
+                let expected_scale = expected_speed * source_duration / stride;
+                let cycles: f64 = samples
+                    .iter()
+                    .filter_map(|row| row["actual_action_cycle_advance"].as_f64())
+                    .sum();
+                let animation_stride_travel = cycles * stride;
+                let observed_clock_scale = cycles * source_duration / elapsed;
+                // Ground acceleration converges exponentially: the beginning
+                // of this observed window may still be just below the target.
+                // Compare each real action's cadence to that frame's physical
+                // speed, while the separate travel/velocity check above still
+                // requires the configured steady speed. Keep the aggregate
+                // actual-clock / physical-distance constraint below as well.
+                let velocity_cadence_errors: Vec<_> = samples
+                    .iter()
+                    .filter_map(|row| {
+                        row["horizontal_velocity_mps"]
+                            .as_f64()
+                            .zip(row["action"]["time_scale"].as_f64())
+                            .map(|(speed, scale)| (scale - speed * source_duration / stride).abs())
+                    })
+                    .collect();
+                let maximum_velocity_cadence_error = velocity_cadence_errors
+                    .iter()
+                    .copied()
+                    .fold(0_f64, f64::max);
+                let action_valid = samples.iter().all(|row| {
+                    let action = &row["action"];
+                    action["role"] == role
+                        && action["enabled"] == true
+                        && action["paused"] == false
+                        && action["loop_mode"] == "Loop"
+                        && action["weight"]
+                            .as_f64()
+                            .is_some_and(|weight| weight > 0.98)
+                        && action["duration"]
+                            .as_f64()
+                            .is_some_and(|duration| (duration - source_duration).abs() < 0.0001)
+                        && action["time_scale"]
+                            .as_f64()
+                            .zip(row["horizontal_velocity_mps"].as_f64())
+                            .is_some_and(|(scale, speed)| {
+                                (scale - speed * source_duration / stride).abs() < 0.0001
+                            })
+                        && row["actual_action_cycle_advance"]
+                            .as_f64()
+                            .is_some_and(|cycles| cycles.is_finite() && cycles >= 0.)
+                });
+                self.check(&format!("{prefix}-{stage}-actual-animation-stride-sync"),
+                    samples.len()>=display_hz as usize/2 && elapsed>0.4 && action_valid
+                        && (observed_clock_scale-expected_scale).abs()<0.005
+                        && (animation_stride_travel-travel).abs()<(expected_speed*f64::from(DT)*1.1).max(0.025),
+                    json!({"source_profile":source_profile_path,"source_stride_m":stride,"source_clip_duration_seconds":source_duration,
+                        "source_speed_at_1x_mps":stride/source_duration,"configured_speed_mps":expected_speed,
+                        "expected_ground_playback_scale":expected_scale,"observed_action_clock_scale":observed_clock_scale,
+                        "actual_action_cycles_including_wraps":cycles,"animation_cycles_times_source_stride_m":animation_stride_travel,
+                        "actual_physical_feet_travel_m":travel,"distance_difference_m":animation_stride_travel-travel,
+                        "observed_seconds":elapsed,"samples":samples.len(),"all_actual_actions_valid":action_valid,
+                        "maximum_actual_speed_to_cadence_scale_error":maximum_velocity_cadence_error,
+                        "per_frame_cadence_oracle":"actual action time_scale versus that frame's physical horizontal velocity times unchanged source duration divided by unchanged source stride, tolerance 0.0001; the separate steady speed and aggregate actual-clock/travel constraints remain required",
+                        "air_timing_scope":"Ground cadence is explicitly tuned; separate native takeoff/airborne/landing checks still require their original 1x timing."}),
+                    "the actual enabled dominant gait clock, including clip wraps, advances by physical distance divided by the unchanged source stride; imported duration remains unchanged and playback accelerates with the configured speed");
+            } else {
+                self.check(&format!("{prefix}-{stage}-actual-animation-stride-sync"),true,
+                    json!({"status":"skipped","reason":"Selected legacy/custom character lacks a declared measured stride and source clip duration; velocity/travel checks still run."}),
+                    "an independent stride-sync check requires the selected source's declared stride and duration");
+                self.checks.last_mut().unwrap()["skipped"] = json!(true);
+            }
+        }
         self.check_jump(&format!("{prefix}-moving-jump"), &initial, &states)?;
         let jump_count = states
             .iter()
@@ -2943,7 +3380,7 @@ impl Harness {
                 "maximum_unit_sum_error":maximum_contribution_error,
                 "reversals_before_previous_blend_finished":interrupted_reversals,
                 "rapid_phase_actual_actions":rapid_contributions}),
-            "two Shift on/off rounds reverse after 50ms nominal segments (rounded up at 30Hz); at least one reversal occurs while actual walk and run actions still both contribute, and every actual mixer weight remains finite/nonnegative with enabled contributions summing to one within 0.0001. Evaluated joint checks also cover all reversal frames");
+            "four real Shift press/release pulses reverse the selected mode after 50ms nominal segments (rounded up at 30Hz); at least one reversal occurs while actual walk and run actions still both contribute, and every actual mixer weight remains finite/nonnegative with enabled contributions summing to one within 0.0001. Evaluated joint checks also cover all reversal frames");
         if grounding_contract.is_some() {
             self.check(&format!("{prefix}-evaluated-sole-contact-no-penetration"),
                 grounded_contact_frames>0 && contact_failures.is_empty(),
@@ -2970,8 +3407,9 @@ impl Harness {
                 "image_hz":30,"route_frames":states.len(),"expected_film_frames":states.len().div_ceil(2),
                 "selection":"all screenshots in this route at even (frame - first_frame); named event stills may replace the film filename at the same frame"})),
             "initial":compact_state(&initial,true),"final":compact_state(end,true),
-            "input_stages_nominal_60hz_frames":phases.iter().map(|(stage,frames,_)|json!({"stage":stage,"frames":frames})).collect::<Vec<_>>(),
+            "input_stages_nominal_60hz_frames":phases.iter().map(|(stage,frames,_,running)|json!({"stage":stage,"frames":frames,"selected_running":running})).collect::<Vec<_>>(),
             "pose_deltas":pose_samples,"foot_joint_tracks":foot_tracks,
+            "steady_gait_observations":steady_gaits,
             "foot_track_scope":"Actual evaluated foot/toe joint origins, not sole contact points. No authored contact intervals or validated sole markers are assumed; heights and world trajectories are diagnostic evidence for visual review, not a foot-sliding or IK pass claim.",
             "scope":"Exactly one reset before this sequence. No teleport, direct clip assignment or controller mutation during it. Held keys persist across adjacent phases; only the target key changes create edges. Frame deltas vary between runs, not within this run. GPU frame readbacks are scene-only and are not an FPS benchmark."}));
         Ok(())
@@ -3017,15 +3455,34 @@ impl Harness {
             let state = self.camera_frame(label, anchor, desired, target, false, Some(label))?;
             physical_unchanged &= subset(&state, &physical_keys) == physical_before;
             let endpoint = vec3(&state["follow_camera"], "position")?;
-            let endpoint_clear = self.demo.player.as_mut().unwrap().camera_endpoint_clear(
+            let mut endpoint_clear = self.demo.player.as_mut().unwrap().camera_endpoint_clear(
                 &self.engine,
                 endpoint,
                 0.2,
             )?;
+            let mut pending_endpoint_verification_frames = 0;
+            while endpoint_clear.is_none() && pending_endpoint_verification_frames < 240 {
+                // Verification owns a point-residency demand. Running another
+                // boom probe here would replace it and can repeatedly cancel
+                // the pages this exact endpoint needs. Keep the camera/player
+                // fixed while ordinary Engine/render updates complete loading.
+                self.engine.update(DT);
+                let pending_state =
+                    self.finish_frame(&format!("{label}-endpoint-verification"), None, DT)?;
+                physical_unchanged &= subset(&pending_state, &physical_keys) == physical_before;
+                pending_endpoint_verification_frames += 1;
+                endpoint_clear = self.demo.player.as_mut().unwrap().camera_endpoint_clear(
+                    &self.engine,
+                    endpoint,
+                    0.2,
+                )?;
+            }
             views.push(json!({"name":label,"anchor":anchor.to_array(),
                 "desired":desired.to_array(),"target":target.to_array(),
                 "actual_view":state["follow_camera"],"endpoint_sphere_radius_m":0.2,
                 "endpoint_sphere_clear":endpoint_clear,"coverage_frames":coverage_frames.len(),
+                "pending_endpoint_verification_frames":pending_endpoint_verification_frames,
+                "endpoint_verification_retry_budget_frames":240,
                 "temporal_settle_frames":30,"player":compact_state(&state,true)}));
         }
         let clear = views.iter().all(|view| {
@@ -3060,12 +3517,12 @@ impl Harness {
         let mut changed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut unsafe_frames = Vec::new();
         let mut final_state = initial.clone();
-        for (stage, count, keys) in [
-            ("idle", 60, &[][..]),
-            ("walk", 240, &[Key::W][..]),
-            ("run", 180, &[Key::W, Key::ShiftLeft][..]),
-            ("walk-again", 120, &[Key::W][..]),
-            ("stop", 90, &[][..]),
+        for (stage, count, keys, running) in [
+            ("idle", 60, &[][..], false),
+            ("walk", 240, &[Key::W][..], false),
+            ("run", 180, &[Key::W][..], true),
+            ("walk-again", 120, &[Key::W][..], false),
+            ("stop", 90, &[][..], false),
         ] {
             for &key in &held {
                 if !keys.contains(&key) {
@@ -3078,10 +3535,14 @@ impl Harness {
                 }
             }
             held = keys.to_vec();
+            self.select_running_input(running);
             for _ in 0..count {
                 let label = format!("gait-review-{sample:05}");
                 let image = sample.is_multiple_of(2).then_some(label.as_str());
                 let state = self.step(&format!("gait-review-{stage}"), image)?;
+                self.engine
+                    .input
+                    .inject_key(Key::ShiftLeft, ButtonState::Released);
                 if state["last_error"].is_string() || state["mode"] == "Stuck" {
                     unsafe_frames.push(sample);
                 }
@@ -3127,6 +3588,7 @@ impl Harness {
             return self.wait_gpu();
         }
         if std::env::args().any(|arg| arg == "--locomotion-capture") {
+            self.shift_toggle_input()?;
             for hz in [60, 30, 120] {
                 self.continuous_locomotion(hz)?;
             }
@@ -3151,12 +3613,39 @@ impl Harness {
         self.parapet()?;
         self.jump()?;
         self.pending_transaction()?;
-        for kind in ["rock", "tree"] {
-            if let Err(failure) = self.obstacle(kind) {
+        let mature_tree_families: Vec<_> = ["tree-fir-mature-", "tree-broadleaf-"]
+            .into_iter()
+            .filter(|family| {
+                self.engine
+                    .scene_manager
+                    .active_scene()
+                    .is_some_and(|scene| {
+                        scene.terrain_instances.iter().any(|(_, instance)| {
+                            instance
+                                .content_bindings
+                                .keys()
+                                .any(|slot| slot.starts_with(*family))
+                        })
+                    })
+            })
+            .collect();
+        let mut obstacle_cases = vec![("rock", None)];
+        if mature_tree_families.is_empty() {
+            obstacle_cases.push(("tree", None));
+        } else {
+            obstacle_cases.extend(
+                mature_tree_families
+                    .into_iter()
+                    .map(|family| ("tree", Some(family))),
+            );
+        }
+        for (kind, family) in obstacle_cases {
+            let label = family.map_or(kind, |family| family.trim_end_matches('-'));
+            if let Err(failure) = self.obstacle(kind, family) {
                 self.check(
-                    &format!("{kind}-obstacle-validation-completed"),
+                    &format!("{label}-obstacle-validation-completed"),
                     false,
-                    json!({"error": failure.to_string()}),
+                    json!({"required_family":family,"error": failure.to_string()}),
                     "bounded candidate search and complete current-source obstacle validation",
                 );
             }
@@ -3219,11 +3708,51 @@ pub fn run() -> myth::Result<()> {
                 .unwrap_or_else(|| "validation panicked".into()),
         ),
     };
+    let rejected_spawn_evidence: Vec<_> = harness.frames.iter().enumerate()
+        .filter(|(_,frame)|frame["player"]["collision"]["spawn_rejected"]==true)
+        .map(|(index,frame)| {
+            let state=&frame["player"];
+            let before=&frame["spawn_rejection_before_update"];
+            let controller_unchanged=before["controller"].is_object()
+                && subset(state,SPAWN_TRANSACTION_KEYS)==before["controller"];
+            let previous_actions=before["actual_animation_actions"].as_array();
+            let animation_held=previous_actions.is_some_and(|actions|actions.is_empty()
+                || (state["animation_blend"]["held"]==true
+                    && state["animation_blend"]["actions"]==before["actual_animation_actions"]));
+            let existing_presentation=before["presentation"]["placement_feet"].is_array();
+            let presentation_unchanged=!existing_presentation
+                || subset(state,&["placement_feet","camera_world"])==before["presentation"];
+            let zero_displacement=vector(state,"displacement").is_ok_and(|delta|delta==[0.;3]);
+            let no_provider_error=state["last_error"].is_null()&&state["collision"]["last_error"].is_null();
+            let recovery=harness.frames.iter().skip(index+1).find(|later| {
+                later["scenario"]==frame["scenario"] && later["player"]["spawned"]==true
+                    && later["player"]["pending"]==false && later["player"]["ready"]==true
+                    && later["player"]["last_error"].is_null()&&later["player"]["collision"]["last_error"].is_null()
+            });
+            let valid=state["spawned"]==false&&state["pending"]==true&&state["ready"]==false
+                && before["spawned"]==false&&controller_unchanged&&zero_displacement
+                && state["event_bits"]==0&&state["contacts"]==0&&no_provider_error
+                && animation_held&&presentation_unchanged&&recovery.is_some();
+            json!({"frame":frame["frame"],"scenario":frame["scenario"],"valid":valid,
+                "unspawned_pending":state["spawned"]==false&&state["pending"]==true,
+                "observable_reset_controller_transaction_unchanged":controller_unchanged,
+                "zero_displacement":zero_displacement,"no_provider_error":no_provider_error,
+                "existing_animation_held":animation_held,"existing_presentation_unchanged":presentation_unchanged,
+                "rejected_spawns":state["collision"]["rejected_spawns"],
+                "before_update_evidence":before,"recovered_candidate_frame":recovery.map(|row|&row["frame"]),
+                "scope":"Observable controller fields and any existing evaluated actions/placement/camera are compared with the snapshot captured immediately before the spawn update, including after reset. Private controller accumulator state is not exported or independently observed. Recovery requires a later Ready spawn in this same candidate-search scenario."})
+        }).collect();
+    if !rejected_spawn_evidence.is_empty() {
+        harness.check("occupied-spawn-rejection-holds-and-next-candidate-recovers",
+            rejected_spawn_evidence.iter().all(|row|row["valid"]==true),
+            json!({"typed_rejected_frames":rejected_spawn_evidence.len(),"frames":rejected_spawn_evidence}),
+            "an occupied candidate is a typed rejection, never a provider error: it remains unspawned/pending with zero movement/events, preserves the observable pre-update reset transaction and any existing animated presentation, and a subsequent explicit candidate reset reaches Ready in the same search; genuine provider errors remain globally fatal");
+    }
     let collision_errors: Vec<_> = harness
         .frames
         .iter()
-        .filter(|frame| !frame["player"]["last_error"].is_null())
-        .map(|frame| json!({"frame": frame["frame"], "error": frame["player"]["last_error"]}))
+        .filter(|frame| !frame["player"]["last_error"].is_null() || !frame["player"]["collision"]["last_error"].is_null())
+        .map(|frame| json!({"frame": frame["frame"], "error": frame["player"]["last_error"],"collision_error":frame["player"]["collision"]["last_error"]}))
         .collect();
     harness.check(
         "collision-providers-no-errors",
@@ -3254,11 +3783,11 @@ pub fn run() -> myth::Result<()> {
     let scope = if gait_review {
         "Continuous native idle/walk/run/walk/stop footage at 60Hz simulation with 30fps engine readbacks. No jump or landing animation acceptance. Human visual review and an independent source/export pose audit are required; collision and pose-change checks cannot establish naturalness. Not OS input or an FPS benchmark."
     } else if locomotion {
-        "Three uninterrupted walk/run/walk/stop/rapid-Shift-reversals/moving-jump/landing-resume/stop routes at 60, 30 and 120 Hz. Each route resets only before its initial settle and preserves held key states throughout adjacent phases. Two rapid Shift on/off rounds interrupt unfinished blends; actual enabled mixer action contributions are summed independently of the presentation's mirror weights. Physical travel, jump/contact and continued movement are checked independently of requested clip names. Actual evaluated named joint world positions and local quaternions are sampled after rendering; loose delta limits detect broken poses, not naturalness. Real dominant gait loop boundaries and foot/toe joint trajectories are recorded. Foot joint origins are not verified sole contact markers, so this report makes no foot locking or foot-slide threshold claim. Selected raw GPU screenshots require visual review. This is not an FPS benchmark, OS/manual input playtest, complete gameplay acceptance or an independent validation of the collision algorithm. The original map remains unchanged; any known Cedar bridge-clearance derivation is recorded separately."
+        "Three uninterrupted walk/run/walk/stop/rapid-Shift-reversals/moving-jump/landing-resume/stop routes at 60, 30 and 120 Hz. Each route resets only before its initial settle and preserves held key states throughout adjacent phases. Actual steady feet travel/time and velocity are checked against configured speeds, and actual dominant gait clock advances including wraps are compared with travel divided by unchanged source stride; tuned ground playback is distinct from native 1x air timing. Two rapid Shift on/off rounds interrupt unfinished blends; actual enabled mixer action contributions are summed independently of the presentation's mirror weights. Physical travel, jump/contact and continued movement are checked independently of requested clip names. Actual evaluated named joint world positions and local quaternions are sampled after rendering; loose delta limits detect broken poses, not naturalness. Real dominant gait loop boundaries and foot/toe joint trajectories are recorded. Foot joint origins are not verified sole contact markers, so this report makes no foot locking or foot-slide threshold claim. Selected raw GPU screenshots require visual review. This is not an FPS benchmark, OS/manual input playtest, complete gameplay acceptance or an independent validation of the collision algorithm. The original map remains unchanged; any known Cedar bridge-clearance derivation is recorded separately."
     } else if experience {
         "Six fixed-step bridge-entrance idle positions; two alternating 100ms/120Hz idle sequences with actual HF loads/cancellations; profile-driven imported rig counts; jump timing and animated takeoff/airborne/landing phases; real 30m drop and 70m terminal-speed drop; current-source sphere-boom arch obstruction, immediate contraction, damped release and strict independent camera-page hold/recovery. Camera probes isolate view updates and do not advance player motion. Actual raw GPU screenshots. Original map remains unchanged; recognized original Cedar terrain may be replaced only in memory by the recorded derived bridge-clearance cache. This is not an FPS benchmark, swimming, complete gameplay acceptance or OS/manual input playtest."
     } else {
-        "Bridge traversal, masonry parapet blocking, jumping, real missing-page transaction recovery, selected source-triangle rock contact/slide resolution, explicit trunk-box clearance, a legal 100 ms sprint display frame and 120 Hz ordinary walking across zero-substep display updates. Rock checks replay recorded capsule poses with the canonical collision query to validate adapter registration/placement, not the underlying algorithm independently. Original map unchanged; any known Cedar bridge-clearance derivation is recorded separately. Selected raw GPU screenshots; all simulation steps and display deltas recorded. This is not a performance baseline, complete gameplay acceptance or an OS/manual playtest."
+        "Bridge traversal, masonry parapet blocking, jumping, real missing-page transaction recovery, selected source-triangle rock and mature fir/broadleaf trunk contact/slide resolution when those families are bound by the map (legacy maps retain explicit trunk-box clearance), a legal 100 ms sprint display frame and 120 Hz ordinary walking across zero-substep display updates. Source triangle checks replay recorded capsule poses with the canonical collision query to validate adapter registration/placement, not the underlying algorithm independently; mature trunks are approached using their actual 0.5..1.5m bark cross-section. Required bound families without a reachable current source fail explicitly. Original map unchanged; any known Cedar bridge-clearance derivation is recorded separately. Selected raw GPU screenshots; all simulation steps and display deltas recorded. This is not a performance baseline, complete gameplay acceptance or an OS/manual playtest."
     };
     std::fs::write(&output, serde_json::to_vec_pretty(&json!({
         "name": if gait_review { "Cedar Crossing native gait visual review" } else if locomotion { "Cedar Crossing continuous character locomotion validation" } else if experience { "Cedar Crossing character experience validation" } else { "Cedar Crossing grounded character validation" },

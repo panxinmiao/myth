@@ -14,7 +14,8 @@ import time
 import urllib.request
 
 TEXTURES = ["aerial_rocks_02", "leafy_grass", "rocky_gravel", "brown_mud_leaves_01", "castle_wall_varriation"]
-MODELS = ["fir_sapling_medium", "rock_moss_set_01", "grass_medium_01", "fern_02"]
+MODELS = ["fir_sapling_medium", "fir_tree_01", "tree_small_02", "rock_moss_set_01", "grass_medium_01", "fern_02"]
+BLEND_MODELS = {"fir_sapling_medium", "fir_tree_01", "tree_small_02"}
 # Upstream glTF files reference RGB JPEG diffuse images even when their
 # materials request alpha masking. Keep the separately published alpha sources
 # so preparation can pack the original RGB and linear mask into actual RGBA.
@@ -94,7 +95,7 @@ def main():
             for channel, key in [("diff", "Diffuse"), ("nor_gl", "nor_gl"), ("arm", "arm")]:
                 tasks.append((root / "textures" / f"{asset}_{channel}_2k.jpg", files[key]["2k"]["jpg"], asset))
         elif asset in MODELS:
-            kind = "blend" if asset == "fir_sapling_medium" else "gltf"
+            kind = "blend" if asset in BLEND_MODELS else "gltf"
             entry = files[kind]["1k"][kind]
             tasks.append((root / "source" / asset / f"{asset}.{kind}", entry, asset))
             for relative, dependency in entry["include"].items():

@@ -1,6 +1,7 @@
 //! Explicit Cedar Crossing character colliders. Rendering never grants collision
 //! coverage: height pages, P8 bridge regions and P6 obstacle cells load separately.
-//! Rocks use source triangles; trees deliberately use only a small trunk box.
+//! Rocks and explicitly named live tree trunks use source triangles. Legacy
+//! tree-0 prototypes retain their small trunk proxy; foliage stays nonblocking.
 
 use std::{
     cell::{Cell, RefCell},
@@ -10,7 +11,7 @@ use std::{
 };
 
 use myth::{
-    app::{StreamedWalkAdvance, TerrainWalkSession, WalkCommand, WalkControls},
+    app::{StreamedWalkAdvance, TerrainWalkSession, WalkCommand, WalkControls, WalkControlsError},
     assets::{AssetServer, terrain::*},
     math::{Affine3A, DVec3, Quat, Vec3},
     prelude::{Engine, Geometry, GeometryHandle, NodeHandle, Scene},
@@ -36,6 +37,22 @@ fn error(message: impl std::fmt::Display) -> myth::Error {
 }
 fn overlaps(a: BoundingBox, b: BoundingBox) -> bool {
     a.min.cmple(b.max).all() && a.max.cmpge(b.min).all()
+}
+fn blocking_prototype(prototype: &ContentPrototype) -> bool {
+    prototype.kind != ContentKind::Tree
+        || prototype.binding_slot == "tree-0"
+        || prototype.binding_slot.ends_with("-trunk")
+}
+fn collision_shape(prototype: &ContentPrototype) -> &'static str {
+    if prototype.kind == ContentKind::Tree {
+        if prototype.binding_slot == "tree-0" {
+            "trunk_box"
+        } else {
+            "source_trunk_triangles"
+        }
+    } else {
+        "source_triangles"
+    }
 }
 fn triangle_bounds(points: [Vec3; 3]) -> BoundingBox {
     BoundingBox {
@@ -272,6 +289,7 @@ struct BoundedCollider {
     max_query_triangles: Cell<usize>,
     query_triangles: Cell<usize>,
     query_triangle_candidates: Cell<usize>,
+    coverage_rejection: RefCell<Option<Value>>,
     failure: RefCell<Option<myth::Error>>,
 }
 struct ColliderShape {
@@ -287,6 +305,16 @@ pub struct CameraBoom {
     pub hit: Option<CapsuleCastHit>,
     pub anchor_clear: bool,
 }
+
+/// Placement rejection is a completed clean-candidate search, independently of
+/// asynchronous residency and provider failures. It never moves the controller.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpawnOutcome {
+    Pending,
+    Spawned,
+    Rejected,
+}
+
 impl BoundedCollider {
     fn query_mesh(
         &self,
@@ -299,7 +327,18 @@ impl BoundedCollider {
             CharacterCollisionBounds::closed_oriented_capsule_sweep(center, capsule, movement)?;
         if !self.bounds.min.cmple(bounds.min()).all() || !self.bounds.max.cmpge(bounds.max()).all()
         {
-            return Err(CharacterCollisionQueryError::Unavailable);
+            *self.coverage_rejection.borrow_mut() = Some(json!({
+                "center":center.to_array(), "movement":movement.to_array(),
+                "capsule_radius":capsule.radius, "capsule_half_axis":capsule.half_axis.to_array(),
+                "query_min":bounds.min().to_array(), "query_max":bounds.max().to_array(),
+                "prepared_min":self.bounds.min.to_array(), "prepared_max":self.bounds.max.to_array(),
+                "beyond_min_m":(self.bounds.min-bounds.min()).max(Vec3::ZERO).to_array(),
+                "beyond_max_m":(bounds.max()-self.bounds.max).max(Vec3::ZERO).to_array()
+            }));
+            return Err(self.fail(error(format!(
+                "capsule query exceeds prepared collision coverage: center={center:?}, movement={movement:?}, query={:?}..{:?}, prepared={:?}..{:?}",
+                bounds.min(), bounds.max(), self.bounds.min, self.bounds.max
+            ))));
         }
         let bounds = BoundingBox {
             min: bounds.min(),
@@ -368,7 +407,7 @@ impl CharacterCollisionQuery for BoundedCollider {
 }
 
 /// This example registers one immutable Cedar Crossing terrain, four authored
-/// masonry batches, nearby true rock surfaces and explicit trunk proxies.
+/// masonry batches, nearby rock/trunk source triangles and legacy trunk proxies.
 /// Recreate it after editing/reloading/rebasing the map. Grass and water do not
 /// block characters. It is intentionally not an automatic visual-mesh physics world.
 pub struct CollisionWorld {
@@ -390,12 +429,15 @@ pub struct CollisionWorld {
     query_triangles: usize,
     query_triangle_candidates: usize,
     query_high_water_triangles: usize,
+    coverage_rejection: Option<Value>,
     prepare_count: u64,
     prepare_ms: f64,
     simulation_ms: f64,
     obstacle_instances: usize,
     pending_frames: u64,
     ready_frames: u64,
+    spawn_rejected: bool,
+    rejected_spawns: u64,
     last_error: Option<String>,
 }
 impl CollisionWorld {
@@ -515,12 +557,15 @@ impl CollisionWorld {
             query_triangles: 0,
             query_triangle_candidates: 0,
             query_high_water_triangles: 0,
+            coverage_rejection: None,
             prepare_count: 0,
             prepare_ms: 0.0,
             simulation_ms: 0.0,
             obstacle_instances: 0,
             pending_frames: 0,
             ready_frames: 0,
+            spawn_rejected: false,
+            rejected_spawns: 0,
             last_error: None,
         })
     }
@@ -601,7 +646,12 @@ impl CollisionWorld {
             .get_entry_with_identity(binding.geometry)
             .ok_or_else(|| error("obstacle geometry unavailable"))?;
         let mut triangles = TriangleIndex::default();
-        let bounds = if prototype.kind == ContentKind::Rock {
+        let bounds = if prototype.kind == ContentKind::Rock
+            || (prototype.kind == ContentKind::Tree && prototype.binding_slot.ends_with("-trunk"))
+        {
+            // New authoring exports one actual live bark mesh per variant.
+            // Persisted binding-slot semantics survive native map loading, so
+            // collision needs neither the runtime manifest nor canopy bounds.
             index_geometry(&geometry, Affine3A::IDENTITY, &mut triangles)?;
             geometry.bounding_box
         } else {
@@ -678,6 +728,8 @@ impl CollisionWorld {
         self.query_count = 0;
         self.query_triangles = 0;
         self.query_triangle_candidates = 0;
+        self.coverage_rejection = None;
+        self.spawn_rejected = false;
         self.obstacle_instances = 0;
         self.simulation_ms = 0.0;
         self.last_error = None;
@@ -822,7 +874,7 @@ impl CollisionWorld {
             }
             let manifest = &snapshot.source.manifest;
             for prototype in &manifest.prototypes {
-                if prototype.kind == ContentKind::Tree && prototype.binding_slot != "tree-0" {
+                if !blocking_prototype(prototype) {
                     continue;
                 }
                 self.prototype(engine, prototype)?;
@@ -834,7 +886,7 @@ impl CollisionWorld {
                         .iter()
                         .find(|p| p.id == object.prototype_id)
                         .ok_or_else(|| error("missing obstacle prototype"))?;
-                    if prototype.kind == ContentKind::Tree && prototype.binding_slot != "tree-0" {
+                    if !blocking_prototype(prototype) {
                         continue;
                     }
                     let world = self.object_world(scene, object)?;
@@ -880,6 +932,7 @@ impl CollisionWorld {
                 max_query_triangles: Cell::new(0),
                 query_triangles: Cell::new(0),
                 query_triangle_candidates: Cell::new(0),
+                coverage_rejection: RefCell::new(None),
                 failure: RefCell::new(None),
             },
             linear,
@@ -899,6 +952,7 @@ impl CollisionWorld {
         self.query_count = obstacles.query_count.get();
         self.query_triangles = obstacles.query_triangles.get();
         self.query_triangle_candidates = obstacles.query_triangle_candidates.get();
+        self.coverage_rejection = obstacles.coverage_rejection.borrow_mut().take();
         self.query_high_water_triangles = self
             .query_high_water_triangles
             .max(self.triangles_this_frame);
@@ -909,31 +963,33 @@ impl CollisionWorld {
         engine: &Engine,
         controls: &mut WalkControls,
         candidates: &[Vec3],
-    ) -> myth::Result<Option<Vec3>> {
-        let bounds = controls
-            .streamed_spawn_bounds(candidates, 25.0, 8)
-            .map_err(|e| {
-                let e = error(e);
-                self.last_error = Some(e.to_string());
-                e
-            })?;
+    ) -> myth::Result<SpawnOutcome> {
+        self.spawn_rejected = false;
+        let bounds = match controls.streamed_spawn_bounds(candidates, 25.0, 8) {
+            Ok(bounds) => bounds,
+            Err(WalkControlsError::NoValidSpawn) => return Ok(self.reject_spawn()),
+            Err(failure) => {
+                let failure = error(failure);
+                self.last_error = Some(failure.to_string());
+                return Err(failure);
+            }
+        };
         let Some(prepared) = self.prepare(engine, bounds)? else {
             self.pending_frames += 1;
-            return Ok(None);
+            return Ok(SpawnOutcome::Pending);
         };
         let before = controls.clone();
         let start = Instant::now();
-        let result = self
-            .walk
-            .spawn(
-                engine.scene_manager.active_scene().unwrap(),
-                controls,
-                &[&prepared.linear, &prepared.obstacles],
-                candidates,
-                25.0,
-                8,
-            )
-            .map_err(error);
+        // Retain the controller's typed result until domain rejection has been
+        // distinguished from unavailable/invalid collision and other errors.
+        let result = self.walk.spawn(
+            engine.scene_manager.active_scene().unwrap(),
+            controls,
+            &[&prepared.linear, &prepared.obstacles],
+            candidates,
+            25.0,
+            8,
+        );
         self.simulation_ms = start.elapsed().as_secs_f64() * 1000.0;
         if let Some(e) = self.capture_queries(&prepared.obstacles) {
             *controls = before;
@@ -943,18 +999,37 @@ impl CollisionWorld {
         if !self.prepared_current(engine, &prepared) {
             *controls = before;
             self.pending_frames += 1;
-            return Ok(None);
+            return Ok(SpawnOutcome::Pending);
         }
-        match &result {
-            Ok(Some(_)) => self.ready_frames += 1,
-            Ok(None) => self.pending_frames += 1,
-            Err(e) => {
+        match result {
+            Ok(Some(_)) => {
+                self.ready_frames += 1;
+                Ok(SpawnOutcome::Spawned)
+            }
+            Ok(None) => {
+                self.pending_frames += 1;
+                Ok(SpawnOutcome::Pending)
+            }
+            Err(WalkControlsError::NoValidSpawn) => {
                 *controls = before;
-                self.last_error = Some(e.to_string());
+                Ok(self.reject_spawn())
+            }
+            Err(failure) => {
+                *controls = before;
+                let failure = error(failure);
+                self.last_error = Some(failure.to_string());
+                Err(failure)
             }
         }
-        result
     }
+
+    fn reject_spawn(&mut self) -> SpawnOutcome {
+        self.spawn_rejected = true;
+        self.rejected_spawns = self.rejected_spawns.saturating_add(1);
+        self.last_error = None;
+        SpawnOutcome::Rejected
+    }
+
     pub fn advance(
         &mut self,
         engine: &Engine,
@@ -1147,7 +1222,7 @@ impl CollisionWorld {
                     else {
                         continue;
                     };
-                    if prototype.kind == ContentKind::Tree && prototype.binding_slot != "tree-0" {
+                    if !blocking_prototype(prototype) {
                         continue;
                     }
                     let Some(binding) = self.instance.content_bindings.get(&prototype.binding_slot)
@@ -1176,7 +1251,7 @@ impl CollisionWorld {
                             "local_max":cached.bounds.max.to_array(),
                             "world_matrix":myth::math::Mat4::from(world).to_cols_array(),
                             "distance_to_camera_m":distance,
-                            "collision_shape":if prototype.kind == ContentKind::Tree { "trunk_box" } else { "source_triangles" },
+                            "collision_shape":collision_shape(prototype),
                             "ready":stream.stats().is_settled,
                             "current":true,
                             "source_revision":snapshot.source.revision,
@@ -1201,9 +1276,11 @@ impl CollisionWorld {
             "max_query_triangles":self.triangles_this_frame,"query_count":self.query_count,
             "query_triangles":self.query_triangles,"query_triangle_candidates":self.query_triangle_candidates,
             "query_high_water_triangles":self.query_high_water_triangles,
+            "coverage_rejection":self.coverage_rejection,
             "prepare_count":self.prepare_count,"prepare_ms":self.prepare_ms,"simulation_ms":self.simulation_ms,
             "triangle_budget_per_query":MAX_TRIANGLES,
-            "ready_frames":self.ready_frames,"pending_frames":self.pending_frames,"last_error":self.last_error,
-            "scope":"LOD0 terrain + independent P8 bridge surface + four explicitly registered masonry batches + P6 true rock surfaces and simple tree-0 trunk boxes; grass, leaves and water are nonblocking"})
+            "ready_frames":self.ready_frames,"pending_frames":self.pending_frames,
+            "spawn_rejected":self.spawn_rejected,"rejected_spawns":self.rejected_spawns,"last_error":self.last_error,
+            "scope":"LOD0 terrain + independent P8 bridge surface + four explicitly registered masonry batches + P6 source rock/trunk triangles (legacy tree-0 trunk boxes); grass, foliage cards and water are nonblocking"})
     }
 }
