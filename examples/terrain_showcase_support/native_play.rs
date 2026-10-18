@@ -69,6 +69,8 @@ struct NativeCapture {
     failures: Vec<String>,
     started: Instant,
     done: bool,
+    last_title: String,
+    focus_lost_this_frame: bool,
 }
 
 impl NativeCapture {
@@ -228,12 +230,19 @@ impl NativeCapture {
         // The App already called Engine::update after the update callback, so
         // this samples evaluated skeleton TRS and the real simulation pose.
         let state = self.player_state(engine);
-        self.observe(&state);
+        let focused = engine.input.is_focused();
+        let uninterrupted_focus = focused && !self.focus_lost_this_frame;
+        if !uninterrupted_focus && self.stage != Stage::Warmup {
+            self.fail(
+                "native capture lost window focus during movement; rerun with the window focused",
+            );
+        }
         let terrain_before = engine.renderer.terrain_stats();
         let content_before = engine.renderer.terrain_content_stats();
         let linear_before = engine.renderer.terrain_linear_stats();
         if self.stage == Stage::Warmup {
-            let stable = self.demo.player.as_ref().unwrap().ready()
+            let stable = uninterrupted_focus
+                && self.demo.player.as_ref().unwrap().ready()
                 && state["pending"] == false
                 && state["mode"] == "Grounded"
                 && terrain_before.is_settled
@@ -241,7 +250,7 @@ impl NativeCapture {
                 && linear_before.is_settled;
             self.stable_frames = if stable { self.stable_frames + 1 } else { 0 };
         }
-        if let Some(label) = self.image_label(&state) {
+        if let Some(label) = self.image_label(&state).filter(|_| uninterrupted_focus) {
             self.capture = Some(Capture {
                 request: engine.request_frame_readback().map_err(error)?,
                 label,
@@ -250,6 +259,11 @@ impl NativeCapture {
             });
         }
         self.demo.render_frame(engine);
+        // render_frame applies the bounded model-only contact correction.
+        // Store the pose that was actually rendered, including that wrapper
+        // offset, rather than the pre-correction world joints from above.
+        let state = self.player_state(engine);
+        self.observe(&state);
         self.poll_capture(engine, &state)?;
         let terrain = engine.renderer.terrain_stats();
         let content = engine.renderer.terrain_content_stats();
@@ -268,6 +282,7 @@ impl NativeCapture {
             "display_dt": self.frame_dt,
             "wall_seconds": self.started.elapsed().as_secs_f64(),
             "input_focused": engine.input.is_focused(),
+            "input_focus_lost_this_frame": self.focus_lost_this_frame,
             "player": state,
             "render": {
                 "terrain": {"active_pages": terrain.active_pages, "settled": terrain.is_settled, "last_error": terrain.last_error},
@@ -277,6 +292,12 @@ impl NativeCapture {
         }));
         if !self.failures.is_empty() {
             return self.finish(engine);
+        }
+        // Do not consume a finite route while the ordinary input mapper is
+        // ignoring an unfocused window. Initial focus acquisition can take
+        // several seconds when the process is launched in the background.
+        if !uninterrupted_focus {
+            return Ok(());
         }
         self.stage_frame += 1;
         match self.stage {
@@ -389,6 +410,8 @@ impl AppHandler for NativeCapture {
             failures: Vec::new(),
             started: Instant::now(),
             done: false,
+            last_title: String::new(),
+            focus_lost_this_frame: false,
         }
     }
 
@@ -398,26 +421,37 @@ impl AppHandler for NativeCapture {
         }
         self.frame_dt = frame.dt;
         self.engine_frame = frame.frame_count;
+        // Engine::update clears transient input before render_step runs. Keep
+        // a loss-and-regain boundary even when the window is focused again.
+        self.focus_lost_this_frame = engine.input.focus_lost_this_frame();
         // Keep this finite capture independent of any incidental user input.
         // The resulting commands still pass through the real Input mapping.
         engine.input.release_all_inputs();
-        if matches!(self.stage, Stage::Walking | Stage::Running) {
+        if engine.input.is_focused() && matches!(self.stage, Stage::Walking | Stage::Running) {
             engine.input.inject_key(Key::W, ButtonState::Pressed);
         }
-        if self.stage == Stage::Running {
+        if engine.input.is_focused() && self.stage == Stage::Running {
             engine
                 .input
                 .inject_key(Key::ShiftLeft, ButtonState::Pressed);
         }
-        if self.stage == Stage::Jump {
+        if engine.input.is_focused() && self.stage == Stage::Jump {
             engine.input.inject_key(Key::Space, ButtonState::Pressed);
         }
         self.demo.update(engine, frame.dt);
-        window.set_title(&format!(
-            "Cedar Crossing | Native character capture | {} {}",
+        let title = format!(
+            "Cedar Crossing | Native character capture | {}{}",
             self.stage.name(),
-            self.stage_frame
-        ));
+            if engine.input.is_focused() {
+                ""
+            } else {
+                " | waiting for focus"
+            }
+        );
+        if title != self.last_title {
+            window.set_title(&title);
+            self.last_title = title;
+        }
     }
 
     fn render(&mut self, engine: &mut Engine, _: &dyn Window) {

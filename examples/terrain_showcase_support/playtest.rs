@@ -2,7 +2,7 @@
 //! Input is injected into Myth, rather than sent to the operating system.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -43,6 +43,20 @@ fn vector(state: &Value, key: &str) -> myth::Result<[f64; 3]> {
 
 fn mode(state: &Value) -> &str {
     state["mode"].as_str().unwrap_or("Missing")
+}
+
+fn animation_action<'a>(state: &'a Value, role: &str) -> Option<&'a Value> {
+    state["animation_blend"]["actions"]
+        .as_array()?
+        .iter()
+        .find(|action| action["role"] == role)
+}
+
+fn native_landing_duration(state: &Value) -> Option<f64> {
+    (state["animation_blend"]["native_timing"] == true)
+        .then(|| animation_action(state, "Jump_Land")?["duration"].as_f64())
+        .flatten()
+        .filter(|duration| duration.is_finite() && *duration > 0.)
 }
 
 fn vec3(value: &Value, key: &str) -> myth::Result<Vec3> {
@@ -245,6 +259,84 @@ fn compact_state(state: &Value, detailed: bool) -> Value {
     summary["surfaces"] = json!(surfaces);
     state["collision"] = summary;
     state
+}
+
+/// Compare evaluated joint transforms rather than names of requested clips.
+/// Removing placement translation separates limb motion from world travel.
+fn pose_delta(previous: &Value, current: &Value, dt: f32) -> Option<Value> {
+    let previous_joints = previous["animation_pose_joints"].as_array()?;
+    let joints = current["animation_pose_joints"].as_array()?;
+    let before_placement = vec3(previous, "placement_feet").ok()?;
+    let placement = vec3(current, "placement_feet").ok()?;
+    let mut maximum_position = 0_f64;
+    let mut maximum_angle = 0_f64;
+    let mut position_joint = "";
+    let mut angle_joint = "";
+    let mut paired = 0;
+    for joint in joints {
+        let name = joint["name"].as_str()?;
+        let before = previous_joints
+            .iter()
+            .find(|row| row["name"].as_str() == Some(name))?;
+        let position = vec3(joint, "world_position").ok()? - placement;
+        let before_position = vec3(before, "world_position").ok()? - before_placement;
+        let delta = f64::from(position.distance(before_position));
+        let rotation = joint["local_rotation"].as_array()?;
+        let before_rotation = before["local_rotation"].as_array()?;
+        if rotation.len() != 4 || before_rotation.len() != 4 {
+            return None;
+        }
+        let values = rotation
+            .iter()
+            .map(Value::as_f64)
+            .collect::<Option<Vec<_>>>()?;
+        let previous_values = before_rotation
+            .iter()
+            .map(Value::as_f64)
+            .collect::<Option<Vec<_>>>()?;
+        let norm = values.iter().map(|value| value * value).sum::<f64>().sqrt();
+        let previous_norm = previous_values
+            .iter()
+            .map(|value| value * value)
+            .sum::<f64>()
+            .sqrt();
+        if !position.is_finite()
+            || !before_position.is_finite()
+            || !norm.is_finite()
+            || !previous_norm.is_finite()
+            || (norm - 1.).abs() > 0.01
+            || (previous_norm - 1.).abs() > 0.01
+        {
+            return None;
+        }
+        let dot = values
+            .iter()
+            .zip(previous_values)
+            .map(|(left, right)| left * right)
+            .sum::<f64>()
+            / (norm * previous_norm);
+        let angle = 2. * dot.abs().clamp(0., 1.).acos().to_degrees();
+        if delta > maximum_position {
+            maximum_position = delta;
+            position_joint = name;
+        }
+        if angle > maximum_angle {
+            maximum_angle = angle;
+            angle_joint = name;
+        }
+        paired += 1;
+    }
+    (paired >= 10).then(|| {
+        json!({
+            "paired_joints": paired,
+            "maximum_placement_relative_position_delta_m": maximum_position,
+            "maximum_local_rotation_delta_degrees": maximum_angle,
+            "position_joint": position_joint,
+            "rotation_joint": angle_joint,
+            "position_delta_per_60hz_frame_m": maximum_position / (f64::from(dt) * 60.),
+            "rotation_delta_per_60hz_frame_degrees": maximum_angle / (f64::from(dt) * 60.),
+        })
+    })
 }
 
 struct Harness {
@@ -470,6 +562,16 @@ impl Harness {
             }),
             "ready character's actual imported mesh/skin/joint counts match the verified asset profile; six-clip profiles have real takeoff, airborne and landing clips (legacy Knight: 8 meshes, 6 skins, 41 joints)",
         );
+        if let (Some(walk), Some(run)) = (
+            profile["movement"]["walk_speed_mps"].as_f64(),
+            profile["movement"]["run_speed_mps"].as_f64(),
+        ) {
+            self.check("character-profile-movement-after-reset",
+                state["locomotion"]["walk_speed"].as_f64().is_some_and(|actual| (actual-walk).abs()<0.0001)
+                    && state["locomotion"]["run_speed"].as_f64().is_some_and(|actual| (actual-run).abs()<0.0001),
+                json!({"expected_walk_speed_mps":walk,"expected_run_speed_mps":run,"actual_controller":state["locomotion"]}),
+                "the real controller retains the selected asset's movement settings through the initial spawn/reset, rather than reverting to the default character speeds");
+        }
         Ok(())
     }
 
@@ -656,6 +758,327 @@ impl Harness {
                     "the real named jump-phase animation changes evaluated imported joint transforms");
             }
         }
+        self.check_native_air_timing(name, initial, states, f64::from(DT), true)?;
+        Ok(())
+    }
+
+    fn check_native_air_timing(
+        &mut self,
+        name: &str,
+        initial: &Value,
+        states: &[Value],
+        display_dt: f64,
+        require_takeoff: bool,
+    ) -> myth::Result<()> {
+        let directory = self
+            .demo
+            .options
+            .character
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
+        let profile_path = directory.join("character-profile.json");
+        let profile: Value = if profile_path.is_file() {
+            serde_json::from_slice(&std::fs::read(&profile_path)?).map_err(error)?
+        } else {
+            Value::Null
+        };
+        if profile["animation"]["native_timing"] != true
+            && initial["animation_blend"]["native_timing"] != true
+        {
+            return Ok(());
+        }
+        let source_path = directory.join("source-manifest.json");
+        let source: Value = if source_path.is_file() {
+            serde_json::from_slice(&std::fs::read(&source_path)?).map_err(error)?
+        } else {
+            Value::Null
+        };
+        let jumped = states.iter().position(|state| state["jumped"] == true);
+        let landed = states.iter().position(|state| state["landed"] == true);
+        self.check(
+            &format!("{name}-native-air-events-observed"),
+            initial["air_animations"] == true
+                && profile["animation"]["native_timing"] == true
+                && initial["animation_blend"]["native_timing"] == true
+                && landed.is_some()
+                && (!require_takeoff || jumped.is_some_and(|jumped| Some(jumped) < landed)),
+            json!({"takeoff_frame":jumped,"landing_frame":landed,
+                "takeoff_required":require_takeoff,"profile":profile_path}),
+            "the native timing policy is active and the requested real physical takeoff/contact events are captured; absence of a required event is not a timing pass",
+        );
+        let Some(landing) = landed else {
+            return Ok(());
+        };
+        self.check_native_contact(name, states, landing, display_dt)?;
+        for (role, profile_role, event, end) in [
+            ("Jump_Start", "jump_start", jumped, landing),
+            ("Jump_Land", "land", Some(landing), states.len()),
+        ] {
+            if role == "Jump_Start" && !require_takeoff {
+                continue;
+            }
+            let Some(start) = event else {
+                continue;
+            };
+            if start >= end {
+                self.check(
+                    &format!("{name}-{role}-native-capture-window"),
+                    false,
+                    json!({"event_frame":start,"window_end":end}),
+                    "the real phase event precedes the end of its captured action window",
+                );
+                continue;
+            }
+            let expected_name = profile["clips"][profile_role].as_str().unwrap_or(role);
+            let declared_duration = profile["durations_seconds"][expected_name].as_f64();
+            let source_clip = &source["clips"][profile_role];
+            let source_duration = source_clip["range_frames"][0]
+                .as_f64()
+                .zip(source_clip["range_frames"][1].as_f64())
+                .zip(source_clip["source"]["fps"].as_f64())
+                .and_then(|((start, end), fps)| {
+                    let duration = (end - start) / fps;
+                    (fps > 0. && duration.is_finite() && duration > 0.).then_some(duration)
+                });
+            let committed: Vec<_> = states[start..end]
+                .iter()
+                .enumerate()
+                .filter(|(_, state)| state["pending"] == false)
+                .collect();
+            let rows: Vec<_> = committed
+                .iter()
+                .filter_map(|(index, state)| {
+                    animation_action(state, role).map(|action| (start + *index, *state, action))
+                })
+                .collect();
+            let duration = rows
+                .first()
+                .and_then(|(_, _, action)| action["duration"].as_f64())
+                .unwrap_or(0.);
+            let metadata_matches = duration > 0.
+                && declared_duration.is_some_and(|declared| (declared - duration).abs() < 0.0001)
+                && (!source_path.is_file()
+                    || source_duration.is_some_and(|source| (source - duration).abs() < 0.0001));
+            let wrong_rates: Vec<_> = rows
+                .iter()
+                .filter(|(_, state, action)| {
+                    state["animation_blend"]["native_timing"] != true
+                        || action["name"] != expected_name
+                        || action["enabled"] != true
+                        || action["loop_mode"] != "Once"
+                        || !action["time_scale"]
+                            .as_f64()
+                            .is_some_and(|rate| (rate - 1.).abs() < 0.00001)
+                        || !action["time"].as_f64().is_some_and(|time| {
+                            time.is_finite() && time >= 0. && time <= duration + 0.0001
+                        })
+                })
+                .map(|(index, _, action)| json!({"frame":index,"action":action}))
+                .collect();
+            let mut maximum_clock_step_error = 0_f64;
+            let mut clock_samples = 0_usize;
+            for pair in rows.windows(2) {
+                if let (Some(previous), Some(current)) =
+                    (pair[0].2["time"].as_f64(), pair[1].2["time"].as_f64())
+                {
+                    maximum_clock_step_error = maximum_clock_step_error
+                        .max((current - (previous + display_dt).min(duration)).abs());
+                    clock_samples += 1;
+                }
+            }
+            let first_visible = rows.iter().find(|(_, _, action)| {
+                action["weight"]
+                    .as_f64()
+                    .is_some_and(|weight| weight > 0.00001)
+            });
+            let terminal_visible = rows.iter().find(|(_, state, action)| {
+                action["time"]
+                    .as_f64()
+                    .is_some_and(|time| time >= duration - 0.0001)
+                    && action["paused"] == true
+                    && action["weight"]
+                        .as_f64()
+                        .is_some_and(|weight| weight >= 0.02)
+                    && state["bone_pose_hash"].is_string()
+            });
+            let first_time = first_visible.and_then(|(_, _, action)| action["time"].as_f64());
+            self.check(
+                &format!("{name}-{role}-native-rate-and-complete-clip"),
+                metadata_matches
+                    && !rows.is_empty()
+                    && rows.len() == committed.len()
+                    && wrong_rates.is_empty()
+                    && maximum_clock_step_error < 0.0002
+                    && first_time.is_some_and(|time| time <= display_dt + 0.0002)
+                    && terminal_visible.is_some(),
+                json!({"role":role,"actual_clip":expected_name,"imported_duration_s":duration,
+                    "profile_duration_s":declared_duration,"source_segment_duration_s":source_duration,
+                    "source_manifest":source_path,"source_frame_range":source_clip["range_frames"],
+                    "first_contributing_time_s":first_time,
+                    "terminal_contributing_frame":terminal_visible.map(|(index,_,_)|index),
+                    "committed_frames":committed.len(),"actual_action_rows":rows.len(),
+                    "clock_step_samples":clock_samples,"maximum_1x_clock_step_error_s":maximum_clock_step_error,
+                    "invalid_actual_actions":wrong_rates.iter().take(8).collect::<Vec<_>>() }),
+                "the actual enabled Once action starts at contact/takeoff, advances at 1x accepted display time, matches the declared clip interval, and retains at least 2% actual contribution in the evaluated imported pose at its paused final frame; this is runtime time/contribution coverage, not source-pose fidelity or animation naturalness",
+            );
+            if role == "Jump_Land" {
+                let fade = profile["animation"]["landing_blend_out_seconds"]
+                    .as_f64()
+                    .unwrap_or(0.18)
+                    .min(duration);
+                let early_drop: Vec<_> = rows
+                    .iter()
+                    .filter(|(_, _, action)| {
+                        action["time"].as_f64().is_some_and(|time| {
+                            time > 0.2 && time < duration - fade - display_dt
+                        }) && !action["weight"].as_f64().is_some_and(|weight| weight >= 0.2)
+                    })
+                    .map(|(index, _, action)| json!({"frame":index,"time":action["time"],"weight":action["weight"]}))
+                    .collect();
+                let handoff = terminal_visible.and_then(|(terminal, _, _)| {
+                    rows.iter().find(|(index, state, action)| {
+                        let gait_weight: f64 = state["animation_blend"]["actions"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|action| {
+                                action["enabled"] == true
+                                    && matches!(
+                                        action["role"].as_str(),
+                                        Some("Idle" | "Walking_A" | "Running_A")
+                                    )
+                            })
+                            .filter_map(|action| action["weight"].as_f64())
+                            .sum();
+                        index > terminal
+                            && mode(state) == "Grounded"
+                            && action["weight"]
+                                .as_f64()
+                                .is_some_and(|weight| weight < 0.02)
+                            && gait_weight > 0.98
+                            && state["bone_pose_hash"].is_string()
+                    })
+                });
+                self.check(
+                    &format!("{name}-native-landing-recovery-and-handoff"),
+                    terminal_visible.is_some() && early_drop.is_empty() && handoff.is_some(),
+                    json!({"source_or_profile_duration_s":source_duration.or(declared_duration),
+                        "tail_blend_seconds":fade,"terminal_frame":terminal_visible.map(|(index,_,_)|index),
+                        "recovered_gait_frame":handoff.map(|(index,_,_)|index),
+                        "premature_recovery_contribution_drop":early_drop.iter().take(8).collect::<Vec<_>>() }),
+                    "actual landing contribution remains present through recovery before the final source tail, reaches its final evaluated frame, then returns to the actual idle/walk/run contributions; missing tail or missing handoff is a failure, not an inferred pass",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_native_contact(
+        &mut self,
+        name: &str,
+        states: &[Value],
+        landing: usize,
+        display_dt: f64,
+    ) -> myth::Result<()> {
+        let contact = &states[landing];
+        if contact["grounding"]["bound"] != true {
+            self.check(
+                &format!("{name}-native-visible-contact"),
+                true,
+                json!({"status":"skipped","reason":"No hash-bound skinned-sole contract; joint origins cannot measure visible contact."}),
+                "visible contact requires evaluated sole geometry for this exact model",
+            );
+            self.checks.last_mut().unwrap()["skipped"] = json!(true);
+            return Ok(());
+        }
+        let previews: Vec<_> = states[..landing]
+            .iter()
+            .enumerate()
+            .filter(|(_, state)| {
+                state["animation_blend"]["landing_preview_active"] == true
+                    && state["pending"] == false
+            })
+            .collect();
+        let prediction_error =
+            contact["landing_prediction"]["last_actual_contact_minus_previous_prediction_seconds"]
+                .as_f64();
+        let prepared_source = prediction_error
+            .is_some_and(|error| error.is_finite() && error.abs() <= 2. * f64::from(DT) + 0.0001)
+            && !previews.is_empty()
+            && previews.iter().all(|(_, state)| {
+                let prediction = &state["landing_prediction"];
+                mode(state) == "Airborne"
+                    && state["landed"] == false
+                    && prediction["status"] == "ready-contact"
+                    && prediction["last_future_steps"]
+                        .as_u64()
+                        .is_some_and(|steps| (1..=8).contains(&steps))
+                    && animation_action(state, "Jump_Land").is_some_and(|action| {
+                        action["paused"] == true
+                            && action["enabled"] == true
+                            && action["time"]
+                                .as_f64()
+                                .is_some_and(|time| time.abs() < 0.0001)
+                            && action["weight"].as_f64().is_some_and(|weight| weight > 0.)
+                    })
+            });
+        self.check(
+            &format!("{name}-native-contact-anticipated-without-false-event"),
+            prepared_source,
+            json!({"preview_frames":previews.len(),
+                "first_preview_frame":previews.first().map(|(index,_)|index),
+                "last_preview_frame":previews.last().map(|(index,_)|index),
+                "actual_contact_frame":landing,"final_prediction":contact["landing_prediction"]}),
+            "an independently covered controller preview prepares the actual paused first landing pose while the real player is still airborne, predicts contact within two fixed steps, and does not manufacture the physical LANDED event",
+        );
+        // The renderer intentionally interpolates one fixed physics step in
+        // the past. Separate that placement delay from a tucked animation
+        // continuing to float above its own placement after physical contact.
+        let interpolation_frames = (f64::from(DT) / display_dt).ceil() as usize;
+        let review_frames = (0.1 / display_dt).ceil() as usize + interpolation_frames;
+        let mut rows = Vec::new();
+        for (offset, state) in states.iter().skip(landing).take(review_frames).enumerate() {
+            if state["pending"] == true || mode(state) != "Grounded" {
+                continue;
+            }
+            let grounding = &state["grounding"];
+            let feet = vector(state, "feet")?;
+            let support = vector(grounding, "support_point")?;
+            let normal = vector(grounding, "support_normal")?;
+            let animation_gap = grounding["sample_min_plane_distance"].as_f64();
+            let placement_gap: f64 = (0..3)
+                .map(|axis| (support[axis] - feet[axis]) * normal[axis])
+                .sum();
+            let physical_gap = animation_gap.map(|gap| gap + placement_gap);
+            rows.push(json!({"frames_after_contact":offset,
+                "animation_sole_gap_m":animation_gap,"interpolated_placement_gap_m":placement_gap,
+                "sole_gap_above_physical_support_m":physical_gap}));
+        }
+        let animation_aligned = !rows.is_empty()
+            && rows.iter().all(|row| {
+                row["animation_sole_gap_m"]
+                    .as_f64()
+                    .is_some_and(|gap| gap.is_finite() && (-0.001..=0.035).contains(&gap))
+            });
+        let settled: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row["frames_after_contact"].as_u64().unwrap_or(0) >= interpolation_frames as u64
+            })
+            .collect();
+        let physical_aligned = !settled.is_empty()
+            && settled.iter().all(|row| {
+                row["sole_gap_above_physical_support_m"]
+                    .as_f64()
+                    .is_some_and(|gap| gap.is_finite() && (-0.002..=0.035).contains(&gap))
+            });
+        self.check(
+            &format!("{name}-native-visible-contact"),
+            animation_aligned && physical_aligned,
+            json!({"physical_contact_frame":landing,"allowed_render_interpolation_frames":interpolation_frames,
+                "maximum_contact_gap_m":0.035,"evaluated_sole_rows":rows}),
+            "actual skinned soles are within 35mm of their placement at contact and reach the actual physical support within one normal fixed-step render interpolation delay; no-penetration alone cannot pass a floating landing",
+        );
         Ok(())
     }
 
@@ -1517,6 +1940,158 @@ impl Harness {
         Ok(())
     }
 
+    fn landing_preview_turn(&mut self) -> myth::Result<()> {
+        let name = "landing-preview-turn";
+        let initial = self.reset(
+            "landing-turn-spawn",
+            Vec3::new(BRIDGE_X, 18., 216.),
+            Vec3::new(BRIDGE_X + 1., 18., 216.),
+        )?;
+        self.engine.input.inject_key(Key::W, ButtonState::Pressed);
+        for _ in 0..30 {
+            self.step("landing-turn-approach", None)?;
+        }
+        self.engine
+            .input
+            .inject_key(Key::Space, ButtonState::Pressed);
+        let recovery_frames = native_landing_duration(&initial)
+            .map(|duration| (duration / f64::from(DT)).ceil() as usize)
+            .unwrap_or(60);
+        let forward = vector(&initial, "forward")?;
+        let right = [-forward[2], 0., forward[0]];
+        let mut states = Vec::new();
+        let mut turn_frame = None;
+        let mut landing_frame = None;
+        for frame in 0..240 {
+            if frame == 1 {
+                self.engine
+                    .input
+                    .inject_key(Key::Space, ButtonState::Released);
+            }
+            self.demo.update(&mut self.engine, DT);
+            self.engine.update(DT);
+            let physical = self.state();
+            let ready_to_turn = turn_frame.is_none()
+                && physical["pending"] == false
+                && mode(&physical) == "Airborne"
+                && physical["landed"] == false
+                && physical["animation_blend"]["landing_preview_active"] == true
+                && animation_action(&physical, "Jump_Land").is_some_and(|action| {
+                    action["enabled"] == true
+                        && action["paused"] == true
+                        && action["time"]
+                            .as_f64()
+                            .is_some_and(|time| time.abs() < 0.0001)
+                        && action["weight"]
+                            .as_f64()
+                            .is_some_and(|weight| weight > 0.02)
+                });
+            if physical["landed"] == true && landing_frame.is_none() {
+                landing_frame = Some(frame);
+            }
+            let after_landing = landing_frame.map(|landing| frame - landing);
+            let image = if ready_to_turn {
+                Some("landing-turn-before-input")
+            } else if turn_frame.is_some_and(|turn| frame == turn + 1) {
+                Some("landing-turn-first-response")
+            } else if after_landing == Some(0) {
+                Some("landing-turn-contact")
+            } else if after_landing == Some(6) {
+                Some("landing-turn-contact-plus100ms")
+            } else if after_landing == Some(24) {
+                Some("landing-turn-lateral-motion")
+            } else if after_landing == Some(recovery_frames + 45) {
+                Some("landing-turn-recovered")
+            } else {
+                None
+            };
+            let state = self.finish_frame(name, image, DT)?;
+            states.push(state);
+            if ready_to_turn {
+                // The input edge follows an actually evaluated, contributing
+                // paused landing pose. No clock, collision cache or controller
+                // is changed to force the forecast to cancel on a flat deck.
+                turn_frame = Some(frame);
+                self.engine.input.inject_key(Key::W, ButtonState::Released);
+                self.engine.input.inject_key(Key::D, ButtonState::Pressed);
+            }
+            if after_landing == Some(24) {
+                self.engine.input.release_all_inputs();
+            }
+            if after_landing.is_some_and(|offset| offset >= recovery_frames + 45) {
+                break;
+            }
+        }
+        self.engine.input.release_all_inputs();
+        let jump_count = states
+            .iter()
+            .filter(|state| state["jumped"] == true)
+            .count();
+        let landing_count = states
+            .iter()
+            .filter(|state| state["landed"] == true)
+            .count();
+        let turn_before_contact = turn_frame
+            .zip(landing_frame)
+            .is_some_and(|(turn, landing)| {
+                turn < landing
+                    && states[turn..landing]
+                        .iter()
+                        .all(|state| mode(state) == "Airborne" && state["landed"] == false)
+            });
+        let physical_contact = landing_frame.is_some_and(|landing| {
+            let state = &states[landing];
+            mode(state) == "Grounded"
+                && vector(state, "feet").is_ok_and(|feet| (feet[1] - BRIDGE_Y - SKIN).abs() < 0.035)
+                && vector(state, "velocity").is_ok_and(|velocity| velocity[1].abs() < 0.01)
+        });
+        self.check(
+            "landing-turn-real-preview-precedes-physical-contact",
+            turn_before_contact && jump_count == 1 && landing_count == 1 && physical_contact,
+            json!({"turn_frame":turn_frame,"physical_contact_frame":landing_frame,
+                "jump_count":jump_count,"landing_count":landing_count,
+                "input_edge":"Release W and press D after the recorded turn frame; no synthetic cancellation",
+                "turn_state":turn_frame.map(|frame|compact_state(&states[frame],true)),
+                "contact_state":landing_frame.map(|frame|compact_state(&states[frame],true))}),
+            "a real contributing paused first landing pose is observed before W-to-D input; the player remains airborne until one actual contact on the known bridge deck, and missing preview activation is a failure",
+        );
+        let mut lateral_displacement = 0.;
+        let mut airborne_lateral_speed = 0_f64;
+        if let Some((turn, landing)) = turn_frame
+            .zip(landing_frame)
+            .filter(|(turn, landing)| turn < landing)
+        {
+            let start = vector(&states[turn], "feet")?;
+            let end = vector(&states[(landing + 24).min(states.len() - 1)], "feet")?;
+            lateral_displacement = (0..3)
+                .map(|axis| (end[axis] - start[axis]) * right[axis])
+                .sum();
+            for state in &states[turn + 1..landing] {
+                if state["pending"] == false {
+                    let velocity = vector(state, "velocity")?;
+                    let lateral = (0..3).map(|axis| velocity[axis] * right[axis]).sum::<f64>();
+                    airborne_lateral_speed = airborne_lateral_speed.max(lateral);
+                }
+            }
+        }
+        self.check(
+            "landing-turn-input-changes-actual-motion",
+            turn_before_contact && airborne_lateral_speed > 0.01 && lateral_displacement > 0.12
+                && states.iter().all(|state|mode(state)!="Stuck" && state["last_error"].is_null()),
+            json!({"airborne_lateral_speed_mps":airborne_lateral_speed,
+                "lateral_travel_through_contact_plus400ms_m":lateral_displacement,
+                "reference_right":right}),
+            "D changes the real airborne velocity toward the initial right direction and produces over 12cm lateral travel through 400ms after contact; air steering is gradual, not an instantaneous 90-degree velocity snap",
+        );
+        self.check_jump(name, &initial, &states)?;
+        self.check_native_air_timing(name, &initial, &states, f64::from(DT), true)?;
+        self.scenarios.push(json!({"name":name,"first_frame":self.frames.len()-states.len(),
+            "display_hz":60,"captured_frames":states.len(),"turn_frame":turn_frame,
+            "landing_frame":landing_frame,"final":states.last().map(|state|compact_state(state,true)),
+            "scope":"One initial reset, ordinary W approach and one Space pulse; W changes to D only after real landing anticipation contributes. No teleport, cache clear, clip assignment or forced cancellation during the jump. Every display frame records actual state; event screenshots show the input edge, contact, lateral travel and full native recovery. A same-floor turn may legitimately retain its contact prediction."}));
+        Ok(())
+    }
+
     fn high_drop(
         &mut self,
         label: &str,
@@ -1540,13 +2115,17 @@ impl Harness {
         let mut states = Vec::new();
         let mut landing_capture = false;
         let mut previous_landed = false;
-        for frame in 0..240 {
+        let capture_frames = 240
+            + native_landing_duration(&initial)
+                .map(|duration| (duration / f64::from(DT)).ceil() as usize)
+                .unwrap_or(0);
+        for frame in 0..capture_frames {
             let image = if previous_landed && !landing_capture {
                 landing_capture = true;
                 Some(format!("{label}-landing"))
             } else if frame == 45 {
                 Some(format!("{label}-airborne"))
-            } else if frame == 239 {
+            } else if frame == capture_frames - 1 {
                 Some(format!("{label}-settled"))
             } else {
                 None
@@ -1667,9 +2246,10 @@ impl Harness {
                 );
             }
         }
+        self.check_native_air_timing(label, &initial, &states, f64::from(DT), false)?;
         self.scenarios.push(json!({
             "name": label, "initial": compact_state(&initial, true), "final": compact_state(final_state, true),
-            "display_frames": 240, "initial_eye_height_m": eye_height,
+            "display_frames": capture_frames, "initial_eye_height_m": eye_height,
             "scope": "diagnostic placement in clean air, followed by the normal streamed Player/WalkControls update path; no keys or ground-height teleport",
         }));
         Ok(())
@@ -1684,6 +2264,7 @@ impl Harness {
         cut: bool,
         image: Option<&str>,
     ) -> myth::Result<Value> {
+        self.demo.last_update_dt = DT;
         self.demo.player.as_mut().unwrap().camera_probe(
             &mut self.engine,
             anchor,
@@ -1886,13 +2467,680 @@ impl Harness {
         Ok(())
     }
 
+    fn continuous_locomotion(&mut self, display_hz: u32) -> myth::Result<()> {
+        let prefix = format!("locomotion-{display_hz}hz");
+        let initial = self.reset(
+            &format!("{prefix}-spawn"),
+            Vec3::new(258., 18., 216.),
+            Vec3::new(278., 18., 216.),
+        )?;
+        self.check_character_ready(&initial)?;
+        let dt = 1. / display_hz as f32;
+        let native_recovery_end = native_landing_duration(&initial)
+            .map(|duration| (duration * f64::from(display_hz)).ceil() as usize);
+        let native_recovery_tail = native_landing_duration(&initial).map(|duration| {
+            let fade = initial["animation_blend"]["landing_blend_out_seconds"]
+                .as_f64()
+                .unwrap_or(0.18);
+            ((duration - fade).max(0.) * f64::from(display_hz)).ceil() as usize
+        });
+        let grounding_contract_path = self
+            .demo
+            .options
+            .character
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("foot-contact.json");
+        let grounding_contract: Option<Value> = grounding_contract_path
+            .is_file()
+            .then(|| std::fs::read(&grounding_contract_path))
+            .transpose()?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()
+            .map_err(error)?;
+        let mut grounded_contact_frames = 0_usize;
+        let mut contact_failures = Vec::new();
+        let mut contact_pending_holds = 0_usize;
+        let mut maximum_required_offset = 0_f64;
+        let mut maximum_visual_offset = 0_f64;
+        let mut maximum_visual_offset_delta_60hz = 0_f64;
+        let mut minimum_contact_residual = f64::INFINITY;
+        // Counts are authored at 60 Hz and scaled to keep the same wall-time
+        // sequence. Only the Space pulse is one display frame at every rate.
+        let phases: [(&str, u32, &[Key]); 14] = [
+            ("idle", 30, &[]),
+            ("walk", 160, &[Key::W]),
+            ("run", 120, &[Key::W, Key::ShiftLeft]),
+            ("walk-again", 80, &[Key::W]),
+            ("stop", 60, &[]),
+            ("jump-approach", 60, &[Key::W]),
+            ("rapid-run-1", 3, &[Key::W, Key::ShiftLeft]),
+            ("rapid-walk-1", 3, &[Key::W]),
+            ("rapid-run-2", 3, &[Key::W, Key::ShiftLeft]),
+            ("rapid-walk-2", 3, &[Key::W]),
+            ("jump-press", 1, &[Key::W, Key::Space]),
+            ("moving-air-and-land", 120, &[Key::W]),
+            ("resume-walk", 60, &[Key::W]),
+            ("final-stop", 60, &[]),
+        ];
+        let first_frame = self.frames.len();
+        let mut held: Vec<Key> = Vec::new();
+        let mut previous = initial.clone();
+        let mut states = Vec::new();
+        let mut pose_samples = Vec::new();
+        let mut missing_pose_frames = Vec::new();
+        let mut jump_frame = None;
+        let mut landing_frame = None;
+        let mut apex_seen = false;
+        let mut landed_while_moving = false;
+        let mut last_stage = "spawn";
+        let mut foot_tracks: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut wraps = Vec::new();
+        let mut contribution_failures = Vec::new();
+        let mut maximum_contribution_error = 0_f64;
+        let mut minimum_contribution = f64::INFINITY;
+        let mut maximum_contribution = f64::NEG_INFINITY;
+        let mut interrupted_reversals = Vec::new();
+        let mut rapid_contributions = Vec::new();
+        let pending_frozen_keys = [
+            "center",
+            "eye",
+            "feet",
+            "forward",
+            "velocity",
+            "ground_normal",
+            "mode",
+            "placement_feet",
+            "accepted_frames",
+            "bone_pose_hash",
+            "camera_world",
+        ];
+        let mut pending_started: Option<(usize, Instant)> = None;
+        let mut pending_streak = 0_usize;
+        let mut maximum_pending_streak = 0_usize;
+        let mut maximum_pending_wall_seconds = 0_f64;
+        let mut pending_contract_valid = true;
+        let mut pending_evidence = Vec::new();
+        let mut pending_recoveries = Vec::new();
+        for (stage, nominal_frames, keys) in phases {
+            // Preserve held inputs across adjacent stages. Releasing all keys
+            // each display frame would manufacture fresh key-down edges.
+            for &key in &held {
+                if !keys.contains(&key) {
+                    self.engine.input.inject_key(key, ButtonState::Released);
+                }
+            }
+            for &key in keys {
+                if !held.contains(&key) {
+                    self.engine.input.inject_key(key, ButtonState::Pressed);
+                }
+            }
+            held = keys.to_vec();
+            let count = if stage == "jump-press" {
+                1
+            } else {
+                (nominal_frames * display_hz).div_ceil(60).max(1)
+            };
+            let scenario = format!("{prefix}-{stage}");
+            for local_frame in 0..count {
+                self.demo.update(&mut self.engine, dt);
+                self.engine.update(dt);
+                // Physical events are available before render; the final
+                // recorded pose below is read after prepare/render as usual.
+                let physical = self.state();
+                let frame = states.len();
+                if physical["jumped"] == true {
+                    jump_frame = Some(frame);
+                }
+                if jump_frame.is_some() && physical["landed"] == true {
+                    landing_frame = Some(frame);
+                    let velocity = vector(&physical, "velocity")?;
+                    landed_while_moving = velocity[0].hypot(velocity[2]) > 0.5;
+                }
+                let just_apex = jump_frame.is_some()
+                    && !apex_seen
+                    && mode(&physical) == "Airborne"
+                    && physical["velocity"][1].as_f64().unwrap_or(0.) <= 0.;
+                apex_seen |= just_apex;
+                let after_landing = landing_frame.map(|landing| frame - landing);
+                let image = if display_hz == 60 {
+                    match (stage, local_frame) {
+                        ("walk", 120) => Some("walk-steady"),
+                        ("run", 4) => Some("walk-to-run-067ms"),
+                        ("run", 100) => Some("run-steady"),
+                        ("walk-again", 4) => Some("run-to-walk-067ms"),
+                        ("stop", 59) => Some("stopped"),
+                        ("rapid-walk-1", 0) => Some("rapid-run-to-walk-reversal"),
+                        ("rapid-run-2", 0) => Some("rapid-walk-to-run-reversal"),
+                        ("resume-walk", 30) => Some("walk-resumed"),
+                        ("final-stop", 59) => Some("final-stopped"),
+                        _ if physical["jumped"] == true => Some("moving-takeoff"),
+                        _ if just_apex => Some("moving-apex"),
+                        _ if after_landing == Some(0) => Some("moving-contact"),
+                        _ if after_landing == Some(6) => Some("moving-contact-plus100ms"),
+                        _ if after_landing == Some(14) => Some("moving-contact-plus233ms"),
+                        _ if native_recovery_tail
+                            .is_some_and(|offset| after_landing == Some(offset)) =>
+                        {
+                            Some("moving-native-recovery-tail")
+                        }
+                        _ if native_recovery_end
+                            .is_some_and(|offset| after_landing == Some(offset)) =>
+                        {
+                            Some("moving-native-recovery-end")
+                        }
+                        _ => None,
+                    }
+                } else if stage == "run" && local_frame == count - 1 {
+                    Some("run-steady")
+                } else if after_landing == Some(display_hz as usize / 10) {
+                    Some("moving-contact-plus100ms")
+                } else if native_recovery_tail.is_some_and(|offset| after_landing == Some(offset)) {
+                    Some("moving-native-recovery-tail")
+                } else if native_recovery_end.is_some_and(|offset| after_landing == Some(offset)) {
+                    Some("moving-native-recovery-end")
+                } else {
+                    None
+                };
+                // Keep named event stills and fill every other 60 Hz frame
+                // between them. The uninterrupted 30 fps sequence can then
+                // expose transition defects which isolated poses miss.
+                let image_name = image.map(|label| format!("{prefix}-{label}")).or_else(|| {
+                    (display_hz == 60 && frame.is_multiple_of(2))
+                        .then(|| format!("{prefix}-film-{frame:05}"))
+                });
+                let state = self.finish_frame(&scenario, image_name.as_deref(), dt)?;
+                if let Some(contract) = &grounding_contract {
+                    let grounding = &state["grounding"];
+                    let offset = grounding["offset"].as_f64();
+                    if let (Some(offset), Some(previous_offset)) =
+                        (offset, previous["grounding"]["offset"].as_f64())
+                    {
+                        maximum_visual_offset_delta_60hz = maximum_visual_offset_delta_60hz
+                            .max((offset - previous_offset).abs() / (f64::from(dt) * 60.));
+                    }
+                    if state["pending"] == true {
+                        contact_pending_holds += 1;
+                        if grounding["offset"] != previous["grounding"]["offset"]
+                            || grounding["held"] != true
+                        {
+                            contact_failures.push(json!({"sequence_frame":frame,"stage":stage,
+                                "reason":"Pending changed the visual lift or failed to hold it",
+                                "previous":previous["grounding"],"current":grounding}));
+                        }
+                    } else if state["ready"] == true && mode(&state) == "Grounded" {
+                        grounded_contact_frames += 1;
+                        let required = grounding["required_offset"].as_f64();
+                        let residual = grounding["sample_min_plane_distance"].as_f64();
+                        let audited_error_m = contract["max_support_error_mm"]
+                            .as_f64()
+                            .map(|value| value / 1000.);
+                        let clearance = grounding["clearance"].as_f64();
+                        let valid = grounding["enabled"] == true
+                            && grounding["bound"] == true
+                            && grounding["limited"] == false
+                            && grounding["held"] == false
+                            && offset.is_some_and(|value| {
+                                value.is_finite() && (0. ..=0.180_001).contains(&value)
+                            })
+                            && required.is_some_and(|value| value.is_finite() && value >= 0.)
+                            && residual.is_some_and(|value| value.is_finite() && value >= -0.001)
+                            && audited_error_m
+                                .zip(clearance)
+                                .is_some_and(|(audit, clearance)| {
+                                    audit.is_finite()
+                                        && audit >= 0.
+                                        && clearance.is_finite()
+                                        && clearance + 0.000_001 >= 0.001 + audit
+                                })
+                            && grounding["sample_count"].as_u64().is_some_and(|count| {
+                                count >= 8
+                                    && Some(count as usize)
+                                        == contract["points"].as_array().map(Vec::len)
+                            })
+                            && grounding["source_point_count"] == contract["source_point_count"];
+                        if !valid {
+                            contact_failures.push(json!({"sequence_frame":frame,"stage":stage,
+                                "reason":"Ready grounded sole samples violate the bounded visual-contact contract",
+                                "grounding":grounding}));
+                        }
+                        if let Some(value) = required {
+                            maximum_required_offset = maximum_required_offset.max(value);
+                        }
+                        if let Some(value) = offset {
+                            maximum_visual_offset = maximum_visual_offset.max(value);
+                        }
+                        if let Some(value) = residual {
+                            minimum_contact_residual = minimum_contact_residual.min(value);
+                        }
+                    }
+                }
+                if state["pending"] == true {
+                    pending_started.get_or_insert_with(|| (frame, Instant::now()));
+                    pending_streak += 1;
+                    maximum_pending_streak = maximum_pending_streak.max(pending_streak);
+                    let collision = &state["collision"];
+                    let source_pending = collision["pending_sources"].as_u64().unwrap_or(0) > 0
+                        || collision["terrain"]["pending_pages"].as_u64().unwrap_or(0) > 0
+                        || collision["linear"]["pending_pages"].as_u64().unwrap_or(0) > 0
+                        || collision["surfaces"].as_array().is_some_and(|rows| {
+                            rows.iter().any(|row| {
+                                row["residency"]["pending_pages"].as_u64().unwrap_or(0) > 0
+                            })
+                        });
+                    let physical_frozen = subset(&state, &pending_frozen_keys)
+                        == subset(&previous, &pending_frozen_keys);
+                    let actual_actions_frozen = state["animation_blend"]["actions"]
+                        == previous["animation_blend"]["actions"];
+                    pending_contract_valid &= source_pending
+                        && physical_frozen
+                        && actual_actions_frozen
+                        && state["animation_blend"]["held"] == true;
+                    pending_evidence.push(json!({"sequence_frame":frame,"stage":stage,
+                        "pending_streak_frames":pending_streak,"source_pending_explained":source_pending,
+                        "strict_physical_pose_camera_frozen":physical_frozen,
+                        "actual_mixer_actions_frozen":actual_actions_frozen,
+                        "collision_sources":subset(collision,&["pending_sources","terrain","linear","surfaces"])}));
+                } else if let Some((first_pending_frame, started)) = pending_started.take() {
+                    let elapsed = started.elapsed().as_secs_f64();
+                    let transaction_resumed = state["accepted_frames"].as_u64().unwrap_or(0)
+                        > previous["accepted_frames"].as_u64().unwrap_or(u64::MAX);
+                    pending_contract_valid &= transaction_resumed;
+                    maximum_pending_wall_seconds = maximum_pending_wall_seconds.max(elapsed);
+                    pending_recoveries.push(
+                        json!({"first_pending_sequence_frame":first_pending_frame,
+                        "first_ready_sequence_frame":frame,"pending_display_frames":pending_streak,
+                        "wall_seconds_after_first_pending_observation":elapsed,
+                        "accepted_transaction_resumed":transaction_resumed,
+                        "resumed_accepted_frames":state["accepted_frames"]}),
+                    );
+                    pending_streak = 0;
+                }
+                // Inspect the actual engine mixer actions, not Locomotion's
+                // own weights/weight_sum mirror. Paused enabled actions still
+                // contribute their held pose in AnimationMixer::update.
+                let actions = state["animation_blend"]["actions"].as_array();
+                let mut contribution = 0_f64;
+                let mut contribution_valid = actions.is_some_and(|rows| rows.len() >= 3);
+                for action in actions.into_iter().flatten() {
+                    if let Some(weight) = action["weight"].as_f64() {
+                        contribution_valid &= weight.is_finite() && weight >= 0.;
+                        if action["enabled"] == true {
+                            contribution += weight;
+                        }
+                    } else {
+                        contribution_valid = false;
+                    }
+                    contribution_valid &= action["enabled"].is_boolean();
+                }
+                let contribution_error = (contribution - 1.).abs();
+                maximum_contribution_error = maximum_contribution_error.max(contribution_error);
+                minimum_contribution = minimum_contribution.min(contribution);
+                maximum_contribution = maximum_contribution.max(contribution);
+                if !contribution_valid || contribution_error > 0.000_1 {
+                    contribution_failures.push(json!({"sequence_frame":frame,"stage":stage,
+                        "sum_of_actual_enabled_action_weights":contribution,"actions":actions}));
+                }
+                if stage.starts_with("rapid-") {
+                    rapid_contributions.push(json!({"sequence_frame":frame,"stage":stage,
+                        "sum_of_actual_enabled_action_weights":contribution,"actions":actions}));
+                }
+                if local_frame == 0 && matches!(stage, "rapid-walk-1" | "rapid-walk-2") {
+                    let before = previous["animation_blend"]["actions"].as_array();
+                    let weight = |role: &str| {
+                        before
+                            .into_iter()
+                            .flatten()
+                            .find(|row| row["role"] == role)
+                            .filter(|row| row["enabled"] == true)
+                            .and_then(|row| row["weight"].as_f64())
+                            .unwrap_or(0.)
+                    };
+                    let walk = weight("Walking_A");
+                    let run = weight("Running_A");
+                    if walk > 0.005 && run > 0.005 {
+                        interrupted_reversals.push(json!({"sequence_frame":frame,"stage":stage,
+                            "actual_previous_walk_weight":walk,"actual_previous_run_weight":run,
+                            "sum_after_input_reversal":contribution}));
+                    }
+                }
+                if let Some(mut delta) = pose_delta(&previous, &state, dt) {
+                    delta["frame"] = json!(self.frames.len() - 1);
+                    delta["sequence_frame"] = json!(frame);
+                    delta["stage"] = json!(stage);
+                    delta["stage_changed"] = json!(stage != last_stage);
+                    delta["landed"] = state["landed"].clone();
+                    delta["jumped"] = state["jumped"].clone();
+                    pose_samples.push(delta);
+                } else {
+                    missing_pose_frames.push(self.frames.len() - 1);
+                }
+                if let Some(joints) = state["animation_pose_joints"].as_array() {
+                    let placement = vec3(&state, "placement_feet")?;
+                    for joint in joints {
+                        let name = joint["name"].as_str().unwrap_or("");
+                        let lower = name.to_ascii_lowercase();
+                        if lower.contains("foot") || lower.contains("toe") {
+                            let world = vec3(joint, "world_position")?;
+                            foot_tracks.entry(name.into()).or_default().push(json!({
+                                "sequence_frame":frame,"stage":stage,"mode":state["mode"],
+                                "world_position":world.to_array(),
+                                "height_above_placement_m":world.y-placement.y,
+                            }));
+                        }
+                    }
+                }
+                if let (Some(before), Some(actions)) = (
+                    previous["animation_blend"]["actions"].as_array(),
+                    state["animation_blend"]["actions"].as_array(),
+                ) {
+                    for action in actions {
+                        let role = action["role"].as_str().unwrap_or("");
+                        if !matches!(role, "Walking_A" | "Running_A")
+                            || action["weight"].as_f64().unwrap_or(0.) < 0.65
+                        {
+                            continue;
+                        }
+                        if let Some(old) = before.iter().find(|old| old["role"] == role)
+                            && let (Some(old_time), Some(time), Some(duration)) = (
+                                old["time"].as_f64(),
+                                action["time"].as_f64(),
+                                action["duration"].as_f64(),
+                            )
+                            && old_time > duration * 0.7
+                            && time < duration * 0.3
+                        {
+                            wraps.push(json!({"role":role,"sequence_frame":frame,
+                                "previous_time":old_time,"time":time,"duration":duration,
+                                "evaluated_pose_delta":pose_samples.last()}));
+                        }
+                    }
+                }
+                previous = state.clone();
+                states.push(state);
+                last_stage = stage;
+            }
+        }
+        self.engine.input.release_all_inputs();
+        let end = states.last().unwrap();
+        let healthy = states.iter().all(|state| {
+            state["last_error"].is_null()
+                && mode(state) != "Stuck"
+                && state["follow_camera"]["last_error"].is_null()
+        });
+        let bounded_pending = pending_contract_valid
+            && pending_started.is_none()
+            && maximum_pending_streak <= 60
+            && maximum_pending_wall_seconds <= 1.;
+        let start_x = vector(&initial, "feet")?[0];
+        let end_feet = vector(end, "feet")?;
+        let final_velocity = vector(end, "velocity")?;
+        self.check(&format!("{prefix}-continuous-route"),
+            healthy && bounded_pending && end_feet[0] > start_x + 15. && end_feet[0] < BRIDGE_X as f64 + 18.
+                && (end_feet[2]-216.).abs()<0.1 && mode(end)=="Grounded"
+                && final_velocity[0].hypot(final_velocity[2])<0.08,
+            json!({"start_feet":initial["feet"],"end_feet":end_feet,"final_velocity":final_velocity,
+                "frames":states.len(),"healthy_all_frames":healthy,"display_hz":display_hz,
+                "pending_display_frames":pending_evidence.len(),"pending_contract_valid":pending_contract_valid,
+                "all_pending_recovered":pending_started.is_none(),
+                "maximum_pending_streak_display_frames":maximum_pending_streak,
+                "maximum_pending_wall_seconds_after_first_observation":maximum_pending_wall_seconds,
+                "pending_recoveries":pending_recoveries,"pending_source_and_hold_evidence":pending_evidence}),
+            "one uninterrupted input route reaches the same bridge destination and stops without Stuck or provider errors. Initial streaming-demand expansion may Pending only with explicit source evidence, strict physical/placement/camera/evaluated-bone/actual-action hold and complete recovery within both 60 display frames and 1 observed wall second per streak");
+        self.check_jump(&format!("{prefix}-moving-jump"), &initial, &states)?;
+        let jump_count = states
+            .iter()
+            .filter(|state| state["jumped"] == true)
+            .count();
+        let landed_count = states
+            .iter()
+            .filter(|state| state["landed"] == true)
+            .count();
+        let after = landing_frame.map(|landing| &states[landing..]);
+        let moving_after_contact = after.is_some_and(|rows| {
+            rows.iter().take(display_hz as usize / 2).all(|state| {
+                vector(state, "velocity").is_ok_and(|velocity| velocity[0].hypot(velocity[2]) > 0.5)
+            })
+        });
+        self.check(&format!("{prefix}-landing-preserves-movement"),
+            jump_count==1 && landed_count==1 && landed_while_moving && moving_after_contact,
+            json!({"jump_count":jump_count,"landing_count":landed_count,"jump_frame":jump_frame,
+                "landing_frame":landing_frame,"moving_at_contact":landed_while_moving,
+                "kept_moving_first_half_second":moving_after_contact}),
+            "a single Space pulse produces one takeoff and one landing; held W continues driving the physical capsule through and after contact, without an artificial landing pause");
+        self.check_native_air_timing(&prefix, &initial, &states, f64::from(dt), true)?;
+        let position_max = pose_samples
+            .iter()
+            .filter_map(|row| row["position_delta_per_60hz_frame_m"].as_f64())
+            .fold(0_f64, f64::max);
+        let rotation_max = pose_samples
+            .iter()
+            .filter_map(|row| row["rotation_delta_per_60hz_frame_degrees"].as_f64())
+            .fold(0_f64, f64::max);
+        self.check(&format!("{prefix}-evaluated-pose-no-large-discontinuity"),
+            missing_pose_frames.is_empty() && !pose_samples.is_empty() && position_max<0.65 && rotation_max<70.,
+            json!({"evaluated_pose_pairs":pose_samples.len(),"missing_or_invalid_pose_frames":missing_pose_frames,
+                "maximum_position_delta_per_60hz_frame_m":position_max,
+                "maximum_rotation_delta_per_60hz_frame_degrees":rotation_max}),
+            "at least ten actual imported joints have finite world positions and normalized local quaternions every frame; placement-relative limb steps stay below 0.65m / 70 degrees per equivalent 60Hz frame. These loose limits detect broken poses or snaps, not animation quality or foot locking");
+        let walk_wraps = wraps
+            .iter()
+            .filter(|row| row["role"] == "Walking_A")
+            .count();
+        let run_wraps = wraps
+            .iter()
+            .filter(|row| row["role"] == "Running_A")
+            .count();
+        self.check(&format!("{prefix}-real-gait-cycle-boundaries-observed"),walk_wraps>0 && run_wraps>0,
+            json!({"walk_wraps":walk_wraps,"run_wraps":run_wraps,"boundaries":wraps}),
+            "both dominant evaluated gait actions cross real clip loop boundaries; joint-pose discontinuity checks include those frames instead of validating only an interior pose");
+        self.check(&format!("{prefix}-interrupted-blends-retain-unit-contribution"),
+            contribution_failures.is_empty() && !interrupted_reversals.is_empty(),
+            json!({"observed_frames":states.len(),"invalid_contribution_frames":contribution_failures.len(),
+                "failure_samples":contribution_failures.iter().take(8).collect::<Vec<_>>(),
+                "minimum_sum_of_actual_enabled_action_weights":minimum_contribution,
+                "maximum_sum_of_actual_enabled_action_weights":maximum_contribution,
+                "maximum_unit_sum_error":maximum_contribution_error,
+                "reversals_before_previous_blend_finished":interrupted_reversals,
+                "rapid_phase_actual_actions":rapid_contributions}),
+            "two Shift on/off rounds reverse after 50ms nominal segments (rounded up at 30Hz); at least one reversal occurs while actual walk and run actions still both contribute, and every actual mixer weight remains finite/nonnegative with enabled contributions summing to one within 0.0001. Evaluated joint checks also cover all reversal frames");
+        if grounding_contract.is_some() {
+            self.check(&format!("{prefix}-evaluated-sole-contact-no-penetration"),
+                grounded_contact_frames>0 && contact_failures.is_empty(),
+                json!({"contract":grounding_contract_path,"ready_grounded_frames":grounded_contact_frames,
+                    "checked_pending_offset_holds":contact_pending_holds,
+                    "invalid_contact_frames":contact_failures.len(),
+                    "failure_samples":contact_failures.iter().take(8).collect::<Vec<_>>(),
+                    "maximum_required_world_y_lift_m":maximum_required_offset,
+                    "maximum_applied_world_y_lift_m":maximum_visual_offset,
+                    "maximum_world_y_lift_delta_per_equivalent_60hz_frame_m":maximum_visual_offset_delta_60hz,
+                    "minimum_evaluated_sample_plane_distance_m":minimum_contact_residual,
+                    "sample_audit_max_error_mm":grounding_contract.as_ref().map(|contract|&contract["max_support_error_mm"])}),
+                "the hash-bound sole contract is enabled/bound on every ready grounded frame; actual skinned samples stay at least -1mm above the physical support plane with clearance covering 1mm plus audited sampling error, no lift limiting and a finite 0..0.18m wrapper-Y lift. Pending freezes this offset exactly. This whole-model visual penetration correction is not per-foot IK, foot locking or a foot-sliding acceptance claim");
+        } else {
+            self.check(&format!("{prefix}-evaluated-sole-contact-no-penetration"),true,
+                json!({"status":"skipped","contract":grounding_contract_path,
+                    "reason":"This custom or legacy character has no audited, hash-bound foot-contact.json. Do not infer sole-contact support or absence of penetration from joint origins."}),
+                "sole-contact validation requires the exact model's audited skinned-sole sidecar; profiles without one are explicitly skipped");
+            self.checks.last_mut().unwrap()["skipped"] = json!(true);
+        }
+        self.scenarios.push(json!({"name":prefix,"display_hz":display_hz,"display_dt":dt,
+            "first_frame":first_frame,"last_frame":self.frames.len()-1,
+            "continuous_film": (display_hz == 60).then(|| json!({
+                "image_hz":30,"route_frames":states.len(),"expected_film_frames":states.len().div_ceil(2),
+                "selection":"all screenshots in this route at even (frame - first_frame); named event stills may replace the film filename at the same frame"})),
+            "initial":compact_state(&initial,true),"final":compact_state(end,true),
+            "input_stages_nominal_60hz_frames":phases.iter().map(|(stage,frames,_)|json!({"stage":stage,"frames":frames})).collect::<Vec<_>>(),
+            "pose_deltas":pose_samples,"foot_joint_tracks":foot_tracks,
+            "foot_track_scope":"Actual evaluated foot/toe joint origins, not sole contact points. No authored contact intervals or validated sole markers are assumed; heights and world trajectories are diagnostic evidence for visual review, not a foot-sliding or IK pass claim.",
+            "scope":"Exactly one reset before this sequence. No teleport, direct clip assignment or controller mutation during it. Held keys persist across adjacent phases; only the target key changes create edges. Frame deltas vary between runs, not within this run. GPU frame readbacks are scene-only and are not an FPS benchmark."}));
+        Ok(())
+    }
+
+    fn isolated_portraits(&mut self) -> myth::Result<()> {
+        self.engine.input.release_all_inputs();
+        let before = self.state();
+        let feet = vec3(&before, "feet")?;
+        let anchor = feet + Vec3::Y * 1.6;
+        let target = feet + Vec3::Y;
+        let physical_keys = [
+            "center",
+            "eye",
+            "feet",
+            "forward",
+            "velocity",
+            "mode",
+            "placement_feet",
+            "accepted_frames",
+            "pending_frames",
+            "jump_buffered",
+        ];
+        let physical_before = subset(&before, &physical_keys);
+        let mut views = Vec::new();
+        let mut physical_unchanged = true;
+        for (label, offset) in [
+            ("portrait-front-fullbody", Vec3::new(3., 1.4, 0.)),
+            ("portrait-front-three-quarter", Vec3::new(2.3, 1.4, 1.3)),
+        ] {
+            let desired = feet + offset;
+            let (_, coverage_frames) = self.camera_wait(label, anchor, desired, target, true)?;
+            physical_unchanged &= coverage_frames
+                .iter()
+                .all(|state| subset(state, &physical_keys) == physical_before);
+            // Isolate the portrait camera from normal Player::update, which
+            // would restore the follow view. Each camera_frame still advances
+            // Engine once, evaluates the idle skeleton and renders normally.
+            for _ in 0..30 {
+                let state = self.camera_frame(label, anchor, desired, target, false, None)?;
+                physical_unchanged &= subset(&state, &physical_keys) == physical_before;
+            }
+            let state = self.camera_frame(label, anchor, desired, target, false, Some(label))?;
+            physical_unchanged &= subset(&state, &physical_keys) == physical_before;
+            let endpoint = vec3(&state["follow_camera"], "position")?;
+            let endpoint_clear = self.demo.player.as_mut().unwrap().camera_endpoint_clear(
+                &self.engine,
+                endpoint,
+                0.2,
+            )?;
+            views.push(json!({"name":label,"anchor":anchor.to_array(),
+                "desired":desired.to_array(),"target":target.to_array(),
+                "actual_view":state["follow_camera"],"endpoint_sphere_radius_m":0.2,
+                "endpoint_sphere_clear":endpoint_clear,"coverage_frames":coverage_frames.len(),
+                "temporal_settle_frames":30,"player":compact_state(&state,true)}));
+        }
+        let clear = views.iter().all(|view| {
+            view["endpoint_sphere_clear"] == true
+                && view["actual_view"]["validated"] == true
+                && view["actual_view"]["pending"] == false
+                && view["actual_view"]["last_error"].is_null()
+        });
+        self.check("portraits-complete-clear-views-preserve-player",
+            physical_unchanged && clear,
+            json!({"strict_physical_state_unchanged":physical_unchanged,"physical_before":physical_before,
+                "both_actual_endpoint_spheres_clear":clear,"views":views}),
+            "two actual scene portraits validate complete camera coverage and clear 0.20m endpoint spheres, settle 30 temporal frames and preserve the final controller/placement state exactly; only the camera and ordinary idle pose advance");
+        self.scenarios.push(json!({"name":"isolated-character-portraits","views":views,
+            "scope":"After all continuous input routes and key release. Two isolated front/three-quarter camera probes at the existing final bridge position, under the same scene lighting and graphics settings. No reset, movement input, teleport or Player::update occurs here. Each frame owns exactly one Engine::update and normal scene rendering. These are model/boots/material visual review images, not evidence of an input sequence or a new gameplay camera mode."}));
+        Ok(())
+    }
+
+    /// Continuous footage for human motion review. This deliberately exercises
+    /// only the native ground clips, so a three-clip source cannot appear to
+    /// have passed an airborne-animation acceptance check.
+    fn gait_review(&mut self) -> myth::Result<()> {
+        let initial = self.reset(
+            "gait-review-spawn",
+            Vec3::new(258., 18., 216.),
+            Vec3::new(278., 18., 216.),
+        )?;
+        self.check_character_ready(&initial)?;
+        let first_frame = self.frames.len();
+        let mut held: Vec<Key> = Vec::new();
+        let mut sample = 0_usize;
+        let mut changed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut unsafe_frames = Vec::new();
+        let mut final_state = initial.clone();
+        for (stage, count, keys) in [
+            ("idle", 60, &[][..]),
+            ("walk", 240, &[Key::W][..]),
+            ("run", 180, &[Key::W, Key::ShiftLeft][..]),
+            ("walk-again", 120, &[Key::W][..]),
+            ("stop", 90, &[][..]),
+        ] {
+            for &key in &held {
+                if !keys.contains(&key) {
+                    self.engine.input.inject_key(key, ButtonState::Released);
+                }
+            }
+            for &key in keys {
+                if !held.contains(&key) {
+                    self.engine.input.inject_key(key, ButtonState::Pressed);
+                }
+            }
+            held = keys.to_vec();
+            for _ in 0..count {
+                let label = format!("gait-review-{sample:05}");
+                let image = sample.is_multiple_of(2).then_some(label.as_str());
+                let state = self.step(&format!("gait-review-{stage}"), image)?;
+                if state["last_error"].is_string() || state["mode"] == "Stuck" {
+                    unsafe_frames.push(sample);
+                }
+                if let (Some(role), Some(hash)) = (
+                    state["animation"].as_str(),
+                    state["bone_pose_hash"].as_str(),
+                ) {
+                    changed
+                        .entry(role.to_owned())
+                        .or_default()
+                        .insert(hash.to_owned());
+                }
+                final_state = state;
+                sample += 1;
+            }
+        }
+        self.engine.input.release_all_inputs();
+        let start = vector(&initial, "feet")?;
+        let end = vector(&final_state, "feet")?;
+        let velocity = vector(&final_state, "velocity")?;
+        self.check("gait-review-continuous-movement-and-stop",
+            unsafe_frames.is_empty() && end[0] > start[0] + 7.
+                && (end[2]-start[2]).abs()<0.1 && mode(&final_state)=="Grounded"
+                && velocity[0].hypot(velocity[2])<0.08,
+            json!({"start_feet":start,"end_feet":end,"unsafe_frames":unsafe_frames,
+                "final_velocity":velocity,"frames":sample}),
+            "one uninterrupted input route moves along the bridge and stops without Stuck or collision errors; motion naturalness requires review of the continuous footage");
+        self.check("gait-review-evaluates-native-ground-clips",
+            ["Idle", "Walking_A", "Running_A"].iter().all(|role| changed.get(*role).is_some_and(|hashes| hashes.len()>1)),
+            json!({"distinct_evaluated_joint_hashes":changed.iter().map(|(name,hashes)|(name,hashes.len())).collect::<BTreeMap<_,_>>()}),
+            "idle, walk and run each change actual imported joint poses; this is not a source-pose fidelity or visual-quality assertion");
+        self.scenarios.push(json!({"name":"continuous-native-gait-review",
+            "first_frame":first_frame,"last_frame":self.frames.len()-1,
+            "display_hz":60,"image_hz":30,"duration_seconds":sample as f64/60.,
+            "initial":compact_state(&initial,true),"final":compact_state(&final_state,true),
+            "scope":"Native ground-animation review only. Exactly one initial reset, continuous held input through idle/walk/run/walk/stop, and one normal Engine update per display frame. Every second frame is read back for a 30fps film. No jump, falling or landing animation is exercised or accepted. Review the film and independent source/export pose audit; these checks cannot establish naturalness."}));
+        Ok(())
+    }
+
     fn validate(&mut self) -> myth::Result<()> {
+        if std::env::args().any(|arg| arg == "--gait-review-capture") {
+            self.gait_review()?;
+            return self.wait_gpu();
+        }
+        if std::env::args().any(|arg| arg == "--locomotion-capture") {
+            for hz in [60, 30, 120] {
+                self.continuous_locomotion(hz)?;
+            }
+            self.engine.input.release_all_inputs();
+            self.isolated_portraits()?;
+            return self.wait_gpu();
+        }
         if std::env::args().any(|arg| arg == "--experience-capture") {
             self.bridge_seams()?;
             self.bridge_seams_variable_dt()?;
             let state = self.state();
             self.check_character_ready(&state)?;
             self.jump()?;
+            self.landing_preview_turn()?;
             self.high_drop("high-drop-30m", 30., false)?;
             self.high_drop("terminal-drop-70m", 70., true)?;
             self.camera_obstruction()?;
@@ -1922,13 +3170,23 @@ impl Harness {
 
 /// Run the current player/controller/collision providers with real engine input.
 /// The caller retains the same entered Tokio runtime as the normal showcase.
+pub fn run_locomotion() -> myth::Result<()> {
+    run()
+}
+
 pub fn run() -> myth::Result<()> {
     let options = super::options();
     if options.map.is_none() || !options.play {
         return Err(error("--play-capture requires a native --map"));
     }
     let mut engine = Engine::default();
-    pollster::block_on(engine.init_headless(1600, 900, None))?;
+    let gait_review = std::env::args().any(|arg| arg == "--gait-review-capture");
+    let (width, height) = if gait_review {
+        (1280, 720)
+    } else {
+        (1600, 900)
+    };
+    pollster::block_on(engine.init_headless(width, height, None))?;
     let mut demo = Showcase::create(&mut engine);
     demo.options.capture = false;
     demo.options.headless = true;
@@ -1982,17 +3240,28 @@ pub fn run() -> myth::Result<()> {
     let passed = failure.is_none()
         && !harness.checks.is_empty()
         && harness.checks.iter().all(|check| check["passed"] == true);
-    let output = harness.demo.options.output.join("play-validation.json");
+    let locomotion = std::env::args().any(|arg| arg == "--locomotion-capture");
+    let output = harness.demo.options.output.join(if gait_review {
+        "gait-review.json"
+    } else if locomotion {
+        "locomotion-validation.json"
+    } else {
+        "play-validation.json"
+    });
     let experience = std::env::args().any(|arg| arg == "--experience-capture");
     let map_migration = harness.demo.map_migration.clone();
     let graphics = harness.demo.graphics.snapshot(&harness.engine);
-    let scope = if experience {
+    let scope = if gait_review {
+        "Continuous native idle/walk/run/walk/stop footage at 60Hz simulation with 30fps engine readbacks. No jump or landing animation acceptance. Human visual review and an independent source/export pose audit are required; collision and pose-change checks cannot establish naturalness. Not OS input or an FPS benchmark."
+    } else if locomotion {
+        "Three uninterrupted walk/run/walk/stop/rapid-Shift-reversals/moving-jump/landing-resume/stop routes at 60, 30 and 120 Hz. Each route resets only before its initial settle and preserves held key states throughout adjacent phases. Two rapid Shift on/off rounds interrupt unfinished blends; actual enabled mixer action contributions are summed independently of the presentation's mirror weights. Physical travel, jump/contact and continued movement are checked independently of requested clip names. Actual evaluated named joint world positions and local quaternions are sampled after rendering; loose delta limits detect broken poses, not naturalness. Real dominant gait loop boundaries and foot/toe joint trajectories are recorded. Foot joint origins are not verified sole contact markers, so this report makes no foot locking or foot-slide threshold claim. Selected raw GPU screenshots require visual review. This is not an FPS benchmark, OS/manual input playtest, complete gameplay acceptance or an independent validation of the collision algorithm. The original map remains unchanged; any known Cedar bridge-clearance derivation is recorded separately."
+    } else if experience {
         "Six fixed-step bridge-entrance idle positions; two alternating 100ms/120Hz idle sequences with actual HF loads/cancellations; profile-driven imported rig counts; jump timing and animated takeoff/airborne/landing phases; real 30m drop and 70m terminal-speed drop; current-source sphere-boom arch obstruction, immediate contraction, damped release and strict independent camera-page hold/recovery. Camera probes isolate view updates and do not advance player motion. Actual raw GPU screenshots. Original map remains unchanged; recognized original Cedar terrain may be replaced only in memory by the recorded derived bridge-clearance cache. This is not an FPS benchmark, swimming, complete gameplay acceptance or OS/manual input playtest."
     } else {
         "Bridge traversal, masonry parapet blocking, jumping, real missing-page transaction recovery, selected source-triangle rock contact/slide resolution, explicit trunk-box clearance, a legal 100 ms sprint display frame and 120 Hz ordinary walking across zero-substep display updates. Rock checks replay recorded capsule poses with the canonical collision query to validate adapter registration/placement, not the underlying algorithm independently. Original map unchanged; any known Cedar bridge-clearance derivation is recorded separately. Selected raw GPU screenshots; all simulation steps and display deltas recorded. This is not a performance baseline, complete gameplay acceptance or an OS/manual playtest."
     };
     std::fs::write(&output, serde_json::to_vec_pretty(&json!({
-        "name": if experience { "Cedar Crossing character experience validation" } else { "Cedar Crossing grounded character validation" },
+        "name": if gait_review { "Cedar Crossing native gait visual review" } else if locomotion { "Cedar Crossing continuous character locomotion validation" } else if experience { "Cedar Crossing character experience validation" } else { "Cedar Crossing grounded character validation" },
         "map": harness.demo.options.map,
         "map_migration": map_migration,
         "graphics": graphics,
@@ -2000,8 +3269,11 @@ pub fn run() -> myth::Result<()> {
         "headless": true,
         "input_source": "Myth Input::inject_key -> Showcase::update -> Player -> shared WalkControls and current collision providers; no OS input automation",
         "scope": scope,
-        "fixed_dt": DT,
+        "fixed_dt": (!locomotion).then_some(DT),
+        "display_rates_hz": locomotion.then_some([60, 30, 120]),
+        "physics_fixed_dt": DT,
         "passed": passed,
+        "visual_quality_accepted": false,
         "failure": failure,
         "checks": harness.checks,
         "scenarios": harness.scenarios,
@@ -2010,9 +3282,10 @@ pub fn run() -> myth::Result<()> {
     })).map_err(error)?).map_err(error)?;
     println!("Character validation: {}", output.display());
     if !passed {
-        return Err(error(
-            "one or more player checks failed; see play-validation.json",
-        ));
+        return Err(error(format!(
+            "one or more player checks failed; see {}",
+            output.display()
+        )));
     }
     Ok(())
 }

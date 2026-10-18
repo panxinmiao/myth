@@ -58,6 +58,7 @@ struct Options {
     export_map: Option<PathBuf>,
     play: bool,
     character: PathBuf,
+    record_controls: bool,
 }
 fn options() -> Options {
     let args: Vec<_> = std::env::args().collect();
@@ -73,6 +74,8 @@ fn options() -> Options {
         "--play-capture",
         "--play-native-capture",
         "--experience-capture",
+        "--locomotion-capture",
+        "--gait-review-capture",
         "--experience-native-capture",
     ];
     assert!(
@@ -91,6 +94,8 @@ fn options() -> Options {
             "--play-capture"
                 | "--play-native-capture"
                 | "--experience-capture"
+                | "--locomotion-capture"
+                | "--gait-review-capture"
                 | "--experience-native-capture"
         )
     });
@@ -146,9 +151,15 @@ fn options() -> Options {
         map,
         export_map,
         play,
+        record_controls: args.iter().any(|arg| arg == "--record-controls"),
         character: value("--character").map(PathBuf::from).unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("examples/assets/characters/mudeater-traveler/Traveler-locomotion.glb")
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let local = root.join(".local-showcase/characters/erika-archer/Mixamo-locomotion.glb");
+            if local.is_file() {
+                local
+            } else {
+                root.join("examples/assets/characters/mudeater-traveler/Traveler-locomotion.glb")
+            }
         }),
     }
 }
@@ -324,8 +335,63 @@ struct Showcase {
     graphics: graphics::Graphics,
     last_window_title: String,
     map_migration: Option<Value>,
+    recorded_controls: Vec<Value>,
+    last_update_dt: f32,
 }
 impl Showcase {
+    /// Optional native-operation evidence. Snapshot only input edges and real
+    /// takeoff/contact events; normal play never builds the large player JSON.
+    fn record_native_controls(&mut self, engine: &Engine, frame: &FrameState) {
+        if !self.options.record_controls {
+            return;
+        }
+        let keys: Vec<_> = [
+            Key::W,
+            Key::A,
+            Key::S,
+            Key::D,
+            Key::ShiftLeft,
+            Key::Space,
+            Key::R,
+            Key::Tab,
+        ]
+        .into_iter()
+        .filter(|&key| engine.input.get_key_down(key) || engine.input.get_key_up(key))
+        .map(|key| {
+            json!({"key":format!("{key:?}"),"pressed":engine.input.get_key_down(key),
+                "released":engine.input.get_key_up(key),"held":engine.input.get_key(key)})
+        })
+        .collect();
+        let motion = self.player.as_ref().is_some_and(|player| {
+            player
+                .motion_events()
+                .intersects(myth::app::WalkEvents::JUMPED | myth::app::WalkEvents::LANDED)
+        });
+        if keys.is_empty() && !motion {
+            return;
+        }
+        if self.recorded_controls.len() == 256 {
+            self.recorded_controls.remove(0);
+        }
+        self.recorded_controls
+            .push(json!({"frame":frame.frame_count,
+            "wall_seconds":self.started.elapsed().as_secs_f64(),"keys":keys,
+            "player_active":self.player_active,
+            "player":self.player.as_ref().map(|player|player.state(engine))}));
+        self.graphics.exclude_next_interval();
+        let output = self.options.output.join("controls-native.json");
+        let result = serde_json::to_vec_pretty(&json!({
+            "source":"Ordinary native AppHandler input; this recorder injects no keys and changes no controller or animation state.",
+            "scope":"Input edges and accepted takeoff/landing events after Player update, before this frame's normal Engine animation update. Bone poses can belong to the preceding frame. Last 256 events; diagnostic IO is excluded from FPS sampling.",
+            "character":self.options.character,"events":self.recorded_controls,
+        })).map_err(|error| error.to_string()).and_then(|bytes| {
+            std::fs::write(output,bytes).map_err(|error|error.to_string())
+        });
+        if let Err(error) = result {
+            log::error!("Native control recording: {error}");
+        }
+    }
+
     fn create(engine: &mut Engine) -> Self {
         let options = options();
         #[cfg(feature = "scene-io")]
@@ -570,6 +636,8 @@ impl Showcase {
             player_active: false,
             graphics,
             last_window_title: String::new(),
+            recorded_controls: Vec::new(),
+            last_update_dt: 1. / 60.,
             map_migration: None,
         };
         demo.view(engine, demo.phase);
@@ -650,6 +718,7 @@ impl Showcase {
         )
     }
     fn update(&mut self, engine: &mut Engine, dt: f32) {
+        self.last_update_dt = dt;
         if self.done {
             return;
         }
@@ -808,6 +877,13 @@ impl Showcase {
         if self.done {
             return;
         }
+        if self.player_active
+            && let Some(player) = &mut self.player
+        {
+            player
+                .finish_presentation(engine, self.last_update_dt)
+                .expect("Character visual contact failed");
+        }
         #[cfg(feature = "scene-io")]
         if let Some(destination) = &self.options.export_map
             && self.settled > 120
@@ -938,6 +1014,7 @@ impl AppHandler for Showcase {
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         self.graphics.update_ui(window);
         self.update(engine, frame.dt);
+        self.record_native_controls(engine, frame);
         let eligible = !self.options.capture
             && self.capture.is_none()
             && self.settled > 120
@@ -977,7 +1054,11 @@ fn main() -> myth::Result<()> {
         .enable_all()
         .build()?;
     let _runtime_guard = runtime.enter();
-    if std::env::args().any(|arg| arg == "--experience-native-capture") {
+    if std::env::args().any(|arg| arg == "--gait-review-capture") {
+        playtest::run()
+    } else if std::env::args().any(|arg| arg == "--locomotion-capture") {
+        playtest::run_locomotion()
+    } else if std::env::args().any(|arg| arg == "--experience-native-capture") {
         experience_native::run()
     } else if std::env::args().any(|arg| arg == "--play-native-capture") {
         native_play::run()

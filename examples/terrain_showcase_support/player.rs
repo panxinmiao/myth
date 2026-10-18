@@ -1,4 +1,4 @@
-//! Example-owned, collision-constrained knight and a following camera.
+//! Example-owned, collision-constrained adventurer and a following camera.
 //!
 //! Locomotion owns only the outer placement node. Imported animation stays
 //! below it, so clip playback cannot become a second movement authority.
@@ -14,15 +14,19 @@ use serde_json::{Value, json};
 use crate::player_camera::FollowCamera;
 use crate::player_collision::CollisionWorld;
 
+#[path = "player_locomotion.rs"]
+mod locomotion;
+use locomotion::Locomotion;
+#[path = "player_grounding.rs"]
+mod grounding;
+use grounding::Grounding;
+#[path = "player_landing.rs"]
+mod landing;
+use landing::LandingPrediction;
+
 const SPAWN_EYE: Vec3 = Vec3::new(240., 22., 216.);
 const SPAWN_TARGET: Vec3 = Vec3::new(272.359, 22., 216.);
 const MODEL_SCALE: f32 = 0.729_756;
-const IDLE: &str = "Idle";
-const WALK: &str = "Walking_A";
-const RUN: &str = "Running_A";
-const JUMP_START: &str = "Jump_Start";
-const JUMP_IDLE: &str = "Jump_Idle";
-const JUMP_LAND: &str = "Jump_Land";
 
 fn error(message: impl std::fmt::Display) -> myth::Error {
     myth::Error::General(format!("showcase player: {message}"))
@@ -71,7 +75,9 @@ pub struct Player {
     pending: bool,
     last_error: Option<String>,
     jump_buffered: bool,
-    animation: &'static str,
+    locomotion: Locomotion,
+    landing_prediction: Option<LandingPrediction>,
+    grounding: Option<Grounding>,
     facing_yaw: f32,
     displacement: Vec3,
     events: WalkEvents,
@@ -79,11 +85,6 @@ pub struct Player {
     total_contacts: u64,
     accepted_frames: u64,
     pending_frames: u64,
-    animation_previous: Option<&'static str>,
-    animation_reset: bool,
-    blend_elapsed: f32,
-    takeoff_time: f32,
-    landing_time: f32,
     fall_velocity: f32,
     last_impact_speed: f32,
     camera_height: Option<f32>,
@@ -98,8 +99,6 @@ impl Player {
         if !model.is_file() {
             return Err(error(format!("model does not exist: {}", model.display())));
         }
-        let controls =
-            WalkControls::try_with_config(SPAWN_EYE, SPAWN_TARGET, config()).map_err(error)?;
         let prefab = engine.assets.load_gltf(model.to_string_lossy().as_ref());
         let profile_path = model
             .parent()
@@ -110,6 +109,26 @@ impl Player {
         } else {
             Value::Null
         };
+        let mut movement = config();
+        let default_run_speed = movement.walk_speed * movement.sprint_multiplier;
+        let speed = |key: &str, fallback: f32| -> myth::Result<f32> {
+            let Some(value) = profile["movement"].get(key) else {
+                return Ok(fallback);
+            };
+            value
+                .as_f64()
+                .map(|number| number as f32)
+                .filter(|number| number.is_finite() && (0.1..=12.).contains(number))
+                .ok_or_else(|| error(format!("invalid character movement.{key}")))
+        };
+        movement.walk_speed = speed("walk_speed_mps", movement.walk_speed)?;
+        let run_speed = speed("run_speed_mps", default_run_speed)?;
+        if run_speed <= movement.walk_speed {
+            return Err(error("character run speed must exceed walk speed"));
+        }
+        movement.sprint_multiplier = run_speed / movement.walk_speed;
+        let controls =
+            WalkControls::try_with_config(SPAWN_EYE, SPAWN_TARGET, movement).map_err(error)?;
         let model_scale = profile["scale"]
             .as_f64()
             .map(|value| value as f32)
@@ -130,6 +149,12 @@ impl Player {
             .as_str()
             .unwrap_or("Showcase character")
             .to_owned();
+        let locomotion = Locomotion::new(&profile).map_err(error)?;
+        let landing_prediction = locomotion
+            .uses_native_timing()
+            .then(|| LandingPrediction::new(engine))
+            .transpose()?;
+        let grounding = Grounding::load(model)?;
         let scene = engine
             .scene_manager
             .active_scene_mut()
@@ -170,7 +195,9 @@ impl Player {
             pending: true,
             last_error: None,
             jump_buffered: false,
-            animation: IDLE,
+            locomotion,
+            landing_prediction,
+            grounding,
             facing_yaw: std::f32::consts::FRAC_PI_2,
             displacement: Vec3::ZERO,
             events: WalkEvents::empty(),
@@ -178,11 +205,6 @@ impl Player {
             total_contacts: 0,
             accepted_frames: 0,
             pending_frames: 0,
-            animation_previous: None,
-            animation_reset: false,
-            blend_elapsed: 0.,
-            takeoff_time: 0.,
-            landing_time: 0.,
             fall_velocity: 0.,
             last_impact_speed: 0.,
             camera_height: None,
@@ -198,6 +220,10 @@ impl Player {
     }
     pub fn movement_ready(&self) -> bool {
         self.ready() && !self.pending
+    }
+
+    pub fn motion_events(&self) -> WalkEvents {
+        self.events
     }
 
     pub fn status(&self) -> &'static str {
@@ -265,7 +291,8 @@ impl Player {
     }
 
     pub fn reset(&mut self, _engine: &Engine, eye: Vec3, target: Vec3) -> myth::Result<()> {
-        self.controls = WalkControls::try_with_config(eye, target, config()).map_err(error)?;
+        self.controls =
+            WalkControls::try_with_config(eye, target, *self.controls.config()).map_err(error)?;
         self.spawn_eye = eye;
         self.spawn_target = target;
         self.spawned = false;
@@ -275,10 +302,10 @@ impl Player {
         self.camera_initialized = false;
         self.follow_camera.reset();
         self.camera_height = None;
-        self.animation_previous = None;
-        self.animation_reset = true;
-        self.takeoff_time = 0.;
-        self.landing_time = 0.;
+        self.locomotion.reset();
+        if let Some(prediction) = &mut self.landing_prediction {
+            prediction.reset();
+        }
         self.fall_velocity = 0.;
         self.last_impact_speed = 0.;
         self.displacement = Vec3::ZERO;
@@ -295,6 +322,9 @@ impl Player {
     pub fn clear_collision(&mut self) {
         self.collision.clear_terrain();
         self.pending = true;
+        if let Some(prediction) = &mut self.landing_prediction {
+            prediction.hold();
+        }
     }
 
     /// Diagnostic/authoring spawn in empty air, using the same subsequent
@@ -356,6 +386,7 @@ impl Player {
                 }
                 Err(failure) => {
                     self.hold_collision_error(failure);
+                    self.hold_animation(engine, true);
                     return Ok(());
                 }
             }
@@ -373,14 +404,8 @@ impl Player {
                     self.contacts = update.contacts;
                     self.total_contacts += u64::from(update.contacts);
                     self.accepted_frames += 1;
-                    if update.events.contains(WalkEvents::JUMPED) {
-                        self.takeoff_time = 0.16;
-                        self.landing_time = 0.;
-                    }
                     if update.events.contains(WalkEvents::LANDED) {
                         self.last_impact_speed = self.fall_velocity.abs();
-                        self.landing_time =
-                            (0.12 + self.last_impact_speed * 0.012).clamp(0.16, 0.32);
                     }
                     self.fall_velocity = self.controls.velocity().y;
                     if command.jump_requested {
@@ -391,16 +416,28 @@ impl Player {
                 }
                 Err(failure) => {
                     self.hold_collision_error(failure);
+                    self.hold_animation(engine, true);
                     return Ok(());
                 }
             }
         }
         if self.pending {
             self.pending_frames += 1;
+            if let Some(prediction) = &mut self.landing_prediction {
+                prediction.hold();
+            }
         }
         self.instantiate_ready_model(engine)?;
+        self.hold_animation(engine, self.pending || !self.spawned);
         if self.spawned && !self.pending {
-            self.update_placement(engine, dt)?;
+            let preview = if self.air_animations {
+                self.landing_prediction.as_mut().and_then(|prediction| {
+                    prediction.update(engine, &self.controls, command, self.events, dt)
+                })
+            } else {
+                None
+            };
+            self.update_placement(engine, dt, preview)?;
             if active {
                 self.update_camera(engine, dt)?;
             }
@@ -415,6 +452,19 @@ impl Player {
         self.pending = true;
         self.pending_frames += 1;
         self.last_error = Some(failure.to_string());
+        if let Some(prediction) = &mut self.landing_prediction {
+            prediction.hold();
+        }
+    }
+
+    fn hold_animation(&mut self, engine: &mut Engine, held: bool) {
+        if let Some(scene) = engine.scene_manager.active_scene_mut()
+            && let Some(mixer) = self
+                .model_root
+                .and_then(|root| scene.animation_mixers.get_mut(root))
+        {
+            self.locomotion.hold(mixer, held);
+        }
     }
 
     fn feet(&self) -> Vec3 {
@@ -430,14 +480,6 @@ impl Player {
         let Some(prefab) = assets.prefabs.get(self.prefab) else {
             return Ok(());
         };
-        for name in [IDLE, WALK, RUN] {
-            if !prefab.animations.iter().any(|clip| clip.name == name) {
-                return Err(error(format!("character has no {name} animation")));
-            }
-        }
-        self.air_animations = [JUMP_START, JUMP_IDLE, JUMP_LAND]
-            .iter()
-            .all(|name| prefab.animations.iter().any(|clip| clip.name == *name));
         let scene = engine
             .scene_manager
             .active_scene_mut()
@@ -468,15 +510,54 @@ impl Player {
             .animation_mixers
             .get_mut(model_root)
             .ok_or_else(|| error("character animation mixer missing"))?;
-        mixer.stop_all();
-        mixer.play(IDLE);
-        self.animation = IDLE;
+        self.air_animations = self.locomotion.bind(mixer).map_err(error)?;
+        if let Some(grounding) = self.grounding.as_mut() {
+            grounding.bind(scene, model_root, &self.mesh_nodes)?;
+        }
         self.placement = Some(placement);
         self.model_root = Some(model_root);
         Ok(())
     }
 
-    fn update_placement(&mut self, engine: &mut Engine, dt: f32) -> myth::Result<()> {
+    /// Complete visual contact after the host's one ordinary animation update.
+    /// This only adjusts the imported model wrapper and refreshes derived skin
+    /// transforms; it never advances simulation or changes capsule placement.
+    pub fn finish_presentation(&mut self, engine: &mut Engine, dt: f32) -> myth::Result<()> {
+        let physical_feet = self.feet();
+        let (Some(root), Some(placement), Some(grounding)) =
+            (self.model_root, self.placement, self.grounding.as_mut())
+        else {
+            return Ok(());
+        };
+        let scene = engine
+            .scene_manager
+            .active_scene_mut()
+            .ok_or_else(|| error("active map disappeared during contact presentation"))?;
+        grounding.finish(
+            scene,
+            root,
+            placement,
+            self.controls.mode(),
+            self.controls.ground_normal(),
+            self.pending || !self.spawned,
+            dt,
+        )?;
+        if let Some(prediction) = &mut self.landing_prediction {
+            prediction.observe_contact_visual(
+                self.events.contains(WalkEvents::LANDED),
+                &grounding.state(),
+                physical_feet,
+            );
+        }
+        Ok(())
+    }
+
+    fn update_placement(
+        &mut self,
+        engine: &mut Engine,
+        dt: f32,
+        landing_preview_ttc: Option<f32>,
+    ) -> myth::Result<()> {
         let horizontal = Vec3::new(self.displacement.x, 0., self.displacement.z);
         // Display updates can run faster than the fixed physics loop. A frame
         // with no completed substep has zero displacement, not zero speed.
@@ -487,24 +568,6 @@ impl Player {
             // determines heading and prevents running in place into a wall.
             self.facing_yaw = horizontal.x.atan2(horizontal.z);
         }
-        let desired_animation = if self.air_animations && self.controls.mode() == WalkMode::Airborne
-        {
-            if self.takeoff_time > 0. && velocity.y > 0. {
-                JUMP_START
-            } else {
-                JUMP_IDLE
-            }
-        } else if self.air_animations && self.landing_time > 0. {
-            JUMP_LAND
-        } else if speed < 0.08 {
-            IDLE
-        } else if speed > self.controls.config().walk_speed * 1.1 {
-            RUN
-        } else {
-            WALK
-        };
-        self.takeoff_time = (self.takeoff_time - dt).max(0.);
-        self.landing_time = (self.landing_time - dt).max(0.);
         let mut presentation = Transform::default();
         self.controls.apply_camera(&mut presentation);
         let rendered_feet = presentation.position - Vec3::Y * self.controls.config().eye_height;
@@ -523,67 +586,23 @@ impl Player {
                 })
                 .ok_or_else(|| error("character placement disappeared"))?;
         }
-        if desired_animation != self.animation
-            && let Some(root) = self.model_root
-        {
-            let mixer = scene
-                .animation_mixers
-                .get_mut(root)
-                .ok_or_else(|| error("character animation mixer disappeared"))?;
-            if let Some(previous) = self.animation_previous.take() {
-                mixer.stop(previous);
-            }
-            self.animation_previous = Some(self.animation);
-            self.blend_elapsed = 0.;
-            if let Some(control) = mixer.get_control_by_name(desired_animation) {
-                control.play().set_weight(0.).set_loop_mode(
-                    if matches!(desired_animation, JUMP_START | JUMP_LAND) {
-                        myth::animation::LoopMode::Once
-                    } else {
-                        myth::animation::LoopMode::Loop
-                    },
-                );
-            }
-            self.animation = desired_animation;
-        }
         if let Some(root) = self.model_root {
             let mixer = scene
                 .animation_mixers
                 .get_mut(root)
                 .ok_or_else(|| error("character animation mixer disappeared"))?;
-            if self.animation_reset {
-                mixer.stop_all();
-                if let Some(control) = mixer.get_control_by_name(self.animation) {
-                    control.play();
-                }
-                self.animation_previous = None;
-                self.animation_reset = false;
-                self.blend_elapsed = 0.12;
-            }
-            self.blend_elapsed = (self.blend_elapsed + dt).min(0.12);
-            let blend = if self.animation_previous.is_some() {
-                self.blend_elapsed / 0.12
-            } else {
-                1.
-            };
-            if let Some(control) = mixer.get_control_by_name(self.animation) {
-                let rate = match self.animation {
-                    WALK => (speed / 0.62).clamp(0.6, 3.5),
-                    RUN => (speed / 2.76).clamp(0.7, 2.),
-                    JUMP_START => 0.3 / 0.16,
-                    JUMP_LAND => 1.5,
-                    _ => 1.,
-                };
-                control.set_weight(blend).set_time_scale(rate);
-            }
-            if let Some(previous) = self.animation_previous {
-                if blend >= 1. {
-                    mixer.stop(previous);
-                    self.animation_previous = None;
-                } else if let Some(control) = mixer.get_control_by_name(previous) {
-                    control.set_weight(1. - blend);
-                }
-            }
+            self.locomotion.update(
+                mixer,
+                dt,
+                speed,
+                velocity.y,
+                self.controls.mode(),
+                self.events,
+                self.last_impact_speed,
+                self.controls.config().walk_speed,
+                self.controls.config().walk_speed * self.controls.config().sprint_multiplier,
+                landing_preview_ttc,
+            );
         }
         Ok(())
     }
@@ -646,12 +665,11 @@ impl Player {
                 })
             })
             .collect();
-        let action = scene
-            .and_then(|scene| {
-                self.model_root
-                    .and_then(|root| scene.animation_mixers.get(root))
-            })
-            .and_then(|mixer| mixer.get_action(self.animation));
+        let mixer = scene.and_then(|scene| {
+            self.model_root
+                .and_then(|root| scene.animation_mixers.get(root))
+        });
+        let action = mixer.and_then(|mixer| mixer.get_action(self.locomotion.clip_for_label()));
         let placement = scene.and_then(|scene| {
             self.placement
                 .and_then(|root| scene.node(root))
@@ -666,6 +684,7 @@ impl Player {
         let mut bone_hash = 0xcbf2_9ce4_8422_2325_u64;
         let mut bone_count = 0;
         let mut bone_samples = Vec::new();
+        let mut pose_joints = Vec::new();
         if let Some(scene) = scene
             && let Some(skeleton) = self.mesh_nodes.iter().find_map(|&node| {
                 scene
@@ -697,6 +716,28 @@ impl Player {
                             "rotation": pose.rotation.to_array(),
                         }));
                     }
+                    let name = scene.name(bone).unwrap_or("");
+                    let lower = name.to_ascii_lowercase();
+                    let major_joint = [
+                        "hips", "pelvis", "spine", "chest", "neck", "head", "thigh", "upperleg",
+                        "upleg", "lowerleg", "leg", "shin", "calf", "foot", "toe", "arm", "hand",
+                    ]
+                    .iter()
+                    .any(|part| lower.contains(part));
+                    let detail_joint = [
+                        "finger", "thumb", "index", "middle", "ring", "pinky", "eye", "jaw",
+                        "hair", "ik", "twist", "helper",
+                    ]
+                    .iter()
+                    .any(|part| lower.contains(part));
+                    if major_joint && !detail_joint {
+                        pose_joints.push(json!({
+                            "name": name,
+                            "local_rotation": pose.rotation.to_array(),
+                            "world_position": scene.world_transform(bone).map(|world| Mat4::from(world).transform_point3(Vec3::ZERO).to_array()),
+                            "role": if lower.contains("foot") { "foot" } else if lower.contains("toe") { "toe" } else if lower.contains("hips") || lower.contains("pelvis") { "hips" } else { "joint" },
+                        }));
+                    }
                 }
             }
         }
@@ -724,7 +765,7 @@ impl Player {
             "jump_buffered": self.jump_buffered,
             "placement_feet": placement,
             "camera_world": camera_world,
-            "animation": self.animation,
+            "animation": self.locomotion.label(),
             "animation_time": action.map(|action| action.time),
             "animation_active": action.is_some_and(|action| action.is_active()),
             "model": self.model_path,
@@ -740,10 +781,21 @@ impl Player {
             "collision": self.collision.stats(),
         });
         state["model_name"] = json!(self.model_name);
+        state["animation_clip"] = json!(self.locomotion.clip_for_label());
+        state["animation_pose_joints"] = json!(pose_joints);
+        state["animation_blend"] = self.locomotion.state(mixer);
+        state["grounding"] = self
+            .grounding
+            .as_ref()
+            .map_or_else(|| json!({"enabled": false}), Grounding::state);
         state["air_animations"] = json!(self.air_animations);
         state["last_impact_speed"] = json!(self.last_impact_speed);
         state["locomotion"] = json!({"walk_speed":self.controls.config().walk_speed,"run_speed":self.controls.config().walk_speed*self.controls.config().sprint_multiplier,"gravity":self.controls.config().gravity,"jump_speed":self.controls.config().jump_speed});
         state["follow_camera"] = self.follow_camera.state();
+        state["landing_prediction"] = self
+            .landing_prediction
+            .as_ref()
+            .map_or_else(|| json!({"enabled":false}), LandingPrediction::state);
         state
     }
 }

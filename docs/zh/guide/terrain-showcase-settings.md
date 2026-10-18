@@ -100,6 +100,8 @@ GPU 毫秒来自异步时间戳，覆盖统一命令编码器中的上传前缀�
 
 ## 本机原生窗口记录（2026-10-18）
 
+本节为 `be47135a` 阶段、Mudeater Traveler 角色的配置测量。当前示例在发现本地准备的 Erika 时会优先使用她，否则仍回退到公开随附的 Traveler；后续动作实现与素材准备流程均已变化，旧 Soldier 候选也未通过画面验收。这些数字保留为历史记录，不作为当前源码、修复后 Soldier 或 Erika 的 FPS。Erika 的连续动作、额外体验与系统走跑起落验证已完成，但未重新执行无回读的 FPS 基准；预测查询也有额外成本，不能由功能通过推断帧率改善。接入、影片和验证边界见 [Erika Archer 角色与连续动作](./terrain-showcase-adventurer)。
+
 最终报告为 `E:/3dgs/output/myth-terrain-experience-20261018/native-final/native-experience-validation.json`，运行标识 `1792317907397118000`，`passed: true`。四组设置各 11 项检查、总体 16 项检查通过，覆盖相机与视口一致、设置实际进入活动相机和场景、对应 GPU pass 存在或撤销，以及面板输入阻挡、关闭后恢复行走与跳跃等行为。
 
 可用独立输出目录重跑同一有限原生流程：

@@ -62,9 +62,11 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 
 ### 人类角色素材与动作
 
-默认角色改为 `examples/assets/characters/mudeater-traveler/Traveler-locomotion.glb`：具有正常人体比例、布料、皮肤与行囊纹理的旅行者。模型来自 CDmir 与 TinyWorlds 为 Kelgar 制作的 [Mudeater Animated](https://opengameart.org/content/mudeater-animated)，跑步和跳跃动作来自 Quaternius 的 [Universal Animation Library Standard](https://opengameart.org/content/universal-animation-library)，动作包署名还保留 Gonzalo Furnier 的动画贡献。两套来源均按 CC0 分发，目录内保存各自许可证、来源与哈希清单。
+显式 `--character PATH` 优先于本地默认角色。未指定时，示例先检查忽略目录 `.local-showcase/characters/erika-archer/Mixamo-locomotion.glb`；存在则使用本机准备的 Erika Archer，不存在则使用公开随附的 `examples/assets/characters/mudeater-traveler/Traveler-locomotion.glb`。Erika 原始 FBX、纹理和可复用 GLB 不随公开源码分发，新检出工程仍使用 CC0 旅行者回退。本机 Erika 完整包已安装，修复后的三组连续路线 48 项、桥头/转向/高落差/相机体验路线 58 项检查均通过，无跳过；用户也在普通窗口完成 W 行走、Shift+W 持续跑动与三次移动起落。本轮代码与操作验证完成，用户对动作观感的验收仍待查看影片后确认。影片、接入方法与验收边界见 [Erika Archer 角色与连续动作](./terrain-showcase-adventurer)。
 
-运行 GLB 内嵌纹理和动画，包含五个蒙皮网格、59 个关节及 4,272 个三角形；准备阶段已经按 1.8 米身高归一化，运行缩放为 1.0，使用 +Y 向上、+Z 朝前、站立脚底 Y=0 的约定。它是有写实比例和表面细节的较早期游戏素材，并非扫描制作的商业 3A 人物。
+公开回退模型具有正常人体比例、布料、皮肤与行囊纹理，来自 CDmir 与 TinyWorlds 为 Kelgar 制作的 [Mudeater Animated](https://opengameart.org/content/mudeater-animated)，跑步和跳跃动作来自 Quaternius 的 [Universal Animation Library Standard](https://opengameart.org/content/universal-animation-library)，保留 Gonzalo Furnier 的动作贡献署名。两套来源均按 CC0 分发，目录内保存许可证、来源与哈希清单。本地 Soldier 仅作动作导入测试，不是游侠美术交付；其旧六动作候选已因画面异常被否决，修复后的原生三动作证据也不属于 Erika。
+
+以下参数与动作表描述公开回退的 Traveler GLB：内嵌纹理和动画，包含五个蒙皮网格、59 个关节及 4,272 个三角形；准备阶段按 1.8 米身高归一化，运行缩放为 1.0，使用 +Y 向上、+Z 朝前、站立脚底 Y=0 的约定。它是较早期的游戏素材，赤脚和人物细节仍不符合最终写实游侠目标。
 
 | 运行时动画 | 用途 |
 | --- | --- |
@@ -75,9 +77,9 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 | `Jump_Idle` | 空中与下落姿态 |
 | `Jump_Land` | 落地恢复 |
 
-这些动作经过离线骨架重定向、FK 烘焙与脚底高度修正，并去除根节点的水平及跳跃位移；运行时的位移只由胶囊控制器和真实碰撞决定。角色普通行走速度为 1.8 m/s，跑步为 4.2 m/s，重力为 18 m/s²，跳跃初速为 5.4 m/s。物理使用 60Hz 固定步长，显示位置沿固定步状态插值，朝向平滑追随实际移动方向；行走、跑步按已提交的水平速度调整动作速率，切换使用 0.12 秒权重过渡。跳起、持续下落与碰撞落地分别选择对应姿态，相机高度也单独平滑；这些处理不代替碰撞判定，也不包含运行时脚部 IK。
+这些动作经过离线骨架重定向、FK 烘焙与脚底高度修正，并去除根节点的水平及跳跃位移；运行时的位移只由胶囊控制器和真实碰撞决定。角色普通行走速度为 1.8 m/s，跑步为 4.2 m/s，重力为 18 m/s²，跳跃初速为 5.4 m/s。物理使用 60Hz 固定步长，显示位置沿固定步状态插值，朝向平滑追随实际移动方向。走跑共享步态相位，依据角色配置的步幅和实际速度调整节奏，旧角色缺少实测步幅时使用兼容估算；六个动作保持连续且归一化的权重，中途反复切换也保留尚未退完的贡献。起跳和落地为单次动作，移动落地同时保留走跑贡献。碰撞加载暂停时保留骨骼时间，恢复后继续。这些处理不代替碰撞判定，也不包含运行时脚部 IK。
 
-模型已随示例提供。复现准备流程需要固定版本的 Blender 5.2.1 LTS：
+Traveler 回退模型已随示例提供。复现其准备流程需要固定版本的 Blender 5.2.1 LTS：
 
 ```powershell
 python scripts/prepare-terrain-showcase-traveler.py --blender "<Blender 5.2.1 executable>"
@@ -85,13 +87,13 @@ python scripts/prepare-terrain-showcase-traveler.py --blender "<Blender 5.2.1 ex
 
 脚本验证两个固定哈希的上游文件，执行重定向和导出，并检查派生 GLB 的哈希。同目录 `character-profile.json` 记录名称、缩放、身高、六个动作与骨架检查值；完整配方见 `asset-lock.json` 和 `preparation-audit.json`。匹配的现有产物会复用，冲突文件不会被静默覆盖。
 
-可用 `--character PATH` 指定其他 GLB。当前运行接口至少要求 `Idle`、`Walking_A`、`Running_A`；同时存在三个跳跃动作时启用完整空中与落地表现。自定义资源须自行满足朝向、脚底和原地动作约定，可用同目录 `character-profile.json` 的 `scale` 指定缩放；示例不会在运行时自动重定向任意骨架。旧 KayKit 骑士保留为单独的回退素材：
+可用 `--character PATH` 指定其他 GLB。同目录 `character-profile.json` 可映射站立、行走、跑步、起跳、空中、落地六种动作；未配置时使用上表名称。至少需要前三种，跳跃三种均存在时启用完整空中与落地表现。自定义资源须满足朝向、脚底和原地动作约定，可用配置的 `scale` 指定缩放，并用 `movement.walk_speed_mps`、`movement.run_speed_mps` 匹配实测原生步态；示例不会在运行时自动重定向任意骨架。本地 Soldier 由 `scripts/prepare-terrain-showcase-soldier.py --native-only` 准备到忽略的 `.local-showcase/` 或仓库外，只保留源 `Idle/Walk/Run`，不能用于起落动画验收。Erika 的复现须使用自己从官方取得的 FBX，通过 `scripts/prepare-terrain-showcase-mixamo.py` 准备到本地默认目录或独立候选目录；这些模型及动作不随源码分发。旧 KayKit 骑士仍可作为独立素材加载：
 
 ```powershell
 cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --play --character examples/assets/characters/kaykit-knight/Knight-locomotion.glb
 ```
 
-骑士来自 [Kay Lousberg 的 KayKit Adventurers](https://kaylousberg.itch.io/kaykit-adventurers)，采用 CC0 许可；其三动作准备脚本仍为 `scripts/prepare-terrain-showcase-character.py`，回退保留原角色缩放，缺少独立跳跃姿态。角色与交互仍由示例宿主管理，打开、行走和自动验证不会把角色写入原生地图包。
+骑士来自 [Kay Lousberg 的 KayKit Adventurers](https://kaylousberg.itch.io/kaykit-adventurers)，采用 CC0 许可；其三动作准备脚本仍为 `scripts/prepare-terrain-showcase-character.py`，保留原角色缩放，缺少独立跳跃姿态。角色与交互仍由示例宿主管理，打开、行走和自动验证不会把角色写入原生地图包。
 
 ### 碰撞与第三人称相机
 
@@ -121,7 +123,9 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 
 两种模式都通过引擎 Input 接口注入按键，经过实际角色控制、碰撞查询和渲染流程；它们不发送系统键鼠，也不等于人工操作验收。离屏结果保存在 `play-validation.json` 和 `play-*.png`，原生窗口结果保存在 `native-play-validation.json` 和 `native-player-*.png`。报告记录位置、接触、加载暂停、跳跃落地、动画播放状态及实际关节姿态变化；原生模式使用窗口的真实帧时间，不能把显示帧数当成固定模拟时长。普通 `--capture` 仍用于地图内相机，角色应使用这里的专用选项。运行报告中的检查结果用于对应路线的验收，不代表整张地图或所有碰撞行为已经通过验证。
 
-### 本轮体验验证（2026-10-18）
+### 相机与桥头阶段验证（be47135a，2026-10-18）
+
+本节属于新的连续动作混合之前的记录，使用 Mudeater Traveler，不作为本轮 Erika 的验证结果；当前接入和动作证据见 [Erika Archer 角色与连续动作](./terrain-showcase-adventurer)。
 
 专项验证使用实际地图、真实碰撞源和 GPU 原始截图；完整路线仍单独执行：
 
@@ -292,6 +296,6 @@ Physical 材质按完整渲染视口归一化片元像素位置，再采样半�
 | [Grass Medium 01](https://polyhaven.com/a/grass_medium_01) | Rob Tuytel、Rico Cilliers | 草丛 |
 | [Fern 02](https://polyhaven.com/a/fern_02) | Rob Tuytel、Rico Cilliers | 林下与岸边蕨类 |
 | [Kloofendal 48d Partly Cloudy Pure Sky](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky) | Greg Zaal、Jarod Guest | HDR 光照与天空 |
-| [Mudeater Animated](https://opengameart.org/content/mudeater-animated) | CDmir、TinyWorlds | 默认旅行者模型、站立与行走 |
+| [Mudeater Animated](https://opengameart.org/content/mudeater-animated) | CDmir、TinyWorlds | 默认旅行者模型、站立与行走；CC0 |
 | [Universal Animation Library Standard](https://opengameart.org/content/universal-animation-library) | Quaternius；动作贡献 Gonzalo Furnier | 跑步、起跳、空中与落地动作 |
 | [KayKit Adventurers](https://kaylousberg.itch.io/kaykit-adventurers) | Kay Lousberg | 旧骑士回退素材 |
