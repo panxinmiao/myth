@@ -482,6 +482,303 @@ fn gpu_driven_required_interleaved_view_namespaces_reuse_warm_tables_and_render_
     assert_asset_namespaces_do_not_alias(GpuDrivenMode::Required);
 }
 
+#[test]
+fn half_resolution_ssao_darkens_both_screen_contacts_without_dimming_open_ground() {
+    use myth_resources::{ToneMappingMode, material::PhysicalMaterial};
+
+    // Odd, non-square dimensions make the half-resolution AO texture differ
+    // from both the framebuffer and an exact 2x downsample.
+    const WIDTH: u32 = 259;
+    const HEIGHT: u32 = 173;
+    let mut backend = renderer(RenderPath::HighFidelity, WIDTH, HEIGHT);
+    let assets = AssetServer::new();
+    let mut scene = Scene::new();
+    // Ambient is irradiance; Lambert divides it by pi. Pi irradiance keeps
+    // the unoccluded 0.32 albedo visibly gray rather than only 0.32/pi linear.
+    scene
+        .environment
+        .set_ambient_light(Vec3::splat(std::f32::consts::PI));
+    scene.tone_mapping.set_mode(ToneMappingMode::Linear);
+    scene.tone_mapping.set_exposure(1.0);
+    scene.bloom.set_enabled(false);
+    let gray = || {
+        PhysicalMaterial::new(Vec4::new(0.32, 0.32, 0.32, 1.0))
+            .with_metalness(0.0)
+            .with_roughness(1.0)
+    };
+    let ground = scene.spawn_box(30.0, 0.2, 30.0, gray(), &assets);
+    scene.edit_node(ground).set_position(0.0, -0.1, 0.0);
+    let contacts = [Vec3::new(-3.0, 0.0, -1.8), Vec3::new(3.0, 0.0, 1.8)];
+    for point in contacts {
+        let cube = scene.spawn_box(2.0, 2.0, 2.0, gray(), &assets);
+        scene.edit_node(cube).set_position(point.x, 1.0, point.z);
+    }
+    scene.ssao.set_radius(1.25);
+    scene.ssao.set_bias(0.01);
+    scene.ssao.set_intensity(2.0);
+    scene.ssao.set_sample_count(64);
+    scene.prepare_render();
+
+    let mut camera = Camera::new_perspective(50.0, WIDTH as f32 / HEIGHT as f32, 0.1);
+    camera.set_aa_mode(AntiAliasingMode::None);
+    let view_matrix = Mat4::look_at_rh(Vec3::new(0.0, 8.0, 11.0), Vec3::ZERO, Vec3::Y);
+    camera.update_view_projection(&Affine3A::from_mat4(view_matrix.inverse()));
+    let projection = camera.unjittered_view_projection_matrix();
+    let sample = camera.sample();
+    let mut view = ViewInstance::new();
+
+    let mut captures = Vec::new();
+    for enabled in [false, true] {
+        scene.ssao.set_enabled(enabled);
+        let frame = scene.publish_frame();
+        draw(&mut backend, &frame, &mut view, &sample, &assets, 0);
+        assert_eq!(executed(&backend, "SSAO_Raw"), enabled);
+        assert_eq!(executed(&backend, "SSAO_Blur"), enabled);
+        captures.push(backend.readback_pixels().expect("SSAO contact readback"));
+    }
+    let [unoccluded, occluded]: [Vec<u8>; 2] = captures.try_into().unwrap();
+
+    // Projection locates authored world-space regions; expected lighting is
+    // measured from the real renderer, not a second implementation of SSAO.
+    let pixel = |point: Vec3| {
+        let clip = projection * point.extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        Vec2::new(
+            (ndc.x * 0.5 + 0.5) * WIDTH as f32,
+            (0.5 - ndc.y * 0.5) * HEIGHT as f32,
+        )
+    };
+    let difference = |x: u32, y: u32| {
+        let offset = ((y * WIDTH + x) * 4) as usize;
+        i16::from(unoccluded[offset]) - i16::from(occluded[offset])
+    };
+    let mut contact_changes = Vec::new();
+    for (index, center) in contacts.into_iter().enumerate() {
+        let mut lower = Vec2::splat(f32::INFINITY);
+        let mut upper = Vec2::splat(f32::NEG_INFINITY);
+        for x in [-1.6, 1.6] {
+            for z in [-1.6, 1.6] {
+                let location = pixel(center + Vec3::new(x, 0.0, z));
+                lower = lower.min(location);
+                upper = upper.max(location);
+            }
+        }
+        let mut darker_pixels = 0;
+        let mut peak_darkening = 0;
+        for y in (lower.y.floor().max(0.0) as u32)..(upper.y.ceil().min(HEIGHT as f32) as u32) {
+            for x in (lower.x.floor().max(0.0) as u32)..(upper.x.ceil().min(WIDTH as f32) as u32) {
+                let delta = difference(x, y);
+                darker_pixels += usize::from(delta >= 4);
+                peak_darkening = peak_darkening.max(delta);
+            }
+        }
+        eprintln!(
+            "SSAO contact {index}: {darker_pixels} pixels darkened by at least 4, peak {peak_darkening}"
+        );
+        contact_changes.push((darker_pixels, peak_darkening));
+    }
+    // This patch is farther than the AO radius from both cubes. Sampling one
+    // clamped edge texel everywhere must not masquerade as two valid contacts.
+    let open = pixel(Vec3::ZERO).round();
+    let mut largest_open_change = 0;
+    let mut open_range = (u8::MAX, u8::MIN);
+    for y in (open.y as u32 - 2)..=(open.y as u32 + 2) {
+        for x in (open.x as u32 - 2)..=(open.x as u32 + 2) {
+            let offset = ((y * WIDTH + x) * 4) as usize;
+            open_range.0 = open_range.0.min(unoccluded[offset]);
+            open_range.1 = open_range.1.max(unoccluded[offset]);
+            assert!(
+                unoccluded[offset] > 100,
+                "control must be lit ground, got {} at ({x}, {y})",
+                unoccluded[offset]
+            );
+            largest_open_change = largest_open_change.max(difference(x, y).abs());
+        }
+    }
+    eprintln!(
+        "SSAO open-ground baseline range: {open_range:?}, maximum change: {largest_open_change}"
+    );
+    // A filtered contact need not become black: four display-code values over
+    // multiple pixels are already distinct from the unchanged open control.
+    // Collect both regions before asserting so a failure reports both contacts.
+    for (index, (darker_pixels, peak_darkening)) in contact_changes.into_iter().enumerate() {
+        assert!(
+            darker_pixels >= 20 && peak_darkening >= 6,
+            "screen contact {index} must receive localized AO: {darker_pixels} pixels, peak {peak_darkening}"
+        );
+    }
+    assert!(
+        largest_open_change <= 3,
+        "open ground must retain its lighting, changed by {largest_open_change}"
+    );
+}
+
+#[test]
+fn derivative_normal_frames_match_authored_tangents_across_views_and_handedness() {
+    use myth_resources::{
+        Attribute, ColorSpace, Image, ImageDimension, PixelFormat, Texture, ToneMappingMode,
+        VertexFormat,
+        material::{PhysicalMaterial, Side},
+    };
+    use myth_scene::{BackgroundMode, Light};
+
+    const WIDTH: u32 = 129;
+    const HEIGHT: u32 = 97;
+    let mut backend = renderer(RenderPath::HighFidelity, WIDTH, HEIGHT);
+    let assets = AssetServer::new();
+    // A constant, non-flat tangent normal makes frame handedness observable.
+    // This is an ordinary material texture used by both real shader variants.
+    let image = assets.images.add(Image::new(
+        1,
+        1,
+        1,
+        ImageDimension::D2,
+        PixelFormat::Rgba8Unorm,
+        Some(vec![179, 166, 238, 255]),
+    ));
+    let mut texture = Texture::new_2d(Some("known tilted tangent normal"), image);
+    texture.color_space = ColorSpace::Linear;
+    let normal_map = assets.textures.add(texture);
+    let mut observations = Vec::new();
+
+    for clearcoat in [false, true] {
+        let material = PhysicalMaterial::new(Vec4::new(0.4, 0.4, 0.4, 1.0))
+            .with_metalness(0.0)
+            .with_roughness(1.0)
+            .with_side(Side::Double);
+        let material = if clearcoat {
+            material
+                .with_clearcoat(1.0, 0.45)
+                .with_clearcoat_normal_map(normal_map)
+        } else {
+            material.with_normal_map(normal_map)
+        };
+        let material = assets.materials.add(material);
+        for mirrored_v in [false, true] {
+            for (view_index, eye) in [
+                Vec3::new(0.0, 0.0, 5.0),
+                Vec3::new(3.5, 1.5, 4.0),
+                Vec3::new(-3.0, 2.5, 3.0),
+                Vec3::new(0.0, 0.0, -5.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut camera = Camera::new_perspective(50.0, WIDTH as f32 / HEIGHT as f32, 0.1);
+                camera.set_aa_mode(AntiAliasingMode::None);
+                camera.update_view_projection(&Affine3A::from_mat4(
+                    Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y).inverse(),
+                ));
+                let sample = camera.sample();
+                let mut captures = Vec::new();
+                for authored_tangent in [true, false] {
+                    let mut geometry = Geometry::new();
+                    geometry.set_attribute(
+                        "position",
+                        Attribute::new_planar(
+                            &[
+                                [-2.0_f32, -2.0, 0.0],
+                                [2.0, -2.0, 0.0],
+                                [2.0, 2.0, 0.0],
+                                [-2.0, 2.0, 0.0],
+                            ],
+                            VertexFormat::Float32x3,
+                        ),
+                    );
+                    geometry.set_attribute(
+                        "normal",
+                        Attribute::new_planar(&[[0.0_f32, 0.0, 1.0]; 4], VertexFormat::Float32x3),
+                    );
+                    let uv = [[0.0_f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+                        .map(|[u, v]| [u, if mirrored_v { 1.0 - v } else { v }]);
+                    geometry
+                        .set_attribute("uv", Attribute::new_planar(&uv, VertexFormat::Float32x2));
+                    if authored_tangent {
+                        geometry.set_attribute(
+                            "tangent",
+                            Attribute::new_planar(
+                                &[[1.0_f32, 0.0, 0.0, if mirrored_v { -1.0 } else { 1.0 }]; 4],
+                                VertexFormat::Float32x4,
+                            ),
+                        );
+                    }
+                    geometry.set_indices(&[0, 1, 2, 0, 2, 3]);
+                    let mut scene = Scene::new();
+                    scene.spawn(geometry, material, &assets);
+                    scene.environment.set_ambient_light(Vec3::splat(0.2));
+                    scene.tone_mapping.set_mode(ToneMappingMode::Linear);
+                    scene.tone_mapping.set_exposure(1.0);
+                    scene.bloom.set_enabled(false);
+                    scene
+                        .background
+                        .set_mode(BackgroundMode::Color(Vec4::new(0.0, 0.0, 0.0, 1.0)));
+                    let light = scene.add_light(Light::new_directional(Vec3::ONE, 4.0));
+                    scene
+                        .edit_node(light)
+                        .set_position(4.0, 5.0, 6.0 * eye.z.signum())
+                        .look_at(Vec3::ZERO);
+                    scene.prepare_render();
+                    let frame = scene.publish_frame();
+                    draw(
+                        &mut backend,
+                        &frame,
+                        &mut ViewInstance::new(),
+                        &sample,
+                        &assets,
+                        0,
+                    );
+                    captures.push(backend.readback_pixels().expect("normal-frame readback"));
+                }
+                let [authored, derivative]: [Vec<u8>; 2] = captures.try_into().unwrap();
+                let mut compared = 0;
+                let mut sum_error = 0_u64;
+                let mut max_error = 0_u8;
+                for y in 1..HEIGHT - 1 {
+                    for x in 1..WIDTH - 1 {
+                        let offset = ((y * WIDTH + x) * 4) as usize;
+                        // Exclude the silhouette using only the authored image.
+                        if [
+                            offset,
+                            offset - 4,
+                            offset + 4,
+                            offset - WIDTH as usize * 4,
+                            offset + WIDTH as usize * 4,
+                        ]
+                        .iter()
+                        .any(|&index| authored[index] <= 25)
+                        {
+                            continue;
+                        }
+                        compared += 1;
+                        for channel in 0..3 {
+                            let error =
+                                authored[offset + channel].abs_diff(derivative[offset + channel]);
+                            sum_error += u64::from(error);
+                            max_error = max_error.max(error);
+                        }
+                    }
+                }
+                let mean_error = sum_error as f64 / (compared * 3).max(1) as f64;
+                eprintln!(
+                    "normal frame clearcoat={clearcoat} mirrored_v={mirrored_v} view={view_index}: {compared} interior pixels, mean {mean_error:.4}, max {max_error}"
+                );
+                observations.push((
+                    clearcoat, mirrored_v, view_index, compared, mean_error, max_error,
+                ));
+            }
+        }
+    }
+    // The reference is the independent authored-TANGENT shader branch, not a
+    // duplicate of the derivative implementation or a WGSL string assertion.
+    for (clearcoat, mirrored_v, view, compared, mean_error, max_error) in observations {
+        assert!(compared >= 200, "plane must cover enough interior pixels");
+        assert!(
+            mean_error <= 0.35 && max_error <= 3,
+            "normal-frame mismatch clearcoat={clearcoat} mirrored_v={mirrored_v} view={view}: mean {mean_error}, max {max_error}"
+        );
+    }
+}
+
 fn assert_asset_namespaces_do_not_alias(mode: GpuDrivenMode) {
     let mut backend = renderer_with_mode(RenderPath::BasicForward, 64, 64, mode);
     let red_assets = AssetServer::new();

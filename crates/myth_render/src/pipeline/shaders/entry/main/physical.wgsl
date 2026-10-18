@@ -234,7 +234,11 @@ fn fs_main(
             $$ else
                 let n_uv = varyings.uv;
             $$ endif
-            var tbn = getTangentFrame(view, surface_normal, n_uv );
+            // Differentiate the unnormalized eye vector, not the unit view
+            // direction. The helper's legacy -B convention is undone here to
+            // match authored glTF tangent handedness for the same surface UVs.
+            var tbn = getTangentFrame(-varyings.world_position, surface_normal, n_uv);
+            tbn[1] = -tbn[1];
         $$ endif
 
         tbn[0] = tbn[0] * face_direction;
@@ -256,7 +260,8 @@ fn fs_main(
             $$ if HAS_TANGENT is defined
                 var tbn_cc = mat3x3f(varyings.v_tangent, varyings.v_bitangent, surface_normal);
             $$ else
-                var tbn_cc = getTangentFrame( view, surface_normal, varyings.clearcoat_normal_map_uv );
+                var tbn_cc = getTangentFrame(-varyings.world_position, surface_normal, varyings.clearcoat_normal_map_uv);
+                tbn_cc[1] = -tbn_cc[1];
             $$ endif
 
             tbn_cc[0] = tbn_cc[0] * face_direction;
@@ -345,11 +350,9 @@ fn fs_main(
 
     var ambient_occlusion = 1.0;
     $$ if HDR and USE_SSAO
-    let screen_ndc = varyings.position.xy / varyings.position.w;
-    let screen_uv = vec2<f32>(
-        screen_ndc.x * 0.5 + 0.5,
-        screen_ndc.y * -0.5 + 0.5
-    );
+    // Fragment builtin(position) is already in framebuffer pixels. Normalize
+    // by the full render viewport, not the half-resolution SSAO dimensions.
+    let screen_uv = varyings.position.xy / max(u_render_state.viewport, vec2f(1.0));
     ambient_occlusion = textureSampleLevel(t_ssao, s_screen_sampler, screen_uv, 0.0).r;
     $$ endif
 
