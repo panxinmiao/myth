@@ -184,6 +184,13 @@ fn subset(value: &Value, keys: &[&str]) -> Value {
 
 fn compact_state(state: &Value, detailed: bool) -> Value {
     let mut state = state.clone();
+    if let Some(camera_collision) = state
+        .get_mut("follow_camera")
+        .and_then(|camera| camera.get_mut("collision"))
+    {
+        let wrapped = json!({"collision":camera_collision.take()});
+        *camera_collision = compact_state(&wrapped, false)["collision"].clone();
+    }
     if let Some(fields) = state.as_object_mut() {
         fields.remove("meshes");
         fields.remove("model");
@@ -283,6 +290,17 @@ impl Harness {
     ) -> myth::Result<Value> {
         self.demo.update(&mut self.engine, dt);
         self.engine.update(dt);
+        self.finish_frame(scenario, image_name, dt)
+    }
+
+    /// Capture a frame after the owning host has completed exactly one engine
+    /// update. Isolated camera probes deliberately do not advance WalkControls.
+    fn finish_frame(
+        &mut self,
+        scenario: &str,
+        image_name: Option<&str>,
+        dt: f32,
+    ) -> myth::Result<Value> {
         let request = image_name
             .map(|_| self.engine.request_frame_readback())
             .transpose()
@@ -410,34 +428,69 @@ impl Harness {
         Ok(states)
     }
 
+    fn check_character_ready(&mut self, state: &Value) -> myth::Result<()> {
+        let model = &self.demo.options.character;
+        let profile_path = model
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("character-profile.json");
+        let profile: Value = if profile_path.is_file() {
+            serde_json::from_slice(&std::fs::read(&profile_path)?).map_err(error)?
+        } else {
+            Value::Null
+        };
+        let knight = model
+            .file_name()
+            .is_some_and(|name| name == "Knight-locomotion.glb");
+        let expected_skin = profile["verification"]["skin_mesh_count"]
+            .as_u64()
+            .or(knight.then_some(6));
+        let expected_bones = profile["verification"]["bone_count"]
+            .as_u64()
+            .or(knight.then_some(41));
+        let expected_meshes = profile["verification"]["mesh_count"]
+            .as_u64()
+            .or(knight.then_some(8));
+        let profile_name = profile["name"].as_str();
+        let expected_air = profile["clips"]["airborne"].is_string();
+        self.check(
+            "character-ready-and-skinned",
+            state["ready"] == true && expected_skin.is_some() && expected_bones.is_some()
+                && state["skin_mesh_count"].as_u64() == expected_skin
+                && state["bone_count"].as_u64() == expected_bones
+                && expected_meshes.is_none_or(|count| state["mesh_count"] == count)
+                && profile_name.is_none_or(|name| state["model_name"] == name)
+                && (!expected_air || state["air_animations"] == true),
+            json!({
+                "actual": subset(state, &["ready", "model_name", "mesh_count", "skin_mesh_count", "bone_count", "air_animations"]),
+                "profile": profile_path, "expected_name": profile_name,
+                "expected_skin_mesh_count": expected_skin, "expected_bone_count": expected_bones,
+                "expected_mesh_count": expected_meshes, "six_clip_profile": expected_air,
+                "legacy_knight_fallback": knight,
+            }),
+            "ready character's actual imported mesh/skin/joint counts match the verified asset profile; six-clip profiles have real takeoff, airborne and landing clips (legacy Knight: 8 meshes, 6 skins, 41 joints)",
+        );
+        Ok(())
+    }
+
     fn bridge_traverse(&mut self) -> myth::Result<()> {
         let initial = self.reset(
             "bridge-spawn",
             Vec3::new(240., 22., 216.),
             Vec3::new(BRIDGE_X, 22., 216.),
         )?;
-        self.check(
-            "character-ready-and-skinned",
-            initial["ready"] == true
-                && initial["skin_mesh_count"].as_u64().unwrap_or(0) >= 6
-                && initial["bone_count"] == 41,
-            subset(
-                &initial,
-                &["ready", "mesh_count", "skin_mesh_count", "bone_count"],
-            ),
-            "ready character with six skinned body parts and 41 evaluated joints",
-        );
+        self.check_character_ready(&initial)?;
         let mut states = self.frames(
             "bridge-walk",
-            360,
+            600,
             &[Key::W],
-            &[(180, "walking-approach"), (359, "walking-on-deck")],
+            &[(300, "walking-approach"), (599, "walking-on-deck")],
         )?;
         states.extend(self.frames(
             "bridge-run",
-            480,
+            700,
             &[Key::W, Key::ShiftLeft],
-            &[(140, "running-bridge-center"), (479, "running-east-bank")],
+            &[(200, "running-bridge-center"), (699, "running-east-bank")],
         )?);
         states.extend(self.frames("bridge-stop", 60, &[], &[(59, "stopped-east-bank")])?);
         let final_state = states.last().unwrap();
@@ -482,7 +535,7 @@ impl Harness {
                 "active named animation changes actual imported joint TRS across frames",
             );
         }
-        self.scenarios.push(json!({"name": "bridge-traverse", "initial": compact_state(&initial, true), "final": compact_state(final_state, true), "walk_frames": 360, "run_frames": 480, "stop_frames": 60}));
+        self.scenarios.push(json!({"name": "bridge-traverse", "initial": compact_state(&initial, true), "final": compact_state(final_state, true), "walk_frames": 600, "run_frames": 700, "stop_frames": 60}));
         Ok(())
     }
 
@@ -535,6 +588,74 @@ impl Harness {
             &[(23, "jump-apex"), (179, "jump-landed")],
         )?);
         self.check_jump("bridge-jump", &initial, &states)?;
+        self.check_jump_experience("bridge-jump", &initial, &states)?;
+        Ok(())
+    }
+
+    fn check_jump_experience(
+        &mut self,
+        name: &str,
+        initial: &Value,
+        states: &[Value],
+    ) -> myth::Result<()> {
+        let Some(takeoff) = states.iter().position(|state| state["jumped"] == true) else {
+            self.check(
+                &format!("{name}-timing"),
+                false,
+                json!({"jumped": false}),
+                "a real jump has observable takeoff and landing",
+            );
+            return Ok(());
+        };
+        let landing = states
+            .iter()
+            .enumerate()
+            .skip(takeoff + 1)
+            .find_map(|(index, state)| (state["landed"] == true).then_some(index));
+        let accepted = landing.map(|landing| {
+            states[takeoff..landing]
+                .iter()
+                .filter(|state| state["pending"] == false)
+                .count()
+        });
+        let airtime = accepted.map(|count| count as f64 * f64::from(DT));
+        let start_y = vector(initial, "feet")?[1];
+        let mut rise = 0_f64;
+        for state in states {
+            rise = rise.max(vector(state, "feet")?[1] - start_y);
+        }
+        self.check(
+            &format!("{name}-timing"),
+            airtime.is_some_and(|time| (0.50..=0.68).contains(&time)) && (0.75..=0.90).contains(&rise),
+            json!({"apex_rise_m": rise, "accepted_airtime_s": airtime, "takeoff_frame": takeoff, "landing_frame": landing, "gravity_m_per_s2": 18., "initial_up_speed_m_per_s": 5.4}),
+            "approximately 0.8m apex and 0.6s airtime, allowing the shared 60Hz integration and ordinary ground-snap distance",
+        );
+        if initial["air_animations"] == true {
+            let wrong_air: Vec<_> = states
+                .iter()
+                .enumerate()
+                .filter(|(_, state)| {
+                    mode(state) == "Airborne"
+                        && state["pending"] == false
+                        && !matches!(
+                            state["animation"].as_str(),
+                            Some("Jump_Start" | "Jump_Idle")
+                        )
+                })
+                .map(|(index, state)| json!({"frame": index, "animation": state["animation"]}))
+                .collect();
+            self.check(&format!("{name}-airborne-animation"), wrong_air.is_empty(), json!({"wrong_airborne_clip_frames": wrong_air}), "every committed airborne frame uses the imported takeoff or airborne pose, never Idle");
+            for clip in ["Jump_Start", "Jump_Idle", "Jump_Land"] {
+                let hashes: BTreeSet<_> = states
+                    .iter()
+                    .filter(|state| state["animation"] == clip && state["animation_active"] == true)
+                    .filter_map(|state| state["bone_pose_hash"].as_str())
+                    .collect();
+                self.check(&format!("{name}-{clip}-evaluates-skeleton"), hashes.len() > 1,
+                    json!({"clip": clip, "distinct_evaluated_bone_poses": hashes.len()}),
+                    "the real named jump-phase animation changes evaluated imported joint transforms");
+            }
+        }
         Ok(())
     }
 
@@ -1234,6 +1355,9 @@ impl Harness {
         let elapsed = f64::from(DISPLAY_DT) * OBSERVED_FRAMES as f64;
         let progress = end[0] - start[0];
         let speed = progress / elapsed;
+        let expected_walk_speed = measured_initial["locomotion"]["walk_speed"]
+            .as_f64()
+            .ok_or_else(|| error("player state has no authoritative walk speed"))?;
         let safe = states.iter().all(|state| {
             mode(state) == "Grounded"
                 && state["pending"] == false
@@ -1242,9 +1366,9 @@ impl Harness {
         });
         self.check(
             "120hz-walk-grounded-progress",
-            safe && (2.8..=3.15).contains(&speed) && (end[2] - start[2]).abs() < 0.1,
-            json!({"elapsed_display_seconds": elapsed, "forward_progress_m": progress, "effective_speed_m_per_s": speed, "lateral_drift_m": end[2] - start[2], "all_grounded_ready_without_errors": safe}),
-            "one observed second of ordinary W advances near 3 m/s on the bridge, remaining Grounded/Ready and free of collision errors",
+            safe && (expected_walk_speed * 0.933_333..=expected_walk_speed * 1.05).contains(&speed) && (end[2] - start[2]).abs() < 0.1,
+            json!({"elapsed_display_seconds": elapsed, "forward_progress_m": progress, "effective_speed_m_per_s": speed, "authoritative_walk_speed_m_per_s": expected_walk_speed, "lateral_drift_m": end[2] - start[2], "all_grounded_ready_without_errors": safe}),
+            "one observed second of ordinary W advances near the authoritative ordinary walking speed on the bridge, remaining Grounded/Ready and free of collision errors",
         );
         self.scenarios.push(json!({
             "name": "120hz-ordinary-walk",
@@ -1261,7 +1385,520 @@ impl Harness {
         Ok(())
     }
 
+    fn bridge_seams(&mut self) -> myth::Result<()> {
+        self.reset(
+            "seams-warmup",
+            Vec3::new(BRIDGE_X, 22., 216.),
+            Vec3::new(BRIDGE_X + 1., 22., 216.),
+        )?;
+        for (label, x) in [
+            ("west-outside", BRIDGE_X - 19.5),
+            ("west-seam", BRIDGE_X - 19.),
+            ("west-inside", BRIDGE_X - 18.5),
+            ("east-inside", BRIDGE_X + 18.5),
+            ("east-seam", BRIDGE_X + 19.),
+            ("east-outside", BRIDGE_X + 19.5),
+        ] {
+            self.engine.input.release_all_inputs();
+            self.demo.player.as_mut().unwrap().reset(
+                &self.engine,
+                Vec3::new(x, 22., 216.),
+                Vec3::new(x + 1., 22., 216.),
+            )?;
+            let mut states = vec![];
+            for frame in 0..240 {
+                let image = if frame >= 236 {
+                    Some(format!("{label}-{}", frame - 236))
+                } else {
+                    None
+                };
+                let state = self.step(label, image.as_deref())?;
+                if frame >= 120 {
+                    states.push(state);
+                }
+            }
+            let changes = states
+                .windows(2)
+                .filter(|pair| {
+                    pair[0]["mode"] != pair[1]["mode"] || pair[0]["pending"] != pair[1]["pending"]
+                })
+                .count();
+            let min = states
+                .iter()
+                .filter_map(|s| s["feet"][1].as_f64())
+                .fold(f64::INFINITY, f64::min);
+            let max = states
+                .iter()
+                .filter_map(|s| s["feet"][1].as_f64())
+                .fold(f64::NEG_INFINITY, f64::max);
+            self.check(&format!("{label}-idle-stable"),changes==0&&max-min<0.002&&states.iter().all(|s|mode(s)=="Grounded"&&s["pending"]==false&&s["last_error"].is_null()),json!({"mode_or_pending_changes":changes,"feet_height_range_m":[min,max],"pending_frames":states.iter().filter(|s|s["pending"]==true).count(),"airborne_frames":states.iter().filter(|s|mode(s)=="Airborne").count()}),"stationary capsule at bridge entrance remains Grounded, ready, and vertically stable after warmup");
+        }
+        Ok(())
+    }
+
+    fn bridge_seams_variable_dt(&mut self) -> myth::Result<()> {
+        for (label, x) in [
+            ("west-seam-variable-dt", BRIDGE_X - 19.),
+            ("east-seam-variable-dt", BRIDGE_X + 19.),
+        ] {
+            let initial =
+                self.reset(label, Vec3::new(x, 22., 216.), Vec3::new(x + 1., 22., 216.))?;
+            self.engine.input.release_all_inputs();
+            let mut states = Vec::new();
+            for frame in 0..120 {
+                let dt = if frame % 2 == 0 { 0.1 } else { 1. / 120. };
+                let image = [0, 1, 2, 118, 119]
+                    .contains(&frame)
+                    .then(|| format!("{label}-{frame:03}"));
+                states.push(self.step_dt(label, image.as_deref(), dt)?);
+            }
+            let observed = &states[20..];
+            let pending = observed
+                .iter()
+                .filter(|state| state["pending"] == true)
+                .count();
+            let mode_changes = observed
+                .windows(2)
+                .filter(|pair| {
+                    pair[0]["mode"] != pair[1]["mode"] || pair[0]["pending"] != pair[1]["pending"]
+                })
+                .count();
+            let loaded = |state: &Value| {
+                state["collision"]["terrain"]["loaded_pages"]
+                    .as_u64()
+                    .unwrap_or(0)
+            };
+            let cancelled = |state: &Value| {
+                state["collision"]["terrain"]["cancelled_requests"]
+                    .as_u64()
+                    .unwrap_or(0)
+            };
+            let loaded_delta =
+                loaded(observed.last().unwrap()).saturating_sub(loaded(&observed[0]));
+            let cancelled_delta =
+                cancelled(observed.last().unwrap()).saturating_sub(cancelled(&observed[0]));
+            let minimum = observed
+                .iter()
+                .filter_map(|state| state["feet"][1].as_f64())
+                .fold(f64::INFINITY, f64::min);
+            let maximum = observed
+                .iter()
+                .filter_map(|state| state["feet"][1].as_f64())
+                .fold(f64::NEG_INFINITY, f64::max);
+            let safe = observed.iter().all(|state| {
+                mode(state) == "Grounded"
+                    && state["pending"] == false
+                    && state["last_error"].is_null()
+                    && state["collision"]["last_error"].is_null()
+            });
+            self.check(
+                &format!("{label}-residency-stable"),
+                safe && pending == 0 && mode_changes == 0 && maximum - minimum < 0.002
+                    && loaded_delta == 0 && cancelled_delta == 0,
+                json!({
+                    "display_deltas_seconds": [0.1, 1. / 120.], "frames": 120,
+                    "initial": compact_state(&initial, true), "warmup_frames": 20,
+                    "observed_frames": observed.len(), "pending_frames": pending,
+                    "mode_or_pending_changes": mode_changes, "feet_height_range_m": [minimum, maximum],
+                    "additional_loaded_pages_after_warmup": loaded_delta,
+                    "additional_cancelled_requests_after_warmup": cancelled_delta,
+                    "collision_before": observed[0]["collision"]["terrain"],
+                    "collision_after": observed.last().unwrap()["collision"]["terrain"],
+                }),
+                "stationary bridge-entrance capsule remains Grounded/Ready after 20 warmup frames while alternating legal 100ms and 120Hz display deltas; no repeated HF loads/cancellations or vertical jitter",
+            );
+            self.scenarios.push(json!({
+                "name": label, "initial": compact_state(&initial, true),
+                "final": compact_state(states.last().unwrap(), true),
+                "display_deltas_seconds": [0.1, 1. / 120.], "frames": 120,
+                "scope": "variable query-envelope size while completely stationary; input is released",
+            }));
+        }
+        Ok(())
+    }
+
+    fn high_drop(
+        &mut self,
+        label: &str,
+        eye_height: f32,
+        require_terminal: bool,
+    ) -> myth::Result<()> {
+        self.reset(
+            "drop-warmup",
+            Vec3::new(BRIDGE_X, 18., 216.),
+            Vec3::new(BRIDGE_X + 1., 18., 216.),
+        )?;
+        self.engine.input.release_all_inputs();
+        self.demo.player.as_mut().unwrap().drop_from(
+            &self.engine,
+            Vec3::new(BRIDGE_X, eye_height, 216.),
+            Vec3::new(BRIDGE_X + 1., eye_height, 216.),
+        )?;
+        let initial = self.state();
+        let initial_eye = vector(&initial, "eye")?;
+        let initial_center = vector(&initial, "center")?;
+        let mut states = Vec::new();
+        let mut landing_capture = false;
+        let mut previous_landed = false;
+        for frame in 0..240 {
+            let image = if previous_landed && !landing_capture {
+                landing_capture = true;
+                Some(format!("{label}-landing"))
+            } else if frame == 45 {
+                Some(format!("{label}-airborne"))
+            } else if frame == 239 {
+                Some(format!("{label}-settled"))
+            } else {
+                None
+            };
+            let state = self.step(label, image.as_deref())?;
+            previous_landed = state["landed"] == true;
+            states.push(state);
+        }
+        let final_state = states.last().unwrap();
+        let final_feet = vector(final_state, "feet")?;
+        let mut accepted_steps = 0usize;
+        let mut airborne_frames = 0usize;
+        let mut maximum_ballistic_error = 0_f64;
+        let mut maximum_acceleration_error = 0_f64;
+        let mut acceleration_samples = 0usize;
+        let mut maximum_fall_speed = 0_f64;
+        let mut terminal_frames = 0usize;
+        let mut maximum_single_drop = 0_f64;
+        let mut minimum_feet = f64::INFINITY;
+        let mut monotone = true;
+        let mut previous_center = initial_center;
+        let mut previous_air_velocity: Option<f64> = None;
+        let mut landing_seen = false;
+        for state in &states {
+            let center = vector(state, "center")?;
+            let feet = vector(state, "feet")?;
+            minimum_feet = minimum_feet.min(feet[1]);
+            maximum_single_drop = maximum_single_drop.max(previous_center[1] - center[1]);
+            monotone &= center[1] <= previous_center[1] + 0.002;
+            previous_center = center;
+            if state["pending"] == true {
+                continue;
+            }
+            accepted_steps += 1;
+            let velocity = vector(state, "velocity")?[1];
+            maximum_fall_speed = maximum_fall_speed.max(-velocity);
+            if mode(state) == "Airborne" {
+                airborne_frames += 1;
+                if velocity <= -29.999 {
+                    terminal_frames += 1;
+                }
+                if velocity > -29.9 && !landing_seen {
+                    let time = accepted_steps as f64 * f64::from(DT);
+                    let expected_y = initial_eye[1] - 0.5 * 18. * time * (time + f64::from(DT));
+                    maximum_ballistic_error =
+                        maximum_ballistic_error.max((vector(state, "eye")?[1] - expected_y).abs());
+                    if let Some(previous) = previous_air_velocity {
+                        let acceleration = (velocity - previous) / f64::from(DT);
+                        maximum_acceleration_error =
+                            maximum_acceleration_error.max((acceleration + 18.).abs());
+                        acceleration_samples += 1;
+                    }
+                }
+                previous_air_velocity = Some(velocity);
+            }
+            landing_seen |= state["landed"] == true;
+        }
+        let landing = states.iter().position(|state| state["landed"] == true);
+        let no_error = states.iter().all(|state| {
+            mode(state) != "Stuck"
+                && state["last_error"].is_null()
+                && state["collision"]["last_error"].is_null()
+        });
+        self.check(
+            &format!("{label}-continuous-physical-fall"),
+            airborne_frames > 20 && landing.is_some() && no_error && monotone
+                && maximum_single_drop <= 30. * f64::from(DT) + 0.03
+                && minimum_feet >= BRIDGE_Y - 0.02 && mode(final_state) == "Grounded"
+                && (final_feet[1] - BRIDGE_Y - SKIN).abs() < 0.05,
+            json!({
+                "initial_eye": initial_eye, "airborne_frames": airborne_frames,
+                "landing_frame": landing, "maximum_single_frame_drop_m": maximum_single_drop,
+                "minimum_feet_y": minimum_feet, "final_feet": final_feet,
+                "monotone_descent": monotone, "last_impact_speed": final_state["last_impact_speed"],
+                "no_collision_errors_or_stuck": no_error,
+            }),
+            "real Airborne -> LANDED -> Grounded fall, with bounded consecutive displacements, no teleport through the deck and final support at 13.4m + skin",
+        );
+        self.check(
+            &format!("{label}-gravity-and-terminal-speed"),
+            acceleration_samples > 20 && maximum_acceleration_error < 0.03
+                && maximum_ballistic_error < 0.035 && maximum_fall_speed <= 30.001
+                && maximum_fall_speed > 20. && (!require_terminal || terminal_frames > 5),
+            json!({
+                "gravity_m_per_s2": 18., "terminal_speed_m_per_s": 30.,
+                "acceleration_samples": acceleration_samples,
+                "maximum_measured_acceleration_error_m_per_s2": maximum_acceleration_error,
+                "maximum_ballistic_eye_position_error_m": maximum_ballistic_error,
+                "maximum_fall_speed_m_per_s": maximum_fall_speed,
+                "terminal_speed_frames": terminal_frames, "terminal_clamp_required": require_terminal,
+                "ballistic_oracle": "before terminal speed: y0 - g*t*(t+fixed_dt)/2, v0=0, accepted 60Hz integration steps; pending frames do not consume simulation time",
+            }),
+            "measured acceleration follows 18m/s² and the independent semi-implicit ballistic trajectory, speed never exceeds 30m/s; the 70m case sustains the actual terminal clamp",
+        );
+        if initial["air_animations"] == true {
+            let wrong_air = states
+                .iter()
+                .filter(|state| {
+                    mode(state) == "Airborne"
+                        && state["pending"] == false
+                        && state["animation"] != "Jump_Idle"
+                })
+                .count();
+            self.check(&format!("{label}-fall-animation"), wrong_air == 0,
+                json!({"committed_airborne_frames_without_Jump_Idle": wrong_air}),
+                "falling without jump input uses the airborne clip on every committed airborne frame");
+            for clip in ["Jump_Idle", "Jump_Land"] {
+                let hashes: BTreeSet<_> = states
+                    .iter()
+                    .filter(|state| state["animation"] == clip && state["animation_active"] == true)
+                    .filter_map(|state| state["bone_pose_hash"].as_str())
+                    .collect();
+                self.check(
+                    &format!("{label}-{clip}-evaluates-skeleton"),
+                    hashes.len() > 1,
+                    json!({"clip": clip, "distinct_evaluated_bone_poses": hashes.len()}),
+                    "fall and landing presentation evaluates changing imported joint transforms",
+                );
+            }
+        }
+        self.scenarios.push(json!({
+            "name": label, "initial": compact_state(&initial, true), "final": compact_state(final_state, true),
+            "display_frames": 240, "initial_eye_height_m": eye_height,
+            "scope": "diagnostic placement in clean air, followed by the normal streamed Player/WalkControls update path; no keys or ground-height teleport",
+        }));
+        Ok(())
+    }
+
+    fn camera_frame(
+        &mut self,
+        label: &str,
+        anchor: Vec3,
+        desired: Vec3,
+        target: Vec3,
+        cut: bool,
+        image: Option<&str>,
+    ) -> myth::Result<Value> {
+        self.demo.player.as_mut().unwrap().camera_probe(
+            &mut self.engine,
+            anchor,
+            desired,
+            target,
+            DT,
+            cut,
+        )?;
+        // This case isolates the camera. It neither injects movement nor
+        // advances the player a second time. Normal animation/render updates
+        // still run exactly once through Engine::update.
+        self.engine.update(DT);
+        self.finish_frame(label, image, DT)
+    }
+
+    fn camera_wait(
+        &mut self,
+        label: &str,
+        anchor: Vec3,
+        desired: Vec3,
+        target: Vec3,
+        cut: bool,
+    ) -> myth::Result<(Value, Vec<Value>)> {
+        let mut states = Vec::new();
+        for _ in 0..240 {
+            let state = self.camera_frame(label, anchor, desired, target, cut, None)?;
+            let ready = state["follow_camera"]["validated"] == true
+                && state["follow_camera"]["pending"] == false
+                && state["follow_camera"]["last_error"].is_null();
+            states.push(state.clone());
+            if ready {
+                return Ok((state, states));
+            }
+            if !state["follow_camera"]["last_error"].is_null() {
+                return Err(error(format!(
+                    "{label}: {}",
+                    state["follow_camera"]["last_error"]
+                )));
+            }
+        }
+        Err(error(format!(
+            "{label}: camera coverage did not become ready"
+        )))
+    }
+
+    fn camera_obstruction(&mut self) -> myth::Result<()> {
+        let initial = self.reset(
+            "camera-under-bridge-spawn",
+            Vec3::new(BRIDGE_X + 14., 9., 216.),
+            Vec3::new(BRIDGE_X + 13., 9., 216.),
+        )?;
+        self.engine.input.release_all_inputs();
+        let anchor = vec3(&initial, "eye")?;
+        let desired_open = anchor + Vec3::new(-4.8, 2., 0.);
+        let desired_blocked = anchor + Vec3::new(4.8, 2., 0.);
+        let target = anchor - Vec3::X * 0.8 - Vec3::Y * 0.2;
+        let frozen_keys = [
+            "center",
+            "eye",
+            "forward",
+            "velocity",
+            "mode",
+            "placement_feet",
+            "accepted_frames",
+        ];
+        let physical_before = subset(&initial, &frozen_keys);
+        let (open, mut all_states) =
+            self.camera_wait("camera-open-boom", anchor, desired_open, target, true)?;
+        self.camera_frame(
+            "camera-open-boom",
+            anchor,
+            desired_open,
+            target,
+            false,
+            Some("camera-open-boom"),
+        )?;
+        let (blocked, blocked_attempts) = self.camera_wait(
+            "camera-boom-obstructed",
+            anchor,
+            desired_blocked,
+            target,
+            false,
+        )?;
+        all_states.extend(blocked_attempts);
+        self.camera_frame(
+            "camera-boom-obstructed",
+            anchor,
+            desired_blocked,
+            target,
+            false,
+            Some("camera-arch-obstruction"),
+        )?;
+        let blocked_view = &blocked["follow_camera"];
+        let blocked_distance = blocked_view["distance_m"].as_f64().unwrap_or(f64::INFINITY);
+        let allowed = blocked_view["allowed_distance_m"]
+            .as_f64()
+            .unwrap_or(f64::NEG_INFINITY);
+        let desired_distance = blocked_view["desired_distance_m"].as_f64().unwrap_or(0.);
+        self.check(
+            "camera-solid-arch-shortens-sphere-boom",
+            open["follow_camera"]["blocked"] == false && blocked_view["blocked"] == true
+                && blocked_view["anchor_blocked"] == false && blocked_distance < desired_distance - 0.1
+                && (blocked_distance - allowed).abs() < 0.000_1
+                && blocked_view["hit_normal"].is_array(),
+            json!({"open": open["follow_camera"], "blocked": blocked_view}),
+            "the actual bridge arch obstructs the full 0.20m sphere boom, immediately constraining the camera to contact distance minus its 0.04m margin",
+        );
+
+        let (first_free, recovery_attempts) =
+            self.camera_wait("camera-turn-away", anchor, desired_open, target, false)?;
+        all_states.extend(recovery_attempts);
+        let first_free_distance = first_free["follow_camera"]["distance_m"]
+            .as_f64()
+            .unwrap_or(0.);
+        let mut previous_distance = first_free_distance;
+        let mut monotone_restoration = true;
+        let mut recovery = Vec::new();
+        for frame in 0..90 {
+            let image = match frame {
+                0 => Some("camera-restoring"),
+                89 => Some("camera-restored"),
+                _ => None,
+            };
+            let state = self.camera_frame(
+                "camera-boom-restoration",
+                anchor,
+                desired_open,
+                target,
+                false,
+                image,
+            )?;
+            let distance = state["follow_camera"]["distance_m"]
+                .as_f64()
+                .unwrap_or(f64::NEG_INFINITY);
+            monotone_restoration &= distance + 0.000_01 >= previous_distance;
+            previous_distance = distance;
+            recovery.push(state.clone());
+            all_states.push(state);
+        }
+        let restored = recovery.last().unwrap();
+        let full_distance = f64::from(desired_open.distance(anchor));
+        self.check(
+            "camera-release-restores-smoothly",
+            first_free["follow_camera"]["blocked"] == false
+                && first_free_distance > blocked_distance + 0.001
+                && first_free_distance < full_distance - 0.01 && monotone_restoration
+                && (previous_distance - full_distance).abs() < 0.05,
+            json!({"blocked_distance_m": blocked_distance, "first_free_distance_m": first_free_distance,
+                "final_distance_m": previous_distance, "desired_distance_m": full_distance,
+                "monotone_restoration": monotone_restoration, "restoration_display_frames": 90}),
+            "turning to a genuinely clear boom restores distance over multiple frames, monotonically converging to the desired position without an immediate release snap",
+        );
+
+        let view_before = subset(&restored["follow_camera"], &["position", "target"]);
+        let world_before = restored["camera_world"].clone();
+        self.demo.player.as_mut().unwrap().clear_camera_collision();
+        let (recovered, missing_attempts) = self.camera_wait(
+            "camera-missing-page-hold",
+            anchor,
+            desired_open,
+            target,
+            false,
+        )?;
+        let pending: Vec<_> = missing_attempts
+            .iter()
+            .filter(|state| state["follow_camera"]["pending"] == true)
+            .collect();
+        let frozen = pending.iter().all(|state| {
+            subset(&state["follow_camera"], &["position", "target"]) == view_before
+                && state["camera_world"] == world_before
+        });
+        self.check(
+            "camera-missing-coverage-holds-complete-view",
+            !pending.is_empty() && frozen && recovered["follow_camera"]["validated"] == true,
+            json!({"pending_frames": pending.len(), "strict_position_target_world_match": frozen,
+                "view_before": view_before, "final": recovered["follow_camera"]}),
+            "clearing only camera HF residency causes real Pending, freezes position, target and submitted world transform exactly, then recovers complete boom coverage",
+        );
+        all_states.extend(missing_attempts);
+        let motion_unchanged = all_states
+            .iter()
+            .all(|state| subset(state, &frozen_keys) == physical_before);
+        self.check("camera-does-not-mutate-player-motion", motion_unchanged,
+            json!({"strict_physical_state_unchanged": motion_unchanged, "physical_before": physical_before, "probe_display_frames": all_states.len()}),
+            "camera collision, restoration and independent page demand cannot change controller pose, velocity, mode, visible placement or accepted movement transactions");
+        let endpoint = vec3(&recovered["follow_camera"], "position")?;
+        let endpoint_clear = self.demo.player.as_mut().unwrap().camera_endpoint_clear(
+            &self.engine,
+            endpoint,
+            0.2,
+        )?;
+        self.check("camera-submitted-sphere-is-clear", endpoint_clear == Some(true),
+            json!({"position": endpoint.to_array(), "radius_m": 0.2, "complete_live_query_clear": endpoint_clear}),
+            "one final query against current HF/P8/masonry/P6 confirms the actual submitted near-plane sphere is clear; this diagnostic runs after all boom transitions");
+        self.scenarios.push(json!({
+            "name": "camera-obstruction", "initial": compact_state(&initial, true),
+            "obstructed": compact_state(&blocked, true), "final": compact_state(&recovered, true),
+            "scope": "fixed actual player eye under the east arch; isolated camera probes use its existing independently streamed collision world and normal rendering, without injecting a second player motion update. The riverbed is a collision test surface, not swimming or water physics.",
+        }));
+        Ok(())
+    }
+
     fn validate(&mut self) -> myth::Result<()> {
+        if std::env::args().any(|arg| arg == "--experience-capture") {
+            self.bridge_seams()?;
+            self.bridge_seams_variable_dt()?;
+            let state = self.state();
+            self.check_character_ready(&state)?;
+            self.jump()?;
+            self.high_drop("high-drop-30m", 30., false)?;
+            self.high_drop("terminal-drop-70m", 70., true)?;
+            self.camera_obstruction()?;
+            self.engine.input.release_all_inputs();
+            return self.wait_gpu();
+        }
         self.bridge_traverse()?;
         self.parapet()?;
         self.jump()?;
@@ -1336,17 +1973,33 @@ pub fn run() -> myth::Result<()> {
         json!({"error_frames": collision_errors.len(), "samples": collision_errors.iter().take(8).collect::<Vec<_>>()}),
         "no collision error, including safe Pending holds during warmup or recovery",
     );
+    let camera_errors: Vec<_> = harness.frames.iter().filter(|frame| {
+        !frame["player"]["follow_camera"]["last_error"].is_null()
+    }).map(|frame| json!({"frame": frame["frame"], "error": frame["player"]["follow_camera"]["last_error"]})).collect();
+    harness.check("camera-providers-no-errors", camera_errors.is_empty(),
+        json!({"error_frames": camera_errors.len(), "samples": camera_errors.iter().take(8).collect::<Vec<_>>()}),
+        "camera coverage may legitimately be Pending, but no source, query or obstructed-anchor error is hidden");
     let passed = failure.is_none()
         && !harness.checks.is_empty()
         && harness.checks.iter().all(|check| check["passed"] == true);
     let output = harness.demo.options.output.join("play-validation.json");
+    let experience = std::env::args().any(|arg| arg == "--experience-capture");
+    let map_migration = harness.demo.map_migration.clone();
+    let graphics = harness.demo.graphics.snapshot(&harness.engine);
+    let scope = if experience {
+        "Six fixed-step bridge-entrance idle positions; two alternating 100ms/120Hz idle sequences with actual HF loads/cancellations; profile-driven imported rig counts; jump timing and animated takeoff/airborne/landing phases; real 30m drop and 70m terminal-speed drop; current-source sphere-boom arch obstruction, immediate contraction, damped release and strict independent camera-page hold/recovery. Camera probes isolate view updates and do not advance player motion. Actual raw GPU screenshots. Original map remains unchanged; recognized original Cedar terrain may be replaced only in memory by the recorded derived bridge-clearance cache. This is not an FPS benchmark, swimming, complete gameplay acceptance or OS/manual input playtest."
+    } else {
+        "Bridge traversal, masonry parapet blocking, jumping, real missing-page transaction recovery, selected source-triangle rock contact/slide resolution, explicit trunk-box clearance, a legal 100 ms sprint display frame and 120 Hz ordinary walking across zero-substep display updates. Rock checks replay recorded capsule poses with the canonical collision query to validate adapter registration/placement, not the underlying algorithm independently. Original map unchanged; any known Cedar bridge-clearance derivation is recorded separately. Selected raw GPU screenshots; all simulation steps and display deltas recorded. This is not a performance baseline, complete gameplay acceptance or an OS/manual playtest."
+    };
     std::fs::write(&output, serde_json::to_vec_pretty(&json!({
-        "name": "Cedar Crossing grounded character validation",
+        "name": if experience { "Cedar Crossing character experience validation" } else { "Cedar Crossing grounded character validation" },
         "map": harness.demo.options.map,
+        "map_migration": map_migration,
+        "graphics": graphics,
         "character": harness.demo.options.character,
         "headless": true,
         "input_source": "Myth Input::inject_key -> Showcase::update -> Player -> shared WalkControls and current collision providers; no OS input automation",
-        "scope": "Bridge traversal, masonry parapet blocking, jumping, real missing-page transaction recovery, selected source-triangle rock contact/slide resolution, explicit trunk-box clearance, a legal 100 ms sprint display frame and 120 Hz ordinary walking across zero-substep display updates. Rock checks replay recorded capsule poses with the canonical collision query to validate adapter registration/placement, not the underlying algorithm independently. Source map unchanged. Selected raw GPU screenshots; all simulation steps and display deltas recorded. This is not a performance baseline, complete gameplay acceptance or an OS/manual playtest.",
+        "scope": scope,
         "fixed_dt": DT,
         "passed": passed,
         "failure": failure,

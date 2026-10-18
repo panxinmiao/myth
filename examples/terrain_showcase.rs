@@ -7,6 +7,13 @@
 //! Interactive: right mouse look, WASD fly, Q/E down/up, Shift sprint, 1/2/3 views.
 #[path = "terrain_showcase_support/bridge.rs"]
 mod bridge;
+#[cfg(feature = "scene-io")]
+#[path = "terrain_showcase_support/bridge_clearance.rs"]
+mod bridge_clearance;
+#[path = "terrain_showcase_support/experience_native.rs"]
+mod experience_native;
+#[path = "terrain_showcase_support/graphics.rs"]
+mod graphics;
 #[path = "terrain_showcase_support/haze.rs"]
 mod haze;
 #[cfg(feature = "scene-io")]
@@ -18,6 +25,8 @@ mod motion;
 mod native_play;
 #[path = "terrain_showcase_support/player.rs"]
 mod player;
+#[path = "terrain_showcase_support/player_camera.rs"]
+mod player_camera;
 #[path = "terrain_showcase_support/player_collision.rs"]
 mod player_collision;
 #[path = "terrain_showcase_support/playtest.rs"]
@@ -63,6 +72,8 @@ fn options() -> Options {
         "--motion-capture",
         "--play-capture",
         "--play-native-capture",
+        "--experience-capture",
+        "--experience-native-capture",
     ];
     assert!(
         capture_modes
@@ -74,9 +85,15 @@ fn options() -> Options {
     );
     let map = value("--map").map(PathBuf::from);
     let export_map = value("--export-map").map(PathBuf::from);
-    let play_capture = args
-        .iter()
-        .any(|arg| arg == "--play-capture" || arg == "--play-native-capture");
+    let play_capture = args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--play-capture"
+                | "--play-native-capture"
+                | "--experience-capture"
+                | "--experience-native-capture"
+        )
+    });
     let play = play_capture || args.iter().any(|arg| arg == "--play");
     assert!(
         !play || !args.iter().any(|arg| arg == "--motion-capture"),
@@ -131,7 +148,7 @@ fn options() -> Options {
         play,
         character: value("--character").map(PathBuf::from).unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("examples/assets/characters/kaykit-knight/Knight-locomotion.glb")
+                .join("examples/assets/characters/mudeater-traveler/Traveler-locomotion.glb")
         }),
     }
 }
@@ -299,10 +316,14 @@ struct Showcase {
     phase: usize,
     done: bool,
     submitted_frames: u64,
+    skipped_render_frames: u64,
     haze: Option<myth::renderer::graph::core::TemplateFullscreenPass>,
     haze_near: Option<f32>,
     player: Option<player::Player>,
     player_active: bool,
+    graphics: graphics::Graphics,
+    last_window_title: String,
+    map_migration: Option<Value>,
 }
 impl Showcase {
     fn create(engine: &mut Engine) -> Self {
@@ -311,7 +332,12 @@ impl Showcase {
         if let Some(path) = &options.map {
             let path = path.canonicalize().expect("Native map file not found");
             println!("Opening native map: {}", path.display());
-            let loaded = map::load(engine, &path).expect("Native map loading failed");
+            let loaded = map::load(
+                engine,
+                &path,
+                &options.output.join("bridge-clearance-cache"),
+            )
+            .expect("Native map loading failed");
             configure_renderer(engine);
             if !options.ssao {
                 engine
@@ -334,7 +360,9 @@ impl Showcase {
                     local_transform: Some(camera.local_transform),
                 })
                 .collect();
-            return Self::ready(engine, options, views, None, vec![]);
+            let mut demo = Self::ready(engine, options, views, None, vec![]);
+            demo.map_migration = loaded.migration;
+            return demo;
         }
         let runtime: world::RuntimeAssets = serde_json::from_slice(&std::fs::read(options.assets.join("runtime.json")).expect("Missing showcase assets. Run fetch-terrain-showcase-assets.py and prepare-terrain-showcase-assets.py; see the showcase guide.")).unwrap();
         assert_eq!(
@@ -515,6 +543,8 @@ impl Showcase {
             views.len()
         );
         std::fs::create_dir_all(&options.output).unwrap();
+        let graphics = graphics::Graphics::new(engine, None, options.output.clone())
+            .expect("Graphics initialization failed");
         let mut demo = Self {
             phase: options.camera,
             camera: views[options.camera].camera,
@@ -533,15 +563,22 @@ impl Showcase {
             last_timing: 0,
             done: false,
             submitted_frames: 0,
+            skipped_render_frames: 0,
             haze: None,
             haze_near: None,
             player: None,
             player_active: false,
+            graphics,
+            last_window_title: String::new(),
+            map_migration: None,
         };
         demo.view(engine, demo.phase);
         if demo.options.play {
             demo.set_player_active(engine, true);
         }
+        demo.graphics
+            .apply(engine)
+            .expect("Graphics settings failed");
         println!("Right mouse: look | WASD: move | Q/E: down/up | Shift: sprint | 1/2/3: views");
         demo
     }
@@ -658,7 +695,9 @@ impl Showcase {
                 self.started = Instant::now();
             }
         }
-        if !self.options.capture
+        let input_enabled = !self.graphics.blocks_input();
+        if input_enabled
+            && !self.options.capture
             && self.options.map.is_some()
             && engine.input.get_key_down(Key::Tab)
         {
@@ -666,13 +705,13 @@ impl Showcase {
         }
         if let Some(player) = &mut self.player {
             player
-                .update(engine, dt, self.player_active)
+                .update(engine, dt, self.player_active, input_enabled)
                 .expect("Character update failed");
             if self.player_active {
                 self.camera = player.camera();
             }
         }
-        if !self.options.capture && !self.player_active {
+        if input_enabled && !self.options.capture && !self.player_active {
             let mut selected = None;
             for (i, key) in [Key::Key1, Key::Key2, Key::Key3].into_iter().enumerate() {
                 if i < self.views.len() && engine.input.get_key_down(key) {
@@ -738,6 +777,14 @@ impl Showcase {
                     .unwrap();
             }
         }
+        self.graphics
+            .apply(engine)
+            .expect("Graphics settings failed");
+        self.graphics.set_player_status(if self.player_active {
+            self.player.as_ref().unwrap().status()
+        } else {
+            "Fly camera"
+        });
         let terrain = engine.renderer.terrain_stats();
         let content = engine.renderer.terrain_content_stats();
         let linear = engine.renderer.terrain_linear_stats();
@@ -785,10 +832,13 @@ impl Showcase {
         {
             self.capture = Some(engine.request_frame_readback().unwrap());
         }
-        if let Some(pass) = &self.haze {
-            haze::render(engine, pass);
-        } else {
-            assert!(engine.render_active_scene(), "showcase frame render failed");
+        // Surface acquisition can legitimately skip a native frame during
+        // resize/minimize. Keep input and streaming alive and exclude the
+        // interval from FPS instead of turning that transient into a panic.
+        if !self.graphics.render(engine, self.haze.as_ref()) {
+            self.skipped_render_frames += 1;
+            self.graphics.exclude_next_interval();
+            return;
         }
         engine.poll_device();
         self.submitted_frames += 1;
@@ -877,30 +927,39 @@ impl Showcase {
     }
 }
 impl AppHandler for Showcase {
-    fn init(engine: &mut Engine, _: &dyn Window) -> Self {
-        Self::create(engine)
+    fn init(engine: &mut Engine, window: &dyn Window) -> Self {
+        let mut demo = Self::create(engine);
+        demo.graphics.attach_window(engine, window);
+        demo
+    }
+    fn on_event(&mut self, _: &mut Engine, window: &dyn Window, event: &dyn std::any::Any) -> bool {
+        self.graphics.on_event(window, event)
     }
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
+        self.graphics.update_ui(window);
         self.update(engine, frame.dt);
-        let stats = engine.renderer.terrain_content_stats();
-        if self.player_active {
-            let state = self.player.as_ref().unwrap().state(engine);
-            window.set_title(&format!(
-                "Cedar Crossing | Character {}{} | WASD Shift Space | RMB look | R reset | Tab fly",
-                state["mode"].as_str().unwrap_or("loading"),
-                if state["last_error"].is_string() {
-                    " (collision unavailable; R reset)"
-                } else if state["pending"].as_bool().unwrap_or(true) {
-                    " (collision loading)"
-                } else {
-                    ""
-                }
-            ));
+        let eligible = !self.options.capture
+            && self.capture.is_none()
+            && self.settled > 120
+            && window
+                .as_any()
+                .downcast_ref::<winit::window::Window>()
+                .is_some_and(|window| {
+                    window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false)
+                })
+            && self
+                .player
+                .as_ref()
+                .is_none_or(|player| player.movement_ready() && player.camera_ready());
+        self.graphics.observe_native_frame(engine, eligible);
+        let title = if self.player_active {
+            "Cedar Crossing | Character | F1 Graphics | Tab Fly"
         } else {
-            window.set_title(&format!(
-                "Cedar Crossing | Myth Terrain | {} vegetation draws | WASD + right mouse | Tab character",
-                stats.draw_instances
-            ));
+            "Cedar Crossing | Fly camera | F1 Graphics | Tab Character"
+        };
+        if self.last_window_title != title {
+            window.set_title(title);
+            self.last_window_title = title.into();
         }
     }
     fn render(&mut self, engine: &mut Engine, _: &dyn Window) {
@@ -918,9 +977,13 @@ fn main() -> myth::Result<()> {
         .enable_all()
         .build()?;
     let _runtime_guard = runtime.enter();
-    if std::env::args().any(|arg| arg == "--play-native-capture") {
+    if std::env::args().any(|arg| arg == "--experience-native-capture") {
+        experience_native::run()
+    } else if std::env::args().any(|arg| arg == "--play-native-capture") {
         native_play::run()
-    } else if std::env::args().any(|arg| arg == "--play-capture") {
+    } else if std::env::args()
+        .any(|arg| matches!(arg.as_str(), "--play-capture" | "--experience-capture"))
+    {
         playtest::run()
     } else if std::env::args().any(|arg| arg == "--motion-capture") {
         motion::run()

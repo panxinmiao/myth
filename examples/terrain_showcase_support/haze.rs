@@ -1,13 +1,8 @@
 //! Example-owned aerial perspective. Depth fog is deliberately distinguished
 //! from participating-media volumetrics: it is a single HDR composition pass.
 use myth::prelude::*;
-use myth::renderer::graph::core::{
-    GraphBlackboard, HookStage, RenderPassBuilder, RenderTargetOps, TemplateFullscreenPass,
-    TextureDesc,
-};
-use myth::renderer::{
-    HDR_TEXTURE_FORMAT, core::gpu::CommonSampler, pipeline::ShaderCompilationOptions,
-};
+use myth::renderer::graph::core::{RenderPassBuilder, TemplateFullscreenPass};
+use myth::renderer::{HDR_TEXTURE_FORMAT, pipeline::ShaderCompilationOptions};
 
 const SHADER: &str = r#"
 struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> };
@@ -63,48 +58,4 @@ pub fn create(engine: &mut Engine, near: f32) -> TemplateFullscreenPass {
             write_mask: wgpu::ColorWrites::ALL,
         })
         .build(&mut engine.renderer)
-}
-
-pub fn render(engine: &mut Engine, pass: &TemplateFullscreenPass) {
-    let (width, height) = engine.renderer.size();
-    let desc = TextureDesc::new_2d(
-        width.max(1),
-        height.max(1),
-        HDR_TEXTURE_FORMAT,
-        wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-    );
-    engine
-        .compose_frame()
-        .expect("showcase frame composer")
-        .add_custom_pass(HookStage::BeforePostProcess, move |graph, blackboard| {
-            let color = blackboard.scene_color.expect("HF scene color");
-            let depth = blackboard
-                .scene_depth
-                .expect("HF sampleable reverse-Z depth");
-            let output = graph.add_pass("Cedar_Crossing_Haze", |builder| {
-                builder.read_texture(color);
-                builder.read_texture(depth);
-                let output = builder.create_texture("Cedar_Haze_HDR", desc);
-                let node = pass.build_node(
-                    builder,
-                    "Cedar aerial perspective",
-                    output,
-                    RenderTargetOps::DontCare,
-                    Some("Cedar haze bindings"),
-                    |bindings| {
-                        bindings.bind_texture(0, 0, color);
-                        bindings.bind_common_sampler(0, 1, CommonSampler::LinearClamp);
-                        bindings.bind_texture(0, 2, depth);
-                    },
-                );
-                (node, output)
-            });
-            GraphBlackboard {
-                scene_color: Some(output),
-                ..blackboard
-            }
-        })
-        .render();
 }

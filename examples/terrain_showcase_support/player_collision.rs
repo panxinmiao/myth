@@ -16,7 +16,7 @@ use myth::{
     prelude::{Engine, Geometry, GeometryHandle, NodeHandle, Scene},
     resources::{
         BoundingBox, CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds,
-        CharacterCollisionQuery, CharacterCollisionQueryError, OrientedCapsule,
+        CharacterCollisionQuery, CharacterCollisionQueryError, CompositeCollision, OrientedCapsule,
         TriangleMeshCollider, VerticalCapsule,
     },
     scene::{OriginToken, TerrainInstance},
@@ -278,6 +278,14 @@ struct ColliderShape {
     index: Arc<TriangleIndex>,
     world: Affine3A,
     bounds: BoundingBox,
+}
+
+/// A complete, guarded camera boom query. Distance includes the caller's
+/// stand-off margin; it never imposes a minimum which could push through a wall.
+pub struct CameraBoom {
+    pub distance: f32,
+    pub hit: Option<CapsuleCastHit>,
+    pub anchor_clear: bool,
 }
 impl BoundedCollider {
     fn query_mesh(
@@ -998,6 +1006,118 @@ impl CollisionWorld {
     }
     pub fn clear_terrain(&mut self) {
         self.walk.collision_mut().clear();
+    }
+    /// Query an entire camera boom with a spherical near-plane guard. Call this
+    /// on a dedicated CollisionWorld: camera residency must never replace the
+    /// controller's demand, and shortening a view must not move the controller.
+    /// `None` holds the view while any required terrain / P8 / P6 coverage loads.
+    /// Every source, geometry, scene and origin guard is checked again before
+    /// publishing a result, including when another provider found an early hit.
+    pub fn camera_boom(
+        &mut self,
+        engine: &Engine,
+        anchor: Vec3,
+        desired_eye: Vec3,
+        radius: f32,
+        margin: f32,
+    ) -> myth::Result<Option<CameraBoom>> {
+        let result = self.camera_boom_inner(engine, anchor, desired_eye, radius, margin);
+        if let Err(failure) = &result {
+            self.last_error = Some(failure.to_string());
+        }
+        result
+    }
+
+    fn camera_boom_inner(
+        &mut self,
+        engine: &Engine,
+        anchor: Vec3,
+        desired_eye: Vec3,
+        radius: f32,
+        margin: f32,
+    ) -> myth::Result<Option<CameraBoom>> {
+        let displacement = desired_eye - anchor;
+        if !margin.is_finite() || margin < 0.0 || displacement.length() > 8.0 {
+            return Err(error(
+                "camera boom exceeds the finite nearby coverage profile",
+            ));
+        }
+        let sphere = VerticalCapsule {
+            radius,
+            half_height: 0.0,
+        };
+        let bounds =
+            CharacterCollisionBounds::closed_vertical_capsule_sweep(anchor, sphere, displacement)
+                .map_err(error)?
+                .expanded(0.005)
+                .map_err(error)?;
+        self.validate(engine)?;
+        let scene = engine.scene_manager.active_scene().unwrap();
+        // Begin LOD0 reads even while independent obstacle sources are pending.
+        let terrain_state = self
+            .walk
+            .collision_mut()
+            .update(scene, bounds)
+            .map_err(error)?;
+        if terrain_state == TerrainCollisionState::Failed {
+            return Err(error("camera terrain collision coverage failed"));
+        }
+        let prepared = self.prepare(engine, bounds)?;
+        let Some(prepared) = prepared.filter(|_| terrain_state == TerrainCollisionState::Ready)
+        else {
+            self.pending_frames += 1;
+            return Ok(None);
+        };
+        let terrain = self.walk.collision().snapshot(scene).map_err(error)?;
+        let query = CompositeCollision::new(vec![
+            terrain.as_ref(),
+            &prepared.linear,
+            &prepared.obstacles,
+        ]);
+        let start = Instant::now();
+        let result = (|| {
+            let hit = match query.vertical_capsule_cast(anchor, sphere, displacement) {
+                Ok(hit) => hit,
+                Err(CharacterCollisionQueryError::InitialOverlap) => {
+                    return Ok(CameraBoom {
+                        distance: 0.0,
+                        hit: None,
+                        anchor_clear: false,
+                    });
+                }
+                Err(failure) => return Err(error(failure)),
+            };
+            let distance = hit.map_or(displacement.length(), |hit| {
+                (hit.distance - margin).max(0.0)
+            });
+            let endpoint = anchor + displacement.normalize_or_zero() * distance;
+            // The cast and stand-off should leave this sphere clear. Explicitly
+            // check it rather than assuming floating-point contact was clean.
+            if query
+                .vertical_capsule_overlap(endpoint, sphere)
+                .map_err(error)?
+                .is_some()
+            {
+                return Err(error("camera boom endpoint remains in collision"));
+            }
+            Ok(CameraBoom {
+                distance,
+                hit,
+                anchor_clear: true,
+            })
+        })();
+        self.simulation_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if let Some(failure) = self.capture_queries(&prepared.obstacles) {
+            return Err(failure);
+        }
+        if !terrain.is_current() || !self.prepared_current(engine, &prepared) {
+            self.pending_frames += 1;
+            return Ok(None);
+        }
+        if result.is_ok() {
+            self.ready_frames += 1;
+        }
+        result.map(Some)
     }
     /// Read-only test targets from current independently loaded obstacle cells.
     /// Bounds describe registered collision shapes, not guaranteed clean spawn

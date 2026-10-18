@@ -4,11 +4,14 @@
 //! below it, so clip playback cannot become a second movement authority.
 use std::path::{Path, PathBuf};
 
-use myth::app::{StreamedWalkAdvance, WalkCommand, WalkControls, WalkControlsConfig, WalkEvents};
+use myth::app::{
+    StreamedWalkAdvance, WalkCommand, WalkControls, WalkControlsConfig, WalkEvents, WalkMode,
+};
 use myth::prelude::*;
 use myth::resources::{Key, MouseButton, VerticalCapsule};
 use serde_json::{Value, json};
 
+use crate::player_camera::FollowCamera;
 use crate::player_collision::CollisionWorld;
 
 const SPAWN_EYE: Vec3 = Vec3::new(240., 22., 216.);
@@ -17,6 +20,9 @@ const MODEL_SCALE: f32 = 0.729_756;
 const IDLE: &str = "Idle";
 const WALK: &str = "Walking_A";
 const RUN: &str = "Running_A";
+const JUMP_START: &str = "Jump_Start";
+const JUMP_IDLE: &str = "Jump_Idle";
+const JUMP_LAND: &str = "Jump_Land";
 
 fn error(message: impl std::fmt::Display) -> myth::Error {
     myth::Error::General(format!("showcase player: {message}"))
@@ -30,23 +36,29 @@ fn config() -> WalkControlsConfig {
         },
         eye_height: 1.6,
         skin: 0.015,
-        walk_speed: 3.,
-        sprint_multiplier: 2.,
+        walk_speed: 1.8,
+        sprint_multiplier: 4.2 / 1.8,
         step_height: 0.25,
         min_ground_normal_y: 45_f32.to_radians().cos(),
         fixed_dt: 1. / 60.,
+        gravity: 18.,
+        jump_speed: 5.4,
         // Limit the following camera's vertical orbit. It stays above the
         // character's support rather than passing below the feet when looking up.
-        max_pitch: 0.45,
+        max_pitch: 0.9,
         ..Default::default()
     }
 }
 
 pub struct Player {
     collision: CollisionWorld,
+    follow_camera: FollowCamera,
     controls: WalkControls,
     prefab: PrefabHandle,
     model_path: PathBuf,
+    model_scale: f32,
+    model_name: String,
+    air_animations: bool,
     placement: Option<NodeHandle>,
     model_root: Option<NodeHandle>,
     mesh_nodes: Vec<NodeHandle>,
@@ -67,6 +79,14 @@ pub struct Player {
     total_contacts: u64,
     accepted_frames: u64,
     pending_frames: u64,
+    animation_previous: Option<&'static str>,
+    animation_reset: bool,
+    blend_elapsed: f32,
+    takeoff_time: f32,
+    landing_time: f32,
+    fall_velocity: f32,
+    last_impact_speed: f32,
+    camera_height: Option<f32>,
 }
 
 impl Player {
@@ -74,12 +94,42 @@ impl Player {
         // Capture explicitly supported map colliders before creating any
         // additional character meshes in the same scene.
         let collision = CollisionWorld::new(engine)?;
+        let follow_camera = FollowCamera::new(engine)?;
         if !model.is_file() {
             return Err(error(format!("model does not exist: {}", model.display())));
         }
         let controls =
             WalkControls::try_with_config(SPAWN_EYE, SPAWN_TARGET, config()).map_err(error)?;
         let prefab = engine.assets.load_gltf(model.to_string_lossy().as_ref());
+        let profile_path = model
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("character-profile.json");
+        let profile: Value = if profile_path.is_file() {
+            serde_json::from_slice(&std::fs::read(&profile_path)?).map_err(error)?
+        } else {
+            Value::Null
+        };
+        let model_scale = profile["scale"]
+            .as_f64()
+            .map(|value| value as f32)
+            .unwrap_or_else(|| {
+                if model
+                    .file_name()
+                    .is_some_and(|name| name == "Knight-locomotion.glb")
+                {
+                    MODEL_SCALE
+                } else {
+                    1.
+                }
+            });
+        if !model_scale.is_finite() || model_scale <= 0. || model_scale > 10. {
+            return Err(error("invalid character scale"));
+        }
+        let model_name = profile["name"]
+            .as_str()
+            .unwrap_or("Showcase character")
+            .to_owned();
         let scene = engine
             .scene_manager
             .active_scene_mut()
@@ -101,9 +151,13 @@ impl Player {
             .look_at(SPAWN_EYE + forward * 0.8);
         Ok(Self {
             collision,
+            follow_camera,
             controls,
             prefab,
             model_path: model.to_path_buf(),
+            model_scale,
+            model_name,
+            air_animations: false,
             placement: None,
             model_root: None,
             mesh_nodes: Vec::new(),
@@ -124,6 +178,14 @@ impl Player {
             total_contacts: 0,
             accepted_frames: 0,
             pending_frames: 0,
+            animation_previous: None,
+            animation_reset: false,
+            blend_elapsed: 0.,
+            takeoff_time: 0.,
+            landing_time: 0.,
+            fall_velocity: 0.,
+            last_impact_speed: 0.,
+            camera_height: None,
         })
     }
 
@@ -133,6 +195,69 @@ impl Player {
 
     pub fn ready(&self) -> bool {
         self.spawned && self.model_root.is_some() && self.last_error.is_none()
+    }
+    pub fn movement_ready(&self) -> bool {
+        self.ready() && !self.pending
+    }
+
+    pub fn status(&self) -> &'static str {
+        if self.last_error.is_some() {
+            "Collision unavailable"
+        } else if self.pending || !self.ready() {
+            "Collision loading"
+        } else {
+            match self.controls.mode() {
+                WalkMode::Grounded => "Grounded",
+                WalkMode::Airborne => "Airborne",
+                WalkMode::Stuck => "Stuck",
+                WalkMode::FreeFlight => "Free flight",
+            }
+        }
+    }
+    pub fn camera_ready(&self) -> bool {
+        self.follow_camera.ready()
+    }
+    pub fn clear_camera_collision(&mut self) {
+        self.follow_camera.clear_collision();
+    }
+    pub fn camera_probe(
+        &mut self,
+        engine: &mut Engine,
+        anchor: Vec3,
+        desired: Vec3,
+        target: Vec3,
+        dt: f32,
+        cut: bool,
+    ) -> myth::Result<Value> {
+        let view = self
+            .follow_camera
+            .update(engine, anchor, desired, target, dt, cut);
+        let scene = engine
+            .scene_manager
+            .active_scene_mut()
+            .ok_or_else(|| error("active map disappeared"))?;
+        let camera = scene
+            .camera_mut(self.camera)
+            .ok_or_else(|| error("player camera disappeared"))?;
+        if view.cut {
+            camera.mark_camera_cut();
+        } else {
+            camera.mark_next_view_update_continuous();
+        }
+        scene
+            .edit_node(self.camera)
+            .set_position_vec(view.position)
+            .look_at(view.target);
+        scene.active_camera = Some(self.camera);
+        Ok(self.follow_camera.state())
+    }
+    pub fn camera_endpoint_clear(
+        &mut self,
+        engine: &Engine,
+        center: Vec3,
+        _radius: f32,
+    ) -> myth::Result<Option<bool>> {
+        self.follow_camera.verify_endpoint(engine, center)
     }
 
     pub fn obstacle_targets(&self, engine: &Engine) -> myth::Result<Vec<Value>> {
@@ -148,6 +273,14 @@ impl Player {
         self.last_error = None;
         self.jump_buffered = false;
         self.camera_initialized = false;
+        self.follow_camera.reset();
+        self.camera_height = None;
+        self.animation_previous = None;
+        self.animation_reset = true;
+        self.takeoff_time = 0.;
+        self.landing_time = 0.;
+        self.fall_velocity = 0.;
+        self.last_impact_speed = 0.;
         self.displacement = Vec3::ZERO;
         self.events = WalkEvents::empty();
         self.contacts = 0;
@@ -164,7 +297,21 @@ impl Player {
         self.pending = true;
     }
 
-    pub fn update(&mut self, engine: &mut Engine, dt: f32, active: bool) -> myth::Result<()> {
+    /// Diagnostic/authoring spawn in empty air, using the same subsequent
+    /// streamed sweeps and gravity as walking off a ledge. No ground teleport.
+    pub fn drop_from(&mut self, engine: &Engine, eye: Vec3, target: Vec3) -> myth::Result<()> {
+        self.reset(engine, eye, target)?;
+        self.spawned = true;
+        Ok(())
+    }
+
+    pub fn update(
+        &mut self,
+        engine: &mut Engine,
+        dt: f32,
+        active: bool,
+        input_enabled: bool,
+    ) -> myth::Result<()> {
         if let Some(failure) = engine.assets.prefabs.get_error(self.prefab) {
             return Err(error(format!("{}: {failure}", self.model_path.display())));
         }
@@ -172,23 +319,25 @@ impl Player {
             // Returning from the authored fly cameras is a view cut; only
             // consecutive player-follow frames are continuous camera motion.
             self.camera_initialized = false;
+            self.follow_camera.reset();
+            self.camera_height = None;
         }
         self.was_active = active;
-        if active && engine.input.get_key_down(Key::R) {
+        if active && input_enabled && engine.input.get_key_down(Key::R) {
             self.reset(engine, self.spawn_eye, self.spawn_target)?;
         }
-        let mut command = if active {
+        let mut command = if active && input_enabled {
             WalkCommand::from_input(&engine.input, false, self.controls.config())
         } else {
             WalkCommand::default()
         };
         // The showcase uses ordinary right-button mouse deltas instead of
         // requiring cursor lock. Movement and jump mapping remain shared.
-        if active && engine.input.get_mouse_button(MouseButton::Right) {
+        if active && input_enabled && engine.input.get_mouse_button(MouseButton::Right) {
             command.look_delta = engine.input.mouse_delta();
         }
         self.jump_buffered |= command.jump_requested;
-        command.jump_requested = active && self.jump_buffered;
+        command.jump_requested = active && input_enabled && self.jump_buffered;
         self.displacement = Vec3::ZERO;
         self.events = WalkEvents::empty();
         self.contacts = 0;
@@ -224,6 +373,16 @@ impl Player {
                     self.contacts = update.contacts;
                     self.total_contacts += u64::from(update.contacts);
                     self.accepted_frames += 1;
+                    if update.events.contains(WalkEvents::JUMPED) {
+                        self.takeoff_time = 0.16;
+                        self.landing_time = 0.;
+                    }
+                    if update.events.contains(WalkEvents::LANDED) {
+                        self.last_impact_speed = self.fall_velocity.abs();
+                        self.landing_time =
+                            (0.12 + self.last_impact_speed * 0.012).clamp(0.16, 0.32);
+                    }
+                    self.fall_velocity = self.controls.velocity().y;
                     if command.jump_requested {
                         // Controls retains a request until a fixed step runs;
                         // only the host's copy is consumed by an accepted frame.
@@ -241,9 +400,9 @@ impl Player {
         }
         self.instantiate_ready_model(engine)?;
         if self.spawned && !self.pending {
-            self.update_placement(engine)?;
+            self.update_placement(engine, dt)?;
             if active {
-                self.update_camera(engine)?;
+                self.update_camera(engine, dt)?;
             }
         }
         Ok(())
@@ -276,6 +435,9 @@ impl Player {
                 return Err(error(format!("character has no {name} animation")));
             }
         }
+        self.air_animations = [JUMP_START, JUMP_IDLE, JUMP_LAND]
+            .iter()
+            .all(|name| prefab.animations.iter().any(|clip| clip.name == *name));
         let scene = engine
             .scene_manager
             .active_scene_mut()
@@ -290,8 +452,8 @@ impl Player {
             .ok_or_else(|| error("character placement could not be created"))?;
         let model_root = scene.instantiate(prefab.as_ref());
         scene.attach(model_root, placement);
-        scene.set_name(model_root, "KayKit knight");
-        scene.edit_node(model_root).set_scale(MODEL_SCALE);
+        scene.set_name(model_root, &self.model_name);
+        scene.edit_node(model_root).set_scale(self.model_scale);
         let mut stack = vec![model_root];
         while let Some(node) = stack.pop() {
             if let Some(value) = scene.node(node) {
@@ -314,7 +476,7 @@ impl Player {
         Ok(())
     }
 
-    fn update_placement(&mut self, engine: &mut Engine) -> myth::Result<()> {
+    fn update_placement(&mut self, engine: &mut Engine, dt: f32) -> myth::Result<()> {
         let horizontal = Vec3::new(self.displacement.x, 0., self.displacement.z);
         // Display updates can run faster than the fixed physics loop. A frame
         // with no completed substep has zero displacement, not zero speed.
@@ -325,13 +487,27 @@ impl Player {
             // determines heading and prevents running in place into a wall.
             self.facing_yaw = horizontal.x.atan2(horizontal.z);
         }
-        let desired_animation = if speed < 0.08 {
+        let desired_animation = if self.air_animations && self.controls.mode() == WalkMode::Airborne
+        {
+            if self.takeoff_time > 0. && velocity.y > 0. {
+                JUMP_START
+            } else {
+                JUMP_IDLE
+            }
+        } else if self.air_animations && self.landing_time > 0. {
+            JUMP_LAND
+        } else if speed < 0.08 {
             IDLE
         } else if speed > self.controls.config().walk_speed * 1.1 {
             RUN
         } else {
             WALK
         };
+        self.takeoff_time = (self.takeoff_time - dt).max(0.);
+        self.landing_time = (self.landing_time - dt).max(0.);
+        let mut presentation = Transform::default();
+        self.controls.apply_camera(&mut presentation);
+        let rendered_feet = presentation.position - Vec3::Y * self.controls.config().eye_height;
         let scene = engine
             .scene_manager
             .active_scene_mut()
@@ -339,8 +515,11 @@ impl Player {
         if let Some(placement) = self.placement {
             scene
                 .edit_node_transform(placement, |transform| {
-                    transform.position = self.feet();
-                    transform.rotation = Quat::from_rotation_y(self.facing_yaw);
+                    transform.position = rendered_feet;
+                    transform.rotation = transform.rotation.slerp(
+                        Quat::from_rotation_y(self.facing_yaw),
+                        1. - (-14. * dt).exp(),
+                    );
                 })
                 .ok_or_else(|| error("character placement disappeared"))?;
         }
@@ -351,18 +530,88 @@ impl Player {
                 .animation_mixers
                 .get_mut(root)
                 .ok_or_else(|| error("character animation mixer disappeared"))?;
-            mixer.stop(self.animation);
-            mixer.play(desired_animation);
+            if let Some(previous) = self.animation_previous.take() {
+                mixer.stop(previous);
+            }
+            self.animation_previous = Some(self.animation);
+            self.blend_elapsed = 0.;
+            if let Some(control) = mixer.get_control_by_name(desired_animation) {
+                control.play().set_weight(0.).set_loop_mode(
+                    if matches!(desired_animation, JUMP_START | JUMP_LAND) {
+                        myth::animation::LoopMode::Once
+                    } else {
+                        myth::animation::LoopMode::Loop
+                    },
+                );
+            }
             self.animation = desired_animation;
+        }
+        if let Some(root) = self.model_root {
+            let mixer = scene
+                .animation_mixers
+                .get_mut(root)
+                .ok_or_else(|| error("character animation mixer disappeared"))?;
+            if self.animation_reset {
+                mixer.stop_all();
+                if let Some(control) = mixer.get_control_by_name(self.animation) {
+                    control.play();
+                }
+                self.animation_previous = None;
+                self.animation_reset = false;
+                self.blend_elapsed = 0.12;
+            }
+            self.blend_elapsed = (self.blend_elapsed + dt).min(0.12);
+            let blend = if self.animation_previous.is_some() {
+                self.blend_elapsed / 0.12
+            } else {
+                1.
+            };
+            if let Some(control) = mixer.get_control_by_name(self.animation) {
+                let rate = match self.animation {
+                    WALK => (speed / 0.62).clamp(0.6, 3.5),
+                    RUN => (speed / 2.76).clamp(0.7, 2.),
+                    JUMP_START => 0.3 / 0.16,
+                    JUMP_LAND => 1.5,
+                    _ => 1.,
+                };
+                control.set_weight(blend).set_time_scale(rate);
+            }
+            if let Some(previous) = self.animation_previous {
+                if blend >= 1. {
+                    mixer.stop(previous);
+                    self.animation_previous = None;
+                } else if let Some(control) = mixer.get_control_by_name(previous) {
+                    control.set_weight(1. - blend);
+                }
+            }
         }
         Ok(())
     }
 
-    fn update_camera(&mut self, engine: &mut Engine) -> myth::Result<()> {
+    fn update_camera(&mut self, engine: &mut Engine, dt: f32) -> myth::Result<()> {
         let eye = self.controls.eye_position();
+        let mut presentation = Transform::default();
+        self.controls.apply_camera(&mut presentation);
+        let visual_eye = presentation.position;
+        let height = self
+            .camera_height
+            .map_or(visual_eye.y, |previous| {
+                previous + (visual_eye.y - previous) * (1. - (-9. * dt).exp())
+            })
+            .clamp(visual_eye.y - 0.65, visual_eye.y + 0.65);
+        self.camera_height = Some(height);
+        let follow_eye = Vec3::new(visual_eye.x, height, visual_eye.z);
         let forward = self.controls.view_forward();
-        let camera_eye = eye - forward * 4.8 + Vec3::Y * 2.;
-        let target = eye + forward * 0.8;
+        let camera_eye = follow_eye - forward * 4.8 + Vec3::Y * 1.2;
+        let target = visual_eye + forward * 0.8 - Vec3::Y * 0.2;
+        let view = self.follow_camera.update(
+            engine,
+            eye,
+            camera_eye,
+            target,
+            dt,
+            !self.camera_initialized,
+        );
         let scene = engine
             .scene_manager
             .active_scene_mut()
@@ -370,16 +619,16 @@ impl Player {
         let camera = scene
             .camera_mut(self.camera)
             .ok_or_else(|| error("player camera disappeared"))?;
-        if self.camera_initialized {
+        if !view.cut {
             camera.mark_next_view_update_continuous();
         } else {
             camera.mark_camera_cut();
-            self.camera_initialized = true;
         }
+        self.camera_initialized = true;
         scene
             .edit_node(self.camera)
-            .set_position_vec(camera_eye)
-            .look_at(target);
+            .set_position_vec(view.position)
+            .look_at(view.target);
         scene.active_camera = Some(self.camera);
         Ok(())
     }
@@ -451,7 +700,7 @@ impl Player {
                 }
             }
         }
-        json!({
+        let mut state = json!({
             "ready": self.ready(),
             "spawned": self.spawned,
             "pending": self.pending,
@@ -479,7 +728,7 @@ impl Player {
             "animation_time": action.map(|action| action.time),
             "animation_active": action.is_some_and(|action| action.is_active()),
             "model": self.model_path,
-            "model_scale": MODEL_SCALE,
+            "model_scale": self.model_scale,
             "model_error": engine.assets.prefabs.get_error(self.prefab).map(|failure| failure.to_string()),
             "mesh_count": meshes.len(),
             "skin_mesh_count": meshes.iter().filter(|mesh| mesh["skinned"] == true).count(),
@@ -489,6 +738,12 @@ impl Player {
             "meshes": meshes,
             "capsule": {"radius": self.controls.config().capsule.radius, "half_height": self.controls.config().capsule.half_height, "eye_height": self.controls.config().eye_height},
             "collision": self.collision.stats(),
-        })
+        });
+        state["model_name"] = json!(self.model_name);
+        state["air_animations"] = json!(self.air_animations);
+        state["last_impact_speed"] = json!(self.last_impact_speed);
+        state["locomotion"] = json!({"walk_speed":self.controls.config().walk_speed,"run_speed":self.controls.config().walk_speed*self.controls.config().sprint_multiplier,"gravity":self.controls.config().gravity,"jump_speed":self.controls.config().jump_speed});
+        state["follow_camera"] = self.follow_camera.state();
+        state
     }
 }

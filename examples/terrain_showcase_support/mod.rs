@@ -30,6 +30,10 @@ pub const EXTENT: u32 = 512;
 pub const CELL_M: f64 = 1.;
 pub const CELLS: u32 = EXTENT;
 pub const BRIDGE_Z: f64 = 216.;
+// A graded road has round end caps. Keep their terrain below the separate P8
+// deck, including the part of each cap which extends inside the bridge span.
+// This is a normal 8cm bridge threshold, not a render-only depth offset.
+pub const BRIDGE_APPROACH_Y: f64 = 13.32;
 pub fn river_x(z: f64) -> f64 {
     256. + 33. * (z * 0.014).sin() + 11. * (z * 0.037).sin() + 1.6 * (z * 0.065).sin()
 }
@@ -264,7 +268,7 @@ pub fn build(
             kind: LinearKind::Road,
             points: vec![
                 point(outer, BRIDGE_Z, height(outer, BRIDGE_Z)),
-                point(bridge_x + side * 19., BRIDGE_Z, 13.4),
+                point(bridge_x + side * 19., BRIDGE_Z, BRIDGE_APPROACH_Y),
             ],
             width_m: 5.2,
             shoulder_m: 2.,

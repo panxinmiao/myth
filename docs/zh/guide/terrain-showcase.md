@@ -16,7 +16,7 @@
 cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene"
 ```
 
-此模式从地图及其相对引用加载资源，不需要 `--assets`、原始素材缓存或重新准备 Blender 素材，不调用示例的程序生成和地形构建，也不改写输入地图及资源。移动或分享时需要保留完整 `CedarCrossing` 目录，不能只复制 `.mythscene`。默认保留文件中的相机、材质、灯光、环境和标准效果设置；`--no-ssao` 可显式关闭本次预览的 SSAO。
+此模式从地图及其相对引用加载资源，不需要 `--assets`、原始素材缓存或重新准备 Blender 素材，也不改写输入地图及资源。它不运行整张示例的程序生成；下文所述的已知旧包桥头兼容会单独派生地形缓存。移动或分享时需要保留完整 `CedarCrossing` 目录，不能只复制 `.mythscene`。默认保留文件中的相机、材质、灯光、环境和标准效果设置；`--no-ssao` 可显式关闭本次预览的 SSAO，其他选项见 [画面设置与帧率观察](./terrain-showcase-settings)。
 
 右键拖动视角，`W/A/S/D` 飞行，`Q/E` 降低/抬高，`Shift` 加速。机位按文件中的活动相机在前、其余相机按文档节点顺序排列；`1/2/3` 切换前三个机位，`--camera N` 以从零开始的同一顺序选择起始机位。当前 Cedar Crossing 地图包的顺序为主镜头、沿河镜头、山谷俯瞰镜头；编辑文件的活动相机和节点顺序后，示例会使用编辑后的顺序。
 
@@ -32,7 +32,7 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 
 示例宿主仍为透视相机添加自身的空气透视，并使用当前相机的实际近裁面重建距离；正交相机跳过该效果。这一 pass 不属于地图内保存的标准效果，编辑器打开同一文件时远山雾感仍可能不同。
 
-2026-10-18 的 Release `--map` 验证完成离屏与跨盘副本的原生窗口三机位捕获，并以退出码 0 结束；回读尺寸分别为 1600 × 900 和 2000 × 1125。各机位 HF、P6、P8 均达到 settled 且无错误，P6 最终累计加载 798 页、卸载 183 页；P8 加载 7 页，本路线未触发其卸载。传入不存在的 `--assets` 路径仍成功，输出仅有 PNG 和 JSON，没有重建地形；原交付包 2,472 个文件的路径、长度与 SHA256 均保持不变。
+以下为首次原生地图接入的历史验证，早于桥头兼容缓存和本轮角色体验改动。2026-10-18 的 Release `--map` 验证完成离屏与跨盘副本的原生窗口三机位捕获，并以退出码 0 结束；回读尺寸分别为 1600 × 900 和 2000 × 1125。各机位 HF、P6、P8 均达到 settled 且无错误，P6 最终累计加载 798 页、卸载 183 页；P8 加载 7 页，本路线未触发其卸载。传入不存在的 `--assets` 路径仍成功，输出仅有 PNG 和 JSON，当时没有重建地形；原交付包 2,472 个文件的路径、长度与 SHA256 均保持不变。
 
 独立编辑副本验证了 52° 视场、0.35 米近裁面、相机 roll、平移父节点后的世界位置及活动相机顺序，并完成恢复 0.1 米近裁面的透视相机与文件内关闭 SSAO 的加载检查。正交机位能够加载和捕获，实图中的 HDR 天空投影仍有拉伸，未通过视觉验收；本次交付地图的三个机位均为透视相机。原有程序生成路径也完成了三机位捕获，其活动地形页和植被提交数量与直接加载地图一致。证据位于 `E:/3dgs/output/myth-terrain-showcase-map-load-20261018` 的 `validation-summary.json`、`edited-map-validation.json` 和 `generated-compatibility-validation.json`。这些结果覆盖实际加载与自动捕获，不代表手工飞行、新的 P9 规模验证或美术质量验收。
 
@@ -56,13 +56,58 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --play
 ```
 
-单独使用 `--map` 仍从飞行预览开始，`Tab` 可进入或退出角色模式。角色从西侧引桥出生，使用 `W/A/S/D` 行走、`Shift` 跑步、`Space` 跳跃、右键拖动视角；`R` 重新在初始西侧引桥寻找安全落脚点。窗口标题显示 `Grounded`、`Airborne` 或碰撞加载状态。碰撞数据尚未就绪时，角色、速度和视角保持原状，跳跃请求保留到可执行的帧；查询失败时安全暂停并显示错误，可等待重试或按 `R` 重置。
+单独使用 `--map` 仍从飞行预览开始，`Tab` 可进入或退出角色模式。角色从西侧引桥出生，使用 `W/A/S/D` 行走、`Shift` 跑步、`Space` 跳跃、右键拖动视角；`R` 重新在初始西侧引桥寻找安全落脚点。左上角 HUD 显示 `Grounded`、`Airborne` 或碰撞加载、不可用状态；系统窗口标题只在角色与飞行模式切换时变化。角色移动所需的碰撞数据尚未就绪时，保留移动事务之前的控制器状态，跳跃请求保留到可执行的帧；查询失败时安全暂停并显示错误，可等待重试或按 `R` 重置。
 
-角色使用仓库内的 `examples/assets/characters/kaykit-knight/Knight-locomotion.glb`，来自 [Kay Lousberg 的 KayKit Adventurers](https://kaylousberg.itch.io/kaykit-adventurers) 和 [作者官方仓库](https://github.com/KayKit-Game-Assets/KayKit-Character-Pack-Adventures-1.0)，按 CC0 许可分发。对应目录保留原始许可证、固定来源与哈希清单。它是用于检验行走、碰撞和骨骼动画的造型化骑士，尚未与写实场景统一美术风格。模型已随示例提供；需要复现时，从仓库根目录执行 `python scripts/prepare-terrain-showcase-character.py`，脚本验证固定上游文件并只保留 Idle、Walking_A、Running_A 等所需资源，不需要 Blender。
+按 **F1** 打开画面设置，使用可点击的质量、抗锯齿、阴影、SSAO、SSR、SSGI、Bloom、距离雾等选项观察差异。面板打开期间屏蔽移动、跳跃、重置、视角与模式切换输入，世界模拟仍继续。命令行配置、JSON 保存和真实墙钟 FPS/GPU 时间的区别见 [画面设置与帧率观察](./terrain-showcase-settings)。
 
-可用 `--character PATH` 指定其他 GLB，但必须包含 `Idle`、`Walking_A`、`Running_A` 三个动画，并兼容当前 Y 轴向上、+Z 朝前、脚底位于原点且没有水平根运动的约定。当前角色缩放按 Knight 的约 1.8 米身高设定，不会自动重定向动画或适配不同体型。角色和交互由示例宿主管理，打开、行走和自动验证不会把角色写入原生地图包。
+### 人类角色素材与动作
 
-碰撞单独加载 LOD0 地形，不受画面远近 LOD 或可见页卸载控制；桥面使用独立 P8 数据。当前 Cedar Crossing 的四个桥梁显示批次显式注册其实际三角形，因此石栏和桥体也参与阻挡；P6 岩石使用运行原型的实际三角形，树木仅以 `tree-0` 对应的简化树干盒参与碰撞。草丛、树叶和水面不阻挡角色，水体尚无游泳或浮力；角色可落到河床地形。缺少所需地形、P8 或障碍物数据时暂停整个移动事务，不把未知区域当成空气。第三人称跟随相机目前没有避障，靠近山壁、桥体或植被时可能穿入几何。
+默认角色改为 `examples/assets/characters/mudeater-traveler/Traveler-locomotion.glb`：具有正常人体比例、布料、皮肤与行囊纹理的旅行者。模型来自 CDmir 与 TinyWorlds 为 Kelgar 制作的 [Mudeater Animated](https://opengameart.org/content/mudeater-animated)，跑步和跳跃动作来自 Quaternius 的 [Universal Animation Library Standard](https://opengameart.org/content/universal-animation-library)，动作包署名还保留 Gonzalo Furnier 的动画贡献。两套来源均按 CC0 分发，目录内保存各自许可证、来源与哈希清单。
+
+运行 GLB 内嵌纹理和动画，包含五个蒙皮网格、59 个关节及 4,272 个三角形；准备阶段已经按 1.8 米身高归一化，运行缩放为 1.0，使用 +Y 向上、+Z 朝前、站立脚底 Y=0 的约定。它是有写实比例和表面细节的较早期游戏素材，并非扫描制作的商业 3A 人物。
+
+| 运行时动画 | 用途 |
+| --- | --- |
+| `Idle` | 站立 |
+| `Walking_A` | 行走 |
+| `Running_A` | 跑步 |
+| `Jump_Start` | 起跳与身体伸展 |
+| `Jump_Idle` | 空中与下落姿态 |
+| `Jump_Land` | 落地恢复 |
+
+这些动作经过离线骨架重定向、FK 烘焙与脚底高度修正，并去除根节点的水平及跳跃位移；运行时的位移只由胶囊控制器和真实碰撞决定。角色普通行走速度为 1.8 m/s，跑步为 4.2 m/s，重力为 18 m/s²，跳跃初速为 5.4 m/s。物理使用 60Hz 固定步长，显示位置沿固定步状态插值，朝向平滑追随实际移动方向；行走、跑步按已提交的水平速度调整动作速率，切换使用 0.12 秒权重过渡。跳起、持续下落与碰撞落地分别选择对应姿态，相机高度也单独平滑；这些处理不代替碰撞判定，也不包含运行时脚部 IK。
+
+模型已随示例提供。复现准备流程需要固定版本的 Blender 5.2.1 LTS：
+
+```powershell
+python scripts/prepare-terrain-showcase-traveler.py --blender "<Blender 5.2.1 executable>"
+```
+
+脚本验证两个固定哈希的上游文件，执行重定向和导出，并检查派生 GLB 的哈希。同目录 `character-profile.json` 记录名称、缩放、身高、六个动作与骨架检查值；完整配方见 `asset-lock.json` 和 `preparation-audit.json`。匹配的现有产物会复用，冲突文件不会被静默覆盖。
+
+可用 `--character PATH` 指定其他 GLB。当前运行接口至少要求 `Idle`、`Walking_A`、`Running_A`；同时存在三个跳跃动作时启用完整空中与落地表现。自定义资源须自行满足朝向、脚底和原地动作约定，可用同目录 `character-profile.json` 的 `scale` 指定缩放；示例不会在运行时自动重定向任意骨架。旧 KayKit 骑士保留为单独的回退素材：
+
+```powershell
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --play --character examples/assets/characters/kaykit-knight/Knight-locomotion.glb
+```
+
+骑士来自 [Kay Lousberg 的 KayKit Adventurers](https://kaylousberg.itch.io/kaykit-adventurers)，采用 CC0 许可；其三动作准备脚本仍为 `scripts/prepare-terrain-showcase-character.py`，回退保留原角色缩放，缺少独立跳跃姿态。角色与交互仍由示例宿主管理，打开、行走和自动验证不会把角色写入原生地图包。
+
+### 碰撞与第三人称相机
+
+碰撞单独加载 LOD0 地形，不受画面远近 LOD 或可见页卸载控制；桥面使用独立 P8 数据。当前 Cedar Crossing 的四个桥梁显示批次显式注册其实际三角形，因此石栏和桥体也参与阻挡；P6 岩石使用运行原型的实际三角形，树木仅以 `tree-0` 对应的简化树干盒参与碰撞。草丛、树叶和水面不阻挡角色，水体尚无游泳或浮力；角色可落到河床地形。缺少所需地形、P8 或障碍物数据时暂停移动事务，不把未知区域当成空气。
+
+第三人称相机使用半径 0.20 米的球形探测，并保留 0.04 米接触余量，独立验证角色眼点到期望相机位置的完整覆盖。遇到地形、桥体、栏杆、岩石或已注册树干时立即缩短镜头距离，障碍解除后按时间平滑恢复。相机碰撞页尚未就绪时保持上一份已验证的镜头；首次尚无有效镜头时从角色眼点安全回退。相机的未知覆盖不会回滚、重定位或暂停已经可以执行的角色移动。树叶和草丛仍不属于相机障碍，水面也不阻挡相机。
+
+### 桥头闪烁与旧地图包兼容
+
+桥两端还有一种独立于内容页消失的闪烁：旧 authoring 的引桥道路带圆形整形端帽，向桥面内部延伸，并把 Heightfield 顶点整平到与 P8 桥面相同的 13.4 米。两套表面共面产生深度竞争，抗锯齿或窗口标题更新不是这处几何重叠的修复方法。当前生成流程把引桥内端设为 13.32 米，在 13.4 米桥面下留出 8 厘米净空，同时保留河床与地形覆盖。
+
+原始交付包仍保留其 2,472 个文件。`terrain_showcase --map` 仅对已知旧包启用兼容派生：同时校验 `.mythscene`、源高度场、运行高度场和完整编辑快照这四项 SHA256，匹配后从完整编辑快照重建新的 HF、P6、P8，写入 `--output/bridge-clearance-cache`。完成源几何净空检查后，只替换本次加载的内存地形引用，不写回输入包。保持相同 `--output` 可复用经过哈希与来源检查的缓存；缓存必须位于原地图目录之外。
+
+未知或编辑过主文件的地图按自身数据加载，不套用这组桥头坐标修改。若主文件仍匹配旧包、但所依赖的源文件或编辑快照发生变化，则拒绝自动派生，避免覆盖或错误解释手工编辑。兼容缓存依赖原包的资源，不能单独当作可移植地图分发。
+
+此兼容属于 `terrain_showcase` 宿主，不会改变编辑器打开原始旧包时的几何。需要让编辑器也显示修正后的桥头，应使用当前程序生成流程向新目录 [导出原生地图](#导出原生地图)，再打开新包；原目录中的手工数据继续保留。
 
 ### 角色自动验证
 
@@ -76,9 +121,31 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 
 两种模式都通过引擎 Input 接口注入按键，经过实际角色控制、碰撞查询和渲染流程；它们不发送系统键鼠，也不等于人工操作验收。离屏结果保存在 `play-validation.json` 和 `play-*.png`，原生窗口结果保存在 `native-play-validation.json` 和 `native-player-*.png`。报告记录位置、接触、加载暂停、跳跃落地、动画播放状态及实际关节姿态变化；原生模式使用窗口的真实帧时间，不能把显示帧数当成固定模拟时长。普通 `--capture` 仍用于地图内相机，角色应使用这里的专用选项。运行报告中的检查结果用于对应路线的验收，不代表整张地图或所有碰撞行为已经通过验证。
 
-### 本轮角色验证记录（2026-10-18）
+### 本轮体验验证（2026-10-18）
 
-Release 构建、仅启用 `terrain` 的示例编译检查，以及以下验证均通过。仅启用 `terrain` 时仍有原先的 `last_timing` 未使用字段警告。
+专项验证使用实际地图、真实碰撞源和 GPU 原始截图；完整路线仍单独执行：
+
+```powershell
+# 桥头固定/交替帧时、起跳、30m/70m坠落、桥下相机阻挡与恢复。
+cargo run --release --example terrain_showcase --features terrain,scene-io,rdg_bench_support -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --experience-capture --headless --output .local-showcase/experience
+
+# 原生窗口同机位四组配置，每组预热后测量10秒，再验证菜单与恢复操作。
+cargo run --release --example terrain_showcase --features terrain,scene-io,rdg_bench_support -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --experience-native-capture --output .local-showcase/experience-native
+```
+
+本轮 Release 离屏专项为 3,572 帧、32 项检查全部通过；完整行走路线为 3,573 帧、29 项检查全部通过。六个桥头静止点与两个交替使用 100ms/120Hz 的桥头点均稳定；后两个点预热后的 Pending、额外加载与取消请求全部为零。旧候选在同一变帧率检查中各有 50 帧 Pending、50 次取消，作为失败证据保留。
+
+相机完整 boom 为 5.20m，桥拱实际命中后收短至 0.901m；转向畅通方向后 90 帧单调恢复至 5.1995m。清空相机自己的 HF 数据时，位置和目标点严格冻结，角色运动状态不变，恢复后实际 0.20m 球体终点净空查询通过。跳跃实测高度 0.855m、滞空约 0.567s；起跳、空中、落地阶段均有实际关节变化。30m、70m 两组从空中开始的重力落桥检查通过，后者实际维持 30m/s 终速 60 帧，没有穿透。落地镜头改为瞄准插值角色，并把相机高度滞后限制在 0.65m，原始截图确认全身留在画面内。落地强弱依据上一显示帧的下落速度估算，不宣称测得精确碰撞子步的冲击速度。
+
+CPU 验证包括 11 项碰撞流送与缓存测试、7 项地形/P8 行走集成测试，以及独立的桥路烘焙行为检查，均通过。缓存没有提高原有页数和字节预算；快照仅发布当前需求页，邻页缓存不会扩大碰撞查询授权。完整地图包的 2,472 个文件、444,452,636 字节均与原始路径、大小、SHA-256 清单一致。桥路派生结果保留全部 coverage 和河床高度，以 8cm 净空消除已确认的共面区域。
+
+原生窗口的最终 `native-final/native-experience-validation.json` 为通过：四组配置各 11 项检查，以及 16 项全局检查全部通过，输出八张 2000 × 1125 的引擎原始截图。设置面板阻止行走、跳跃、重置、模式切换和相机输入，关闭面板后无按键残留；正常操作的行走、转向、重置、切换和跳跃落地对照也通过。另在实际系统窗口中用 F1 关闭、重开面板，鼠标关闭 SSAO 并点击导出，确认 JSON 设置与实际渲染状态均为关闭。
+
+本机证据集中于 `E:/3dgs/output/myth-terrain-experience-20261018` 的 `final-experience`、`final-play`、`native-final`、`experience-summary.json`、`actual-ui-validation.json` 和 `source-package-validation.json`。普通引擎帧回读位于终端 UI 合成之前，PNG 不含 egui；`actual-settings-*.png` 则是实际窗口截图，包含设置面板。原生帧率方法和配置结果见 [画面设置与帧率观察](./terrain-showcase-settings)。以上是明确路线与配置的自动验证和有限系统窗口交互，不等于整张地图的人工试玩或商业人物动画验收。
+
+### 历史角色验证记录（77e16fd6，2026-10-18）
+
+本节保留首次 KayKit 骑士接入版本 `77e16fd6` 的结果，早于 Traveler、相机避障、运动表现、桥头净空和设置面板改动，不作为本轮源码的验证结果。当时 Release 构建、仅启用 `terrain` 的示例编译检查，以及以下验证均通过；仅启用 `terrain` 时仍有原先的 `last_timing` 未使用字段警告。
 
 | 验证层 | 实际结果 |
 | --- | --- |
@@ -88,7 +155,7 @@ Release 构建、仅启用 `terrain` 的示例编译检查，以及以下验证�
 | 120Hz 动画 | 连续观察 120 个显示帧，全部保持 Walking_A；其中 60 帧没有物理位移，但已提交速度、动画时间和关节变化保持正常；一秒前进约 2.93 米 |
 | 原生窗口 | 使用实际 App 帧时间记录 638 帧，11 项检查全部通过；五张原始截图标签与角色状态一致，Walk/Run 的实际关节姿态变化，Jumped/Landed 均出现，最终 Grounded/Ready，无运行错误或 Stuck |
 
-这次路线验证暴露并修复了三个问题：可行走缓坡的法线曾被当作水平墙面反复清除前进速度；完整长帧覆盖范围曾一次性收集过多桥体三角形；高刷新率下曾用单个显示帧位移误判动画速度。现在保留完整的流送覆盖要求，按每次实际胶囊扫掠范围查询缓存的空间索引，单次查询仍限制 8,192 个三角形；动画依据已提交的控制器速度选择。独立 5.4° 平面用例中，六秒前进从约 3.58 米恢复到 17.60 米，55° 坡面仍被 45° 限制阻挡。
+该历史路线暴露并修复了三个问题：可行走缓坡的法线曾被当作水平墙面反复清除前进速度；完整长帧覆盖范围曾一次性收集过多桥体三角形；高刷新率下曾用单个显示帧位移误判动画速度。该版本保留完整的流送覆盖要求，按每次实际胶囊扫掠范围查询缓存的空间索引，单次查询仍限制 8,192 个三角形；动画依据已提交的控制器速度选择。独立 5.4° 平面用例使用 3 m/s 测试速度，六秒前进从约 3.58 米恢复到 17.60 米，55° 坡面仍被 45° 限制阻挡。
 
 本机原始证据位于 `E:/3dgs/output/myth-terrain-character-20261018`：`final-headless/play-validation.json`、`final-native/native-play-validation.json` 和对应 PNG，失败候选也保留用于追溯。角色沿不规则岩石滑动绕行是允许的接触响应；岩石检查以原始源三角形回放记录姿态，检验示例适配与变换，不是对同一底层碰撞算法的独立证明。以上数据不作为性能基线或整图人工验收结论。
 
@@ -225,3 +292,6 @@ Physical 材质按完整渲染视口归一化片元像素位置，再采样半�
 | [Grass Medium 01](https://polyhaven.com/a/grass_medium_01) | Rob Tuytel、Rico Cilliers | 草丛 |
 | [Fern 02](https://polyhaven.com/a/fern_02) | Rob Tuytel、Rico Cilliers | 林下与岸边蕨类 |
 | [Kloofendal 48d Partly Cloudy Pure Sky](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky) | Greg Zaal、Jarod Guest | HDR 光照与天空 |
+| [Mudeater Animated](https://opengameart.org/content/mudeater-animated) | CDmir、TinyWorlds | 默认旅行者模型、站立与行走 |
+| [Universal Animation Library Standard](https://opengameart.org/content/universal-animation-library) | Quaternius；动作贡献 Gonzalo Furnier | 跑步、起跳、空中与落地动作 |
+| [KayKit Adventurers](https://kaylousberg.itch.io/kaykit-adventurers) | Kay Lousberg | 旧骑士回退素材 |
