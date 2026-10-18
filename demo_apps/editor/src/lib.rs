@@ -11,5 +11,6 @@ pub mod previs;
 pub mod project;
 pub mod scene;
 pub mod terrain;
+pub mod terrain_preview;
 pub mod ui;
 pub mod viewport;

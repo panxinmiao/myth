@@ -95,7 +95,12 @@ fn point(x: f64, z: f64, y: f64) -> LinearPoint {
         offset_m: [x.rem_euclid(CELL_M), y, z.rem_euclid(CELL_M)],
     }
 }
-pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
+pub fn build(
+    root: &Path,
+    assets: &Path,
+    models: &[Model],
+    prototype_uri_prefix: Option<&str>,
+) -> PathBuf {
     std::fs::create_dir_all(root).unwrap();
     let mut input = SampleInput {
         tile_cells: 32,
@@ -272,21 +277,6 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
     recovery.composition = Some(composition.clone());
     let linear = bake_linear_content(&source, &composition).unwrap();
     let mut terrain = linear.terrain.clone();
-    cook::publish(
-        &mut terrain,
-        &root.join("source.myth-terrain"),
-        3,
-        PublishFault::None,
-    )
-    .unwrap();
-    let mut terrain = cook::cook(
-        &terrain,
-        &CookRecipe {
-            max_lod: 4,
-            ..Default::default()
-        },
-    )
-    .unwrap();
     let path = publish_linear_content(&linear, root).unwrap();
     terrain.root.content_refs.push(
         linear
@@ -367,7 +357,10 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
                     // Preserve Windows canonical verbatim paths as native
                     // filesystem paths; replacing their backslashes would
                     // corrupt the \\?\ prefix used for long-path support.
-                    resource_uri: assets.join(&m.file).to_string_lossy().into_owned(),
+                    resource_uri: prototype_uri_prefix.map_or_else(
+                        || assets.join(&m.file).to_string_lossy().into_owned(),
+                        |prefix| format!("{prefix}/{}", m.file.replace('\\', "/")),
+                    ),
                     binding_slot: m.slot.clone(),
                     interactive: kind == ContentKind::Tree,
                     load_distance_m: distance,
@@ -386,6 +379,23 @@ pub fn build(root: &Path, assets: &Path, models: &[Model]) -> PathBuf {
         recovery.content_sources.push(content);
         println!("Baked {label}: {} material-part instances", authored_id - 1);
     }
+    // Publish the complete source before cooking, including both content
+    // families. Source/cooked correspondence covers their reference tables too.
+    cook::publish(
+        &mut terrain,
+        &root.join("source.myth-terrain"),
+        3,
+        PublishFault::None,
+    )
+    .unwrap();
+    let mut terrain = cook::cook(
+        &terrain,
+        &CookRecipe {
+            max_lod: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let result = root.join("cedar-crossing.myth-terrain");
     cook::publish(&mut terrain, &result, 3, PublishFault::None).unwrap();
     recovery

@@ -53,6 +53,36 @@ cargo run --release --example terrain_showcase --features terrain,rdg_bench_supp
 
 整张地图编排 386 棵树（1,158 个同步材质部件）、217 个岩石、5,000 丛草和 537 丛蕨类。这些是源内容数量；某个镜头实际提交的数量还取决于各类独立的加载距离、相机位置和驻留状态。
 
+## 导出原生地图
+
+地图可保存为编辑器直接打开的 `CedarCrossing.mythscene`，无需创建 Myth Project。它包含地形绑定、植被原型、桥梁与岸边饰面、材质、灯光、环境和三个已编排相机。先按上文准备素材，再从仓库根目录导出：
+
+```powershell
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --headless --assets .local-showcase/terrain-assets --export-map .local-showcase/maps/CedarCrossing
+```
+
+导出器等待资源和三条地形流送路径就绪后保存文件并退出。目标目录内不能已有 `CedarCrossing.mythscene`；再次导出请换一个新目录，保留此前地图的手工编辑。
+
+本次工作区的地图包位于 `D:/myth/output/maps/CedarCrossing`。使用当前源码构建的编辑器打开：
+
+```powershell
+cargo run --release -p myth_editor -- "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene"
+```
+
+也可启动编辑器，选择 **File → Open**，打开同一个 `.mythscene` 文件。首次加载会通过已有的 showcase 元数据选择 **Active scene camera**；在视口相机菜单中可切换主镜头、沿河镜头和山谷俯瞰镜头。地形和植被异步加载，打开后等待流送完成。编辑器已配置通用桌面地形预览预算，以支持原始四层 2K 地表与独立植被内容；旧版编辑器需要重新构建。
+
+请整体复制或移动 `CedarCrossing` 文件夹。主文件使用相对引用，依赖包括 `CedarCrossing.mythscene.assets/` 内的原生几何与图片、`assets/` 内复制的植被原型，以及 `terrain/` 内发布的高度场、P6/P8 清单、数据页、源高度场和编辑恢复快照。只复制 `.mythscene` 会丢失资源；完整地图包打开时不再依赖原始素材缓存。源高度场及 `.myth-terrain-edit.json` 保留后续地形编辑和重建所需数据。
+
+原生场景保留标准 HDR 环境、阴影、SSAO、SSR、Bloom、色调映射和相机 AA。示例专用的空气透视 RDG pass 属于示例宿主代码，没有序列化进地图，因此远山雾感可能与 `terrain_showcase` 截图不同；原生地图不承诺与带该 pass 的示例逐像素一致。
+
+可使用真实编辑器加载路径做离屏验证，遍历地图内全部相机，等待 HF、P6、P8 稳定后输出 PNG 和驻留报告：
+
+```powershell
+cargo run --release -p myth_editor --example terrain_map -- --scene "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --output .local-showcase/map-validation --require-streaming
+```
+
+`--require-streaming` 要求实际出现树木、岩石、草蕨和线性内容，并观察到内容页加载与卸载。输出的 `terrain-map-validation.json` 记录每个相机的渲染结果、文件哈希和流送状态；该程序不修改地图。
+
 ## 场景组成与边界
 
 | 元素 | 实现 |

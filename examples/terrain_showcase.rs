@@ -1,11 +1,15 @@
 //! Cedar Crossing: a photographed-material terrain showcase with independent
 //! heightfield, vegetation and river/bridge streams. See docs/zh/guide/terrain-showcase.md.
 //! --assets CACHE --output FOLDER [--headless|--capture] [--camera 0|1|2] [--no-ssao]
+//! Native map: --features terrain,scene-io -- --headless --export-map FOLDER --assets CACHE
 //! Interactive: right mouse look, WASD fly, Q/E down/up, Shift sprint, 1/2/3 views.
 #[path = "terrain_showcase_support/bridge.rs"]
 mod bridge;
 #[path = "terrain_showcase_support/haze.rs"]
 mod haze;
+#[cfg(feature = "scene-io")]
+#[path = "terrain_showcase_support/map.rs"]
+mod map;
 #[path = "terrain_showcase_support/river.rs"]
 mod river;
 #[path = "terrain_showcase_support/mod.rs"]
@@ -29,6 +33,7 @@ struct Options {
     capture: bool,
     camera: usize,
     ssao: bool,
+    export_map: Option<PathBuf>,
 }
 fn options() -> Options {
     let args: Vec<_> = std::env::args().collect();
@@ -39,6 +44,11 @@ fn options() -> Options {
             .cloned()
     };
     let headless = args.iter().any(|s| s == "--headless");
+    let export_map = value("--export-map").map(PathBuf::from);
+    assert!(
+        export_map.is_none() || cfg!(feature = "scene-io"),
+        "Native map export requires --features terrain,scene-io"
+    );
     let assets: PathBuf = value("--assets")
         .or_else(|| std::env::var("MYTH_TERRAIN_SHOWCASE_ASSETS").ok())
         .map(PathBuf::from)
@@ -63,6 +73,7 @@ fn options() -> Options {
             .map(|s| s.parse::<usize>().expect("camera 0-2").min(2))
             .unwrap_or(0),
         ssao: !args.iter().any(|s| s == "--no-ssao"),
+        export_map,
     }
 }
 const VIEWS: [(&str, [f32; 3], [f32; 3]); 3] = [
@@ -206,11 +217,28 @@ impl Showcase {
             "Showcase assets need the fern/alpha update. Run the fetch and prepare scripts again; see the showcase guide."
         );
         std::fs::create_dir_all(&options.output).unwrap();
+        let terrain_directory = if let Some(destination) = &options.export_map {
+            assert!(
+                !destination.join("CedarCrossing.mythscene").exists(),
+                "Map already exists; choose a new export directory to preserve authored changes"
+            );
+            // P6 source manifests retain their prototype URIs independently of
+            // the scene's native prototype bindings. Keep both portable.
+            for model in &runtime.models {
+                let target = destination.join("assets").join(&model.file);
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::copy(options.assets.join(&model.file), target).unwrap();
+            }
+            destination.join("terrain")
+        } else {
+            options.output.join("terrain")
+        };
         println!("Cedar Crossing | building 512 m terrain and independent content datasets");
         let path = world::build(
-            &options.output.join("terrain"),
+            &terrain_directory,
             &options.assets,
             &runtime.models,
+            options.export_map.as_ref().map(|_| "../assets"),
         );
         engine.renderer.set_render_path(RenderPath::HighFidelity);
         let haze = haze::create(engine);
@@ -341,7 +369,18 @@ impl Showcase {
             },
             FxaaSettings::default(),
         ));
+        if options.export_map.is_some() {
+            for (name, eye, target) in VIEWS.into_iter().skip(1) {
+                let node = scene.add_camera(camera.clone());
+                scene.set_name(node, name);
+                scene
+                    .edit_node(node)
+                    .set_position_vec(Vec3::from_array(eye))
+                    .look_at(Vec3::from_array(target));
+            }
+        }
         let camera = scene.add_camera(camera);
+        scene.set_name(camera, VIEWS[0].0);
         scene.active_camera = Some(camera);
         let mut demo = Self {
             phase: options.camera,
@@ -482,7 +521,24 @@ impl Showcase {
         if self.done {
             return;
         }
+        #[cfg(feature = "scene-io")]
+        if let Some(destination) = &self.options.export_map
+            && self.settled > 120
+            && self.started.elapsed() > Duration::from_secs(3)
+        {
+            let path = destination.join("CedarCrossing.mythscene");
+            map::export(
+                engine.scene_manager.active_scene().unwrap(),
+                &engine.assets,
+                &path,
+            )
+            .expect("Native map export failed");
+            println!("Exported native map: {}", path.display());
+            self.done = true;
+            return;
+        }
         if self.options.capture
+            && self.options.export_map.is_none()
             && self.capture.is_none()
             && self.settled > 120
             && self.started.elapsed() > Duration::from_secs(3)

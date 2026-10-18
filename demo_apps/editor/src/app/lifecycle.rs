@@ -60,6 +60,8 @@ mod terrain_preview_tests;
 
 impl AppHandler for EditorApp {
     fn init(engine: &mut Engine, window: &dyn Window) -> Self {
+        crate::terrain_preview::configure(&mut engine.renderer)
+            .expect("valid desktop terrain preview profile");
         let native = native_window(window);
         let gpu = engine.renderer.wgpu_ctx().expect("initialized renderer");
         let ui_pass = UiPass::new(&gpu.device, gpu.surface_view_format, native);
