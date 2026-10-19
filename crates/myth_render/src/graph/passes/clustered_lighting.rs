@@ -1220,6 +1220,7 @@ mod tests {
             id: 1,
             color: Vec3::ONE,
             intensity: 0.00001,
+            distance_decay: 0.0,
             flags: 0,
             cast_shadows: false,
             kind: LightKind::RectArea(RectAreaLight {

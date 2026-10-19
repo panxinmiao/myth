@@ -329,6 +329,8 @@ pub struct ExtractedLight {
     pub id: u64,
     pub color: Vec3,
     pub intensity: f32,
+    /// Point/spot distance-falloff exponent; zero preserves range-only lights.
+    pub distance_decay: f32,
     pub flags: u32,
     pub cast_shadows: bool,
     pub kind: LightKind,
@@ -1236,6 +1238,7 @@ impl ExtractedScene {
                 id: light.id(),
                 color: light.color,
                 intensity: light.intensity,
+                distance_decay: light.distance_decay(),
                 flags: light.flags,
                 cast_shadows: light.cast_shadows,
                 kind: light.kind.clone(),
@@ -1938,6 +1941,7 @@ fn extracted_light_to_gpu(light: &ExtractedLight) -> GpuLightStorage {
     let mut gpu_light = GpuLightStorage {
         color: light.color,
         intensity: light.intensity,
+        decay: light.distance_decay,
         position: light.position,
         direction: light.direction,
         flags: light.flags,
@@ -3148,6 +3152,7 @@ mod tests {
             id,
             color: Vec3::ONE,
             intensity: 1.0,
+            distance_decay: 0.0,
             flags: 0,
             cast_shadows: false,
             kind: LightKind::Directional(DirectionalLight {}),
@@ -3164,6 +3169,7 @@ mod tests {
             id,
             color: Vec3::ONE,
             intensity,
+            distance_decay: 0.0,
             flags: 0,
             cast_shadows: false,
             kind: LightKind::Point(PointLight { range }),
@@ -3180,6 +3186,7 @@ mod tests {
             id,
             color: Vec3::ONE,
             intensity,
+            distance_decay: 0.0,
             flags: 0,
             cast_shadows: false,
             kind: LightKind::Spot(SpotLight {

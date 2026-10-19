@@ -4395,6 +4395,7 @@ mod tests {
             id,
             color: Vec3::ONE,
             intensity: 1.0,
+            distance_decay: 0.0,
             flags: 0,
             cast_shadows: true,
             kind,

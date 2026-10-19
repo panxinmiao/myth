@@ -178,6 +178,7 @@ pub struct Light {
     pub flags: u32,
     pub color: Vec3,
     pub intensity: f32, // Suggestion: specify units, e.g. in PBR: Point uses Candela, Directional uses Lux
+    distance_decay: f32,
     pub kind: LightKind,
 
     pub cast_shadows: bool,
@@ -185,6 +186,36 @@ pub struct Light {
 }
 
 impl Light {
+    /// Distance-falloff exponent for point and spot lights.
+    ///
+    /// `0.0` retains the range-only attenuation used by existing scenes;
+    /// `2.0` selects inverse-square falloff before the smooth range cutoff.
+    /// Directional and rectangular area lights ignore this value.
+    /// The value is always finite and nonnegative.
+    #[inline]
+    #[must_use]
+    pub const fn distance_decay(&self) -> f32 {
+        self.distance_decay
+    }
+
+    /// Sets the point/spot distance-falloff exponent. Non-finite or negative
+    /// values fall back to `0.0` (range-only attenuation).
+    #[inline]
+    pub fn set_distance_decay(&mut self, decay: f32) {
+        self.distance_decay = if decay.is_finite() && decay >= 0.0 {
+            decay
+        } else {
+            0.0
+        };
+    }
+
+    /// Configures distance falloff; see [`Self::set_distance_decay`].
+    #[must_use]
+    pub fn with_distance_decay(mut self, decay: f32) -> Self {
+        self.set_distance_decay(decay);
+        self
+    }
+
     /// Returns the unique identifier for this light.
     #[inline]
     #[must_use]
@@ -214,6 +245,7 @@ impl Light {
             flags: 0,
             color,
             intensity,
+            distance_decay: 0.0,
             kind: LightKind::Directional(DirectionalLight {
                 // cascades: 4,
             }),
@@ -231,6 +263,7 @@ impl Light {
             flags: 0,
             color,
             intensity,
+            distance_decay: 0.0,
             kind: LightKind::Point(PointLight { range }),
             cast_shadows: false,
             shadow: Some(ShadowConfig::default()),
@@ -256,6 +289,7 @@ impl Light {
             flags: 0,
             color,
             intensity,
+            distance_decay: 0.0,
             kind: LightKind::RectArea(RectAreaLight {
                 width,
                 height,
@@ -281,6 +315,7 @@ impl Light {
             flags: 0,
             color,
             intensity,
+            distance_decay: 0.0,
             kind: LightKind::Spot(SpotLight {
                 range,
                 inner_cone,

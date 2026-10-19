@@ -5204,6 +5204,7 @@ mod tests {
             id: 42,
             color: Vec3::ONE,
             intensity: 1.0,
+            distance_decay: 0.0,
             flags: 0,
             cast_shadows: true,
             kind: myth_scene::Light::new_rect_area(Vec3::ONE, 1.0, 2.0, 2.0, 10.0).kind,

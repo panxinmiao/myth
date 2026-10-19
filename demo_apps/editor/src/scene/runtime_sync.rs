@@ -362,6 +362,7 @@ pub fn patch(
         // Keep the runtime light UUID stable for shadow history and caches.
         light.color = prepared.color;
         light.intensity = prepared.intensity;
+        light.set_distance_decay(prepared.distance_decay());
         light.kind = prepared.kind;
         light.flags = prepared.flags;
         light.cast_shadows = prepared.cast_shadows;

@@ -440,6 +440,10 @@ impl ShadowDocument {
 pub struct LightDocument {
     pub color: [f32; 3],
     pub intensity: f32,
+    /// Point/spot falloff exponent. Missing values in older scenes retain
+    /// range-only attenuation; 2.0 selects inverse-square attenuation.
+    #[serde(default)]
+    pub distance_decay: f32,
     pub flags: u32,
     pub kind: LightKindDocument,
     pub cast_shadows: bool,
@@ -465,6 +469,7 @@ impl LightDocument {
         let value = Self {
             color: light.color.to_array(),
             intensity: light.intensity,
+            distance_decay: light.distance_decay(),
             flags: light.flags,
             kind,
             cast_shadows: light.cast_shadows,
@@ -476,6 +481,11 @@ impl LightDocument {
     pub fn validate(&self) -> Result<()> {
         finite(&self.color, "light color")?;
         finite(&[self.intensity], "light intensity")?;
+        finite(&[self.distance_decay], "light distance decay")?;
+        require(
+            self.distance_decay >= 0.0,
+            "light distance decay must be nonnegative",
+        )?;
         match self.kind {
             LightKindDocument::Directional => {}
             LightKindDocument::Point { range } => finite(&[range], "point light range")?,
@@ -513,6 +523,7 @@ impl LightDocument {
             } => Light::new_rect_area(c, self.intensity, width, height, range),
         };
         light.flags = self.flags;
+        light.set_distance_decay(self.distance_decay);
         light.cast_shadows = self.cast_shadows;
         light.shadow = self.shadow.as_ref().map(ShadowDocument::to_runtime);
         Ok(light)
