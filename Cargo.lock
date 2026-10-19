@@ -3813,17 +3813,21 @@ version = "0.3.0"
 dependencies = [
  "bytemuck",
  "half",
+ "image",
  "log",
  "myth-engine",
  "myth_dev_utils",
+ "myth_egui",
  "myth_resources",
  "myth_scene_io",
  "parking_lot",
+ "pollster",
  "serde",
  "serde_json",
  "wasm-bindgen",
  "web-sys",
  "wgpu",
+ "winit",
 ]
 
 [[package]]

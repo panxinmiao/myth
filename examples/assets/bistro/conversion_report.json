@@ -1,0 +1,812 @@
+{
+  "recipe_version": 2,
+  "glb_sha256": "257074682928ae4752ee34585c0e1f741fd4787e903443d034eb03c6e04c889b",
+  "glb_bytes": 368951580,
+  "material_count": 132,
+  "embedded_image_count": 172,
+  "mesh_count": 1296,
+  "source_readme_triangle_count": 2832120,
+  "blender_import_triangle_count": 2829226,
+  "glb_unique_triangles": 2829226,
+  "glb_instanced_triangles": 2829226,
+  "triangle_preservation_matches_blender_import": true,
+  "source_archive_sha256": "0d50e3c724c6c5da19f8eb99ad3f53e36fec37ffa2df9621f9ccf0603f3934e1",
+  "materials": [
+    {
+      "name": "Vespa_Headlight",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Foliage_Leaves.DoubleSided",
+      "alpha_mode": "MASK",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Foliage_Trunk",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "Vespa_Odometer_Glass",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "Vespa",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Vespa_Odometer",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Foliage_Bux_Hedges46.DoubleSided",
+      "alpha_mode": "MASK",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Foliage_Ivy_leaf_a.DoubleSided",
+      "alpha_mode": "MASK",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Foliage_Ivy_branches",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Foliage_Linde_Tree_Large_Trunk",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Foliage_Linde_Tree_Large_Orange_Leaves.DoubleSided",
+      "alpha_mode": "MASK",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "Foliage_Linde_Tree_Large_Green_Leaves.DoubleSided",
+      "alpha_mode": "MASK",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "Antenna_Metal",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Antenna_Plastic_Blue",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Antenna_Plastic",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Ashtray",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Awnings_Hotel_Fabric",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Awnings_Fabric",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Awnings_Beams",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Bistro_Sign_Main",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Bistro_Sign_Letters",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "Banner_Metal",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Bollards",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Wood_Painted3",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Concrete_Smooth",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Focus_Ornament",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Metal_Pipe",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Metal",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Wood_Polished",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Spotlight_Glass_Emissive",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": true
+    },
+    {
+      "name": "MASTER_Focus",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Light_Bulb",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Concrete_Plaster1_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Grain_Metal",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Glass_Exterior",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Forge_Metal",
+      "alpha_mode": "MASK",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Roofing_Shingle_Green",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Glass_Dirty_MASKED",
+      "alpha_mode": "MASK",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Concrete",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Concrete_Yellow",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Curtains",
+      "alpha_mode": "MASK",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Roofing_Shingle_Grey",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Concrete_Grooved",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Emissive_StreetLight",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": true
+    },
+    {
+      "name": "MASTER_Bistro_Main_Door",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Glass_Dirty",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Trim_Cornice",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Side_Letters",
+      "alpha_mode": "MASK",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Plastic",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Concrete1",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Doors",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Brick_Large_Beige_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Wood_Brown",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Brick_Small_Red_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Wood_Painted_Green",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Concrete_Plaster",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Black_Metal",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Brick_Large_White",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Building_Details",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Wood_Painted_Cyan",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Brick_Small_Red",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Roofing_Metal_01",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Room_Interior",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Awning_Beams",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Boulangerie",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Frosted_Glass",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Awning_Fabric_Cyan",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Concrete_White",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Bronze_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Awning_Fabric_Red",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Book_Covers",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Concrete_Smooth_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Wood_Painted_Green_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Rollup_Door",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MASTER_Details_Dark",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Paris_Chair_01",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Concrete",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Plaster",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Concrete2",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Chimneys_Metal",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Concrete_Striped",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "ElectricBox",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Foliage_Paris_Flowers",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Foliage_Flowers.DoubleSided",
+      "alpha_mode": "MASK",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Paris_LiquorBottle_01_Glass_Wine",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "Paris_LiquorBottle_01_Caps",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Paris_LiquorBottle_01_Labels",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "Balcony_Concrete",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Balcony_Trims",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Balcony_Ornaments",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Balcony_Green_Wood",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "MenuSign_01",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MenuSign_02_Mesh",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "MenuSign_02_Glass",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "NapkinHolder",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "Plantpots",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Shopsign_Bakery",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Shopsign_Ties_Shop",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Shopsign_Book_Store_Emissive",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": true
+    },
+    {
+      "name": "Shopsign_Pharmacy_Emissive",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": true
+    },
+    {
+      "name": "Sidewalkbarrier",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Pavement_Curbstones",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Pavement_Cobblestone_Small_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Pavement_Cobblestone_Big_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Pavement_Brick_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Pavement_Cobblestone_02",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Pavement_Ground_Wet",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Pavement_Cobblestone_Wet_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Pavement_Cobblestone_Wet_Leaves_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Pavement_Cobble_Leaves_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Pavement_Cobblestone_01_BLENDSHADER",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Concrete3",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Streetlight_Metal",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Streetlight_Chains",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Paris_StringLights_01_White_Color",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "Streetlight_Support_Bulb",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "Paris_StreetPivot",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Paris_StreetSign_01",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Paris_Table_Terrace",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Paris_TrafficSign_A",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Trashcan",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Spotlight_Main",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Spotlight_Emissive",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": false
+    },
+    {
+      "name": "LanternEmissive",
+      "alpha_mode": "MASK",
+      "normal_green_flipped": true,
+      "emissive": true
+    },
+    {
+      "name": "Pavement_Manhole_Cover",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Stringlights",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": true,
+      "emissive": false
+    },
+    {
+      "name": "Paris_StringLights_01_Orange_Color_Emissive",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": true
+    },
+    {
+      "name": "Paris_StringLights_01_Red_Color_Emissive",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": true
+    },
+    {
+      "name": "Paris_StringLights_01_White_Color_Emissive",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": true
+    },
+    {
+      "name": "Paris_StringLights_01_Pink_Color_Emissive",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": true
+    },
+    {
+      "name": "Paris_StringLights_01_Blue_Color_Emissive",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": true
+    },
+    {
+      "name": "Paris_StringLights_01_Green_Color_Emissive",
+      "alpha_mode": "OPAQUE",
+      "normal_green_flipped": false,
+      "emissive": true
+    }
+  ],
+  "normal_conversion": "BC5 positive Z reconstructed; DirectX -> OpenGL green=255-green; encoded bytes remain linear",
+  "occlusion_policy": "Source exterior ORM red channels are all zero; treat as unset AO rather than black occlusion. Metal/rough G/B preserved.",
+  "glass_policy": "Exterior source base-color alpha is opaque; exterior glazing kept opaque and reflective, MASKED source glass retains source alpha.",
+  "texture_max_size": 1024
+}

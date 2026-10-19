@@ -1,6 +1,6 @@
 # Showcase collection
 
-The `showcase` Cargo package contains six independently built viewers. Each scene keeps its own composition, controls, web page and gallery entry.
+The `showcase` Cargo package contains six gallery viewers and a desktop Bistro exterior viewer. Each scene keeps its own composition and controls; the six gallery scenes also retain independent web pages and entries.
 
 | Scene | Binary / gallery ID | Local viewer |
 | --- | --- | --- |
@@ -10,12 +10,14 @@ The `showcase` Cargo package contains six independently built viewers. Each scen
 | [Lantern Court](scenes/lantern_court/README.md) | `lantern_court` | `/gallery/lantern_court/` |
 | [Memory Grove](scenes/memory_grove/README.md) | `memory_grove` | `/gallery/memory_grove/` |
 | [Lumen Tides](scenes/lumen_tides/README.md) | `lumen_tides` | `/gallery/lumen_tides/` |
+| [Bistro Night](scenes/bistro/README.md) | `bistro` (desktop) | Native window |
 
 Run commands from the repository root:
 
 ```powershell
 cargo run -p showcase --bin myth_orrery --release
 cargo run -p showcase --bin memory_grove --release --features 3dgs
+cargo run -p showcase --bin bistro --release
 cargo xtask build-app lantern_court --release
 ```
 

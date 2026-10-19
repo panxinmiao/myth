@@ -1,0 +1,6745 @@
+{
+  "schema_version": 1,
+  "id": 2,
+  "name": "方案 2 · Bistro 参考夜景",
+  "description": "参照所提供的 Bistro 夜景图调校：压暗上层建筑和店面泛白，减少彩灯溢色；以柔和夜空补光和道路聚光保持石板路细节，保留左墙暖灯池，并让暖雾从远处渐入。非 Filament 原始参数。",
+  "base_asset_sha256": "257074682928ae4752ee34585c0e1f741fd4787e903443d034eb03c6e04c889b",
+  "source_light_scale": 0.5,
+  "local_shadow_budget": 6,
+  "fixtures": [
+    {
+      "name": "Bistro_Research_Exterior_Paris_BistroFrontBanner_01_4131:Bistro_Sign_Letters:0",
+      "kind": "point",
+      "position": [
+        -2.63154115625,
+        5.9647311875,
+        -1.6952601406249999
+      ],
+      "color": [
+        1,
+        0.012,
+        0.004
+      ],
+      "intensity": 2.1,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_0360f77:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        -0.124003,
+        6.592218,
+        -10.159317
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        -1.255587,
+        5.060127,
+        -10.769412
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_0600d1f:MASTER_Light_Bulb:0",
+      "kind": "point",
+      "position": [
+        5.758957,
+        6.622157,
+        4.466614
+      ],
+      "color": [
+        1,
+        0.84,
+        0.6
+      ],
+      "intensity": 1.4,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_0e5916b:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        2.050385,
+        6.592229,
+        3.037991
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        1.57755,
+        5.060138,
+        4.23345
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_1522daf:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        4.86037,
+        3.842398,
+        -42.435959
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        4.859579,
+        1.842402,
+        -42.439941
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_1cbefde:MASTER_Light_Bulb:0",
+      "kind": "point",
+      "position": [
+        -2.87788,
+        4.307186,
+        -3.578867
+      ],
+      "color": [
+        1,
+        0.84,
+        0.6
+      ],
+      "intensity": 1.4,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_220394a:MASTER_Light_Bulb:0",
+      "kind": "point",
+      "position": [
+        2.087574,
+        6.62216,
+        3.02182
+      ],
+      "color": [
+        1,
+        0.84,
+        0.6
+      ],
+      "intensity": 1.4,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_384d052:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        8.910153,
+        6.592229,
+        5.751209
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        8.43732,
+        5.06014,
+        6.946671
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_4ede27c:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        11.573164,
+        4.857486,
+        -51.066174
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        11.572373,
+        2.85749,
+        -51.070156
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_592ff99:MASTER_Light_Bulb:0",
+      "kind": "point",
+      "position": [
+        -0.091111,
+        6.622146,
+        -10.130891
+      ],
+      "color": [
+        1,
+        0.84,
+        0.6
+      ],
+      "intensity": 1.4,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_6558b0a:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        3.376845,
+        6.592219,
+        -16.652548
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        2.245256,
+        5.060134,
+        -17.262648
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_675a074:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        42.307251,
+        3.841383,
+        40.044113
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        42.303917,
+        1.841386,
+        40.046143
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_71fe44e:Emissive_StreetLight:0",
+      "kind": "spot",
+      "position": [
+        55.39011,
+        4.2726,
+        23.392668
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": [
+        55.39011,
+        -0.7274000000000003,
+        23.392668
+      ],
+      "inner_cone": 0.55,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_789e870:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        5.797188,
+        5.168534,
+        -19.827551
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        6.981869,
+        3.905499,
+        -18.826914
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_7a01338:Emissive_StreetLight:0",
+      "kind": "spot",
+      "position": [
+        17.313805,
+        4.321836,
+        -34.062084
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": [
+        17.313805,
+        -0.6781639999999998,
+        -34.062084
+      ],
+      "inner_cone": 0.55,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_7b38291:MASTER_Light_Bulb:0",
+      "kind": "point",
+      "position": [
+        -1.866086,
+        6.622135,
+        -6.838717
+      ],
+      "color": [
+        1,
+        0.84,
+        0.6
+      ],
+      "intensity": 1.4,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_802b95e:Emissive_StreetLight:0",
+      "kind": "spot",
+      "position": [
+        19.532421,
+        4.26895,
+        -37.864628
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": [
+        19.532421,
+        -0.7310499999999998,
+        -37.864628
+      ],
+      "inner_cone": 0.55,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_899525f:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        1.504318,
+        6.59222,
+        -13.179466
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        0.372732,
+        5.06013,
+        -13.789561
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_8af7113:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        6.349969,
+        3.842398,
+        -43.928478
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        6.349178,
+        1.842402,
+        -43.932461
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_9058caa:MASTER_Light_Bulb:0",
+      "kind": "point",
+      "position": [
+        3.409739,
+        6.622149,
+        -16.624119
+      ],
+      "color": [
+        1,
+        0.84,
+        0.6
+      ],
+      "intensity": 1.4,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_96e9a92:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        44.271469,
+        3.841383,
+        40.814445
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        44.268135,
+        1.841386,
+        40.816475
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_98689fa:MASTER_Light_Bulb:0",
+      "kind": "point",
+      "position": [
+        -0.695927,
+        4.329202,
+        1.206596
+      ],
+      "color": [
+        1,
+        0.84,
+        0.6
+      ],
+      "intensity": 1.4,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_99903c8:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        40.374893,
+        3.841383,
+        39.170479
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        40.371559,
+        1.841386,
+        39.172508
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_a58ece0:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        -2.884624,
+        4.267488,
+        -3.583938
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        -3.186744,
+        2.295912,
+        -3.436929
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_afcc751:Emissive_StreetLight:0",
+      "kind": "spot",
+      "position": [
+        51.340553,
+        4.272598,
+        21.720028
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": [
+        51.340553,
+        -0.7274019999999997,
+        21.720028
+      ],
+      "inner_cone": 0.55,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_b6c0a7c:MASTER_Light_Bulb:0",
+      "kind": "point",
+      "position": [
+        12.427583,
+        6.622161,
+        7.104223
+      ],
+      "color": [
+        1,
+        0.84,
+        0.6
+      ],
+      "intensity": 1.4,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_b97cabf:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        11.622643,
+        5.168533,
+        -27.012844
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        12.807324,
+        3.905499,
+        -26.012207
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_bc12d81:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        33.84166,
+        4.85786,
+        37.408989
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        33.838326,
+        2.857863,
+        37.411018
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_c5db280:MASTER_Light_Bulb:0",
+      "kind": "point",
+      "position": [
+        1.53721,
+        6.622144,
+        -13.151039
+      ],
+      "color": [
+        1,
+        0.84,
+        0.6
+      ],
+      "intensity": 1.4,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_c7f7425:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        12.388144,
+        6.592229,
+        7.126843
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        11.915312,
+        5.06014,
+        8.322306
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_c91e4c9:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        -1.898976,
+        6.592219,
+        -6.867166
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        -3.030565,
+        5.060133,
+        -7.477263
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_c964fa9:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        7.71229,
+        3.842397,
+        -45.533321
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        7.711499,
+        1.842401,
+        -45.537304
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_cb51e4a:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        -0.718328,
+        4.284746,
+        1.19495
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        -1.020448,
+        2.31317,
+        1.341959
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_d8b23c4:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        5.719521,
+        6.592229,
+        4.489233
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        5.246689,
+        5.060137,
+        5.684693
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Building_01_paris_buildi_f800b08:MASTER_Light_Bulb:0",
+      "kind": "point",
+      "position": [
+        8.94959,
+        6.622161,
+        5.728589
+      ],
+      "color": [
+        1,
+        0.84,
+        0.6
+      ],
+      "intensity": 1.4,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_ShopSign_01D_6165:Shopsign_Book_Store_Emissive:0",
+      "kind": "point",
+      "position": [
+        20.236097,
+        4.977341,
+        -40.901287
+      ],
+      "color": [
+        1,
+        0.012,
+        0.004
+      ],
+      "intensity": 4.5,
+      "range": 3,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_ShopSign_01E_6167:Shopsign_Pharmacy_Emissive:0",
+      "kind": "point",
+      "position": [
+        17.565138,
+        6.688482,
+        -54.12476
+      ],
+      "color": [
+        0.01,
+        1,
+        0.004
+      ],
+      "intensity": 3.75,
+      "range": 4,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 4,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a_6313:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -6.931544,
+        6.920679,
+        -6.704749
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": true,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a__6315:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        5.976518,
+        6.928719,
+        -34.014503
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a___10__6317:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        78.924408,
+        6.928719,
+        54.972511
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a___11__6319:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        56.163658,
+        6.928718,
+        29.314281
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a___2__6321:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -33.309013,
+        6.92872,
+        -29.183699
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a___3__6323:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -15.44381,
+        6.928718,
+        3.339369
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": true,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a___4__6325:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -3.341258,
+        6.928717,
+        7.440589
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": true,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a___5__6327:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -2.810815,
+        6.928717,
+        16.063881
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a___6__6329:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        12.502874,
+        6.928717,
+        13.853878
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a___7__6331:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        34.527252,
+        6.928717,
+        30.11157
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a___8__6333:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        53.289261,
+        6.928719,
+        38.557961
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_Streetlight_Glass_01a___9__6335:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        62.076565,
+        6.928719,
+        54.314148
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B_6337:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -21.437498,
+        6.328262,
+        1.940647
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": true,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B__6339:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -27.611263,
+        6.328264,
+        -6.057794
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": true,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___10__6341:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        28.839149,
+        7.036559,
+        -66.506676
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___11__6343:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        28.249752,
+        7.036558,
+        -55.047207
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___12__6345:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        14.37104,
+        7.151365,
+        -32.13308
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___13__6347:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        48.012177,
+        6.353979,
+        21.604755
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___14__6349:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        39.141441,
+        7.237208,
+        37.066399
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___15__6351:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        33.221565,
+        6.353981,
+        20.411352
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___2__6353:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -32.270668,
+        6.328264,
+        -11.500896
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___3__6355:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -39.335552,
+        6.306974,
+        -18.894678
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___4__6357:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -45.622585,
+        5.139378,
+        -27.509251
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___5__6359:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -43.025826,
+        5.139378,
+        -33.695229
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___6__6361:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -28.370651,
+        6.333484,
+        -23.906727
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___7__6363:Emissive_StreetLight:0",
+      "kind": "spot",
+      "position": [
+        -19.1005,
+        6.328264,
+        -15.389856
+      ],
+      "color": [
+        1,
+        0.72,
+        0.38
+      ],
+      "intensity": 50,
+      "range": 9,
+      "target": [
+        -17.6005,
+        1.828264,
+        -14.389856
+      ],
+      "inner_cone": 0.45,
+      "outer_cone": 1.0,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___8__6365:Emissive_StreetLight:0",
+      "kind": "spot",
+      "position": [
+        -13.491469,
+        6.370993,
+        -18.260317
+      ],
+      "color": [
+        1,
+        0.72,
+        0.38
+      ],
+      "intensity": 42,
+      "range": 9,
+      "target": [
+        -11.991469,
+        1.870993,
+        -17.260317
+      ],
+      "inner_cone": 0.45,
+      "outer_cone": 1.0,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Paris_StreetLight_Glass_01B___9__6367:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -3.393743,
+        6.631679,
+        -29.250395
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 14.625,
+      "range": 9,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 9,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Spotlights_6517:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        -35.030647,
+        13.814587,
+        -14.060136
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        -34.514469,
+        11.935143,
+        -14.508745
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Spotlights_6517:Spotlight_Glass_Emissive:1",
+      "kind": "spot",
+      "position": [
+        -41.003819,
+        13.814587,
+        -20.953152
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        -40.487743,
+        11.935144,
+        -21.401888
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Spotlights_6517:Spotlight_Glass_Emissive:2",
+      "kind": "spot",
+      "position": [
+        19.69631,
+        5.487216,
+        -40.142059
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        19.69631,
+        3.487216,
+        -40.142059
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Spotlights_6519:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        15.728403,
+        5.466149,
+        -33.500984
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        15.728403,
+        3.466149,
+        -33.500984
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Spotlights_6521:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        -19.879251,
+        13.83007,
+        3.659661
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        -19.363062,
+        11.950615,
+        3.21111
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": true,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Spotlights_6523:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        -25.856861,
+        13.83007,
+        -3.288261
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        -25.356678,
+        11.950588,
+        -3.754484
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Research_Exterior_Spotlights_6525:Spotlight_Glass_Emissive:0",
+      "kind": "spot",
+      "position": [
+        -29.458519,
+        13.814586,
+        -9.381246
+      ],
+      "color": [
+        1,
+        0.8,
+        0.55
+      ],
+      "intensity": 5.5,
+      "range": 5.2,
+      "target": [
+        -28.950378,
+        11.935101,
+        -9.838772
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.8,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 5.2,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Lantern_Wind_21:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        7.364356,
+        3.880183,
+        5.28248
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 0,
+      "range": 6,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 6,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Lantern_Wind_22:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        2.951284,
+        3.889184,
+        3.53675
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 0,
+      "range": 6,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 6,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Lantern_Wind_23:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -1.796515,
+        3.871106,
+        -7.522321
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 0,
+      "range": 6,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 6,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Lantern_Wind_24:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        -0.080913,
+        3.828999,
+        -11.52255
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 0,
+      "range": 6,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 6,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Lantern_Wind_25:Emissive_StreetLight:0",
+      "kind": "point",
+      "position": [
+        11.721465,
+        3.838216,
+        6.694699
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 0,
+      "range": 6,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 6,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_14:Paris_StringLights_01_Orange_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        8.943918,
+        7.996957,
+        17.853151
+      ],
+      "color": [
+        1,
+        0.68,
+        0.21
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_14:Paris_StringLights_01_Red_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        12.888206,
+        6.930192,
+        8.217457
+      ],
+      "color": [
+        1,
+        0.015,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_14:Paris_StringLights_01_Red_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        11.299428,
+        6.967775,
+        12.08831
+      ],
+      "color": [
+        1,
+        0.015,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_14:Paris_StringLights_01_Red_Color_Emissive:2",
+      "kind": "point",
+      "position": [
+        7.432558,
+        9.322994,
+        21.569736
+      ],
+      "color": [
+        1,
+        0.015,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_14:Paris_StringLights_01_White_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        12.094164,
+        6.884411,
+        10.150309
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_14:Paris_StringLights_01_White_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        8.164783,
+        8.610697,
+        19.767267
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_14:Paris_StringLights_01_Pink_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        9.734081,
+        7.517456,
+        15.915745
+      ],
+      "color": [
+        1,
+        0.005,
+        0.7
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_14:Paris_StringLights_01_Blue_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        10.52191,
+        7.175845,
+        13.987701
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_15:Paris_StringLights_01_Orange_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -5.898286,
+        7.728711,
+        12.770995
+      ],
+      "color": [
+        1,
+        0.68,
+        0.21
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_15:Paris_StringLights_01_Green_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        0.531056,
+        6.998034,
+        3.539284
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_15:Paris_StringLights_01_Green_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -2.039388,
+        6.872224,
+        7.239094
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_15:Paris_StringLights_01_Green_Color_Emissive:2",
+      "kind": "point",
+      "position": [
+        -8.407063,
+        8.991508,
+        16.352259
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_15:Paris_StringLights_01_White_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -0.750418,
+        6.86598,
+        5.385283
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_15:Paris_StringLights_01_White_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -7.188164,
+        8.304861,
+        14.613868
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_15:Paris_StringLights_01_Pink_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -4.59719,
+        7.297549,
+        10.908886
+      ],
+      "color": [
+        1,
+        0.005,
+        0.7
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_15:Paris_StringLights_01_Blue_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -3.306668,
+        7.013881,
+        9.058805
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_18:Paris_StringLights_01_Blue_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -11.951983,
+        7.348016,
+        -12.872214
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_18:Paris_StringLights_01_Red_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -2.655797,
+        7.191371,
+        -7.666059
+      ],
+      "color": [
+        1,
+        0.015,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_18:Paris_StringLights_01_Red_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -6.369372,
+        6.857948,
+        -9.727038
+      ],
+      "color": [
+        1,
+        0.015,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_18:Paris_StringLights_01_Red_Color_Emissive:2",
+      "kind": "point",
+      "position": [
+        -15.586516,
+        8.33562,
+        -14.951498
+      ],
+      "color": [
+        1,
+        0.015,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_18:Paris_StringLights_01_Green_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -4.506664,
+        6.959445,
+        -8.690158
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_18:Paris_StringLights_01_Green_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -13.820142,
+        7.786504,
+        -13.937696
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_18:Paris_StringLights_01_White_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -10.068679,
+        7.047852,
+        -11.804802
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_18:Paris_StringLights_01_Pink_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -8.201717,
+        6.886585,
+        -10.753099
+      ],
+      "color": [
+        1,
+        0.005,
+        0.7
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_19:Paris_StringLights_01_Orange_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -8.459215,
+        7.212836,
+        -17.119896
+      ],
+      "color": [
+        1,
+        0.68,
+        0.21
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_19:Paris_StringLights_01_Orange_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -0.543227,
+        7.12703,
+        -11.228835
+      ],
+      "color": [
+        1,
+        0.68,
+        0.21
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_19:Paris_StringLights_01_Orange_Color_Emissive:2",
+      "kind": "point",
+      "position": [
+        -3.708146,
+        6.794826,
+        -13.560637
+      ],
+      "color": [
+        1,
+        0.68,
+        0.21
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_19:Paris_StringLights_01_Orange_Color_Emissive:3",
+      "kind": "point",
+      "position": [
+        -11.547814,
+        8.103703,
+        -19.473465
+      ],
+      "color": [
+        1,
+        0.68,
+        0.21
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_19:Paris_StringLights_01_Blue_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -2.12109,
+        6.900612,
+        -12.387445
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_19:Paris_StringLights_01_Blue_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -10.047234,
+        7.606756,
+        -18.325874
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_19:Paris_StringLights_01_Pink_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -6.857352,
+        6.947034,
+        -15.911844
+      ],
+      "color": [
+        1,
+        0.005,
+        0.7
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_19:Paris_StringLights_01_Red_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -5.268462,
+        6.809664,
+        -14.721683
+      ],
+      "color": [
+        1,
+        0.015,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_20:Paris_StringLights_01_Orange_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -4.106751,
+        8.126974,
+        -22.709774
+      ],
+      "color": [
+        1,
+        0.68,
+        0.21
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_20:Paris_StringLights_01_Blue_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        2.572974,
+        7.189005,
+        -16.712105
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_20:Paris_StringLights_01_Blue_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -0.124927,
+        7.229196,
+        -19.108341
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_20:Paris_StringLights_01_Blue_Color_Emissive:2",
+      "kind": "point",
+      "position": [
+        -6.64923,
+        9.276202,
+        -25.053913
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_20:Paris_StringLights_01_Blue_Color_Emissive:3",
+      "kind": "point",
+      "position": [
+        -1.441718,
+        7.412183,
+        -20.290522
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_20:Paris_StringLights_01_White_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        1.22342,
+        7.1535,
+        -17.906462
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_20:Paris_StringLights_01_White_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -5.418745,
+        8.659276,
+        -23.914734
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_20:Paris_StringLights_01_Pink_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -2.773533,
+        7.710207,
+        -21.494934
+      ],
+      "color": [
+        1,
+        0.005,
+        0.7
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_21:Paris_StringLights_01_Orange_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -10.759905,
+        7.390071,
+        7.776956
+      ],
+      "color": [
+        1,
+        0.68,
+        0.21
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_21:Paris_StringLights_01_Green_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -1.074225,
+        7.35779,
+        2.007951
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_21:Paris_StringLights_01_Green_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -4.922868,
+        6.953348,
+        4.317927
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_21:Paris_StringLights_01_Green_Color_Emissive:2",
+      "kind": "point",
+      "position": [
+        -14.594723,
+        8.37897,
+        10.019788
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_21:Paris_StringLights_01_White_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -2.989006,
+        7.086923,
+        3.160156
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_21:Paris_StringLights_01_White_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -12.727421,
+        7.8255,
+        8.930722
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_21:Paris_StringLights_01_Pink_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -8.78378,
+        7.100641,
+        6.611893
+      ],
+      "color": [
+        1,
+        0.005,
+        0.7
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_21:Paris_StringLights_01_Blue_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -6.831869,
+        6.957354,
+        5.455074
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_22:Paris_StringLights_01_Orange_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -15.606633,
+        6.405868,
+        0.706935
+      ],
+      "color": [
+        1,
+        0.68,
+        0.21
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_22:Paris_StringLights_01_Green_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -4.028349,
+        7.266822,
+        -3.128048
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_22:Paris_StringLights_01_Green_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -8.613607,
+        6.482271,
+        -1.633795
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_22:Paris_StringLights_01_Green_Color_Emissive:2",
+      "kind": "point",
+      "position": [
+        -20.226868,
+        7.100012,
+        2.294527
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_22:Paris_StringLights_01_White_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -6.307037,
+        6.80264,
+        -2.389566
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_22:Paris_StringLights_01_White_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        -17.974461,
+        6.685724,
+        1.516376
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_22:Paris_StringLights_01_Pink_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -13.233917,
+        6.281613,
+        -0.095555
+      ],
+      "color": [
+        1,
+        0.005,
+        0.7
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_22:Paris_StringLights_01_Blue_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        -10.895547,
+        6.310078,
+        -0.878102
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_23:Paris_StringLights_01_Orange_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        1.150651,
+        4.844193,
+        17.327793
+      ],
+      "color": [
+        1,
+        0.68,
+        0.21
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_23:Paris_StringLights_01_Green_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        5.494522,
+        5.286047,
+        6.934021
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_23:Paris_StringLights_01_Green_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        3.773315,
+        4.692927,
+        11.05679
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_23:Paris_StringLights_01_Green_Color_Emissive:2",
+      "kind": "point",
+      "position": [
+        -0.580548,
+        5.646028,
+        21.459867
+      ],
+      "color": [
+        0.015,
+        1,
+        0.004
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_23:Paris_StringLights_01_White_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        4.638996,
+        4.921263,
+        8.983979
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_23:Paris_StringLights_01_White_Color_Emissive:1",
+      "kind": "point",
+      "position": [
+        0.263269,
+        5.183597,
+        19.446573
+      ],
+      "color": [
+        1,
+        0.91,
+        0.73
+      ],
+      "intensity": 0.75,
+      "range": 3.0,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 3.0,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_23:Paris_StringLights_01_Pink_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        2.040198,
+        4.651306,
+        15.202299
+      ],
+      "color": [
+        1,
+        0.005,
+        0.7
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "StringLight_Wind_23:Paris_StringLights_01_Blue_Color_Emissive:0",
+      "kind": "point",
+      "position": [
+        2.917189,
+        4.603476,
+        13.105322
+      ],
+      "color": [
+        0.018,
+        0.065,
+        1
+      ],
+      "intensity": 0.4,
+      "range": 2.5,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 2.5,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Lantern_Wind_21:LanternEmissive:combined",
+      "kind": "point",
+      "position": [
+        7.265394333333333,
+        4.59995,
+        5.241928000000001
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 13.0,
+      "range": 6,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 6,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Lantern_Wind_22:LanternEmissive:combined",
+      "kind": "point",
+      "position": [
+        2.8312423333333334,
+        4.605198333333333,
+        3.4875640000000003
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 13.0,
+      "range": 6,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 6,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Lantern_Wind_23:LanternEmissive:combined",
+      "kind": "point",
+      "position": [
+        -1.7767583333333334,
+        4.597597333333333,
+        -7.558659
+      ],
+      "color": [
+        1,
+        0.72,
+        0.42
+      ],
+      "intensity": 20,
+      "range": 6,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 6,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Lantern_Wind_24:LanternEmissive:combined",
+      "kind": "point",
+      "position": [
+        -0.04088266666666667,
+        4.551833,
+        -11.596138666666667
+      ],
+      "color": [
+        1,
+        0.72,
+        0.42
+      ],
+      "intensity": 20,
+      "range": 6,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 6,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Lantern_Wind_25:LanternEmissive:combined",
+      "kind": "point",
+      "position": [
+        11.661408666666667,
+        4.562989000000001,
+        6.670208333333332
+      ],
+      "color": [
+        1,
+        0.82,
+        0.58
+      ],
+      "intensity": 13.0,
+      "range": 6,
+      "target": null,
+      "inner_cone": 0.45,
+      "outer_cone": 1.05,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 6,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Road_Fill_Near",
+      "kind": "spot",
+      "position": [
+        -13,
+        5.5,
+        -3.5
+      ],
+      "color": [
+        1,
+        0.9,
+        0.73
+      ],
+      "intensity": 54.0,
+      "range": 14,
+      "target": [
+        -13,
+        0.3,
+        -3.5
+      ],
+      "inner_cone": 0.2,
+      "outer_cone": 1.1,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 14,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Road_Fill_Mid",
+      "kind": "spot",
+      "position": [
+        -5,
+        6,
+        -16
+      ],
+      "color": [
+        1,
+        0.86,
+        0.65
+      ],
+      "intensity": 63.0,
+      "range": 15,
+      "target": [
+        -5,
+        0.3,
+        -16
+      ],
+      "inner_cone": 0.2,
+      "outer_cone": 1.1,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 15,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    },
+    {
+      "name": "Bistro_Road_Fill_Far",
+      "kind": "spot",
+      "position": [
+        7.5,
+        5,
+        -34
+      ],
+      "color": [
+        1,
+        0.78,
+        0.5
+      ],
+      "intensity": 50,
+      "range": 13,
+      "target": [
+        7.5,
+        0.3,
+        -34
+      ],
+      "inner_cone": 0.35,
+      "outer_cone": 0.95,
+      "distance_decay": 2,
+      "cast_shadows": false,
+      "shadow": {
+        "bias": 0,
+        "normal_bias": 0.012,
+        "map_size": 512,
+        "cascade_count": 4,
+        "cascade_split_lambda": 0.5,
+        "max_shadow_distance": 13,
+        "filter": "pcf",
+        "light_radius": 0.1,
+        "angular_radius": 0.00465,
+        "blocker_samples": 16,
+        "filter_samples": 32,
+        "max_filter_radius": 32
+      }
+    }
+  ],
+  "moon": {
+    "color": [
+      0.72,
+      0.76,
+      0.82
+    ],
+    "intensity": 1.15,
+    "position": [
+      8,
+      100,
+      4
+    ],
+    "target": [
+      0,
+      0,
+      0
+    ],
+    "cast_shadows": true,
+    "shadow": {
+      "bias": 0,
+      "normal_bias": 0.015,
+      "map_size": 2048,
+      "cascade_count": 3,
+      "cascade_split_lambda": 0.5,
+      "max_shadow_distance": 90,
+      "filter": "pcf",
+      "light_radius": 0.1,
+      "angular_radius": 0.00465,
+      "blocker_samples": 16,
+      "filter_samples": 32,
+      "max_filter_radius": 32
+    }
+  },
+  "environment": {
+    "source": "bistro/environment.hdr",
+    "intensity": 0.012,
+    "ambient": [
+      0.001,
+      0.001,
+      0.001
+    ],
+    "rotation": 0
+  },
+  "sky": {
+    "top": [
+      0.021,
+      0.0364,
+      0.049
+    ],
+    "bottom": [
+      0.0072,
+      0.012,
+      0.0168
+    ]
+  },
+  "tone": {
+    "mode": "aces_filmic",
+    "exposure": 1,
+    "gamma": 1,
+    "contrast": 1,
+    "saturation": 1.04,
+    "vignette_intensity": 0,
+    "vignette_smoothness": 0.5,
+    "vignette_color": [
+      0,
+      0,
+      0
+    ],
+    "film_grain": 0,
+    "chromatic_aberration": 0,
+    "lut_contribution": 1
+  },
+  "bloom": {
+    "enabled": true,
+    "strength": 0.015,
+    "radius": 0.003,
+    "max_mip_levels": 6,
+    "karis_average": true
+  },
+  "ssao": {
+    "enabled": true,
+    "radius": 0.45,
+    "intensity": 0.95,
+    "bias": 0.025,
+    "sample_count": 32
+  },
+  "ssr": {
+    "enabled": true,
+    "quality": "high",
+    "ray_params": [
+      1,
+      24,
+      0.05,
+      0.05
+    ],
+    "reprojection_params": [
+      0.1,
+      0.86,
+      0.12,
+      0.14
+    ],
+    "fade_params": [
+      0.76,
+      0.98,
+      -0.04,
+      0.22
+    ],
+    "shading_params": [
+      0.7,
+      0,
+      24,
+      0.3
+    ],
+    "temporal_params": [
+      1.25,
+      20,
+      0.1,
+      0
+    ],
+    "max_steps": 48,
+    "spatial_filter": true,
+    "spatial_radius": 1,
+    "half_resolution": true
+  },
+  "ssgi": {
+    "enabled": false,
+    "quality": "high",
+    "ray_params": [
+      1,
+      6,
+      0.2,
+      0.12
+    ],
+    "reprojection_params": [
+      0.12,
+      0.85,
+      0.15,
+      0.75
+    ],
+    "lighting_params": [
+      1,
+      0,
+      32,
+      0.35
+    ],
+    "temporal_params": [
+      1.25,
+      20,
+      0.1,
+      0
+    ],
+    "merge_params": [
+      32,
+      32,
+      0.82,
+      1
+    ],
+    "max_steps": 16,
+    "checkerboard": false,
+    "atrous_passes": 3,
+    "atrous_step_size": 1,
+    "thickness_heuristic": true
+  },
+  "fog": {
+    "density": 0.02,
+    "ground": 0,
+    "ambient": [
+      0.24,
+      0.19,
+      0.125
+    ],
+    "height_falloff": 0.32,
+    "scattering_scale": 0.002,
+    "max_lights": 8,
+    "start_distance": 8.0
+  },
+  "emissive": {
+    "restore_original": false,
+    "color_scale": [
+      1,
+      1,
+      1
+    ],
+    "intensity_scale": 1,
+    "materials": [
+      {
+        "name": "Vespa_Headlight",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Foliage_Leaves.DoubleSided",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Foliage_Trunk",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Vespa_Odometer_Glass",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Vespa",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Vespa_Odometer",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Foliage_Bux_Hedges46.DoubleSided",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Foliage_Ivy_leaf_a.DoubleSided",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Foliage_Ivy_branches",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Foliage_Linde_Tree_Large_Trunk",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Foliage_Linde_Tree_Large_Orange_Leaves.DoubleSided",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Foliage_Linde_Tree_Large_Green_Leaves.DoubleSided",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Antenna_Metal",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Antenna_Plastic_Blue",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Antenna_Plastic",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Ashtray",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Awnings_Hotel_Fabric",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Awnings_Fabric",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Awnings_Beams",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Bistro_Sign_Main",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Bistro_Sign_Letters",
+        "color": [
+          1,
+          0.008,
+          0.002
+        ],
+        "intensity": 4
+      },
+      {
+        "name": "Banner_Metal",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Bollards",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Wood_Painted3",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Concrete_Smooth",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Focus_Ornament",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Metal_Pipe",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Metal",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Wood_Polished",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Spotlight_Glass_Emissive",
+        "color": [
+          1,
+          0.9,
+          0.72
+        ],
+        "intensity": 2
+      },
+      {
+        "name": "MASTER_Focus",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Light_Bulb",
+        "color": [
+          1,
+          0.84,
+          0.55
+        ],
+        "intensity": 2.5
+      },
+      {
+        "name": "MASTER_Concrete_Plaster1_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Grain_Metal",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Glass_Exterior",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Forge_Metal",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Roofing_Shingle_Green",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Glass_Dirty_MASKED",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Concrete",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Concrete_Yellow",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Curtains",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Roofing_Shingle_Grey",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Concrete_Grooved",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Emissive_StreetLight",
+        "color": [
+          1,
+          0.82,
+          0.58
+        ],
+        "intensity": 1.2
+      },
+      {
+        "name": "MASTER_Bistro_Main_Door",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Glass_Dirty",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Trim_Cornice",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Side_Letters",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Plastic",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Concrete1",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Doors",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Brick_Large_Beige_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Wood_Brown",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Brick_Small_Red_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Wood_Painted_Green",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Concrete_Plaster",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Black_Metal",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Brick_Large_White",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Building_Details",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Wood_Painted_Cyan",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Brick_Small_Red",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Roofing_Metal_01",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Room_Interior",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Awning_Beams",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Boulangerie",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Frosted_Glass",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Awning_Fabric_Cyan",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Concrete_White",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Bronze_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Awning_Fabric_Red",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Book_Covers",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Concrete_Smooth_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Wood_Painted_Green_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Rollup_Door",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MASTER_Details_Dark",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Paris_Chair_01",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Concrete",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Plaster",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Concrete2",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Chimneys_Metal",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Concrete_Striped",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "ElectricBox",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Foliage_Paris_Flowers",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Foliage_Flowers.DoubleSided",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Paris_LiquorBottle_01_Glass_Wine",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Paris_LiquorBottle_01_Caps",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Paris_LiquorBottle_01_Labels",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Balcony_Concrete",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Balcony_Trims",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Balcony_Ornaments",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Balcony_Green_Wood",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MenuSign_01",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MenuSign_02_Mesh",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "MenuSign_02_Glass",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "NapkinHolder",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Plantpots",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Shopsign_Bakery",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Shopsign_Ties_Shop",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Shopsign_Book_Store_Emissive",
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "intensity": 4.5
+      },
+      {
+        "name": "Shopsign_Pharmacy_Emissive",
+        "color": [
+          0.002,
+          1,
+          0.001
+        ],
+        "intensity": 12
+      },
+      {
+        "name": "Sidewalkbarrier",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Pavement_Curbstones",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Pavement_Cobblestone_Small_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Pavement_Cobblestone_Big_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Pavement_Brick_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Pavement_Cobblestone_02",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Pavement_Ground_Wet",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Pavement_Cobblestone_Wet_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Pavement_Cobblestone_Wet_Leaves_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Pavement_Cobble_Leaves_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Pavement_Cobblestone_01_BLENDSHADER",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Concrete3",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Streetlight_Metal",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Streetlight_Chains",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Paris_StringLights_01_White_Color",
+        "color": [
+          1,
+          0.84,
+          0.55
+        ],
+        "intensity": 2.5
+      },
+      {
+        "name": "Streetlight_Support_Bulb",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Paris_StreetPivot",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Paris_StreetSign_01",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Paris_Table_Terrace",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Paris_TrafficSign_A",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Trashcan",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Spotlight_Main",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Spotlight_Emissive",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "LanternEmissive",
+        "color": [
+          1,
+          0.9,
+          0.75
+        ],
+        "intensity": 3
+      },
+      {
+        "name": "Pavement_Manhole_Cover",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Stringlights",
+        "color": [
+          0,
+          0,
+          0
+        ],
+        "intensity": 1
+      },
+      {
+        "name": "Paris_StringLights_01_Orange_Color_Emissive",
+        "color": [
+          1.0,
+          0.17788841598362912,
+          0.006512090792594475
+        ],
+        "intensity": 8.5
+      },
+      {
+        "name": "Paris_StringLights_01_Red_Color_Emissive",
+        "color": [
+          1.0,
+          0.0003035269835488375,
+          0.0
+        ],
+        "intensity": 8.5
+      },
+      {
+        "name": "Paris_StringLights_01_White_Color_Emissive",
+        "color": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "intensity": 8
+      },
+      {
+        "name": "Paris_StringLights_01_Pink_Color_Emissive",
+        "color": [
+          1,
+          0,
+          1
+        ],
+        "intensity": 6.8
+      },
+      {
+        "name": "Paris_StringLights_01_Blue_Color_Emissive",
+        "color": [
+          0.0,
+          0.016807375752887384,
+          1.0
+        ],
+        "intensity": 8.5
+      },
+      {
+        "name": "Paris_StringLights_01_Green_Color_Emissive",
+        "color": [
+          0.0,
+          1.0,
+          0.0015176349177441874
+        ],
+        "intensity": 8.5
+      }
+    ]
+  }
+}
