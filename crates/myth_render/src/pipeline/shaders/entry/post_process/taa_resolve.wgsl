@@ -1,7 +1,8 @@
 // TAA Resolve
 //
 // Pipeline:
-//   1. Velocity Dilation    — 3×3 closest-depth → robust edge velocity
+//   1. Current reconstruction — sharp fixed-grid color, including rejection
+//   2. Velocity Dilation    — 3×3 closest-depth → robust edge velocity
 //   2. Depth Rejection      — disocclusion detection via history depth
 //   3. Catmull-Rom 5-Tap    — high-quality bicubic history sampling
 //   4. Reversible Tonemap   — HDR-safe neighbourhood operations
@@ -22,9 +23,9 @@
 
 struct TaaParams {
     feedback_weight: f32,
-    camera_near: f32,
+    static_history_weight: f32,
     camera_cut: f32,
-    flags: f32, // bit 0: world sky; bit 1: SSR reactivity in current color alpha
+    flags: f32, // bit 0: world sky; bit 1: SSR reactivity; bit 2: recovery; bit 3: proven static scene
     jitter: vec4<f32>, // current and previous NDC offsets
     previous_inverse_view_projection: mat4x4<f32>,
     sky_reprojection: mat4x4<f32>,
@@ -35,6 +36,7 @@ struct TaaParams {
 
 const DEPTH_REJECTION_TOLERANCE: f32 = 0.05;
 const VARIANCE_CLIP_GAMMA: f32 = 1.25;
+const STATIC_VARIANCE_CLIP_GAMMA: f32 = 4.0;
 // TAA history/output uses Rgba16Float. Keep the forward and inverse transforms
 // in this format's finite domain, including highlights above 10,000.
 const HDR_MAX: f32 = 65504.0;
@@ -233,6 +235,48 @@ fn sample_catmull_rom_5tap(tex: texture_2d<f32>, samp: sampler, uv: vec2<f32>, t
     return tonemap_per_channel(clamp(color_hdr, sample_min, sample_max));
 }
 
+fn cubic_weights(f: f32) -> vec4<f32> {
+    let f2 = f * f;
+    let f3 = f2 * f;
+    return vec4<f32>(f2 - 0.5 * (f3 + f),
+        1.5 * f3 - 2.5 * f2 + 1.0,
+        -1.5 * f3 + 2.0 * f2 + 0.5 * f,
+        0.5 * (f3 - f2));
+}
+
+// Current reconstruction uses point taps, not a clamp to the extrema of
+// bilinear taps: that clamp would flatten the peaks of a four-pixel texture
+// to the bilinear result even when the cubic reconstruction is accurate.
+fn reconstruct_current(uv: vec2<f32>, dimensions: vec2<i32>, center: vec4<f32>) -> vec4<f32> {
+    let position = uv * vec2<f32>(dimensions) - 0.5;
+    let base = vec2<i32>(floor(position));
+    let f = fract(position);
+    let wx = cubic_weights(f.x);
+    let wy = cubic_weights(f.y);
+    var delta = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    var minimum = center.rgb;
+    var maximum = center.rgb;
+    var reactive = 0.0;
+    for (var y = 0; y < 4; y++) {
+        for (var x = 0; x < 4; x++) {
+            let coord = clamp(base + vec2<i32>(x - 1, y - 1), vec2<i32>(0), dimensions - 1);
+            let sample_color = textureLoad(t_current_color, coord, 0);
+            let weight = wx[x] * wy[y];
+            delta += (sample_color.rgb - center.rgb) * weight;
+            weight_sum += weight;
+            minimum = min(minimum, sample_color.rgb);
+            maximum = max(maximum, sample_color.rgb);
+            if (abs(weight) > 0.00001) { reactive = max(reactive, saturate(sample_color.a)); }
+        }
+    }
+    // Permit the bounded negative lobe needed to reconstruct local curvature,
+    // while preventing a bright edge from creating unbounded ringing.
+    let margin = (maximum - minimum) * 0.125;
+    let reconstructed = clamp(center.rgb + delta / weight_sum, minimum - margin, maximum + margin);
+    return vec4<f32>(clamp(reconstructed, vec3<f32>(0.0), vec3<f32>(HDR_MAX)), reactive);
+}
+
 // ── Fragment Shader ─────────────────────────────────────────────────────
 
 @fragment
@@ -253,11 +297,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var closest_depth = center_depth; // ties preserve the center surface
     var closest_coord = center_coord;
     let current_sample = textureLoad(t_current_color, center_coord, 0);
-    let raw_hdr = clamp(current_sample.rgb, vec3<f32>(0.0), vec3<f32>(HDR_MAX));
-    let neighborhood_center = rgb_to_ycocg(tonemap_per_channel(raw_hdr));
+    // Color history lives on the fixed output grid. Reconstruct current color
+    // there too, especially when cut/disocclusion/reactivity prevents history
+    // from hiding the raster jitter. The bounded cubic filter retains more
+    // fine texture contrast than bilinear unjittering.
+    let current_uv = uv + u_params.jitter.xy * vec2<f32>(0.5, -0.5);
+    var reconstructed = current_sample;
+    if (any(u_params.jitter.xy != vec2<f32>(0.0))
+        && (center_depth > 0.0 || (u32(u_params.flags) & 1u) != 0u)) {
+        reconstructed = reconstruct_current(current_uv, dimensions, current_sample);
+    }
+    // Planar/solid backgrounds already use the output grid. Preserve those,
+    // and exact point samples when jitter is zero, without an identity filter.
+    let raw_hdr = clamp(reconstructed.rgb, vec3<f32>(0.0), vec3<f32>(HDR_MAX));
+    let neighborhood_center = rgb_to_ycocg(tonemap_per_channel(current_sample.rgb));
     var moment1 = vec3<f32>(0.0);
     var moment2 = vec3<f32>(0.0);
-    var reactivity = saturate(current_sample.a);
+    var neighborhood_min = neighborhood_center;
+    var neighborhood_max = neighborhood_center;
+    var reactivity = max(saturate(current_sample.a), reconstructed.a);
 
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -271,6 +329,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                 let sample_color = textureLoad(t_current_color, coord, 0);
                 reactivity = max(reactivity, saturate(sample_color.a));
                 let delta = rgb_to_ycocg(tonemap_per_channel(sample_color.rgb)) - neighborhood_center;
+                neighborhood_min = min(neighborhood_min, neighborhood_center + delta);
+                neighborhood_max = max(neighborhood_max, neighborhood_center + delta);
                 moment1 += delta;
                 moment2 += delta * delta;
             }
@@ -286,19 +346,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     var history_uv = uv - velocity;
     var current_hdr = raw_hdr;
-    if ((u32(u_params.flags) & 2u) != 0u && reactivity > 0.0) {
-        // Reflection history cannot follow receiver motion. When it is reduced,
-        // reconstruct current color at the FIXED output location; otherwise the
-        // raw raster's Halton offset becomes visible as whole-image movement.
-        // Positive raster jitter must be added to the lookup to undo that shift.
-        let current_uv = uv + u_params.jitter.xy * vec2<f32>(0.5, -0.5);
-        let reconstructed = clamp(textureSampleLevel(t_current_color, s_linear, current_uv, 0.0).rgb,
-            vec3<f32>(0.0), vec3<f32>(HDR_MAX));
-        current_hdr = mix(raw_hdr, reconstructed, reactivity);
-    }
-
     if (u_params.camera_cut > 0.5) {
         return vec4<f32>(current_hdr, 1.0);
+    }
+
+    // A pixel in a stationary scene integrates coverage of multiple surfaces.
+    // Raw depth can legitimately alternate between a thin wire and its wall;
+    // rejecting or clipping that mixture discards the subpixel samples. Only
+    // the CPU's conservative, unchanged-scene contract may bypass visibility
+    // rejection. Per-pixel zero velocity alone is insufficient (a departing
+    // object leaves a stationary background). Fixed-grid point history avoids
+    // repeated spatial filtering, and linear HDR averaging preserves light
+    // energy instead of averaging compressed highlights towards black.
+    if ((u32(u_params.flags) & 8u) != 0u && u_params.feedback_weight > 0.0) {
+        let fixed_history = textureLoad(t_history_color, center_coord, 0).rgb;
+        let weight = clamp(u_params.static_history_weight, 0.0, 1.0);
+        return vec4<f32>(current_hdr + (fixed_history - current_hdr) * weight, 1.0);
     }
 
     if (center_depth == 0.0) {
@@ -324,7 +387,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let depth_uv = candidate_uv - velocity
             + (u_params.jitter.zw - u_params.jitter.xy) * vec2<f32>(0.5, -0.5);
         if (!surface_history_valid(depth_uv, motion.z, dimensions)) {
-            return vec4<f32>(current_hdr, 1.0);
+            // A subpixel wire can win nearest-depth dilation even when it was
+            // absent from the previous raster footprint. Do not discard the
+            // center surface's independently valid history on that account.
+            // Both motions must be effectively stationary; a moving occluder
+            // must never borrow the background's valid depth to keep its trail.
+            let center_motion = textureLoad(t_velocity, center_coord, 0);
+            let center_uv = uv - center_motion.xy
+                + (u_params.jitter.zw - u_params.jitter.xy) * vec2<f32>(0.5, -0.5);
+            if (center_depth <= 0.0 || motion.z <= 0.0 || all(closest_coord == center_coord)
+                || center_motion.w < 0.5 || center_motion.z <= 0.0
+                || length(motion.xy * tex_dim) > 0.05 || length(center_motion.xy * tex_dim) > 0.05
+                || length((center_motion.xy - motion.xy) * tex_dim) > 0.025
+                || !surface_history_valid(center_uv, center_motion.z, dimensions)) {
+                return vec4<f32>(current_hdr, 1.0);
+            }
+            velocity = center_motion.xy;
+            history_uv = uv - velocity;
         }
     }
     if (!inside_view(history_uv)) { return vec4<f32>(current_hdr, 1.0); }
@@ -349,10 +428,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let mean_delta = moment1 / 9.0;
     let mean = neighborhood_center + mean_delta;
     let variance = sqrt(max(moment2 / 9.0 - mean_delta * mean_delta, vec3<f32>(0.0)));
-    let aabb_extent = variance * VARIANCE_CLIP_GAMMA;
+    // Nine-sample variance alone clips an isolated bright sample to roughly
+    // half its value at gamma=1.25. Relax only the near-static case, bounded by
+    // actual neighborhood support below; return to tight clipping in motion.
+    // Use raw neighborhood support rather than filtering it a second time,
+    // which would shrink fine texture contrast as well as temporal noise.
+    let recovering = (u32(u_params.flags) & 4u) != 0u;
+    let clip_gamma = select(mix(STATIC_VARIANCE_CLIP_GAMMA, VARIANCE_CLIP_GAMMA,
+        smoothstep(0.05, 0.5, length(velocity * tex_dim))), VARIANCE_CLIP_GAMMA, recovering);
+    let aabb_extent = max(variance * clip_gamma, abs(rgb_to_ycocg(tonemap_per_channel(raw_hdr)) - mean));
 
     // Clip history towards AABB center (soft clip, not hard clamp)
-    let history_ycocg = rgb_to_ycocg(history_color);
+    let current_ycocg = rgb_to_ycocg(current_color);
+    let history_ycocg = clamp(rgb_to_ycocg(history_color),
+        min(neighborhood_min, current_ycocg), max(neighborhood_max, current_ycocg));
     let clipped_ycocg = clip_towards_aabb_center(history_ycocg, mean, aabb_extent);
     let clipped_history = ycocg_to_rgb(clipped_ycocg);
 
@@ -365,7 +454,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // all accumulated antialiasing on moving edges. Respect lower user weights.
     let speed = length(velocity * tex_dim);
     let feedback_weight = saturate(u_params.feedback_weight);
-    let base_weight = mix(feedback_weight, min(feedback_weight, 0.8), saturate(speed * 0.1));
+    let motion_weight = mix(feedback_weight, min(feedback_weight, 0.8), saturate(speed * 0.1));
+    // A stopped camera has zero current velocity while history still contains
+    // the moving frame's softer reconstruction. Reacquire current detail for
+    // a few frames, then resume the configured stationary accumulation.
+    let base_weight = min(motion_weight, select(1.0, 0.8, recovering));
 
     let history_weight = base_weight * select(1.0, 1.0 - 0.95 * reactivity,
         (u32(u_params.flags) & 2u) != 0u);

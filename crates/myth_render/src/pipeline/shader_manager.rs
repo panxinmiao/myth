@@ -331,6 +331,11 @@ impl ShaderManager {
         self.register_template_with_mode(name, source, ShaderTemplateMode::Template);
     }
 
+    /// Overrides may introduce time-dependent shading outside scene versions.
+    pub(crate) fn has_template_overrides(&self) -> bool {
+        !self.custom_templates.is_empty()
+    }
+
     /// Registers a custom shader source with an explicit interpretation mode.
     fn register_template_with_mode(
         &mut self,

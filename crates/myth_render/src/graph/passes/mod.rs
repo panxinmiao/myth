@@ -30,6 +30,7 @@ pub mod ssgi;
 pub mod ssr;
 pub mod ssss;
 pub mod taa;
+pub(crate) mod taa_stability;
 pub mod tone_mapping;
 pub mod transmission_copy;
 pub mod transparent;

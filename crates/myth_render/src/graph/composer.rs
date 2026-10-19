@@ -1934,6 +1934,22 @@ impl<'a> FrameComposer<'a> {
             .gaussian_splatting_pass
             .shadow_projection_cache_publication_handle();
         let taa_snapshot = if taa_enabled {
+            // External shader code and GPU-generated lighting may change with
+            // time without publishing any CPU scene/material version. Hooks
+            // supported here run after TAA and never enter its clean history.
+            let static_evidence = if !self.ctx.shader_manager.has_template_overrides()
+                && self.gpu_local_light_hook.is_none()
+            {
+                super::passes::taa_stability::signature(
+                    &self.ctx.scene,
+                    self.ctx.assets,
+                    self.ctx.extracted_scene,
+                    self.ctx.renderer_settings,
+                )
+                .map(std::sync::Arc::new)
+            } else {
+                None
+            };
             let settings = self
                 .ctx
                 .camera
@@ -1952,7 +1968,7 @@ impl<'a> FrameComposer<'a> {
             Some(
                 self.ctx
                     .taa_pass
-                    .extract(
+                    .extract_with_static_scene(
                         self.ctx.history_registry,
                         self.ctx.scene.id(),
                         &self.ctx.camera,
@@ -1961,7 +1977,9 @@ impl<'a> FrameComposer<'a> {
                         self.ctx.resource_manager.frame_index(),
                         (self.frame_config.width, self.frame_config.height),
                         self.frame_config.depth_format,
+                        static_evidence.as_ref().map(|evidence| evidence.signature),
                     )
+                    .with_static_evidence(static_evidence)
                     .with_camera_history(
                         &self.ctx.camera,
                         state.prev_unjittered_view_projection,
@@ -1982,7 +2000,9 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.resource_manager.frame_index(),
                 &self.ctx.scene.ssgi.uniforms,
                 (self.frame_config.width, self.frame_config.height),
-                taa_snapshot.and_then(super::passes::taa::TaaSnapshot::previous_color),
+                taa_snapshot
+                    .as_ref()
+                    .and_then(super::passes::taa::TaaSnapshot::previous_color),
                 GlobalStateKey::new(self.ctx.render_state.id, self.ctx.extracted_scene.scene_id),
             )
         });

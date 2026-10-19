@@ -6,7 +6,9 @@
 //! only after the resolve node survives DPE. The next bank is published only
 //! after successful queue submission.
 
+use super::taa_stability::StaticSceneEvidence;
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 use crate::HDR_TEXTURE_FORMAT;
 use crate::core::binding::PreparedBindGroupId;
@@ -24,15 +26,23 @@ use crate::pipeline::{
 };
 use myth_scene::camera::RenderCamera;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct TaaSnapshot {
     params: [f32; 40],
     history: HistoryPlan<2>,
     extent: wgpu::Extent3d,
     copy_output: bool,
+    static_evidence: Option<Arc<StaticSceneEvidence>>,
 }
 
 impl TaaSnapshot {
+    pub(crate) fn with_static_evidence(
+        mut self,
+        evidence: Option<Arc<StaticSceneEvidence>>,
+    ) -> Self {
+        self.static_evidence = evidence;
+        self
+    }
     /// SSR merge and TAA are adjacent. Only this explicit producer/consumer
     /// contract permits interpreting HDR alpha as reflection reactivity.
     pub(crate) fn with_ssr_reactivity(mut self, enabled: bool) -> Self {
@@ -85,7 +95,7 @@ impl TaaSnapshot {
     /// Previous-frame color history for temporal consumers that execute before
     /// TAA in the current frame. Consumers must account for the resolved grid.
     #[must_use]
-    pub fn previous_color(self) -> Option<HistoryTextureRef> {
+    pub fn previous_color(&self) -> Option<HistoryTextureRef> {
         self.history.valid.then_some(self.history.previous[0])
     }
 }
@@ -94,12 +104,19 @@ impl TaaSnapshot {
 struct TaaPipelineResources {
     pipeline_id: Option<RenderPipelineId>,
     layout: Option<Tracked<wgpu::BindGroupLayout>>,
+    static_evidence: Option<Arc<StaticSceneEvidence>>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct TaaHistoryDomain {
     set_id: HistorySetId,
     last_planned_frame: u64,
+    last_temporal_serial: u64,
+    last_view_projection: glam::Mat4,
+    last_actual_motion_serial: u64,
+    motion_recovery: bool,
+    last_scene_signature: Option<u64>,
+    static_frames: u32,
 }
 
 /// Long-lived TAA feature. Static pipeline state remains Feature-owned while
@@ -138,7 +155,36 @@ impl TaaFeature {
         size: (u32, u32),
         depth_format: wgpu::TextureFormat,
     ) -> TaaSnapshot {
+        self.extract_with_static_scene(
+            histories,
+            scene_id,
+            camera,
+            feedback_weight,
+            temporal_serial,
+            renderer_frame,
+            size,
+            depth_format,
+            None,
+        )
+    }
+
+    /// `scene_signature` is supplied only for trusted, CPU-versioned static
+    /// producers. Other consumers retain the ordinary visibility-tested TAA.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extract_with_static_scene(
+        &mut self,
+        histories: &mut HistoryRegistry,
+        scene_id: u32,
+        camera: &RenderCamera,
+        feedback_weight: f32,
+        temporal_serial: u64,
+        renderer_frame: u64,
+        size: (u32, u32),
+        depth_format: wgpu::TextureFormat,
+        scene_signature: Option<u64>,
+    ) -> TaaSnapshot {
         let key = TemporalDomainKey::new(scene_id, camera.camera_id);
+        let view_projection = camera.unjittered_projection * camera.view_matrix;
         if self.histories.get(&key).is_some_and(|domain| {
             renderer_frame.saturating_sub(domain.last_planned_frame) > TEMPORAL_DOMAIN_TTL_FRAMES
         }) {
@@ -159,6 +205,12 @@ impl TaaFeature {
                 TaaHistoryDomain {
                     set_id: id,
                     last_planned_frame: renderer_frame,
+                    last_temporal_serial: temporal_serial,
+                    last_view_projection: view_projection,
+                    last_actual_motion_serial: 0,
+                    motion_recovery: false,
+                    last_scene_signature: None,
+                    static_frames: 0,
                 },
             );
             id
@@ -191,26 +243,89 @@ impl TaaFeature {
             camera_cut,
         );
         let reject_history = camera_cut || !history.valid;
+        let domain = self
+            .histories
+            .get_mut(&key)
+            .expect("planned TAA history domain must exist");
+        let new_serial = domain.last_temporal_serial != temporal_serial;
+        let unchanged = scene_signature.is_some()
+            && scene_signature == domain.last_scene_signature
+            && view_projection == domain.last_view_projection
+            && temporal_serial > domain.last_temporal_serial;
+        if reject_history
+            || scene_signature.is_none()
+            || scene_signature != domain.last_scene_signature
+            || view_projection != domain.last_view_projection
+        {
+            domain.static_frames = 0;
+        } else if new_serial {
+            domain.static_frames = if unchanged {
+                domain.static_frames.saturating_add(1).min(264)
+            } else {
+                0
+            };
+        }
+        domain.last_scene_signature = scene_signature;
+        if reject_history {
+            // An invalid bank cannot carry a useful movement-recovery signal.
+            // Repeated plans in one serial must not turn camera edits into an
+            // extra temporal step, even when graph construction is retried.
+            domain.last_actual_motion_serial = 0;
+            domain.motion_recovery = false;
+            if domain.last_temporal_serial != temporal_serial {
+                domain.last_temporal_serial = temporal_serial;
+                domain.last_view_projection = view_projection;
+            }
+        } else if domain.last_temporal_serial != temporal_serial {
+            if temporal_serial < domain.last_temporal_serial {
+                domain.last_actual_motion_serial = 0;
+                domain.motion_recovery = false;
+            } else if !view_projection.abs_diff_eq(domain.last_view_projection, 1e-5) {
+                domain.last_actual_motion_serial = temporal_serial;
+                domain.motion_recovery = false;
+            } else {
+                let since_motion = temporal_serial.saturating_sub(domain.last_actual_motion_serial);
+                domain.motion_recovery =
+                    domain.last_actual_motion_serial != 0 && (1..=8).contains(&since_motion);
+            }
+            domain.last_temporal_serial = temporal_serial;
+            domain.last_view_projection = view_projection;
+        }
 
         let mut params = [0.0; 40];
+        // Eight ordinary frames clear motion history before progressive
+        // stationary accumulation begins. A bounded count keeps responsiveness
+        // and leaves enough precision for half-float HDR history updates.
+        let static_scene = !reject_history
+            && domain.static_frames > 8
+            && !domain.motion_recovery
+            && feedback_weight > 0.0;
+        if static_scene && domain.static_frames == 9 {
+            log::debug!(
+                "TAA static coverage accumulation eligible: scene={scene_id}, serial={temporal_serial}"
+            );
+        }
+        let static_weight = if static_scene {
+            feedback_weight
+                .max(1.0 - 1.0 / (domain.static_frames - 7) as f32)
+                .min(255.0 / 256.0)
+        } else {
+            0.0
+        };
         params[..4].copy_from_slice(&[
             feedback_weight,
-            camera.near,
+            static_weight,
             f32::from(reject_history),
-            0.0,
+            ((u32::from(domain.motion_recovery) << 2) | (u32::from(static_scene) << 3)) as f32,
         ]);
         TaaSnapshot {
             params,
             history,
             extent,
             copy_output: true,
+            static_evidence: None,
         }
-        .with_camera_history(
-            camera,
-            camera.unjittered_projection * camera.view_matrix,
-            camera.jitter,
-            false,
-        )
+        .with_camera_history(camera, view_projection, camera.jitter, false)
     }
 
     /// Retire history for scene/camera domains that have not planned a TAA
@@ -258,6 +373,7 @@ impl TaaFeature {
             .graph
             .import_persistent_texture("TAA_History_Depth_Next", snapshot.history.next[1]);
 
+        self.pipeline.static_evidence = snapshot.static_evidence.clone();
         let pipeline = &mut self.pipeline;
         let resolved_color = ctx.graph.add_pass("TAA_Resolve", |builder| {
             builder.read_texture(active_color);
@@ -429,6 +545,16 @@ impl<'a> PassNode<'a> for TaaPassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
         self.resources.ensure_resources(ctx);
         self.pipeline_id = Some(self.resources.pipeline_id());
+        if self.params[3] as u32 & 8 != 0
+            && self
+                .resources
+                .static_evidence
+                .as_ref()
+                .is_none_or(|evidence| !evidence.assets_still_match(ctx.assets))
+        {
+            log::debug!("TAA static accumulation disabled by prepare-time asset revalidation");
+            self.params[3] = ((self.params[3] as u32) & !8) as f32;
+        }
         ctx.write_buffer(self.params_buffer, 0, bytemuck::cast_slice(&self.params));
         self.bind_group = Some(
             crate::myth_bind_group!(ctx, self.resources.layout(), Some("TAA BindGroup"), [
@@ -509,6 +635,58 @@ mod tests {
     use myth_scene::camera::Camera;
 
     const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+    #[test]
+    fn proven_static_accumulation_stops_on_scene_or_camera_change_and_retries_do_not_age_it() {
+        let mut registry = HistoryRegistry::new();
+        let mut feature = TaaFeature::new();
+        let mut camera = render_camera(91);
+        let run = |feature: &mut TaaFeature,
+                   registry: &mut HistoryRegistry,
+                   camera: &RenderCamera,
+                   serial,
+                   signature| {
+            feature.extract_with_static_scene(
+                registry,
+                3,
+                camera,
+                0.95,
+                serial,
+                serial,
+                (128, 64),
+                DEPTH_FORMAT,
+                signature,
+            )
+        };
+        let mut last_weight = 0.0;
+        for serial in 1..=40 {
+            let snapshot = run(&mut feature, &mut registry, &camera, serial, Some(11));
+            if serial >= 12 {
+                assert_ne!(snapshot.params[3] as u32 & 8, 0);
+                assert!(snapshot.params[1] >= last_weight);
+                last_weight = snapshot.params[1];
+            }
+            commit(&mut registry, &snapshot);
+        }
+        let retry = run(&mut feature, &mut registry, &camera, 40, Some(11));
+        assert_eq!(retry.params[1], last_weight);
+        let changed = run(&mut feature, &mut registry, &camera, 41, Some(12));
+        assert_eq!(changed.params[3] as u32 & 8, 0);
+        commit(&mut registry, &changed);
+        for serial in 42..=60 {
+            let snapshot = run(&mut feature, &mut registry, &camera, serial, Some(12));
+            commit(&mut registry, &snapshot);
+        }
+        camera.view_matrix = glam::Mat4::from_translation(glam::Vec3::new(0.01, 0.0, 0.0));
+        let moved = run(&mut feature, &mut registry, &camera, 61, Some(12));
+        assert_eq!(moved.params[3] as u32 & 8, 0);
+        commit(&mut registry, &moved);
+        for serial in 62..=80 {
+            let snapshot = run(&mut feature, &mut registry, &camera, serial, None);
+            assert_eq!(snapshot.params[3] as u32 & 8, 0);
+            commit(&mut registry, &snapshot);
+        }
+    }
 
     fn render_camera(camera_id: u128) -> RenderCamera {
         let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
@@ -653,7 +831,7 @@ mod tests {
             assert_eq!(std::mem::size_of_val(&snapshot.params), 160);
             assert_eq!(&snapshot.params[4..8], &[0.01, -0.04, -0.02, 0.03]);
             assert_eq!(snapshot.params[3], 1.0);
-            let reactive = snapshot.with_ssr_reactivity(true);
+            let reactive = snapshot.clone().with_ssr_reactivity(true);
             assert_eq!(reactive.params[3], 3.0);
             assert_eq!(reactive.with_ssr_reactivity(false).params, snapshot.params);
             let inverse = matrix_from_params(&snapshot.params[8..24]);

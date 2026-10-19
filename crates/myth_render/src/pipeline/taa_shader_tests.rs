@@ -76,7 +76,9 @@ struct Fixture {
     current: Vec<[f32; 4]>,
     history: Vec<[f32; 4]>,
     motion: [f32; 4],
+    motion_pixels: Option<Vec<[f32; 4]>>,
     current_depth: f32,
+    current_depth_pixels: Option<Vec<[f32; 4]>>,
     history_depth: f32,
     history_depth_pixels: Option<Vec<[f32; 4]>>,
     output_format: wgpu::TextureFormat,
@@ -97,7 +99,9 @@ impl Fixture {
             current: vec![color; count],
             history: vec![color; count],
             motion: [0.0, 0.0, 0.5, 1.0],
+            motion_pixels: None,
             current_depth: 0.5,
+            current_depth_pixels: None,
             history_depth: 0.5,
             history_depth_pixels: None,
             output_format: wgpu::TextureFormat::Rgba32Float,
@@ -157,28 +161,35 @@ impl Fixture {
         };
         let current = color_texture("TAA test current", &self.current);
         let history = color_texture("TAA test history", &self.history);
-        let depth_pixels = self.history_depth_pixels.as_ref().map(|pixels| {
-            let source = texture(
-                "TAA test full-precision history depth upload",
-                wgpu::TextureFormat::R32Float,
-                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            );
-            let values: Vec<f32> = pixels.iter().map(|pixel| pixel[0]).collect();
-            gpu.queue.write_texture(
-                source.as_image_copy(),
-                bytemuck::cast_slice(&values),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.width * 4),
-                    rows_per_image: Some(self.height),
-                },
-                extent,
-            );
-            source
+        let depth_uploads = [
+            self.current_depth_pixels.as_ref(),
+            self.history_depth_pixels.as_ref(),
+        ]
+        .map(|pixels| {
+            pixels.map(|pixels| {
+                let source = texture(
+                    "TAA test full-precision depth upload",
+                    wgpu::TextureFormat::R32Float,
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                );
+                let values: Vec<f32> = pixels.iter().map(|pixel| pixel[0]).collect();
+                gpu.queue.write_texture(
+                    source.as_image_copy(),
+                    bytemuck::cast_slice(&values),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.width * 4),
+                        rows_per_image: Some(self.height),
+                    },
+                    extent,
+                );
+                source
+            })
         });
+        let uniform_motion = vec![self.motion; (self.width * self.height) as usize];
         let velocity = color_texture(
             "TAA test motion",
-            &vec![self.motion; (self.width * self.height) as usize],
+            self.motion_pixels.as_deref().unwrap_or(&uniform_motion),
         );
         let depth_usage =
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
@@ -323,7 +334,10 @@ impl Fixture {
                 multiview_mask: None,
             });
         }
-        if let Some(depth_pixels) = depth_pixels {
+        for (index, depth_pixels) in depth_uploads.into_iter().enumerate() {
+            let Some(depth_pixels) = depth_pixels else {
+                continue;
+            };
             let source = ShaderGenerator::generate_custom_shader(
                 "taa_test_initialize_depth",
                 r"
@@ -376,10 +390,10 @@ impl Fixture {
                 }],
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("TAA test populate history depth"),
+                label: Some("TAA test populate depth"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &views[4],
+                    view: &views[index + 3],
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
@@ -567,6 +581,52 @@ fn taa_gpu_predicted_previous_depth_accepts_motion_and_rejects_disocclusion() {
 }
 
 #[test]
+fn taa_gpu_static_thin_neighbor_preserves_center_history_without_borrowing_moving_depth() {
+    let mut fixture = Fixture::uniform(5, 5, [0.25; 3]);
+    // Give clipping genuine local color support around the center, so history
+    // rejection and acceptance can be distinguished from a zero-width clamp.
+    for (index, value) in [(6, 0.0), (8, 1.0), (16, 0.0), (18, 1.0)] {
+        fixture.current[index] = [value, value, value, 1.0];
+    }
+    fixture.history.fill([0.5, 0.5, 0.5, 1.0]);
+    let mut current_depth = vec![[0.5; 4]; 25];
+    current_depth[13] = [0.8; 4];
+    fixture.current_depth_pixels = Some(current_depth);
+    let mut motion = vec![[0.0, 0.0, 0.5, 1.0]; 25];
+    motion[13][2] = 0.8;
+    fixture.motion_pixels = Some(motion.clone());
+
+    // A newly sampled static thin foreground wins velocity dilation, but its
+    // depth was absent last frame. The stationary center background still has
+    // independently valid history and should continue accumulating it.
+    let stationary = fixture.resolve("fs_main")[12];
+    assert!(
+        stationary.iter().all(|value| value.is_finite())
+            && (0..3).all(|channel| stationary[channel] > 0.4 && stationary[channel] < 0.51)
+            && stationary[3].to_bits() == 1.0_f32.to_bits(),
+        "static center lost valid history to its thin neighbor: {stationary:?}"
+    );
+
+    // Equal motion vectors alone are insufficient: a moving camera/occluder
+    // can move both surfaces together while the foreground is disoccluding.
+    // At 0.2 pixel/frame neither surface is effectively stationary.
+    for pixel in &mut motion {
+        pixel[0] = 0.2 / fixture.width as f32;
+    }
+    fixture.motion_pixels = Some(motion.clone());
+    assert_rgb_close(fixture.resolve("fs_main")[12], fixture.current[12], 0.0);
+
+    // Stationary motion cannot authorize reuse when the center itself now
+    // corresponds to another surface in the previous frame.
+    for pixel in &mut motion {
+        pixel[0] = 0.0;
+    }
+    fixture.motion_pixels = Some(motion);
+    fixture.history_depth = 0.2;
+    assert_rgb_close(fixture.resolve("fs_main")[12], fixture.current[12], 0.0);
+}
+
+#[test]
 fn taa_gpu_history_depth_lookup_applies_current_and_previous_jitter() {
     let mut fixture = Fixture::uniform(5, 3, [0.0; 3]);
     fixture.current[7] = [0.25, 0.25, 0.25, 1.0];
@@ -621,34 +681,316 @@ fn taa_gpu_reflection_reactivity_is_opt_in_dilated_and_restores_alpha() {
     assert_rgb_close(fixture.resolve("fs_main")[4], [0.25, 0.25, 0.25, 1.0], 0.0);
 }
 
+// One successful production view starts at Halton 2 and wraps after Halton 16.
+// Screen-space y runs in the opposite direction to the NDC camera offset.
+fn production_raster_offset(frame: u32) -> [f32; 2] {
+    let sample = (frame + 1) % 16 + 1;
+    [
+        myth_scene::camera::halton(sample, 2) - 0.5,
+        0.5 - myth_scene::camera::halton(sample, 3),
+    ]
+}
+
 #[test]
-fn taa_gpu_reactive_current_color_reconstructs_the_fixed_grid_across_jitter() {
-    let mut fixture = Fixture::uniform(5, 5, [0.0; 3]);
-    fixture.params[0] = 0.0; // Isolate reconstruction from temporal smoothing.
-    let expected = 0.875;
-    for cut in [0.0, 1.0] {
-        fixture.params[2] = cut;
-        for (x, y) in [(-0.375, 0.25), (0.125, -0.375), (0.375, 0.125)] {
-            fixture.params[4] = 2.0 * x / 5.0;
-            fixture.params[5] = -2.0 * y / 5.0;
-            // Analytic linear image rasterized on a jittered camera grid.
-            // Its value at fixed output pixel (2, 2) is always 0.875.
-            for iy in 0..5 {
-                for ix in 0..5 {
-                    let value = 0.5 + (ix as f32 - x) * 0.125 + (iy as f32 - y) * 0.0625;
-                    fixture.current[iy * 5 + ix] = [value, value, value, 1.0];
+fn taa_gpu_current_reconstructs_the_fixed_grid_when_history_cannot_help() {
+    // A continuous linear image has an exact value at every output position.
+    // Changing the raster sampling phase must not move that image, including
+    // the frames that cannot obtain any antialiasing from color history.
+    let expected = [0.75, 0.5, 1.25, 1.0];
+    for reason in [
+        "zero_feedback",
+        "camera_cut",
+        "invalid_motion",
+        "rejected_depth",
+        "offscreen_history",
+        "reactive_reflection",
+    ] {
+        let mut fixture = Fixture::uniform(9, 9, [0.0; 3]);
+        // Deliberately unrelated history makes accidental reuse observable.
+        fixture.history.fill([32.0, 0.0, 8.0, 1.0]);
+        match reason {
+            "zero_feedback" => fixture.params[0] = 0.0,
+            "camera_cut" => fixture.params[2] = 1.0,
+            "invalid_motion" => fixture.motion[3] = 0.0,
+            "rejected_depth" => fixture.history_depth = 0.1,
+            "offscreen_history" => fixture.motion[..2].fill(2.0),
+            "reactive_reflection" => {
+                fixture.params[0] = 0.0;
+                fixture.params[3] = 2.0;
+            }
+            _ => unreachable!(),
+        }
+        for phase in 0..16 {
+            let [x, y] = production_raster_offset(phase);
+            fixture.params[4] = 2.0 * x / fixture.width as f32;
+            fixture.params[5] = -2.0 * y / fixture.height as f32;
+            for iy in 0..fixture.height {
+                for ix in 0..fixture.width {
+                    let dx = ix as f32 - x - 4.0;
+                    let dy = iy as f32 - y - 4.0;
+                    fixture.current[(iy * fixture.width + ix) as usize] = [
+                        expected[0] + dx * 0.0625 + dy * 0.03125,
+                        expected[1] - dx * 0.03125 + dy * 0.015625,
+                        expected[2] + dx * 0.03125 - dy * 0.0625,
+                        1.0,
+                    ];
                 }
             }
-            fixture.params[3] = 2.0;
-            assert_rgb_close(
-                fixture.resolve("fs_main")[12],
-                [expected, expected, expected, 1.0],
-                0.001,
+            let actual = fixture.resolve("fs_main")[40];
+            // Allow half-float input rounding and small reconstruction error,
+            // while rejecting the raw raster's several-percent phase drift.
+            assert!(
+                actual.iter().all(|value| value.is_finite())
+                    && (0..3).all(|channel| (actual[channel] - expected[channel]).abs() <= 0.002)
+                    && actual[3].to_bits() == 1.0_f32.to_bits(),
+                "TAA fixed-grid reason={reason} phase={phase}: {actual:?}, expected {expected:?}"
             );
+        }
+    }
+}
 
-            // Other color producers retain the existing TAA sampling contract.
-            fixture.params[3] = 0.0;
-            assert_rgb_close(fixture.resolve("fs_main")[12], fixture.current[12], 0.001);
+#[test]
+fn taa_gpu_fixed_grid_reconstruction_preserves_fine_texture_and_hdr_contrast() {
+    // Independent analytic signals: four-pixel horizontal/vertical periods,
+    // plus a diagonal eight-pixel period, spanning ordinary and HDR values.
+    // Spatial averaging can suppress jitter too, so stability alone is not a
+    // sufficient contract: retain at least 80% of each reference amplitude.
+    let base = [0.5, 8.0, 32.0];
+    let amplitude = [0.25, 4.0, 16.0];
+    let image = |x: f32, y: f32| {
+        [
+            base[0] + amplitude[0] * (x * std::f32::consts::FRAC_PI_2).sin(),
+            base[1] + amplitude[1] * (y * std::f32::consts::FRAC_PI_2).sin(),
+            base[2] + amplitude[2] * ((x + y) * std::f32::consts::FRAC_PI_4).sin(),
+            1.0,
+        ]
+    };
+    let mut fixture = Fixture::uniform(40, 24, [0.0; 3]);
+    fixture.params[2] = 1.0; // Measure current reconstruction without history.
+    for phase in 0..16 {
+        let [x, y] = production_raster_offset(phase);
+        fixture.params[4] = 2.0 * x / fixture.width as f32;
+        fixture.params[5] = -2.0 * y / fixture.height as f32;
+        for iy in 0..fixture.height {
+            for ix in 0..fixture.width {
+                fixture.current[(iy * fixture.width + ix) as usize] =
+                    image(ix as f32 - x, iy as f32 - y);
+            }
+        }
+        let output = fixture.resolve("fs_main");
+        let mut reference_energy = [0.0_f32; 3];
+        let mut correlation = [0.0_f32; 3];
+        let mut squared_error = [0.0_f32; 3];
+        let mut mean = [0.0_f32; 3];
+        let mut samples = 0.0;
+        // Exclude boundary extension and cover whole cycles of every signal.
+        for iy in 4..20 {
+            for ix in 4..36 {
+                let expected = image(ix as f32, iy as f32);
+                let actual = output[(iy * fixture.width + ix) as usize];
+                assert!(actual.iter().all(|value| value.is_finite()));
+                for channel in 0..3 {
+                    let reference = (expected[channel] - base[channel]) / amplitude[channel];
+                    let signal = (actual[channel] - base[channel]) / amplitude[channel];
+                    reference_energy[channel] += reference * reference;
+                    correlation[channel] += signal * reference;
+                    squared_error[channel] += (signal - reference).powi(2);
+                    mean[channel] += signal;
+                }
+                samples += 1.0;
+            }
+        }
+        for channel in 0..3 {
+            let gain = correlation[channel] / reference_energy[channel];
+            let error = (squared_error[channel] / samples).sqrt();
+            let mean_error = (mean[channel] / samples).abs();
+            assert!(
+                (0.8..=1.08).contains(&gain) && error < 0.2 && mean_error < 0.02,
+                "TAA fine texture phase={phase} channel={channel}: \
+                 amplitude={gain}, normalized_rmse={error}, normalized_mean_error={mean_error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn taa_gpu_motion_recovery_reacquires_detail_without_discarding_valid_history() {
+    let mut fixture = Fixture::uniform(9, 9, [0.5; 3]);
+    fixture.params[0] = 0.95;
+    // A stationary sharp pattern following a softer moving-frame history.
+    // All samples are on the same valid surface, so this is recovery rather
+    // than disocclusion. It should regain contrast while still using history.
+    for (index, color) in fixture.current.iter_mut().enumerate() {
+        let value = if (index % 9 + index / 9) % 2 == 0 {
+            0.25
+        } else {
+            0.75
+        };
+        *color = [value, value, value, 1.0];
+    }
+    let stationary = fixture.resolve("fs_main");
+    fixture.params[3] = 4.0;
+    let recovery = fixture.resolve("fs_main");
+    let error = |output: &[[f32; 4]]| {
+        output
+            .iter()
+            .zip(&fixture.current)
+            .map(|(actual, expected)| (actual[0] - expected[0]).abs())
+            .sum::<f32>()
+    };
+    assert!(
+        error(&recovery) < error(&stationary) * 0.9,
+        "Motion recovery must regain current detail rather than keep soft history"
+    );
+    assert!(
+        error(&recovery) > 0.01,
+        "Valid history remains useful; recovery must not be a camera-cut reset"
+    );
+    assert!(
+        recovery
+            .iter()
+            .all(|pixel| pixel.iter().all(|value| value.is_finite())
+                && pixel[3].to_bits() == 1.0_f32.to_bits())
+    );
+}
+
+#[test]
+fn taa_gpu_proven_static_history_blends_linear_hdr_and_obeys_invalidations() {
+    let mut fixture = Fixture::uniform(5, 5, [100.0, 10.0, 1.0]);
+    fixture.history.fill([0.0, 0.0, 0.0, 1.0]);
+    fixture.history_depth = 0.2;
+    fixture.params[0] = 0.5; // Enable temporal history independently of its age.
+    fixture.params[1] = 0.9; // Static-scene history weight provided by the CPU.
+    fixture.params[3] = 8.0; // CPU proved both scene and camera stationary.
+    // A constant emitter must retain its linear radiance contribution. Mixing
+    // compressed values instead would turn the red channel's ten into ~0.11.
+    for actual in fixture.resolve("fs_main") {
+        assert_rgb_close(actual, [10.0, 1.0, 0.1, 1.0], 0.0001);
+    }
+
+    // A camera cut, lack of a static-scene proof, or an explicit feedback=0
+    // must restore ordinary rejection of the unrelated history depth.
+    for (cut, flags, feedback) in [(1.0, 8.0, 0.5), (0.0, 0.0, 0.5), (0.0, 8.0, 0.0)] {
+        fixture.params[0] = feedback;
+        fixture.params[2] = cut;
+        fixture.params[3] = flags;
+        for actual in fixture.resolve("fs_main") {
+            assert_rgb_close(actual, [100.0, 10.0, 1.0, 1.0], 0.0);
+        }
+    }
+}
+
+#[test]
+fn taa_gpu_proven_static_subpixel_line_accumulates_raster_phases_without_losing_energy() {
+    let mut fixture = Fixture::uniform(25, 9, [0.0; 3]);
+    fixture.output_format = wgpu::TextureFormat::Rgba16Float;
+    fixture.params[3] = 8.0;
+    // A stationary quarter-pixel-wide vertical emitter is hit by exactly four
+    // of the sixteen production x phases. It is absent from every current
+    // neighborhood in the remaining phases; those are missing samples, not a
+    // real light switch or a disoccluded moving object.
+    let line_center = 12.15625_f32;
+    let line_width = 0.25_f32;
+    let radiance = 100.0;
+    let mut reference = vec![[0.0_f64; 3]; fixture.current.len()];
+    let mut previous_depth = vec![[0.5; 4]; fixture.current.len()];
+    let mut hit_count = 0;
+    for phase in 0..16 {
+        let [x, y] = production_raster_offset(phase);
+        fixture.params[4] = 2.0 * x / fixture.width as f32;
+        fixture.params[5] = -2.0 * y / fixture.height as f32;
+        let mut depth = vec![[0.5; 4]; fixture.current.len()];
+        let mut motion = vec![[0.0, 0.0, 0.5, 1.0]; fixture.current.len()];
+        for iy in 0..fixture.height {
+            for ix in 0..fixture.width {
+                let index = (iy * fixture.width + ix) as usize;
+                let hit = ((ix as f32 - x) - line_center).abs() < line_width * 0.5;
+                let value = if hit { radiance } else { 0.0 };
+                fixture.current[index] = [value, value, value, 1.0];
+                if hit {
+                    depth[index] = [0.8; 4];
+                    motion[index][2] = 0.8;
+                    if iy == 0 {
+                        hit_count += 1;
+                    }
+                }
+            }
+        }
+        fixture.current_depth_pixels = Some(depth.clone());
+        fixture.history_depth_pixels = Some(previous_depth);
+        fixture.motion_pixels = Some(motion);
+        // Read the actual spatially reconstructed current image independently,
+        // then use a double-precision arithmetic mean as the radiance oracle.
+        // The oracle knows neither the temporal shader's blend implementation
+        // nor its clipping bounds or depth-rejection decisions.
+        fixture.params[2] = 1.0;
+        let sample = fixture.resolve("fs_main");
+        for (sum, pixel) in reference.iter_mut().zip(&sample) {
+            for channel in 0..3 {
+                sum[channel] += f64::from(pixel[channel]);
+            }
+        }
+        fixture.params[2] = 0.0;
+        fixture.params[1] = phase as f32 / (phase + 1) as f32;
+        let accumulated = fixture.resolve("fs_main");
+        for (actual, sum) in accumulated.iter().zip(&reference) {
+            for channel in 0..3 {
+                let expected = sum[channel] / f64::from(phase + 1);
+                assert!(
+                    actual[channel].is_finite()
+                        && (f64::from(actual[channel]) - expected).abs() <= 0.1,
+                    "static subpixel line phase={phase} channel={channel}: \
+                     actual={}, linear sample mean={expected}",
+                    actual[channel],
+                );
+            }
+        }
+        fixture.history = accumulated;
+        previous_depth = depth;
+    }
+    assert_eq!(hit_count, 4);
+    let integrated: f32 =
+        fixture.history.iter().map(|pixel| pixel[0]).sum::<f32>() / fixture.height as f32;
+    let physical_reference = radiance * line_width;
+    // Positive reconstruction of a sampled narrow line can widen its footprint
+    // slightly; it must still retain the emitter rather than converge to black.
+    assert!(
+        (physical_reference * 0.8..=physical_reference * 1.3).contains(&integrated),
+        "static subpixel line lost radiance: integrated={integrated}, \
+         quarter-pixel emitter reference={physical_reference}"
+    );
+}
+
+#[test]
+fn taa_gpu_proven_static_history_keeps_fixed_grid_fine_texture() {
+    let mut fixture = Fixture::uniform(24, 24, [0.0; 3]);
+    let image = |x: f32, y: f32| {
+        [
+            0.5 + 0.25 * (x * std::f32::consts::FRAC_PI_2).sin(),
+            8.0 + 4.0 * (y * std::f32::consts::FRAC_PI_2).sin(),
+            32.0 + 16.0 * ((x + y) * std::f32::consts::FRAC_PI_2).sin(),
+            1.0,
+        ]
+    };
+    for iy in 0..fixture.height {
+        for ix in 0..fixture.width {
+            fixture.history[(iy * fixture.width + ix) as usize] = image(ix as f32, iy as f32);
+        }
+    }
+    fixture.params[1] = 1.0; // Mature fixed-grid samples must not be blurred again.
+    fixture.params[3] = 8.0;
+    for phase in 0..16 {
+        let [x, y] = production_raster_offset(phase);
+        fixture.params[4] = 2.0 * x / fixture.width as f32;
+        fixture.params[5] = -2.0 * y / fixture.height as f32;
+        for iy in 0..fixture.height {
+            for ix in 0..fixture.width {
+                fixture.current[(iy * fixture.width + ix) as usize] =
+                    image(ix as f32 - x, iy as f32 - y);
+            }
+        }
+        for (actual, expected) in fixture.resolve("fs_main").into_iter().zip(&fixture.history) {
+            assert_rgb_close(actual, *expected, 0.001);
         }
     }
 }
@@ -665,6 +1007,15 @@ fn taa_gpu_background_rejects_geometry_and_reprojects_world_sky() {
     fixture.current_depth = 0.0;
     // Newly uncovered sky must never sample last frame's foreground geometry.
     assert_rgb_close(fixture.resolve("fs_main")[7], fixture.current[7], 0.0);
+    // Screen-space backgrounds were never jittered during rasterization.
+    // Removing camera jitter from their current color would introduce motion.
+    for phase in 0..16 {
+        let [x, y] = production_raster_offset(phase);
+        fixture.params[4] = 2.0 * x / fixture.width as f32;
+        fixture.params[5] = -2.0 * y / fixture.height as f32;
+        assert_rgb_close(fixture.resolve("fs_main")[7], fixture.current[7], 0.0);
+    }
+    fixture.params[4..8].fill(0.0);
 
     fixture.history_depth = 0.0;
     // Screen-space backgrounds remain on their pixel grid regardless of the

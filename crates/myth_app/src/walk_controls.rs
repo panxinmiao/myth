@@ -1031,7 +1031,10 @@ impl WalkControls {
     /// Writes the interpolated first-person pose into a root/world-space camera transform.
     pub fn apply_camera(&self, camera: &mut Transform) {
         let alpha = (self.accumulator / self.config.fixed_dt).clamp(0.0, 1.0);
-        let center = self.previous_position.lerp(self.position, alpha);
+        // The weighted-sum form of lerp can move an idle camera by an ULP as
+        // alpha changes. Difference interpolation preserves a resting pose,
+        // which is also necessary for stationary temporal reconstruction.
+        let center = self.previous_position + (self.position - self.previous_position) * alpha;
         camera.position = center + Vec3::Y * eye_offset(self.config);
         camera.rotation = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch);
         camera.mark_dirty();
@@ -2317,6 +2320,23 @@ fn wrap_angle(angle: f32) -> f32 {
 mod triangle_walk_tests {
     use super::*;
     use myth_resources::TriangleMeshCollider;
+
+    #[test]
+    fn idle_free_flight_camera_does_not_drift_with_interpolation_phase() {
+        let controls = WalkControls::new_free_flight(
+            Vec3::new(-20.1138, 4.1275, 4.9390),
+            Vec3::new(-8.5338, 4.3958, -11.3653),
+        );
+        let mut pose = Transform::new();
+        controls.apply_camera(&mut pose);
+        let expected = pose.position;
+        for step in 0..=256 {
+            let mut phased = controls.clone();
+            phased.accumulator = phased.config.fixed_dt * step as f32 / 256.0;
+            phased.apply_camera(&mut pose);
+            assert_eq!(pose.position, expected, "idle subframe {step}");
+        }
+    }
 
     fn flat_floor() -> TriangleMeshCollider {
         let a = Vec3::new(-5.0, 0.0, -5.0);
