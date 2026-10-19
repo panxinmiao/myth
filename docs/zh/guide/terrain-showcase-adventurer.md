@@ -150,3 +150,23 @@ Soldier 的独立采样对照为每动作 241 个相位、49 个关节、7,434 �
 历史影片为 1280×720、30fps、345帧；保留作导入诊断，未获用户对角色美术或动作自然度的验收。
 
 </details>
+
+## 可选 Sintel 角色制作配方
+
+`scripts/prepare-terrain-showcase-sintel.py` 保留另一套可复现的角色候选：Blender Foundation / Durian 团队的 Sintel 制作模型（CC BY 3.0），结合 Jonathan Buresh 等人的 Sintel The Game 纹理与静止骨架（游戏适配按 MIT 发布，保留原角色署名），以及 Quaternius / Gonzalo Furnier 的 Universal Animation Library 动作（CC0）。来源、准备修改和完整许可随输出包保存；脚本中的 URL 与 SHA-256 锁定具体输入。
+
+使用 **Blender 5.2.1**，从仓库根目录准备到独立的本机目录，再显式指定角色：
+
+```powershell
+python scripts/prepare-terrain-showcase-sintel.py --blender "E:/blender/blender.exe" --output-dir .local-showcase/characters/sintel-adventurer
+
+cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossingMixedForestV2/CedarCrossing.mythscene" --play --character .local-showcase/characters/sintel-adventurer/Sintel-adventurer.glb
+```
+
+这套配方不参与默认角色选择。输出共 **9 个文件**：GLB、`character-profile.json`、`foot-contact.json`、`preparation-audit.json`、`asset-lock.json`、README 及三份许可文本。最终 GLB 为 19,078,404 字节，SHA-256 为 `cb8d5f2b383ff63d7f10e774ec7d384f32b191b8ddc1223b94f1b27bf769d0e4`；接触合同从该 GLB 的实际蒙皮访问器提取 **54 个支撑点**，记录 51 个骨骼的顺序与绑定信息。脚本校验来源与最终模型哈希，并保留已有的不同输出。已有离线来源可用 `--source-dir` 和 `--animation-archive` 指定，校验相同。
+
+以下为 2026-10-18 留存的可选候选预览，不代表当前默认角色或当前速度、地图、接触与动作自然度的验收结果；重新使用时仍需检查实际引擎中的连续动作和操作。
+
+![可选 Sintel 候选静态预览](/images/terrain-sintel-adventurer.png)
+
+![可选 Sintel 候选跑步预览](/images/terrain-sintel-running.png)
