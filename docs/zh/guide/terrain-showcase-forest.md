@@ -91,7 +91,7 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 
 旧 `CedarCrossing` 包和混合林首版继续保留。移动或交付新版地图时须复制整个 `CedarCrossingMixedForestV2` 文件夹，不能只复制 `.mythscene`。示例宿主的空气透视 pass 仍不属于地图内序列化的标准效果，编辑器预览与示例远山雾感可能不同。
 
-角色由示例宿主另行加载，不写入这个地图包。没有本机 Erika 资源时仍回退到随源码提供的 Traveler；Mixamo 模型不会因复制森林地图而获得，准备方法见 [Erika Archer 角色与连续动作](./terrain-showcase-adventurer)。
+角色由示例宿主另行加载，不写入这个地图包。没有本机 Erika 资源时会尝试加载本机另行准备的 Traveler。角色模型不随 Git 源码或森林地图分发；新检出工程需按[地形展示场景](./terrain-showcase)中的脚本准备 Traveler，或用 `--character PATH` 指定已有角色。Erika 的准备方法见 [Erika Archer 角色与连续动作](./terrain-showcase-adventurer)。
 
 ## 行走与跑步节奏
 

@@ -64,11 +64,11 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 
 ### 人类角色素材与动作
 
-显式 `--character PATH` 优先于本地默认角色。未指定时，示例先检查忽略目录 `.local-showcase/characters/erika-archer/Mixamo-locomotion.glb`；存在则使用本机准备的 Erika Archer，不存在则使用公开随附的 `examples/assets/characters/mudeater-traveler/Traveler-locomotion.glb`。Erika 原始 FBX、纹理和可复用 GLB 不随公开源码分发，新检出工程仍使用 CC0 旅行者回退。本机 Erika 完整包已安装；`e90df260` / `18d0bd5e` 原速阶段的连续路线 48 项与体验路线 58 项均通过，用户也完成过 W、Shift+W 和三次移动起落。上述数字、影片及系统操作属于约 1.087757/4.415978m/s 的历史版本，不能作为当前 1.75/6.0m/s 的验证。接入、历史证据与边界见 [Erika Archer 角色与连续动作](./terrain-showcase-adventurer)，新配置见 [混合林与角色移动节奏](./terrain-showcase-forest)。
+显式 `--character PATH` 优先于本地默认角色。未指定时，示例先检查忽略目录 `.local-showcase/characters/erika-archer/Mixamo-locomotion.glb`；存在则使用本机准备的 Erika Archer，不存在则尝试加载本机准备的 `examples/assets/characters/mudeater-traveler/Traveler-locomotion.glb`。这些角色模型均作为外部资产，不随 Git 源码分发。新检出工程需要先按下文准备 Traveler，或通过 `--character PATH` 指定已有角色；飞行预览不需要角色资产。本机 Erika 完整包已安装；`e90df260` / `18d0bd5e` 原速阶段的连续路线 48 项与体验路线 58 项均通过，用户也完成过 W、Shift+W 和三次移动起落。上述数字、影片及系统操作属于约 1.087757/4.415978m/s 的历史版本，不能作为当前 1.75/6.0m/s 的验证。接入、历史证据与边界见 [Erika Archer 角色与连续动作](./terrain-showcase-adventurer)，新配置见 [混合林与角色移动节奏](./terrain-showcase-forest)。
 
-公开回退模型具有正常人体比例、布料、皮肤与行囊纹理，来自 CDmir 与 TinyWorlds 为 Kelgar 制作的 [Mudeater Animated](https://opengameart.org/content/mudeater-animated)，跑步和跳跃动作来自 Quaternius 的 [Universal Animation Library Standard](https://opengameart.org/content/universal-animation-library)，保留 Gonzalo Furnier 的动作贡献署名。两套来源均按 CC0 分发，目录内保存许可证、来源与哈希清单。本地 Soldier 仅作动作导入测试，不是游侠美术交付；其旧六动作候选已因画面异常被否决，修复后的原生三动作证据也不属于 Erika。
+按需准备的 Traveler 模型具有正常人体比例、布料、皮肤与行囊纹理，来自 CDmir 与 TinyWorlds 为 Kelgar 制作的 [Mudeater Animated](https://opengameart.org/content/mudeater-animated)，跑步和跳跃动作来自 Quaternius 的 [Universal Animation Library Standard](https://opengameart.org/content/universal-animation-library)，保留 Gonzalo Furnier 的动作贡献署名。两套来源均按 CC0 分发，准备脚本在本机输出目录保存许可证、来源与哈希清单。本地 Soldier 仅作动作导入测试，不是游侠美术交付；其旧六动作候选已因画面异常被否决，修复后的原生三动作证据也不属于 Erika。
 
-以下参数与动作表描述公开回退的 Traveler GLB：内嵌纹理和动画，包含五个蒙皮网格、59 个关节及 4,272 个三角形；准备阶段按 1.8 米身高归一化，运行缩放为 1.0，使用 +Y 向上、+Z 朝前、站立脚底 Y=0 的约定。它是较早期的游戏素材，赤脚和人物细节仍不符合最终写实游侠目标。
+以下参数与动作表描述本机准备后的 Traveler GLB：内嵌纹理和动画，包含五个蒙皮网格、59 个关节及 4,272 个三角形；准备阶段按 1.8 米身高归一化，运行缩放为 1.0，使用 +Y 向上、+Z 朝前、站立脚底 Y=0 的约定。它是较早期的游戏素材，赤脚和人物细节仍不符合最终写实游侠目标。
 
 | 运行时动画 | 用途 |
 | --- | --- |
@@ -81,7 +81,7 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 
 这些 Traveler 动作经过离线骨架重定向、FK 烘焙与脚底高度修正，并去除根节点的水平及跳跃位移；运行时的位移只由胶囊控制器和真实碰撞决定。Traveler 配方保留原有参考速度，当前示例的独立目标设置统一默认为行走 **1.75m/s**、跑步 **6.0m/s**，可用 `--walk-speed`、`--run-speed` 以 m/s 覆盖。重力仍为 18m/s²，跳跃初速为 5.4m/s。物理使用 60Hz 固定步长，显示位置沿固定步状态插值，朝向平滑追随实际移动方向。走跑共享步态相位，依据角色配置的步幅和实际速度调整地面节奏，旧角色缺少实测步幅时使用兼容估算；六个动作保持连续且归一化的权重，中途反复切换也保留尚未退完的贡献。Erika 的起跳、空中与落地保留原生 1× 时间，不随地面提速改变。起跳和落地为单次动作，移动落地同时保留走跑贡献。碰撞加载暂停时保留骨骼时间，恢复后继续。这些处理不代替碰撞判定，也不包含运行时脚部 IK。
 
-Traveler 回退模型已随示例提供。复现其准备流程需要固定版本的 Blender 5.2.1 LTS：
+Traveler 模型需在本机按需准备，默认输出到被 Git 忽略的 `examples/assets/characters/mudeater-traveler/`。脚本的 `--output-dir PATH` 可指定仓库外目录，运行时再用 `--character PATH/Traveler-locomotion.glb` 加载。准备流程需要固定版本的 Blender 5.2.1 LTS：
 
 ```powershell
 python scripts/prepare-terrain-showcase-traveler.py --blender "<Blender 5.2.1 executable>"
@@ -89,9 +89,10 @@ python scripts/prepare-terrain-showcase-traveler.py --blender "<Blender 5.2.1 ex
 
 脚本验证两个固定哈希的上游文件，执行重定向和导出，并检查派生 GLB 的哈希。同目录 `character-profile.json` 记录名称、缩放、身高、六个动作与骨架检查值；完整配方见 `asset-lock.json` 和 `preparation-audit.json`。匹配的现有产物会复用，冲突文件不会被静默覆盖。
 
-可用 `--character PATH` 指定其他 GLB。同目录 `character-profile.json` 可映射站立、行走、跑步、起跳、空中、落地六种动作；未配置时使用上表名称。至少需要前三种，跳跃三种均存在时启用完整空中与落地表现。自定义资源须满足朝向、脚底和原地动作约定，可用配置的 `scale` 指定缩放；`movement.walk_speed_mps`、`movement.run_speed_mps` 及步幅保存实测原生步态参考，体验目标速度由前述 CLI 独立设置。Erika 源参考约 1.087757/4.415978m/s，在当前目标下地面行走、跑步节奏约为源动作的 1.609/1.359 倍。示例不会在运行时自动重定向任意骨架。本地 Soldier 由 `scripts/prepare-terrain-showcase-soldier.py --native-only` 准备到忽略的 `.local-showcase/` 或仓库外，只保留源 `Idle/Walk/Run`，不能用于起落动画验收。Erika 的复现须使用自己从官方取得的 FBX，通过 `scripts/prepare-terrain-showcase-mixamo.py` 准备到本地默认目录或独立候选目录；这些模型及动作不随源码分发。旧 KayKit 骑士仍可作为独立素材加载：
+可用 `--character PATH` 指定其他 GLB。同目录 `character-profile.json` 可映射站立、行走、跑步、起跳、空中、落地六种动作；未配置时使用上表名称。至少需要前三种，跳跃三种均存在时启用完整空中与落地表现。自定义资源须满足朝向、脚底和原地动作约定，可用配置的 `scale` 指定缩放；`movement.walk_speed_mps`、`movement.run_speed_mps` 及步幅保存实测原生步态参考，体验目标速度由前述 CLI 独立设置。Erika 源参考约 1.087757/4.415978m/s，在当前目标下地面行走、跑步节奏约为源动作的 1.609/1.359 倍。示例不会在运行时自动重定向任意骨架。本地 Soldier 由 `scripts/prepare-terrain-showcase-soldier.py --native-only` 准备到忽略的 `.local-showcase/` 或仓库外，只保留源 `Idle/Walk/Run`，不能用于起落动画验收。Erika 的复现须使用自己从官方取得的 FBX，通过 `scripts/prepare-terrain-showcase-mixamo.py` 准备到本地默认目录或独立候选目录；这些模型及动作不随源码分发。旧 KayKit 骑士也可按需准备后作为独立素材加载；默认输出目录 `examples/assets/characters/kaykit-knight/` 同样被 Git 忽略：
 
 ```powershell
+python scripts/prepare-terrain-showcase-character.py
 cargo run --release --example terrain_showcase --features terrain,scene-io -- --map "D:/myth/output/maps/CedarCrossing/CedarCrossing.mythscene" --play --character examples/assets/characters/kaykit-knight/Knight-locomotion.glb
 ```
 

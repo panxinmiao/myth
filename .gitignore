@@ -24,3 +24,7 @@ bindings/python/myth/*.pyd
 bindings/python/myth/*.so
 bindings/python/myth/__pycache__/
 *.pyc
+
+# Optional terrain showcase characters are prepared locally or supplied externally.
+/examples/assets/characters/kaykit-knight/
+/examples/assets/characters/mudeater-traveler/

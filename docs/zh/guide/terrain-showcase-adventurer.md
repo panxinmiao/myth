@@ -1,6 +1,6 @@
 # Erika Archer 角色与连续动作
 
-`terrain_showcase --play` 以 Mixamo 官方 Erika Archer 无弓版作为本机准备的游侠角色。显式 `--character PATH` 优先；未指定时，示例检查忽略目录 `.local-showcase/characters/erika-archer/Mixamo-locomotion.glb`，存在则使用 Erika，不存在则回退到公开随附的 CC0 Mudeater Traveler。Erika 原始 FBX、纹理及可复用 GLB 不在公开仓库中，新检出工程不会自动获得该角色。
+`terrain_showcase --play` 以 Mixamo 官方 Erika Archer 无弓版作为本机准备的游侠角色。显式 `--character PATH` 优先；未指定时，示例检查忽略目录 `.local-showcase/characters/erika-archer/Mixamo-locomotion.glb`，存在则使用 Erika，不存在则尝试加载本机另行准备的 CC0 Mudeater Traveler。角色模型均作为外部资产，不随 Git 源码分发；新检出工程需先按[地形展示场景](./terrain-showcase)中的脚本准备 Traveler，或通过 `--character PATH` 指定已有角色。Erika 的原始 FBX、纹理及可复用 GLB 仍需自行从官方取得并在本机准备。
 
 六动作、衣靴接触合同及本地默认资源已在 `e90df260` / `18d0bd5e` 阶段接入。下文影片、48 项连续路线、58 项体验路线及用户三次移动起落，均属于该阶段的原速、按住 Shift 跑步版本，不能作为当前提速与按下切换的检查结果。当前默认目标为行走 1.75m/s、跑步 6.0m/s，混合林地图已导出并重新打开三个机位；本轮连续动作 **64 项**、移动碰撞 **39 项**、桥头/高落差/相机体验 **58 项**自动检查均通过。最新实际引擎录像、源树干接触及安全出生拒绝记录见 [混合林与角色移动节奏](./terrain-showcase-forest)，尚无新版系统键盘操作验收。素材保真、接触检查、连续画面与系统窗口操作分别记录，不据此宣称商业 3A 品质或 FPS 改善。
 
@@ -138,7 +138,7 @@ cargo run --release --example terrain_showcase --features terrain,scene-io -- --
 
 ## 既有素材与历史诊断
 
-公开 Traveler 与 KayKit 回退见 [地形展示场景](./terrain-showcase)。用户提供的本机 Soldier 只作声明处理后的兼容 fixture：旧六动作候选因骨轴构建和逐帧压地导致异常，未通过画面验收，旧 27/27 不能证明动作保真。修复后 `scripts/prepare-terrain-showcase-soldier.py --native-only` 仅使用源 Idle/Walk/Run，但仍归一化权重并移除整体髋部的水平位移及横摆，不是绝对原样保留；不包含起落动画，输出仍须在仓库外或忽略目录中。
+Traveler 与 KayKit 的本机准备方法见 [地形展示场景](./terrain-showcase)。用户提供的本机 Soldier 只作声明处理后的兼容 fixture：旧六动作候选因骨轴构建和逐帧压地导致异常，未通过画面验收，旧 27/27 不能证明动作保真。修复后 `scripts/prepare-terrain-showcase-soldier.py --native-only` 仅使用源 Idle/Walk/Run，但仍归一化权重并移除整体髋部的水平位移及横摆，不是绝对原样保留；不包含起落动画，输出仍须在仓库外或忽略目录中。
 
 Soldier 的独立采样对照为每动作 241 个相位、49 个关节、7,434 个源顶点，明确扣除声明的整体水平平移等处理并归一化源权重后，最大蒙皮误差约 0.2125mm；原始 52 个异常权重顶点及其约 27.57mm 差异另存，不冒称未经处理的源文件零差异。历史资料位于本机 `motion-audit/native-vs-soldier-native-preserved-normalized-source.json` 与 `native-gait-review-final/gait-review.json`，后者仅有三动作 6 项基础检查和 11.5 秒影片，不属于当前 Erika 或最终操作验收。
 
