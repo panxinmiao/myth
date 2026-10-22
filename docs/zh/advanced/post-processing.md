@@ -5,7 +5,7 @@ Myth 的 `HighFidelity` 渲染路径内置了一整套现代后处理与屏幕�
 大部分后处理特效都挂在 `scene` 上，可在初始化或运行时随时配置。
 
 ::: warning 前提
-本页所有特效均依赖 `RenderPath::HighFidelity`。请确保在创建 `App` 时已选择高保真渲染路径，详见 [渲染路径与帧合成](/zh/architecture/rendering-pipeline)。
+除选中描边外，本页后处理特效依赖 `RenderPath::HighFidelity`。请确保在创建 `App` 时已选择高保真渲染路径，详见 [渲染路径与帧合成](/zh/architecture/rendering-pipeline)。
 :::
 
 ## 1. Bloom（泛光）
@@ -94,6 +94,26 @@ camera.aa_mode = AntiAliasingMode::TAA(TaaSettings {
 ## 7. HDR、色调映射与色彩分级
 
 整条管线运行在 **HDR 线性色彩空间**中。在最终输出前，Tone Mapping 阶段将高动态范围压缩到显示器可呈现的范围，并应用色彩分级。这保证了 Bloom、自发光、透射等高动态范围效果能够物理正确地融合。
+
+## 8. 选中描边（Outline）
+
+Outline 在 `HighFidelity` 和 `BasicForward` 两条路径上均可使用。默认关闭；应用提供设备根节点，引擎将其可见子网格合并为同一组外轮廓，无需替换设备材质。
+
+```rust
+scene.outline.enabled = true;
+scene.outline.targets = vec![device_root]; // NodeHandle，可包含多个子树
+scene.outline.color = [1.0, 0.35, 0.025, 1.0]; // 线性 LDR RGBA
+scene.outline.width = 3.0; // 物理输出像素，支持 1～6
+
+// 取消选择；也可以将 enabled 设为 false。
+scene.outline.targets.clear();
+```
+
+渲染图先将选中网格绘制到无抖动、单采样的 `Outline_Selected_Depth`，再由 `Outline_Composite` 对完整遮罩生成外轮廓，并用同一像素网格的场景深度处理遮挡。高保真路径在 ToneMapping 后、FXAA 前合成；BasicForward 在 Present 前合成。描边不写入 TAA 历史，也不参与 Bloom，Marker 和界面随后绘制。
+
+遮罩复用深度预通道的物体变换、骨骼、Morph 和 alpha-test。第一版支持不透明及 alpha-cutout 网格，采用可见轮廓模式；透明混合、透射材质、Gaussian 和自定义程序化几何不在该遮罩范围内。多个目标合并成一个轮廓组，使用同一种颜色，不绘制组内相接网格的接缝。`depth_bias` 是 reverse-Z 设备深度比较容差，默认 `0.00001`。
+
+关闭或没有可绘制的选中网格时，不声明描边 Pass 和临时纹理。启用时至少增加一次选中几何深度绘制和一次颜色合成；TAA 或 BasicForward 可能还需要匹配输出网格的场景深度。已缓存的管线和 transient pool backing 遵循渲染器自身生命周期。性能需要按目标设备和分辨率测量。
 
 ## 性能哲学
 

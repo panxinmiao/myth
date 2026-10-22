@@ -523,6 +523,8 @@ pub struct Scene {
     pub tone_mapping: ToneMappingSettings,
     /// Bloom post-processing settings
     pub bloom: BloomSettings,
+    /// Optional selection outlines, independent of HDR and scene materials.
+    pub outline: crate::OutlineSettings,
     /// SSAO (Screen Space Ambient Occlusion) settings
     pub ssao: SsaoSettings,
     /// SSGI (Screen Space Global Illumination) settings
@@ -603,6 +605,7 @@ impl Scene {
             environment: Environment::new(),
             tone_mapping: ToneMappingSettings::default(),
             bloom: BloomSettings::default(),
+            outline: crate::OutlineSettings::default(),
             ssao: SsaoSettings::default(),
             ssgi: SsgiSettings::default(),
             ssr: SsrSettings::default(),

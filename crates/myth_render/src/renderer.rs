@@ -21,6 +21,10 @@ fn next_backend_identity() -> u64 {
 #[path = "renderer/multiview_tests.rs"]
 mod multiview_tests;
 
+#[cfg(test)]
+#[path = "renderer/outline_tests.rs"]
+mod outline_tests;
+
 use crate::core::binding::GlobalBindGroupCache;
 use crate::core::gpu::Tracked;
 use crate::graph::composer::ComposerContext;
@@ -45,9 +49,9 @@ use crate::graph::passes::gpu_scene::GpuSceneCullFeature;
 use crate::graph::passes::{
     AtmosphereFeature, BloomFeature, CasFeature, ClusteredLightingFeature, EnvironmentCacheFeature,
     EquirectToCubeFeature, FxaaFeature, HelperFeature, HelperMeshFeature, HiZFeature,
-    IblComputeFeature, MipmapFeature, MsaaSyncFeature, OpaqueFeature, PrepassFeature,
-    PresentFeature, ShadowFeature, SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature,
-    SsrFeature, SsssFeature, TaaFeature, ToneMappingFeature, TransmissionCopyFeature,
+    IblComputeFeature, MipmapFeature, MsaaSyncFeature, OpaqueFeature, OutlineFeature,
+    PrepassFeature, PresentFeature, ShadowFeature, SimpleForwardFeature, SkyboxFeature, SsaoFeature,
+    SsgiFeature, SsrFeature, SsssFeature, TaaFeature, ToneMappingFeature, TransmissionCopyFeature,
     TransparentFeature, WorldMarkerFeature,
 };
 #[cfg(all(
@@ -344,6 +348,9 @@ struct RendererState {
 
     // Post-processing passes
     pub(crate) fxaa_pass: FxaaFeature,
+    pub(crate) outline_pass: OutlineFeature,
+    pub(crate) outline_mask_pass: PrepassFeature,
+    pub(crate) outline_scene_depth_pass: PrepassFeature,
     pub(crate) taa_pass: TaaFeature,
     pub(crate) cas_pass: CasFeature,
     pub(crate) tone_map_pass: ToneMappingFeature,
@@ -659,6 +666,9 @@ impl Renderer {
             gpu_driven_policy: GpuDrivenAutoPolicy::new(),
             frame_arena: FrameArena::new(),
             fxaa_pass: FxaaFeature::new(),
+            outline_pass: OutlineFeature::new(),
+            outline_mask_pass: PrepassFeature::new(),
+            outline_scene_depth_pass: PrepassFeature::new(),
             taa_pass: TaaFeature::new(),
             cas_pass: CasFeature::new(),
             tone_map_pass: ToneMappingFeature::new(),
@@ -1205,6 +1215,9 @@ impl Renderer {
             // sampler_registry: &mut state.sampler_registry,
             frame_arena: &state.frame_arena,
             fxaa_pass: &mut state.fxaa_pass,
+            outline_pass: &mut state.outline_pass,
+            outline_mask_pass: &mut state.outline_mask_pass,
+            outline_scene_depth_pass: &mut state.outline_scene_depth_pass,
             taa_pass: &mut state.taa_pass,
             cas_pass: &mut state.cas_pass,
             tone_map_pass: &mut state.tone_map_pass,

@@ -94,6 +94,10 @@ pub(crate) struct DrawStreamId {
 pub(crate) enum SceneSubmissionKey {
     Opaque,
     Transparent,
+    /// CPU-direct selection depth, independent of Main GPU ownership.
+    OutlineMask,
+    /// Complete unjittered opaque depth for BasicForward outline occlusion.
+    OutlineOcclusion,
     Prepass {
         unjittered: bool,
         needs_normal: bool,
@@ -112,6 +116,8 @@ impl SceneSubmissionKey {
         match self {
             Self::Opaque => DrawPlanKey::Opaque,
             Self::Transparent => DrawPlanKey::Transparent,
+            Self::OutlineMask => DrawPlanKey::OutlineMask,
+            Self::OutlineOcclusion => DrawPlanKey::OutlineOcclusion,
             Self::Prepass {
                 unjittered,
                 needs_normal,
@@ -139,6 +145,8 @@ impl From<DrawPlanKey> for SceneSubmissionKey {
         match key {
             DrawPlanKey::Opaque => Self::Opaque,
             DrawPlanKey::Transparent => Self::Transparent,
+            DrawPlanKey::OutlineMask => Self::OutlineMask,
+            DrawPlanKey::OutlineOcclusion => Self::OutlineOcclusion,
             DrawPlanKey::Prepass {
                 unjittered,
                 needs_normal,

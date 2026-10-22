@@ -16,7 +16,7 @@ use rustc_hash::FxHashMap;
 
 use crate::core::gpu::GlobalStateKey;
 use crate::graph::composer::GraphBuilderContext;
-use crate::graph::core::scene_submission::SceneSubmissionPlanId;
+use crate::graph::core::scene_submission::{SceneSubmissionKey, SceneSubmissionPlanId};
 use crate::graph::core::{
     ExecuteContext, PassNode, PrepareContext, RenderTargetOps, TextureDesc, TextureNodeId,
 };
@@ -49,6 +49,8 @@ pub(crate) const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb
 pub struct PrepassSnapshot {
     global_state_key: GlobalStateKey,
     unjittered: bool,
+    outline_mask: bool,
+    outline_occlusion: bool,
     needs_normal: bool,
     needs_feature_id: bool,
     needs_velocity: bool,
@@ -117,6 +119,8 @@ impl PrepassFeature {
         PrepassSnapshot {
             global_state_key,
             unjittered: false,
+            outline_mask: false,
+            outline_occlusion: false,
             needs_normal,
             needs_feature_id,
             needs_velocity,
@@ -133,6 +137,8 @@ impl PrepassFeature {
         PrepassSnapshot {
             global_state_key,
             unjittered: true,
+            outline_mask: false,
+            outline_occlusion: false,
             needs_normal: false,
             needs_feature_id: false,
             needs_velocity: false,
@@ -168,7 +174,14 @@ impl PrepassFeature {
         let shader_source = ShaderSource::File("entry/utility/depth_prepass");
         let shader_source_identity = ctx.shader_manager.source_identity_hash(shader_source);
 
-        for (intent_index, intent) in render_lists.opaque.iter().enumerate() {
+        let intents = if snapshot.outline_mask {
+            &render_lists.outline
+        } else if snapshot.outline_occlusion {
+            &render_lists.outline_occlusion
+        } else {
+            &render_lists.opaque
+        };
+        for (intent_index, intent) in intents.iter().enumerate() {
             let Some((prepared_source, resolved)) = resolve_prepared_source_for_frame(
                 intent.source,
                 prepared_draws,
@@ -257,6 +270,42 @@ impl PrepassFeature {
         }
     }
 
+    /// Rasterize the selected opaque mesh group to single-sample, unjittered
+    /// depth. Reuses material alpha clipping, skinning, morph targets, culling
+    /// and object transforms from the normal prepass. The CPU-direct semantic
+    /// plan remains independent of GPU ownership in the Main pass.
+    pub(crate) fn add_outline_mask_to_graph<'a>(
+        &'a mut self,
+        ctx: &mut GraphBuilderContext<'a, '_>,
+        global_state_key: GlobalStateKey,
+    ) -> TextureNodeId {
+        let snapshot = PrepassSnapshot {
+            outline_mask: true,
+            ..self.extract_unjittered_depth(global_state_key)
+        };
+        let submission = ctx
+            .graph
+            .reserve_scene_submission(SceneSubmissionKey::OutlineMask);
+        self.add_to_graph(ctx, submission, snapshot).scene_depth
+    }
+
+    /// Complete opaque depth for BasicForward selection occlusion. Unlike the
+    /// regular prepass, this direct plan includes GPU Main-owned meshes.
+    pub(crate) fn add_outline_occlusion_to_graph<'a>(
+        &'a mut self,
+        ctx: &mut GraphBuilderContext<'a, '_>,
+        global_state_key: GlobalStateKey,
+    ) -> TextureNodeId {
+        let snapshot = PrepassSnapshot {
+            outline_occlusion: true,
+            ..self.extract_unjittered_depth(global_state_key)
+        };
+        let submission = ctx
+            .graph
+            .reserve_scene_submission(SceneSubmissionKey::OutlineOcclusion);
+        self.add_to_graph(ctx, submission, snapshot).scene_depth
+    }
+
     /// Build the ephemeral pass node, register resources, and insert it
     /// into the graph.
     ///
@@ -285,7 +334,11 @@ impl PrepassFeature {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
         );
-        let depth_name = if snapshot.unjittered {
+        let depth_name = if snapshot.outline_mask {
+            "Outline_Selected_Depth"
+        } else if snapshot.outline_occlusion {
+            "Outline_Scene_Depth"
+        } else if snapshot.unjittered {
             "Post_TAA_Unjittered_Depth"
         } else {
             "Scene_Depth"
@@ -336,7 +389,11 @@ impl PrepassFeature {
             velocity_buffer,
             scene_submission,
         };
-        let pass_name = if snapshot.unjittered {
+        let pass_name = if snapshot.outline_mask {
+            "Outline_Mask"
+        } else if snapshot.outline_occlusion {
+            "Outline_Occlusion"
+        } else if snapshot.unjittered {
             "Post_TAA_Depth_Prepass"
         } else {
             "Pre_Pass"

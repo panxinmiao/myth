@@ -648,6 +648,23 @@ impl MaterialPlanStore {
                 .chain(render_lists.gpu_opaque_representatives()),
             asset_textures,
         );
+        if !render_lists.outline_occlusion.is_empty() {
+            self.push_recipe(
+                DrawPlanKey::OutlineOcclusion,
+                render_lists
+                    .outline_occlusion
+                    .iter()
+                    .map(|intent| intent.source),
+                asset_textures,
+            );
+        }
+        if !render_lists.outline.is_empty() {
+            self.push_recipe(
+                DrawPlanKey::OutlineMask,
+                render_lists.outline.iter().map(|intent| intent.source),
+                asset_textures,
+            );
+        }
         self.push_recipe(
             DrawPlanKey::Transparent,
             render_lists.transparent.iter().map(|intent| intent.source),

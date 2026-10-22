@@ -124,9 +124,9 @@ use crate::graph::passes::world_marker::stage_world_marker_snapshot;
 use crate::graph::passes::{
     AtmosphereFeature, BloomFeature, CasFeature, ClusteredLightingFeature, ClusteredLightingInputs,
     EnvironmentCacheFeature, EquirectToCubeFeature, FxaaFeature, HelperFeature, HelperMeshFeature,
-    HiZFeature, IblComputeFeature, MipmapFeature, MsaaSyncFeature, OpaqueFeature, PrepassFeature,
-    PresentFeature, ShadowFeature, SimpleForwardFeature, SkyboxFeature, SsaoFeature, SsgiFeature,
-    SsrFeature, SsssFeature, TaaFeature, ToneMappingFeature, TransmissionCopyFeature,
+    HiZFeature, IblComputeFeature, MipmapFeature, MsaaSyncFeature, OpaqueFeature, OutlineFeature,
+    PrepassFeature, PresentFeature, ShadowFeature, SimpleForwardFeature, SkyboxFeature, SsaoFeature,
+    SsgiFeature, SsrFeature, SsssFeature, TaaFeature, ToneMappingFeature, TransmissionCopyFeature,
     TransparentFeature, WorldMarkerFeature,
 };
 #[cfg(feature = "3dgs")]
@@ -266,6 +266,9 @@ pub struct ComposerContext<'a> {
     // ─── RDG Features ────────────────────────────────────────────────────
     // Post-processing
     pub fxaa_pass: &'a mut FxaaFeature,
+    pub outline_pass: &'a mut OutlineFeature,
+    pub outline_mask_pass: &'a mut PrepassFeature,
+    pub outline_scene_depth_pass: &'a mut PrepassFeature,
     pub taa_pass: &'a mut TaaFeature,
     pub cas_pass: &'a mut CasFeature,
     pub tone_map_pass: &'a mut ToneMappingFeature,
@@ -1016,6 +1019,63 @@ const fn finalize_failure_reason(reason: GpuSceneSubmissionFinalizeFailure) -> R
     }
 }
 
+fn outline_screen_bounds(
+    scene: &crate::graph::extracted::ExtractedScene,
+    lists: &crate::graph::frame::RenderLists,
+    camera: &RenderCamera,
+    width: u32,
+    height: u32,
+) -> [f32; 4] {
+    let full = [0.0, 0.0, width as f32, height as f32];
+    if lists.outline.is_empty() {
+        return full;
+    }
+    let view_projection = camera.unjittered_projection * camera.view_matrix;
+    let mut bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for intent in &lists.outline {
+        let Some(source) = lists.extracted_source(intent.source) else {
+            return full;
+        };
+        let item = &scene.render_items[source.index()];
+        // CPU bounds may not tightly track vertex shader deformation. The mask
+        // still uses the real deformation; conservatively search the full grid.
+        if item
+            .item_shader_features
+            .contains(crate::graph::extracted::ItemShaderFeatures::HAS_SKINNING)
+            || item.geometry_has_morph_targets
+            || item.geometry_has_instanced_attributes
+            || !item.world_aabb.is_finite()
+        {
+            return full;
+        }
+        let min = item.world_aabb.min;
+        let max = item.world_aabb.max;
+        for x in [min.x, max.x] {
+            for y in [min.y, max.y] {
+                for z in [min.z, max.z] {
+                    let clip = view_projection * glam::Vec4::new(x, y, z, 1.0);
+                    if !clip.is_finite() || clip.w <= 0.00001 || clip.z > clip.w {
+                        return full;
+                    }
+                    let ndc = clip.truncate() / clip.w;
+                    let px = (ndc.x * 0.5 + 0.5) * width as f32;
+                    let py = (0.5 - ndc.y * 0.5) * height as f32;
+                    bounds[0] = bounds[0].min(px);
+                    bounds[1] = bounds[1].min(py);
+                    bounds[2] = bounds[2].max(px);
+                    bounds[3] = bounds[3].max(py);
+                }
+            }
+        }
+    }
+    bounds
+}
+
 impl<'a> FrameComposer<'a> {
     /// Creates a new frame composer.
     pub(crate) fn new(ctx: ComposerContext<'a>, size: (u32, u32)) -> Self {
@@ -1518,6 +1578,42 @@ impl<'a> FrameComposer<'a> {
                 complete_main_item_domain,
             );
         }
+        // Selection is presentation-only and is collected independently of
+        // CPU/GPU ownership of the main scene. Expand a root once so the whole
+        // device forms one mask, including animated child meshes.
+        if self.ctx.scene.outline.enabled && !self.ctx.scene.outline.targets.is_empty() {
+            let mut selected = rustc_hash::FxHashSet::default();
+            let mut pending = self.ctx.scene.outline.targets.clone();
+            while let Some(handle) = pending.pop() {
+                if let Some(node) = self.ctx.scene.node(handle)
+                    && selected.insert(handle)
+                {
+                    pending.extend_from_slice(node.children());
+                }
+            }
+            let nodes: Vec<_> = selected.into_iter().collect();
+            crate::graph::culling::collect_outline_draw_intents(
+                self.ctx.extracted_scene,
+                self.ctx.render_lists,
+                &self.ctx.camera,
+                &nodes,
+            );
+        }
+        let outline_enabled = !self.ctx.render_lists.outline.is_empty();
+        if outline_enabled && !self.ctx.wgpu_ctx.render_path.supports_post_processing() {
+            crate::graph::culling::collect_outline_occlusion_draw_intents(
+                self.ctx.extracted_scene,
+                self.ctx.render_lists,
+                &self.ctx.camera,
+            );
+        }
+        let outline_pixel_bounds = outline_screen_bounds(
+            self.ctx.extracted_scene,
+            self.ctx.render_lists,
+            &self.ctx.camera,
+            self.frame_config.width,
+            self.frame_config.height,
+        );
         #[cfg(feature = "rdg_bench_support")]
         drop(cpu_intent_timing);
 
@@ -2490,6 +2586,7 @@ impl<'a> FrameComposer<'a> {
                     || helper_needs_depth
                     || hook_needs_depth
                     || gaussian_needs_depth
+                    || outline_enabled
                     || debug_needs_depth);
             // Register every lazy material import before its draw consumers.
             // The import store coordinates repeated exact snapshots into one
@@ -3404,6 +3501,7 @@ impl<'a> FrameComposer<'a> {
                     atmosphere_bake_params,
                     surface_out,
                 };
+                let outline_scene_depth = Some(scene_depth);
                 for (stage, _, hook_opt) in &mut self.hooks {
                     if *stage == HookStage::BeforePostProcess
                         && let Some(hook) = hook_opt.take()
@@ -3418,6 +3516,16 @@ impl<'a> FrameComposer<'a> {
                     }
                 }
                 active_color = require_before_post_process_scene_color(blackboard.scene_color);
+
+                let outline_mask_depth = outline_enabled.then(|| {
+                    self.ctx.outline_mask_pass.add_outline_mask_to_graph(
+                        &mut graph_ctx,
+                        GlobalStateKey::new(
+                            self.ctx.render_state.id,
+                            self.ctx.extracted_scene.scene_id,
+                        ),
+                    )
+                });
 
                 // ── Post-Processing Group ──────────────────────────────────
                 // Every stage renders into a transient LDR target.  The unified
@@ -3452,6 +3560,26 @@ impl<'a> FrameComposer<'a> {
                         .ctx
                         .tone_map_pass
                         .add_to_graph(ctx, snapshot, active_color);
+
+                    // Selection annotations stay out of TAA history and bloom,
+                    // retain stable LDR color, and can be smoothed by FXAA.
+                    if let (Some(mask), Some(depth)) = (outline_mask_depth, outline_scene_depth) {
+                        let settings = &self.ctx.scene.outline;
+                        let snapshot = self.ctx.outline_pass.extract(
+                            settings.color,
+                            settings.width,
+                            settings.depth_bias,
+                            self.frame_config.surface_format,
+                        );
+                        let snapshot = snapshot.with_pixel_bounds(outline_pixel_bounds);
+                        active_color = self.ctx.outline_pass.add_to_graph(
+                            ctx,
+                            snapshot,
+                            active_color,
+                            mask,
+                            depth,
+                        );
+                    }
 
                     // FXAA: anti-alias the LDR result into a second transient
                     // target.
@@ -3691,6 +3819,39 @@ impl<'a> FrameComposer<'a> {
                     }
                 }
                 scene_color = require_before_post_process_scene_color(blackboard.scene_color);
+
+                // BasicForward can opt into selection without enabling HDR or
+                // other post effects. Rasterize a single-sample depth only while
+                // selection needs occlusion, including when main color uses MSAA.
+                if outline_enabled {
+                    let key = GlobalStateKey::new(
+                        self.ctx.render_state.id,
+                        self.ctx.extracted_scene.scene_id,
+                    );
+                    let depth = self
+                        .ctx
+                        .outline_scene_depth_pass
+                        .add_outline_occlusion_to_graph(&mut graph_ctx, key);
+                    let mask = self
+                        .ctx
+                        .outline_mask_pass
+                        .add_outline_mask_to_graph(&mut graph_ctx, key);
+                    let settings = &self.ctx.scene.outline;
+                    let snapshot = self.ctx.outline_pass.extract(
+                        settings.color,
+                        settings.width,
+                        settings.depth_bias,
+                        self.frame_config.surface_format,
+                    );
+                    let snapshot = snapshot.with_pixel_bounds(outline_pixel_bounds);
+                    scene_color = self.ctx.outline_pass.add_to_graph(
+                        &mut graph_ctx,
+                        snapshot,
+                        scene_color,
+                        mask,
+                        depth,
+                    );
+                }
 
                 // ── Present ────────────────────────────────────────────────
                 // Forward the rendered LDR image onto the swap-chain surface

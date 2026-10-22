@@ -5,7 +5,7 @@ Myth's `HighFidelity` render path includes a full suite of modern post-processin
 Most post-processing effects hang off `scene` and can be configured at init time or at runtime.
 
 ::: warning Prerequisite
-All effects on this page depend on `RenderPath::HighFidelity`. Make sure you selected the high-fidelity render path when creating the `App` — see [Render Paths & Frame Composer](/architecture/rendering-pipeline).
+Except for selection outlines, post-processing effects on this page depend on `RenderPath::HighFidelity`. Make sure you selected the high-fidelity render path when creating the `App` — see [Render Paths & Frame Composer](/architecture/rendering-pipeline).
 :::
 
 ## 1. Bloom
@@ -77,6 +77,24 @@ TAA is the recommended method for the high-fidelity path. It reads/writes histor
 ## 7. HDR, Tone Mapping & Color Grading
 
 The entire pipeline runs in **HDR linear color space**. Before final output, the Tone Mapping stage compresses the high dynamic range into the display's presentable range and applies color grading. This ensures HDR effects like Bloom, emissive, and transmission blend in a physically correct way.
+
+## 8. Selection outlines
+
+Selection outlines work on both `HighFidelity` and `BasicForward`, and are disabled by default. Supply node roots; their visible mesh descendants form one silhouette without modifying materials.
+
+```rust
+scene.outline.enabled = true;
+scene.outline.targets = vec![device_root]; // NodeHandle subtree roots
+scene.outline.color = [1.0, 0.35, 0.025, 1.0]; // linear LDR RGBA
+scene.outline.width = 3.0; // physical output pixels, clamped to 1..6
+scene.outline.targets.clear(); // remove selection
+```
+
+`Outline_Selected_Depth` rasterizes selected meshes with an unjittered, single-sample camera. `Outline_Composite` expands the complete group silhouette and checks matched scene depth for visible-only occlusion. It runs after tone mapping and before FXAA on HighFidelity, or before Present on BasicForward. Outlines stay out of bloom and TAA history; markers and UI remain later overlays.
+
+The mask reuses depth-prepass transforms, skinning, morphs and alpha testing. This first version supports opaque and alpha-cutout meshes; blended/transmissive materials, Gaussian splats and custom procedural draws are outside its mask domain. All targets share one color and have no seams between adjacent selected meshes. `depth_bias` is a reverse-Z device-depth tolerance, defaulting to `0.00001`.
+
+Disabled or empty drawable selections declare no outline passes or transient textures. An active selection adds a selected-geometry depth raster and color composite. TAA and BasicForward can require additional matched output-depth rasterization. Cached pipelines and pool backing retain the renderer's normal lifetime; measure cost on the target device and resolution.
 
 ## Performance Philosophy
 

@@ -17,6 +17,7 @@ pub mod light;
 pub mod mutation;
 pub mod node;
 pub mod node_editor;
+pub mod outline;
 pub mod scene;
 pub mod scene_frame;
 pub mod scene_hit;
@@ -104,6 +105,7 @@ pub use mutation::{
 };
 pub use node::Node;
 pub use node_editor::NodeEditor;
+pub use outline::OutlineSettings;
 pub use scene::{CallbackLogic, NodeBuilder, Scene, SceneLogic, SplitPrimitiveTag};
 pub use scene_frame::{SceneFrame, SceneFrameId};
 pub use scene_hit::{

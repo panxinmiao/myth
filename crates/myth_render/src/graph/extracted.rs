@@ -1800,15 +1800,20 @@ fn extract_render_item(
             material_facts.gpu_scene_compatible,
         )
     } else {
+        // Deformation facts also bound selection outlines on the Direct path.
+        // The remaining GPU-only structural facts keep their zero-work default.
         (
             0,
             0,
-            wgpu::PrimitiveTopology::TriangleList,
+            geometry.topology,
             None,
             0,
+            geometry.has_morph_targets(),
             false,
-            false,
-            false,
+            geometry
+                .attributes()
+                .values()
+                .any(|attribute| attribute.step_mode == wgpu::VertexStepMode::Instance),
             false,
         )
     };

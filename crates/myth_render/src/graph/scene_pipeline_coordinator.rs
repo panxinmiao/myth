@@ -115,7 +115,9 @@ pub(crate) fn gather_live_pipeline_recipes(
                         .get_or_insert_with(|| extracted_scene.scene_defines.compute_hash()),
                 );
             }
-            DrawPlanKey::Prepass { .. } => {}
+            DrawPlanKey::Prepass { .. }
+            | DrawPlanKey::OutlineMask
+            | DrawPlanKey::OutlineOcclusion => {}
             DrawPlanKey::Shadow {
                 light_id,
                 layer_index,
@@ -324,6 +326,14 @@ pub(crate) fn finalize_live_draw_plans(
                 plan_index,
                 meta.id,
                 (unjittered, needs_normal, needs_feature_id, needs_velocity),
+                draw_plans,
+                geometry_frames,
+            ),
+            DrawPlanKey::OutlineMask | DrawPlanKey::OutlineOcclusion => finalize_prepass_plan(
+                store,
+                plan_index,
+                meta.id,
+                (true, false, false, false),
                 draw_plans,
                 geometry_frames,
             ),

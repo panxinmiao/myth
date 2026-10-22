@@ -181,6 +181,8 @@ impl DrawPlanId {
 pub(crate) enum DrawPlanKey {
     Opaque,
     Transparent,
+    OutlineMask,
+    OutlineOcclusion,
     Prepass {
         unjittered: bool,
         needs_normal: bool,
@@ -823,7 +825,10 @@ impl DrawPlanStore {
                 .any(topology_demanded),
             // Normalization above guarantees that Prepass cannot reach this
             // match. Every remaining family has one exact canonical key.
-            DrawPlanKey::Transparent | DrawPlanKey::Shadow { .. } => topology_demanded(key),
+            DrawPlanKey::Transparent
+            | DrawPlanKey::OutlineMask
+            | DrawPlanKey::OutlineOcclusion
+            | DrawPlanKey::Shadow { .. } => topology_demanded(key),
             DrawPlanKey::Prepass { .. } => {
                 unreachable!("prepass dependency key was not normalized")
             }
@@ -1388,6 +1393,11 @@ pub struct RenderLists {
     pub opaque: Vec<RenderIntent>,
     /// Main-view transparent intents.
     pub transparent: Vec<RenderIntent>,
+    /// Selected opaque meshes, including meshes submitted by GPU Main.
+    /// Populated only while Outline is active; owns a separate DPE-live plan.
+    pub(crate) outline: Vec<RenderIntent>,
+    /// Complete opaque depth domain, independent of Main GPU ownership.
+    pub(crate) outline_occlusion: Vec<RenderIntent>,
     /// Deterministic pre-frustum representatives of opaque GPU bins. Each bin
     /// contributes at most one source to asset/topology capture; physical
     /// preparation still selects only representatives whose GPU submissions
@@ -1455,6 +1465,8 @@ impl RenderLists {
         Self {
             opaque: Vec::with_capacity(512),
             transparent: Vec::with_capacity(128),
+            outline: Vec::new(),
+            outline_occlusion: Vec::new(),
             gpu_opaque_representatives: Vec::with_capacity(4),
             gpu_opaque_representative_stamps: Vec::with_capacity(4),
             gpu_opaque_representative_generation: 1,
@@ -1495,6 +1507,8 @@ impl RenderLists {
     pub(crate) fn begin_intent_collection(&mut self) {
         self.opaque.clear();
         self.transparent.clear();
+        self.outline.clear();
+        self.outline_occlusion.clear();
         self.shadow_queues.clear();
         self.frame_sources.clear();
         self.gpu_opaque_representatives.clear();
@@ -1744,6 +1758,16 @@ impl RenderLists {
         match key {
             DrawPlanKey::Opaque | DrawPlanKey::Prepass { .. } => {
                 for intent in &self.opaque {
+                    visit(intent.source);
+                }
+            }
+            DrawPlanKey::OutlineOcclusion => {
+                for intent in &self.outline_occlusion {
+                    visit(intent.source);
+                }
+            }
+            DrawPlanKey::OutlineMask => {
+                for intent in &self.outline {
                     visit(intent.source);
                 }
             }

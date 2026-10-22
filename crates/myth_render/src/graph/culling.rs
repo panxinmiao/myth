@@ -9,7 +9,7 @@
 use glam::Vec3A;
 
 use crate::core::view::ViewTarget;
-use crate::graph::extracted::{ExtractedScene, MaterialClassification};
+use crate::graph::extracted::{ExtractedScene, ItemShaderFeatures, MaterialClassification};
 use crate::graph::frame::{ExtractedSourceId, RenderIntent, RenderLists, ShadowRenderIntent};
 use crate::graph::gpu_driven_policy::GpuDrivenFamilyMask;
 use myth_scene::camera::RenderCamera;
@@ -70,6 +70,99 @@ pub(crate) fn collect_draw_intents_with_gpu_complement(
         selected_families,
         complete_families,
     );
+}
+
+/// Collect the outline group independently of Main's CPU/GPU split. This must
+/// run before geometry/material topology capture so every selected source has
+/// an exact immutable asset recipe, even when GPU Main owns the same mesh.
+/// Blend/transmission surfaces are excluded by the same coverage contract as
+/// the opaque depth prepass. `selected_nodes` contains expanded subtree nodes.
+pub(crate) fn collect_outline_draw_intents(
+    extracted_scene: &ExtractedScene,
+    render_lists: &mut RenderLists,
+    camera: &RenderCamera,
+    selected_nodes: &[myth_scene::NodeHandle],
+) {
+    render_lists.outline.clear();
+    if selected_nodes.is_empty() {
+        return;
+    }
+    let selected: rustc_hash::FxHashSet<_> = selected_nodes.iter().copied().collect();
+    let frustum =
+        myth_scene::camera::Frustum::from_matrix(camera.unjittered_projection * camera.view_matrix);
+    for (source_index, item) in extracted_scene.render_items.iter().enumerate() {
+        if !selected.contains(&item.node_handle)
+            || item.material_classification.intersects(
+                MaterialClassification::TRANSPARENT | MaterialClassification::USES_TRANSMISSION,
+            )
+        {
+            continue;
+        }
+        let aabb = item.world_aabb;
+        // Morph/skinning/instanced vertex displacement is not bounded by the
+        // ordinary object AABB. Keep it for raster clipping instead of making
+        // an unsafe CPU rejection, and use the mask's unjittered projection.
+        let deformed = item.geometry_has_morph_targets
+            || item.geometry_has_instanced_attributes
+            || item
+                .item_shader_features
+                .contains(ItemShaderFeatures::HAS_SKINNING);
+        if !deformed && aabb.is_finite() && !frustum.intersects_aabb(&aabb) {
+            continue;
+        }
+        let source = render_lists.intern_frame_source(ExtractedSourceId::from_index(source_index));
+        render_lists.outline.push(RenderIntent {
+            source,
+            geometry_handle: item.geometry,
+            material_handle: item.material,
+            material_index: item.material_index,
+            distance_sq: camera
+                .position
+                .distance_squared(Vec3A::from(item.world_matrix.w_axis.truncate())),
+        });
+    }
+}
+
+/// Full opaque coverage for BasicForward outlines, which has no sampled
+/// scene-depth buffer and may submit every opaque mesh through GPU Main.
+/// Call only while a nonempty outline is active, before asset topology capture.
+pub(crate) fn collect_outline_occlusion_draw_intents(
+    extracted_scene: &ExtractedScene,
+    render_lists: &mut RenderLists,
+    camera: &RenderCamera,
+) {
+    render_lists.outline_occlusion.clear();
+    let frustum =
+        myth_scene::camera::Frustum::from_matrix(camera.unjittered_projection * camera.view_matrix);
+    for (source_index, item) in extracted_scene.render_items.iter().enumerate() {
+        if item.material_classification.intersects(
+            MaterialClassification::TRANSPARENT | MaterialClassification::USES_TRANSMISSION,
+        ) {
+            continue;
+        }
+        let aabb = item.world_aabb;
+        // Morph/skinning/instanced vertex displacement is not bounded by the
+        // ordinary object AABB. Keep it for raster clipping instead of making
+        // an unsafe CPU rejection, and use the mask's unjittered projection.
+        let deformed = item.geometry_has_morph_targets
+            || item.geometry_has_instanced_attributes
+            || item
+                .item_shader_features
+                .contains(ItemShaderFeatures::HAS_SKINNING);
+        if !deformed && aabb.is_finite() && !frustum.intersects_aabb(&aabb) {
+            continue;
+        }
+        let source = render_lists.intern_frame_source(ExtractedSourceId::from_index(source_index));
+        render_lists.outline_occlusion.push(RenderIntent {
+            source,
+            geometry_handle: item.geometry,
+            material_handle: item.material,
+            material_index: item.material_index,
+            distance_sq: camera
+                .position
+                .distance_squared(Vec3A::from(item.world_matrix.w_axis.truncate())),
+        });
+    }
 }
 
 fn collect_draw_intents_impl<const DENSE_GPU_COMPLEMENT: bool>(
