@@ -28,3 +28,14 @@ bindings/python/myth/__pycache__/
 # Optional terrain showcase characters are prepared locally or supplied externally.
 /examples/assets/characters/kaykit-knight/
 /examples/assets/characters/mudeater-traveler/
+
+# Bistro runtime payloads are installed externally; keep source notices and config.
+/examples/assets/bistro/*.glb
+/examples/assets/bistro/*.hdr
+/examples/assets/bistro/*.fbx
+/examples/assets/bistro/*.blend
+/examples/assets/bistro/*.zip
+/examples/assets/bistro/textures/
+# Historical experiment captures stay local.
+/demo_apps/showcase/scenes/bistro/preview-taa.png
+/demo_apps/showcase/scenes/bistro/preview-temporal.png

@@ -57,25 +57,10 @@ impl Default for ViewSettings {
 }
 
 #[derive(Debug, Clone)]
-pub struct Fixture {
-    pub name: String,
-    pub position: Vec3,
-    pub color: Vec3,
-    pub intensity: f32,
-    pub range: f32,
-    pub kind: String,
-    pub target: Option<Vec3>,
-    pub inner_cone: f32,
-    pub outer_cone: f32,
-    pub cast_shadows: bool,
-}
-
-#[derive(Debug, Clone)]
 pub struct BistroManifest {
     pub camera_eye: Vec3,
     pub camera_target: Vec3,
     pub camera_fov: f32,
-    pub fixtures: Vec<Fixture>,
     pub source: Value,
 }
 
@@ -120,12 +105,12 @@ impl BistroManifest {
         {
             return Err("Manifest camera has an invalid field of view or look target".into());
         }
-        let fixtures = source["lights"]
+        source["lights"]
             .as_array()
             .ok_or("Manifest lights must be an array")?
             .iter()
             .enumerate()
-            .map(|(index, fixture)| {
+            .try_for_each(|(index, fixture)| {
                 let intensity = number(fixture, "intensity", 30.0)?;
                 let range = number(fixture, "range", 8.0)?;
                 if intensity < 0.0 || range <= 0.0 {
@@ -137,28 +122,21 @@ impl BistroManifest {
                 if color.min_element() < 0.0 {
                     return Err(format!("Manifest light {index} has a negative color"));
                 }
-                Ok(Fixture {
-                    name: fixture["name"].as_str().unwrap_or("Bistro fixture").into(),
-                    position: vector(fixture, "position")?,
-                    color,
-                    intensity,
-                    range,
-                    kind: fixture["kind"].as_str().unwrap_or("point").into(),
-                    target: fixture
-                        .get("target")
-                        .map(|_| vector(fixture, "target"))
-                        .transpose()?,
-                    inner_cone: number(fixture, "inner_cone", 0.45)?,
-                    outer_cone: number(fixture, "outer_cone", 1.05)?,
-                    cast_shadows: fixture["cast_shadows"].as_bool().unwrap_or(false),
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+                // Saved lighting schemes own runtime fixtures. Retain manifest
+                // validation without rebuilding the removed legacy fixture list.
+                vector(fixture, "position")?;
+                fixture
+                    .get("target")
+                    .map(|_| vector(fixture, "target"))
+                    .transpose()?;
+                number(fixture, "inner_cone", 0.45)?;
+                number(fixture, "outer_cone", 1.05)?;
+                Ok(())
+            })?;
         Ok(Self {
             camera_eye,
             camera_target,
             camera_fov,
-            fixtures,
             source,
         })
     }
@@ -565,6 +543,9 @@ impl BistroRig {
             "local_shadow_names": self.active_local_shadow_names,
             "directional_moon_shadows": self.active_lighting.moon.cast_shadows,
             "ssao": self.settings.ssao, "ssr": self.settings.ssr, "ssgi": self.settings.ssgi,
+            "effective_ssr": self.settings.ssr && self.settings.aa.msaa_sample_count() == 1,
+            "effective_ssgi": self.settings.ssgi && self.settings.aa.msaa_sample_count() == 1,
+            "raster_samples": self.settings.aa.msaa_sample_count(),
             "anti_aliasing": format!("{:?}", self.settings.aa),
             "bloom_strength": self.settings.bloom_strength,
             "captured_original_emissive_materials": self.originals.len(),

@@ -22,7 +22,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 STAGE = ROOT / '.local-showcase/bistro'
-OUTPUT = ROOT / 'examples/assets/bistro'
+DEFAULT_OUTPUT = ROOT / 'examples/assets/bistro'
+OUTPUT = DEFAULT_OUTPUT
 RECIPE_VERSION = 2
 SOURCE_URL = 'https://developer.nvidia.com/bistro'
 SOURCE_PAGE = 'https://developer.nvidia.com/orca/amazon-lumberyard-bistro'
@@ -441,8 +442,11 @@ def patch_glb(textures):
 
 
 def main():
+    global OUTPUT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--blender', default=r'E:\blender\blender.exe')
+    parser.add_argument('--output-dir', type=Path, default=DEFAULT_OUTPUT,
+                        help='Install the prepared Bistro package in this directory (use a bistro subdirectory with the viewer --assets root)')
     parser.add_argument('--max-texture-size', type=int, default=1024)
     parser.add_argument('--worker', action='store_true')
     parser.add_argument('--inspect-worker', action='store_true')
@@ -450,6 +454,7 @@ def main():
     parser.add_argument('--skip-textures', action='store_true', help='Reuse the locally prepared texture manifest')
     parser.add_argument('--source-dir', default=str(STAGE / 'source/Bistro_v5_2'))
     args = parser.parse_args(sys.argv[sys.argv.index('--')+1:] if '--' in sys.argv else None)
+    OUTPUT = args.output_dir.expanduser().resolve()
     OUTPUT.mkdir(parents=True, exist_ok=True)
     if args.worker or args.inspect_worker:
         blender_worker(args)
@@ -462,16 +467,24 @@ def main():
             archive.extractall(STAGE / 'source')
     if digest(source / 'BistroExterior.fbx') != EXTERIOR_FBX_SHA256:
         raise SystemExit('Exterior FBX differs from the verified official v5.2 source.')
+    # External packages include the small camera and lighting configuration.
+    # Preserve any already installed camera or locally edited lighting scheme.
+    if OUTPUT != DEFAULT_OUTPUT.resolve():
+        for relative in ['scene_manifest.json', 'lighting/scheme-1.json', 'lighting/scheme-2.json']:
+            destination = OUTPUT / relative
+            if not destination.exists():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(DEFAULT_OUTPUT / relative, destination)
     if args.manifest_only:
-        subprocess.run([args.blender, '-b', '--factory-startup', '--python-exit-code', '2', '--python', str(Path(__file__).resolve()), '--', '--worker', '--manifest-only', '--source-dir', str(source)], check=True)
+        subprocess.run([args.blender, '-b', '--factory-startup', '--python-exit-code', '2', '--python', str(Path(__file__).resolve()), '--', '--worker', '--manifest-only', '--source-dir', str(source), '--output-dir', str(OUTPUT)], check=True)
         return
     inspection_path = STAGE / 'inspection.json'
     if not inspection_path.exists() or json.loads(inspection_path.read_text()).get('source_fbx_sha256') != digest(source / 'BistroExterior.fbx'):
-        subprocess.run([args.blender, '-b', '--factory-startup', '--python-exit-code', '2', '--python', str(Path(__file__).resolve()), '--', '--inspect-worker', '--source-dir', str(source)], check=True)
+        subprocess.run([args.blender, '-b', '--factory-startup', '--python-exit-code', '2', '--python', str(Path(__file__).resolve()), '--', '--inspect-worker', '--source-dir', str(source), '--output-dir', str(OUTPUT)], check=True)
     textures = json.loads((STAGE / 'texture_manifest.json').read_text()) if args.skip_textures else texture_stage(source, args.max_texture_size)
     if args.skip_textures and any(v.get('recipe_version') != RECIPE_VERSION or v.get('max_texture_size') != args.max_texture_size for v in textures.values()):
         raise SystemExit('Prepared textures do not match this recipe/max-size; rerun without --skip-textures.')
-    subprocess.run([args.blender, '-b', '--factory-startup', '--python-exit-code', '2', '--python', str(Path(__file__).resolve()), '--', '--worker', '--source-dir', str(source)], check=True)
+    subprocess.run([args.blender, '-b', '--factory-startup', '--python-exit-code', '2', '--python', str(Path(__file__).resolve()), '--', '--worker', '--source-dir', str(source), '--output-dir', str(OUTPUT)], check=True)
     patch_glb(textures)
     for name in ['README.txt', 'LICENSE.txt', 'CHANGELOG.txt']:
         shutil.copyfile(source / name, OUTPUT / ('SOURCE_' + name))

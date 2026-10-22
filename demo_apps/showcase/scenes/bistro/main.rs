@@ -272,7 +272,7 @@ impl Options {
         for file in [rig::MODEL_FILE, rig::ENV_FILE] {
             if !assets.join(file).is_file() {
                 return Err(error(format!(
-                    "Missing Bistro asset: {}",
+                    "Missing external Bistro asset: {}. Prepare it with scripts/prepare-bistro-assets.py or select an installed asset root with --assets; see examples/assets/bistro/README.md",
                     assets.join(file).display()
                 )));
             }

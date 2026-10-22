@@ -4,10 +4,11 @@ Prepared from NVIDIA ORCA's official Amazon Lumberyard Bistro v5.2 archive.
 See [ATTRIBUTION.md](ATTRIBUTION.md), [SOURCE_README.txt](SOURCE_README.txt), and
 [SOURCE_LICENSE.txt](SOURCE_LICENSE.txt) for the original source and license.
 
-The 352 MiB `bistro_exterior.glb` is tracked with **Git LFS**, scoped to this
-file. After cloning or switching to the `bistro` branch, use `git lfs pull` if
-the working copy contains a small LFS pointer instead of the model. The recipe
-below is also available to rebuild it from the pinned official source archive.
+The 352 MiB `bistro_exterior.glb` and `environment.hdr` are external runtime
+assets, excluded from Git and Git LFS. The repository keeps the conversion recipe,
+source notices, checksums, camera/light metadata and lighting presets. A fresh
+checkout needs the runtime assets installed locally before the Bistro viewer runs.
+Existing local copies can stay in this directory; Git ignores them.
 
 - `bistro_exterior.glb`: full exterior geometry, 132 PBR materials, 172 shared
   embedded PNG images. Geometry is in metres, right-handed, Y up.
@@ -48,11 +49,44 @@ FBX hashes. Use Blender 5.2.1 LTS and Python with Pillow and NumPy:
 python scripts/prepare-bistro-assets.py --blender E:\blender\blender.exe
 ```
 
+The default output is this local directory. To prepare a complete package outside
+the repository, give the **Bistro directory** as `--output-dir`:
+
+```powershell
+python scripts/prepare-bistro-assets.py --blender E:\blender\blender.exe --output-dir E:/MythAssets/bistro
+cargo run -p showcase --bin bistro --release -- --assets E:/MythAssets
+```
+
+The viewer's `--assets` value is the **parent** of `bistro`. The resulting layout is:
+
+```text
+E:/MythAssets/bistro/
+  bistro_exterior.glb
+  environment.hdr
+  scene_manifest.json
+  conversion_report.json
+  lighting/scheme-1.json
+  lighting/scheme-2.json
+  ATTRIBUTION.md
+  SOURCE_README.txt
+  SOURCE_LICENSE.txt
+  SOURCE_CHANGELOG.txt
+```
+
+For a new external package, preparation seeds the camera metadata and both lighting
+presets from the repository. Existing camera calibration and lighting preset files
+are preserved. The generated manifest and conversion report describe the prepared
+outputs. All Blender workers receive the same output directory. When installing
+an already prepared package, keep these small files alongside its GLB and HDR;
+copying only the two binary files does not provide the full scene configuration.
+
+
 To update only the analytical light rig after a recipe change, preserving the
 existing calibrated camera and all GLB/HDR/texture outputs:
 
 ```powershell
 python scripts/prepare-bistro-assets.py --manifest-only
+# Add --output-dir E:/MythAssets/bistro to update an external package.
 ```
 
 On this Windows workstation, the verified Python containing Pillow and NumPy

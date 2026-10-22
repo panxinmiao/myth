@@ -21,7 +21,5 @@ crates/myth_assets/tests/fixtures/spz_v4_producer_pair/** -text
 *.hdr binary linguist-vendored=true
 *.ktx2 binary linguist-vendored=true
 
-# Bistro keeps its full runtime model in Git LFS.
-examples/assets/bistro/bistro_exterior.glb filter=lfs diff=lfs merge=lfs -text
 # Preserve upstream source notices byte for byte, including their whitespace.
 examples/assets/bistro/SOURCE_*.txt -text -whitespace

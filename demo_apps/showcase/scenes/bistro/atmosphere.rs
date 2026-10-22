@@ -6,8 +6,8 @@ use myth::prelude::*;
 use myth::renderer::HDR_TEXTURE_FORMAT;
 use myth::renderer::core::gpu::{CommonSampler, Tracked};
 use myth::renderer::graph::core::{
-    GraphBlackboard, HookStage, RenderPassBuilder, RenderTargetOps, TemplateFullscreenPass,
-    TextureDesc,
+    GraphBlackboard, HookDepthRequirement, HookStage, RenderPassBuilder, RenderTargetOps,
+    TemplateFullscreenPass, TextureDesc,
 };
 
 const MAX_LIGHTS: usize = 8;
@@ -187,8 +187,10 @@ impl Atmosphere {
         };
         let pass = &self.pass;
         let uniforms = &self.uniforms;
-        let composer =
-            composer.add_custom_pass(HookStage::BeforePostProcess, move |graph, blackboard| {
+        let composer = composer.add_custom_pass_with_depth(
+            HookStage::BeforePostProcess,
+            HookDepthRequirement::OutputGrid,
+            move |graph, blackboard| {
                 let color = blackboard.scene_color.expect("Bistro HDR");
                 let Some(depth) = blackboard.scene_depth else {
                     return blackboard;
@@ -224,7 +226,8 @@ impl Atmosphere {
                     scene_color: Some(out),
                     ..blackboard
                 }
-            });
+            },
+        );
         if let Some(ui) = ui {
             ui.render(composer);
         } else {
