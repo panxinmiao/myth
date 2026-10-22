@@ -31,10 +31,10 @@ pub mod scene_ext;
 pub mod server;
 pub mod skeleton_asset;
 pub mod storage;
-#[cfg(feature = "terrain")]
-pub mod terrain;
 #[cfg(feature = "3dgs")]
 mod stream_retry;
+#[cfg(feature = "terrain")]
+pub mod terrain;
 
 #[cfg(feature = "3dgs-sog")]
 pub use gaussian_policy::StreamedSogResourcePolicy;

@@ -2,6 +2,7 @@
 /target_ra
 /debug
 /dist
+/output
 node_modules
 # macOS Finder folder metadata (at any directory depth).
 .DS_Store

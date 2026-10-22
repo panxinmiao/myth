@@ -2534,7 +2534,14 @@ impl AssetReader for AssetReaderVariant {
         full_response: AssetFullResponsePolicy,
         cancellation: AssetReadCancellation,
     ) -> Result<AssetRangeRead> {
-        AssetReaderVariant::read_bytes_range_cancellable(self, uri, range, full_response, cancellation).await
+        AssetReaderVariant::read_bytes_range_cancellable(
+            self,
+            uri,
+            range,
+            full_response,
+            cancellation,
+        )
+        .await
     }
 }
 

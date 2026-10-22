@@ -365,7 +365,10 @@ mod tests {
         let original = config("https://example.com/v1", "legacy-model");
         let endpoint = normalize_endpoint(&original.base_url).unwrap();
         let mut legacy_config = serde_json::to_value(&original).unwrap();
-        legacy_config.as_object_mut().unwrap().remove("allow_images");
+        legacy_config
+            .as_object_mut()
+            .unwrap()
+            .remove("allow_images");
         let legacy = serde_json::json!({
             "schema_version": CONNECTION_SCHEMA_VERSION,
             "active_endpoint": &endpoint,
