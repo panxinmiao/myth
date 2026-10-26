@@ -23,7 +23,9 @@ pub use action::{AnimationAction, LoopMode};
 pub use binder::Binder;
 pub use binding::{ClipBinding, Rig, TargetPath, TrackBinding};
 pub use clip::{AnimationClip, Track, TrackData, TrackMeta};
-pub use events::{AnimationEvent, FiredEvent};
+pub use events::{
+    AnimationEvent, EventContext, EventCursor, EventInterval, FiredEvent, sample_animation_events,
+};
 pub use mixer::{ActionHandle, AnimationMask, AnimationMixer};
 pub use system::AnimationSystem;
 pub use target::AnimationTarget;

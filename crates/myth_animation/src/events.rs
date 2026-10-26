@@ -1,27 +1,15 @@
-//! Animation Event System
+//! Events sampled from the same playback interval as an animation pose.
 //!
-//! Provides frame-synchronized event triggering for animation playback.
-//! Events are defined at specific times within an animation clip and fire
-//! when playback crosses their timestamp.
-//!
-//! # Usage
-//!
-//! Events are consumed by external gameplay systems after each mixer update.
-//! The event queue is cleared at the start of every frame.
-//!
-//! ```rust,ignore
-//! // Define events on a clip
-//! clip.events.push(AnimationEvent::new(0.5, "footstep_left"));
-//! clip.events.push(AnimationEvent::new(1.2, "footstep_right"));
-//!
-//! // After mixer.update(), consume fired events
-//! for event in mixer.drain_events() {
-//!     match event.name.as_str() {
-//!         "footstep_left" => play_sound("step_l.wav"),
-//!         _ => {}
-//!     }
-//! }
-//! ```
+//! Mixers collect events automatically. Custom evaluators can call
+//! [`sample_animation_events`] with their actual (unwrapped) playback times,
+//! without introducing a second timer. Sampling reports presentation markers;
+//! consumers decide what those markers mean.
+
+// Exact half-open interval boundaries avoid losing or duplicating markers in
+// adjacent samples. Epsilon comparisons would change that contract.
+#![allow(clippy::float_cmp)]
+
+use crate::{ActionHandle, LoopMode};
 
 /// A single animation event defined at a specific time within a clip.
 #[derive(Debug, Clone)]
@@ -42,60 +30,212 @@ impl AnimationEvent {
     }
 }
 
-/// A fired event, carrying contextual information about when and where it originated.
+/// Consumer-owned playback identity. Action handles are scoped to one mixer.
+/// Custom evaluators may leave `action` empty and supply their own instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventContext {
+    pub action: Option<ActionHandle>,
+    pub layer: u32,
+    /// Changes when an action is restarted, rather than on a loop boundary.
+    pub instance: u64,
+}
+
+/// The interval actually traversed by a pose evaluator.
+///
+/// `previous` and `current` are **unwrapped** seconds. In `PingPong` mode they
+/// describe a phase whose period is twice `duration`, not the reflected pose
+/// time. This preserves complete loops and turnarounds even in long frames.
+/// Normally the previous endpoint is excluded and the current one included.
+/// Set `include_start` only for the first interval of a new playback to include
+/// a marker at its starting time. Paused/zero-length intervals never emit.
+#[derive(Debug, Clone, Copy)]
+pub struct EventInterval {
+    pub previous: f64,
+    pub current: f64,
+    pub duration: f32,
+    pub loop_mode: LoopMode,
+    pub include_start: bool,
+}
+
+/// A crossed marker, including the source marker's index. Adapters can retain
+/// source-specific payloads outside the engine and look them up by this index.
 #[derive(Debug, Clone)]
 pub struct FiredEvent {
     /// The event identifier from the clip.
     pub name: String,
     /// The clip name that produced this event.
     pub clip_name: String,
+    pub event_index: usize,
+    /// Authored position in the clip, in seconds.
+    pub time: f32,
+    /// Unwrapped playback phase at which this occurrence was crossed.
+    pub playback_time: f64,
+    pub context: EventContext,
 }
 
-/// Collects events fired during a single frame of animation evaluation.
-///
-/// Events are detected by checking whether the playback time range `[t_prev, t_curr]`
-/// crosses any event timestamp. Handles forward playback, loops, and wrapping.
-pub(crate) fn collect_events(
+/// Appends every crossed marker, in playback order (including repeated loops).
+/// Invalid times and markers outside the clip are ignored. This function does
+/// not advance animation, choose a blend layer, or decide whether a muted layer
+/// should emit; the evaluator supplies only intervals it intends to expose.
+pub fn sample_animation_events(
     events: &[AnimationEvent],
-    t_prev: f32,
-    t_curr: f32,
-    duration: f32,
-    is_forward: bool,
     clip_name: &str,
+    interval: EventInterval,
+    context: EventContext,
     out: &mut Vec<FiredEvent>,
 ) {
-    if events.is_empty() || duration <= 0.0 || (t_prev - t_curr).abs() < f32::EPSILON {
+    let EventInterval {
+        previous,
+        current,
+        duration,
+        loop_mode,
+        include_start,
+    } = interval;
+    if !previous.is_finite()
+        || !current.is_finite()
+        || !duration.is_finite()
+        || duration <= 0.0
+        || previous == current
+    {
         return;
     }
-
-    for ev in events {
-        let fires;
-
-        if is_forward {
-            // Forward playback: trigger if we cross the event time in the forward direction
-            if t_curr >= t_prev {
-                fires = ev.time > t_prev && ev.time <= t_curr;
+    let duration = f64::from(duration);
+    let forward = current > previous;
+    let start_pose = match loop_mode {
+        LoopMode::Once => previous,
+        LoopMode::Loop => previous.rem_euclid(duration),
+        LoopMode::PingPong => {
+            let phase = previous.rem_euclid(2.0 * duration);
+            if phase <= duration {
+                phase
             } else {
-                // Looping forward: trigger if we cross the event time either before or after the loop point
-                fires = (ev.time > t_prev && ev.time <= duration)
-                    || (ev.time >= 0.0 && ev.time <= t_curr);
+                2.0 * duration - phase
+            }
+        }
+    };
+    let crosses = |at: f64| {
+        if forward {
+            (at > previous || (include_start && at == previous)) && at <= current
+        } else {
+            (at < previous || (include_start && at == previous)) && at >= current
+        }
+    };
+    let first = out.len();
+    for (event_index, event) in events.iter().enumerate() {
+        let at = f64::from(event.time);
+        if !at.is_finite() || !(0.0..=duration).contains(&at) {
+            continue;
+        }
+        let mut emit = |playback_time: f64| {
+            // A newly started loop at zero has no preceding cycle's end.
+            if playback_time == previous && at != start_pose {
+                return;
+            }
+            if crosses(playback_time) {
+                out.push(FiredEvent {
+                    name: event.name.clone(),
+                    clip_name: clip_name.to_owned(),
+                    event_index,
+                    time: event.time,
+                    playback_time,
+                    context,
+                });
+            }
+        };
+        if loop_mode == LoopMode::Once {
+            emit(at);
+            continue;
+        }
+        let period = if loop_mode == LoopMode::PingPong {
+            2.0 * duration
+        } else {
+            duration
+        };
+        let low = previous.min(current);
+        let high = previous.max(current);
+        let mut repeated = |offset: f64| {
+            let mut cycle = ((low - offset) / period).ceil();
+            let last = ((high - offset) / period).floor();
+            while cycle <= last {
+                emit(cycle * period + offset);
+                let next = cycle + 1.0;
+                // Avoid an infinite loop beyond the integer precision of f64.
+                if next == cycle {
+                    break;
+                }
+                cycle = next;
+            }
+        };
+        repeated(at);
+        if loop_mode == LoopMode::PingPong && at > 0.0 && at < duration {
+            repeated(period - at);
+        }
+    }
+    out[first..].sort_by(|a, b| {
+        let order = a.playback_time.total_cmp(&b.playback_time);
+        (if forward { order } else { order.reverse() })
+            .then_with(|| a.event_index.cmp(&b.event_index))
+    });
+}
+
+/// Optional cursor for evaluators that expose an absolute playback clock.
+/// A first sample or changed context establishes a baseline without emitting.
+/// Call `begin` to deliberately include a new playback's starting marker, or
+/// `seek` after a discontinuous seek to avoid replaying the skipped interval.
+/// Use a distinct cursor or context for each clip/playback stream.
+#[derive(Debug, Clone, Default)]
+pub struct EventCursor {
+    last: Option<(EventContext, f64)>,
+    include_start: bool,
+}
+
+impl EventCursor {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn seek(&mut self, context: EventContext, time: f64) {
+        self.last = Some((context, time));
+        self.include_start = false;
+    }
+
+    pub fn begin(&mut self, context: EventContext, time: f64) {
+        self.seek(context, time);
+        self.include_start = true;
+    }
+
+    pub fn sample(
+        &mut self,
+        events: &[AnimationEvent],
+        clip_name: &str,
+        time: f64,
+        duration: f32,
+        loop_mode: LoopMode,
+        context: EventContext,
+        out: &mut Vec<FiredEvent>,
+    ) {
+        if let Some((last_context, previous)) = self.last
+            && last_context == context
+        {
+            sample_animation_events(
+                events,
+                clip_name,
+                EventInterval {
+                    previous,
+                    current: time,
+                    duration,
+                    loop_mode,
+                    include_start: self.include_start,
+                },
+                context,
+                out,
+            );
+            if time != previous {
+                self.include_start = false;
             }
         } else {
-            if t_curr <= t_prev {
-                // Reverse playback: trigger if we cross the event time in the backward direction
-                fires = ev.time >= t_curr && ev.time < t_prev;
-            } else {
-                // Looping backward: trigger if we cross the event time either before or after the loop point
-                fires = (ev.time >= 0.0 && ev.time < t_prev)
-                    || (ev.time >= t_curr && ev.time <= duration);
-            }
+            self.include_start = false;
         }
-
-        if fires {
-            out.push(FiredEvent {
-                name: ev.name.clone(),
-                clip_name: clip_name.to_string(),
-            });
-        }
+        self.last = Some((context, time));
     }
 }

@@ -1,0 +1,345 @@
+#![allow(clippy::float_cmp)] // Exact authored endpoints and binary-exact fixtures.
+
+use std::sync::Arc;
+
+use glam::{Quat, Vec3};
+use myth_animation::{
+    AnimationAction, AnimationClip, AnimationEvent, AnimationMixer, AnimationTarget, EventContext,
+    EventCursor, EventInterval, FiredEvent, LoopMode, sample_animation_events,
+};
+use myth_core::{NodeHandle, Transform};
+
+fn markers() -> Vec<AnimationEvent> {
+    // Authored storage order deliberately differs from playback order.
+    vec![
+        AnimationEvent::new(0.5, "hit"),
+        AnimationEvent::new(0.0, "start"),
+        AnimationEvent::new(1.0, "end"),
+    ]
+}
+
+fn sample(previous: f64, current: f64, mode: LoopMode, include_start: bool) -> Vec<FiredEvent> {
+    let mut out = Vec::new();
+    sample_animation_events(
+        &markers(),
+        "attack",
+        EventInterval {
+            previous,
+            current,
+            duration: 1.0,
+            loop_mode: mode,
+            include_start,
+        },
+        EventContext {
+            action: None,
+            layer: 2,
+            instance: 17,
+        },
+        &mut out,
+    );
+    out
+}
+
+fn names(events: &[FiredEvent]) -> Vec<&str> {
+    events.iter().map(|event| event.name.as_str()).collect()
+}
+
+#[test]
+fn once_endpoints_order_and_source_identity() {
+    let first = sample(0.0, 0.5, LoopMode::Once, true);
+    assert_eq!(names(&first), ["start", "hit"]);
+    assert_eq!(first[0].event_index, 1);
+    assert_eq!(first[1].event_index, 0);
+    assert_eq!(first[1].context.instance, 17);
+    assert_eq!(first[1].context.layer, 2);
+    assert_eq!(first[1].clip_name, "attack");
+    assert_eq!(names(&sample(0.5, 9.0, LoopMode::Once, false)), ["end"]);
+    assert!(sample(1.0, 9.0, LoopMode::Once, false).is_empty());
+}
+
+#[test]
+fn full_loops_do_not_disappear_when_wrapped_times_are_equal() {
+    let result = sample(0.0, 2.0, LoopMode::Loop, true);
+    assert_eq!(
+        names(&result),
+        ["start", "hit", "start", "end", "hit", "start", "end"]
+    );
+    assert_eq!(result.iter().filter(|event| event.name == "hit").count(), 2);
+    assert_eq!(result.last().unwrap().playback_time, 2.0);
+}
+
+#[test]
+fn reverse_playback_keeps_traversal_order_across_loops() {
+    let result = sample(1.1, -0.6, LoopMode::Loop, false);
+    assert_eq!(
+        names(&result),
+        ["start", "end", "hit", "start", "end", "hit"]
+    );
+    assert!(
+        result
+            .windows(2)
+            .all(|pair| pair[0].playback_time >= pair[1].playback_time)
+    );
+    assert_eq!(
+        names(&sample(1.0, 0.0, LoopMode::Once, false)),
+        ["hit", "start"]
+    );
+}
+
+#[test]
+fn ping_pong_samples_both_sides_and_turnaround_once() {
+    assert_eq!(
+        names(&sample(0.75, 2.75, LoopMode::PingPong, false)),
+        ["end", "hit", "start", "hit"]
+    );
+    assert_eq!(
+        names(&sample(2.75, 0.75, LoopMode::PingPong, false)),
+        ["hit", "start", "hit", "end"]
+    );
+    assert_eq!(
+        names(&sample(0.0, 1.0, LoopMode::PingPong, true)),
+        ["start", "hit", "end"]
+    );
+    assert_eq!(names(&sample(1.0, 1.5, LoopMode::PingPong, false)), ["hit"]);
+}
+
+#[test]
+fn cursor_pause_seek_and_instance_switch_do_not_replay_old_markers() {
+    let events = markers();
+    let mut cursor = EventCursor::default();
+    let mut out = Vec::new();
+    let context = EventContext::default();
+    cursor.begin(context, 0.0);
+    cursor.sample(
+        &events,
+        "attack",
+        0.0,
+        1.0,
+        LoopMode::Once,
+        context,
+        &mut out,
+    );
+    assert!(out.is_empty());
+    cursor.sample(
+        &events,
+        "attack",
+        0.6,
+        1.0,
+        LoopMode::Once,
+        context,
+        &mut out,
+    );
+    assert_eq!(names(&out), ["start", "hit"]);
+    out.clear();
+    cursor.sample(
+        &events,
+        "attack",
+        0.6,
+        1.0,
+        LoopMode::Once,
+        context,
+        &mut out,
+    );
+    cursor.seek(context, 0.9);
+    cursor.sample(
+        &events,
+        "attack",
+        0.95,
+        1.0,
+        LoopMode::Once,
+        context,
+        &mut out,
+    );
+    let next = EventContext {
+        instance: 1,
+        ..context
+    };
+    cursor.sample(&events, "attack", 0.6, 1.0, LoopMode::Once, next, &mut out);
+    assert!(out.is_empty());
+    cursor.begin(next, 0.0);
+    cursor.sample(&events, "attack", 0.6, 1.0, LoopMode::Once, next, &mut out);
+    assert_eq!(names(&out), ["start", "hit"]);
+    assert!(out.iter().all(|event| event.context == next));
+}
+
+#[test]
+fn invalid_or_paused_intervals_are_silent() {
+    assert!(sample(f64::NAN, 1.0, LoopMode::Loop, true).is_empty());
+    assert!(sample(0.0, f64::INFINITY, LoopMode::Once, true).is_empty());
+    assert!(sample(0.5, 0.5, LoopMode::Once, true).is_empty());
+    let mut out = Vec::new();
+    sample_animation_events(
+        &[
+            AnimationEvent::new(-0.1, "before"),
+            AnimationEvent::new(1.1, "after"),
+            AnimationEvent::new(f32::NAN, "nan"),
+        ],
+        "invalid",
+        EventInterval {
+            previous: 0.0,
+            current: 4.0,
+            duration: 1.0,
+            loop_mode: LoopMode::Loop,
+            include_start: true,
+        },
+        EventContext::default(),
+        &mut out,
+    );
+    assert!(out.is_empty());
+}
+
+#[derive(Default)]
+struct NoPose(Vec<f32>);
+impl AnimationTarget for NoPose {
+    fn node_children(&self, _: NodeHandle) -> Option<Vec<NodeHandle>> {
+        None
+    }
+    fn node_name(&self, _: NodeHandle) -> Option<String> {
+        None
+    }
+    fn node_transform(&self, _: NodeHandle) -> Option<Transform> {
+        None
+    }
+    fn set_node_position(&mut self, _: NodeHandle, _: Vec3) {}
+    fn set_node_rotation(&mut self, _: NodeHandle, _: Quat) {}
+    fn set_node_scale(&mut self, _: NodeHandle, _: Vec3) {}
+    fn mark_node_dirty(&mut self, _: NodeHandle) {}
+    fn has_rest_transform(&self, _: NodeHandle) -> bool {
+        false
+    }
+    fn rest_transform(&self, _: NodeHandle) -> Option<Transform> {
+        None
+    }
+    fn store_rest_transform(&mut self, _: NodeHandle, _: Transform) {}
+    fn morph_weights_mut(&mut self, _: NodeHandle) -> &mut Vec<f32> {
+        &mut self.0
+    }
+}
+
+fn mixer() -> AnimationMixer {
+    let mut mixer = AnimationMixer::new();
+    mixer.add_action(AnimationAction::new(Arc::new(AnimationClip {
+        name: "attack".into(),
+        duration: 1.0,
+        tracks: vec![],
+        events: markers(),
+    })));
+    mixer.action("attack").unwrap().play().set_event_layer(3);
+    mixer
+}
+
+#[test]
+fn mixer_muting_and_disabling_do_not_leave_stale_events() {
+    let mut mixer = mixer();
+    let mut target = NoPose::default();
+    mixer.action("attack").unwrap().set_weight(0.0);
+    mixer.update(0.6, &mut target);
+    assert!(mixer.events().is_empty());
+    mixer.action("attack").unwrap().set_weight(1.0);
+    mixer.update(0.1, &mut target);
+    assert!(mixer.events().is_empty());
+    mixer.action("attack").unwrap().play();
+    mixer.update(0.6, &mut target);
+    assert_eq!(names(mixer.events()), ["start", "hit"]);
+    mixer.enabled = false;
+    mixer.update(0.1, &mut target);
+    assert!(mixer.events().is_empty());
+}
+
+#[test]
+fn mixer_restart_context_and_once_final_marker() {
+    let mut mixer = mixer();
+    let mut target = NoPose::default();
+    mixer
+        .action("attack")
+        .unwrap()
+        .set_loop_mode(LoopMode::Once);
+    mixer.update(2.0, &mut target);
+    assert_eq!(names(mixer.events()), ["start", "hit", "end"]);
+    let previous = mixer.events()[0].context;
+    assert!(previous.action.is_some());
+    assert_eq!(previous.layer, 3);
+    mixer.update(2.0, &mut target);
+    assert!(mixer.events().is_empty());
+    mixer.action("attack").unwrap().play();
+    mixer.update(0.5, &mut target);
+    let current = mixer.events()[0].context;
+    assert_ne!(current.instance, previous.instance);
+    assert_eq!(current.action, previous.action);
+}
+
+#[test]
+fn mixer_ping_pong_pose_and_events_share_long_frame_interval() {
+    let mut mixer = mixer();
+    let mut target = NoPose::default();
+    mixer
+        .action("attack")
+        .unwrap()
+        .set_loop_mode(LoopMode::PingPong);
+    mixer.update(3.25, &mut target);
+    assert_eq!(
+        names(mixer.events()),
+        ["start", "hit", "end", "hit", "start", "hit", "end"]
+    );
+    assert!((mixer.get_action("attack").unwrap().time - 0.75).abs() < 1e-6);
+    mixer.update(0.5, &mut target);
+    assert_eq!(names(mixer.events()), ["hit"]);
+    assert!((mixer.get_action("attack").unwrap().time - 0.25).abs() < 1e-6);
+    mixer.action("attack").unwrap().pause();
+    mixer.update(1.0, &mut target);
+    assert!(mixer.events().is_empty());
+}
+
+#[test]
+fn mixer_phase_is_continuous_across_loops_and_seeks_are_silent() {
+    let mut mixer = mixer();
+    let mut target = NoPose::default();
+    mixer.update(2.25, &mut target);
+    mixer.update(0.25, &mut target);
+    assert_eq!(names(mixer.events()), ["hit"]);
+    assert_eq!(mixer.events()[0].playback_time, 2.5);
+    mixer.action("attack").unwrap().set_time(0.25);
+    mixer.update(0.1, &mut target);
+    assert!(mixer.events().is_empty());
+    mixer.update(0.15, &mut target);
+    assert_eq!(names(mixer.events()), ["hit"]);
+    mixer.update(f32::NAN, &mut target);
+    assert!(mixer.events().is_empty());
+    assert!(mixer.time.is_finite());
+}
+
+#[test]
+fn blended_actions_retain_independent_context_and_paused_pose_time() {
+    let mut mixer = mixer();
+    let second = mixer.add_action(AnimationAction::new(Arc::new(AnimationClip {
+        name: "upper".into(),
+        duration: 1.0,
+        tracks: vec![],
+        events: markers(),
+    })));
+    mixer
+        .get_control(second)
+        .unwrap()
+        .play()
+        .set_event_layer(8)
+        .set_weight(0.3);
+    let mut target = NoPose::default();
+    mixer.update(0.5, &mut target);
+    let hits: Vec<_> = mixer
+        .events()
+        .iter()
+        .filter(|event| event.name == "hit")
+        .collect();
+    assert_eq!(hits.len(), 2);
+    assert_ne!(hits[0].context.action, hits[1].context.action);
+    assert_eq!(hits[1].context.layer, 8);
+    mixer.get_control(second).unwrap().pause();
+    mixer.update(0.5, &mut target);
+    assert!(
+        mixer
+            .events()
+            .iter()
+            .all(|event| event.context.action != Some(second))
+    );
+    assert_eq!(mixer.get_action_by_handle(second).unwrap().time, 0.5);
+}

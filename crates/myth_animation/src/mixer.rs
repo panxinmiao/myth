@@ -5,7 +5,7 @@ use crate::action::AnimationAction;
 use crate::binding::{Rig, TargetPath};
 use crate::blending::{BlendEntry, FrameBlendState};
 use crate::clip::TrackData;
-use crate::events::{self, FiredEvent};
+use crate::events::{EventContext, EventInterval, FiredEvent, sample_animation_events};
 use crate::target::AnimationTarget;
 use myth_core::NodeHandle;
 
@@ -252,32 +252,35 @@ impl AnimationMixer {
         target: &mut dyn AnimationTarget,
         excluded: &AnimationMask,
     ) {
+        self.fired_events.clear();
         if !self.enabled {
             return;
         }
 
         let dt = dt * self.time_scale;
+        if !dt.is_finite() {
+            return;
+        }
         self.time += dt;
 
         // Clear per-frame state
         self.blend_state.clear();
-        self.fired_events.clear();
 
         // Phase 1: Advance time and collect events
         for &handle in &self.active_handles {
             if let Some(action) = self.actions.get_mut(handle) {
-                let t_prev = action.time;
-
-                let mut real_time_scale = action.time_scale;
-                if action.loop_mode == crate::action::LoopMode::PingPong && action.ping_pong_reverse
-                {
-                    real_time_scale = -real_time_scale;
+                let running = action.is_active();
+                let emit = running && action.weight > 0.0;
+                let (previous, current) = action.playback_interval(dt);
+                let include_start = action.event_start_pending;
+                action.update(dt);
+                if previous.total_cmp(&current).is_ne() && running {
+                    action.event_start_pending = false;
                 }
 
-                let is_forward = (dt * real_time_scale) >= 0.0;
-
-                action.update(dt);
-                let t_curr = action.time;
+                if !emit {
+                    continue;
+                }
 
                 // Muted source actions must not emit e.g. walking footsteps
                 // while the sequence is holding an idle pose. Their cursors
@@ -291,13 +294,21 @@ impl AnimationMixer {
                 }
 
                 let clip = action.clip();
-                events::collect_events(
+                sample_animation_events(
                     &clip.events,
-                    t_prev,
-                    t_curr,
-                    clip.duration,
-                    is_forward,
                     &clip.name,
+                    EventInterval {
+                        previous,
+                        current,
+                        duration: clip.duration,
+                        loop_mode: action.loop_mode,
+                        include_start,
+                    },
+                    EventContext {
+                        action: Some(handle),
+                        layer: action.event_layer,
+                        instance: action.playback_instance,
+                    },
                     &mut self.fired_events,
                 );
             }
@@ -504,10 +515,8 @@ impl ActionControl<'_> {
             self.mixer.active_handles.push(self.handle);
         }
         if let Some(action) = self.mixer.actions.get_mut(self.handle) {
-            action.enabled = true;
-            action.paused = false;
+            action.reset();
             action.weight = 1.0;
-            action.time = 0.0;
         }
         self
     }
@@ -516,6 +525,7 @@ impl ActionControl<'_> {
         if let Some(action) = self.mixer.actions.get_mut(self.handle) {
             action.loop_mode = mode;
             action.ping_pong_reverse = false;
+            action.reset_event_phase();
         }
         self
     }
@@ -537,6 +547,15 @@ impl ActionControl<'_> {
     pub fn set_time(self, time: f32) -> Self {
         if let Some(action) = self.mixer.actions.get_mut(self.handle) {
             action.time = time;
+            action.event_start_pending = false;
+            action.reset_event_phase();
+        }
+        self
+    }
+
+    pub fn set_event_layer(self, layer: u32) -> Self {
+        if let Some(action) = self.mixer.actions.get_mut(self.handle) {
+            action.event_layer = layer;
         }
         self
     }
