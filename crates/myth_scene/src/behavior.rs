@@ -162,6 +162,15 @@ impl BehaviorContext<'_> {
         self.scene.world_transform(node)
     }
 
+    /// Tracked exact-affine correction; source local TRS remains untouched.
+    pub fn set_local_affine_override(
+        &mut self,
+        node: NodeHandle,
+        matrix: Option<Affine3A>,
+    ) -> bool {
+        self.scene.set_node_local_affine_override(node, matrix)
+    }
+
     pub(crate) fn update_legacy(&mut self, logic: &mut (impl SceneLogic + ?Sized)) {
         logic.update(self.scene, self.input, self.dt);
     }

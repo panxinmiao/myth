@@ -1101,6 +1101,25 @@ impl Scene {
         Some(result)
     }
 
+    /// Exact local affine correction for post-animation constraints, including
+    /// shear. It preserves authored TRS and participates in normal hierarchy,
+    /// skinning, bounds and render mutation tracking. Clear before resampling
+    /// a constrained pose; changed TRS also clears the correction automatically.
+    pub fn set_node_local_affine_override(
+        &mut self,
+        handle: NodeHandle,
+        matrix: Option<Affine3A>,
+    ) -> bool {
+        let Some(node) = self.nodes.inner_mut_for(self.id).get_mut(handle) else {
+            return false;
+        };
+        if !node.transform.set_local_affine_override(matrix) {
+            return false;
+        }
+        self.record_render_mutation(handle, SceneMutationFlags::TRANSFORM);
+        true
+    }
+
     /// Returns a conservatively tracked mutable reference to a node.
     ///
     /// Because the reference can escape this call, the scene records both a
@@ -2702,8 +2721,97 @@ impl AnimationTarget for Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Mat4;
     use myth_resources::{GeometryHandle, MaterialHandle};
     use slotmap::KeyData;
+
+    #[test]
+    fn tracked_affine_override_keeps_hierarchy_skin_palette_and_trs_restore_exact() {
+        let mut scene = Scene::new();
+        let parent = scene.add_node(Node::new());
+        let bone = scene.add_to_parent(Node::new(), parent);
+        let child = scene.add_to_parent(Node::new(), bone);
+        scene.edit_node_transform(parent, |t| {
+            t.scale = Vec3::new(2.0, 3.0, 0.5);
+            t.rotation = Quat::from_rotation_y(0.7);
+            t.position = Vec3::new(4.0, 2.0, -3.0);
+        });
+        scene.edit_node_transform(bone, |t| t.position = Vec3::Y);
+        scene.edit_node_transform(child, |t| t.position = Vec3::X);
+        let skeleton = scene.add_skeleton(Skeleton::new(
+            "affine hierarchy",
+            vec![bone, child],
+            vec![Affine3A::IDENTITY; 2],
+            0,
+        ));
+        let mesh = scene.add_mesh(Mesh::new(
+            GeometryHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001)),
+            MaterialHandle::from(KeyData::from_ffi(0x0000_0001_0000_0002)),
+        ));
+        scene.bind_skeleton(mesh, skeleton, BindMode::Attached);
+        scene.prepare_render();
+        let parent_world = scene.world_transform(parent).unwrap();
+        let desired = Affine3A::from_scale_rotation_translation(
+            Vec3::new(1.3, 0.8, 1.7),
+            Quat::from_rotation_z(0.4),
+            Vec3::new(8.0, 6.0, 2.0),
+        );
+        let correction = parent_world.inverse() * desired;
+        let cursor = scene.render_mutations().cursor;
+        assert!(scene.acknowledge_render_mutations(cursor));
+        assert!(scene.set_node_local_affine_override(bone, Some(correction)));
+        assert!(!scene.set_node_local_affine_override(bone, Some(correction)));
+        assert!(
+            scene
+                .render_mutations()
+                .entries
+                .iter()
+                .any(|entry| entry.flags.contains(SceneMutationFlags::TRANSFORM))
+        );
+        scene.prepare_render();
+        let descendant = desired * Affine3A::from_translation(Vec3::X);
+        assert!(
+            scene
+                .world_transform(bone)
+                .unwrap()
+                .abs_diff_eq(desired, 1e-5)
+        );
+        assert!(
+            scene
+                .world_transform(child)
+                .unwrap()
+                .abs_diff_eq(descendant, 1e-5)
+        );
+        assert!(
+            scene.skeleton_pool[skeleton].joint_matrices.read()[1]
+                .abs_diff_eq(Mat4::from(descendant), 1e-5)
+        );
+        assert_eq!(scene.node(bone).unwrap().transform.position, Vec3::Y);
+        scene.set_node_local_affine_override(bone, None);
+        scene.prepare_render();
+        assert!(
+            scene
+                .world_transform(bone)
+                .unwrap()
+                .abs_diff_eq(parent_world * Affine3A::from_translation(Vec3::Y), 1e-5)
+        );
+        scene.set_node_local_affine_override(bone, Some(correction));
+        scene.prepare_render();
+        scene.edit_node_transform(bone, |t| t.position = Vec3::Y * 2.0);
+        scene.prepare_render();
+        assert!(
+            scene
+                .node(bone)
+                .unwrap()
+                .transform
+                .local_affine_override()
+                .is_none()
+        );
+        assert!(scene.world_transform(bone).unwrap().abs_diff_eq(
+            parent_world * Affine3A::from_translation(Vec3::Y * 2.0),
+            1e-5
+        ));
+    }
 
     fn prepared_pose_scene() -> (Scene, NodeHandle, NodeHandle, SkeletonKey) {
         let mut scene = Scene::new();

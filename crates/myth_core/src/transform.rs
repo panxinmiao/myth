@@ -53,6 +53,9 @@ pub struct Transform {
     last_rotation: Quat,
     last_scale: Vec3,
     force_update: bool,
+    // Post-animation local-space corrections may contain shear. Keep the
+    // authored TRS intact so clearing the correction restores the source pose.
+    local_affine_override: Option<Affine3A>,
 }
 
 impl Transform {
@@ -73,6 +76,7 @@ impl Transform {
             last_rotation: Quat::IDENTITY,
             last_scale: Vec3::ONE,
             force_update: true,
+            local_affine_override: None,
         }
     }
 
@@ -81,14 +85,18 @@ impl Transform {
     /// Returns `true` if the matrix was updated, `false` otherwise.
     /// This method is called by the transform system during hierarchy traversal.
     pub fn update_local_matrix(&mut self) -> bool {
-        let changed = self.position != self.last_position
+        let trs_changed = self.position != self.last_position
             || self.rotation != self.last_rotation
-            || self.scale != self.last_scale
-            || self.force_update;
+            || self.scale != self.last_scale;
+        if trs_changed {
+            self.local_affine_override = None;
+        }
+        let changed = trs_changed || self.force_update;
 
         if changed {
-            self.local_matrix =
-                Affine3A::from_scale_rotation_translation(self.scale, self.rotation, self.position);
+            self.local_matrix = self.local_affine_override.unwrap_or_else(|| {
+                Affine3A::from_scale_rotation_translation(self.scale, self.rotation, self.position)
+            });
 
             self.last_position = self.position;
             self.last_rotation = self.rotation;
@@ -97,6 +105,35 @@ impl Transform {
         }
 
         changed
+    }
+
+    /// Installs or clears an exact local-space correction, preserving authored
+    /// TRS. Use a tracked Scene setter for live nodes. A subsequent TRS change
+    /// clears this correction automatically; an unchanged pose retains it.
+    /// Returns whether the correction changed. Nonfinite matrices are rejected.
+    pub fn set_local_affine_override(&mut self, matrix: Option<Affine3A>) -> bool {
+        if matrix.is_some_and(|matrix| !matrix.is_finite()) {
+            return false;
+        }
+        let pending_trs = self.position != self.last_position
+            || self.rotation != self.last_rotation
+            || self.scale != self.last_scale;
+        if self.local_affine_override == matrix && !(matrix.is_some() && pending_trs) {
+            return false;
+        }
+        self.local_affine_override = matrix;
+        if matrix.is_some() {
+            self.last_position = self.position;
+            self.last_rotation = self.rotation;
+            self.last_scale = self.scale;
+        }
+        self.force_update = true;
+        true
+    }
+
+    #[must_use]
+    pub fn local_affine_override(&self) -> Option<Affine3A> {
+        self.local_affine_override
     }
 
     /// Sets rotation from Euler angles (XYZ order).
@@ -157,6 +194,7 @@ impl Transform {
     /// Directly sets the local matrix (e.g. from glTF or a physics engine).
     /// Decomposes it into TRS and synchronizes state.
     pub fn apply_local_matrix(&mut self, mat: Affine3A) {
+        self.local_affine_override = None;
         self.local_matrix = mat;
         let (scale, rotation, translation) = mat.to_scale_rotation_translation();
         self.scale = scale;
@@ -207,5 +245,54 @@ impl Transform {
 impl Default for Transform {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod affine_override_tests {
+    use super::*;
+
+    #[test]
+    fn exact_affine_override_preserves_shear_and_authored_trs_then_yields_to_animation() {
+        let mut transform = Transform::new();
+        transform.position = Vec3::new(1., 2., 3.);
+        transform.update_local_matrix();
+        let authored = transform.local_matrix;
+        let sheared = Affine3A::from_scale(Vec3::new(2., 3., 1.)) * Affine3A::from_rotation_y(0.7);
+        assert!(transform.set_local_affine_override(Some(sheared)));
+        assert!(transform.update_local_matrix());
+        assert_eq!(transform.local_matrix, sheared);
+        assert_eq!(transform.position, Vec3::new(1., 2., 3.));
+        assert!(!transform.update_local_matrix());
+        assert!(transform.set_local_affine_override(None));
+        assert!(transform.update_local_matrix());
+        assert_eq!(transform.local_matrix, authored);
+        transform.set_local_affine_override(Some(sheared));
+        transform.update_local_matrix();
+        transform.rotation = Quat::from_rotation_x(0.2);
+        assert!(transform.update_local_matrix());
+        assert!(transform.local_affine_override().is_none());
+        assert_eq!(
+            transform.local_matrix,
+            Affine3A::from_scale_rotation_translation(
+                transform.scale,
+                transform.rotation,
+                transform.position
+            )
+        );
+        transform.set_local_affine_override(Some(sheared));
+        transform.update_local_matrix();
+        transform.position += Vec3::X;
+        // Reasserting the same constraint after animation must bind to this
+        // new source pose even before the transform system has flushed it.
+        assert!(transform.set_local_affine_override(Some(sheared)));
+        transform.update_local_matrix();
+        assert_eq!(transform.local_matrix, sheared);
+        transform.set_local_affine_override(None);
+        transform.update_local_matrix();
+        assert_eq!(
+            transform.local_matrix.translation,
+            transform.position.into()
+        );
     }
 }
