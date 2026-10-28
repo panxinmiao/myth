@@ -343,6 +343,10 @@ pub struct App {
     render_settings: RendererSettings,
     #[cfg(not(target_arch = "wasm32"))]
     window_size: Option<(u32, u32)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    window_icon: Option<winit::window::Icon>,
+    #[cfg(target_os = "windows")]
+    taskbar_icon: Option<winit::window::Icon>,
     #[cfg(target_os = "windows")]
     transparent_child_windows: bool,
     #[cfg(target_arch = "wasm32")]
@@ -359,6 +363,10 @@ impl App {
             render_settings: RendererSettings::default(),
             #[cfg(not(target_arch = "wasm32"))]
             window_size: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            window_icon: None,
+            #[cfg(target_os = "windows")]
+            taskbar_icon: None,
             #[cfg(target_os = "windows")]
             transparent_child_windows: false,
             #[cfg(target_arch = "wasm32")]
@@ -391,6 +399,24 @@ impl App {
     #[must_use]
     pub fn with_inner_size(mut self, width: u32, height: u32) -> Self {
         self.window_size = Some((width, height));
+        self
+    }
+
+    /// Sets the native window icon before the window first becomes visible.
+    /// This avoids showing a default caption or taskbar icon during renderer initialization.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_window_icon(mut self, icon: Option<winit::window::Icon>) -> Self {
+        self.window_icon = icon;
+        self
+    }
+
+    /// Sets the Windows taskbar icon before the Shell registers the visible window.
+    /// Windows uses a separate, typically larger icon from the caption icon.
+    #[cfg(target_os = "windows")]
+    #[must_use]
+    pub fn with_taskbar_icon(mut self, icon: Option<winit::window::Icon>) -> Self {
+        self.taskbar_icon = icon;
         self
     }
 
@@ -436,8 +462,10 @@ impl App {
             self.render_settings,
             self.window_size,
         );
+        runner.window_icon = self.window_icon;
         #[cfg(target_os = "windows")]
         {
+            runner.taskbar_icon = self.taskbar_icon;
             runner.transparent_child_windows = self.transparent_child_windows;
         }
         event_loop
@@ -493,6 +521,10 @@ struct AppRunner<H: AppHandler> {
 
     #[cfg(not(target_arch = "wasm32"))]
     window_size: Option<(u32, u32)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    window_icon: Option<winit::window::Icon>,
+    #[cfg(target_os = "windows")]
+    taskbar_icon: Option<winit::window::Icon>,
     #[cfg(target_os = "windows")]
     transparent_child_windows: bool,
 
@@ -568,6 +600,10 @@ impl<H: AppHandler> AppRunner<H> {
             render_settings,
             #[cfg(not(target_arch = "wasm32"))]
             window_size,
+            #[cfg(not(target_arch = "wasm32"))]
+            window_icon: None,
+            #[cfg(target_os = "windows")]
+            taskbar_icon: None,
             #[cfg(target_os = "windows")]
             transparent_child_windows: false,
             #[cfg(target_arch = "wasm32")]
@@ -774,7 +810,13 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         let (width, height) = self.window_size.unwrap_or((1280, 720));
         let window_attributes = Window::default_attributes()
             .with_title(&self.title)
-            .with_inner_size(winit::dpi::LogicalSize::new(width, height));
+            .with_inner_size(winit::dpi::LogicalSize::new(width, height))
+            .with_window_icon(self.window_icon.clone());
+        #[cfg(target_os = "windows")]
+        let window_attributes = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            window_attributes.with_taskbar_icon(self.taskbar_icon.clone())
+        };
         #[cfg(target_os = "windows")]
         let window_attributes = if self.transparent_child_windows {
             use winit::platform::windows::WindowAttributesExtWindows;
