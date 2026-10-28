@@ -30,7 +30,7 @@ use crate::graph::passes::gpu_scene::{
     GPU_SCENE_VISIBLE_INSTANCE_SIZE, GpuSceneMultiBinCullOutput, GpuSceneMultiBinDrawOutput,
 };
 use crate::graph::passes::prepass::{FEATURE_ID_FORMAT, NORMAL_FORMAT, VELOCITY_FORMAT};
-use crate::graph::passes::shadow::SHADOW_BINDING_WGSL;
+use crate::graph::passes::shadow::{SHADOW_BINDING_WGSL, shadow_cull_mode};
 use crate::graph::scene_pipeline_prepare::PrepassPipelineL1Key;
 use crate::pipeline::pipeline_key::PipelineFlags;
 use crate::pipeline::{
@@ -566,6 +566,8 @@ fn finalize_gpu_scene_multi_bin_submission(
                 material_pipeline.settings().alpha_mode,
                 AlphaMode::Blend | AlphaMode::BlendMask
             )
+            || (matches!(plan.target, GpuSceneSubmissionTarget::Prepass { .. })
+                && !material_pipeline.settings().writes_scene_depth())
         {
             return Err(GpuSceneSubmissionFinalizeFailure::UnsupportedMaterialState);
         }
@@ -895,7 +897,9 @@ fn prepare_gpu_scene_main_pipeline(
         options.add_define("ALPHA_TO_COVERAGE", "1");
         flags |= PipelineFlags::ALPHA_TO_COVERAGE;
     }
-    let use_depth_pre = wgpu_ctx.msaa_samples == 1 && wgpu_ctx.render_path.requires_z_prepass();
+    let use_depth_pre = wgpu_ctx.msaa_samples == 1
+        && wgpu_ctx.render_path.requires_z_prepass()
+        && material_settings.writes_scene_depth();
     let depth_write = if use_depth_pre {
         false
     } else {
@@ -918,7 +922,7 @@ fn prepare_gpu_scene_main_pipeline(
             format: wgpu_ctx
                 .render_path
                 .main_color_format(wgpu_ctx.surface_view_format),
-            blend: None,
+            blend: material_settings.resolved_blend_state(),
             write_mask: wgpu::ColorWrites::ALL,
         })];
     if has_specular_data_mrt {
@@ -963,7 +967,9 @@ fn prepare_gpu_scene_main_pipeline(
         cull_mode: side_cull_mode(material_settings.side),
         front_face: item_front_face(item),
         depth_compare,
-        blend_state: None::<BlendStateKey>,
+        blend_state: material_settings
+            .resolved_blend_state()
+            .map(BlendStateKey::from),
         color_targets,
         depth_format: wgpu_ctx.depth_format,
         sample_count: wgpu_ctx.msaa_samples,
@@ -1062,8 +1068,8 @@ fn prepare_gpu_scene_prepass_pipeline(
     needs_feature_id: bool,
     needs_velocity: bool,
 ) -> RenderPipelineId {
-    let shader_source = ShaderSource::File("entry/utility/depth_prepass");
-    let shader_source_identity = shader_manager.source_identity_hash(shader_source);
+    let shader_source = material.pipeline().depth_shader_source();
+    let shader_source_identity = material.pipeline().depth_shader_identity(shader_manager);
     let object_layout = feature.object_layout().clone();
     let object_binding_interface_id = feature.object_binding_interface_id();
     let material_interface = material.interface();
@@ -1222,8 +1228,8 @@ fn prepare_gpu_scene_shadow_pipeline(
     material: PreparedMaterialFrame<'_>,
     shadow_layout: &Tracked<wgpu::BindGroupLayout>,
 ) -> RenderPipelineId {
-    let shader_source = ShaderSource::File("entry/utility/depth_prepass");
-    let shader_source_identity = shader_manager.source_identity_hash(shader_source);
+    let shader_source = material.pipeline().depth_shader_source();
+    let shader_source_identity = material.pipeline().depth_shader_identity(shader_manager);
     let material_interface = material.interface();
     let fast_key = FastShadowPipelineKey {
         material_handle: material.handle(),
@@ -1306,7 +1312,7 @@ fn prepare_gpu_scene_shadow_pipeline(
             bias: wgpu::DepthBiasState::default(),
         }),
         topology: geometry.topology,
-        cull_mode: Some(wgpu::Face::Front),
+        cull_mode: shadow_cull_mode(material.pipeline().settings().side),
         front_face: item_front_face(item),
         sample_count: 1,
     };

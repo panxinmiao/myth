@@ -115,8 +115,9 @@ pub struct RenderView {
 
     /// Exact decomposed projection facts when this view is used for raster
     /// projection outside the ordinary mesh vertex path. Main-camera Gaussian
-    /// planning already owns a [`myth_scene::camera::RenderCamera`], so this is
-    /// currently populated for engine-built shadow views only.
+    /// planning already owns a [`myth_scene::camera::RenderCamera`]. Engine-built
+    /// main and shadow views retain it so view-dependent material coverage can
+    /// use the main camera consistently while rasterizing a light's depth map.
     pub raster_projection: Option<RasterProjectionView>,
 }
 

@@ -17,6 +17,7 @@ pub struct MaterialAttrs {
     pub shader: String,
     pub shader_src: Option<Expr>,
     pub shader_template_src: Option<Expr>,
+    pub depth_shader_template_src: Option<Expr>,
     pub crate_path: Path,
 }
 
@@ -25,6 +26,7 @@ impl Parse for MaterialAttrs {
         let mut shader = None;
         let mut shader_src = None;
         let mut shader_template_src = None;
+        let mut depth_shader_template_src = None;
         let mut crate_path = None;
 
         while !input.is_empty() {
@@ -41,6 +43,9 @@ impl Parse for MaterialAttrs {
                 }
                 "shader_template_src" => {
                     shader_template_src = Some(input.parse()?);
+                }
+                "depth_shader_template_src" => {
+                    depth_shader_template_src = Some(input.parse()?);
                 }
                 "crate_path" => {
                     let lit: LitStr = input.parse()?;
@@ -63,6 +68,7 @@ impl Parse for MaterialAttrs {
             shader: shader.ok_or_else(|| input.error("missing required attribute `shader`"))?,
             shader_src,
             shader_template_src,
+            depth_shader_template_src,
             crate_path: crate_path
                 .unwrap_or_else(|| syn::parse_str("myth_resources").expect("valid path")),
         })
@@ -84,6 +90,7 @@ pub struct MaterialDef {
     pub name: Ident,
     pub shader: String,
     pub shader_source: Option<MaterialShaderSource>,
+    pub depth_shader_template_src: Option<Expr>,
     pub crate_path: Path,
     pub uniform_fields: Vec<UniformField>,
     pub texture_fields: Vec<TextureField>,
@@ -217,6 +224,7 @@ impl MaterialDef {
             name,
             shader: attrs.shader,
             shader_source,
+            depth_shader_template_src: attrs.depth_shader_template_src,
             crate_path: attrs.crate_path,
             uniform_fields,
             texture_fields,

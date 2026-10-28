@@ -56,6 +56,7 @@ mod parse;
 /// | `shader = "path"` | Yes | Shader template path |
 /// | `shader_src = EXPR` | No | Embedded material shader body wrapped by the engine's standard prelude |
 /// | `shader_template_src = EXPR` | No | Embedded full WGSL template source for advanced manual control |
+/// | `depth_shader_template_src = EXPR` | No | Full depth/shadow template sharing the material bindings and coverage |
 /// | `crate_path = "path"` | No | Path to `myth_resources` (default: `myth_resources`) |
 ///
 /// # Field Attributes

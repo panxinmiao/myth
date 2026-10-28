@@ -2054,11 +2054,20 @@ impl RenderFrame {
 
         // ── 4. Build shadow views (pure math) ──────────────────────────
         render_lists.clear();
-        render_lists.active_views.push(RenderView::new_main_camera(
-            camera.view_projection_matrix,
-            camera.frustum,
-            surface_size,
-        ));
+        render_lists.active_views.push(
+            RenderView::new_main_camera(
+                camera.view_projection_matrix,
+                camera.frustum,
+                surface_size,
+            )
+            .with_raster_projection(RasterProjectionView {
+                view: camera.view_matrix,
+                projection: camera.projection_matrix,
+                eye: camera.position.into(),
+                viewport_size: surface_size,
+                standard_z: false,
+            }),
+        );
 
         Self::append_shadow_views(
             &self.extracted_scene,

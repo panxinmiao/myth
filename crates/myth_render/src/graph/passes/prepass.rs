@@ -23,7 +23,7 @@ use crate::graph::core::{
 use crate::graph::passes::draw::submit_scene_submission;
 use crate::graph::scene_pipeline_coordinator::resolve_prepared_source_for_frame;
 use crate::graph::scene_pipeline_prepare::PrepassPipelineL1Key;
-use crate::pipeline::{RenderPipelineId, ShaderSource};
+use crate::pipeline::RenderPipelineId;
 use myth_resources::material::{AlphaMode, Side};
 
 /// View normals retain sub-degree changes as the camera rotates. Eight-bit
@@ -171,8 +171,6 @@ impl PrepassFeature {
         let global_layout_id = gpu_world.layout_id;
         let global_binding_interface_id = gpu_world.binding_interface_id;
         let scene_defines_hash = extracted_scene.scene_defines.compute_hash();
-        let shader_source = ShaderSource::File("entry/utility/depth_prepass");
-        let shader_source_identity = ctx.shader_manager.source_identity_hash(shader_source);
 
         let intents = if snapshot.outline_mask {
             &render_lists.outline
@@ -204,12 +202,17 @@ impl PrepassFeature {
                 continue;
             }
             let material_pipeline = material.pipeline();
+            let shader_source_identity =
+                material_pipeline.depth_shader_identity(ctx.shader_manager);
             let material_settings = material_pipeline.settings();
             let material_interface = material.interface();
             if matches!(
                 material_settings.alpha_mode,
                 AlphaMode::Blend | AlphaMode::BlendMask
             ) || material_pipeline.use_transmission()
+                || (!snapshot.outline_mask
+                    && !snapshot.outline_occlusion
+                    && !material_settings.writes_scene_depth())
             {
                 continue;
             }

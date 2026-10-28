@@ -288,7 +288,7 @@ fn hash_file_template_identity(name: &str) -> u64 {
     hasher.finish()
 }
 
-fn hash_inline_template_identity(source: &str, mode: ShaderTemplateMode) -> u64 {
+pub(crate) fn hash_inline_template_identity(source: &str, mode: ShaderTemplateMode) -> u64 {
     let mut hasher = rustc_hash::FxHasher::default();
     1u8.hash(&mut hasher);
     mode.hash(&mut hasher);

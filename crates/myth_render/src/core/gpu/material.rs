@@ -56,18 +56,28 @@ pub(crate) struct MaterialPipelineSnapshot {
     shader_name: &'static str,
     shader_template: Option<&'static str>,
     shader_template_mode: ShaderTemplateMode,
+    depth_shader_template: Option<&'static str>,
+    depth_shader_template_identity: Option<u64>,
     shader_defines: ShaderDefines,
 }
 
 impl MaterialPipelineSnapshot {
     #[must_use]
     pub(crate) fn capture(material: &Material) -> Self {
+        let depth_shader_template = material.depth_shader_template();
         Self {
             settings: material.settings(),
             use_transmission: material.use_transmission(),
             shader_name: material.shader_name(),
             shader_template: material.shader_template(),
             shader_template_mode: material.shader_template_mode(),
+            depth_shader_template,
+            depth_shader_template_identity: depth_shader_template.map(|source| {
+                crate::pipeline::shader_manager::hash_inline_template_identity(
+                    source,
+                    ShaderTemplateMode::Template,
+                )
+            }),
             shader_defines: material.shader_defines(),
         }
     }
@@ -95,6 +105,27 @@ impl MaterialPipelineSnapshot {
     #[inline]
     pub(crate) const fn shader_template_mode(&self) -> ShaderTemplateMode {
         self.shader_template_mode
+    }
+
+    /// A material-specific depth source is part of the immutable pipeline
+    /// generation and its source identity participates in every utility cache.
+    pub(crate) fn depth_shader_source(&self) -> crate::pipeline::ShaderSource<'_> {
+        match self.depth_shader_template {
+            Some(source) => crate::pipeline::ShaderSource::Inline {
+                name: self.shader_name,
+                source,
+                mode: ShaderTemplateMode::Template,
+            },
+            None => crate::pipeline::ShaderSource::File("entry/utility/depth_prepass"),
+        }
+    }
+
+    /// Inline sources are immutable for this generation, so hash their bytes
+    /// once rather than once per caster per frame. Named built-ins still go
+    /// through the manager to observe explicitly registered template overrides.
+    pub(crate) fn depth_shader_identity(&self, manager: &crate::pipeline::ShaderManager) -> u64 {
+        self.depth_shader_template_identity
+            .unwrap_or_else(|| manager.source_identity_hash(self.depth_shader_source()))
     }
 
     #[inline]
@@ -1410,6 +1441,49 @@ mod tests {
     use crate::settings::{RendererInitConfig, RendererSettings};
     use crate::test_support::SharedTestContext as WgpuContext;
     use slotmap::KeyData;
+
+    #[myth_resources::myth_material(
+        shader = "test/custom_coverage",
+        shader_template_src = "// color template",
+        depth_shader_template_src = "// depth template"
+    )]
+    struct CoverageFixtureMaterial {
+        #[uniform]
+        threshold: f32,
+    }
+
+    #[test]
+    fn custom_depth_source_is_captured_and_has_an_independent_cache_identity() {
+        let custom = Material::new_custom(CoverageFixtureMaterial::default());
+        let snapshot = MaterialPipelineSnapshot::capture(&custom);
+        let built_in = MaterialPipelineSnapshot::capture(&Material::new_unlit(glam::Vec4::ONE));
+        let manager = crate::pipeline::ShaderManager::new();
+        let custom_identity = manager.source_identity_hash(snapshot.depth_shader_source());
+        assert_eq!(snapshot.depth_shader_identity(&manager), custom_identity);
+        assert_eq!(
+            snapshot.depth_shader_identity(&manager),
+            snapshot.depth_shader_template_identity.unwrap()
+        );
+        assert_ne!(
+            custom_identity,
+            manager.source_identity_hash(built_in.depth_shader_source())
+        );
+        assert_ne!(
+            custom_identity,
+            manager.source_identity_hash(crate::pipeline::ShaderSource::Inline {
+                name: snapshot.shader_name(),
+                source: snapshot.shader_template().unwrap(),
+                mode: snapshot.shader_template_mode(),
+            })
+        );
+        assert!(matches!(
+            snapshot.depth_shader_source(),
+            crate::pipeline::ShaderSource::Inline {
+                source: "// depth template",
+                ..
+            }
+        ));
+    }
 
     const ASSET_VERSION: u32 = 7;
     const ASSET_IDENTITY: u64 = 11;

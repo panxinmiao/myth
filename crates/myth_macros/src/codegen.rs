@@ -828,6 +828,13 @@ fn gen_renderable_trait(def: &MaterialDef) -> TokenStream {
         }),
         None => None,
     };
+    let depth_shader_template_impl = def.depth_shader_template_src.as_ref().map(|source| {
+        quote! {
+            fn depth_shader_template(&self) -> Option<&'static str> {
+                Some(#source)
+            }
+        }
+    });
 
     let has_textures = !def.texture_fields.is_empty();
 
@@ -910,6 +917,7 @@ fn gen_renderable_trait(def: &MaterialDef) -> TokenStream {
             }
 
             #shader_template_impl
+            #depth_shader_template_impl
 
             fn version(&self) -> u64 {
                 self.version.load(std::sync::atomic::Ordering::Acquire)

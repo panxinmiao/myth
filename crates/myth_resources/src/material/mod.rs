@@ -609,6 +609,16 @@ pub trait RenderableMaterialTrait: MaterialTrait {
     fn shader_template_mode(&self) -> ShaderTemplateMode {
         ShaderTemplateMode::Template
     }
+    /// Optional full shader template for depth, shadow and outline coverage.
+    ///
+    /// The template receives the same material bindings and defines as the
+    /// color pass, plus `IS_PREPASS` or `SHADOW_PASS`. It must implement the
+    /// standard depth-prepass output contract (including optional normal,
+    /// feature-ID and velocity targets). This keeps procedural or multi-map
+    /// cutouts identical in every pass. `None` uses the built-in depth shader.
+    fn depth_shader_template(&self) -> Option<&'static str> {
+        None
+    }
     /// Returns this material's publication gate.
     ///
     /// Custom materials must return the same per-instance gate for their
@@ -685,6 +695,9 @@ pub enum AlphaMode {
 pub struct MaterialSettings {
     /// Alpha blending mode
     pub alpha_mode: AlphaMode,
+    /// Explicit color/alpha blend factors. `None` derives blending from
+    /// `alpha_mode`; set `alpha_mode` to `Blend` for transparent ordering.
+    pub blend_state: Option<wgpu::BlendState>,
     /// Whether to enable alpha-to-coverage (MSAA only, typically derived from alpha_mode)
     pub alpha_to_coverage: bool, // Whether to enable alpha-to-coverage (MSAA only, typically derived from alpha_mode)
     /// Whether to write to depth buffer
@@ -699,6 +712,7 @@ impl Default for MaterialSettings {
     fn default() -> Self {
         Self {
             alpha_mode: AlphaMode::Opaque,
+            blend_state: None,
             alpha_to_coverage: false,
             depth_write: true,
             depth_test: true,
@@ -708,6 +722,24 @@ impl Default for MaterialSettings {
 }
 
 impl MaterialSettings {
+    /// Whether this surface can populate the ordinary scene depth prepass.
+    /// A color pass may use an Equal depth comparison only for such surfaces.
+    #[must_use]
+    pub fn writes_scene_depth(&self) -> bool {
+        self.depth_test
+            && self.depth_write
+            && matches!(self.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask)
+    }
+
+    /// Resolves the optional override without changing the render-queue policy.
+    #[must_use]
+    pub fn resolved_blend_state(&self) -> Option<wgpu::BlendState> {
+        self.blend_state.or_else(|| {
+            matches!(self.alpha_mode, AlphaMode::Blend | AlphaMode::BlendMask)
+                .then_some(wgpu::BlendState::ALPHA_BLENDING)
+        })
+    }
+
     /// Generates shader macro definitions from settings.
     ///
     /// This is called internally by the rendering system to configure
@@ -829,6 +861,15 @@ impl MaterialTrait for MaterialType {
 }
 
 impl RenderableMaterialTrait for MaterialType {
+    fn depth_shader_template(&self) -> Option<&'static str> {
+        match self {
+            Self::Unlit(m) => m.depth_shader_template(),
+            Self::Phong(m) => m.depth_shader_template(),
+            Self::Physical(m) => m.depth_shader_template(),
+            Self::Custom(m) => m.depth_shader_template(),
+        }
+    }
+
     fn publication_gate(&self) -> &MaterialPublicationGate {
         match self {
             Self::Unlit(m) => m.publication_gate(),

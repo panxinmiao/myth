@@ -164,10 +164,117 @@ pub enum MaterialAlphaMode {
     BlendMask,
 }
 
+// Authoring documents cannot depend on wgpu's optional serde feature. Preserve
+// all runtime blend factors with explicit, stable names rather than discarding
+// custom material state on scene round trips.
+macro_rules! blend_document_enum {
+    ($name:ident, $gpu:ident, $($variant:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($variant),+ }
+        impl From<wgpu::$gpu> for $name {
+            fn from(value: wgpu::$gpu) -> Self {
+                match value { $(wgpu::$gpu::$variant => Self::$variant),+ }
+            }
+        }
+        impl From<$name> for wgpu::$gpu {
+            fn from(value: $name) -> Self {
+                match value { $($name::$variant => Self::$variant),+ }
+            }
+        }
+    };
+}
+
+blend_document_enum!(
+    MaterialBlendFactor,
+    BlendFactor,
+    Zero,
+    One,
+    Src,
+    OneMinusSrc,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    Dst,
+    OneMinusDst,
+    DstAlpha,
+    OneMinusDstAlpha,
+    SrcAlphaSaturated,
+    Constant,
+    OneMinusConstant,
+    Src1,
+    OneMinusSrc1,
+    Src1Alpha,
+    OneMinusSrc1Alpha
+);
+blend_document_enum!(
+    MaterialBlendOperation,
+    BlendOperation,
+    Add,
+    Subtract,
+    ReverseSubtract,
+    Min,
+    Max
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialBlendComponentDocument {
+    pub src_factor: MaterialBlendFactor,
+    pub dst_factor: MaterialBlendFactor,
+    pub operation: MaterialBlendOperation,
+}
+
+impl From<wgpu::BlendComponent> for MaterialBlendComponentDocument {
+    fn from(value: wgpu::BlendComponent) -> Self {
+        Self {
+            src_factor: value.src_factor.into(),
+            dst_factor: value.dst_factor.into(),
+            operation: value.operation.into(),
+        }
+    }
+}
+
+impl From<MaterialBlendComponentDocument> for wgpu::BlendComponent {
+    fn from(value: MaterialBlendComponentDocument) -> Self {
+        Self {
+            src_factor: value.src_factor.into(),
+            dst_factor: value.dst_factor.into(),
+            operation: value.operation.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialBlendStateDocument {
+    pub color: MaterialBlendComponentDocument,
+    pub alpha: MaterialBlendComponentDocument,
+}
+
+impl From<wgpu::BlendState> for MaterialBlendStateDocument {
+    fn from(value: wgpu::BlendState) -> Self {
+        Self {
+            color: value.color.into(),
+            alpha: value.alpha.into(),
+        }
+    }
+}
+
+impl From<MaterialBlendStateDocument> for wgpu::BlendState {
+    fn from(value: MaterialBlendStateDocument) -> Self {
+        Self {
+            color: value.color.into(),
+            alpha: value.alpha.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MaterialSettingsDocument {
     pub alpha_mode: MaterialAlphaMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend_state: Option<MaterialBlendStateDocument>,
     pub alpha_to_coverage: bool,
     pub depth_write: bool,
     pub depth_test: bool,
@@ -183,6 +290,7 @@ impl Default for MaterialSettingsDocument {
 impl From<MaterialSettings> for MaterialSettingsDocument {
     fn from(value: MaterialSettings) -> Self {
         Self {
+            blend_state: value.blend_state.map(Into::into),
             alpha_mode: match value.alpha_mode {
                 AlphaMode::Opaque => MaterialAlphaMode::Opaque,
                 AlphaMode::Mask => MaterialAlphaMode::Mask,
@@ -204,6 +312,7 @@ impl From<MaterialSettings> for MaterialSettingsDocument {
 impl From<&MaterialSettingsDocument> for MaterialSettings {
     fn from(value: &MaterialSettingsDocument) -> Self {
         Self {
+            blend_state: value.blend_state.map(Into::into),
             alpha_mode: match value.alpha_mode {
                 MaterialAlphaMode::Opaque => AlphaMode::Opaque,
                 MaterialAlphaMode::Mask => AlphaMode::Mask,

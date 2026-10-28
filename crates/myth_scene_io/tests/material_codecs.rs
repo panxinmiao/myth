@@ -31,6 +31,34 @@ use serde_json::Value;
 const SHADER: &str =
     "fn custom_color() -> vec4<f32> { return u_material.color * u_material.gain; }";
 
+#[test]
+fn explicit_blend_state_survives_authoring_document_roundtrip() {
+    let component = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Dst,
+        dst_factor: wgpu::BlendFactor::Src,
+        operation: wgpu::BlendOperation::Add,
+    };
+    let settings = myth_resources::material::MaterialSettings {
+        alpha_mode: myth_resources::material::AlphaMode::Blend,
+        blend_state: Some(wgpu::BlendState {
+            color: component,
+            alpha: component,
+        }),
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&MaterialSettingsDocument::from(settings)).unwrap();
+    let document: MaterialSettingsDocument = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        myth_resources::material::MaterialSettings::from(&document),
+        settings
+    );
+    let old_document: MaterialSettingsDocument = serde_json::from_str("{}").unwrap();
+    assert_eq!(
+        myth_resources::material::MaterialSettings::from(&old_document).blend_state,
+        None
+    );
+}
+
 #[myth_material(shader = "persistence-test", shader_src = SHADER)]
 pub struct ApplicationMaterial {
     #[uniform(default = "Vec4::ONE")]

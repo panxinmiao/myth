@@ -41,7 +41,7 @@ use super::{
     material_plan::{MaterialPlanResolver, PreparedMaterialFrame},
     passes::{
         prepass::{FEATURE_ID_FORMAT, NORMAL_FORMAT, VELOCITY_FORMAT},
-        shadow::SHADOW_BINDING_WGSL,
+        shadow::{SHADOW_BINDING_WGSL, shadow_cull_mode},
     },
     scene_pipeline_prepare::{
         AcceptedPreparedSource, MainPipelineKind, ScenePipelinePrepareStore, SceneRecipeOrdinal,
@@ -72,7 +72,6 @@ pub(crate) fn gather_live_pipeline_recipes(
     // family. They are deliberately recomputed at the later coordination
     // barrier so mutations between Gather and Coordinate still fail closed.
     let mut scene_defines_hash = None;
-    let mut depth_shader_identity = None;
     for plan_index in 0..draw_plans.plan_count() {
         let meta = draw_plans
             .plan_meta(plan_index)
@@ -141,10 +140,7 @@ pub(crate) fn gather_live_pipeline_recipes(
                     render_lists,
                     extracted_scene,
                     wgpu_ctx,
-                    *depth_shader_identity.get_or_insert_with(|| {
-                        shader_manager
-                            .source_identity_hash(ShaderSource::File("entry/utility/depth_prepass"))
-                    }),
+                    shader_manager,
                 );
             }
         }
@@ -454,7 +450,7 @@ fn gather_shadow_plan(
     render_lists: &RenderLists,
     extracted_scene: &ExtractedScene,
     wgpu_ctx: &WgpuContext,
-    shader_source_identity: u64,
+    shader_manager: &ShaderManager,
 ) {
     let shadow_global_layout_id = store.shadow_layout(layout).id();
     for (intent_index, intent) in intents.iter().enumerate() {
@@ -476,6 +472,10 @@ fn gather_shadow_plan(
             continue;
         }
         let material_interface = resolved.material.interface();
+        let shader_source_identity = resolved
+            .material
+            .pipeline()
+            .depth_shader_identity(shader_manager);
         let key = FastShadowPipelineKey {
             material_handle: intent.material_handle,
             material_asset_version: resolved.material.asset_version(),
@@ -636,7 +636,9 @@ fn coordinate_main_requests(
             fast_key.shader_source_identity
         );
         let shader_hash = shader_manager.pipeline_shader_hash(shader_source, &options);
-        let use_depth_pre = wgpu_ctx.msaa_samples == 1 && wgpu_ctx.render_path.requires_z_prepass();
+        let use_depth_pre = wgpu_ctx.msaa_samples == 1
+            && wgpu_ctx.render_path.requires_z_prepass()
+            && material_settings.writes_scene_depth();
         let depth_write = if is_opaque && use_depth_pre {
             false
         } else {
@@ -659,11 +661,7 @@ fn coordinate_main_requests(
             .main_color_format(wgpu_ctx.surface_view_format);
         let mut color_targets = smallvec::smallvec![ColorTargetKey::from(wgpu::ColorTargetState {
             format: color_format,
-            blend: matches!(
-                material_settings.alpha_mode,
-                AlphaMode::Blend | AlphaMode::BlendMask
-            )
-            .then_some(wgpu::BlendState::ALPHA_BLENDING),
+            blend: material_settings.resolved_blend_state(),
             write_mask: wgpu::ColorWrites::ALL,
         })];
         if has_specular_data_mrt {
@@ -706,11 +704,9 @@ fn coordinate_main_requests(
             topology: resolved.geometry.topology,
             cull_mode: side_cull_mode(material_settings.side),
             depth_compare,
-            blend_state: matches!(
-                material_settings.alpha_mode,
-                AlphaMode::Blend | AlphaMode::BlendMask
-            )
-            .then(|| BlendStateKey::from(wgpu::BlendState::ALPHA_BLENDING)),
+            blend_state: material_settings
+                .resolved_blend_state()
+                .map(BlendStateKey::from),
             color_targets,
             depth_format: wgpu_ctx.depth_format,
             sample_count: wgpu_ctx.msaa_samples,
@@ -752,8 +748,7 @@ fn coordinate_prepass_requests(
     let Some(gpu_world) = gpu_world else {
         return;
     };
-    let shader_source = ShaderSource::File("entry/utility/depth_prepass");
-    let mut request_invariants = None;
+    let scene_defines_hash = extracted_scene.scene_defines.compute_hash();
     for order_index in 0..store.prepass_request_count() {
         let request = store.prepass_request_at(order_index);
         if store.prepass_result(request).is_some() {
@@ -761,13 +756,6 @@ fn coordinate_prepass_requests(
         }
         let (key, owner, cached) = store.prepass_request(request);
         debug_assert!(cached.is_none());
-        let (scene_defines_hash, shader_source_identity) =
-            *request_invariants.get_or_insert_with(|| {
-                (
-                    extracted_scene.scene_defines.compute_hash(),
-                    shader_manager.source_identity_hash(shader_source),
-                )
-            });
         let Some(source) = prepared_draws.source(owner) else {
             continue;
         };
@@ -781,6 +769,11 @@ fn coordinate_prepass_requests(
         ) else {
             continue;
         };
+        let shader_source = resolved.material.pipeline().depth_shader_source();
+        let shader_source_identity = resolved
+            .material
+            .pipeline()
+            .depth_shader_identity(shader_manager);
         if !prepass_request_matches_source(
             key,
             resolved,
@@ -920,12 +913,10 @@ fn coordinate_shadow_requests(
     pipeline_cache: &mut PipelineCache,
     shader_manager: &mut ShaderManager,
 ) {
-    let shader_source = ShaderSource::File("entry/utility/depth_prepass");
     if store.shadow_request_count() == 0 {
         return;
     }
     let pipeline_settings_version = wgpu_ctx.pipeline_settings_version;
-    let mut shader_source_identity = None;
     for order_index in 0..store.shadow_request_count() {
         let request = store.shadow_request_at(order_index);
         let (fast_key, owner, layout_id, result) = store.shadow_request(request);
@@ -934,8 +925,6 @@ fn coordinate_shadow_requests(
             store.resolve_shadow_request(request, pipeline, false);
             continue;
         }
-        let shader_source_identity = *shader_source_identity
-            .get_or_insert_with(|| shader_manager.source_identity_hash(shader_source));
         let Some(source) = prepared_draws.source(owner) else {
             continue;
         };
@@ -950,6 +939,11 @@ fn coordinate_shadow_requests(
             continue;
         };
         let shadow_layout = store.shadow_layout(layout_id);
+        let shader_source = resolved.material.pipeline().depth_shader_source();
+        let shader_source_identity = resolved
+            .material
+            .pipeline()
+            .depth_shader_identity(shader_manager);
         if !shadow_request_matches_source(
             fast_key,
             resolved,
@@ -1023,7 +1017,7 @@ fn coordinate_shadow_requests(
                 bias: wgpu::DepthBiasState::default(),
             }),
             topology: resolved.geometry.topology,
-            cull_mode: Some(wgpu::Face::Front),
+            cull_mode: shadow_cull_mode(resolved.material.pipeline().settings().side),
             front_face: item_front_face(resolved.item),
             sample_count: 1,
         };

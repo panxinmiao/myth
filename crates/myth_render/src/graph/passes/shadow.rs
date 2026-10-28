@@ -61,10 +61,23 @@ use crate::graph::passes::draw::submit_scene_submission;
 pub(crate) const SHADOW_BINDING_WGSL: &str = "
 struct Struct_shadow_light {
     view_projection: mat4x4<f32>,
+    main_view: mat4x4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_shadow_light: Struct_shadow_light;
 ";
+
+const SHADOW_UNIFORM_SIZE: usize = 2 * std::mem::size_of::<Mat4>();
+
+/// Retain the engine's acne-reducing opposite-face shadow policy while
+/// respecting materials that explicitly disable culling or render back faces.
+pub(crate) fn shadow_cull_mode(side: myth_resources::material::Side) -> Option<wgpu::Face> {
+    match side {
+        myth_resources::material::Side::Front => Some(wgpu::Face::Front),
+        myth_resources::material::Side::Back => Some(wgpu::Face::Back),
+        myth_resources::material::Side::Double => None,
+    }
+}
 
 /// Output returned by [`ShadowFeature::add_to_graph`].
 ///
@@ -121,7 +134,7 @@ impl ShadowFeature {
     #[must_use]
     pub fn new(device: &wgpu::Device) -> Self {
         let min_alignment = device.limits().min_uniform_buffer_offset_alignment.max(1);
-        let stride = align_to(std::mem::size_of::<Mat4>() as u32, min_alignment);
+        let stride = align_to(SHADOW_UNIFORM_SIZE as u32, min_alignment);
 
         Self {
             uniform_stride: stride,
@@ -142,7 +155,7 @@ impl ShadowFeature {
                         wgpu::ShaderStages::VERTEX,
                         wgpu::BufferBindingType::Uniform,
                         true,
-                        wgpu::BufferSize::new(std::mem::size_of::<Mat4>() as u64),
+                        wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE as u64),
                     )],
                 }),
             )
@@ -394,8 +407,21 @@ struct ShadowVpUploadNode<'a> {
 
 impl<'a> PassNode<'a> for ShadowVpUploadNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
-        let uniform_data =
-            pack_shadow_matrices(self.d2_lights, self.cube_lights, self.uniform_stride);
+        let main_view = ctx
+            .scene_draws
+            .render_lists
+            .active_views
+            .iter()
+            .find(|view| matches!(view.target, ViewTarget::MainCamera))
+            .and_then(|view| view.raster_projection)
+            .expect("engine-built shadow views require the main camera projection")
+            .view;
+        let uniform_data = pack_shadow_matrices(
+            self.d2_lights,
+            self.cube_lights,
+            self.uniform_stride,
+            main_view,
+        );
         ctx.write_buffer(self.buffer, 0, &uniform_data);
 
         let layout = self.feature.ensure_bind_group_layout(ctx.device);
@@ -403,8 +429,8 @@ impl<'a> PassNode<'a> for ShadowVpUploadNode<'a> {
         // pipeline planning. The attempt store retains the physical owner and
         // exposes only a Copy layout ID to Shadow recipes/coordinators.
         ctx.scene_draws.intern_shadow_pipeline_layout(layout);
-        let matrix_size = wgpu::BufferSize::new(std::mem::size_of::<Mat4>() as u64)
-            .expect("Mat4 has a non-zero binding size");
+        let matrix_size = wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE as u64)
+            .expect("shadow uniform has a non-zero binding size");
         let bind_group = ctx
             .build_bind_group(layout, Some("Shadow Light BG"))
             .bind_buffer_range(0, self.buffer, 0, matrix_size)
@@ -567,6 +593,7 @@ fn pack_shadow_matrices(
     d2_lights: &[ShadowLightInstance],
     cube_lights: &[ShadowLightInstance],
     uniform_stride: u32,
+    main_view: Mat4,
 ) -> Vec<u8> {
     let light_count = d2_lights.len() + cube_lights.len();
     let mut data = vec![0; uniform_stride as usize * light_count];
@@ -574,6 +601,8 @@ fn pack_shadow_matrices(
         let offset = index * uniform_stride as usize;
         let matrix = bytemuck::bytes_of(&light.light_view_projection);
         data[offset..offset + matrix.len()].copy_from_slice(matrix);
+        data[offset + matrix.len()..offset + SHADOW_UNIFORM_SIZE]
+            .copy_from_slice(bytemuck::bytes_of(&main_view));
     }
     data
 }
@@ -594,6 +623,14 @@ mod tests {
     use myth_scene::light::PointLight;
 
     const TEST_STRIDE: u32 = 256;
+
+    #[test]
+    fn shadow_culling_preserves_double_sided_coverage() {
+        use myth_resources::material::Side;
+        assert_eq!(shadow_cull_mode(Side::Double), None);
+        assert_eq!(shadow_cull_mode(Side::Front), Some(wgpu::Face::Front));
+        assert_eq!(shadow_cull_mode(Side::Back), Some(wgpu::Face::Back));
+    }
 
     struct TestNode;
 
@@ -972,7 +1009,8 @@ mod tests {
         let d2 = shadow_light(10, 0, 0, false, 11.0);
         let cube = shadow_light(20, 0, 0, true, 101.0);
 
-        let packed = pack_shadow_matrices(&[d2], &[cube], TEST_STRIDE);
+        let main_view = Mat4::from_translation(glam::Vec3::new(3.0, 5.0, 7.0));
+        let packed = pack_shadow_matrices(&[d2], &[cube], TEST_STRIDE, main_view);
         let matrix_size = std::mem::size_of::<Mat4>();
 
         assert_eq!(packed.len(), 2 * TEST_STRIDE as usize);
@@ -981,7 +1019,7 @@ mod tests {
             bytemuck::bytes_of(&d2.light_view_projection)
         );
         assert!(
-            packed[matrix_size..TEST_STRIDE as usize]
+            packed[SHADOW_UNIFORM_SIZE..TEST_STRIDE as usize]
                 .iter()
                 .all(|&byte| byte == 0)
         );
@@ -990,10 +1028,17 @@ mod tests {
             bytemuck::bytes_of(&cube.light_view_projection)
         );
         assert!(
-            packed[TEST_STRIDE as usize + matrix_size..]
+            packed[TEST_STRIDE as usize + SHADOW_UNIFORM_SIZE..]
                 .iter()
                 .all(|&byte| byte == 0)
         );
+
+        for offset in [0, TEST_STRIDE as usize] {
+            assert_eq!(
+                &packed[offset + matrix_size..offset + SHADOW_UNIFORM_SIZE],
+                bytemuck::bytes_of(&main_view)
+            );
+        }
 
         assert_eq!(align_to(64, 1), 64);
         assert_eq!(align_to(64, 256), 256);
