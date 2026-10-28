@@ -813,9 +813,19 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
             .with_inner_size(winit::dpi::LogicalSize::new(width, height))
             .with_window_icon(self.window_icon.clone());
         #[cfg(target_os = "windows")]
+        let defer_taskbar = self.window_icon.is_some() || self.taskbar_icon.is_some();
+        #[cfg(target_os = "windows")]
         let window_attributes = {
             use winit::platform::windows::WindowAttributesExtWindows;
-            window_attributes.with_taskbar_icon(self.taskbar_icon.clone())
+            let attributes = window_attributes.with_taskbar_icon(self.taskbar_icon.clone());
+            if defer_taskbar {
+                // winit 0.30 calls ITaskbarList::AddTab before installing the
+                // icon attributes in WM_CREATE, even for a hidden window.
+                // Suppress both registration and visibility until it returns.
+                attributes.with_visible(false).with_skip_taskbar(true)
+            } else {
+                attributes
+            }
         };
         #[cfg(target_os = "windows")]
         let window_attributes = if self.transparent_child_windows {
@@ -830,6 +840,14 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         let window = event_loop
             .create_window(window_attributes)
             .expect("Failed to create window");
+        #[cfg(target_os = "windows")]
+        if defer_taskbar {
+            use winit::platform::windows::WindowExtWindows;
+            // Creation has now installed and retained both HICONs. This must
+            // be the first AddTab: showing first could also register via Shell.
+            window.set_skip_taskbar(false);
+            window.set_visible(true);
+        }
         let window = Arc::new(window);
         self.window = Some(window.clone());
 
