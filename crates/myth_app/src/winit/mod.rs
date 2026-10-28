@@ -840,6 +840,7 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         let window = event_loop
             .create_window(window_attributes)
             .expect("Failed to create window");
+        H::on_window_created(&window);
         #[cfg(target_os = "windows")]
         if defer_taskbar {
             use winit::platform::windows::WindowExtWindows;
@@ -923,6 +924,7 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         let window = event_loop
             .create_window(window_attributes)
             .expect("Failed to create window");
+        H::on_window_created(&window);
         let window = Arc::new(window);
         self.window = Some(window.clone());
 

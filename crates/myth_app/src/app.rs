@@ -24,9 +24,10 @@ use crate::window::Window;
 ///
 /// # Lifecycle
 ///
-/// 1. [`init`](Self::init) - Called once when the window and renderer are ready
-/// 2. [`update`](Self::update) - Called each frame before rendering
-/// 3. [`render`](Self::render) - Called to render the frame or customize the frame graph
+/// 1. [`on_window_created`](Self::on_window_created) - Configure the newly created window
+/// 2. [`init`](Self::init) - Called once when the window and renderer are ready
+/// 3. [`update`](Self::update) - Called each frame before rendering
+/// 4. [`render`](Self::render) - Called to render the frame or customize the frame graph
 ///
 /// # Input Handling
 ///
@@ -38,6 +39,18 @@ use crate::window::Window;
 /// The concrete event type depends on the backend; with winit it is
 /// `winit::event::WindowEvent`. Downcast via `event.downcast_ref::<T>()`.
 pub trait AppHandler: Sized + 'static {
+    /// Configures platform metadata before renderer initialization.
+    ///
+    /// The winit backend calls this once immediately after creating its window.
+    /// On Windows, when initial icons are configured, this is also before the
+    /// deferred first taskbar registration and visibility. Other platforms and
+    /// windows without that deferral may already be visible.
+    ///
+    /// Use this for window metadata that cannot wait for [`init`](Self::init).
+    /// No renderer or application state is available yet.
+    #[allow(unused_variables)]
+    fn on_window_created(window: &dyn Window) {}
+
     /// Initializes the application.
     ///
     /// Called once after the window is created and the renderer is initialized.
