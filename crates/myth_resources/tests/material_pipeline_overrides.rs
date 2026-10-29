@@ -1,4 +1,74 @@
-use myth_resources::material::{AlphaMode, Material, MaterialSettings, RenderableMaterialTrait};
+use myth_resources::material::{
+    AlphaMode, Material, MaterialPipelineOverrides, MaterialSettings, RenderableMaterialTrait,
+};
+
+#[test]
+fn optional_raster_policy_preserves_defaults_and_bypasses_equal_prepass() {
+    let settings = MaterialSettings::default();
+    let default = MaterialPipelineOverrides::default();
+    assert_eq!(
+        default.main_depth_compare(&settings, false),
+        wgpu::CompareFunction::Greater
+    );
+    assert_eq!(
+        default.main_depth_compare(&settings, true),
+        wgpu::CompareFunction::Equal
+    );
+    assert!(default.writes_scene_depth(&settings));
+
+    let override_policy = MaterialPipelineOverrides {
+        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+        transparent_sort_bias: Some(-60000.0),
+    };
+    for has_prepass in [false, true] {
+        assert_eq!(
+            override_policy.main_depth_compare(&settings, has_prepass),
+            wgpu::CompareFunction::GreaterEqual
+        );
+        assert_eq!(
+            override_policy.main_depth_compare(
+                &MaterialSettings {
+                    depth_test: false,
+                    ..settings
+                },
+                has_prepass
+            ),
+            wgpu::CompareFunction::Always
+        );
+    }
+    assert!(!override_policy.writes_scene_depth(&settings));
+}
+
+#[test]
+fn generated_raster_policy_publishes_an_epoch_and_clone_is_independent() {
+    let material = ProceduralCutoutMaterial::default();
+    let before = material.version();
+    drop(material.pipeline_overrides_mut());
+    assert_eq!(material.version(), before);
+    {
+        let mut policy = material.pipeline_overrides_mut();
+        policy.depth_compare = Some(wgpu::CompareFunction::GreaterEqual);
+        policy.transparent_sort_bias = Some(-820000.0);
+        assert!(material.publication_gate().try_read().is_none());
+    }
+    assert!(material.version() > before);
+    let cloned = material.clone();
+    assert_eq!(cloned.pipeline_overrides(), material.pipeline_overrides());
+    cloned.pipeline_overrides_mut().transparent_sort_bias = Some(20000.0);
+    assert_eq!(
+        material.pipeline_overrides().transparent_sort_bias,
+        Some(-820000.0)
+    );
+    let wrapped = Material::new_custom(material);
+    assert_eq!(
+        wrapped.pipeline_overrides().depth_compare,
+        Some(wgpu::CompareFunction::GreaterEqual)
+    );
+    assert_eq!(
+        wrapped.as_renderable().pipeline_overrides(),
+        wrapped.pipeline_overrides()
+    );
+}
 
 #[myth_resources::myth_material(
     shader = "test/procedural_cutout",

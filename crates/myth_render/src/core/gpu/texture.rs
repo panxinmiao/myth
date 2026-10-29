@@ -117,10 +117,15 @@ impl AssetTextureSnapshot {
             return None;
         }
 
-        let generate_mipmaps = texture.generate_mipmaps;
-        let mip_count = requested_mip_count(image.width, image.height, generate_mipmaps);
+        let authored_mip_count = cpu_authored_mip_count(image)?;
+        // A complete authored chain wins over the generation preference. The
+        // latter is retained for legacy/base-only images, including snapshots
+        // whose mip_level_count was only allocation intent.
+        let generate_mipmaps = texture.generate_mipmaps && authored_mip_count == 1;
+        let mip_count = requested_mip_count(image.width, image.height, generate_mipmaps)
+            .max(authored_mip_count);
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        if mip_count > 1 {
+        if generate_mipmaps && mip_count > 1 {
             usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
         }
 
@@ -249,6 +254,87 @@ fn requested_mip_count(width: u32, height: u32, generate_mipmaps: bool) -> u32 {
     }
 }
 
+/// Image bytes are tightly packed, mip-major, with all array layers/depth
+/// slices consecutive within each mip. Existing base-only payloads remain
+/// valid even when their mip_level_count describes future allocation intent.
+/// No implicit padded-row, layer-major or partial-chain format is guessed.
+struct CpuMipLayout {
+    uploads: Vec<MipUpload>,
+}
+struct MipUpload {
+    level: u32,
+    offset: u64,
+    bytes_per_row: u32,
+    extent: wgpu::Extent3d,
+}
+fn cpu_authored_mip_count(image: &Image) -> Option<u32> {
+    let dimension = image.dimension.to_wgpu();
+    let base = wgpu::Extent3d {
+        width: image.width,
+        height: image.height,
+        depth_or_array_layers: image.depth,
+    };
+    if image.width == 0
+        || image.height == 0
+        || image.depth == 0
+        || (dimension == wgpu::TextureDimension::D1 && (image.height != 1 || image.depth != 1))
+        || image.mip_level_count == 0
+        || image.mip_level_count > base.max_mips(dimension)
+    {
+        return None;
+    }
+    let mut bytes = 0u64;
+    let mut base_bytes = 0;
+    for level in 0..image.mip_level_count {
+        let extent = cpu_mip_extent(image, level);
+        let row = extent.width.checked_mul(image.format.block_copy_size())?;
+        let level_bytes = u64::from(row)
+            .checked_mul(u64::from(extent.height))?
+            .checked_mul(u64::from(extent.depth_or_array_layers))?;
+        bytes = bytes.checked_add(level_bytes)?;
+        if level == 0 {
+            base_bytes = level_bytes;
+        }
+    }
+    match image.data().map(|data| data.len() as u64) {
+        Some(n) if n == bytes && image.mip_level_count > 1 => Some(image.mip_level_count),
+        Some(n) if n != base_bytes => None,
+        _ => Some(1),
+    }
+}
+fn cpu_mip_extent(image: &Image, level: u32) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: (image.width >> level).max(1),
+        height: (image.height >> level).max(1),
+        depth_or_array_layers: if image.dimension.to_wgpu() == wgpu::TextureDimension::D3 {
+            (image.depth >> level).max(1)
+        } else {
+            image.depth
+        },
+    }
+}
+impl CpuMipLayout {
+    fn from_image(image: &Image) -> Option<Self> {
+        let authored_mip_count = cpu_authored_mip_count(image)?;
+        let mut uploads = Vec::with_capacity(authored_mip_count as usize);
+        let mut offset = 0;
+        for level in 0..authored_mip_count {
+            let extent = cpu_mip_extent(image, level);
+            let bytes_per_row = extent.width.checked_mul(image.format.block_copy_size())?;
+            uploads.push(MipUpload {
+                level,
+                offset,
+                bytes_per_row,
+                extent,
+            });
+            offset += u64::from(bytes_per_row)
+                * u64::from(extent.height)
+                * u64::from(extent.depth_or_array_layers);
+        }
+        Some(Self { uploads })
+    }
+}
+
 slotmap::new_key_type! {
     /// Generational identity of one physical image allocation in the GPU
     /// resource store.
@@ -356,6 +442,8 @@ pub struct GpuImage {
     pub size: wgpu::Extent3d,
     pub format: wgpu::TextureFormat,
     pub mip_level_count: u32,
+    /// Number of CPU-authored levels, or one for the legacy base-level path.
+    authored_mip_count: u32,
     pub sample_count: u32,
     pub usage: wgpu::TextureUsages,
     pub image_handle: ImageHandle,
@@ -386,15 +474,8 @@ impl GpuImage {
             view_formats: &[],
         });
 
-        Self::upload_data(
-            queue,
-            &texture,
-            image,
-            image.width,
-            image.height,
-            image.depth,
-            spec.format,
-        );
+        let uploaded_mips = Self::upload_data(queue, &texture, image);
+        let authored_mip_count = cpu_authored_mip_count(image).unwrap_or(1);
 
         let default_view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: None,
@@ -404,11 +485,13 @@ impl GpuImage {
         });
 
         let generation_id = generate_gpu_resource_id();
-        let submitted_mipmap_generation = Arc::new(AtomicU64::new(if spec.mip_count <= 1 {
-            generation_id
-        } else {
-            0
-        }));
+        let submitted_mipmap_generation = Arc::new(AtomicU64::new(
+            if spec.mip_count <= 1 || uploaded_mips == spec.mip_count {
+                generation_id
+            } else {
+                0
+            },
+        ));
         Self {
             id: generate_gpu_resource_id(),
             texture,
@@ -418,6 +501,7 @@ impl GpuImage {
             size: spec.extent,
             format: spec.format,
             mip_level_count: spec.mip_count,
+            authored_mip_count,
             sample_count: spec.sample_count,
             usage: spec.usage,
             image_handle: spec.image_handle,
@@ -437,10 +521,10 @@ impl GpuImage {
     }
 
     #[inline]
-    fn advance_content_generation(&mut self) {
+    fn advance_content_generation(&mut self, uploaded_mips: u32) {
         self.generation_id = generate_gpu_resource_id();
         self.submitted_mipmap_generation.store(
-            if self.mip_level_count <= 1 {
+            if self.mip_level_count <= 1 || uploaded_mips == self.mip_level_count {
                 self.generation_id
             } else {
                 0
@@ -478,7 +562,7 @@ impl GpuImage {
         }
     }
 
-    /// Upload a new base level into an allocation whose immutable physical
+    /// Upload new CPU levels into an allocation whose immutable physical
     /// specification has already been validated by the exact-pool entry.
     pub(crate) fn update_content(
         &mut self,
@@ -488,54 +572,45 @@ impl GpuImage {
         image_identity: u64,
     ) {
         if self.image_version != image_version || self.image_identity != image_identity {
-            Self::upload_data(
-                queue,
-                &self.texture,
-                image,
-                self.size.width,
-                self.size.height,
-                self.size.depth_or_array_layers,
-                self.format,
-            );
+            let uploaded_mips = Self::upload_data(queue, &self.texture, image);
+            self.authored_mip_count = cpu_authored_mip_count(image).unwrap_or(1);
             self.image_version = image_version;
             self.image_identity = image_identity;
-            self.advance_content_generation();
+            self.advance_content_generation(uploaded_mips);
         }
     }
 
-    fn upload_data(
-        queue: &wgpu::Queue,
-        texture: &wgpu::Texture,
-        image: &Image,
-        src_width: u32,
-        src_height: u32,
-        src_depth: u32,
-        src_format: wgpu::TextureFormat,
-    ) {
-        image.with_data(|data| {
-            let block_size = src_format.block_copy_size(None).unwrap_or(4);
-            let bytes_per_row = src_width * block_size;
-
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(src_height),
-                },
-                wgpu::Extent3d {
-                    width: src_width,
-                    height: src_height,
-                    depth_or_array_layers: src_depth,
-                },
-            );
-        });
+    fn upload_data(queue: &wgpu::Queue, texture: &wgpu::Texture, image: &Image) -> u32 {
+        let Some(layout) = CpuMipLayout::from_image(image) else {
+            log::error!("invalid tightly packed CPU image layout; texture upload refused");
+            return 0;
+        };
+        if layout.uploads.len() > texture.mip_level_count() as usize {
+            log::error!("CPU image mip chain exceeds physical allocation; upload refused");
+            return 0;
+        }
+        image
+            .with_data(|data| {
+                for mip in &layout.uploads {
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture,
+                            mip_level: mip.level,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        data,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: mip.offset,
+                            bytes_per_row: Some(mip.bytes_per_row),
+                            rows_per_image: Some(mip.extent.height),
+                        },
+                        mip.extent,
+                    );
+                }
+                layout.uploads.len() as u32
+            })
+            .unwrap_or(0)
     }
 }
 
@@ -794,11 +869,15 @@ impl ResourceManager {
                 let expected_mips = requested_mip_count(
                     gpu_image.size.width,
                     gpu_image.size.height,
-                    texture_asset.generate_mipmaps,
-                );
+                    texture_asset.generate_mipmaps && gpu_image.authored_mip_count == 1,
+                )
+                .max(gpu_image.authored_mip_count);
                 let mut expected_usage =
                     wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-                if expected_mips > 1 {
+                if expected_mips > 1
+                    && texture_asset.generate_mipmaps
+                    && gpu_image.authored_mip_count == 1
+                {
                     expected_usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
                 }
                 let matches = binding.texture_version == texture_version
@@ -937,6 +1016,8 @@ impl ResourceManager {
     }
 }
 
+#[cfg(test)]
+mod mip_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

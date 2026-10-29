@@ -212,7 +212,7 @@ impl PrepassFeature {
             ) || material_pipeline.use_transmission()
                 || (!snapshot.outline_mask
                     && !snapshot.outline_occlusion
-                    && !material_settings.writes_scene_depth())
+                    && !material_pipeline.writes_scene_depth())
             {
                 continue;
             }

@@ -21,8 +21,8 @@ use std::{mem::size_of, num::NonZeroU32, ops::Range, sync::Arc};
 use crate::core::gpu::{AssetTexturePhysicalBinding, AssetTextureStateSnapshot};
 use myth_assets::MaterialHandle;
 use myth_resources::material::{
-    CanonicalMaterialBindingStamp, Material, MaterialSettings, RenderableMaterialTrait,
-    ShaderTemplateMode,
+    CanonicalMaterialBindingStamp, Material, MaterialPipelineOverrides, MaterialSettings,
+    RenderableMaterialTrait, ShaderTemplateMode,
 };
 use myth_resources::shader_defines::ShaderDefines;
 
@@ -53,6 +53,7 @@ pub(crate) struct PlannedMaterialTexture {
 /// construction.
 pub(crate) struct MaterialPipelineSnapshot {
     settings: MaterialSettings,
+    overrides: MaterialPipelineOverrides,
     use_transmission: bool,
     shader_name: &'static str,
     shader_template: Option<&'static str>,
@@ -68,6 +69,7 @@ impl MaterialPipelineSnapshot {
         let depth_shader_template = material.depth_shader_template();
         Self {
             settings: material.settings(),
+            overrides: material.pipeline_overrides(),
             use_transmission: material.use_transmission(),
             shader_name: material.shader_name(),
             shader_template: material.shader_template(),
@@ -86,6 +88,14 @@ impl MaterialPipelineSnapshot {
     #[inline]
     pub(crate) const fn settings(&self) -> MaterialSettings {
         self.settings
+    }
+
+    pub(crate) const fn overrides(&self) -> MaterialPipelineOverrides {
+        self.overrides
+    }
+
+    pub(crate) fn writes_scene_depth(&self) -> bool {
+        self.overrides.writes_scene_depth(&self.settings)
     }
 
     #[inline]
@@ -1485,6 +1495,27 @@ mod tests {
     struct CoverageFixtureMaterial {
         #[uniform]
         threshold: f32,
+    }
+
+    #[test]
+    fn raster_policy_is_frozen_with_the_material_pipeline_snapshot() {
+        let custom = Material::new_custom(CoverageFixtureMaterial::default());
+        let before = MaterialPipelineSnapshot::capture(&custom);
+        let concrete = custom.as_custom::<CoverageFixtureMaterial>().unwrap();
+        {
+            let mut policy = concrete.pipeline_overrides_mut();
+            policy.depth_compare = Some(wgpu::CompareFunction::GreaterEqual);
+            policy.transparent_sort_bias = Some(-60000.0);
+        }
+        let after = MaterialPipelineSnapshot::capture(&custom);
+        assert_eq!(before.overrides(), MaterialPipelineOverrides::default());
+        assert!(before.writes_scene_depth());
+        assert_eq!(
+            after.overrides().depth_compare,
+            Some(wgpu::CompareFunction::GreaterEqual)
+        );
+        assert_eq!(after.overrides().transparent_sort_bias, Some(-60000.0));
+        assert!(!after.writes_scene_depth());
     }
 
     #[test]

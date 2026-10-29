@@ -208,6 +208,13 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub depth: u32,
+    /// Authored level count when storage contains a tightly packed mip chain.
+    /// Layout is mip-major: largest level first, row-major texels and all
+    /// array layers/depth slices consecutive within each level. Array layers
+    /// stay constant; D3 depth shrinks with each level. A base-only payload
+    /// remains supported for compatibility and GPU mip generation. Padded
+    /// rows, layer-major chains and incomplete authored chains are unsupported.
+    /// Native `.myth-image` v1 serialization remains base-level-only.
     pub mip_level_count: u32,
     pub dimension: ImageDimension,
     pub format: PixelFormat,

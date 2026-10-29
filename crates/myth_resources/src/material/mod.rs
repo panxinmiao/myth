@@ -638,6 +638,13 @@ pub trait RenderableMaterialTrait: MaterialTrait {
     /// Returns material rendering settings.
     fn settings(&self) -> MaterialSettings;
 
+    /// Optional main-view raster/order policy. Capture and mutation obey the
+    /// same publication gate and epoch as settings; existing implementations
+    /// retain the ordinary reverse-Z and radial-distance ordering defaults.
+    fn pipeline_overrides(&self) -> MaterialPipelineOverrides {
+        MaterialPipelineOverrides::default()
+    }
+
     /// Visits all textures used by this material.
     fn visit_textures(&self, visitor: &mut dyn FnMut(&TextureSource));
     /// Defines GPU resource bindings for this material.
@@ -759,6 +766,87 @@ impl MaterialSettings {
             AlphaMode::BlendMask => {
                 defines.set("ALPHA_MODE", "BLEND_MASK");
             }
+        }
+    }
+}
+
+/// Optional main-view policy, separate from the source-compatible settings
+/// struct. Shadow views keep their own light-space depth comparison.
+#[derive(PartialEq, Clone, Debug, Copy, Default)]
+pub struct MaterialPipelineOverrides {
+    /// Main color comparison when depth testing is enabled. An explicit
+    /// comparison bypasses the ordinary Greater/Equal prepass optimization.
+    pub depth_compare: Option<wgpu::CompareFunction>,
+    /// Transparent sort key is view-space mesh-origin Z plus this bias,
+    /// ascending (camera forward is negative Z). This affects ordering only,
+    /// never clip-space depth. None keeps radial back-to-front ordering.
+    /// Non-finite values are treated as unset.
+    pub transparent_sort_bias: Option<f32>,
+}
+
+impl MaterialPipelineOverrides {
+    #[must_use]
+    pub fn main_depth_compare(
+        &self,
+        settings: &MaterialSettings,
+        equal_prepass: bool,
+    ) -> wgpu::CompareFunction {
+        if !settings.depth_test {
+            wgpu::CompareFunction::Always
+        } else if let Some(compare) = self.depth_compare {
+            compare
+        } else if equal_prepass {
+            wgpu::CompareFunction::Equal
+        } else {
+            wgpu::CompareFunction::Greater
+        }
+    }
+
+    #[must_use]
+    pub fn writes_scene_depth(&self, settings: &MaterialSettings) -> bool {
+        self.depth_compare.is_none() && settings.writes_scene_depth()
+    }
+}
+
+/// Publication-safe guard for optional raster/order policy. Drop before any
+/// other mutation or renderer capture of the same material.
+pub struct PipelineOverridesGuard<'a> {
+    guard: RwLockWriteGuard<'a, MaterialPipelineOverrides>,
+    publication: MaterialPublicationWriteGuard<'a>,
+    version: &'a AtomicU64,
+    initial: MaterialPipelineOverrides,
+}
+impl<'a> PipelineOverridesGuard<'a> {
+    #[doc(hidden)]
+    pub fn new(
+        publication: MaterialPublicationWriteGuard<'a>,
+        guard: RwLockWriteGuard<'a, MaterialPipelineOverrides>,
+        version: &'a AtomicU64,
+    ) -> Self {
+        let initial = *guard;
+        Self {
+            guard,
+            publication,
+            version,
+            initial,
+        }
+    }
+}
+impl std::ops::Deref for PipelineOverridesGuard<'_> {
+    type Target = MaterialPipelineOverrides;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+impl std::ops::DerefMut for PipelineOverridesGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+impl Drop for PipelineOverridesGuard<'_> {
+    fn drop(&mut self) {
+        if *self.guard != self.initial {
+            self.publication.publish_epoch(self.version);
         }
     }
 }
@@ -930,6 +1018,15 @@ impl RenderableMaterialTrait for MaterialType {
             Self::Phong(m) => m.settings(),
             Self::Physical(m) => m.settings(),
             Self::Custom(m) => m.settings(),
+        }
+    }
+
+    fn pipeline_overrides(&self) -> MaterialPipelineOverrides {
+        match self {
+            Self::Unlit(m) => m.pipeline_overrides(),
+            Self::Phong(m) => m.pipeline_overrides(),
+            Self::Physical(m) => m.pipeline_overrides(),
+            Self::Custom(m) => m.pipeline_overrides(),
         }
     }
 
@@ -1142,6 +1239,11 @@ impl Material {
     #[inline]
     pub fn settings(&self) -> MaterialSettings {
         self.data.settings()
+    }
+
+    #[inline]
+    pub fn pipeline_overrides(&self) -> MaterialPipelineOverrides {
+        self.data.pipeline_overrides()
     }
 
     // Convenience accessors

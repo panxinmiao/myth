@@ -567,7 +567,7 @@ fn finalize_gpu_scene_multi_bin_submission(
                 AlphaMode::Blend | AlphaMode::BlendMask
             )
             || (matches!(plan.target, GpuSceneSubmissionTarget::Prepass { .. })
-                && !material_pipeline.settings().writes_scene_depth())
+                && !material_pipeline.writes_scene_depth())
         {
             return Err(GpuSceneSubmissionFinalizeFailure::UnsupportedMaterialState);
         }
@@ -899,7 +899,7 @@ fn prepare_gpu_scene_main_pipeline(
     }
     let use_depth_pre = wgpu_ctx.msaa_samples == 1
         && wgpu_ctx.render_path.requires_z_prepass()
-        && material_settings.writes_scene_depth();
+        && material_pipeline.writes_scene_depth();
     let depth_write = if use_depth_pre {
         false
     } else {
@@ -908,15 +908,9 @@ fn prepare_gpu_scene_main_pipeline(
     if depth_write {
         flags |= PipelineFlags::DEPTH_WRITE;
     }
-    let depth_compare = if material_settings.depth_test {
-        if use_depth_pre {
-            wgpu::CompareFunction::Equal
-        } else {
-            wgpu::CompareFunction::Greater
-        }
-    } else {
-        wgpu::CompareFunction::Always
-    };
+    let depth_compare = material_pipeline
+        .overrides()
+        .main_depth_compare(&material_settings, use_depth_pre);
     let mut color_targets: SmallVec<[ColorTargetKey; 3]> =
         smallvec::smallvec![ColorTargetKey::from(wgpu::ColorTargetState {
             format: wgpu_ctx

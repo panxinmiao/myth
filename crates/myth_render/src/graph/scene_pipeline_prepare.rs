@@ -192,6 +192,7 @@ pub(crate) struct MainDrawRecipe {
     pub(crate) pipeline: MainPipelineRequestId,
     pub(crate) material_index: u32,
     pub(crate) distance_sq: f32,
+    pub(crate) transparent_view_depth: Option<f32>,
     pub(crate) kind: MainPipelineKind,
 }
 
@@ -722,6 +723,7 @@ impl ScenePipelinePrepareStore {
         key: FastPipelineKey,
         material_index: u32,
         distance_sq: f32,
+        transparent_view_depth: Option<f32>,
         kind: MainPipelineKind,
     ) {
         assert!(!self.planned, "cannot gather after scene pipeline planning");
@@ -757,6 +759,7 @@ impl ScenePipelinePrepareStore {
             pipeline: request,
             material_index,
             distance_sq,
+            transparent_view_depth,
             kind,
         });
     }

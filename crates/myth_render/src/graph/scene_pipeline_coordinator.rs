@@ -391,6 +391,16 @@ fn gather_main_plan(
         if is_transparent != transparent_plan {
             continue;
         }
+        // This draw-local value is captured with the accepted material epoch.
+        // Bias changes ordering only; the shader's clip-space depth is untouched.
+        let transparent_view_depth = material_pipeline
+            .overrides()
+            .transparent_sort_bias
+            .filter(|bias| is_transparent && bias.is_finite())
+            .and_then(|bias| {
+                let depth = (camera.view_matrix * resolved.item.world_matrix.w_axis).z + bias;
+                depth.is_finite().then_some(depth)
+            });
         let shader_source = material_shader_source(material_pipeline);
         let shader_source_identity = store.material_shader_source_identity(
             intent.material_handle,
@@ -432,6 +442,7 @@ fn gather_main_plan(
             key,
             intent.material_index,
             intent.distance_sq,
+            transparent_view_depth,
             kind,
         );
     }
@@ -638,7 +649,7 @@ fn coordinate_main_requests(
         let shader_hash = shader_manager.pipeline_shader_hash(shader_source, &options);
         let use_depth_pre = wgpu_ctx.msaa_samples == 1
             && wgpu_ctx.render_path.requires_z_prepass()
-            && material_settings.writes_scene_depth();
+            && material_pipeline.writes_scene_depth();
         let depth_write = if is_opaque && use_depth_pre {
             false
         } else {
@@ -647,15 +658,9 @@ fn coordinate_main_requests(
         if depth_write {
             flags |= PipelineFlags::DEPTH_WRITE;
         }
-        let depth_compare = if material_settings.depth_test {
-            if is_opaque && use_depth_pre {
-                wgpu::CompareFunction::Equal
-            } else {
-                wgpu::CompareFunction::Greater
-            }
-        } else {
-            wgpu::CompareFunction::Always
-        };
+        let depth_compare = material_pipeline
+            .overrides()
+            .main_depth_compare(&material_settings, is_opaque && use_depth_pre);
         let color_format = wgpu_ctx
             .render_path
             .main_color_format(wgpu_ctx.surface_view_format);
@@ -1057,12 +1062,16 @@ fn finalize_main_plan(
         let geometry = geometry_frames
             .physical(source.geometry)
             .expect("accepted main source lost its immutable geometry physical");
-        let sort_key = RenderKey::new(
-            pipeline,
-            recipe.material_index,
-            recipe.distance_sq,
-            kind.is_transparent(),
-        );
+        let sort_key = if kind.is_transparent() {
+            RenderKey::transparent(
+                pipeline,
+                recipe.material_index,
+                recipe.distance_sq,
+                recipe.transparent_view_depth,
+            )
+        } else {
+            RenderKey::new(pipeline, recipe.material_index, recipe.distance_sq, false)
+        };
         push_resolved_command(draw_plans, source, geometry, pipeline, sort_key.bits());
     }
     draw_plans.sort_commands_from(start);

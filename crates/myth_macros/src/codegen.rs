@@ -260,6 +260,8 @@ fn gen_material_struct(def: &MaterialDef) -> TokenStream {
             #[doc(hidden)]
             settings: parking_lot::RwLock<#cr::material::MaterialSettings>,
             #[doc(hidden)]
+            pipeline_overrides: parking_lot::RwLock<#cr::material::MaterialPipelineOverrides>,
+            #[doc(hidden)]
             textures: parking_lot::RwLock<#texture_set_name>,
             version: std::sync::atomic::AtomicU64,
             /// When `true`, texture transforms are automatically flushed to uniforms.
@@ -330,6 +332,7 @@ fn gen_constructor(def: &MaterialDef) -> TokenStream {
                 settings: parking_lot::RwLock::new(
                     #cr::material::MaterialSettings::default(),
                 ),
+                pipeline_overrides: parking_lot::RwLock::new(Default::default()),
                 version: std::sync::atomic::AtomicU64::new(0),
                 textures: parking_lot::RwLock::new(#texture_set_name::default()),
                 auto_sync_texture_to_uniforms: false,
@@ -377,6 +380,18 @@ fn gen_settings_api(def: &MaterialDef) -> TokenStream {
         /// Returns a snapshot of the current material settings.
         pub fn settings(&self) -> #cr::material::MaterialSettings {
             *self.settings.read()
+        }
+
+        /// Optional main-view depth/order policy, published with this material's epoch.
+        pub fn pipeline_overrides_mut(&self) -> #cr::material::PipelineOverridesGuard<'_> {
+            let publication = self.publication.write();
+            #cr::material::PipelineOverridesGuard::new(
+                publication, self.pipeline_overrides.write(), &self.version,
+            )
+        }
+
+        pub fn pipeline_overrides(&self) -> #cr::material::MaterialPipelineOverrides {
+            *self.pipeline_overrides.read()
         }
 
         /// Returns whether texture transforms should be flushed to uniforms automatically.
@@ -771,6 +786,7 @@ fn gen_clone_impl(def: &MaterialDef) -> TokenStream {
                     publication: #cr::material::MaterialPublicationGate::new(),
                     uniforms: self.uniforms.clone(),
                     settings: parking_lot::RwLock::new(self.settings.read().clone()),
+                    pipeline_overrides: parking_lot::RwLock::new(*self.pipeline_overrides.read()),
                     textures: parking_lot::RwLock::new(self.textures.read().clone()),
                     version: std::sync::atomic::AtomicU64::new(version),
                     auto_sync_texture_to_uniforms: self.auto_sync_texture_to_uniforms,
@@ -925,6 +941,10 @@ fn gen_renderable_trait(def: &MaterialDef) -> TokenStream {
 
             fn settings(&self) -> #cr::material::MaterialSettings {
                 *self.settings.read()
+            }
+
+            fn pipeline_overrides(&self) -> #cr::material::MaterialPipelineOverrides {
+                *self.pipeline_overrides.read()
             }
 
             fn uniform_buffer(&self) -> #cr::buffer::BufferRef {

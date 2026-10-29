@@ -1842,6 +1842,9 @@ impl RenderKey {
         depth: f32,
         transparent: bool,
     ) -> Self {
+        if transparent {
+            return Self::transparent(pipeline_id, material_index, depth, None);
+        }
         // 1. Compress depth into 30 bits.
         // Note: assumes depth >= 0.0. Clamping negative values to 0 is safe.
         let d_u32 = if depth.is_sign_negative() {
@@ -1855,23 +1858,106 @@ impl RenderKey {
         let p_bits = u64::from(pipeline_id.0 & 0x3FFF); // 14 bits
         let m_bits = u64::from(material_index & 0xFFFFF); // 20 bits
 
-        if transparent {
-            // [Transparent]: Sort by Depth (far→near) > Pipeline > Material
+        // [Opaque]: Pipeline > Material > Depth (near→far).
+        Self((p_bits << 50) | (m_bits << 30) | raw_d_bits)
+    }
 
-            // 1. Invert depth so farther objects (larger depth) get smaller values, sorting first.
-            let d_bits = raw_d_bits ^ 0x3FFF_FFFF;
-
-            // 2. Bit layout: Depth (30) << 34 | Pipeline (14) << 20 | Material (20)
-            Self((d_bits << 34) | (p_bits << 20) | m_bits)
+    /// One comparable transparent queue for ordinary radial sorting and an
+    /// optional signed view-depth override. Negative view Z is farther away;
+    /// positive bias can deliberately draw an overlay after world surfaces.
+    ///
+    /// Signed squaring is monotonic, so view Z remains ascending while sharing
+    /// the radial distance-squared domain. Unset overrides preserve the former
+    /// radial ordering and 30-bit ties. There is no separate override bucket.
+    #[must_use]
+    pub fn transparent(
+        pipeline_id: RenderPipelineId,
+        material_index: u32,
+        distance_sq: f32,
+        view_depth: Option<f32>,
+    ) -> Self {
+        let signed_depth_sq = match view_depth.filter(|z| z.is_finite()) {
+            Some(z) => (z * z.abs()).clamp(-f32::MAX, f32::MAX),
+            None => -distance_sq.max(0.0),
+        };
+        // Canonicalize either zero to negative zero to preserve default ties.
+        let bits = if signed_depth_sq == 0.0 {
+            (-0.0_f32).to_bits()
         } else {
-            // [Opaque]: Sort by Pipeline > Material > Depth (near→far)
+            signed_depth_sq.to_bits()
+        };
+        let ordered = if bits & 0x8000_0000 != 0 {
+            !bits
+        } else {
+            bits ^ 0x8000_0000
+        };
+        let depth_bits = u64::from(ordered >> 2);
+        let pipeline_bits = u64::from(pipeline_id.0 & 0x3FFF);
+        let material_bits = u64::from(material_index & 0xFFFFF);
+        Self((depth_bits << 34) | (pipeline_bits << 20) | material_bits)
+    }
+}
 
-            // Depth in ascending order (smaller depth first = front-to-back)
-            let d_bits = raw_d_bits;
+#[cfg(test)]
+mod transparent_sort_override_tests {
+    use super::*;
 
-            // Pipeline (14) << 50 | Material (20) << 30 | Depth (30)
-            Self((p_bits << 50) | (m_bits << 30) | d_bits)
+    #[test]
+    fn signed_source_layers_and_radial_world_share_one_depth_order() {
+        let key = |radial, view| RenderKey::transparent(RenderPipelineId(3), 9, radial, view);
+        let ordered = [
+            key(0.0, Some(-1_000_000.0)), // stars
+            key(0.0, Some(-820_000.0)),   // sun
+            key(0.0, Some(-810_000.0)),
+            key(0.0, Some(-800_000.0)),
+            key(0.0, Some(-600_000.0)), // clouds
+            key(0.0, Some(-60_000.0)),  // local skybox
+            key(10_000.0, None),        // ordinary radial world at 100 units
+            key(0.0, Some(-10.0)),      // explicitly sorted nearby mesh
+            key(1.0, None),
+            key(0.0, Some(20_000.0)), // glare is last
+        ];
+        assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(key(100.0, None), key(0.0, Some(-10.0)));
+    }
+
+    #[test]
+    fn default_transparent_radial_order_and_ties_are_preserved() {
+        let old_key = |pipeline: u32, material: u32, distance: f32| {
+            let depth = u64::from(distance.to_bits() >> 2) ^ 0x3fff_ffff;
+            (depth << 34) | (u64::from(pipeline & 0x3fff) << 20) | u64::from(material & 0xfffff)
+        };
+        let inputs = [
+            (0, 0, 0.0),
+            (1, 7, 1.0),
+            (0, 4, 1.0),
+            (1, 3, f32::from_bits(1.0_f32.to_bits() + 1)),
+            (2, 9, 42.0),
+            (1, 0, 1e12),
+            (0, 0, f32::MAX),
+        ];
+        for &(ap, am, ad) in &inputs {
+            for &(bp, bm, bd) in &inputs {
+                let a = RenderKey::new(RenderPipelineId(ap), am, ad, true);
+                let b = RenderKey::new(RenderPipelineId(bp), bm, bd, true);
+                assert_eq!(a.cmp(&b), old_key(ap, am, ad).cmp(&old_key(bp, bm, bd)));
+            }
         }
+    }
+
+    #[test]
+    fn transparent_signed_zero_and_invalid_overrides_are_safe() {
+        let key = |radial, view| RenderKey::transparent(RenderPipelineId(0), 0, radial, view);
+        assert_eq!(key(0.0, Some(0.0)), key(0.0, Some(-0.0)));
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(key(9.0, Some(invalid)), key(9.0, None));
+        }
+        assert!(key(0.0, Some(-f32::MAX)) < key(0.0, Some(-1.0)));
+        assert!(key(0.0, Some(-1.0)) < key(0.0, Some(0.0)));
+        assert!(key(0.0, Some(0.0)) < key(0.0, Some(1.0)));
+        assert!(key(0.0, Some(1.0)) < key(0.0, Some(f32::MAX)));
+        // Preserve the source skybox's per-batch epsilon near -60000.
+        assert!(key(0.0, Some(-60000.99 + 0.015625)) < key(0.0, Some(-60000.99 + 0.03125)));
     }
 }
 
