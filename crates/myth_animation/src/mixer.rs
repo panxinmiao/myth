@@ -117,6 +117,12 @@ impl AnimationMixer {
     /// Registers an action and returns its handle.
     pub fn add_action(&mut self, action: AnimationAction) -> ActionHandle {
         let name = action.clip().name.clone();
+        self.add_action_named(name, action)
+    }
+
+    /// Register an independently controlled action sharing another action's
+    /// immutable clip. The alias affects lookup, never clip data or events.
+    pub fn add_action_named(&mut self, name: String, action: AnimationAction) -> ActionHandle {
         let handle = self.actions.insert(action);
         self.name_map.insert(name, handle);
         handle
@@ -533,6 +539,14 @@ impl ActionControl<'_> {
     pub fn set_time_scale(self, scale: f32) -> Self {
         if let Some(action) = self.mixer.actions.get_mut(self.handle) {
             action.time_scale = scale;
+        }
+        self
+    }
+
+    /// Optional finite cycle count, consumed by the action's own mixer clock.
+    pub fn set_loop_limit(self, cycles: Option<u32>) -> Self {
+        if let Some(action) = self.mixer.actions.get_mut(self.handle) {
+            action.set_loop_limit(cycles);
         }
         self
     }

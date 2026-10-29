@@ -32,6 +32,8 @@ pub struct AnimationAction {
     pub(crate) playback_instance: u64,
     pub(crate) event_start_pending: bool,
     playback_phase: Option<(f32, f64)>,
+    /// Optional number of cycles for `Loop`; `None` retains unlimited playback.
+    loop_limit: Option<std::num::NonZeroU32>,
 
     /// Precomputed track-to-bone mapping (set once during binding).
     pub clip_binding: ClipBinding,
@@ -57,6 +59,7 @@ impl AnimationAction {
             playback_instance: 1,
             event_start_pending: true,
             playback_phase: None,
+            loop_limit: None,
             // Initialize corresponding number of cursors
             clip_binding: ClipBinding {
                 bindings: Vec::new(),
@@ -91,22 +94,54 @@ impl AnimationAction {
         self.playback_instance
     }
 
-    /// Unwrapped start/end phase for the next update, shared by pose and events.
-    pub(crate) fn playback_interval(&self, dt: f32) -> (f64, f64) {
-        let duration = f64::from(self.clip.duration);
-        let previous = if let Some((sampled_time, phase)) = self.playback_phase
+    /// Actual unwrapped mixer phase, including completed loops. A direct seek
+    /// invalidates the old phase rather than inventing elapsed time.
+    #[must_use]
+    pub fn playback_phase(&self) -> f64 {
+        if let Some((sampled_time, phase)) = self.playback_phase
             && sampled_time.to_bits() == self.time.to_bits()
         {
             phase
         } else if self.loop_mode == LoopMode::PingPong && self.ping_pong_reverse {
-            2.0 * duration - f64::from(self.time)
+            2.0 * f64::from(self.clip.duration) - f64::from(self.time)
         } else {
             f64::from(self.time)
-        };
-        (
-            previous,
-            previous + f64::from(dt) * f64::from(self.time_scale),
-        )
+        }
+    }
+
+    /// Completed forward cycles on the actual action clock. No auxiliary timer.
+    #[must_use]
+    pub fn completed_cycles(&self) -> u32 {
+        let duration = f64::from(self.clip.duration);
+        if duration > 0.0 && duration.is_finite() {
+            (self.playback_phase() / duration).floor().max(0.0) as u32
+        } else {
+            0
+        }
+    }
+
+    /// Limit `Loop` to this many complete cycles, holding the final frame.
+    /// `None` restores unlimited loops; zero is normalized to one cycle.
+    pub fn set_loop_limit(&mut self, cycles: Option<u32>) {
+        self.loop_limit = cycles.map(|count| std::num::NonZeroU32::new(count.max(1)).unwrap());
+    }
+
+    #[must_use]
+    pub fn loop_limit(&self) -> Option<u32> {
+        self.loop_limit.map(std::num::NonZeroU32::get)
+    }
+
+    /// Unwrapped start/end phase for the next update, shared by pose and events.
+    pub(crate) fn playback_interval(&self, dt: f32) -> (f64, f64) {
+        let duration = f64::from(self.clip.duration);
+        let previous = self.playback_phase();
+        let mut current = previous + f64::from(dt) * f64::from(self.time_scale);
+        if self.loop_mode == LoopMode::Loop
+            && let Some(count) = self.loop_limit
+        {
+            current = current.min(duration * f64::from(count.get()));
+        }
+        (previous, current)
     }
 
     #[inline]
@@ -173,8 +208,15 @@ impl AnimationAction {
                 }
             }
             LoopMode::Loop => {
-                // Standard loop: modulo
-                self.time = current.rem_euclid(f64::from(duration)) as f32;
+                if self
+                    .loop_limit
+                    .is_some_and(|count| current >= f64::from(duration) * f64::from(count.get()))
+                {
+                    self.time = duration;
+                    self.paused = true;
+                } else {
+                    self.time = current.rem_euclid(f64::from(duration)) as f32;
+                }
             }
             LoopMode::PingPong => {
                 let phase = current.rem_euclid(2.0 * f64::from(duration));
@@ -219,4 +261,83 @@ pub enum TrackValue {
     Quaternion(glam::Quat),
     Scalar(f32),
     MorphWeight(Box<MorphWeightData>),
+}
+
+#[cfg(test)]
+mod source_clock_tests {
+    use super::*;
+    fn action() -> AnimationAction {
+        AnimationAction::new(Arc::new(AnimationClip {
+            name: "clock".into(),
+            duration: 1.0,
+            tracks: vec![],
+            events: vec![],
+        }))
+    }
+    #[test]
+    fn actual_unwrapped_clock_retains_multiple_cycles() {
+        let mut a = action();
+        a.update(3.25);
+        assert_eq!(a.time, 0.25);
+        assert_eq!(a.playback_phase(), 3.25);
+        assert_eq!(a.completed_cycles(), 3);
+        a.time = 0.5;
+        assert_eq!(a.playback_phase(), 0.5);
+        assert_eq!(a.completed_cycles(), 0);
+    }
+    #[test]
+    fn finite_loop_holds_last_frame_and_bounds_event_interval() {
+        let mut a = action();
+        a.set_loop_limit(Some(3));
+        a.update(2.75);
+        assert_eq!(a.playback_interval(10.0), (2.75, 3.0));
+        a.update(10.0);
+        assert_eq!(a.time, 1.0);
+        assert_eq!(a.playback_phase(), 3.0);
+        assert!(a.paused && a.is_finished());
+        assert_eq!(a.completed_cycles(), 3);
+        a.update(2.0);
+        assert_eq!(a.playback_phase(), 3.0);
+        a.reset();
+        assert_eq!(a.loop_limit(), Some(3));
+        assert_eq!(a.playback_phase(), 0.0);
+        a.set_loop_limit(None);
+        a.update(5.5);
+        assert_eq!(a.time, 0.5);
+        assert!(!a.paused);
+    }
+    #[test]
+    fn optional_limit_leaves_once_and_ping_pong_unchanged() {
+        for mode in [LoopMode::Once, LoopMode::PingPong] {
+            let mut a = action();
+            let mut b = action();
+            a.loop_mode = mode;
+            b.loop_mode = mode;
+            b.set_loop_limit(Some(1));
+            a.update(3.25);
+            b.update(3.25);
+            assert_eq!(
+                (a.time, a.paused, a.playback_phase()),
+                (b.time, b.paused, b.playback_phase())
+            );
+        }
+    }
+
+    #[test]
+    fn named_actions_share_clip_but_keep_independent_clocks() {
+        let mut mixer = crate::mixer::AnimationMixer::new();
+        let a = action();
+        let clip = a.clip().clone();
+        let full = mixer.add_action(a);
+        let upper = mixer.add_action_named("upper".into(), AnimationAction::new(clip.clone()));
+        assert_ne!(full, upper);
+        mixer.action("clock").unwrap().set_time(0.2);
+        mixer.action("upper").unwrap().set_time(0.7);
+        assert_eq!(mixer.get_action("clock").unwrap().time, 0.2);
+        assert_eq!(mixer.get_action("upper").unwrap().time, 0.7);
+        assert!(Arc::ptr_eq(
+            mixer.get_action("upper").unwrap().clip(),
+            &clip
+        ));
+    }
 }
