@@ -4,6 +4,7 @@
 //! The actual bind group creation is performed by the renderer.
 
 use crate::buffer::BufferRef;
+use crate::shared_buffer::SharedBufferSnapshot;
 use crate::texture::TextureSource;
 
 /// Describes a single resource binding for [`wgpu::BindGroup`] creation.
@@ -20,6 +21,9 @@ pub enum BindingResource<'a> {
         /// Optional inline data for immediate upload.
         data: Option<&'a [u8]>,
     },
+    /// Owned immutable storage payload. Material recipes retain this snapshot
+    /// instead of copying its bytes into each material's recipe arena.
+    SharedBuffer(SharedBufferSnapshot),
     /// A texture binding.
     Texture(Option<TextureSource>),
     #[doc(hidden)]

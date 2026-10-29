@@ -2,6 +2,8 @@
 
 Myth provides an extension mechanism for advanced users. Custom passes join the same SSA Render Graph as built-in work, so their declared resource dependencies and returned output cursors participate in normal validation, scheduling, and lifetime analysis. A custom node may intentionally perform CPU, GPU, or post-submit side effects; observable work that is not represented by a terminal resource must be declared with `mark_side_effect`.
 
+For one CPU-published storage payload shared by several custom materials, see [Shared material storage buffers](shared-material-buffers.md). This path initializes the resource before material binding construction and retains immutable payload owners across recipe capture.
+
 ## 1. Custom Mesh Materials (`#[myth_material]`)
 
 To write a custom mesh material that stays within the standard geometry pipeline, the high-level `#[myth_material]` API is the first choice. Via a macro it automatically generates an aligned uniform struct, version tracking, and WGSL bindings.

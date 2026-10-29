@@ -419,6 +419,18 @@ impl ResourceManager {
                         binding.name
                     );
                 }
+                BindingResource::SharedBuffer(snapshot) => {
+                    let gpu_buffer = self
+                        .get_gpu_buffer_by_cpu_id(snapshot.buffer().id())
+                        .expect("shared buffer must be prepared before fingerprinting");
+                    key.push_buffer(
+                        gpu_buffer.id,
+                        0,
+                        Some(snapshot.buffer().size as u64),
+                        binding.name,
+                        binding.struct_name.as_ref(),
+                    );
+                }
                 BindingResource::_Phantom(_) => {
                     unreachable!("_Phantom should never be used for an object BindGroup")
                 }
@@ -440,6 +452,15 @@ impl ResourceManager {
     /// enqueue a late legacy mip request after graph compilation.
     pub(crate) fn prepare_binding_buffers(&mut self, bindings: &[Binding<'_>]) {
         for binding in bindings {
+            if let BindingResource::SharedBuffer(snapshot) = &binding.resource {
+                assert!(
+                    self.get_gpu_buffer_by_cpu_id(snapshot.buffer().id())
+                        .is_none_or(|gpu| gpu.last_uploaded_version <= snapshot.buffer().version),
+                    "cannot bind a stale shared buffer snapshot"
+                );
+                self.ensure_buffer_ref(snapshot.buffer(), snapshot.bytes());
+                continue;
+            }
             let BindingResource::Buffer {
                 buffer: buffer_ref,
                 offset: _,
@@ -518,6 +539,20 @@ impl ResourceManager {
                             buffer: &gpu_buf.buffer,
                             offset: *offset,
                             size: size.and_then(wgpu::BufferSize::new),
+                        }),
+                    });
+                    binding_index += 1;
+                }
+                BindingResource::SharedBuffer(snapshot) => {
+                    let gpu_buf = self
+                        .get_gpu_buffer_by_cpu_id(snapshot.buffer().id())
+                        .expect("shared buffer should be prepared");
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: binding_index,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &gpu_buf.buffer,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(snapshot.buffer().size as u64),
                         }),
                     });
                     binding_index += 1;
@@ -979,7 +1014,7 @@ fn define_materialized_global_bindings(
 fn assert_object_bindings_are_buffer_only(bindings: &[Binding<'_>]) {
     for binding in bindings {
         match binding.resource {
-            BindingResource::Buffer { .. } => {}
+            BindingResource::Buffer { .. } | BindingResource::SharedBuffer(_) => {}
             BindingResource::Texture(_) => panic!(
                 "object BindGroup texture binding '{}' requires physical view/sampler fingerprint support",
                 binding.name

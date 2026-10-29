@@ -12,6 +12,7 @@
 use crate::binding::BindingResource;
 use crate::buffer::BufferRef;
 use crate::buffer::{CpuBuffer, GpuData};
+use crate::shared_buffer::SharedBufferSnapshot;
 use crate::texture::TextureSource;
 use crate::uniforms::WgslStruct;
 use smallvec::SmallVec;
@@ -217,6 +218,31 @@ impl<'a> ResourceBuilder<'a> {
                 size: None,
                 data,
             },
+            visibility,
+            name,
+            struct_name,
+            desc: BindingDesc::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+        });
+    }
+
+    /// Adds an owned shared storage snapshot. Its payload is uploaded before
+    /// material binding construction, including the first frame and resizes.
+    /// Custom materials using this must return `None` for their canonical
+    /// binding stamp; it is an extra resource outside the canonical shape.
+    pub fn add_shared_storage_buffer(
+        &mut self,
+        name: &'a str,
+        snapshot: &SharedBufferSnapshot,
+        read_only: bool,
+        visibility: ShaderStages,
+        struct_name: Option<WgslStructName>,
+    ) {
+        self.bindings.push(Binding {
+            resource: BindingResource::SharedBuffer(snapshot.clone()),
             visibility,
             name,
             struct_name,

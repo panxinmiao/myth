@@ -32,6 +32,8 @@ use super::capacity::{
 use super::extracted::{ExtractedRenderItem, ExtractedScene};
 use super::frame::{DrawPlanKey, FrameSourceId, RenderLists};
 
+mod shared_buffers;
+
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct MaterialFrameId(NonZeroU32);
@@ -950,6 +952,10 @@ impl MaterialPlanStore {
         );
         debug_assert_eq!(self.live_plans.len(), self.selected_current.len());
 
+        // Immutable shared snapshots are retained through publication. Later
+        // conflicts close every affected source, including earlier candidates.
+        let mut shared_buffers = shared_buffers::SharedBufferBatch::default();
+
         for live_index in 0..self.live_plans.len() {
             if !self.selected_current[live_index] {
                 continue;
@@ -1013,6 +1019,14 @@ impl MaterialPlanStore {
                 self.selected_current[live_index] = false;
                 continue;
             }
+            for snapshot in self.candidate_recipe.shared_buffers() {
+                shared_buffers.observe(snapshot, live_index);
+            }
+            if shared_buffers.rejects(live_index) {
+                self.selected_current[live_index] = false;
+                self.candidate_recipe.clear();
+                continue;
+            }
             let candidate = resource_manager.prepare_planned_material_candidate(
                 &mut self.candidates,
                 key.handle,
@@ -1043,7 +1057,7 @@ impl MaterialPlanStore {
             asset_textures.postflight_states_selected(assets, &self.selected_texture_plan_ids),
         );
         for live_index in 0..self.live_plans.len() {
-            if self.live_candidates[live_index].is_none() {
+            if self.live_candidates[live_index].is_none() || shared_buffers.rejects(live_index) {
                 self.selected_current[live_index] = false;
                 continue;
             }
@@ -1790,6 +1804,7 @@ fn material_record_content_is_current(
 
 #[cfg(test)]
 mod tests {
+    mod shared_buffer_tests;
     use super::*;
     use crate::graph::extracted::{ItemShaderFeatures, MaterialClassification};
     use crate::settings::{RendererInitConfig, RendererSettings};

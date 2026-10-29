@@ -28,7 +28,8 @@ use myth_resources::shader_defines::ShaderDefines;
 
 use myth_resources::texture::TextureSource;
 use myth_resources::{
-    Binding, BindingDesc, BindingResource, BufferRef, ResourceBuilder, WgslStructName,
+    Binding, BindingDesc, BindingResource, BufferRef, ResourceBuilder, SharedBufferSnapshot,
+    WgslStructName,
 };
 
 use super::{ResourceIdSet, ResourceManager, hash_layout_entries};
@@ -154,6 +155,7 @@ enum PlannedMaterialBindingResource {
         size: Option<u64>,
         data: Option<Range<usize>>,
     },
+    SharedBuffer(SharedBufferSnapshot),
     Texture(Option<TextureSource>),
 }
 
@@ -174,7 +176,8 @@ enum PlannedMaterialStructName {
 /// window.
 ///
 /// The publication guard never escapes [`Self::capture`]. Buffer bytes and
-/// binding metadata are copied into retained flat arenas, so subsequent
+/// binding metadata are copied into retained flat arenas; shared storage keeps
+/// its immutable owned snapshot without copying the payload. Subsequent
 /// upload/layout/BindGroup/WGPU work cannot observe owner-local mutation and
 /// never needs to hold either the Material gate or AssetStorage gate.
 pub(crate) struct PlannedMaterialRecipe {
@@ -308,6 +311,9 @@ impl PlannedMaterialRecipe {
                     BindingResource::Texture(source) => {
                         PlannedMaterialBindingResource::Texture(source)
                     }
+                    BindingResource::SharedBuffer(snapshot) => {
+                        PlannedMaterialBindingResource::SharedBuffer(snapshot)
+                    }
                     BindingResource::_Phantom(_) => unreachable!(),
                 };
                 self.bindings.push(PlannedMaterialBinding {
@@ -362,6 +368,9 @@ impl PlannedMaterialRecipe {
                 PlannedMaterialBindingResource::Texture(source) => {
                     BindingResource::Texture(*source)
                 }
+                PlannedMaterialBindingResource::SharedBuffer(snapshot) => {
+                    BindingResource::SharedBuffer(snapshot.clone())
+                }
             };
             let (name, struct_name) = if full_metadata {
                 let name = &self.binding_strings[binding.name.clone()];
@@ -386,6 +395,15 @@ impl PlannedMaterialRecipe {
             });
         }
         builder
+    }
+
+    pub(crate) fn shared_buffers(&self) -> impl Iterator<Item = &SharedBufferSnapshot> {
+        self.bindings
+            .iter()
+            .filter_map(|binding| match &binding.resource {
+                PlannedMaterialBindingResource::SharedBuffer(snapshot) => Some(snapshot),
+                _ => None,
+            })
     }
 
     pub(crate) fn clear(&mut self) {
@@ -813,6 +831,16 @@ impl ResourceManager {
         recipe: &PlannedMaterialRecipe,
         textures: &[PlannedMaterialTexture],
     ) -> PlannedMaterialCandidateId {
+        // Shared payload owners outlive capture; materialization belongs to this
+        // phase, before physical-id fingerprints or bind groups. A stale frozen
+        // generation must not silently read newer resident GPU contents.
+        if recipe.shared_buffers().any(|snapshot| {
+            self.get_gpu_buffer_by_cpu_id(snapshot.buffer().id)
+                .is_some_and(|gpu| gpu.last_uploaded_version > snapshot.buffer().version)
+        }) {
+            return batch.push_unavailable(handle, asset_version, asset_identity, material_version);
+        }
+        let has_shared_buffers = recipe.shared_buffers().next().is_some();
         let canonical_binding_stamp = recipe.canonical_binding_stamp;
         if let Some(stamp) = canonical_binding_stamp
             && let Some(candidate) = self.try_prepare_exact_canonical_material(
@@ -848,6 +876,7 @@ impl ResourceManager {
 
         let has_pending_textures = self.planned_material_has_pending(textures);
         if has_pending_textures
+            && !has_shared_buffers
             && self.resources.material(handle).is_some_and(|gpu_mat| {
                 gpu_mat.asset_version == asset_version
                     && gpu_mat.asset_identity == asset_identity
@@ -886,7 +915,7 @@ impl ResourceManager {
             let same_asset =
                 gpu_mat.asset_version == asset_version && gpu_mat.asset_identity == asset_identity;
             let same_pipeline_state = gpu_mat.version == material_version;
-            if has_pending_textures && same_asset && same_pipeline_state {
+            if has_pending_textures && same_asset && same_pipeline_state && !has_shared_buffers {
                 false
             } else if !same_asset || !same_pipeline_state {
                 true
@@ -1229,6 +1258,12 @@ impl ResourceManager {
             match &binding.resource {
                 BindingResource::Buffer { buffer, .. } => {
                     ids.push(self.get_gpu_buffer_by_cpu_id(buffer.id())?.id);
+                }
+                BindingResource::SharedBuffer(snapshot) => {
+                    ids.push(self.get_gpu_buffer_by_cpu_id(snapshot.buffer().id())?.id);
+                    // Shrink retains GPU capacity but changes the bound runtime
+                    // array length. Rebuild the BG even if physical id is stable.
+                    ids.push(snapshot.buffer().size as u64);
                 }
                 BindingResource::Texture(source) => {
                     let planned = source.as_ref().map(|source| {

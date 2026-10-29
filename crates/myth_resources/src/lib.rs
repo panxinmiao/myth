@@ -42,6 +42,7 @@ mod oriented_capsule;
 pub mod primitives;
 pub mod ray;
 pub mod shader_defines;
+pub mod shared_buffer;
 pub mod ssao;
 pub mod ssgi;
 pub mod ssr;
@@ -89,6 +90,7 @@ pub use myth_macros::gpu_struct;
 pub use anti_aliasing::AntiAliasingMode;
 pub use bloom::BloomSettings;
 pub use buffer::BufferRef;
+pub use shared_buffer::{SharedBuffer, SharedBufferSnapshot};
 pub use character_collision::{
     CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
     CharacterCollisionQueryError, CharacterCollisionTransform, CharacterCollisionTransformError,
