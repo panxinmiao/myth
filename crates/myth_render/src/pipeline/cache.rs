@@ -429,7 +429,11 @@ impl PipelineCache {
                 depth_write_enabled: Some(canonical_key.flags.contains(PipelineFlags::DEPTH_WRITE)),
                 depth_compare: Some(canonical_key.depth_compare),
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: canonical_key.depth_bias.constant,
+                    slope_scale: f32::from_bits(canonical_key.depth_bias.slope_scale_bits),
+                    clamp: f32::from_bits(canonical_key.depth_bias.clamp_bits),
+                },
             }),
             multisample: wgpu::MultisampleState {
                 count: canonical_key.sample_count,

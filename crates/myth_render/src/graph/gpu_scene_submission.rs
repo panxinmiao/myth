@@ -961,6 +961,10 @@ fn prepare_gpu_scene_main_pipeline(
         cull_mode: side_cull_mode(material_settings.side),
         front_face: item_front_face(item),
         depth_compare,
+        depth_bias: material_pipeline
+            .overrides()
+            .resolved_raster_depth_bias()
+            .into(),
         blend_state: material_settings
             .resolved_blend_state()
             .map(BlendStateKey::from),
@@ -1188,9 +1192,9 @@ fn prepare_gpu_scene_prepass_pipeline(
         depth_stencil: DepthStencilKey::from(wgpu::DepthStencilState {
             format: key.depth_format,
             depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Greater),
+            depth_compare: Some(material.pipeline().overrides().prepass_depth_compare()),
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
+            bias: material.pipeline().overrides().resolved_raster_depth_bias(),
         }),
         topology: key.topology,
         cull_mode: key.cull_mode,

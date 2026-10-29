@@ -128,6 +128,42 @@ impl From<wgpu::DepthBiasState> for DepthBiasKey {
     }
 }
 
+#[cfg(test)]
+mod depth_bias_tests {
+    use super::DepthBiasKey;
+    use std::{
+        collections::hash_map::DefaultHasher,
+        hash::{Hash, Hasher},
+    };
+    fn hash(key: DepthBiasKey) -> u64 {
+        let mut h = DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish()
+    }
+    #[test]
+    fn raster_key_preserves_all_legal_float_bits_and_constant() {
+        let a = wgpu::DepthBiasState {
+            constant: 32768,
+            slope_scale: 0.25,
+            clamp: 0.5,
+        };
+        let key = DepthBiasKey::from(a);
+        assert_eq!(key.slope_scale_bits, a.slope_scale.to_bits());
+        assert_eq!(key.clamp_bits, a.clamp.to_bits());
+        for b in [
+            wgpu::DepthBiasState { constant: 0, ..a },
+            wgpu::DepthBiasState {
+                slope_scale: 0.5,
+                ..a
+            },
+            wgpu::DepthBiasState { clamp: 0.25, ..a },
+        ] {
+            assert_ne!(key, DepthBiasKey::from(b));
+            assert_ne!(hash(key), hash(b.into()));
+        }
+    }
+}
+
 /// Hashable mirror of `wgpu::DepthStencilState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DepthStencilKey {
@@ -198,6 +234,7 @@ pub struct GraphicsPipelineKey {
     pub cull_mode: Option<wgpu::Face>,
     pub front_face: wgpu::FrontFace,
     pub depth_compare: wgpu::CompareFunction,
+    pub depth_bias: DepthBiasKey,
     pub blend_state: Option<BlendStateKey>,
     /// Explicit render-target layout for the scene pass.
     ///

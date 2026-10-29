@@ -1506,6 +1506,11 @@ mod tests {
             let mut policy = concrete.pipeline_overrides_mut();
             policy.depth_compare = Some(wgpu::CompareFunction::GreaterEqual);
             policy.transparent_sort_bias = Some(-60000.0);
+            policy.raster_depth_bias = Some(wgpu::DepthBiasState {
+                constant: 32768,
+                slope_scale: 0.5,
+                clamp: 0.25,
+            });
         }
         let after = MaterialPipelineSnapshot::capture(&custom);
         assert_eq!(before.overrides(), MaterialPipelineOverrides::default());
@@ -1515,7 +1520,15 @@ mod tests {
             Some(wgpu::CompareFunction::GreaterEqual)
         );
         assert_eq!(after.overrides().transparent_sort_bias, Some(-60000.0));
-        assert!(!after.writes_scene_depth());
+        assert_eq!(
+            after.overrides().resolved_raster_depth_bias().constant,
+            32768
+        );
+        assert_eq!(before.overrides().resolved_raster_depth_bias().constant, 0);
+        assert!(after.writes_scene_depth());
+        concrete.settings_mut().depth_write = false;
+        let sky = MaterialPipelineSnapshot::capture(&custom);
+        assert!(!sky.writes_scene_depth());
     }
 
     #[test]

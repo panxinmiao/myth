@@ -774,17 +774,28 @@ impl MaterialSettings {
 /// struct. Shadow views keep their own light-space depth comparison.
 #[derive(PartialEq, Clone, Debug, Copy, Default)]
 pub struct MaterialPipelineOverrides {
-    /// Main color comparison when depth testing is enabled. An explicit
-    /// comparison bypasses the ordinary Greater/Equal prepass optimization.
+    /// Main color comparison when depth testing is enabled. Reverse-Z Greater
+    /// and GreaterEqual can share the scene prepass when depth writes are on;
+    /// non-writing sky surfaces never enter it. Other comparisons bypass it.
     pub depth_compare: Option<wgpu::CompareFunction>,
     /// Transparent sort key is view-space mesh-origin Z plus this bias,
     /// ascending (camera forward is negative Z). This affects ordering only,
     /// never clip-space depth. None keeps radial back-to-front ordering.
     /// Non-finite values are treated as unset.
     pub transparent_sort_bias: Option<f32>,
+    /// Main-view raster depth bias. None preserves the unbiased pipeline.
+    /// Non-finite float members are rejected as a whole; shadow views keep
+    /// their own bias policy. This changes rasterization, not vertex positions.
+    pub raster_depth_bias: Option<wgpu::DepthBiasState>,
 }
 
 impl MaterialPipelineOverrides {
+    #[must_use]
+    pub fn resolved_raster_depth_bias(&self) -> wgpu::DepthBiasState {
+        self.raster_depth_bias
+            .filter(|bias| bias.slope_scale.is_finite() && bias.clamp.is_finite())
+            .unwrap_or_default()
+    }
     #[must_use]
     pub fn main_depth_compare(
         &self,
@@ -793,6 +804,9 @@ impl MaterialPipelineOverrides {
     ) -> wgpu::CompareFunction {
         if !settings.depth_test {
             wgpu::CompareFunction::Always
+        } else if equal_prepass && self.depth_compare == Some(wgpu::CompareFunction::Greater) {
+            // The strict test already elected this fragment in the prepass.
+            wgpu::CompareFunction::Equal
         } else if let Some(compare) = self.depth_compare {
             compare
         } else if equal_prepass {
@@ -804,7 +818,23 @@ impl MaterialPipelineOverrides {
 
     #[must_use]
     pub fn writes_scene_depth(&self, settings: &MaterialSettings) -> bool {
-        self.depth_compare.is_none() && settings.writes_scene_depth()
+        settings.writes_scene_depth()
+            && matches!(
+                self.depth_compare,
+                None | Some(wgpu::CompareFunction::Greater | wgpu::CompareFunction::GreaterEqual)
+            )
+    }
+
+    /// The compatible reverse-Z test used by both direct and GPU scene
+    /// prepasses. This preserves custom fragment depth (e.g. a distant hull)
+    /// in the declared scene-depth producer instead of a read-only color pass.
+    #[must_use]
+    pub fn prepass_depth_compare(&self) -> wgpu::CompareFunction {
+        if self.depth_compare == Some(wgpu::CompareFunction::GreaterEqual) {
+            wgpu::CompareFunction::GreaterEqual
+        } else {
+            wgpu::CompareFunction::Greater
+        }
     }
 }
 

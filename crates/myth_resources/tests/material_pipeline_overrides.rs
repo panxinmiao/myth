@@ -3,7 +3,47 @@ use myth_resources::material::{
 };
 
 #[test]
-fn optional_raster_policy_preserves_defaults_and_bypasses_equal_prepass() {
+fn raster_depth_bias_is_optional_finite_and_snapshot_owned() {
+    let material = ProceduralCutoutMaterial::default();
+    let before = material.version();
+    assert_eq!(
+        material.pipeline_overrides().resolved_raster_depth_bias(),
+        wgpu::DepthBiasState::default()
+    );
+    let bias = wgpu::DepthBiasState {
+        constant: 32768,
+        slope_scale: 1.25,
+        clamp: 0.5,
+    };
+    material.pipeline_overrides_mut().raster_depth_bias = Some(bias);
+    assert!(material.version() > before);
+    assert_eq!(
+        material.pipeline_overrides().resolved_raster_depth_bias(),
+        bias
+    );
+    let copy = material.clone();
+    material.pipeline_overrides_mut().raster_depth_bias = None;
+    assert_eq!(copy.pipeline_overrides().resolved_raster_depth_bias(), bias);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut p = MaterialPipelineOverrides::default();
+        p.raster_depth_bias = Some(wgpu::DepthBiasState {
+            slope_scale: bad,
+            ..bias
+        });
+        assert_eq!(
+            p.resolved_raster_depth_bias(),
+            wgpu::DepthBiasState::default()
+        );
+        p.raster_depth_bias = Some(wgpu::DepthBiasState { clamp: bad, ..bias });
+        assert_eq!(
+            p.resolved_raster_depth_bias(),
+            wgpu::DepthBiasState::default()
+        );
+    }
+}
+
+#[test]
+fn optional_raster_policy_preserves_defaults_and_reverse_z_depth_producer() {
     let settings = MaterialSettings::default();
     let default = MaterialPipelineOverrides::default();
     assert_eq!(
@@ -19,6 +59,7 @@ fn optional_raster_policy_preserves_defaults_and_bypasses_equal_prepass() {
     let override_policy = MaterialPipelineOverrides {
         depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
         transparent_sort_bias: Some(-60000.0),
+        ..Default::default()
     };
     for has_prepass in [false, true] {
         assert_eq!(
@@ -36,7 +77,59 @@ fn optional_raster_policy_preserves_defaults_and_bypasses_equal_prepass() {
             wgpu::CompareFunction::Always
         );
     }
-    assert!(!override_policy.writes_scene_depth(&settings));
+    assert!(override_policy.writes_scene_depth(&settings));
+    assert_eq!(
+        override_policy.prepass_depth_compare(),
+        wgpu::CompareFunction::GreaterEqual
+    );
+}
+
+#[test]
+fn custom_reverse_z_depth_is_published_but_nonwriting_sky_is_not() {
+    let settings = MaterialSettings::default();
+    for compare in [
+        wgpu::CompareFunction::Greater,
+        wgpu::CompareFunction::GreaterEqual,
+    ] {
+        let policy = MaterialPipelineOverrides {
+            depth_compare: Some(compare),
+            ..Default::default()
+        };
+        assert!(policy.writes_scene_depth(&settings));
+        assert_eq!(policy.prepass_depth_compare(), compare);
+        assert_eq!(
+            policy.main_depth_compare(&settings, true),
+            if compare == wgpu::CompareFunction::Greater {
+                wgpu::CompareFunction::Equal
+            } else {
+                compare
+            }
+        );
+        assert!(!policy.writes_scene_depth(&MaterialSettings {
+            depth_write: false,
+            ..settings
+        }));
+        assert!(!policy.writes_scene_depth(&MaterialSettings {
+            depth_test: false,
+            ..settings
+        }));
+        assert!(!policy.writes_scene_depth(&MaterialSettings {
+            alpha_mode: AlphaMode::Blend,
+            ..settings
+        }));
+    }
+    for compare in [
+        wgpu::CompareFunction::Always,
+        wgpu::CompareFunction::Less,
+        wgpu::CompareFunction::NotEqual,
+    ] {
+        let policy = MaterialPipelineOverrides {
+            depth_compare: Some(compare),
+            ..Default::default()
+        };
+        assert!(!policy.writes_scene_depth(&settings));
+        assert_eq!(policy.main_depth_compare(&settings, false), compare);
+    }
 }
 
 #[test]

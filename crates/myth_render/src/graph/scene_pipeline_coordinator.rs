@@ -709,6 +709,10 @@ fn coordinate_main_requests(
             topology: resolved.geometry.topology,
             cull_mode: side_cull_mode(material_settings.side),
             depth_compare,
+            depth_bias: material_pipeline
+                .overrides()
+                .resolved_raster_depth_bias()
+                .into(),
             blend_state: material_settings
                 .resolved_blend_state()
                 .map(BlendStateKey::from),
@@ -884,9 +888,9 @@ fn coordinate_prepass_requests(
             depth_stencil: DepthStencilKey::from(wgpu::DepthStencilState {
                 format: key.depth_format,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
+                depth_compare: Some(material_pipeline.overrides().prepass_depth_compare()),
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+                bias: material_pipeline.overrides().resolved_raster_depth_bias(),
             }),
             topology: key.topology,
             cull_mode: key.cull_mode,
