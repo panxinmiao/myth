@@ -19,12 +19,13 @@ pub mod target;
 pub mod tracks;
 pub mod values;
 
-pub use action::{AnimationAction, LoopMode};
+pub use action::{AnimationAction, FrameCrossingStep, LoopMode, PlaybackPolicy};
 pub use binder::Binder;
 pub use binding::{ClipBinding, Rig, TargetPath, TrackBinding};
 pub use clip::{AnimationClip, Track, TrackData, TrackMeta};
 pub use events::{
     AnimationEvent, EventContext, EventCursor, EventInterval, FiredEvent, sample_animation_events,
+    sample_frame_crossing_events,
 };
 pub use mixer::{ActionHandle, AnimationMask, AnimationMixer};
 pub use system::AnimationSystem;

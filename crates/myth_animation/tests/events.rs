@@ -229,6 +229,28 @@ fn mixer() -> AnimationMixer {
 }
 
 #[test]
+fn frame_crossing_policy_uses_single_wrap_and_half_open_event_boundaries() {
+    let mut mixer = mixer();
+    let mut target = NoPose::default();
+    mixer
+        .action("attack")
+        .unwrap()
+        .set_playback_policy(myth_animation::PlaybackPolicy::FrameCrossings)
+        .set_loop_limit(Some(2));
+    mixer.update(3.25, &mut target);
+    assert_eq!(names(mixer.events()), ["start", "hit", "end", "start"]);
+    assert_eq!(mixer.get_action("attack").unwrap().completed_crossings(), 1);
+    mixer.update(0.25, &mut target);
+    assert!(mixer.events().is_empty()); // the current endpoint is excluded
+    mixer.update(0.01, &mut target);
+    assert_eq!(names(mixer.events()), ["hit"]);
+    mixer.update(2.0, &mut target);
+    assert_eq!(names(mixer.events()), ["end"]);
+    mixer.update(0.1, &mut target);
+    assert!(mixer.events().is_empty());
+}
+
+#[test]
 fn mixer_muting_and_disabling_do_not_leave_stale_events() {
     let mut mixer = mixer();
     let mut target = NoPose::default();

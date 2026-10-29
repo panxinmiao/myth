@@ -9,7 +9,63 @@
 // adjacent samples. Epsilon comparisons would change that contract.
 #![allow(clippy::float_cmp)]
 
-use crate::{ActionHandle, LoopMode};
+use crate::{ActionHandle, FrameCrossingStep, LoopMode};
+
+/// Sample a `FrameCrossings` action's real update. Boundaries are left-closed
+/// for forward playback and right-closed for reverse playback. A crossing emits
+/// at most one tail/head pair, even when a long update traversed several cycles.
+/// On the completion update all remaining markers fire; later updates fire none.
+/// Callers consume each step once (using its update index and playback instance).
+pub fn sample_frame_crossing_events(
+    events: &[AnimationEvent],
+    clip_name: &str,
+    step: FrameCrossingStep,
+    context: EventContext,
+    out: &mut Vec<FiredEvent>,
+) {
+    if !step.previous.is_finite()
+        || !step.current.is_finite()
+        || (step.finished && !step.just_completed)
+    {
+        return;
+    }
+    let mut ordered: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.time.is_finite())
+        .collect();
+    ordered.sort_by(|a, b| a.1.time.total_cmp(&b.1.time).then(a.0.cmp(&b.0)));
+    if step.reverse {
+        ordered.reverse();
+    }
+    let looping = step.just_completed && !step.finished;
+    let mut emit = |predicate: &dyn Fn(f32) -> bool| {
+        for &(event_index, event) in &ordered {
+            if predicate(event.time) {
+                out.push(FiredEvent {
+                    name: event.name.clone(),
+                    clip_name: clip_name.to_owned(),
+                    event_index,
+                    time: event.time,
+                    playback_time: f64::from(event.time),
+                    context,
+                });
+            }
+        }
+    };
+    match (step.reverse, looping) {
+        (false, false) => emit(&|t| t >= step.previous && (step.finished || t < step.current)),
+        (true, false) => emit(&|t| t <= step.previous && (step.finished || t > step.current)),
+        (false, true) => {
+            emit(&|t| t >= step.previous);
+            emit(&|t| t < step.current);
+        }
+        (true, true) => {
+            emit(&|t| t <= step.previous);
+            emit(&|t| t > step.current);
+        }
+    }
+}
 
 /// A single animation event defined at a specific time within a clip.
 #[derive(Debug, Clone)]

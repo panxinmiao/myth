@@ -14,6 +14,27 @@ pub enum LoopMode {
     PingPong,
 }
 
+/// How an action counts loop completion. The default retains complete physical
+/// cycles; `FrameCrossings` counts at most one boundary crossing per update.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlaybackPolicy {
+    #[default]
+    CyclePhase,
+    FrameCrossings,
+}
+
+/// Observation of the action's most recent update, not a separate clock.
+/// `update_index` allows an external marker consumer to consume it only once.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameCrossingStep {
+    pub update_index: u64,
+    pub previous: f32,
+    pub current: f32,
+    pub reverse: bool,
+    pub just_completed: bool,
+    pub finished: bool,
+}
+
 #[derive(Debug, Clone)]
 // Enable/pause, ping-pong direction and first-event inclusion are independent.
 #[allow(clippy::struct_excessive_bools)]
@@ -33,7 +54,11 @@ pub struct AnimationAction {
     pub(crate) event_start_pending: bool,
     playback_phase: Option<(f32, f64)>,
     /// Optional number of cycles for `Loop`; `None` retains unlimited playback.
-    loop_limit: Option<std::num::NonZeroU32>,
+    loop_limit: Option<u32>,
+    playback_policy: PlaybackPolicy,
+    completed_crossings: u32,
+    frame_step: Option<FrameCrossingStep>,
+    update_index: u64,
 
     /// Precomputed track-to-bone mapping (set once during binding).
     pub clip_binding: ClipBinding,
@@ -60,6 +85,10 @@ impl AnimationAction {
             event_start_pending: true,
             playback_phase: None,
             loop_limit: None,
+            playback_policy: PlaybackPolicy::CyclePhase,
+            completed_crossings: 0,
+            frame_step: None,
+            update_index: 0,
             // Initialize corresponding number of cursors
             clip_binding: ClipBinding {
                 bindings: Vec::new(),
@@ -78,6 +107,8 @@ impl AnimationAction {
         self.playback_instance = self.playback_instance.wrapping_add(1);
         self.event_start_pending = true;
         self.playback_phase = None;
+        self.completed_crossings = 0;
+        self.frame_step = None;
         self.time = 0.0;
         self.paused = false;
         self.enabled = true;
@@ -121,14 +152,43 @@ impl AnimationAction {
     }
 
     /// Limit `Loop` to this many complete cycles, holding the final frame.
-    /// `None` restores unlimited loops; zero is normalized to one cycle.
+    /// `None` restores unlimited loops. Zero is normalized to one cycle under
+    /// the default policy, but is already complete under `FrameCrossings`.
     pub fn set_loop_limit(&mut self, cycles: Option<u32>) {
-        self.loop_limit = cycles.map(|count| std::num::NonZeroU32::new(count.max(1)).unwrap());
+        self.loop_limit = cycles.map(|count| match self.playback_policy {
+            PlaybackPolicy::CyclePhase => count.max(1),
+            PlaybackPolicy::FrameCrossings => count,
+        });
     }
 
     #[must_use]
     pub fn loop_limit(&self) -> Option<u32> {
-        self.loop_limit.map(std::num::NonZeroU32::get)
+        self.loop_limit
+    }
+
+    /// Select before playback. Ping-pong retains cycle-phase behavior under
+    /// either policy. Changing policy resets its completion observations.
+    pub fn set_playback_policy(&mut self, policy: PlaybackPolicy) {
+        if self.playback_policy != policy {
+            self.playback_policy = policy;
+            self.completed_crossings = 0;
+            self.frame_step = None;
+        }
+    }
+
+    #[must_use]
+    pub fn playback_policy(&self) -> PlaybackPolicy {
+        self.playback_policy
+    }
+
+    #[must_use]
+    pub fn completed_crossings(&self) -> u32 {
+        self.completed_crossings
+    }
+
+    #[must_use]
+    pub fn frame_crossing_step(&self) -> Option<FrameCrossingStep> {
+        self.frame_step
     }
 
     /// Unwrapped start/end phase for the next update, shared by pose and events.
@@ -139,7 +199,7 @@ impl AnimationAction {
         if self.loop_mode == LoopMode::Loop
             && let Some(count) = self.loop_limit
         {
-            current = current.min(duration * f64::from(count.get()));
+            current = current.min(duration * f64::from(count));
         }
         (previous, current)
     }
@@ -147,11 +207,23 @@ impl AnimationAction {
     #[inline]
     #[must_use]
     pub fn is_finished(&self) -> bool {
+        if self.playback_policy == PlaybackPolicy::FrameCrossings {
+            match self.loop_mode {
+                LoopMode::Once => return self.completed_crossings >= 1,
+                LoopMode::Loop => {
+                    return self
+                        .loop_limit
+                        .is_some_and(|n| self.completed_crossings >= n);
+                }
+                LoopMode::PingPong => {}
+            }
+        }
         self.time >= self.clip.duration
     }
 
     pub(crate) fn reset_event_phase(&mut self) {
         self.playback_phase = None;
+        self.frame_step = None;
     }
 
     #[inline]
@@ -179,6 +251,7 @@ impl AnimationAction {
 
     /// Core logic: advance time.
     pub fn update(&mut self, dt: f32) {
+        self.frame_step = None;
         if self.paused || !self.enabled {
             return;
         }
@@ -190,6 +263,12 @@ impl AnimationAction {
             || !self.time.is_finite()
             || !self.time_scale.is_finite()
         {
+            return;
+        }
+        if self.playback_policy == PlaybackPolicy::FrameCrossings
+            && self.loop_mode != LoopMode::PingPong
+        {
+            self.update_frame_crossings(dt, duration);
             return;
         }
         let (_, current) = self.playback_interval(dt);
@@ -210,7 +289,7 @@ impl AnimationAction {
             LoopMode::Loop => {
                 if self
                     .loop_limit
-                    .is_some_and(|count| current >= f64::from(duration) * f64::from(count.get()))
+                    .is_some_and(|count| current >= f64::from(duration) * f64::from(count))
                 {
                     self.time = duration;
                     self.paused = true;
@@ -236,6 +315,41 @@ impl AnimationAction {
                 current
             },
         ));
+    }
+
+    // Frame crossing semantics intentionally retain the raw final overshoot and
+    // one-add reverse wrapping. Count completion does not implicitly pause.
+    fn update_frame_crossings(&mut self, dt: f32, duration: f32) {
+        self.update_index = self.update_index.wrapping_add(1);
+        let previous = self.time;
+        let mut just_completed = false;
+        if !self.is_finished() {
+            let phase = self.playback_phase() + f64::from(dt) * f64::from(self.time_scale);
+            self.time += dt * self.time_scale;
+            if (self.time_scale > 0.0 && self.time >= duration)
+                || (self.time_scale < 0.0 && self.time < 0.0)
+            {
+                just_completed = true;
+                self.completed_crossings += 1;
+            }
+            if !self.is_finished() {
+                if self.time >= duration {
+                    self.time %= duration;
+                }
+                if self.time < 0.0 {
+                    self.time += duration;
+                }
+            }
+            self.playback_phase = Some((self.time, phase));
+        }
+        self.frame_step = Some(FrameCrossingStep {
+            update_index: self.update_index,
+            previous,
+            current: self.time,
+            reverse: self.time_scale < 0.0,
+            just_completed,
+            finished: self.is_finished(),
+        });
     }
 
     /// Gets the value of the specified track at the current time.
@@ -273,6 +387,43 @@ mod source_clock_tests {
             tracks: vec![],
             events: vec![],
         }))
+    }
+    #[test]
+    fn frame_crossings_count_updates_and_retain_terminal_overshoot() {
+        let mut a = action();
+        a.set_playback_policy(PlaybackPolicy::FrameCrossings);
+        a.set_loop_limit(Some(2));
+        a.update(3.25);
+        assert_eq!((a.time, a.completed_crossings()), (0.25, 1));
+        assert!(!a.is_finished());
+        assert_eq!(a.completed_cycles(), 3); // physical phase remains observable
+        a.update(2.0);
+        assert_eq!((a.time, a.completed_crossings()), (2.25, 2));
+        assert!(a.is_finished());
+        assert!(!a.paused);
+        assert!(a.frame_crossing_step().unwrap().just_completed);
+        a.update(0.1);
+        assert_eq!(a.time, 2.25);
+        assert!(!a.frame_crossing_step().unwrap().just_completed);
+        a.reset();
+        assert_eq!(a.completed_crossings(), 0);
+        assert!(a.frame_crossing_step().is_none());
+    }
+    #[test]
+    fn frame_crossings_seeks_do_not_fabricate_completion_and_pause_has_no_step() {
+        let mut a = action();
+        a.set_playback_policy(PlaybackPolicy::FrameCrossings);
+        a.loop_mode = LoopMode::Once;
+        a.time = 1.;
+        a.time_scale = 0.;
+        a.update(0.2);
+        assert!(!a.is_finished());
+        assert_eq!(a.time, 0.);
+        a.time_scale = 1.;
+        a.pause();
+        a.update(2.);
+        assert!(a.frame_crossing_step().is_none());
+        assert_eq!(a.completed_crossings(), 0);
     }
     #[test]
     fn actual_unwrapped_clock_retains_multiple_cycles() {

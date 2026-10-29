@@ -5,7 +5,9 @@ use crate::action::AnimationAction;
 use crate::binding::{Rig, TargetPath};
 use crate::blending::{BlendEntry, FrameBlendState};
 use crate::clip::TrackData;
-use crate::events::{EventContext, EventInterval, FiredEvent, sample_animation_events};
+use crate::events::{
+    EventContext, EventInterval, FiredEvent, sample_animation_events, sample_frame_crossing_events,
+};
 use crate::target::AnimationTarget;
 use myth_core::NodeHandle;
 
@@ -300,6 +302,20 @@ impl AnimationMixer {
                 }
 
                 let clip = action.clip();
+                if let Some(step) = action.frame_crossing_step() {
+                    sample_frame_crossing_events(
+                        &clip.events,
+                        &clip.name,
+                        step,
+                        EventContext {
+                            action: Some(handle),
+                            layer: action.event_layer,
+                            instance: action.playback_instance,
+                        },
+                        &mut self.fired_events,
+                    );
+                    continue;
+                }
                 sample_animation_events(
                     &clip.events,
                     &clip.name,
@@ -547,6 +563,14 @@ impl ActionControl<'_> {
     pub fn set_loop_limit(self, cycles: Option<u32>) -> Self {
         if let Some(action) = self.mixer.actions.get_mut(self.handle) {
             action.set_loop_limit(cycles);
+        }
+        self
+    }
+
+    /// Opt into a completion policy without adding a second playback clock.
+    pub fn set_playback_policy(self, policy: crate::PlaybackPolicy) -> Self {
+        if let Some(action) = self.mixer.actions.get_mut(self.handle) {
+            action.set_playback_policy(policy);
         }
         self
     }
