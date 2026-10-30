@@ -152,7 +152,9 @@ impl ShadowFeature {
                     label: Some("Shadow Light BGL"),
                     entries: &[binding_layout::buffer(
                         0,
-                        wgpu::ShaderStages::VERTEX,
+                        // Custom depth fragments can use the main-camera view
+                        // for view-dependent alpha coverage and cutoff policy.
+                        wgpu::ShaderStages::VERTEX_FRAGMENT,
                         wgpu::BufferBindingType::Uniform,
                         true,
                         wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE as u64),
