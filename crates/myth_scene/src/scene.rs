@@ -166,6 +166,7 @@ struct TransformUpdateState {
     dirty_roots: Vec<NodeHandle>,
     dirty_root_set: FxHashSet<NodeHandle>,
     settle_roots: Vec<NodeHandle>,
+    settle_root_set: FxHashSet<NodeHandle>,
     settle_full_traversal: bool,
     update_stack: Vec<(NodeHandle, Affine3A, bool)>,
     settle_stack: Vec<NodeHandle>,
@@ -179,6 +180,7 @@ impl TransformUpdateState {
             dirty_roots: Vec::new(),
             dirty_root_set: FxHashSet::default(),
             settle_roots: Vec::new(),
+            settle_root_set: FxHashSet::default(),
             settle_full_traversal: false,
             update_stack: Vec::with_capacity(64),
             settle_stack: Vec::with_capacity(64),
@@ -242,28 +244,50 @@ impl TransformUpdateState {
         }
         self.dirty_roots.truncate(write);
 
-        // A new dirty root settles its own previous value while updating.
-        // Remove only settle subtrees covered by a dirty node; a settle parent
-        // must remain when just one of its descendants is dirty.
-        self.settle_roots.retain(|&settle_root| {
-            let mut current = Some(settle_root);
+        self.dirty_root_set.clear();
+        self.dirty_root_set.extend(self.dirty_roots.iter().copied());
+        (examined, parent_links_examined)
+    }
+
+    /// Compact pending settlement once at its simulation boundary. Behavior
+    /// queries only append exact roots, so each query's work is independent of
+    /// all earlier queries in the same tick.
+    fn coalesce_settle_roots(&mut self, nodes: &SlotMap<NodeHandle, Node>) {
+        let mut write = 0usize;
+        for read in 0..self.settle_roots.len() {
+            let root = self.settle_roots[read];
+            if !nodes.contains_key(root) {
+                continue;
+            }
+            let mut current = Some(root);
             let mut remaining = nodes.len().saturating_add(1);
+            let mut covered = false;
             while let Some(handle) = current {
-                if self.dirty_root_set.contains(&handle) {
-                    return false;
+                // Dirty subtrees latch previous values while updating. A
+                // settle parent still remains when only its child is dirty.
+                if self.dirty_root_set.contains(&handle)
+                    || (handle != root && self.settle_root_set.contains(&handle))
+                {
+                    covered = true;
+                    break;
                 }
                 if remaining == 0 {
-                    return true;
+                    self.clear_settle_roots();
+                    self.settle_full_traversal = true;
+                    return;
                 }
                 remaining -= 1;
                 current = nodes.get(handle).and_then(Node::parent);
             }
-            true
-        });
-
-        self.dirty_root_set.clear();
-        self.dirty_root_set.extend(self.dirty_roots.iter().copied());
-        (examined, parent_links_examined)
+            if !covered {
+                self.settle_roots[write] = root;
+                write += 1;
+            }
+        }
+        self.settle_roots.truncate(write);
+        self.settle_root_set.clear();
+        self.settle_root_set
+            .extend(self.settle_roots.iter().copied());
     }
 
     fn remove_handle(&mut self, handle: NodeHandle) {
@@ -272,7 +296,9 @@ impl TransformUpdateState {
         {
             self.dirty_roots.swap_remove(index);
         }
-        self.settle_roots.retain(|&root| root != handle);
+        if self.settle_root_set.remove(&handle) {
+            self.settle_roots.retain(|&root| root != handle);
+        }
     }
 
     fn clear_dirty_roots(&mut self) {
@@ -280,77 +306,31 @@ impl TransformUpdateState {
         self.dirty_root_set.clear();
     }
 
-    fn finish_dirty_update(&mut self, schedule_settle: bool) {
+    fn clear_settle_roots(&mut self) {
         self.settle_roots.clear();
+        self.settle_root_set.clear();
+    }
+
+    fn finish_dirty_update(&mut self, schedule_settle: bool) {
+        self.clear_settle_roots();
         if schedule_settle {
             self.settle_roots.extend_from_slice(&self.dirty_roots);
+            self.settle_root_set
+                .extend(self.dirty_roots.iter().copied());
         }
         self.clear_dirty_roots();
     }
 
     /// Finish an extraction-boundary update without consuming settlement
     /// owed by an earlier simulation update in the same renderer frame.
-    fn finish_dirty_update_preserving_settles(
-        &mut self,
-        nodes: &SlotMap<NodeHandle, Node>,
-        schedule_settle: bool,
-    ) {
+    fn finish_dirty_update_preserving_settles(&mut self, schedule_settle: bool) {
         if schedule_settle {
-            // Both inputs are already disjoint internally. Build their union
-            // once, then discard every root whose ancestor is also present.
-            // The former incremental merge compared every dirty root against
-            // every retained settle root, making a flat animation frame O(k²).
-            // Reusing the retained dirty-root index keeps this O(k * depth)
-            // without a frame allocation.
-            self.dirty_root_set.clear();
-            let mut write = 0usize;
-            for read in 0..self.settle_roots.len() {
-                let root = self.settle_roots[read];
-                if self.dirty_root_set.insert(root) {
-                    self.settle_roots[write] = root;
-                    write += 1;
-                }
-            }
-            self.settle_roots.truncate(write);
+            // Keep unattached roots even when a full settlement is pending:
+            // traversing root_nodes cannot reach those explicit subjects.
             for &dirty_root in &self.dirty_roots {
-                if self.dirty_root_set.insert(dirty_root) {
+                if self.settle_root_set.insert(dirty_root) {
                     self.settle_roots.push(dirty_root);
                 }
-            }
-
-            let mut write = 0usize;
-            let mut hierarchy_drifted = false;
-            for read in 0..self.settle_roots.len() {
-                let root = self.settle_roots[read];
-                let mut ancestor = nodes.get(root).and_then(Node::parent);
-                let mut remaining = nodes.len().saturating_add(1);
-                let mut covered = false;
-                while let Some(parent) = ancestor {
-                    if remaining == 0 {
-                        hierarchy_drifted = true;
-                        break;
-                    }
-                    remaining -= 1;
-                    if self.dirty_root_set.contains(&parent) {
-                        covered = true;
-                        break;
-                    }
-                    ancestor = nodes.get(parent).and_then(Node::parent);
-                }
-                if hierarchy_drifted {
-                    break;
-                }
-                if !covered {
-                    self.settle_roots[write] = root;
-                    write += 1;
-                }
-            }
-
-            if hierarchy_drifted {
-                self.settle_roots.clear();
-                self.settle_full_traversal = true;
-            } else {
-                self.settle_roots.truncate(write);
             }
         }
         self.clear_dirty_roots();
@@ -366,6 +346,7 @@ impl TransformUpdateState {
         let dirty_index = self
             .dirty_root_set
             .capacity()
+            .saturating_add(self.settle_root_set.capacity())
             .saturating_mul(std::mem::size_of::<NodeHandle>());
         let update_stack = self
             .update_stack
@@ -388,6 +369,7 @@ impl TransformUpdateState {
         self.dirty_roots.shrink_to(64);
         self.dirty_root_set.shrink_to(64);
         self.settle_roots.shrink_to(64);
+        self.settle_root_set.shrink_to(64);
         self.update_stack.shrink_to(64);
         self.settle_stack.shrink_to(64);
         self.estimated_retained_bytes() < before
@@ -2134,13 +2116,17 @@ impl Scene {
             self.transform_update_state
                 .observed_nodes_storage_generation = self.nodes.external_mutation_generation();
             self.transform_update_state.clear_dirty_roots();
-            self.transform_update_state.settle_roots.clear();
+            self.transform_update_state.clear_settle_roots();
             self.transform_update_state.settle_full_traversal = stats.changed_world_matrices != 0;
             stats.retained_bytes = self.transform_update_state.estimated_retained_bytes();
             self.render_preparation.skeletons_dirty |= stats.changed_world_matrices != 0;
             return stats;
         }
 
+        if settle_previous {
+            self.transform_update_state
+                .coalesce_settle_roots(self.nodes.inner());
+        }
         if settle_previous && self.transform_update_state.settle_full_traversal {
             let settle = transform_system::settle_previous_subtrees_with_scratch(
                 self.nodes.inner_mut_for(self.id),
@@ -2156,7 +2142,7 @@ impl Scene {
                 &mut self.transform_update_state.settle_stack,
             );
             stats.merge(settle);
-            self.transform_update_state.settle_roots.clear();
+            self.transform_update_state.clear_settle_roots();
         }
 
         if !self.transform_update_state.dirty_roots.is_empty() {
@@ -2172,10 +2158,7 @@ impl Scene {
                     .finish_dirty_update(update.changed_world_matrices != 0);
             } else {
                 self.transform_update_state
-                    .finish_dirty_update_preserving_settles(
-                        self.nodes.inner(),
-                        update.changed_world_matrices != 0,
-                    );
+                    .finish_dirty_update_preserving_settles(update.changed_world_matrices != 0);
             }
         }
 
@@ -2386,26 +2369,35 @@ impl Scene {
     }
 
     pub fn update_skeletons(&mut self) {
-        let mut tasks = Vec::new();
+        let mut tasks = rustc_hash::FxHashMap::default();
 
         for (node_handle, binding) in &self.skins {
-            if let Some(node) = self.nodes.get(node_handle) {
-                let root_inv = match binding.bind_mode {
-                    BindMode::Attached => node.transform.world_matrix.inverse(),
-                    BindMode::Detached => binding.bind_matrix_inv,
-                };
-                tasks.push((binding.skeleton, root_inv));
+            if self.nodes.contains_key(node_handle) {
+                // Several mesh parts may share one palette. The final binding
+                // in the existing iteration order determines its final matrix.
+                tasks.insert(
+                    binding.skeleton,
+                    (node_handle, binding.bind_mode, binding.bind_matrix_inv),
+                );
             }
         }
 
-        for (skeleton_id, root_inv) in tasks {
+        for (skeleton_id, (node_handle, bind_mode, bind_matrix_inv)) in tasks {
+            let Some(node) = self.nodes.get(node_handle) else {
+                continue;
+            };
+            let root_inv = match bind_mode {
+                BindMode::Attached => node.transform.world_matrix.inverse(),
+                BindMode::Detached => bind_matrix_inv,
+            };
             if let Some(skeleton) = self
                 .skeleton_pool
                 .inner_mut_for(self.id)
                 .get_mut(skeleton_id)
             {
                 skeleton.compute_joint_matrices(&self.nodes, root_inv);
-                // Lazy compute bounding box (only computed when first needed)
+                // Bounds depend on the root bone's current world matrix, not
+                // this mesh binding or the just-computed palette.
                 if skeleton.local_bounds.is_none() {
                     skeleton.compute_local_bounds(&self.nodes);
                 }

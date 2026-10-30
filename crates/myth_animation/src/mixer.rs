@@ -70,6 +70,7 @@ pub struct AnimationMixer {
     morph_buffer: crate::values::MorphWeightData,
 
     pub enabled: bool,
+    pose_evaluation_enabled: bool,
 }
 
 impl Default for AnimationMixer {
@@ -96,6 +97,7 @@ impl AnimationMixer {
             animated_last_frame: Vec::new(),
             morph_buffer: crate::values::MorphWeightData::default(),
             enabled: true,
+            pose_evaluation_enabled: true,
         }
     }
 
@@ -108,6 +110,21 @@ impl AnimationMixer {
     #[must_use]
     pub fn rig(&self) -> &Rig {
         &self.rig
+    }
+
+    /// Controls pose sampling and target writes independently of playback.
+    ///
+    /// When disabled, active action clocks and events continue advancing, while
+    /// the last applied pose remains untouched. Re-enabling evaluates the current
+    /// action times on the next update, including any pending rest restoration.
+    /// This does not change [`Self::enabled`] or the actions' playback flags.
+    pub fn set_pose_evaluation_enabled(&mut self, enabled: bool) {
+        self.pose_evaluation_enabled = enabled;
+    }
+
+    #[must_use]
+    pub fn pose_evaluation_enabled(&self) -> bool {
+        self.pose_evaluation_enabled
     }
 
     /// Returns a list of all registered animation clip names.
@@ -271,9 +288,6 @@ impl AnimationMixer {
         }
         self.time += dt;
 
-        // Clear per-frame state
-        self.blend_state.clear();
-
         // Phase 1: Advance time and collect events
         for &handle in &self.active_handles {
             if let Some(action) = self.actions.get_mut(handle) {
@@ -335,6 +349,13 @@ impl AnimationMixer {
                 );
             }
         }
+
+        if !self.pose_evaluation_enabled {
+            // Keep the last applied property set: an action may stop while
+            // evaluation is parked, and must restore those properties on resume.
+            return;
+        }
+        self.blend_state.clear();
 
         // Phase 2: Sample tracks and accumulate into blend buffer (O(1) per track)
         for &handle in &self.active_handles {

@@ -198,6 +198,8 @@ impl Skeleton {
     ) {
         // Only current simulation state lives on Skeleton. Each render view
         // owns its last successfully submitted pose, independently of tick rate.
+        let mut matrices = self.joint_matrices.write();
+        let mut changed = false;
         for (i, &bone_handle) in self.bones.iter().enumerate() {
             // 1. Get current bone's world transform for this frame (computed by scene graph system)
             let Some(bone_node) = nodes.get(bone_handle) else {
@@ -210,7 +212,14 @@ impl Skeleton {
 
             // 3. Compute the final Joint Matrix
             // Order matters: first apply IBM (transform to bone local), then apply current bone world transform, finally (optionally) cancel Mesh's own transform
-            self.joint_matrices.write()[i] = (root_matrix_inv * bone_world_matrix * ibm).into();
+            let matrix: Mat4 = (root_matrix_inv * bone_world_matrix * ibm).into();
+            if bytemuck::bytes_of(&matrices[i]) != bytemuck::bytes_of(&matrix) {
+                matrices[i] = matrix;
+                changed = true;
+            }
+        }
+        if !changed {
+            matrices.skip_sync();
         }
     }
 }

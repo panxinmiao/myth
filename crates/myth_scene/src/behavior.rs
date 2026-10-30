@@ -187,11 +187,35 @@ enum BehaviorCommand {
 pub(crate) struct BehaviorStorage {
     instances: Vec<BehaviorInstance>,
     active: Option<Vec<BehaviorMetadata>>,
+    metadata_scratch: Vec<BehaviorMetadata>,
     pending: VecDeque<BehaviorCommand>,
     diagnostics: Vec<BehaviorDiagnostic>,
 }
 
 impl BehaviorStorage {
+    fn snapshot_active(&mut self, instances: &[BehaviorInstance]) {
+        if self.active.is_none() {
+            self.active = Some(std::mem::take(&mut self.metadata_scratch));
+        }
+        let active = self.active.as_mut().expect("active behavior snapshot");
+        for (index, instance) in instances.iter().enumerate() {
+            let source = &instance.metadata;
+            if let Some(metadata) = active.get_mut(index) {
+                metadata.id.clone_from(&source.id);
+                match (&mut metadata.type_id, &source.type_id) {
+                    (Some(target), Some(source)) => target.clone_from(source),
+                    (target, source) => target.clone_from(source),
+                }
+                metadata.owner = source.owner;
+                metadata.enabled = source.enabled;
+                metadata.phase = source.phase;
+            } else {
+                active.push(source.clone());
+            }
+        }
+        active.truncate(instances.len());
+    }
+
     fn contains(&self, id: &str) -> bool {
         self.instances.iter().any(|instance| instance.metadata.id == id)
             || self.active.as_ref().is_some_and(|active| active.iter().any(|metadata| metadata.id == id))
@@ -332,12 +356,7 @@ impl Scene {
 
     pub(crate) fn begin_behavior_tick(&mut self) -> Vec<BehaviorInstance> {
         let instances = std::mem::take(&mut self.behaviors.instances);
-        self.behaviors.active = Some(
-            instances
-                .iter()
-                .map(|instance| instance.metadata.clone())
-                .collect(),
-        );
+        self.behaviors.snapshot_active(&instances);
         instances
     }
 
@@ -356,9 +375,9 @@ impl Scene {
             {
                 continue;
             }
-            // A preceding behavior may have changed a parent transform.
-            self.refresh_behavior_world_matrices();
             if !instance.started {
+                // A preceding behavior may have changed a parent transform.
+                self.refresh_behavior_world_matrices();
                 instance.started = true;
                 if !self.invoke_behavior(instance, BehaviorStage::Start, input, dt) {
                     self.stop_behavior(instance, input);
@@ -370,6 +389,7 @@ impl Scene {
             {
                 continue;
             }
+            // Refresh once before Update; Start may itself have edited transforms.
             self.refresh_behavior_world_matrices();
             if !self.invoke_behavior(instance, BehaviorStage::Update, input, dt) {
                 self.stop_behavior(instance, input);
@@ -425,12 +445,7 @@ impl Scene {
                         }
                     }
                 }
-                self.behaviors.active = Some(
-                    instances
-                        .iter()
-                        .map(|instance| instance.metadata.clone())
-                        .collect(),
-                );
+                self.behaviors.snapshot_active(&instances);
             }
             let mut index = 0;
             while index < instances.len() {
@@ -446,7 +461,7 @@ impl Scene {
             }
         }
         self.behaviors.instances = instances;
-        self.behaviors.active = None;
+        self.behaviors.metadata_scratch = self.behaviors.active.take().unwrap_or_default();
     }
 
     pub(crate) fn remove_owned_behaviors(&mut self, nodes: &[NodeHandle]) {

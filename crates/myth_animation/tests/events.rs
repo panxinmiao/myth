@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 use myth_animation::{
-    AnimationAction, AnimationClip, AnimationEvent, AnimationMixer, AnimationTarget, EventContext,
-    EventCursor, EventInterval, FiredEvent, LoopMode, sample_animation_events,
+    AnimationAction, AnimationClip, AnimationEvent, AnimationMixer, AnimationTarget, ClipBinding,
+    EventContext, EventCursor, EventInterval, FiredEvent, InterpolationMode, KeyframeTrack,
+    LoopMode, Rig, TargetPath, Track, TrackBinding, TrackData, TrackMeta, sample_animation_events,
 };
 use myth_core::{NodeHandle, Transform};
 
@@ -364,4 +365,122 @@ fn blended_actions_retain_independent_context_and_paused_pose_time() {
             .all(|event| event.context.action != Some(second))
     );
     assert_eq!(mixer.get_action_by_handle(second).unwrap().time, 0.5);
+}
+
+#[derive(Default)]
+struct PoseTarget {
+    current: Transform,
+    rest: Transform,
+    weights: Vec<f32>,
+}
+impl AnimationTarget for PoseTarget {
+    fn node_children(&self, _: NodeHandle) -> Option<Vec<NodeHandle>> {
+        None
+    }
+    fn node_name(&self, _: NodeHandle) -> Option<String> {
+        None
+    }
+    fn node_transform(&self, _: NodeHandle) -> Option<Transform> {
+        Some(self.current)
+    }
+    fn set_node_position(&mut self, _: NodeHandle, value: Vec3) {
+        self.current.position = value;
+    }
+    fn set_node_rotation(&mut self, _: NodeHandle, value: Quat) {
+        self.current.rotation = value;
+    }
+    fn set_node_scale(&mut self, _: NodeHandle, value: Vec3) {
+        self.current.scale = value;
+    }
+    fn mark_node_dirty(&mut self, _: NodeHandle) {}
+    fn has_rest_transform(&self, _: NodeHandle) -> bool {
+        true
+    }
+    fn rest_transform(&self, _: NodeHandle) -> Option<Transform> {
+        Some(self.rest)
+    }
+    fn store_rest_transform(&mut self, _: NodeHandle, value: Transform) {
+        self.rest = value;
+    }
+    fn morph_weights_mut(&mut self, _: NodeHandle) -> &mut Vec<f32> {
+        &mut self.weights
+    }
+}
+
+fn pose_mixer() -> AnimationMixer {
+    let mut nodes = slotmap::SlotMap::<NodeHandle, ()>::with_key();
+    let bone = nodes.insert(());
+    let mut mixer = AnimationMixer::new();
+    mixer.set_rig(Rig {
+        bones: vec![bone],
+        bone_paths: vec![vec!["bone".into()]],
+    });
+    let mut action = AnimationAction::new(Arc::new(AnimationClip {
+        name: "move".into(),
+        duration: 1.0,
+        tracks: vec![Track {
+            meta: TrackMeta {
+                path: vec!["bone".into()],
+                target: TargetPath::Translation,
+            },
+            data: TrackData::Vector3(KeyframeTrack::new(
+                vec![0., 1.],
+                vec![Vec3::ZERO, Vec3::X * 8.],
+                InterpolationMode::Linear,
+            )),
+        }],
+        events: markers(),
+    }));
+    action.clip_binding = ClipBinding {
+        bindings: vec![TrackBinding {
+            track_index: 0,
+            bone_index: 0,
+            target: TargetPath::Translation,
+        }],
+    };
+    mixer.add_action(action);
+    mixer.action("move").unwrap().play();
+    mixer
+}
+
+#[test]
+fn parked_pose_keeps_clocks_and_events_and_resumes_at_current_time() {
+    let mut mixer = pose_mixer();
+    let mut target = PoseTarget::default();
+    mixer.update(0.25, &mut target);
+    assert_eq!(target.current.position, Vec3::X * 2.);
+
+    mixer.set_pose_evaluation_enabled(false);
+    mixer.update(0.5, &mut target);
+    assert_eq!(mixer.time, 0.75);
+    assert_eq!(mixer.get_action("move").unwrap().time, 0.75);
+    assert_eq!(names(mixer.events()), ["hit"]);
+    assert_eq!(target.current.position, Vec3::X * 2.);
+
+    mixer.set_pose_evaluation_enabled(true);
+    mixer.update(0., &mut target);
+    assert!(mixer.events().is_empty());
+    assert_eq!(target.current.position, Vec3::X * 6.);
+
+    mixer.enabled = false;
+    mixer.update(0.25, &mut target);
+    assert_eq!(mixer.time, 0.75);
+    assert!(mixer.events().is_empty());
+    assert_eq!(target.current.position, Vec3::X * 6.);
+}
+
+#[test]
+fn stopping_while_pose_is_parked_restores_prior_influence_on_resume() {
+    let mut mixer = pose_mixer();
+    let mut target = PoseTarget::default();
+    mixer.update(0.25, &mut target);
+    mixer.set_pose_evaluation_enabled(false);
+    mixer.stop_all();
+    mixer.update(0.5, &mut target);
+    assert_eq!(target.current.position, Vec3::X * 2.);
+
+    mixer.set_pose_evaluation_enabled(true);
+    mixer.update(0., &mut target);
+    assert_eq!(target.current.position, Vec3::ZERO);
+    assert!(mixer.events().is_empty());
 }
