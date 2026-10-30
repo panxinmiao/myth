@@ -50,9 +50,9 @@ use crate::graph::passes::{
     AtmosphereFeature, BloomFeature, CasFeature, ClusteredLightingFeature, EnvironmentCacheFeature,
     EquirectToCubeFeature, FxaaFeature, HelperFeature, HelperMeshFeature, HiZFeature,
     IblComputeFeature, MipmapFeature, MsaaSyncFeature, OpaqueFeature, OutlineFeature,
-    PrepassFeature, PresentFeature, ShadowFeature, SimpleForwardFeature, SkyboxFeature, SsaoFeature,
-    SsgiFeature, SsrFeature, SsssFeature, TaaFeature, ToneMappingFeature, TransmissionCopyFeature,
-    TransparentFeature, WorldMarkerFeature,
+    PrepassFeature, PresentFeature, ShadowFeature, SimpleForwardFeature, SkyboxFeature,
+    SsaoFeature, SsgiFeature, SsrFeature, SsssFeature, TaaFeature, ToneMappingFeature,
+    TransmissionCopyFeature, TransparentFeature, WorldMarkerFeature,
 };
 #[cfg(all(
     feature = "3dgs",

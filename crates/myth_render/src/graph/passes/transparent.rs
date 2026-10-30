@@ -38,7 +38,7 @@ use crate::graph::core::{
     ClusteredScreenBindings, ExecuteContext, PassNode, PrepareContext, RenderTargetOps,
     TextureNodeId, build_screen_bind_group,
 };
-use crate::graph::passes::draw::submit_scene_submission;
+use crate::graph::passes::draw::{submit_scene_submission, submit_scene_submission_range};
 
 // ─── Feature ───────────────────────────────────────────────────────────
 
@@ -135,6 +135,44 @@ impl TransparentFeature {
         has_draws: bool,
         transparent_writes_depth: bool,
     ) -> TransparentOutputs {
+        self.add_range_to_graph_with_depth_access(
+            ctx,
+            global_state_key,
+            color_target,
+            depth_target,
+            transmission_tex,
+            ssao_tex,
+            shadow_tex,
+            shadow_cube_tex,
+            scene_lighting,
+            has_draws,
+            transparent_writes_depth,
+            None,
+        )
+    }
+
+    /// Internal sorted-queue segment. All segments retain one finalized draw
+    /// plan while color/depth SSA edges place custom work between them.
+    #[allow(clippy::too_many_arguments, clippy::unused_self)]
+    pub(crate) fn add_range_to_graph_with_depth_access<'a>(
+        &'a self,
+        ctx: &mut GraphBuilderContext<'a, '_>,
+        global_state_key: GlobalStateKey,
+        color_target: TextureNodeId,
+        depth_target: TextureNodeId,
+        transmission_tex: Option<TextureNodeId>,
+        ssao_tex: Option<TextureNodeId>,
+        shadow_tex: Option<TextureNodeId>,
+        shadow_cube_tex: Option<TextureNodeId>,
+        scene_lighting: ClusteredScreenBindings,
+        has_draws: bool,
+        transparent_writes_depth: bool,
+        sort_range: Option<std::ops::Range<u64>>,
+    ) -> TransparentOutputs {
+        assert!(
+            sort_range.is_none() || ctx.frame_config.msaa_samples == 1,
+            "transparent sort-depth segments require single-sample attachments"
+        );
         let fc = ctx.frame_config;
         // With MSAA this pass still owns the final resolve, even without draws.
         // Single-sample empty passes must not keep an otherwise unused depth
@@ -206,7 +244,7 @@ impl TransparentFeature {
 
             let result = resolve_target.unwrap_or(color_output);
 
-            let node = TransparentPassNode::new(
+            let mut node = TransparentPassNode::new(
                 color_target,
                 color_output,
                 depth_output,
@@ -218,6 +256,7 @@ impl TransparentFeature {
                 scene_lighting,
                 scene_submission,
             );
+            node.sort_range = sort_range;
 
             (
                 node,
@@ -243,6 +282,7 @@ pub struct TransparentPassNode {
     scene_lighting: ClusteredScreenBindings,
     scene_submission: SceneSubmissionPlanId,
     screen_bind_group: Option<PreparedBindGroupId>,
+    sort_range: Option<std::ops::Range<u64>>,
 }
 
 impl TransparentPassNode {
@@ -270,6 +310,7 @@ impl TransparentPassNode {
             scene_lighting,
             scene_submission,
             screen_bind_group: None,
+            sort_range: None,
         }
     }
 }
@@ -313,12 +354,22 @@ impl<'a> PassNode<'a> for TransparentPassNode {
         let screen_bg = ctx.resolve_prepared_bind_group(self.screen_bind_group.unwrap());
         pass.set_bind_group(3, screen_bg, &[]);
 
-        submit_scene_submission(
-            &mut pass,
-            ctx.scene_submissions,
-            self.scene_submission,
-            ctx.pipeline_cache,
-        );
+        if let Some(range) = &self.sort_range {
+            submit_scene_submission_range(
+                &mut pass,
+                ctx.scene_submissions,
+                self.scene_submission,
+                ctx.pipeline_cache,
+                range.clone(),
+            );
+        } else {
+            submit_scene_submission(
+                &mut pass,
+                ctx.scene_submissions,
+                self.scene_submission,
+                ctx.pipeline_cache,
+            );
+        }
     }
 }
 
@@ -401,6 +452,82 @@ mod tests {
             .iter()
             .position(|pass| pass.name == "Transparent_Pass")
             .expect("transparent pass missing")
+    }
+
+    #[test]
+    fn depth_tested_effect_bridges_two_native_transparent_segments() {
+        let feature = TransparentFeature::new();
+        let config = frame_config();
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = RenderGraph::new(&mut storage, &arena);
+        let (color, depth) = add_scene_targets(&mut graph);
+        let shared_plan = graph.reserve_scene_submission(SceneSubmissionKey::Transparent);
+        let first_index = graph.storage.passes.len();
+        let first = feature.add_range_to_graph_with_depth_access(
+            &mut GraphBuilderContext::new(&mut graph, &config, 0),
+            GlobalStateKey::new(1, 1),
+            color,
+            depth,
+            None,
+            None,
+            None,
+            None,
+            ClusteredScreenBindings::default(),
+            true,
+            false,
+            Some(0..100),
+        );
+        let effect_index = graph.storage.passes.len();
+        let (effect_color, effect_depth) =
+            graph.add_pass("Transparent_Segment_Effect", |builder| {
+                let color = builder.mutate_texture(first.color, "Segment_Effect_Color");
+                let depth = builder.mutate_texture(first.active_depth, "Segment_Effect_Depth");
+                (TestNode, (color, depth))
+            });
+        let second_index = graph.storage.passes.len();
+        let second = feature.add_range_to_graph_with_depth_access(
+            &mut GraphBuilderContext::new(&mut graph, &config, 0),
+            GlobalStateKey::new(1, 1),
+            effect_color,
+            effect_depth,
+            None,
+            None,
+            None,
+            None,
+            ClusteredScreenBindings::default(),
+            true,
+            true,
+            Some(100..u64::MAX),
+        );
+        assert_eq!(
+            shared_plan,
+            graph.reserve_scene_submission(SceneSubmissionKey::Transparent)
+        );
+        assert!(
+            graph
+                .storage
+                .pass_reads(second_index)
+                .contains(&effect_depth.erase())
+        );
+        assert_ne!(second.active_depth, effect_depth);
+        graph.add_pass("Transparent_Segment_Root", |builder| {
+            builder.read_texture(second.color);
+            builder.read_texture(second.active_depth);
+            builder.mark_side_effect();
+            (TestNode, ())
+        });
+        graph.compile_topology();
+        let position = |index| {
+            graph
+                .storage
+                .execution_queue
+                .iter()
+                .position(|&i| i == index)
+                .unwrap()
+        };
+        assert!(position(first_index) < position(effect_index));
+        assert!(position(effect_index) < position(second_index));
     }
 
     #[test]

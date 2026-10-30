@@ -102,6 +102,16 @@ pub struct GraphBlackboard {
 /// Determines **when** in the pipeline the hook's passes are wired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HookStage {
+    /// HighFidelity only: after opaque/marker rendering and before native
+    /// transmission and transparent draws. The cursor exposes current HDR
+    /// colour and depth so depth-tested effects can precede transparent surfaces.
+    BeforeTransparent,
+    /// HighFidelity, single-sample only: draw native transparent commands below
+    /// this signed sort-depth cutoff, invoke the hook, then continue the queue.
+    /// The native key combines camera view Z with material transparent sort bias;
+    /// draws at the cutoff belong to the following segment. Multiple cutoffs run
+    /// in ascending order, preserving the queue's order within every segment.
+    AfterTransparentDepth(i32),
     /// After scene rendering, before post-processing (Bloom, ToneMap, FXAA).
     /// BasicForward invokes this after `SimpleForward` and before capture or
     /// presentation even though it has no built-in post-processing passes.

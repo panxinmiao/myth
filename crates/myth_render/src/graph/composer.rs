@@ -92,7 +92,7 @@ use crate::graph::core::{
     TextureNodeId, TransientPool, ViewResolver,
 };
 use crate::graph::extracted::SceneFeatures;
-use crate::graph::frame::{RenderLists, ShadowLightInstance};
+use crate::graph::frame::{RenderKey, RenderLists, ShadowLightInstance};
 use crate::graph::gpu_driven_policy::{
     GpuDrivenAutoDecision, GpuDrivenAutoDecisionReason, GpuDrivenAutoPolicy, GpuDrivenCoarseGate,
     GpuDrivenExactWorkload, GpuDrivenFamilyMask, GpuDrivenPolicyDomainKey,
@@ -125,9 +125,9 @@ use crate::graph::passes::{
     AtmosphereFeature, BloomFeature, CasFeature, ClusteredLightingFeature, ClusteredLightingInputs,
     EnvironmentCacheFeature, EquirectToCubeFeature, FxaaFeature, HelperFeature, HelperMeshFeature,
     HiZFeature, IblComputeFeature, MipmapFeature, MsaaSyncFeature, OpaqueFeature, OutlineFeature,
-    PrepassFeature, PresentFeature, ShadowFeature, SimpleForwardFeature, SkyboxFeature, SsaoFeature,
-    SsgiFeature, SsrFeature, SsssFeature, TaaFeature, ToneMappingFeature, TransmissionCopyFeature,
-    TransparentFeature, WorldMarkerFeature,
+    PrepassFeature, PresentFeature, ShadowFeature, SimpleForwardFeature, SkyboxFeature,
+    SsaoFeature, SsgiFeature, SsrFeature, SsssFeature, TaaFeature, ToneMappingFeature,
+    TransmissionCopyFeature, TransparentFeature, WorldMarkerFeature,
 };
 #[cfg(feature = "3dgs")]
 use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature};
@@ -1176,6 +1176,18 @@ impl<'a> FrameComposer<'a> {
     where
         F: FnOnce(&mut RenderGraph<'a>, GraphBlackboard) -> GraphBlackboard + 'a,
     {
+        assert!(
+            !matches!(
+                stage,
+                HookStage::BeforeTransparent | HookStage::AfterTransparentDepth(_)
+            ) || self.ctx.wgpu_ctx.render_path.supports_post_processing(),
+            "transparent hooks require the HighFidelity render path"
+        );
+        assert!(
+            !matches!(stage, HookStage::AfterTransparentDepth(_))
+                || self.frame_config.msaa_samples == 1,
+            "transparent sort-depth hooks require single-sample attachments"
+        );
         self.hooks.push((stage, depth, Some(Box::new(hook))));
         self
     }
@@ -3442,8 +3454,37 @@ impl<'a> FrameComposer<'a> {
                             });
                         }
 
+                        // Custom effects may write the current HDR/depth before
+                        // native transmission and transparent surfaces consume it.
+                        let mut transparent_cursor = GraphBlackboard {
+                            scene_color: Some(active_color),
+                            scene_depth: Some(active_depth),
+                            scene_hiz: None,
+                            environment_base_cube: environment_base,
+                            environment_pmrem: env_dependency_pmrem,
+                            environment_pmrem_max_mip_level,
+                            atmosphere_transmittance,
+                            atmosphere_bake_params,
+                            surface_out,
+                        };
+                        for (stage, _, hook_opt) in &mut self.hooks {
+                            if *stage == HookStage::BeforeTransparent
+                                && let Some(hook) = hook_opt.take()
+                            {
+                                let previous_depth = transparent_cursor.scene_depth;
+                                let previous_hiz = transparent_cursor.scene_hiz;
+                                transparent_cursor = normalize_hook_cursor(
+                                    previous_depth,
+                                    previous_hiz,
+                                    hook(c.graph, transparent_cursor),
+                                );
+                            }
+                        }
+                        active_color = transparent_cursor.scene_color.unwrap_or(active_color);
+                        active_depth = transparent_cursor.scene_depth.unwrap_or(active_depth);
+
                         // 7. Transmission Copy
-                        let transmission_tex = if has_transmission {
+                        let mut transmission_tex = if has_transmission {
                             Some(
                                 self.ctx
                                     .transmission_copy_pass
@@ -3453,9 +3494,91 @@ impl<'a> FrameComposer<'a> {
                             None
                         };
 
-                        // 8. Transparent
-                        let transparent_outputs =
-                            self.ctx.transparent_pass.add_to_graph_with_depth_access(
+                        // 8. Transparent. Optional sort-depth hooks partition
+                        // the finalized queue without changing its native keys.
+                        let mut cutoffs = self
+                            .hooks
+                            .iter()
+                            .filter_map(|(stage, _, _)| {
+                                if let HookStage::AfterTransparentDepth(cutoff) = stage {
+                                    Some(*cutoff)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        cutoffs.sort_unstable();
+                        cutoffs.dedup();
+                        let segmented = !cutoffs.is_empty();
+                        let mut range_start = 0;
+                        for cutoff in cutoffs {
+                            let range_end = RenderKey::transparent(
+                                crate::pipeline::RenderPipelineId(0),
+                                0,
+                                0.,
+                                Some(cutoff as f32),
+                            )
+                            .bits();
+                            let outputs = self
+                                .ctx
+                                .transparent_pass
+                                .add_range_to_graph_with_depth_access(
+                                    c,
+                                    global_state_key,
+                                    active_color,
+                                    active_depth,
+                                    transmission_tex,
+                                    ssao_output,
+                                    shadow_output.shadow_2d,
+                                    shadow_output.shadow_cube,
+                                    scene_lighting,
+                                    !self.ctx.render_lists.transparent.is_empty(),
+                                    self.ctx.render_lists.transparent_writes_depth,
+                                    Some(range_start..range_end),
+                                );
+                            active_color = outputs.color;
+                            active_depth = outputs.active_depth;
+                            let mut cursor = GraphBlackboard {
+                                scene_color: Some(active_color),
+                                scene_depth: Some(active_depth),
+                                scene_hiz: None,
+                                environment_base_cube: environment_base,
+                                environment_pmrem: env_dependency_pmrem,
+                                environment_pmrem_max_mip_level,
+                                atmosphere_transmittance,
+                                atmosphere_bake_params,
+                                surface_out,
+                            };
+                            for (stage, _, hook_opt) in &mut self.hooks {
+                                if *stage == HookStage::AfterTransparentDepth(cutoff)
+                                    && let Some(hook) = hook_opt.take()
+                                {
+                                    let previous_depth = cursor.scene_depth;
+                                    let previous_hiz = cursor.scene_hiz;
+                                    cursor = normalize_hook_cursor(
+                                        previous_depth,
+                                        previous_hiz,
+                                        hook(c.graph, cursor),
+                                    );
+                                }
+                            }
+                            active_color = cursor.scene_color.unwrap_or(active_color);
+                            active_depth = cursor.scene_depth.unwrap_or(active_depth);
+                            // The next transparent segment must refract the
+                            // current scene, including the intervening hook.
+                            if has_transmission {
+                                transmission_tex = Some(
+                                    self.ctx
+                                        .transmission_copy_pass
+                                        .add_to_graph(c, active_color),
+                                );
+                            }
+                            range_start = range_end;
+                        }
+                        let transparent_outputs = self
+                            .ctx
+                            .transparent_pass
+                            .add_range_to_graph_with_depth_access(
                                 c,
                                 global_state_key,
                                 active_color,
@@ -3467,6 +3590,7 @@ impl<'a> FrameComposer<'a> {
                                 scene_lighting,
                                 !self.ctx.render_lists.transparent.is_empty(),
                                 self.ctx.render_lists.transparent_writes_depth,
+                                segmented.then_some(range_start..u64::MAX),
                             );
                         active_color = transparent_outputs.color;
                         active_depth = transparent_outputs.active_depth;

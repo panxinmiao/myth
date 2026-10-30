@@ -64,6 +64,25 @@ pub(crate) fn submit_scene_submission<'pass>(
     }
 }
 
+/// Submit a contiguous portion of the already-finalized transparent queue.
+/// The cutoff is a sort-key boundary; no material or scene lookup occurs here.
+pub(crate) fn submit_scene_submission_range<'pass>(
+    pass: &mut wgpu::RenderPass<'pass>,
+    submissions: SceneSubmissionResolver<'pass>,
+    plan: SceneSubmissionPlanId,
+    pipeline_cache: &'pass PipelineCache,
+    sort_range: std::ops::Range<u64>,
+) {
+    match submissions.resolve(plan) {
+        ResolvedSceneSubmission::CpuDirect(commands) => {
+            let start = commands.partition_point(|c| c.sort_key < sort_range.start);
+            let end = commands.partition_point(|c| c.sort_key < sort_range.end);
+            submit_cpu_direct(pass, submissions, &commands[start..end], pipeline_cache);
+        }
+        _ => panic!("transparent sort-depth segments require the CPU-direct sorted queue"),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(
     clippy::struct_excessive_bools,
