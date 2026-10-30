@@ -448,6 +448,7 @@ impl PyShaderMaterial {
         let settings = MaterialSettings {
             alpha_mode: self.alpha_mode,
             alpha_to_coverage: false,
+            blend_state: None,
             depth_write: self.depth_write,
             depth_test: self.depth_test,
             side: self.side,
