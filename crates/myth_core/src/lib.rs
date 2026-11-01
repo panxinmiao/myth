@@ -13,6 +13,13 @@ pub mod handles;
 pub mod transform;
 pub mod utils;
 
+#[cfg(all(
+    feature = "wasm-allocator",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+pub mod wasm_allocator;
+
 pub use errors::{AssetError, Error, PlatformError, RenderError, Result};
 pub use handles::{NodeHandle, SkeletonKey};
 pub use transform::Transform;

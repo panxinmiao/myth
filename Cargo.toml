@@ -358,6 +358,7 @@ required-features = ["winit", "http", "3dgs-npz"]
 
 [features]
 default = ["winit", "gltf", "http", "advanced_noise"]
+wasm-allocator = ["myth_core/wasm-allocator"]
 deadlock_detection = [
     "myth_resources/deadlock_detection",
     "myth_scene/deadlock_detection",

@@ -54,6 +54,7 @@
 //! | `gltf` | **yes** | glTF 2.0 model loading |
 //! | `scene-io` | no | Versioned scene documents and source-described save/load |
 //! | `http` | **yes** | HTTP asset loading |
+//! | `wasm-allocator` | no | Optional allocator factory for single-threaded WebAssembly |
 //! | `gltf-meshopt` | no | Meshopt decompression for glTF |
 //! | `egui` | no | Optional Myth-native egui integration |
 //! | `debug_view` | no | Render graph debug view targets |
@@ -73,6 +74,14 @@
 pub mod errors {
     pub use myth_core::errors::*;
 }
+
+/// Optional memory allocation policy for single-threaded WebAssembly.
+#[cfg(all(
+    feature = "wasm-allocator",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+pub use myth_core::wasm_allocator;
 
 /// Scene graph – nodes, cameras, lights, transforms.
 pub use myth_scene as scene;
