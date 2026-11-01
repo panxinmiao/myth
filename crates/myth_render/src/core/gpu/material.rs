@@ -20,11 +20,13 @@ use std::{mem::size_of, num::NonZeroU32, ops::Range, sync::Arc};
 
 use crate::core::gpu::{AssetTexturePhysicalBinding, AssetTextureStateSnapshot};
 use myth_assets::MaterialHandle;
+use myth_resources::buffer::CpuBufferStamp;
 use myth_resources::material::{
     CanonicalMaterialBindingStamp, Material, MaterialPipelineOverrides, MaterialSettings,
-    RenderableMaterialTrait, ShaderTemplateMode,
+    RenderableMaterialTrait, ShaderTemplateMode, SharedStorageMaterialBindingSnapshot,
 };
 use myth_resources::shader_defines::ShaderDefines;
+use smallvec::SmallVec;
 
 use myth_resources::texture::TextureSource;
 use myth_resources::{
@@ -182,6 +184,59 @@ enum PlannedMaterialStructName {
     Name(Range<usize>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SharedStorageMaterialStamp {
+    pub(crate) primary: CanonicalMaterialBindingStamp,
+    storage: SmallVec<[CpuBufferStamp; 2]>,
+}
+impl SharedStorageMaterialStamp {
+    pub(crate) fn capture(snapshot: &SharedStorageMaterialBindingSnapshot) -> Self {
+        Self {
+            primary: snapshot.primary,
+            storage: snapshot
+                .storage
+                .iter()
+                .map(|snapshot| {
+                    let b = snapshot.buffer();
+                    CpuBufferStamp {
+                        id: b.id,
+                        usage: b.usage,
+                        size: b.size,
+                        version: b.version,
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Allocation-free resident proof, captured without holding a Material gate.
+pub(crate) struct SharedStorageMaterialCache {
+    stamp: SharedStorageMaterialStamp,
+    capacities: SmallVec<[u64; 2]>,
+    uploaded_versions: SmallVec<[u64; 2]>,
+}
+impl SharedStorageMaterialCache {
+    fn accepts(&self, snapshot: &SharedStorageMaterialBindingSnapshot) -> bool {
+        self.stamp.primary == snapshot.primary
+            && self.stamp.storage.len() == snapshot.storage.len()
+            && self
+                .stamp
+                .storage
+                .iter()
+                .zip(&snapshot.storage)
+                .enumerate()
+                .all(|(i, (old, new))| {
+                    let new = new.buffer();
+                    old.id == new.id
+                        && old.usage == new.usage
+                        && old.size == new.size
+                        && self.capacities[i] >= new.size as u64
+                        && self.uploaded_versions[i] <= new.version
+                })
+    }
+}
+
 /// Attempt-owned immutable CPU recipe copied from one coherent Material read
 /// window.
 ///
@@ -194,6 +249,8 @@ pub(crate) struct PlannedMaterialRecipe {
     pipeline_snapshot: Option<Arc<MaterialPipelineSnapshot>>,
     canonical_binding_stamp: Option<CanonicalMaterialBindingStamp>,
     canonical_fast_path: bool,
+    shared_storage: Option<SharedStorageMaterialBindingSnapshot>,
+    shared_fast_path: bool,
     uniform_buffer: Option<BufferRef>,
     uniform_bytes: Vec<u8>,
     topology_sources: Vec<TextureSource>,
@@ -212,6 +269,8 @@ impl PlannedMaterialRecipe {
             pipeline_snapshot: None,
             canonical_binding_stamp: None,
             canonical_fast_path: false,
+            shared_storage: None,
+            shared_fast_path: false,
             uniform_buffer: None,
             uniform_bytes: Vec::with_capacity(MATERIAL_RECIPE_BYTE_BASELINE),
             topology_sources: Vec::with_capacity(MATERIAL_RECIPE_BINDING_BASELINE),
@@ -232,6 +291,7 @@ impl PlannedMaterialRecipe {
         expected_topology: &[TextureSource],
         cached_pipeline: Option<Arc<MaterialPipelineSnapshot>>,
         cached_canonical_stamp: Option<CanonicalMaterialBindingStamp>,
+        shared_cache: Option<&SharedStorageMaterialCache>,
     ) -> Result<(), PlannedMaterialRecipeCaptureError> {
         self.clear();
 
@@ -257,6 +317,10 @@ impl PlannedMaterialRecipe {
             .canonical_binding_stamp()
             .filter(|stamp| stamp.topology_epoch == expected_version);
         self.canonical_binding_stamp = canonical_binding_stamp;
+        self.shared_storage = material
+            .data
+            .shared_storage_binding_snapshot()
+            .filter(|snapshot| snapshot.primary.topology_epoch == expected_version);
         let has_exact_cached_pipeline = cached_pipeline.is_some();
         self.pipeline_snapshot = Some(
             cached_pipeline
@@ -267,9 +331,16 @@ impl PlannedMaterialRecipe {
         // If the uniform content stamp changed, capture its bytes below so the
         // post-guard phase can upload it without reopening the Material.
         self.canonical_fast_path = has_exact_cached_pipeline
+            && self.shared_storage.is_none()
             && canonical_binding_stamp.is_some()
             && canonical_binding_stamp == cached_canonical_stamp;
-        if !self.canonical_fast_path {
+        self.shared_fast_path = has_exact_cached_pipeline
+            && self
+                .shared_storage
+                .as_ref()
+                .zip(shared_cache)
+                .is_some_and(|(snapshot, cache)| cache.accepts(snapshot));
+        if !self.canonical_fast_path && !self.shared_fast_path {
             let mut builder = ResourceBuilder::new();
             material.define_bindings(&mut builder);
             if !builder_texture_topology_matches(&builder, expected_topology) {
@@ -333,6 +404,13 @@ impl PlannedMaterialRecipe {
                     struct_name,
                     desc,
                 });
+            }
+            if self
+                .shared_storage
+                .as_ref()
+                .is_some_and(|snapshot| !self.matches_shared_shape(snapshot))
+            {
+                self.shared_storage = None;
             }
         }
 
@@ -414,12 +492,81 @@ impl PlannedMaterialRecipe {
                 PlannedMaterialBindingResource::SharedBuffer(snapshot) => Some(snapshot),
                 _ => None,
             })
+            .chain(
+                self.shared_storage
+                    .iter()
+                    .filter(|_| self.shared_fast_path)
+                    .flat_map(|snapshot| snapshot.storage.iter()),
+            )
+    }
+
+    fn matches_shared_shape(&self, snapshot: &SharedStorageMaterialBindingSnapshot) -> bool {
+        let Some(primary) = self.uniform_buffer.as_ref() else {
+            return false;
+        };
+        let stamp = snapshot.primary.uniform;
+        if primary.id != stamp.id
+            || primary.version != stamp.version
+            || primary.usage != stamp.usage
+            || primary.size != stamp.size
+        {
+            return false;
+        }
+        let mut shared = snapshot.storage.iter();
+        let mut tail = false;
+        for (index, binding) in self.bindings.iter().enumerate() {
+            match &binding.resource {
+                PlannedMaterialBindingResource::Buffer {
+                    buffer,
+                    offset,
+                    data: None,
+                    ..
+                } if index == 0
+                    && buffer.id == stamp.id
+                    && *offset == 0
+                    && buffer.version == stamp.version
+                    && buffer.usage == stamp.usage
+                    && buffer.size == stamp.size
+                    && matches!(
+                        &binding.desc,
+                        BindingDesc::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            ..
+                        }
+                    ) => {}
+                PlannedMaterialBindingResource::Texture(_) if index > 0 && !tail => {}
+                PlannedMaterialBindingResource::SharedBuffer(actual) => {
+                    tail = true;
+                    if !matches!(
+                        &binding.desc,
+                        BindingDesc::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { .. },
+                            has_dynamic_offset: false,
+                            ..
+                        }
+                    ) {
+                        return false;
+                    }
+                    if !shared
+                        .next()
+                        .is_some_and(|expected| expected.same_snapshot(actual))
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        !self.bindings.is_empty() && shared.next().is_none()
     }
 
     pub(crate) fn clear(&mut self) {
         self.pipeline_snapshot = None;
         self.canonical_binding_stamp = None;
         self.canonical_fast_path = false;
+        self.shared_storage = None;
+        self.shared_fast_path = false;
         self.uniform_buffer = None;
         self.uniform_bytes.clear();
         self.topology_sources.clear();
@@ -564,6 +711,7 @@ struct PlannedMaterialCandidate {
     material_version: u64,
     has_pending_textures: bool,
     canonical_binding_stamp: Option<CanonicalMaterialBindingStamp>,
+    shared_storage_stamp: Option<SharedStorageMaterialStamp>,
     source: PlannedMaterialCandidateSource,
     result: Option<bool>,
     #[cfg(test)]
@@ -620,6 +768,15 @@ impl PlannedMaterialCandidateBatch {
         self.candidates
             .get(id.index())
             .and_then(|candidate| candidate.canonical_binding_stamp)
+    }
+
+    pub(crate) fn shared_storage_stamp(
+        &self,
+        id: PlannedMaterialCandidateId,
+    ) -> Option<&SharedStorageMaterialStamp> {
+        self.candidates
+            .get(id.index())
+            .and_then(|candidate| candidate.shared_storage_stamp.as_ref())
     }
 
     #[cfg(test)]
@@ -755,6 +912,7 @@ impl PlannedMaterialCandidateBatch {
             material_version,
             has_pending_textures,
             canonical_binding_stamp,
+            shared_storage_stamp: None,
             source,
             result: None,
             #[cfg(test)]
@@ -814,6 +972,7 @@ pub struct GpuMaterial {
     /// `None` keeps hand-written custom materials on the generic discovery
     /// path.
     pub(crate) canonical_binding_stamp: Option<CanonicalMaterialBindingStamp>,
+    pub(crate) shared_storage_stamp: Option<SharedStorageMaterialStamp>,
     /// Set of physical IDs of all dependent resources (guards `BindGroup` validity)
     pub resource_ids: ResourceIdSet,
     /// Records the Material version when this `GpuMaterial` was generated (for Pipeline cache)
@@ -832,6 +991,48 @@ impl ResourceManager {
     /// unavailable dependency retains the legacy lagging/fallback semantics.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_planned_material_candidate(
+        &mut self,
+        batch: &mut PlannedMaterialCandidateBatch,
+        handle: MaterialHandle,
+        asset_version: u32,
+        asset_identity: u64,
+        material_version: u64,
+        recipe: &PlannedMaterialRecipe,
+        textures: &[PlannedMaterialTexture],
+    ) -> PlannedMaterialCandidateId {
+        let candidate = if recipe.shared_fast_path {
+            self.try_prepare_exact_shared_material(
+                batch,
+                handle,
+                asset_version,
+                asset_identity,
+                material_version,
+                recipe.shared_storage.as_ref().expect("shared fast recipe"),
+                textures,
+            )
+            .unwrap_or_else(|| {
+                batch.push_unavailable(handle, asset_version, asset_identity, material_version)
+            })
+        } else {
+            self.prepare_material_recipe_candidate(
+                batch,
+                handle,
+                asset_version,
+                asset_identity,
+                material_version,
+                recipe,
+                textures,
+            )
+        };
+        batch.candidates[candidate.index()].shared_storage_stamp = recipe
+            .shared_storage
+            .as_ref()
+            .map(SharedStorageMaterialStamp::capture);
+        candidate
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_material_recipe_candidate(
         &mut self,
         batch: &mut PlannedMaterialCandidateBatch,
         handle: MaterialHandle,
@@ -984,6 +1185,154 @@ impl ResourceManager {
                 private_slot,
             },
         )
+    }
+
+    fn shared_buffers_are_exact(
+        &self,
+        stamp: &SharedStorageMaterialStamp,
+        material: &GpuMaterial,
+    ) -> bool {
+        let ids = material.resource_ids.as_slice();
+        let Some(tail) = ids
+            .len()
+            .checked_sub(stamp.storage.len() * 2)
+            .filter(|&tail| tail >= 1)
+        else {
+            return false;
+        };
+        self.resources
+            .buffer_is_exact(stamp.primary.uniform, ids[0])
+            && stamp.storage.iter().enumerate().all(|(i, buffer)| {
+                ids[tail + i * 2 + 1] == buffer.size as u64
+                    && self.resources.buffer_is_exact(*buffer, ids[tail + i * 2])
+            })
+    }
+
+    /// A warm shared-storage layout may accept newer contents, but never a new
+    /// binding length, allocation, usage or unavailable physical resource.
+    pub(crate) fn exact_shared_storage_material_cache(
+        &self,
+        handle: MaterialHandle,
+        asset_version: u32,
+        asset_identity: u64,
+        material_version: u64,
+        textures: &[PlannedMaterialTexture],
+    ) -> Option<SharedStorageMaterialCache> {
+        let material = self.resources.material(handle)?;
+        if material.asset_version != asset_version
+            || material.asset_identity != asset_identity
+            || material.version != material_version
+        {
+            return None;
+        }
+        let stamp = material.shared_storage_stamp.as_ref()?;
+        let ids = material.resource_ids.as_slice();
+        let tail = 1 + textures.len() * 2;
+        if ids.len() != tail + stamp.storage.len() * 2
+            || !self
+                .resources
+                .buffer_is_exact(stamp.primary.uniform, ids[0])
+        {
+            return None;
+        }
+        for (i, texture) in textures.iter().enumerate() {
+            let TextureSource::Asset(handle) = texture.source else {
+                return None;
+            };
+            let state = texture.asset?;
+            let physical = texture.physical?;
+            if state.texture_handle != handle
+                || state.ready.is_none()
+                || ids[1 + i * 2] != physical.generation_key.allocation
+                || ids[2 + i * 2] != physical.sampler_id as u64
+            {
+                return None;
+            }
+        }
+        let mut cache = SharedStorageMaterialCache {
+            stamp: stamp.clone(),
+            capacities: SmallVec::new(),
+            uploaded_versions: SmallVec::new(),
+        };
+        for (i, storage) in stamp.storage.iter().enumerate() {
+            let gpu = self.get_gpu_buffer_by_cpu_id(storage.id)?;
+            if gpu.logical_id != storage.id
+                || gpu.id != ids[tail + i * 2]
+                || ids[tail + i * 2 + 1] != storage.size as u64
+                || gpu.usage != storage.usage
+                || gpu.size < storage.size as u64
+            {
+                return None;
+            }
+            cache.capacities.push(gpu.size);
+            cache.uploaded_versions.push(gpu.last_uploaded_version);
+        }
+        Some(cache)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_prepare_exact_shared_material(
+        &mut self,
+        batch: &mut PlannedMaterialCandidateBatch,
+        handle: MaterialHandle,
+        asset_version: u32,
+        asset_identity: u64,
+        material_version: u64,
+        snapshot: &SharedStorageMaterialBindingSnapshot,
+        textures: &[PlannedMaterialTexture],
+    ) -> Option<PlannedMaterialCandidateId> {
+        let cache = self.exact_shared_storage_material_cache(
+            handle,
+            asset_version,
+            asset_identity,
+            material_version,
+            textures,
+        )?;
+        if !cache.accepts(snapshot) {
+            return None;
+        }
+        let incoming = SharedStorageMaterialStamp::capture(snapshot);
+        let material = self.resources.material(handle)?;
+        let expected_bind_group_id = material.bind_group_id;
+        let ids = material.resource_ids.as_slice();
+        let uniform_id = ids[0];
+        let tail = 1 + textures.len() * 2;
+        let storage_ids: SmallVec<[u64; 2]> = (0..incoming.storage.len())
+            .map(|i| ids[tail + i * 2])
+            .collect();
+        if !self.resources.touch_buffer_if_exact(
+            incoming.primary.uniform,
+            uniform_id,
+            self.frame_index,
+        ) {
+            return None;
+        }
+        for ((snapshot, stamp), physical_id) in snapshot
+            .storage
+            .iter()
+            .zip(&incoming.storage)
+            .zip(storage_ids)
+        {
+            let (_, uploaded) = self.ensure_buffer_ref(snapshot.buffer(), snapshot.bytes());
+            if uploaded.resource_id != physical_id
+                || !self
+                    .resources
+                    .touch_buffer_if_exact(*stamp, physical_id, self.frame_index)
+            {
+                return None;
+            }
+        }
+        Some(batch.push_with_stamp(
+            handle,
+            asset_version,
+            asset_identity,
+            material_version,
+            false,
+            None,
+            PlannedMaterialCandidateSource::Existing {
+                expected_bind_group_id,
+            },
+        ))
     }
 
     /// Exact resident path for macro-generated material bindings.
@@ -1171,7 +1520,19 @@ impl ResourceManager {
                 && gpu_mat.asset_identity == candidate.asset_identity
                 && gpu_mat.version == candidate.material_version
         };
-        let accepted = if is_current {
+        let shared_is_current = candidate.shared_storage_stamp.as_ref().is_none_or(|stamp| {
+            let material = match candidate.source {
+                PlannedMaterialCandidateSource::Existing { .. } => {
+                    self.resources.material(candidate.handle)
+                }
+                PlannedMaterialCandidateSource::Rebuild { private_slot, .. } => {
+                    batch.private_materials[private_slot].as_deref()
+                }
+                PlannedMaterialCandidateSource::Unavailable => None,
+            };
+            material.is_some_and(|material| self.shared_buffers_are_exact(stamp, material))
+        });
+        let accepted = if is_current && shared_is_current {
             match candidate.source {
                 PlannedMaterialCandidateSource::Unavailable => false,
                 PlannedMaterialCandidateSource::Existing {
@@ -1242,6 +1603,7 @@ impl ResourceManager {
                 .expect("published Material candidate has no cache entry");
             debug_assert!(exact_cache(gpu_mat));
             gpu_mat.canonical_binding_stamp = candidate.canonical_binding_stamp;
+            gpu_mat.shared_storage_stamp = candidate.shared_storage_stamp.clone();
             gpu_mat.last_used_frame = self.frame_index;
             if !candidate.has_pending_textures {
                 gpu_mat.last_verified_frame = self.frame_index;
@@ -1398,6 +1760,7 @@ impl ResourceManager {
             binding_interface_id,
             pipeline_snapshot,
             canonical_binding_stamp,
+            shared_storage_stamp: None,
             resource_ids,
             version: material_version,
             last_used_frame: self.frame_index,
@@ -1479,6 +1842,10 @@ impl ResourceManager {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "material_shared_storage_tests.rs"]
+mod shared_storage_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1630,6 +1997,7 @@ mod tests {
             binding_interface_id: source.binding_interface_id,
             pipeline_snapshot: Arc::clone(&source.pipeline_snapshot),
             canonical_binding_stamp: source.canonical_binding_stamp,
+            shared_storage_stamp: source.shared_storage_stamp.clone(),
             resource_ids: source.resource_ids.clone(),
             version: source.version,
             last_used_frame: source.last_used_frame,
@@ -1976,13 +2344,13 @@ mod tests {
 
         let writer = material.publication_gate().write();
         assert_eq!(
-            recipe.capture(&material, version, &[], None, None),
+            recipe.capture(&material, version, &[], None, None, None),
             Err(PlannedMaterialRecipeCaptureError::PublicationBusy)
         );
         drop(writer);
 
         recipe
-            .capture(&material, version, &[], None, None)
+            .capture(&material, version, &[], None, None, None)
             .expect("stable Material recipe capture failed");
         assert_eq!(
             recipe.pipeline_snapshot().settings().alpha_mode,
@@ -1994,13 +2362,13 @@ mod tests {
             .expect("expected Unlit material")
             .set_alpha_mode(myth_resources::material::AlphaMode::Blend);
         assert_eq!(
-            recipe.capture(&material, version, &[], None, None),
+            recipe.capture(&material, version, &[], None, None, None),
             Err(PlannedMaterialRecipeCaptureError::EpochDrift)
         );
 
         let new_version = material.data.version();
         recipe
-            .capture(&material, new_version, &[], None, None)
+            .capture(&material, new_version, &[], None, None, None)
             .expect("new Material generation recipe capture failed");
         assert_eq!(
             recipe.pipeline_snapshot().settings().alpha_mode,
@@ -2085,6 +2453,7 @@ mod tests {
                 &[],
                 Some(reused_pipeline),
                 fast_stamp,
+                None,
             )
             .expect("inexact warm cache must fall back to an owned recipe");
         assert!(!recipe.canonical_fast_path);

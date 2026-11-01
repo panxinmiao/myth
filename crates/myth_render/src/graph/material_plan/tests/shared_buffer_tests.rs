@@ -122,10 +122,10 @@ fn shared_storage_recipe_retains_exact_owner_without_per_material_payload_copy()
     let mut first = PlannedMaterialRecipe::new();
     let mut second = PlannedMaterialRecipe::new();
     first
-        .capture(&a, a.data.version(), &[], None, None)
+        .capture(&a, a.data.version(), &[], None, None, None)
         .unwrap();
     second
-        .capture(&b, b.data.version(), &[], None, None)
+        .capture(&b, b.data.version(), &[], None, None, None)
         .unwrap();
     let sa = first.shared_buffers().next().unwrap();
     let sb = second.shared_buffers().next().unwrap();

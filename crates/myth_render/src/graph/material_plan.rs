@@ -20,6 +20,7 @@ use crate::core::gpu::snapshot_asset_texture_state;
 use crate::core::gpu::{
     AssetTextureSnapshot, MaterialPipelineSnapshot, PlannedMaterialCandidateBatch,
     PlannedMaterialCandidateId, PlannedMaterialRecipe, PlannedMaterialTexture,
+    SharedStorageMaterialStamp,
 };
 use crate::core::{BindingInterfaceId, ResourceManager};
 
@@ -1005,6 +1006,13 @@ impl MaterialPlanStore {
                     &self.candidate_textures,
                 )
                 .map_or((None, None), |(pipeline, stamp)| (Some(pipeline), stamp));
+            let shared_cache = resource_manager.exact_shared_storage_material_cache(
+                key.handle,
+                key.asset_version,
+                key.asset_identity,
+                key.material_version,
+                &self.candidate_textures,
+            );
             if self
                 .candidate_recipe
                 .capture(
@@ -1013,6 +1021,7 @@ impl MaterialPlanStore {
                     texture_sources,
                     cached_pipeline,
                     cached_canonical_stamp,
+                    shared_cache.as_ref(),
                 )
                 .is_err()
             {
@@ -1130,6 +1139,7 @@ impl MaterialPlanStore {
                                     loaded.asset(),
                                     plans[id.index()].key.material_version,
                                     candidates.canonical_binding_stamp(candidate),
+                                    candidates.shared_storage_stamp(candidate),
                                 )
                             });
                         let current = candidate_current[candidate.index()]
@@ -1674,6 +1684,7 @@ fn material_publication_is_current(
     material: &Material,
     expected_version: u64,
     expected_canonical_stamp: Option<myth_resources::material::CanonicalMaterialBindingStamp>,
+    expected_shared_stamp: Option<&SharedStorageMaterialStamp>,
 ) -> bool {
     let Some(_publication) = material.try_read_publication() else {
         return false;
@@ -1681,6 +1692,12 @@ fn material_publication_is_current(
     material.data.version() == expected_version
         && expected_canonical_stamp
             .is_none_or(|expected| material.data.canonical_binding_stamp() == Some(expected))
+        && expected_shared_stamp.is_none_or(|expected| {
+            material
+                .data
+                .shared_storage_binding_snapshot()
+                .is_some_and(|snapshot| SharedStorageMaterialStamp::capture(&snapshot) == *expected)
+        })
 }
 
 /// Validate the owner-local Material epoch and binding order against the
@@ -2017,15 +2034,21 @@ mod tests {
         let stamp = material.data.canonical_binding_stamp();
 
         let writer = material.publication_gate().write();
-        assert!(!material_publication_is_current(&material, version, stamp));
+        assert!(!material_publication_is_current(
+            &material, version, stamp, None
+        ));
         drop(writer);
-        assert!(material_publication_is_current(&material, version, stamp));
+        assert!(material_publication_is_current(
+            &material, version, stamp, None
+        ));
 
         material
             .as_unlit()
             .expect("expected Unlit material")
             .set_alpha_mode(AlphaMode::Blend);
-        assert!(!material_publication_is_current(&material, version, stamp));
+        assert!(!material_publication_is_current(
+            &material, version, stamp, None
+        ));
     }
 
     #[test]
@@ -3038,6 +3061,7 @@ mod tests {
                 &topology,
                 None,
                 None,
+                None,
             )
             .expect("cold material recipe capture failed");
         let mut candidates = PlannedMaterialCandidateBatch::new();
@@ -3076,6 +3100,7 @@ mod tests {
                 &topology,
                 Some(pipeline),
                 canonical_stamp,
+                None,
             )
             .expect("warm material recipe capture failed");
         let warm = resource_manager.prepare_planned_material_candidate(

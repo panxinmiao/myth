@@ -561,6 +561,29 @@ pub struct CanonicalMaterialBindingStamp {
     pub uniform: crate::buffer::CpuBufferStamp,
 }
 
+/// Opt-in binding shape: the primary uniform, visited textures, then these
+/// ordered shared storage buffers. Names, layout and binding order must remain
+/// fixed for the topology epoch. Shared content generations may advance alone.
+/// Snapshots retain immutable payloads only for the render attempt.
+#[derive(Clone)]
+pub struct SharedStorageMaterialBindingSnapshot {
+    pub primary: CanonicalMaterialBindingStamp,
+    pub storage: smallvec::SmallVec<[crate::SharedBufferSnapshot; 2]>,
+}
+
+impl SharedStorageMaterialBindingSnapshot {
+    #[must_use]
+    pub fn new(
+        primary: CanonicalMaterialBindingStamp,
+        storage: impl IntoIterator<Item = crate::SharedBufferSnapshot>,
+    ) -> Self {
+        Self {
+            primary,
+            storage: storage.into_iter().collect(),
+        }
+    }
+}
+
 /// Advanced rendering interface for materials.
 ///
 /// This trait is for internal use by the rendering system and for implementing
@@ -662,6 +685,12 @@ pub trait RenderableMaterialTrait: MaterialTrait {
     /// buffers may change independently and must be rediscovered through the
     /// generic recipe on every live preparation.
     fn canonical_binding_stamp(&self) -> Option<CanonicalMaterialBindingStamp> {
+        None
+    }
+
+    /// Independent opt-in for the shared-storage shape. Returning a snapshot
+    /// does not opt into or weaken the original canonical binding contract.
+    fn shared_storage_binding_snapshot(&self) -> Option<SharedStorageMaterialBindingSnapshot> {
         None
     }
 
@@ -1102,6 +1131,13 @@ impl RenderableMaterialTrait for MaterialType {
             Self::Phong(m) => m.canonical_binding_stamp(),
             Self::Physical(m) => m.canonical_binding_stamp(),
             Self::Custom(m) => m.canonical_binding_stamp(),
+        }
+    }
+
+    fn shared_storage_binding_snapshot(&self) -> Option<SharedStorageMaterialBindingSnapshot> {
+        match self {
+            Self::Custom(material) => material.shared_storage_binding_snapshot(),
+            _ => None,
         }
     }
 }
