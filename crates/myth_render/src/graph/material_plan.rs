@@ -997,22 +997,17 @@ impl MaterialPlanStore {
                     physical: texture.and_then(|texture| asset_textures.physical_binding(texture)),
                 });
             }
-            let (cached_pipeline, cached_canonical_stamp) = resource_manager
-                .exact_material_recipe_cache(
+            let (cached_pipeline, cached_canonical_stamp, shared_cache) = resource_manager
+                .exact_material_preparation_cache(
                     key.handle,
                     key.asset_version,
                     key.asset_identity,
                     key.material_version,
                     &self.candidate_textures,
                 )
-                .map_or((None, None), |(pipeline, stamp)| (Some(pipeline), stamp));
-            let shared_cache = resource_manager.exact_shared_storage_material_cache(
-                key.handle,
-                key.asset_version,
-                key.asset_identity,
-                key.material_version,
-                &self.candidate_textures,
-            );
+                .map_or((None, None, None), |(pipeline, stamp, shared)| {
+                    (Some(pipeline), stamp, shared)
+                });
             if self
                 .candidate_recipe
                 .capture(

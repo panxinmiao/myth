@@ -1228,6 +1228,7 @@ impl ResourceManager {
 
     /// A warm shared-storage layout may accept newer contents, but never a new
     /// binding length, allocation, usage or unavailable physical resource.
+    #[cfg(test)]
     pub(crate) fn exact_shared_storage_material_cache(
         &self,
         handle: MaterialHandle,
@@ -1243,6 +1244,14 @@ impl ResourceManager {
         {
             return None;
         }
+        self.shared_storage_material_cache(material, textures)
+    }
+
+    fn shared_storage_material_cache(
+        &self,
+        material: &GpuMaterial,
+        textures: &[PlannedMaterialTexture],
+    ) -> Option<SharedStorageMaterialCache> {
         let stamp = material.shared_storage_stamp.as_ref()?;
         let ids = material.resource_ids.as_slice();
         let tail = 1 + textures.len() * 2;
@@ -1299,25 +1308,25 @@ impl ResourceManager {
         snapshot: &SharedStorageMaterialBindingSnapshot,
         textures: &[PlannedMaterialTexture],
     ) -> Option<PlannedMaterialCandidateId> {
-        let cache = self.exact_shared_storage_material_cache(
-            handle,
-            asset_version,
-            asset_identity,
-            material_version,
-            textures,
-        )?;
-        if !cache.accepts(snapshot) {
-            return None;
-        }
         let incoming = SharedStorageMaterialStamp::capture(snapshot);
-        let material = self.resources.material(handle)?;
-        let expected_bind_group_id = material.bind_group_id;
-        let ids = material.resource_ids.as_slice();
-        let uniform_id = ids[0];
-        let tail = 1 + textures.len() * 2;
-        let storage_ids: SmallVec<[u64; 2]> = (0..incoming.storage.len())
-            .map(|i| ids[tail + i * 2])
-            .collect();
+        let (expected_bind_group_id, uniform_id, storage_ids) = {
+            let material = self.resources.material(handle)?;
+            if material.asset_version != asset_version
+                || material.asset_identity != asset_identity
+                || material.version != material_version
+                || !self
+                    .shared_storage_material_cache(material, textures)?
+                    .accepts(snapshot)
+            {
+                return None;
+            }
+            let ids = material.resource_ids.as_slice();
+            let tail = 1 + textures.len() * 2;
+            let storage_ids: SmallVec<[u64; 2]> = (0..incoming.storage.len())
+                .map(|i| ids[tail + i * 2])
+                .collect();
+            (material.bind_group_id, ids[0], storage_ids)
+        };
         if !self.resources.touch_buffer_if_exact(
             incoming.primary.uniform,
             uniform_id,
@@ -1794,10 +1803,68 @@ impl ResourceManager {
         self.resources.material(handle)
     }
 
-    /// Return immutable cache metadata for one exact Material generation.
-    /// The caller uses the canonical stamp only to decide whether coherent
-    /// capture may retain the zero-ResourceBuilder warm path.
+    /// Qualify both binding shapes from one exact resident Material lookup.
+    /// These are capture hints only; candidate preparation and the final
+    /// publication barriers still independently validate their live inputs.
     #[must_use]
+    pub(crate) fn exact_material_preparation_cache(
+        &self,
+        handle: MaterialHandle,
+        asset_version: u32,
+        asset_identity: u64,
+        material_version: u64,
+        textures: &[PlannedMaterialTexture],
+    ) -> Option<(
+        Arc<MaterialPipelineSnapshot>,
+        Option<CanonicalMaterialBindingStamp>,
+        Option<SharedStorageMaterialCache>,
+    )> {
+        self.resources.material(handle).and_then(|material| {
+            (material.asset_version == asset_version
+                && material.asset_identity == asset_identity
+                && material.version == material_version)
+                .then(|| {
+                    (
+                        Arc::clone(&material.pipeline_snapshot),
+                        self.canonical_material_cache_stamp(material, textures),
+                        self.shared_storage_material_cache(material, textures),
+                    )
+                })
+        })
+    }
+
+    fn canonical_material_cache_stamp(
+        &self,
+        material: &GpuMaterial,
+        textures: &[PlannedMaterialTexture],
+    ) -> Option<CanonicalMaterialBindingStamp> {
+        let stamp = material.canonical_binding_stamp?;
+        let ids = material.resource_ids.as_slice();
+        // Independent Buffer TTL or Texture rematerialization may require a
+        // new Group 1 even when the Material topology epoch is unchanged.
+        if ids.len() != 1 + textures.len().saturating_mul(2)
+            || !self.resources.buffer_is_exact(stamp.uniform, ids[0])
+        {
+            return None;
+        }
+        for (index, texture) in textures.iter().enumerate() {
+            let TextureSource::Asset(handle) = texture.source else {
+                return None;
+            };
+            let state = texture.asset?;
+            let physical = texture.physical?;
+            if state.texture_handle != handle
+                || state.ready.is_none()
+                || ids[1 + index * 2] != physical.generation_key.allocation
+                || ids[2 + index * 2] != physical.sampler_id as u64
+            {
+                return None;
+            }
+        }
+        Some(stamp)
+    }
+
+    #[cfg(test)]
     pub(crate) fn exact_material_recipe_cache(
         &self,
         handle: MaterialHandle,
@@ -1809,55 +1876,14 @@ impl ResourceManager {
         Arc<MaterialPipelineSnapshot>,
         Option<CanonicalMaterialBindingStamp>,
     )> {
-        self.resources.material(handle).and_then(|material| {
-            (material.asset_version == asset_version
-                && material.asset_identity == asset_identity
-                && material.version == material_version)
-                .then(|| {
-                    // A matching Material stamp alone cannot select the
-                    // zero-builder path: independent Buffer TTL or an
-                    // Image/Texture rematerialization may require a fresh
-                    // Group 1 while the Material topology epoch remains
-                    // unchanged. Suppress the cached stamp unless the uniform
-                    // and every canonical physical texture pair remain exact.
-                    let resource_ids = material.resource_ids.as_slice();
-                    let physical_uniform_is_exact = material
-                        .canonical_binding_stamp
-                        .and_then(|stamp| {
-                            resource_ids
-                                .first()
-                                .map(|&physical_id| (stamp.uniform, physical_id))
-                        })
-                        .is_some_and(|(stamp, physical_id)| {
-                            self.resources.buffer_is_exact(stamp, physical_id)
-                        });
-                    let physical_textures_are_exact = resource_ids.len()
-                        == 1 + textures.len().saturating_mul(2)
-                        && textures.iter().enumerate().all(|(index, texture)| {
-                            let TextureSource::Asset(handle) = texture.source else {
-                                return false;
-                            };
-                            let Some(state) = texture.asset else {
-                                return false;
-                            };
-                            let Some(physical) = texture.physical else {
-                                return false;
-                            };
-                            if state.texture_handle != handle || state.ready.is_none() {
-                                return false;
-                            }
-                            let resource_index = 1 + index * 2;
-                            resource_ids[resource_index] == physical.generation_key.allocation
-                                && resource_ids[resource_index + 1] == physical.sampler_id as u64
-                        });
-                    (
-                        Arc::clone(&material.pipeline_snapshot),
-                        (physical_uniform_is_exact && physical_textures_are_exact)
-                            .then_some(material.canonical_binding_stamp)
-                            .flatten(),
-                    )
-                })
-        })
+        self.exact_material_preparation_cache(
+            handle,
+            asset_version,
+            asset_identity,
+            material_version,
+            textures,
+        )
+        .map(|(pipeline, canonical, _)| (pipeline, canonical))
     }
 }
 
