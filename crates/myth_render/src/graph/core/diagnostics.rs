@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 #[cfg(feature = "rdg_bench_support")]
-use std::time::Instant;
+use web_time::Instant;
 
 const FLAG_SURFACE_SUBOPTIMAL: u8 = 1 << 0;
 const FLAG_QUEUE_SUBMITTED: u8 = 1 << 1;

@@ -40,6 +40,7 @@ bitflags = { workspace = true }
 serde = { workspace = true }
 image = { workspace = true }
 uuid = { workspace = true }
+web-time = { workspace = true, optional = true }
 
 # Templating for shader generation
 minijinja = { workspace = true }
@@ -65,7 +66,7 @@ deadlock_detection = [
 ]
 advanced_noise = []
 rdg_inspector = []
-rdg_bench_support = []
+rdg_bench_support = ["dep:web-time"]
 debug_view = ["myth_scene/debug_view"]
 3dgs = [
     "myth_resources/3dgs",
