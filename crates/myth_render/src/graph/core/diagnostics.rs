@@ -770,6 +770,45 @@ impl RdgDetailPhase {
     }
 }
 
+/// Actual mesh commands recorded by the common scene-submission execute path.
+///
+/// Counts include every executed pass and transparent range, rather than plan
+/// sizes or semantic render items. Fullscreen, UI and external custom-pass
+/// commands do not pass through this endpoint and are deliberately excluded.
+#[cfg(feature = "rdg_bench_support")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RdgMeshSubmissionSnapshot {
+    pub cpu_indexed_draws: u32,
+    pub cpu_nonindexed_draws: u32,
+    pub gpu_indexed_indirect_draws: u32,
+    pub pipeline_sets: u32,
+    pub material_bind_group_sets: u32,
+    pub object_bind_group_sets: u32,
+    pub vertex_buffer_sets: u32,
+    pub index_buffer_sets: u32,
+}
+
+/// Sampled CPU-main cohort headroom. Optimistic cohorts ignore independent material
+/// uniforms and texture bindings, so their sizes are not current batching claims.
+#[cfg(feature = "rdg_bench_support")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RdgMeshCohortSnapshot {
+    pub sampled: bool,
+    pub visible_items: u32,
+    pub custom_items: u32,
+    pub skinned_items: u32,
+    pub transparent_items: u32,
+    pub rigid_opaque_items: u32,
+    pub unavailable_materials: u32,
+    pub unique_geometries: u32,
+    pub unique_materials: u32,
+    pub exact_cohorts: u32,
+    pub optimistic_cohorts: u32,
+    pub exact_repeated_items: u32,
+    pub optimistic_repeated_items: u32,
+    pub largest_optimistic_cohorts: [u32; 8],
+}
+
 /// Immutable diagnostics for one Renderer or standalone Render Graph attempt.
 ///
 /// `live_passes()` is optional by design. `None` means topology compilation
@@ -791,6 +830,10 @@ pub struct RdgFrameDiagnostics {
     scene_submission_families: [RdgSceneSubmissionFamilySnapshot; RdgSceneSubmissionFamily::COUNT],
     gpu_driven_policy: RdgGpuDrivenPolicySnapshot,
     render_world: RdgRenderWorldSnapshot,
+    #[cfg(feature = "rdg_bench_support")]
+    mesh_submissions: RdgMeshSubmissionSnapshot,
+    #[cfg(feature = "rdg_bench_support")]
+    mesh_cohorts: RdgMeshCohortSnapshot,
     target: Option<RdgRenderTargetKind>,
     flags: u8,
     #[cfg(feature = "rdg_bench_support")]
@@ -815,6 +858,10 @@ impl RdgFrameDiagnostics {
                 RdgSceneSubmissionFamily::COUNT],
             gpu_driven_policy: RdgGpuDrivenPolicySnapshot::default(),
             render_world: RdgRenderWorldSnapshot::default(),
+            #[cfg(feature = "rdg_bench_support")]
+            mesh_submissions: RdgMeshSubmissionSnapshot::default(),
+            #[cfg(feature = "rdg_bench_support")]
+            mesh_cohorts: RdgMeshCohortSnapshot::default(),
             target: None,
             flags: 0,
             #[cfg(feature = "rdg_bench_support")]
@@ -874,6 +921,20 @@ impl RdgFrameDiagnostics {
     #[must_use]
     pub const fn executed_passes(&self) -> usize {
         self.executed_passes
+    }
+
+    /// Actual mesh draw and state-setter calls recorded for this attempt.
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub const fn mesh_submissions(&self) -> RdgMeshSubmissionSnapshot {
+        self.mesh_submissions
+    }
+
+    /// Sparse visible CPU-main rigid cohort census; unsampled frames return zero.
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub const fn mesh_cohorts(&self) -> RdgMeshCohortSnapshot {
+        self.mesh_cohorts
     }
 
     /// Pre-DPE selection and post-DPE live-backend facts for one scene family.
@@ -980,6 +1041,10 @@ pub(crate) struct RdgDiagnosticsRecorder {
         [Cell<RdgSceneSubmissionFamilySnapshot>; RdgSceneSubmissionFamily::COUNT],
     gpu_driven_policy: Cell<RdgGpuDrivenPolicySnapshot>,
     render_world: Cell<RdgRenderWorldSnapshot>,
+    #[cfg(feature = "rdg_bench_support")]
+    mesh_submissions: Cell<RdgMeshSubmissionSnapshot>,
+    #[cfg(feature = "rdg_bench_support")]
+    mesh_cohorts: Cell<RdgMeshCohortSnapshot>,
     target: Cell<Option<RdgRenderTargetKind>>,
     flags: Cell<u8>,
     latest: Cell<Option<RdgFrameDiagnostics>>,
@@ -1010,6 +1075,10 @@ impl Default for RdgDiagnosticsRecorder {
             }),
             gpu_driven_policy: Cell::new(RdgGpuDrivenPolicySnapshot::default()),
             render_world: Cell::new(RdgRenderWorldSnapshot::default()),
+            #[cfg(feature = "rdg_bench_support")]
+            mesh_submissions: Cell::new(RdgMeshSubmissionSnapshot::default()),
+            #[cfg(feature = "rdg_bench_support")]
+            mesh_cohorts: Cell::new(RdgMeshCohortSnapshot::default()),
             target: Cell::new(None),
             flags: Cell::new(0),
             latest: Cell::new(None),
@@ -1061,6 +1130,11 @@ impl RdgDiagnosticsRecorder {
         self.gpu_driven_policy
             .set(RdgGpuDrivenPolicySnapshot::default());
         self.render_world.set(RdgRenderWorldSnapshot::default());
+        #[cfg(feature = "rdg_bench_support")]
+        self.mesh_submissions
+            .set(RdgMeshSubmissionSnapshot::default());
+        #[cfg(feature = "rdg_bench_support")]
+        self.mesh_cohorts.set(RdgMeshCohortSnapshot::default());
         self.target.set(None);
         self.flags.set(0);
         #[cfg(feature = "rdg_bench_support")]
@@ -1088,6 +1162,41 @@ impl RdgDiagnosticsRecorder {
         self.assert_active();
         self.declared_passes
             .set(self.declared_passes.get().saturating_add(1));
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn record_mesh_cohorts(&self, snapshot: RdgMeshCohortSnapshot) {
+        self.assert_active();
+        self.mesh_cohorts.set(snapshot);
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn record_mesh_submissions(&self, added: RdgMeshSubmissionSnapshot) {
+        self.assert_active();
+        let mut current = self.mesh_submissions.get();
+        current.cpu_indexed_draws = current
+            .cpu_indexed_draws
+            .saturating_add(added.cpu_indexed_draws);
+        current.cpu_nonindexed_draws = current
+            .cpu_nonindexed_draws
+            .saturating_add(added.cpu_nonindexed_draws);
+        current.gpu_indexed_indirect_draws = current
+            .gpu_indexed_indirect_draws
+            .saturating_add(added.gpu_indexed_indirect_draws);
+        current.pipeline_sets = current.pipeline_sets.saturating_add(added.pipeline_sets);
+        current.material_bind_group_sets = current
+            .material_bind_group_sets
+            .saturating_add(added.material_bind_group_sets);
+        current.object_bind_group_sets = current
+            .object_bind_group_sets
+            .saturating_add(added.object_bind_group_sets);
+        current.vertex_buffer_sets = current
+            .vertex_buffer_sets
+            .saturating_add(added.vertex_buffer_sets);
+        current.index_buffer_sets = current
+            .index_buffer_sets
+            .saturating_add(added.index_buffer_sets);
+        self.mesh_submissions.set(current);
     }
 
     #[inline]
@@ -1410,6 +1519,10 @@ impl RdgDiagnosticsRecorder {
             }),
             gpu_driven_policy: self.gpu_driven_policy.get(),
             render_world: self.render_world.get(),
+            #[cfg(feature = "rdg_bench_support")]
+            mesh_submissions: self.mesh_submissions.get(),
+            #[cfg(feature = "rdg_bench_support")]
+            mesh_cohorts: self.mesh_cohorts.get(),
             target: self.target.get(),
             flags: self.flags.get() | if panicked { FLAG_PANICKED } else { 0 },
             #[cfg(feature = "rdg_bench_support")]

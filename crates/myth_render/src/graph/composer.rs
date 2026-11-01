@@ -1590,6 +1590,15 @@ impl<'a> FrameComposer<'a> {
                 complete_main_item_domain,
             );
         }
+        #[cfg(feature = "rdg_bench_support")]
+        if self.ctx.frame_time.frame_count % 120 == 0 {
+            // Included in CPU-intent timing; sampled frames are explicitly tagged.
+            rdg_diagnostics.record_mesh_cohorts(super::mesh_cohort_census::capture(
+                self.ctx.extracted_scene,
+                self.ctx.render_lists,
+                self.ctx.assets,
+            ));
+        }
         // Selection is presentation-only and is collected independently of
         // CPU/GPU ownership of the main scene. Expand a root once so the whole
         // device forms one mask, including animated child meshes.
@@ -4739,6 +4748,8 @@ impl<'a> FrameComposer<'a> {
                     &graph.storage.draw_plans,
                 )
                 .with_prepared_bind_groups(&graph.storage.prepared_bind_groups);
+                #[cfg(feature = "rdg_bench_support")]
+                let scene_submissions = scene_submissions.with_diagnostics(rdg_diagnostics);
                 #[cfg(debug_assertions)]
                 let scene_submissions = scene_submissions
                     .with_logical_access_validation(&graph.storage.logical_access_validation);

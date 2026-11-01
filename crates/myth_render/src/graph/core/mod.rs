@@ -34,8 +34,6 @@ pub use context::{
     GraphBinding, PrepareContext, RawBufferBinding, RawSamplerBinding, RawTextureViewBinding,
     ViewResolver, build_screen_bind_group,
 };
-#[cfg(feature = "rdg_bench_support")]
-pub use diagnostics::RdgDetailPhase;
 pub use diagnostics::{
     RdgAttemptOutcome, RdgCommandEncodingFailure, RdgFrameDiagnostics, RdgFramePhase,
     RdgGpuDrivenFailure, RdgGpuDrivenPolicySnapshot, RdgPostSubmitPublicationFailure,
@@ -46,6 +44,8 @@ pub use diagnostics::{
 pub(crate) use diagnostics::{
     RdgComposerAttemptGuard, RdgDiagnosticsRecorder, RdgRendererAttemptGuard,
 };
+#[cfg(feature = "rdg_bench_support")]
+pub use diagnostics::{RdgDetailPhase, RdgMeshCohortSnapshot, RdgMeshSubmissionSnapshot};
 pub(crate) use global_state::{GlobalStateMaterializationFailure, GlobalStateSources};
 #[cfg(feature = "rdg_bench_support")]
 pub(crate) use gpu_timing::RdgGpuTimingRecorder;

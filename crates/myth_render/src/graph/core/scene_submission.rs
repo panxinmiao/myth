@@ -25,6 +25,8 @@ use crate::pipeline::RenderPipelineId;
 
 #[cfg(debug_assertions)]
 use super::access_validation::LogicalResourceAccessValidator;
+#[cfg(feature = "rdg_bench_support")]
+use super::diagnostics::{RdgDiagnosticsRecorder, RdgMeshSubmissionSnapshot};
 use super::persistent_buffer::PersistentBufferPhysicalToken;
 use super::types::{BufferNodeId, ErasedResourceNodeId, TextureNodeId};
 
@@ -1256,6 +1258,8 @@ pub(crate) struct SceneSubmissionResolver<'a> {
     draw_plan_store: &'a DrawPlanStore,
     draw_plans: DrawPlanResolver<'a>,
     prepared_bind_groups: Option<&'a PreparedBindGroupStore>,
+    #[cfg(feature = "rdg_bench_support")]
+    diagnostics: Option<&'a RdgDiagnosticsRecorder>,
     #[cfg(debug_assertions)]
     logical_access_validation: Option<&'a LogicalResourceAccessValidator>,
 }
@@ -1271,6 +1275,8 @@ impl<'a> SceneSubmissionResolver<'a> {
             draw_plan_store: draw_plans,
             draw_plans: draw_plans.resolver(),
             prepared_bind_groups: None,
+            #[cfg(feature = "rdg_bench_support")]
+            diagnostics: None,
             #[cfg(debug_assertions)]
             logical_access_validation: None,
         }
@@ -1283,6 +1289,23 @@ impl<'a> SceneSubmissionResolver<'a> {
     ) -> Self {
         self.prepared_bind_groups = Some(prepared_bind_groups);
         self
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub(crate) const fn with_diagnostics(
+        mut self,
+        diagnostics: &'a RdgDiagnosticsRecorder,
+    ) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn record_mesh_submissions(self, added: RdgMeshSubmissionSnapshot) {
+        if let Some(diagnostics) = self.diagnostics {
+            diagnostics.record_mesh_submissions(added);
+        }
     }
 
     /// Attach the active-pass provenance verifier used by execute-time scene

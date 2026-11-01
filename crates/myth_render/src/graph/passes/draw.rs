@@ -10,6 +10,8 @@
 //! depending on WGPU wrapper addresses.
 
 use crate::core::binding::PreparedBindGroupId;
+#[cfg(feature = "rdg_bench_support")]
+use crate::graph::core::RdgMeshSubmissionSnapshot;
 use crate::graph::core::scene_submission::{
     GpuIndexedIndirectBatch, GpuIndexedIndirectStream, ResolvedSceneSubmission,
     SceneSubmissionPlanId, SceneSubmissionResolver,
@@ -135,6 +137,8 @@ fn submit_gpu_indexed_indirect<'pass>(
 ) {
     debug_assert!(!stream.is_empty());
     let mut state = GpuIndirectSubmissionState::default();
+    #[cfg(feature = "rdg_bench_support")]
+    let mut observed = RdgMeshSubmissionSnapshot::default();
 
     for batch in stream.batches() {
         debug_assert_ne!(
@@ -145,10 +149,18 @@ fn submit_gpu_indexed_indirect<'pass>(
 
         if delta.pipeline {
             pass.set_pipeline(pipeline_cache.get_render_pipeline(batch.pipeline));
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                observed.pipeline_sets += 1;
+            }
         }
         if delta.material_bind_group {
             let material_bind_group = submissions.bind_group(batch.material_bind_group);
             pass.set_bind_group(1, &**material_bind_group, &[]);
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                observed.material_bind_group_sets += 1;
+            }
         }
         if delta.object_bind_group {
             pass.set_bind_group(
@@ -156,21 +168,39 @@ fn submit_gpu_indexed_indirect<'pass>(
                 submissions.prepared_bind_group(batch.object_bind_group),
                 &[],
             );
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                observed.object_bind_group_sets += 1;
+            }
         }
         if delta.vertex_buffers {
             for (binding, &slot) in batch.vertex_buffers.iter().enumerate() {
                 let buffer = submissions.buffer(slot);
                 pass.set_vertex_buffer(binding as u32, buffer.slice(..));
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    observed.vertex_buffer_sets += 1;
+                }
             }
         }
         if delta.index_buffer {
             let index_buffer = submissions.buffer(batch.index_buffer);
             pass.set_index_buffer(index_buffer.slice(..), batch.index_format);
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                observed.index_buffer_sets += 1;
+            }
         }
 
         let indirect_arguments = submissions.buffer(batch.indirect_arguments);
         pass.draw_indexed_indirect(indirect_arguments, batch.indirect_offset);
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            observed.gpu_indexed_indirect_draws += 1;
+        }
     }
+    #[cfg(feature = "rdg_bench_support")]
+    submissions.record_mesh_submissions(observed);
 }
 
 /// Preserve the CPU-direct backend's original zero-copy command slice and
@@ -191,11 +221,17 @@ fn submit_cpu_direct<'pass>(
     let mut cur_vertex_b: [Option<DrawBufferSlot>; 8] = [None; 8];
     let mut cur_index_b: Option<(DrawBufferSlot, wgpu::IndexFormat)> = None;
     let mut cur_stencil: Option<u32> = None;
+    #[cfg(feature = "rdg_bench_support")]
+    let mut observed = RdgMeshSubmissionSnapshot::default();
 
     for cmd in commands {
         if Some(cmd.pipeline_id) != cur_pipeline {
             pass.set_pipeline(pipeline_cache.get_render_pipeline(cmd.pipeline_id));
             cur_pipeline = Some(cmd.pipeline_id);
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                observed.pipeline_sets += 1;
+            }
         }
 
         if let Some(slot) = cmd.bind_group_1
@@ -204,6 +240,10 @@ fn submit_cpu_direct<'pass>(
             let bind_group = submissions.bind_group(slot);
             pass.set_bind_group(1, &**bind_group, &[]);
             cur_bg1 = Some(slot);
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                observed.material_bind_group_sets += 1;
+            }
         }
 
         {
@@ -212,6 +252,10 @@ fn submit_cpu_direct<'pass>(
             // Object bind groups are often shared across instances with
             // different dynamic offsets, so this remains unconditional.
             pass.set_bind_group(2, &**bind_group, &[offset]);
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                observed.object_bind_group_sets += 1;
+            }
         }
 
         if cmd.stencil_reference != cur_stencil {
@@ -226,6 +270,10 @@ fn submit_cpu_direct<'pass>(
                 let buffer = submissions.buffer(slot);
                 pass.set_vertex_buffer(binding as u32, buffer.slice(..));
                 cur_vertex_b[binding] = Some(slot);
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    observed.vertex_buffer_sets += 1;
+                }
             }
         }
 
@@ -234,12 +282,26 @@ fn submit_cpu_direct<'pass>(
                 let buffer = submissions.buffer(slot);
                 pass.set_index_buffer(buffer.slice(..), format);
                 cur_index_b = Some((slot, format));
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    observed.index_buffer_sets += 1;
+                }
             }
             pass.draw_indexed(0..count, 0, cmd.instance_range.clone());
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                observed.cpu_indexed_draws += 1;
+            }
         } else {
             pass.draw(cmd.vertex_range.clone(), cmd.instance_range.clone());
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                observed.cpu_nonindexed_draws += 1;
+            }
         }
     }
+    #[cfg(feature = "rdg_bench_support")]
+    submissions.record_mesh_submissions(observed);
 }
 
 #[cfg(test)]
