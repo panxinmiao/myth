@@ -3817,7 +3817,13 @@ impl<'a> RenderGraph<'a> {
         self.storage
             .queue_write_batch
             .flush_pending_queue_writes(queue);
-        queue.submit(std::iter::once(command_buffer));
+        {
+            #[cfg(feature = "rdg_bench_support")]
+            let _timing = self
+                .renderer_diagnostics
+                .map(|diagnostics| diagnostics.detail_timer(RdgDetailPhase::QueueSubmit));
+            queue.submit(std::iter::once(command_buffer));
+        }
         self.storage.submission_phase = GraphSubmissionPhase::Submitted;
         // Queue acceptance transfers staging ownership to wgpu. Release our
         // attempt-local handles before returning publication authority.

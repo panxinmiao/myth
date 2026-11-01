@@ -4814,8 +4814,13 @@ impl<'a> FrameComposer<'a> {
 
             rdg_diagnostics.enter_phase(RdgFramePhase::Submit);
             rdg_diagnostics.preflight_queue_submission();
+            let command_buffer = {
+                #[cfg(feature = "rdg_bench_support")]
+                let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::EncoderFinish);
+                encoder.finish()
+            };
             let Ok(submission_receipt) =
-                graph.submit_command_buffer(&self.ctx.wgpu_ctx.queue, encoder.finish())
+                graph.submit_command_buffer(&self.ctx.wgpu_ctx.queue, command_buffer)
             else {
                 if frame_readback_recorded {
                     self.ctx.frame_readback.rollback_recorded();

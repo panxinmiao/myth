@@ -707,11 +707,13 @@ pub enum RdgDetailPhase {
     PipelineCoordinate,
     PipelineFeatureFinalize,
     PipelineFinalize,
+    EncoderFinish,
+    QueueSubmit,
 }
 
 #[cfg(feature = "rdg_bench_support")]
 impl RdgDetailPhase {
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 23;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::GpuBackendSelection,
@@ -735,6 +737,8 @@ impl RdgDetailPhase {
         Self::PipelineCoordinate,
         Self::PipelineFeatureFinalize,
         Self::PipelineFinalize,
+        Self::EncoderFinish,
+        Self::QueueSubmit,
     ];
 
     const fn timing_index(self) -> usize {
@@ -760,6 +764,8 @@ impl RdgDetailPhase {
             Self::PipelineCoordinate => 18,
             Self::PipelineFeatureFinalize => 19,
             Self::PipelineFinalize => 20,
+            Self::EncoderFinish => 21,
+            Self::QueueSubmit => 22,
         }
     }
 }
