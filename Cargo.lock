@@ -2528,6 +2528,7 @@ dependencies = [
  "rustc-hash 2.1.2",
  "slotmap",
  "uuid",
+ "web-time",
  "wgpu",
 ]
 

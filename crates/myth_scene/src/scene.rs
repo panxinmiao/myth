@@ -43,6 +43,68 @@ use rustc_hash::FxHashSet;
 use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap};
 
 static NEXT_SCENE_ID: AtomicU32 = AtomicU32::new(1);
+
+/// Benchmark-only consecutive sections of one completed simulation update.
+/// Timer storage and reads are absent without `scene_bench_support`.
+#[cfg(feature = "scene_bench_support")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SceneUpdateTimings {
+    pub elapsed_ns: [u64; 10],
+    pub behavior_instances: usize,
+    pub behavior_classes_sampled: bool,
+    pub behavior_classes: [BehaviorClassTiming; 16],
+}
+
+/// Actual Update callback costs on sparse sampled updates, excluding scheduler
+/// world-matrix refreshes. The final slot aggregates types beyond fifteen.
+#[cfg(feature = "scene_bench_support")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BehaviorClassTiming {
+    pub name: &'static str,
+    pub calls: u32,
+    pub elapsed_ns: u64,
+}
+
+#[cfg(feature = "scene_bench_support")]
+impl SceneUpdateTimings {
+    pub const SECTION_NAMES: [&'static str; 10] = [
+        "initial_transforms",
+        "begin_behaviors",
+        "before_animation_behaviors",
+        "animations",
+        "after_animation_behaviors",
+        "finish_behaviors",
+        "final_transforms",
+        "skeletons",
+        "morph_weights",
+        "shader_defines",
+    ];
+}
+
+#[cfg(feature = "scene_bench_support")]
+struct SceneUpdateProbe {
+    last: web_time::Instant,
+    sample: SceneUpdateTimings,
+}
+
+#[cfg(feature = "scene_bench_support")]
+impl SceneUpdateProbe {
+    fn new() -> Self {
+        Self {
+            last: web_time::Instant::now(),
+            sample: SceneUpdateTimings::default(),
+        }
+    }
+
+    fn mark(&mut self, index: usize) {
+        let now = web_time::Instant::now();
+        self.sample.elapsed_ns[index] = now
+            .saturating_duration_since(self.last)
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+        self.last = now;
+    }
+}
 const SCENE_FRONTEND_AUTO_TRIM_IDLE_ACKNOWLEDGEMENTS: u16 = 300;
 
 /// Trait for scene update logic.
@@ -67,6 +129,12 @@ const SCENE_FRONTEND_AUTO_TRIM_IDLE_ACKNOWLEDGEMENTS: u16 = 300;
 /// }
 /// ```
 pub trait SceneLogic: Any + Send + Sync + 'static {
+    /// Concrete callback identity for sparse benchmark attribution only.
+    #[cfg(feature = "scene_bench_support")]
+    fn bench_type_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Compatibility update hook. New behaviors can implement `update_context`.
     fn update(&mut self, _scene: &mut Scene, _input: &Input, _dt: f32) {}
 
@@ -534,6 +602,12 @@ pub struct Scene {
 
     // === Scene Logic System ===
     pub(crate) behaviors: crate::behavior::BehaviorStorage,
+    #[cfg(feature = "scene_bench_support")]
+    latest_scene_update_timings: Option<SceneUpdateTimings>,
+    #[cfg(feature = "scene_bench_support")]
+    bench_update_count: u64,
+    #[cfg(feature = "scene_bench_support")]
+    bench_behavior_classes: Option<[BehaviorClassTiming; 16]>,
 }
 
 impl Default for Scene {
@@ -608,6 +682,12 @@ impl Scene {
             render_preparation: RenderPreparationState::default(),
 
             behaviors: crate::behavior::BehaviorStorage::default(),
+            #[cfg(feature = "scene_bench_support")]
+            latest_scene_update_timings: None,
+            #[cfg(feature = "scene_bench_support")]
+            bench_update_count: 0,
+            #[cfg(feature = "scene_bench_support")]
+            bench_behavior_classes: None,
         }
     }
 
@@ -2307,18 +2387,37 @@ impl Scene {
             log::warn!("Ignoring recursive scene simulation update from a behavior callback");
             return;
         }
+        #[cfg(feature = "scene_bench_support")]
+        let mut probe = SceneUpdateProbe::new();
+        #[cfg(feature = "scene_bench_support")]
+        {
+            self.bench_update_count = self.bench_update_count.wrapping_add(1);
+            self.bench_behavior_classes =
+                (self.bench_update_count % 120 == 0).then(Default::default);
+        }
         self.update_matrix_world();
+        #[cfg(feature = "scene_bench_support")]
+        probe.mark(0);
         // 1. Execute native behaviors before animation in authored order.
         let mut behaviors = self.begin_behavior_tick();
+        #[cfg(feature = "scene_bench_support")]
+        {
+            probe.sample.behavior_instances = behaviors.len();
+            probe.mark(1);
+        }
         self.run_behavior_phase(
             &mut behaviors,
             crate::BehaviorPhase::BeforeAnimation,
             input,
             dt,
         );
+        #[cfg(feature = "scene_bench_support")]
+        probe.mark(2);
 
         // 2. Animation system update (modifies node Transform)
         self.update_animations(dt);
+        #[cfg(feature = "scene_bench_support")]
+        probe.mark(3);
 
         // 3. Late behaviors observe animated poses and can apply final adjustments.
         self.run_behavior_phase(
@@ -2327,13 +2426,61 @@ impl Scene {
             input,
             dt,
         );
+        #[cfg(feature = "scene_bench_support")]
+        probe.mark(4);
         self.finish_behavior_tick(behaviors, input);
+        #[cfg(feature = "scene_bench_support")]
+        probe.mark(5);
 
         // 4. Refresh derived state consumed by rendering.
         self.refresh_behavior_world_matrices();
+        #[cfg(feature = "scene_bench_support")]
+        probe.mark(6);
         self.update_skeletons();
+        #[cfg(feature = "scene_bench_support")]
+        probe.mark(7);
         self.sync_morph_weights();
+        #[cfg(feature = "scene_bench_support")]
+        probe.mark(8);
         self.sync_shader_defines();
+        #[cfg(feature = "scene_bench_support")]
+        {
+            probe.mark(9);
+            if let Some(classes) = self.bench_behavior_classes.take() {
+                probe.sample.behavior_classes_sampled = true;
+                probe.sample.behavior_classes = classes;
+            }
+            self.latest_scene_update_timings = Some(probe.sample);
+        }
+    }
+
+    /// Last completed simulation update; render-only preparation never replaces it.
+    #[cfg(feature = "scene_bench_support")]
+    #[must_use]
+    pub fn latest_scene_update_timings(&self) -> Option<SceneUpdateTimings> {
+        self.latest_scene_update_timings
+    }
+
+    #[cfg(feature = "scene_bench_support")]
+    pub(crate) fn behavior_bench_sampling_active(&self) -> bool {
+        self.bench_behavior_classes.is_some()
+    }
+
+    #[cfg(feature = "scene_bench_support")]
+    pub(crate) fn record_behavior_bench(&mut self, name: &'static str, elapsed_ns: u64) {
+        let Some(classes) = self.bench_behavior_classes.as_mut() else {
+            return;
+        };
+        let named = &mut classes[..15];
+        let index = named
+            .iter()
+            .position(|entry| entry.name == name)
+            .or_else(|| named.iter().position(|entry| entry.name.is_empty()))
+            .unwrap_or(15);
+        let entry = &mut classes[index];
+        entry.name = if index == 15 { "<other>" } else { name };
+        entry.calls = entry.calls.saturating_add(1);
+        entry.elapsed_ns = entry.elapsed_ns.saturating_add(elapsed_ns);
     }
 
     /// Refreshes derived scene state without executing logic or advancing animation.

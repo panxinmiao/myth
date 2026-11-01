@@ -26,9 +26,11 @@ bytemuck = { workspace = true }
 bitflags = { workspace = true }
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
+web-time = { workspace = true, optional = true }
 
 [features]
 default = []
+scene_bench_support = ["dep:web-time"]
 terrain = ["myth_resources/terrain"]
 deadlock_detection = [
     "parking_lot/deadlock_detection",

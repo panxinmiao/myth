@@ -517,6 +517,13 @@ impl Scene {
         input: &Input,
         dt: f32,
     ) -> bool {
+        #[cfg(feature = "scene_bench_support")]
+        let bench = if stage == BehaviorStage::Update && self.behavior_bench_sampling_active() {
+            let name = instance.logic.bench_type_name();
+            Some((name, web_time::Instant::now()))
+        } else {
+            None
+        };
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut context = BehaviorContext {
                 scene: self,
@@ -530,6 +537,11 @@ impl Scene {
                 BehaviorStage::Stop => instance.logic.on_stop(&mut context),
             }
         }));
+        #[cfg(feature = "scene_bench_support")]
+        if let Some((name, started)) = bench {
+            let elapsed_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            self.record_behavior_bench(name, elapsed_ns);
+        }
         let error = match outcome {
             Ok(Ok(())) => return true,
             Ok(Err(error)) => error.0,

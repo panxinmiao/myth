@@ -272,6 +272,9 @@ impl From<Option<TextureSource>> for TextureSlot {
 #[derive(Default)]
 pub struct MaterialPublicationGate {
     lock: RwLock<()>,
+    // Even values identify completed publication windows; odd values mean a
+    // writer may be changing any component, including uniform-only state.
+    revision: AtomicU64,
 }
 
 impl std::fmt::Debug for MaterialPublicationGate {
@@ -290,7 +293,22 @@ impl MaterialPublicationGate {
     pub fn new() -> Self {
         Self {
             lock: RwLock::new(()),
+            revision: AtomicU64::new(0),
         }
+    }
+
+    /// Observes a completed publication revision without acquiring a lock.
+    ///
+    /// `None` means a writer is active. A later writer can invalidate a `Some`
+    /// observation immediately; use it only to revalidate a cache whose values
+    /// and revision were captured together under [`Self::read`]. The revision
+    /// covers every write transaction, even one that leaves values unchanged,
+    /// and is independent of the material's pipeline epoch.
+    #[inline]
+    #[must_use]
+    pub fn idle_revision(&self) -> Option<u64> {
+        let revision = self.revision.load(Ordering::Acquire);
+        (revision & 1 == 0).then_some(revision)
     }
 
     /// Waits for any in-flight mutation and enters a coherent read window.
@@ -299,6 +317,7 @@ impl MaterialPublicationGate {
     pub fn read(&self) -> MaterialPublicationReadGuard<'_> {
         MaterialPublicationReadGuard {
             _guard: self.lock.read(),
+            revision: &self.revision,
         }
     }
 
@@ -311,7 +330,10 @@ impl MaterialPublicationGate {
     pub fn try_read(&self) -> Option<MaterialPublicationReadGuard<'_>> {
         self.lock
             .try_read()
-            .map(|guard| MaterialPublicationReadGuard { _guard: guard })
+            .map(|guard| MaterialPublicationReadGuard {
+                _guard: guard,
+                revision: &self.revision,
+            })
     }
 
     /// Begins one material mutation transaction.
@@ -323,8 +345,19 @@ impl MaterialPublicationGate {
     #[inline]
     #[must_use]
     pub fn write(&self) -> MaterialPublicationWriteGuard<'_> {
+        let guard = self.lock.write();
+        let completed_revision = self
+            .revision
+            .load(Ordering::Relaxed)
+            .checked_add(2)
+            .expect("material publication revision exhausted");
+        // Acquire prevents component work from moving before the active-writer
+        // marker. The exclusive lock serializes all revision transitions.
+        self.revision.fetch_add(1, Ordering::AcqRel);
         MaterialPublicationWriteGuard {
-            _guard: self.lock.write(),
+            _guard: guard,
+            revision: &self.revision,
+            completed_revision,
         }
     }
 }
@@ -332,9 +365,17 @@ impl MaterialPublicationGate {
 /// Read side of a coherent material publication window.
 pub struct MaterialPublicationReadGuard<'a> {
     _guard: RwLockReadGuard<'a, ()>,
+    revision: &'a AtomicU64,
 }
 
 impl MaterialPublicationReadGuard<'_> {
+    /// Revision corresponding to component values read while this guard is held.
+    #[inline]
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     /// Acquires the epoch paired with a writer's Release publication.
     #[inline]
     #[must_use]
@@ -346,6 +387,8 @@ impl MaterialPublicationReadGuard<'_> {
 /// Write side of a coherent material publication transaction.
 pub struct MaterialPublicationWriteGuard<'a> {
     _guard: RwLockWriteGuard<'a, ()>,
+    revision: &'a AtomicU64,
+    completed_revision: u64,
 }
 
 impl MaterialPublicationWriteGuard<'_> {
@@ -353,6 +396,16 @@ impl MaterialPublicationWriteGuard<'_> {
     #[inline]
     pub fn publish_epoch(&self, epoch: &AtomicU64) {
         epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Drop for MaterialPublicationWriteGuard<'_> {
+    fn drop(&mut self) {
+        // Component guards must finalize before this guard. Publish the new
+        // revision before unlocking so the next writer always starts from an
+        // even revision; the component state is already complete at this point.
+        self.revision
+            .store(self.completed_revision, Ordering::Release);
     }
 }
 
@@ -416,9 +469,11 @@ mod publication_tests {
     fn publication_gate_fails_fast_while_writing_and_acquires_epoch_after_publish() {
         let gate = MaterialPublicationGate::new();
         let epoch = AtomicU64::new(7);
+        let initial_revision = gate.idle_revision().expect("new gate is idle");
 
         let writer = gate.write();
         assert!(gate.try_read().is_none());
+        assert_eq!(gate.idle_revision(), None);
         writer.publish_epoch(&epoch);
         drop(writer);
 
@@ -426,6 +481,8 @@ mod publication_tests {
             .try_read()
             .expect("published material should be readable");
         assert_eq!(reader.acquire_epoch(&epoch), 8);
+        assert_eq!(reader.revision(), initial_revision + 2);
+        assert_eq!(gate.idle_revision(), Some(reader.revision()));
     }
 
     #[test]
@@ -442,13 +499,16 @@ mod publication_tests {
         let mut guard = MaterialUniformGuard::new(publication, buffer);
         guard[0] = 2;
         assert!(gate.try_read().is_none());
+        assert_eq!(gate.idle_revision(), None);
         drop(guard);
 
-        let _reader = gate
+        let reader = gate
             .try_read()
             .expect("publication gate must release after the buffer guard");
         assert_eq!(uniforms.version(), 1);
         assert_eq!(uniforms.read()[0], 2);
+        assert_eq!(reader.revision(), 2);
+        assert_eq!(gate.idle_revision(), Some(reader.revision()));
     }
 
     #[test]

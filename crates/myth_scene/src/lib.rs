@@ -19,6 +19,8 @@ pub mod node;
 pub mod node_editor;
 pub mod outline;
 pub mod scene;
+#[cfg(feature = "scene_bench_support")]
+pub use scene::{BehaviorClassTiming, SceneUpdateTimings};
 pub mod scene_frame;
 pub mod scene_hit;
 pub mod sequence;
