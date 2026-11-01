@@ -218,6 +218,7 @@ fn submit_cpu_direct<'pass>(
 
     let mut cur_pipeline: Option<RenderPipelineId> = None;
     let mut cur_bg1: Option<DrawBindGroupSlot> = None;
+    let mut cur_bg2: Option<(DrawBindGroupSlot, u32)> = None;
     let mut cur_vertex_b: [Option<DrawBufferSlot>; 8] = [None; 8];
     let mut cur_index_b: Option<(DrawBufferSlot, wgpu::IndexFormat)> = None;
     let mut cur_stencil: Option<u32> = None;
@@ -246,12 +247,14 @@ fn submit_cpu_direct<'pass>(
             }
         }
 
-        {
+        if cur_bg2 != Some(cmd.bind_group_2) {
             let (slot, offset) = cmd.bind_group_2;
             let bind_group = submissions.bind_group(slot);
-            // Object bind groups are often shared across instances with
-            // different dynamic offsets, so this remains unconditional.
+            // A shared binding with a different offset still selects a
+            // different object. Elide only the exact unchanged pair; each
+            // CPU stream starts with no inherited object state.
             pass.set_bind_group(2, &**bind_group, &[offset]);
+            cur_bg2 = Some(cmd.bind_group_2);
             #[cfg(feature = "rdg_bench_support")]
             {
                 observed.object_bind_group_sets += 1;

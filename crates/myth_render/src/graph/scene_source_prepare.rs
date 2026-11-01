@@ -10,8 +10,8 @@
 //! 3. [`SceneSourcePrepareStore::plan`] assigns stable owners to shared
 //!    skeleton uploads without depending on hash-table iteration order.
 //! 4. [`SceneSourcePrepareStore::materialize`] is the sole mutable GPU-resource
-//!    owner. It allocates model slots in source order, performs one model-buffer
-//!    flush, uploads unique skeletons, and prepares object BindGroups.
+//!    owner. It allocates unique model slots in first-source order, performs
+//!    one model-buffer flush, uploads unique skeletons, and prepares object BindGroups.
 //! 5. [`SceneSourcePrepareStore::finalize`] publishes compact prepared-source
 //!    IDs and graph-attempt physical owners only after a final drift check.
 //!
@@ -21,7 +21,7 @@
 
 use std::num::NonZeroU32;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(test)]
 use slotmap::{Key, KeyData};
 
@@ -31,8 +31,9 @@ use myth_scene::{NodeHandle, Scene, SkeletonKey};
 
 use super::asset_frame::{GeometryFrameId, GeometryFrameResolver, ObjectInterfaceStore};
 use super::capacity::{
-    CapacityUsage, estimated_hash_set_footprint, shrink_hash_set_by_family_ratio,
-    shrink_vec_by_family_ratio, vec_footprint,
+    CapacityUsage, estimated_hash_map_footprint, estimated_hash_set_footprint,
+    shrink_hash_map_by_family_ratio, shrink_hash_set_by_family_ratio, shrink_vec_by_family_ratio,
+    vec_footprint,
 };
 use super::extracted::ExtractedScene;
 use super::frame::{
@@ -44,6 +45,7 @@ use super::view_pose::ViewPoseHistory;
 
 const SCENE_SOURCE_RECIPE_BASELINE: usize = 512;
 const SCENE_SOURCE_SKELETON_BASELINE: usize = 32;
+type ModelUniformKey = [u8; std::mem::size_of::<DynamicModelUniforms>()];
 
 /// Dense graph-attempt identity of one gathered source recipe.
 ///
@@ -134,6 +136,10 @@ pub(crate) struct SceneSourcePrepareStore {
     source_domain_len: usize,
     skeleton_lookup: FxHashSet<SkeletonKey>,
     skeleton_plan: Vec<SkeletonKey>,
+    /// Read-only model payloads may share an offset within this attempt only.
+    /// Full-byte equality includes previous transforms, normals and tint;
+    /// hash collisions cannot make distinct uniforms share a slot.
+    model_uniform_lookup: FxHashMap<ModelUniformKey, u32>,
     allocations: Vec<AllocatedSceneSource>,
     materialized: Vec<MaterializedSceneSource>,
     phase: SceneSourcePreparePhase,
@@ -158,6 +164,7 @@ impl SceneSourcePrepareStore {
             source_domain_len: 0,
             skeleton_lookup: FxHashSet::default(),
             skeleton_plan: Vec::with_capacity(SCENE_SOURCE_SKELETON_BASELINE),
+            model_uniform_lookup: FxHashMap::default(),
             allocations: Vec::with_capacity(SCENE_SOURCE_RECIPE_BASELINE),
             materialized: Vec::with_capacity(SCENE_SOURCE_RECIPE_BASELINE),
             phase: SceneSourcePreparePhase::Empty,
@@ -260,6 +267,7 @@ impl SceneSourcePrepareStore {
         debug_assert!(self.skeleton_plan.is_empty());
         debug_assert!(self.allocations.is_empty());
         debug_assert!(self.materialized.is_empty());
+        debug_assert!(self.model_uniform_lookup.is_empty());
 
         self.recipes.reserve(self.live_sources.len());
         let mut previous = None;
@@ -349,8 +357,8 @@ impl SceneSourcePrepareStore {
 
     /// Materialize all source-local GPU state through one serial typed owner.
     ///
-    /// Model slots are allocated in recipe order and flushed once before any
-    /// object BindGroup observes the model buffer. Skeletons are uploaded once
+    /// Unique model slots are allocated in first-recipe order and flushed once
+    /// before any object BindGroup observes the model buffer. Skeletons are uploaded once
     /// in their stable planned order. Morph packing mutates only this view's
     /// attempted GPU payload; author Scene state and committed history stay read-only.
     pub(crate) fn materialize(
@@ -376,7 +384,13 @@ impl SceneSourcePrepareStore {
             // records. Reserving a model slot is harmless if a source drifts
             // afterward: the mutable Scene check below gates object work and
             // the pipeline epoch gate remains the sole publication point.
-            let dynamic_offset = resource_manager.allocate_model_uniform(recipe.model_uniform);
+            // Sources only read this frozen payload after allocation. Sharing
+            // an exact byte-identical model slot does not merge source/pose
+            // identities or their independently prepared object BindGroups.
+            let dynamic_offset = *self
+                .model_uniform_lookup
+                .entry(bytemuck::cast(recipe.model_uniform))
+                .or_insert_with(|| resource_manager.allocate_model_uniform(recipe.model_uniform));
             self.allocations.push(AllocatedSceneSource {
                 recipe: recipe.id,
                 dynamic_offset,
@@ -528,6 +542,7 @@ impl SceneSourcePrepareStore {
         self.allocations.clear();
         self.skeleton_plan.clear();
         self.skeleton_lookup.clear();
+        self.model_uniform_lookup.clear();
         self.recipes.clear();
         self.live_sources.clear();
         self.gpu_only_sources.clear();
@@ -558,6 +573,7 @@ impl SceneSourcePrepareStore {
             + vec_footprint(&self.recipes, SCENE_SOURCE_RECIPE_BASELINE)
             + estimated_hash_set_footprint(&self.skeleton_lookup, SCENE_SOURCE_SKELETON_BASELINE)
             + vec_footprint(&self.skeleton_plan, SCENE_SOURCE_SKELETON_BASELINE)
+            + estimated_hash_map_footprint(&self.model_uniform_lookup, SCENE_SOURCE_RECIPE_BASELINE)
             + vec_footprint(&self.allocations, SCENE_SOURCE_RECIPE_BASELINE)
             + vec_footprint(&self.materialized, SCENE_SOURCE_RECIPE_BASELINE)
     }
@@ -593,6 +609,12 @@ impl SceneSourcePrepareStore {
             target_bytes,
             retained_bytes,
         );
+        shrink_hash_map_by_family_ratio(
+            &mut self.model_uniform_lookup,
+            SCENE_SOURCE_RECIPE_BASELINE,
+            target_bytes,
+            retained_bytes,
+        );
         shrink_vec_by_family_ratio(
             &mut self.allocations,
             SCENE_SOURCE_RECIPE_BASELINE,
@@ -618,6 +640,7 @@ impl SceneSourcePrepareStore {
             && self.source_domain_len == 0
             && self.skeleton_lookup.is_empty()
             && self.skeleton_plan.is_empty()
+            && self.model_uniform_lookup.is_empty()
             && self.allocations.is_empty()
             && self.materialized.is_empty()
     }

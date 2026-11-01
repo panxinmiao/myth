@@ -60,6 +60,7 @@ pub(crate) struct MaterialPipelineSnapshot {
     shader_name: &'static str,
     shader_template: Option<&'static str>,
     shader_template_mode: ShaderTemplateMode,
+    shader_template_identity: Option<u64>,
     depth_shader_template: Option<&'static str>,
     depth_shader_template_identity: Option<u64>,
     shader_defines: ShaderDefines,
@@ -69,13 +70,21 @@ impl MaterialPipelineSnapshot {
     #[must_use]
     pub(crate) fn capture(material: &Material) -> Self {
         let depth_shader_template = material.depth_shader_template();
+        let shader_template = material.shader_template();
+        let shader_template_mode = material.shader_template_mode();
         Self {
             settings: material.settings(),
             overrides: material.pipeline_overrides(),
             use_transmission: material.use_transmission(),
             shader_name: material.shader_name(),
-            shader_template: material.shader_template(),
-            shader_template_mode: material.shader_template_mode(),
+            shader_template,
+            shader_template_mode,
+            shader_template_identity: shader_template.map(|source| {
+                crate::pipeline::shader_manager::hash_inline_template_identity(
+                    source,
+                    shader_template_mode,
+                )
+            }),
             depth_shader_template,
             depth_shader_template_identity: depth_shader_template.map(|source| {
                 crate::pipeline::shader_manager::hash_inline_template_identity(
@@ -118,6 +127,15 @@ impl MaterialPipelineSnapshot {
     #[inline]
     pub(crate) const fn shader_template_mode(&self) -> ShaderTemplateMode {
         self.shader_template_mode
+    }
+
+    /// Inline shader bytes belong to this immutable material generation.
+    /// Named sources still consult the manager so registered overrides remain
+    /// visible without requiring a material mutation.
+    pub(crate) fn shader_identity(&self, manager: &crate::pipeline::ShaderManager) -> u64 {
+        self.shader_template_identity.unwrap_or_else(|| {
+            manager.source_identity_hash(crate::pipeline::ShaderSource::File(self.shader_name))
+        })
     }
 
     /// A material-specific depth source is part of the immutable pipeline
@@ -1929,6 +1947,34 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn main_shader_identity_keeps_inline_sources_and_observes_named_overrides() {
+        let custom = Material::new_custom(CoverageFixtureMaterial::default());
+        let inline = MaterialPipelineSnapshot::capture(&custom);
+        let named = MaterialPipelineSnapshot::capture(&Material::new_unlit(glam::Vec4::ONE));
+        let mut manager = crate::pipeline::ShaderManager::new();
+        let inline_source = crate::pipeline::ShaderSource::Inline {
+            name: inline.shader_name(),
+            source: inline.shader_template().unwrap(),
+            mode: inline.shader_template_mode(),
+        };
+        let inline_identity = manager.source_identity_hash(inline_source);
+        let named_identity = named.shader_identity(&manager);
+        assert_eq!(inline.shader_identity(&manager), inline_identity);
+
+        manager.register_template(
+            inline.shader_name(),
+            "// override with the same inline name",
+        );
+        manager.register_template(named.shader_name(), "// changed named source");
+        assert_eq!(inline.shader_identity(&manager), inline_identity);
+        assert_ne!(named.shader_identity(&manager), named_identity);
+        assert_eq!(
+            named.shader_identity(&manager),
+            manager.source_identity_hash(crate::pipeline::ShaderSource::File(named.shader_name()))
+        );
     }
 
     const ASSET_VERSION: u32 = 7;

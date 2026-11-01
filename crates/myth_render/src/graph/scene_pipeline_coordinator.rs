@@ -401,13 +401,12 @@ fn gather_main_plan(
                 let depth = (camera.view_matrix * resolved.item.world_matrix.w_axis).z + bias;
                 depth.is_finite().then_some(depth)
             });
-        let shader_source = material_shader_source(material_pipeline);
         let shader_source_identity = store.material_shader_source_identity(
             intent.material_handle,
             resolved.material.asset_version(),
             resolved.material.asset_identity(),
             resolved.material.material_version(),
-            || shader_manager.source_identity_hash(shader_source),
+            || material_pipeline.shader_identity(shader_manager),
         );
         let key = FastPipelineKey {
             material_handle: intent.material_handle,
@@ -1299,8 +1298,7 @@ fn main_request_matches_source(
         && key.scene_defines_hash == scene_defines_hash
         && key.pipeline_settings_version == pipeline_settings_version
         && key.shader_source_identity
-            == shader_manager
-                .source_identity_hash(material_shader_source(resolved.material.pipeline()))
+            == resolved.material.pipeline().shader_identity(shader_manager)
         && key.taa_enabled == matches!(camera.aa_mode, AntiAliasingMode::TAA { .. });
     #[cfg(feature = "debug_view")]
     let matches = matches
