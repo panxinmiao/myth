@@ -2230,6 +2230,7 @@ dependencies = [
  "env_logger",
  "getrandom 0.4.2",
  "glam",
+ "js-sys",
  "log",
  "myth_animation",
  "myth_assets",

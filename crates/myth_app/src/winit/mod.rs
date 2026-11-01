@@ -246,6 +246,40 @@ impl PendingWebResize {
 // Window Trait Implementation for winit::Window
 // ============================================================================
 
+/// Requests capture for this canvas and retains a modern browser's completion
+/// promise. `None` means this canvas already owns capture or the browser uses
+/// the legacy event-only API; acquisition still requires its DOM receipt.
+#[cfg(target_arch = "wasm32")]
+pub fn request_browser_pointer_lock(
+    canvas: &web_sys::HtmlCanvasElement,
+) -> Result<Option<js_sys::Promise>, PlatformError> {
+    use wasm_bindgen::JsCast;
+
+    let document = canvas
+        .owner_document()
+        .ok_or_else(|| PlatformError::WindowHandle("pointer-lock canvas has no document".into()))?;
+    let element: web_sys::Element = canvas.clone().into();
+    if let Some(owner) = document.pointer_lock_element() {
+        return if owner == element {
+            Ok(None)
+        } else {
+            Err(PlatformError::WindowHandle(
+                "another canvas already owns pointer lock".into(),
+            ))
+        };
+    }
+    // Some web-sys bindings expose requestPointerLock as returning void even
+    // when the browser returns a rejecting Promise. Keep that completion value.
+    let target: &JsValue = canvas.as_ref();
+    let request = js_sys::Reflect::get(target, &JsValue::from_str("requestPointerLock"))
+        .and_then(|value| value.dyn_into::<js_sys::Function>())
+        .map_err(|error| PlatformError::WindowHandle(format!("pointer-lock API: {error:?}")))?;
+    let result = request
+        .call0(target)
+        .map_err(|error| PlatformError::WindowHandle(format!("pointer-lock request: {error:?}")))?;
+    Ok(result.dyn_into::<js_sys::Promise>().ok())
+}
+
 impl WindowTrait for Window {
     fn set_title(&self, title: &str) {
         Window::set_title(self, title);
@@ -289,7 +323,12 @@ impl WindowTrait for Window {
                                 "browser document is unavailable for pointer-lock release".into(),
                             )
                         })?;
-                    document.exit_pointer_lock();
+                    if let Some(canvas) = self.canvas() {
+                        let element: web_sys::Element = canvas.into();
+                        if document.pointer_lock_element().as_ref() == Some(&element) {
+                            document.exit_pointer_lock();
+                        }
+                    }
                 }
                 CursorCaptureMode::Locked => {
                     let canvas = self.canvas().ok_or_else(|| {
@@ -297,7 +336,16 @@ impl WindowTrait for Window {
                             "winit Web window has no canvas for pointer lock".into(),
                         )
                     })?;
-                    canvas.request_pointer_lock();
+                    if let Some(pending) = request_browser_pointer_lock(&canvas)? {
+                        wasm_bindgen_futures::spawn_local(async move {
+                            if let Err(error) = wasm_bindgen_futures::JsFuture::from(pending).await
+                            {
+                                // Keep the browser's pointerlockerror receipt available
+                                // without leaking a rejected request to the page.
+                                log::warn!("Browser pointer-lock request failed: {error:?}");
+                            }
+                        });
+                    }
                 }
             }
             // Browser acquisition is asynchronous. Callers that need to know
