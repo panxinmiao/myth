@@ -39,6 +39,8 @@ use myth_core::{Error, PlatformError};
 use myth_render::settings::{RendererInitConfig, RendererSettings};
 
 pub mod input_adapter;
+#[cfg(target_arch = "wasm32")]
+mod web_cursor;
 
 // ============================================================================
 // Device Detection (WASM / Native)
@@ -302,10 +304,18 @@ impl WindowTrait for Window {
     }
 
     fn set_cursor_visible(&self, visible: bool) {
+        #[cfg(target_arch = "wasm32")]
+        if web_cursor::defer(self, Some(visible), None) {
+            return;
+        }
         Window::set_cursor_visible(self, visible);
     }
 
     fn set_cursor_icon(&self, icon: CursorIcon) {
+        #[cfg(target_arch = "wasm32")]
+        if web_cursor::defer(self, None, Some(icon)) {
+            return;
+        }
         Window::set_cursor(self, winit_cursor_icon(icon));
     }
 
@@ -779,7 +789,7 @@ impl<H: AppHandler> AppRunner<H> {
             if let Err(error) = window.set_cursor_capture(CursorCaptureMode::None) {
                 log::warn!("Failed to release cursor capture while pausing: {error}");
             }
-            window.set_cursor_visible(true);
+            WindowTrait::set_cursor_visible(window.as_ref(), true);
         }
 
         self.synchronize_engine_lifecycle();
@@ -974,6 +984,7 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
             .expect("Failed to create window");
         H::on_window_created(&window);
         let window = Arc::new(window);
+        web_cursor::register(&window);
         self.window = Some(window.clone());
 
         log::info!("Initializing WebGPU Renderer Backend...");
