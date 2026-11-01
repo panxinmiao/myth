@@ -290,7 +290,11 @@ fn submit_cpu_direct<'pass>(
                     observed.index_buffer_sets += 1;
                 }
             }
-            pass.draw_indexed(0..count, 0, cmd.instance_range.clone());
+            pass.draw_indexed(
+                cmd.index_first..cmd.index_first + count,
+                0,
+                cmd.instance_range.clone(),
+            );
             #[cfg(feature = "rdg_bench_support")]
             {
                 observed.cpu_indexed_draws += 1;

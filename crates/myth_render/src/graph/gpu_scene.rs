@@ -498,6 +498,9 @@ pub(crate) struct GpuSceneMultiBinCandidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GpuSceneActiveBatchDescriptor {
     pub(crate) id: GpuSceneBatchId,
+    /// Logical representative used to resolve the exact frozen index-page
+    /// offset after DPE. Physical page coordinates are not batch identity.
+    pub(crate) representative: FrameSourceId,
     pub(crate) partition_base: u64,
     pub(crate) partition_size: u64,
 }
@@ -2794,6 +2797,7 @@ impl GpuScene {
             self.active_batch_descriptors
                 .push(GpuSceneActiveBatchDescriptor {
                     id: batch_id,
+                    representative,
                     partition_base: bin.partition_base,
                     partition_size: bin.partition_size,
                 });

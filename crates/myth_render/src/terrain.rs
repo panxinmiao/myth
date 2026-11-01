@@ -1145,10 +1145,7 @@ fn prepare_patch(
         .iter()
         .map(wgpu::Buffer::size)
         .sum::<u64>()
-        + gpu
-            .index_buffer
-            .as_ref()
-            .map_or(0, |(buffer, _, _, _)| buffer.size());
+        + gpu.index_allocation_bytes();
     for texture in draw.surface.textures {
         resources.prepare_texture(assets, texture);
         if resources.get_texture_image(texture).is_none() {

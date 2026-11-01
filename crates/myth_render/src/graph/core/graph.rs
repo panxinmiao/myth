@@ -7106,6 +7106,7 @@ mod tests {
                 pipeline_id: crate::pipeline::RenderPipelineId(0),
                 vertex_buffer_range: 0..0,
                 index_buffer: None,
+                index_first: 0,
                 bind_group_1: Some(bind_group_slot),
                 bind_group_2: (bind_group_slot, 0),
                 stencil_reference: None,

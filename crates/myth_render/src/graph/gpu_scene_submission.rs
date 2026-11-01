@@ -787,6 +787,7 @@ fn geometry_matches_multi_bin_candidate(
         && geometry.topology == candidate.key.geometry_topology
         && index_format == candidate.key.index_format
         && index_count == candidate.key.index_count
+        && physical.index_first.checked_add(index_count).is_some()
         && physical.instance_range == (0..1)
         && pipeline_state_is_current
 }

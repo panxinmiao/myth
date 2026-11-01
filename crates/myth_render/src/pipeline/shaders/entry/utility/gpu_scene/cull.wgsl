@@ -39,7 +39,7 @@ struct DrawIndexedIndirectArgs {
 }
 
 struct GpuSceneActiveBatch {
-    // stable batch slot, generation, reserved, reserved
+    // stable batch slot, generation, exact graph-attempt first_index, reserved
     id: vec4<u32>,
 }
 
@@ -128,8 +128,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let argument_index = view_index * cull_domain.domain.z + active_id.x;
                 if (argument_index < arrayLength(&indirect_args)) {
                     indirect_args[argument_index].index_count = batch.draw_state[2];
-                    // Each Geometry owns a complete index buffer in M7.4.
-                    indirect_args[argument_index].first_index = 0u;
+                    // Physical page coordinates are resolved from the frozen
+                    // Geometry during this attempt's Cull parameter upload.
+                    indirect_args[argument_index].first_index = active_id.z;
                     indirect_args[argument_index].base_vertex = 0;
                     // Draw binds the exact visible partition.
                     indirect_args[argument_index].first_instance = 0u;

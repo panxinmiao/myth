@@ -19,6 +19,7 @@ use crate::core::gpu::binding_layout::{storage_buffer, uniform_buffer};
 use crate::graph::core::{
     BufferDesc, BufferNodeId, ExecuteContext, PassNode, PrepareContext, RenderGraph,
 };
+use crate::graph::frame::FrameSourceId;
 use crate::graph::gpu_scene::{GpuSceneActiveBatchDescriptor, GpuSceneActiveBatchSet};
 use crate::pipeline::{
     ComputePipelineId, ComputePipelineKey, ShaderCompilationOptions, ShaderSource,
@@ -179,7 +180,7 @@ struct GpuSceneMultiBinCullView {
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuSceneMultiBinCullActiveBatch {
-    /// `(stable slot, generation, reserved, reserved)`.
+    /// `(stable slot, generation, frozen first_index, reserved)`.
     id: [u32; 4],
 }
 
@@ -368,6 +369,7 @@ fn upload_gpu_scene_multi_bin_cull_parameters(
     buffer: BufferNodeId,
     layout: GpuSceneMultiBinCullParameterLayout,
     active_batches: &[GpuSceneMultiBinCullActiveBatch],
+    source_batches: &[GpuSceneActiveBatchDescriptor],
     views: &[GpuSceneMultiBinCullView],
     domain: &[GpuSceneMultiBinCullDomain],
 ) {
@@ -381,12 +383,48 @@ fn upload_gpu_scene_multi_bin_cull_parameters(
             views,
             domain,
         );
+        assert_eq!(active_batches.len(), source_batches.len());
+        // Page coordinates exist only after exact Geometry materialization.
+        // Refresh them for this graph attempt rather than freezing them into
+        // the persistent, logical batch table or retaining a previous offset.
+        for (index, (active, source)) in active_batches.iter().zip(source_batches).enumerate() {
+            let mut active = *active;
+            if let Some(first_index) = prepared_index_first(ctx, source.representative) {
+                active.id[2] = first_index;
+            } else {
+                // Later submission validation rejects unavailable/drifting
+                // geometry; do not publish a usable Cull draw in the meantime.
+                active.id[1] = 0;
+            }
+            let start = layout.active_batches.offset as usize
+                + index * size_of::<GpuSceneMultiBinCullActiveBatch>();
+            upload
+                .slice(start..start + size_of::<GpuSceneMultiBinCullActiveBatch>())
+                .copy_from_slice(bytemuck::bytes_of(&active));
+        }
     }) else {
         panic!(
             "GPU Scene Cull could not stage its {}-byte packed parameter upload",
             layout.total_size
         );
     };
+}
+
+fn prepared_index_first(ctx: &PrepareContext<'_>, source: FrameSourceId) -> Option<u32> {
+    let draws = &ctx.scene_draws;
+    let extracted = draws.render_lists.extracted_source(source)?;
+    let item = draws.extracted_scene.render_items.get(extracted.index())?;
+    let geometry = draws.geometry_frames.geometry_id(source, item)?;
+    if !draws.geometry_frames.pipeline_state_is_current(geometry) {
+        return None;
+    }
+    let physical = draws.geometry_frames.physical(geometry)?;
+    let (_, format, count) = physical.index_buffer?;
+    if Some(format) != item.geometry_index_format || count != item.geometry_index_count {
+        return None;
+    }
+    physical.index_first.checked_add(count)?;
+    Some(physical.index_first)
 }
 
 /// Copy-only graph-build recipe for one constrained rigid indexed batch.
@@ -782,6 +820,7 @@ impl GpuSceneCullFeature {
                     visible_instances,
                     indirect_arguments,
                     active_batches,
+                    source_batches: descriptor.bins.as_slice(),
                     views,
                     domain,
                     argument_size,
@@ -1176,6 +1215,7 @@ struct GpuSceneMultiBinCullNode<'a> {
     visible_instances: BufferNodeId,
     indirect_arguments: BufferNodeId,
     active_batches: &'a [GpuSceneMultiBinCullActiveBatch],
+    source_batches: &'a [GpuSceneActiveBatchDescriptor],
     views: &'a [GpuSceneMultiBinCullView],
     domain: &'a [GpuSceneMultiBinCullDomain],
     argument_size: u64,
@@ -1285,6 +1325,7 @@ impl<'a> PassNode<'a> for GpuSceneMultiBinCullNode<'a> {
             self.parameter_buffer,
             self.parameter_layout,
             self.active_batches,
+            self.source_batches,
             self.views,
             self.domain,
         );
@@ -1410,6 +1451,7 @@ mod tests {
     ) -> GpuSceneCullBinDescriptor {
         GpuSceneActiveBatchDescriptor {
             id: GpuSceneBatchId::from_parts(slot, generation),
+            representative: FrameSourceId::from_index(slot as usize),
             partition_base,
             partition_size,
         }
@@ -1803,8 +1845,10 @@ mod tests {
         instances: &[TestMultiBinInstance],
         batches: &[TestMultiBinBatch],
         descriptor: GpuSceneMultiBinCullDescriptor<'_>,
+        first_indices: &[u32],
     ) -> (Vec<[u32; 5]>, Vec<GpuSceneVisibleInstance>) {
         validate_multi_bin_descriptor(descriptor);
+        assert_eq!(descriptor.bins.len(), first_indices.len());
         let view_count = descriptor.views.len() as u32;
         let active_batch_count = descriptor.bins.len() as u32;
         let domain = GpuSceneMultiBinCullDomain {
@@ -1831,8 +1875,9 @@ mod tests {
         let active = descriptor
             .bins
             .iter()
-            .map(|bin| GpuSceneMultiBinCullActiveBatch {
-                id: [bin.id.slot(), bin.id.generation(), 0, 0],
+            .zip(first_indices)
+            .map(|(bin, &first_index)| GpuSceneMultiBinCullActiveBatch {
+                id: [bin.id.slot(), bin.id.generation(), first_index, 0],
             })
             .collect::<Vec<_>>();
         let domain = [domain];
@@ -2245,17 +2290,19 @@ mod tests {
         ];
         let mut batches = [TestMultiBinBatch::zeroed(); 4];
         batches[0] = test_multi_bin_batch(11, 7, 1, 0, partition_size, 6);
-        batches[2] = test_multi_bin_batch(5, 7, 2, alignment, partition_size, 36);
+        // Equal counts on two index-page regions must keep independent draw
+        // offsets in every view, including a zero-visible batch.
+        batches[2] = test_multi_bin_batch(5, 7, 2, alignment, partition_size, 6);
 
-        let (args, visible) = run_multi_bin_cull(&gpu, &instances, &batches, descriptor);
+        let (args, visible) = run_multi_bin_cull(&gpu, &instances, &batches, descriptor, &[9, 37]);
         assert_eq!(args.len(), 8);
-        assert_eq!(args[0], [6, 1, 0, 0, 0]);
+        assert_eq!(args[0], [6, 1, 9, 0, 0]);
         assert_eq!(args[1], [0; 5]);
-        assert_eq!(args[2], [36, 0, 0, 0, 0]);
+        assert_eq!(args[2], [6, 0, 37, 0, 0]);
         assert_eq!(args[3], [0; 5]);
-        assert_eq!(args[4], [6, 1, 0, 0, 0]);
+        assert_eq!(args[4], [6, 1, 9, 0, 0]);
         assert_eq!(args[5], [0; 5]);
-        assert_eq!(args[6], [36, 2, 0, 0, 0]);
+        assert_eq!(args[6], [6, 2, 37, 0, 0]);
         assert_eq!(args[7], [0; 5]);
         assert!(args.iter().all(|argument| argument[4] == 0));
 
@@ -2309,7 +2356,7 @@ mod tests {
         ];
         let batches = [test_multi_bin_batch(11, 7, 1, 0, alignment, 12)];
 
-        let (args, visible) = run_multi_bin_cull(&gpu, &instances, &batches, descriptor);
+        let (args, visible) = run_multi_bin_cull(&gpu, &instances, &batches, descriptor, &[0]);
         assert_eq!(args, [[12, 1, 0, 0, 0]]);
         assert!(visible[0].slot < instances.len() as u32);
         assert_eq!(visible[0].generation, visible[0].slot + 1);
@@ -2321,7 +2368,8 @@ mod tests {
         let mut wrong_stride = [test_multi_bin_batch(11, 7, 1, 0, alignment, 12)];
         wrong_stride[0].draw_state[1] =
             u32::try_from(alignment / (2 * GPU_SCENE_VISIBLE_INSTANCE_SIZE)).unwrap();
-        let (args, _) = run_multi_bin_cull(&gpu, &one_instance, &wrong_stride, one_descriptor);
+        let (args, _) =
+            run_multi_bin_cull(&gpu, &one_instance, &wrong_stride, one_descriptor, &[0]);
         assert_eq!(args, [[0; 5]]);
 
         let capacity = u32::try_from(alignment / GPU_SCENE_VISIBLE_INSTANCE_SIZE).unwrap();
@@ -2329,7 +2377,8 @@ mod tests {
             7, 1, 1, alignment, alignment, &views, &bins,
         );
         let overflow = [test_multi_bin_batch(11, 7, capacity + 1, 0, alignment, 12)];
-        let (args, _) = run_multi_bin_cull(&gpu, &one_instance, &overflow, overflow_descriptor);
+        let (args, _) =
+            run_multi_bin_cull(&gpu, &one_instance, &overflow, overflow_descriptor, &[0]);
         assert_eq!(args, [[0; 5]]);
     }
 

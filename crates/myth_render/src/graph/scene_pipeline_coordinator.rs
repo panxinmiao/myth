@@ -1185,6 +1185,7 @@ fn push_resolved_command(
             pipeline_id,
             vertex_buffer_range: 0..0,
             index_buffer: geometry.index_buffer,
+            index_first: geometry.index_first,
             bind_group_1: Some(source.material_bind_group),
             bind_group_2: source.object_bind_group,
             stencil_reference: None,

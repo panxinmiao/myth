@@ -717,7 +717,7 @@ impl TerrainLinearRenderRuntime {
                                     .iter()
                                     .map(wgpu::Buffer::size)
                                     .sum::<u64>()
-                                    + gpu.index_buffer.as_ref().map_or(0, |(b, _, _, _)| b.size());
+                                    + gpu.index_allocation_bytes();
                                 allocated += bytes;
                                 self.stats.upload_bytes_this_frame += bytes;
                                 draws.push(Draw {

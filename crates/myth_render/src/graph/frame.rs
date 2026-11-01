@@ -260,6 +260,10 @@ pub(crate) struct DrawCommand {
     /// Tuple: `(buffer, format, index_count)`.
     pub(crate) index_buffer: Option<(DrawBufferSlot, wgpu::IndexFormat, u32)>,
 
+    /// First index within the bound buffer. Vertex IDs and instance ranges
+    /// retain their original geometry-local meaning.
+    pub(crate) index_first: u32,
+
     /// Material bind group (Group 1), or `None` when unused.
     pub(crate) bind_group_1: Option<DrawBindGroupSlot>,
 
@@ -319,6 +323,7 @@ pub(crate) struct DrawIndexBufferObservation {
     pub(crate) buffer_id: u64,
     pub(crate) format: wgpu::IndexFormat,
     pub(crate) index_count: u32,
+    pub(crate) first_index: u32,
 }
 
 /// Exact graph-attempt physical state unique to one prepared draw instance.
@@ -1050,6 +1055,7 @@ impl DrawPlanStore {
                 pipeline_id: RenderPipelineId(0),
                 vertex_buffer_range: 0..0,
                 index_buffer: None,
+                index_first: 0,
                 bind_group_1: None,
                 bind_group_2: (DrawBindGroupSlot(0), 0),
                 stencil_reference: None,
@@ -1190,6 +1196,7 @@ impl DrawPlanStore {
                         .id(),
                     format,
                     index_count,
+                    first_index: command.index_first,
                 });
         let material_bind_group_id = command.bind_group_1.map(|slot| {
             self.resolve_bind_group(slot)
@@ -2827,6 +2834,7 @@ mod draw_plan_tests {
             pipeline_id: RenderPipelineId(0),
             vertex_buffer_range: 0..0,
             index_buffer: None,
+            index_first: 0,
             bind_group_1: None,
             bind_group_2: (DrawBindGroupSlot(0), 0),
             stencil_reference: None,
@@ -3251,6 +3259,7 @@ mod draw_plan_tests {
                 pipeline_id: RenderPipelineId(19),
                 vertex_buffer_range: 0..0,
                 index_buffer: Some((secondary_buffer_slot, wgpu::IndexFormat::Uint32, 36)),
+                index_first: 7,
                 bind_group_1: Some(material_bind_group_slot),
                 bind_group_2: (object_bind_group_slot, 256),
                 stencil_reference: Some(7),
@@ -3272,6 +3281,7 @@ mod draw_plan_tests {
                 index_buffer: None,
                 bind_group_1: None,
                 bind_group_2: (object_bind_group_slot, 512),
+                index_first: 0,
                 stencil_reference: None,
                 vertex_range: 4..12,
                 instance_range: 0..2,
@@ -3327,6 +3337,7 @@ mod draw_plan_tests {
                                 buffer_id: 202,
                                 format: wgpu::IndexFormat::Uint32,
                                 index_count: 36,
+                                first_index: 7,
                             }),
                             material_bind_group_id: Some(303),
                             object_bind_group_id: 404,

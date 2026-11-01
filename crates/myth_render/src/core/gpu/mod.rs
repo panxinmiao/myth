@@ -31,6 +31,7 @@ mod buffer;
 mod environment;
 mod environment_store;
 mod geometry;
+mod index_pages;
 mod internal_texture_registry;
 mod material;
 mod mipmap;
@@ -121,6 +122,7 @@ pub struct ResourceManager {
 
     // === Model Buffer Allocator ===
     pub(crate) model_allocator: ModelBufferAllocator,
+    index_pages: index_pages::IndexPagePool,
 
     /// Number of transient WGPU buffer clones performed by cold/rebind Group
     /// 0 construction. Absent from shipping builds.
@@ -185,6 +187,7 @@ impl ResourceManager {
             internal_textures: InternalTextureRegistry::default(),
             sampler_registry,
             model_allocator,
+            index_pages: index_pages::IndexPagePool::default(),
             #[cfg(any(test, feature = "rdg_bench_support"))]
             global_state_cold_buffer_clones: 0,
             system_textures,
@@ -194,6 +197,7 @@ impl ResourceManager {
     pub fn next_frame(&mut self) {
         self.frame_index += 1;
         self.model_allocator.reset();
+        self.index_pages.prune_empty();
     }
 
     pub fn frame_index(&self) -> u64 {

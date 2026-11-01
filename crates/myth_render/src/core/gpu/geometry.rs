@@ -9,6 +9,7 @@ use myth_resources::geometry::Geometry;
 use myth_resources::shader_defines::ShaderDefines;
 
 use super::ResourceManager;
+use super::index_pages::IndexPageRegion;
 
 /// GPU-side geometry resource
 ///
@@ -25,11 +26,31 @@ pub struct GpuGeometry {
     pub vertex_buffers: Vec<wgpu::Buffer>,
     pub vertex_buffer_ids: Vec<u64>,
     pub index_buffer: Option<(wgpu::Buffer, wgpu::IndexFormat, u32, u64)>,
+    /// First index within `index_buffer`; index values retain local vertex IDs.
+    /// Consumers binding the complete buffer must use this draw offset.
+    pub index_first: u32,
+    index_page: Option<Arc<IndexPageRegion>>,
     pub draw_range: Range<u32>,
     pub instance_range: Range<u32>,
     pub version: u64,
     pub last_data_version: u64,
     pub last_used_frame: u64,
+}
+
+impl GpuGeometry {
+    /// Logical region residency for per-geometry budgets. Cache-wide stats
+    /// count each physical page only once instead.
+    #[cfg(feature = "terrain")]
+    pub(crate) fn index_allocation_bytes(&self) -> u64 {
+        self.index_page.as_ref().map_or_else(
+            || {
+                self.index_buffer
+                    .as_ref()
+                    .map_or(0, |(buffer, _, _, _)| buffer.size())
+            },
+            |region| region.allocation_bytes,
+        )
+    }
 }
 
 impl ResourceManager {
@@ -81,11 +102,28 @@ impl ResourceManager {
             }
         }
 
-        if let Some(indices) = geometry.index_attribute() {
+        let index_page = geometry.index_attribute().and_then(|indices| {
+            // Vertex-only edits keep the exact index payload's lease. Owner,
+            // asset, format/count or BufferRef generation changes must publish
+            // a fresh immutable region rather than overwrite the old one.
+            self.resources
+                .geometry(handle)
+                .filter(|gpu| {
+                    gpu.asset_version == asset_version && gpu.asset_identity == asset_identity
+                })
+                .and_then(|gpu| gpu.index_page.as_ref())
+                .filter(|region| region.matches(indices))
+                .cloned()
+                .or_else(|| {
+                    self.index_pages
+                        .allocate(&self.device, &self.queue, indices)
+                })
+        });
+        if index_page.is_none()
+            && let Some(indices) = geometry.index_attribute()
+        {
             let result = self.prepare_index(indices);
-            if result.was_recreated {
-                any_buffer_recreated = true;
-            }
+            any_buffer_recreated |= result.was_recreated;
         }
 
         // Check if GpuGeometry needs to be rebuilt
@@ -95,12 +133,17 @@ impl ResourceManager {
                 || geometry.structure_version() != gpu_geo.version
                 || any_buffer_recreated
                 || gpu_geo.vertex_buffer_ids != new_vertex_ids
+                || match (&gpu_geo.index_page, &index_page) {
+                    (Some(old), Some(new)) => !old.same_allocation(new),
+                    (None, None) => false,
+                    _ => true,
+                }
         } else {
             true
         };
 
         if needs_rebuild {
-            self.create_gpu_geometry(geometry, handle, asset_version, asset_identity);
+            self.create_gpu_geometry(geometry, handle, asset_version, asset_identity, index_page);
         } else {
             // Only update the data version
             if let Some(gpu_geo) = self.resources.geometry_mut(handle) {
@@ -124,6 +167,7 @@ impl ResourceManager {
         handle: GeometryHandle,
         asset_version: u32,
         asset_identity: u64,
+        index_page: Option<Arc<IndexPageRegion>>,
     ) {
         let layout_info = crate::pipeline::vertex::generate_vertex_layout(geometry);
 
@@ -141,15 +185,24 @@ impl ResourceManager {
         }
 
         let index_buffer = if let Some(indices) = geometry.index_attribute() {
-            let gpu_buf = self
-                .get_gpu_buffer_by_cpu_id(indices.buffer.id())
-                .expect("Index buffer should be prepared");
-            Some((
-                gpu_buf.buffer.clone(),
-                indices.format,
-                indices.count,
-                gpu_buf.id,
-            ))
+            if let Some(region) = &index_page {
+                Some((
+                    region.buffer().clone(),
+                    indices.format,
+                    indices.count,
+                    region.physical_id(),
+                ))
+            } else {
+                let gpu_buf = self
+                    .get_gpu_buffer_by_cpu_id(indices.buffer.id())
+                    .expect("Index buffer should be prepared");
+                Some((
+                    gpu_buf.buffer.clone(),
+                    indices.format,
+                    indices.count,
+                    gpu_buf.id,
+                ))
+            }
         } else {
             None
         };
@@ -174,6 +227,8 @@ impl ResourceManager {
             vertex_buffers,
             vertex_buffer_ids,
             index_buffer,
+            index_first: index_page.as_ref().map_or(0, |region| region.first_index),
+            index_page,
             draw_range,
             instance_range: 0..1,
             version: geometry.structure_version(),
@@ -193,3 +248,7 @@ impl ResourceManager {
         self.bind_groups.get_or_create_vertex_layout_id(signature)
     }
 }
+
+#[cfg(test)]
+#[path = "geometry_index_page_tests.rs"]
+mod index_page_tests;

@@ -134,6 +134,7 @@ impl GeometryFrameRecord {
 pub(crate) struct GeometryFramePhysical {
     pub(crate) vertex_buffers: SmallVec<[DrawBufferSlot; 2]>,
     pub(crate) index_buffer: Option<(DrawBufferSlot, wgpu::IndexFormat, u32)>,
+    pub(crate) index_first: u32,
     pub(crate) draw_range: std::ops::Range<u32>,
     pub(crate) instance_range: std::ops::Range<u32>,
     pub(crate) layout_info: Arc<crate::pipeline::vertex::GeneratedVertexLayout>,
@@ -493,6 +494,7 @@ impl GeometryFrameStore {
             self.records[index].physical = Some(GeometryFramePhysical {
                 vertex_buffers,
                 index_buffer,
+                index_first: gpu.index_first,
                 draw_range: gpu.draw_range.clone(),
                 instance_range: gpu.instance_range.clone(),
                 layout_info: gpu.layout_info.clone(),
