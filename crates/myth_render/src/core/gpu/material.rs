@@ -34,6 +34,7 @@ use myth_resources::{
     WgslStructName,
 };
 
+use super::uniform_pages::MaterialUniformRegion;
 use super::{ResourceIdSet, ResourceManager, hash_layout_entries};
 
 /// Ordered texture state captured for one graph-attempt material plan.
@@ -501,6 +502,42 @@ impl PlannedMaterialRecipe {
             });
         }
         builder
+    }
+
+    fn paged_uniform_stamp(&self, builder: &ResourceBuilder<'_>) -> Option<CpuBufferStamp> {
+        let stamp = self
+            .canonical_binding_stamp
+            .or_else(|| {
+                self.shared_storage
+                    .as_ref()
+                    .map(|snapshot| snapshot.primary)
+            })?
+            .uniform;
+        let primary = builder.bindings.first()?;
+        let BindingResource::Buffer {
+            buffer,
+            offset,
+            size,
+            data: None,
+        } = &primary.resource
+        else {
+            return None;
+        };
+        (buffer.id == stamp.id
+            && buffer.size == stamp.size
+            && buffer.version == stamp.version
+            && buffer.usage == stamp.usage
+            && *offset == 0
+            && size.is_none_or(|size| size == stamp.size as u64)
+            && matches!(
+                &primary.desc,
+                BindingDesc::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    ..
+                }
+            ))
+        .then_some(stamp)
     }
 
     pub(crate) fn shared_buffers(&self) -> impl Iterator<Item = &SharedBufferSnapshot> {
@@ -991,6 +1028,8 @@ pub struct GpuMaterial {
     /// path.
     pub(crate) canonical_binding_stamp: Option<CanonicalMaterialBindingStamp>,
     pub(crate) shared_storage_stamp: Option<SharedStorageMaterialStamp>,
+    /// Fixed primary-uniform range, independent of contents and texture state.
+    uniform_page: Option<Arc<MaterialUniformRegion>>,
     /// Set of physical IDs of all dependent resources (guards `BindGroup` validity)
     pub resource_ids: ResourceIdSet,
     /// Records the Material version when this `GpuMaterial` was generated (for Pipeline cache)
@@ -999,7 +1038,36 @@ pub struct GpuMaterial {
     pub last_verified_frame: u64,
 }
 
+fn same_uniform_region(
+    old: Option<&MaterialUniformRegion>,
+    new: Option<&MaterialUniformRegion>,
+) -> bool {
+    match (old, new) {
+        (Some(old), Some(new)) => old.same_allocation(new),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl ResourceManager {
+    fn material_uniform_is_exact(
+        &self,
+        material: &GpuMaterial,
+        stamp: CpuBufferStamp,
+        physical_id: u64,
+    ) -> bool {
+        if let Some(region) = &material.uniform_page {
+            self.material_uniform_pages.is_exact(
+                material.asset_identity,
+                stamp,
+                region,
+                physical_id,
+            )
+        } else {
+            self.resources.buffer_is_exact(stamp, physical_id)
+        }
+    }
+
     /// Build one unpublished exact Material candidate from retained CPU state.
     ///
     /// AssetStorage currency is owned by the graph coordinator's batched
@@ -1100,8 +1168,33 @@ impl ResourceManager {
             .uniform_buffer
             .as_ref()
             .expect("generic Material recipe lost its uniform buffer");
-        self.ensure_buffer_ref(uniform_buffer, &recipe.uniform_bytes);
-        self.prepare_binding_buffers(&builder.bindings);
+        let uniform_page = if let Some(stamp) = recipe.paged_uniform_stamp(&builder) {
+            match self.material_uniform_pages.prepare(
+                &self.device,
+                &self.queue,
+                asset_identity,
+                stamp,
+                &recipe.uniform_bytes,
+            ) {
+                Ok(region) => region,
+                Err(_) => {
+                    return batch.push_unavailable(
+                        handle,
+                        asset_version,
+                        asset_identity,
+                        material_version,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        if uniform_page.is_none() {
+            self.ensure_buffer_ref(uniform_buffer, &recipe.uniform_bytes);
+        }
+        // The primary is already uploaded into its exact page range. Do not
+        // also create the legacy private uniform for this logical producer.
+        self.prepare_binding_buffers(&builder.bindings[usize::from(uniform_page.is_some())..]);
 
         let has_pending_textures = self.planned_material_has_pending(textures);
         if has_pending_textures
@@ -1110,6 +1203,7 @@ impl ResourceManager {
                 gpu_mat.asset_version == asset_version
                     && gpu_mat.asset_identity == asset_identity
                     && gpu_mat.version == material_version
+                    && same_uniform_region(gpu_mat.uniform_page.as_deref(), uniform_page.as_deref())
             })
         {
             let expected_bind_group_id = self
@@ -1131,7 +1225,7 @@ impl ResourceManager {
         }
 
         let Some((current_resource_ids, fingerprint_has_pending)) =
-            self.planned_binding_resource_ids(&builder, textures)
+            self.planned_binding_resource_ids(&builder, textures, uniform_page.as_deref())
         else {
             // A ready plan without its exact TextureBinding indicates that a
             // producer drifted or the required post-DPE materialization order
@@ -1144,12 +1238,21 @@ impl ResourceManager {
             let same_asset =
                 gpu_mat.asset_version == asset_version && gpu_mat.asset_identity == asset_identity;
             let same_pipeline_state = gpu_mat.version == material_version;
-            if has_pending_textures && same_asset && same_pipeline_state && !has_shared_buffers {
+            if has_pending_textures
+                && same_asset
+                && same_pipeline_state
+                && !has_shared_buffers
+                && same_uniform_region(gpu_mat.uniform_page.as_deref(), uniform_page.as_deref())
+            {
                 false
             } else if !same_asset || !same_pipeline_state {
                 true
             } else {
                 gpu_mat.resource_ids != current_resource_ids
+                    || !same_uniform_region(
+                        gpu_mat.uniform_page.as_deref(),
+                        uniform_page.as_deref(),
+                    )
             }
         } else {
             true
@@ -1188,6 +1291,7 @@ impl ResourceManager {
             has_pending_textures,
             Arc::clone(recipe.pipeline_snapshot()),
             canonical_binding_stamp,
+            uniform_page,
         ));
         let private_slot = batch.private_materials.len();
         batch.private_materials.push(Some(candidate));
@@ -1218,8 +1322,7 @@ impl ResourceManager {
         else {
             return false;
         };
-        self.resources
-            .buffer_is_exact(stamp.primary.uniform, ids[0])
+        self.material_uniform_is_exact(material, stamp.primary.uniform, ids[0])
             && stamp.storage.iter().enumerate().all(|(i, buffer)| {
                 ids[tail + i * 2 + 1] == buffer.size as u64
                     && self.resources.buffer_is_exact(*buffer, ids[tail + i * 2])
@@ -1256,9 +1359,7 @@ impl ResourceManager {
         let ids = material.resource_ids.as_slice();
         let tail = 1 + textures.len() * 2;
         if ids.len() != tail + stamp.storage.len() * 2
-            || !self
-                .resources
-                .buffer_is_exact(stamp.primary.uniform, ids[0])
+            || !self.material_uniform_is_exact(material, stamp.primary.uniform, ids[0])
         {
             return None;
         }
@@ -1309,7 +1410,7 @@ impl ResourceManager {
         textures: &[PlannedMaterialTexture],
     ) -> Option<PlannedMaterialCandidateId> {
         let incoming = SharedStorageMaterialStamp::capture(snapshot);
-        let (expected_bind_group_id, uniform_id, storage_ids) = {
+        let (expected_bind_group_id, uniform_id, storage_ids, private_uniform) = {
             let material = self.resources.material(handle)?;
             if material.asset_version != asset_version
                 || material.asset_identity != asset_identity
@@ -1325,13 +1426,20 @@ impl ResourceManager {
             let storage_ids: SmallVec<[u64; 2]> = (0..incoming.storage.len())
                 .map(|i| ids[tail + i * 2])
                 .collect();
-            (material.bind_group_id, ids[0], storage_ids)
+            (
+                material.bind_group_id,
+                ids[0],
+                storage_ids,
+                material.uniform_page.is_none(),
+            )
         };
-        if !self.resources.touch_buffer_if_exact(
-            incoming.primary.uniform,
-            uniform_id,
-            self.frame_index,
-        ) {
+        if private_uniform
+            && !self.resources.touch_buffer_if_exact(
+                incoming.primary.uniform,
+                uniform_id,
+                self.frame_index,
+            )
+        {
             return None;
         }
         for ((snapshot, stamp), physical_id) in snapshot
@@ -1380,7 +1488,7 @@ impl ResourceManager {
         stamp: CanonicalMaterialBindingStamp,
         textures: &[PlannedMaterialTexture],
     ) -> Option<PlannedMaterialCandidateId> {
-        let (expected_bind_group_id, uniform_physical_id) = {
+        let (expected_bind_group_id, uniform_physical_id, private_uniform) = {
             let gpu_material = self.resources.material(handle)?;
             if (gpu_material.asset_version, gpu_material.asset_identity)
                 != (asset_version, asset_identity)
@@ -1392,6 +1500,11 @@ impl ResourceManager {
 
             let resource_ids = gpu_material.resource_ids.as_slice();
             if resource_ids.len() != 1 + textures.len().saturating_mul(2) {
+                return None;
+            }
+            if gpu_material.uniform_page.is_some()
+                && !self.material_uniform_is_exact(gpu_material, stamp.uniform, resource_ids[0])
+            {
                 return None;
             }
             for (index, texture) in textures.iter().enumerate() {
@@ -1410,14 +1523,20 @@ impl ResourceManager {
                     return None;
                 }
             }
-            (gpu_material.bind_group_id, resource_ids[0])
+            (
+                gpu_material.bind_group_id,
+                resource_ids[0],
+                gpu_material.uniform_page.is_none(),
+            )
         };
 
-        if !self.resources.touch_buffer_if_exact(
-            stamp.uniform,
-            uniform_physical_id,
-            self.frame_index,
-        ) {
+        if private_uniform
+            && !self.resources.touch_buffer_if_exact(
+                stamp.uniform,
+                uniform_physical_id,
+                self.frame_index,
+            )
+        {
             return None;
         }
 
@@ -1585,6 +1704,10 @@ impl ResourceManager {
                                     && gpu_mat.resource_ids == private.resource_ids
                                     && gpu_mat.layout_id == private.layout_id
                                     && gpu_mat.binding_interface_id == private.binding_interface_id
+                                    && same_uniform_region(
+                                        gpu_mat.uniform_page.as_deref(),
+                                        private.uniform_page.as_deref(),
+                                    )
                             });
                     if exact_winner {
                         true
@@ -1648,15 +1771,24 @@ impl ResourceManager {
         &self,
         builder: &ResourceBuilder<'_>,
         textures: &[PlannedMaterialTexture],
+        primary_uniform: Option<&MaterialUniformRegion>,
     ) -> Option<(ResourceIdSet, bool)> {
         let mut ids = ResourceIdSet::with_capacity(builder.bindings.len() * 2);
         let mut texture_index = 0usize;
         let mut has_pending = false;
 
-        for binding in &builder.bindings {
+        for (index, binding) in builder.bindings.iter().enumerate() {
             match &binding.resource {
                 BindingResource::Buffer { buffer, .. } => {
-                    ids.push(self.get_gpu_buffer_by_cpu_id(buffer.id())?.id);
+                    ids.push(
+                        if index == 0
+                            && let Some(primary) = primary_uniform
+                        {
+                            primary.physical_id()
+                        } else {
+                            self.get_gpu_buffer_by_cpu_id(buffer.id())?.id
+                        },
+                    );
                 }
                 BindingResource::SharedBuffer(snapshot) => {
                     ids.push(self.get_gpu_buffer_by_cpu_id(snapshot.buffer().id())?.id);
@@ -1759,6 +1891,7 @@ impl ResourceManager {
         has_pending_textures: bool,
         pipeline_snapshot: Arc<MaterialPipelineSnapshot>,
         canonical_binding_stamp: Option<CanonicalMaterialBindingStamp>,
+        uniform_page: Option<Arc<MaterialUniformRegion>>,
     ) -> GpuMaterial {
         // Compute hash of layout entries
         let layout_entries = builder.generate_layout_entries();
@@ -1769,7 +1902,8 @@ impl ResourceManager {
         // is never a correctness condition for WGPU layout reuse.
         let (layout, layout_id) = self.get_or_create_layout(&layout_entries);
 
-        let (bind_group, bg_id) = self.create_bind_group(&layout, builder);
+        let (bind_group, bg_id) =
+            self.create_material_bind_group(&layout, builder, uniform_page.as_deref());
         let binding_wgsl: Arc<str> = builder.generate_wgsl(1).into();
         let binding_interface_id = self
             .bind_groups
@@ -1788,6 +1922,7 @@ impl ResourceManager {
             pipeline_snapshot,
             canonical_binding_stamp,
             shared_storage_stamp: None,
+            uniform_page,
             resource_ids,
             version: material_version,
             last_used_frame: self.frame_index,
@@ -1843,7 +1978,7 @@ impl ResourceManager {
         // Independent Buffer TTL or Texture rematerialization may require a
         // new Group 1 even when the Material topology epoch is unchanged.
         if ids.len() != 1 + textures.len().saturating_mul(2)
-            || !self.resources.buffer_is_exact(stamp.uniform, ids[0])
+            || !self.material_uniform_is_exact(material, stamp.uniform, ids[0])
         {
             return None;
         }
@@ -1890,6 +2025,10 @@ impl ResourceManager {
 #[cfg(test)]
 #[path = "material_shared_storage_tests.rs"]
 mod shared_storage_tests;
+
+#[cfg(test)]
+#[path = "material_uniform_page_tests.rs"]
+mod uniform_page_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2053,6 +2192,7 @@ mod tests {
             false,
             test_pipeline_snapshot(),
             None,
+            None,
         )
     }
 
@@ -2070,6 +2210,7 @@ mod tests {
             pipeline_snapshot: Arc::clone(&source.pipeline_snapshot),
             canonical_binding_stamp: source.canonical_binding_stamp,
             shared_storage_stamp: source.shared_storage_stamp.clone(),
+            uniform_page: source.uniform_page.clone(),
             resource_ids: source.resource_ids.clone(),
             version: source.version,
             last_used_frame: source.last_used_frame,
@@ -2479,6 +2620,7 @@ mod tests {
             false,
             Arc::clone(&pipeline),
             Some(stamp),
+            None,
         );
         resources.resources.insert_material(handle, gpu_material);
 
@@ -2541,11 +2683,17 @@ mod tests {
         );
         resources.publish_planned_material_candidates(&mut candidates, &[true]);
         assert!(candidates.result(candidate));
+        let published = resources.get_material(handle).unwrap();
+        assert!(resources.material_uniform_is_exact(
+            published,
+            stamp.uniform,
+            published.resource_ids.as_slice()[0],
+        ));
         assert!(
             resources
                 .resources
                 .buffer_by_cpu_id(stamp.uniform.id)
-                .is_some()
+                .is_none()
         );
     }
 

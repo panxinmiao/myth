@@ -22,6 +22,7 @@ use myth_resources::builder::{Binding, BindingDesc};
 use myth_resources::{BindingResource, ResourceBuilder, WgslStructName};
 
 use super::bind_group_store::{GlobalBindingInterface, SharedBindingWgsl};
+use super::uniform_pages::MaterialUniformRegion;
 use super::{
     BindGroupContext, CommonSampler, GlobalStateKey, GpuGlobalState, MaterializedBufferToken,
     ModelBufferAllocator, ObjectBindGroupKey, ResourceManager, RigidObjectBindGroupL0Key, Tracked,
@@ -502,7 +503,16 @@ impl ResourceManager {
         layout: &wgpu::BindGroupLayout,
         builder: &ResourceBuilder,
     ) -> (wgpu::BindGroup, u64) {
-        self.create_bind_group_with_texture_view_override(layout, builder, None)
+        self.create_bind_group_with_texture_view_override(layout, builder, None, None)
+    }
+
+    pub(super) fn create_material_bind_group(
+        &self,
+        layout: &wgpu::BindGroupLayout,
+        builder: &ResourceBuilder,
+        primary_uniform: Option<&MaterialUniformRegion>,
+    ) -> (wgpu::BindGroup, u64) {
+        self.create_bind_group_with_texture_view_override(layout, builder, None, primary_uniform)
     }
 
     /// Creates a bind group while optionally replacing one texture binding
@@ -517,6 +527,7 @@ impl ResourceManager {
         layout: &wgpu::BindGroupLayout,
         builder: &ResourceBuilder,
         texture_view_override: Option<(&str, &wgpu::TextureView)>,
+        primary_uniform: Option<&MaterialUniformRegion>,
     ) -> (wgpu::BindGroup, u64) {
         let mut entries = Vec::new();
         let mut binding_index = 0u32;
@@ -529,15 +540,21 @@ impl ResourceManager {
                     offset,
                     size,
                 } => {
-                    let cpu_id = buffer.id();
-                    let gpu_buf = self
-                        .get_gpu_buffer_by_cpu_id(cpu_id)
-                        .expect("Buffer should be prepared");
+                    let (gpu_buffer, offset, size) = if binding_index == 0
+                        && let Some(primary) = primary_uniform
+                    {
+                        (primary.buffer(), primary.offset, Some(primary.size))
+                    } else {
+                        let gpu_buf = self
+                            .get_gpu_buffer_by_cpu_id(buffer.id())
+                            .expect("Buffer should be prepared");
+                        (&gpu_buf.buffer, *offset, *size)
+                    };
                     entries.push(wgpu::BindGroupEntry {
                         binding: binding_index,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &gpu_buf.buffer,
-                            offset: *offset,
+                            buffer: gpu_buffer,
+                            offset,
                             size: size.and_then(wgpu::BufferSize::new),
                         }),
                     });

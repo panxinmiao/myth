@@ -41,6 +41,8 @@ mod sampler_registry;
 mod system_textures;
 mod texture;
 mod tracked;
+mod uniform_pages;
+mod vertex_pages;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -123,6 +125,8 @@ pub struct ResourceManager {
     // === Model Buffer Allocator ===
     pub(crate) model_allocator: ModelBufferAllocator,
     index_pages: index_pages::IndexPagePool,
+    vertex_pages: vertex_pages::VertexPagePool,
+    material_uniform_pages: uniform_pages::MaterialUniformPagePool,
 
     /// Number of transient WGPU buffer clones performed by cold/rebind Group
     /// 0 construction. Absent from shipping builds.
@@ -188,6 +192,8 @@ impl ResourceManager {
             sampler_registry,
             model_allocator,
             index_pages: index_pages::IndexPagePool::default(),
+            vertex_pages: vertex_pages::VertexPagePool::default(),
+            material_uniform_pages: uniform_pages::MaterialUniformPagePool::default(),
             #[cfg(any(test, feature = "rdg_bench_support"))]
             global_state_cold_buffer_clones: 0,
             system_textures,
@@ -198,6 +204,25 @@ impl ResourceManager {
         self.frame_index += 1;
         self.model_allocator.reset();
         self.index_pages.prune_empty();
+        self.vertex_pages.prune_empty();
+        self.material_uniform_pages.prune_empty();
+        #[cfg(feature = "rdg_bench_support")]
+        if self.frame_index % 300 == 0 {
+            let vertex = self.vertex_pages.stats();
+            let material = self.material_uniform_pages.stats();
+            if vertex.0 != 0 || material.0 != 0 {
+                log::info!(
+                    "GPU stream pages: frame={} vertex_regions={} vertex_pages={} vertex_bytes={} material_regions={} material_pages={} material_bytes={}",
+                    self.frame_index,
+                    vertex.0,
+                    vertex.1,
+                    vertex.2,
+                    material.0,
+                    material.1,
+                    material.2
+                );
+            }
+        }
     }
 
     pub fn frame_index(&self) -> u64 {

@@ -331,6 +331,9 @@ pub struct Geometry {
     attributes: FxHashMap<String, Attribute>,
     index_attribute: Option<IndexAttribute>,
 
+    // Opt-in residency policy for immutable published vertex streams.
+    static_vertex_streams: bool,
+
     #[doc(hidden)]
     pub morph_attributes: FxHashMap<String, Vec<Attribute>>,
 
@@ -469,6 +472,7 @@ impl Geometry {
             data_version: 0,
             attributes: FxHashMap::default(),
             index_attribute: None,
+            static_vertex_streams: false,
             morph_attributes: FxHashMap::default(),
             morph_target_names: Vec::new(),
             morph_position_buffer: None,
@@ -501,6 +505,24 @@ impl Geometry {
     #[must_use]
     pub fn data_version(&self) -> u64 {
         self.data_version
+    }
+
+    /// Allow immutable CPU vertex streams to share GPU buffer pages.
+    ///
+    /// Dynamic/procedural geometry keeps its existing private uploads by
+    /// default. A later edit remains supported and publishes a fresh region;
+    /// this policy is intended for cold asset publication, not per-frame data.
+    pub fn set_static_vertex_streams(&mut self, enabled: bool) {
+        if self.static_vertex_streams != enabled {
+            self.static_vertex_streams = enabled;
+            self.structure_version = self.structure_version.wrapping_add(1);
+            self.data_version = self.data_version.wrapping_add(1);
+        }
+    }
+
+    #[must_use]
+    pub fn static_vertex_streams(&self) -> bool {
+        self.static_vertex_streams
     }
 
     // Attributes accessors

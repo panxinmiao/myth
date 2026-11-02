@@ -7113,7 +7113,11 @@ mod tests {
                 vertex_range: 0..3,
                 instance_range: 0..1,
             },
-            &[buffer_slot],
+            &[crate::graph::frame::DrawVertexBufferBinding {
+                buffer: buffer_slot,
+                offset: 0,
+                size: 16,
+            }],
         );
         storage.draw_plans.finish_finalize(plan, start);
         assert_eq!(storage.draw_plans.resolve_plan(plan).unwrap().len(), 1);

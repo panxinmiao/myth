@@ -712,12 +712,8 @@ impl TerrainLinearRenderRuntime {
                                     break;
                                 }
                                 let gpu = resources.get_geometry(handle).unwrap();
-                                let bytes = gpu
-                                    .vertex_buffers
-                                    .iter()
-                                    .map(wgpu::Buffer::size)
-                                    .sum::<u64>()
-                                    + gpu.index_allocation_bytes();
+                                let bytes =
+                                    gpu.vertex_allocation_bytes() + gpu.index_allocation_bytes();
                                 allocated += bytes;
                                 self.stats.upload_bytes_this_frame += bytes;
                                 draws.push(Draw {

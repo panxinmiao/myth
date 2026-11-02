@@ -16,7 +16,9 @@ use crate::graph::core::scene_submission::{
     GpuIndexedIndirectBatch, GpuIndexedIndirectStream, ResolvedSceneSubmission,
     SceneSubmissionPlanId, SceneSubmissionResolver,
 };
-use crate::graph::frame::{DrawBindGroupSlot, DrawBufferSlot, DrawCommand};
+use crate::graph::frame::{
+    DrawBindGroupSlot, DrawBufferSlot, DrawCommand, DrawVertexBufferBinding,
+};
 use crate::pipeline::{PipelineCache, RenderPipelineId};
 
 /// Submit a pre-baked draw plan through a raw render pass.
@@ -103,7 +105,7 @@ struct GpuIndirectSubmissionState<'a> {
     pipeline: Option<RenderPipelineId>,
     material_bind_group: Option<DrawBindGroupSlot>,
     object_bind_group: Option<PreparedBindGroupId>,
-    vertex_buffers: Option<&'a [DrawBufferSlot]>,
+    vertex_buffers: Option<&'a [DrawVertexBufferBinding]>,
     index_buffer: Option<(DrawBufferSlot, wgpu::IndexFormat)>,
 }
 
@@ -174,9 +176,12 @@ fn submit_gpu_indexed_indirect<'pass>(
             }
         }
         if delta.vertex_buffers {
-            for (binding, &slot) in batch.vertex_buffers.iter().enumerate() {
-                let buffer = submissions.buffer(slot);
-                pass.set_vertex_buffer(binding as u32, buffer.slice(..));
+            for (binding, vertex) in batch.vertex_buffers.iter().enumerate() {
+                let buffer = submissions.buffer(vertex.buffer);
+                pass.set_vertex_buffer(
+                    binding as u32,
+                    buffer.slice(vertex.offset..vertex.offset + vertex.size),
+                );
                 #[cfg(feature = "rdg_bench_support")]
                 {
                     observed.vertex_buffer_sets += 1;
@@ -219,7 +224,7 @@ fn submit_cpu_direct<'pass>(
     let mut cur_pipeline: Option<RenderPipelineId> = None;
     let mut cur_bg1: Option<DrawBindGroupSlot> = None;
     let mut cur_bg2: Option<(DrawBindGroupSlot, u32)> = None;
-    let mut cur_vertex_b: [Option<DrawBufferSlot>; 8] = [None; 8];
+    let mut cur_vertex_b: [Option<DrawVertexBufferBinding>; 8] = [None; 8];
     let mut cur_index_b: Option<(DrawBufferSlot, wgpu::IndexFormat)> = None;
     let mut cur_stencil: Option<u32> = None;
     #[cfg(feature = "rdg_bench_support")]
@@ -268,11 +273,14 @@ fn submit_cpu_direct<'pass>(
             cur_stencil = cmd.stencil_reference;
         }
 
-        for (binding, &slot) in submissions.vertex_buffers(cmd).iter().enumerate() {
-            if cur_vertex_b[binding] != Some(slot) {
-                let buffer = submissions.buffer(slot);
-                pass.set_vertex_buffer(binding as u32, buffer.slice(..));
-                cur_vertex_b[binding] = Some(slot);
+        for (binding, &vertex) in submissions.vertex_buffers(cmd).iter().enumerate() {
+            if cur_vertex_b[binding] != Some(vertex) {
+                let buffer = submissions.buffer(vertex.buffer);
+                pass.set_vertex_buffer(
+                    binding as u32,
+                    buffer.slice(vertex.offset..vertex.offset + vertex.size),
+                );
+                cur_vertex_b[binding] = Some(vertex);
                 #[cfg(feature = "rdg_bench_support")]
                 {
                     observed.vertex_buffer_sets += 1;
@@ -321,6 +329,14 @@ mod tests {
         unsafe { std::mem::zeroed() }
     }
 
+    fn test_vertex_binding(offset: u64, size: u64) -> DrawVertexBufferBinding {
+        DrawVertexBufferBinding {
+            buffer: test_buffer_slot(),
+            offset,
+            size,
+        }
+    }
+
     fn test_bind_group_slot() -> DrawBindGroupSlot {
         // SAFETY: this opaque slot contains one integer with no invalid bit
         // pattern and is compared only as copied identity metadata.
@@ -333,7 +349,7 @@ mod tests {
         unsafe { std::mem::zeroed() }
     }
 
-    fn batch(pipeline: u32, vertices: &[DrawBufferSlot]) -> GpuIndexedIndirectBatch<'_> {
+    fn batch(pipeline: u32, vertices: &[DrawVertexBufferBinding]) -> GpuIndexedIndirectBatch<'_> {
         GpuIndexedIndirectBatch {
             pipeline: RenderPipelineId(pipeline),
             vertex_buffers: vertices,
@@ -351,8 +367,8 @@ mod tests {
 
     #[test]
     fn gpu_indirect_state_elides_identical_adjacent_setters_only() {
-        let vertices = [test_buffer_slot()];
-        let changed_vertices = [test_buffer_slot(), test_buffer_slot()];
+        let vertices = [test_vertex_binding(0, 32)];
+        let changed_vertices = [test_vertex_binding(0, 32), test_vertex_binding(32, 32)];
         let mut state = GpuIndirectSubmissionState::default();
 
         assert_eq!(
@@ -375,6 +391,20 @@ mod tests {
                 index_buffer: false,
             }
         );
+        // A shared physical page does not make two geometry ranges the same
+        // vertex binding. Both a changed start and a changed end must rebind.
+        let changed_offset = [test_vertex_binding(16, 32)];
+        let delta = state.transition(batch(1, &changed_offset));
+        assert!(delta.vertex_buffers);
+        assert!(
+            !delta.pipeline
+                && !delta.material_bind_group
+                && !delta.object_bind_group
+                && !delta.index_buffer
+        );
+        assert!(!state.transition(batch(1, &changed_offset)).vertex_buffers);
+        let changed_size = [test_vertex_binding(16, 16)];
+        assert!(state.transition(batch(1, &changed_size)).vertex_buffers);
         assert_eq!(
             state.transition(batch(2, &changed_vertices)),
             GpuIndirectStateDelta {

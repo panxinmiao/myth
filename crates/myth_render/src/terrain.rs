@@ -1140,12 +1140,7 @@ fn prepare_patch(
         });
     }
     let gpu = resources.get_geometry(geometry).unwrap();
-    draw.bytes = gpu
-        .vertex_buffers
-        .iter()
-        .map(wgpu::Buffer::size)
-        .sum::<u64>()
-        + gpu.index_allocation_bytes();
+    draw.bytes = gpu.vertex_allocation_bytes() + gpu.index_allocation_bytes();
     for texture in draw.surface.textures {
         resources.prepare_texture(assets, texture);
         if resources.get_texture_image(texture).is_none() {

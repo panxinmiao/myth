@@ -1,8 +1,8 @@
 use super::*;
 use crate::settings::{RendererInitConfig, RendererSettings};
 use crate::test_support::SharedTestContext;
-use myth_resources::material::{MaterialPublicationGate, MaterialTrait, UnlitMaterial};
 use myth_resources::SharedBuffer;
+use myth_resources::material::{MaterialPublicationGate, MaterialTrait, UnlitMaterial};
 use slotmap::KeyData;
 use std::{
     any::Any,
@@ -202,13 +202,19 @@ fn shared_storage_cache_reuses_content_and_recovers_binding_lifecycle() {
     assert!(!prepare_shared_tail(&mut resources, &material, handle).0);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
     let uniform = material.data.uniform_buffer();
-    assert_eq!(
-        resources
-            .get_gpu_buffer_by_cpu_id(uniform.id)
-            .unwrap()
-            .last_uploaded_version,
-        uniform.version
-    );
+    let primary_stamp = material
+        .data
+        .shared_storage_binding_snapshot()
+        .unwrap()
+        .primary
+        .uniform;
+    let resident = resources.get_material(handle).unwrap();
+    assert!(resources.material_uniform_is_exact(
+        resident,
+        primary_stamp,
+        resident.resource_ids.as_slice()[0],
+    ));
+    assert!(resources.get_gpu_buffer_by_cpu_id(uniform.id).is_none());
     assert!(prepare_shared_tail(&mut resources, &material, handle).0);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
 
@@ -245,12 +251,22 @@ fn shared_storage_cache_reuses_content_and_recovers_binding_lifecycle() {
         .material_mut(handle)
         .unwrap()
         .last_used_frame = 2;
-    assert!(resources.resources.touch_buffer_by_cpu_id(uniform.id, 2));
+    // Its primary region is retained by the live material instead of an
+    // independent private-buffer TTL entry.
+    assert!(
+        resources
+            .get_material(handle)
+            .unwrap()
+            .uniform_page
+            .is_some()
+    );
     resources.resources.prune(2);
     for buffer in &storage {
-        assert!(resources
-            .get_gpu_buffer_by_cpu_id(buffer.snapshot().buffer().id)
-            .is_none());
+        assert!(
+            resources
+                .get_gpu_buffer_by_cpu_id(buffer.snapshot().buffer().id)
+                .is_none()
+        );
     }
     assert!(resources.get_material(handle).is_some());
     resources.publish_planned_material_candidates(&mut candidates, &[true]);

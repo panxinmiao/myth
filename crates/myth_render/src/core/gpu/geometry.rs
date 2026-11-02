@@ -10,6 +10,7 @@ use myth_resources::shader_defines::ShaderDefines;
 
 use super::ResourceManager;
 use super::index_pages::IndexPageRegion;
+use super::vertex_pages::VertexPageRegion;
 
 /// GPU-side geometry resource
 ///
@@ -25,6 +26,10 @@ pub struct GpuGeometry {
     pub(crate) shader_defines: Arc<ShaderDefines>,
     pub vertex_buffers: Vec<wgpu::Buffer>,
     pub vertex_buffer_ids: Vec<u64>,
+    /// Exact byte ranges, in the same order as `vertex_buffers`.
+    /// Shared streams retain local vertex IDs by binding their own slice.
+    pub vertex_buffer_ranges: Vec<Range<u64>>,
+    vertex_pages: Vec<Arc<VertexPageRegion>>,
     pub index_buffer: Option<(wgpu::Buffer, wgpu::IndexFormat, u32, u64)>,
     /// First index within `index_buffer`; index values retain local vertex IDs.
     /// Consumers binding the complete buffer must use this draw offset.
@@ -38,6 +43,13 @@ pub struct GpuGeometry {
 }
 
 impl GpuGeometry {
+    #[cfg(feature = "terrain")]
+    pub(crate) fn vertex_allocation_bytes(&self) -> u64 {
+        self.vertex_buffer_ranges
+            .iter()
+            .map(|r| r.end - r.start)
+            .sum()
+    }
     /// Logical region residency for per-geometry budgets. Cache-wide stats
     /// count each physical page only once instead.
     #[cfg(feature = "terrain")]
@@ -93,8 +105,31 @@ impl ResourceManager {
         // Ensure all attribute buffers
         let mut any_buffer_recreated = false;
         let mut new_vertex_ids = Vec::new();
+        let mut vertex_pages = Vec::new();
 
         for attr in geometry.attributes().values() {
+            if vertex_pages
+                .iter()
+                .any(|region: &Arc<VertexPageRegion>| region.cpu_id() == attr.buffer.id())
+            {
+                continue;
+            }
+            if geometry.static_vertex_streams() {
+                let region = self
+                    .resources
+                    .geometry(handle)
+                    .filter(|gpu| {
+                        gpu.asset_version == asset_version && gpu.asset_identity == asset_identity
+                    })
+                    .and_then(|gpu| gpu.vertex_pages.iter().find(|r| r.matches(attr)))
+                    .cloned()
+                    .or_else(|| self.vertex_pages.allocate(&self.device, &self.queue, attr));
+                if let Some(region) = region {
+                    new_vertex_ids.push(region.physical_id());
+                    vertex_pages.push(region);
+                    continue;
+                }
+            }
             let result = self.prepare_attribute(attr);
             new_vertex_ids.push(result.resource_id);
             if result.was_recreated {
@@ -133,6 +168,12 @@ impl ResourceManager {
                 || geometry.structure_version() != gpu_geo.version
                 || any_buffer_recreated
                 || gpu_geo.vertex_buffer_ids != new_vertex_ids
+                || gpu_geo.vertex_pages.len() != vertex_pages.len()
+                || gpu_geo
+                    .vertex_pages
+                    .iter()
+                    .zip(&vertex_pages)
+                    .any(|(old, new)| !old.same_allocation(new))
                 || match (&gpu_geo.index_page, &index_page) {
                     (Some(old), Some(new)) => !old.same_allocation(new),
                     (None, None) => false,
@@ -143,7 +184,14 @@ impl ResourceManager {
         };
 
         if needs_rebuild {
-            self.create_gpu_geometry(geometry, handle, asset_version, asset_identity, index_page);
+            self.create_gpu_geometry(
+                geometry,
+                handle,
+                asset_version,
+                asset_identity,
+                index_page,
+                vertex_pages,
+            );
         } else {
             // Only update the data version
             if let Some(gpu_geo) = self.resources.geometry_mut(handle) {
@@ -168,6 +216,7 @@ impl ResourceManager {
         asset_version: u32,
         asset_identity: u64,
         index_page: Option<Arc<IndexPageRegion>>,
+        vertex_pages: Vec<Arc<VertexPageRegion>>,
     ) {
         let layout_info = crate::pipeline::vertex::generate_vertex_layout(geometry);
 
@@ -175,13 +224,24 @@ impl ResourceManager {
 
         let mut vertex_buffers = Vec::new();
         let mut vertex_buffer_ids = Vec::new();
+        let mut vertex_buffer_ranges = Vec::new();
 
         for layout_desc in &layout_info.buffers {
+            if let Some(region) = vertex_pages
+                .iter()
+                .find(|r| r.cpu_id() == layout_desc.buffer.id())
+            {
+                vertex_buffers.push(region.buffer().clone());
+                vertex_buffer_ids.push(region.physical_id());
+                vertex_buffer_ranges.push(region.offset..region.offset + region.size);
+                continue;
+            }
             let gpu_buf = self
                 .get_gpu_buffer_by_cpu_id(layout_desc.buffer.id())
                 .expect("Vertex buffer should be prepared");
             vertex_buffers.push(gpu_buf.buffer.clone());
             vertex_buffer_ids.push(gpu_buf.id);
+            vertex_buffer_ranges.push(0..gpu_buf.buffer.size());
         }
 
         let index_buffer = if let Some(indices) = geometry.index_attribute() {
@@ -226,6 +286,8 @@ impl ResourceManager {
             shader_defines: Arc::new(geometry.shader_defines().clone()),
             vertex_buffers,
             vertex_buffer_ids,
+            vertex_buffer_ranges,
+            vertex_pages,
             index_buffer,
             index_first: index_page.as_ref().map_or(0, |region| region.first_index),
             index_page,
@@ -252,3 +314,7 @@ impl ResourceManager {
 #[cfg(test)]
 #[path = "geometry_index_page_tests.rs"]
 mod index_page_tests;
+
+#[cfg(test)]
+#[path = "geometry_vertex_page_tests.rs"]
+mod vertex_page_tests;

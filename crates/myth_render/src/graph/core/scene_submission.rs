@@ -19,7 +19,7 @@ use crate::graph::capacity::{
 };
 use crate::graph::frame::{
     DrawBindGroupSlot, DrawBufferSlot, DrawCommand, DrawPlanId, DrawPlanKey, DrawPlanResolver,
-    DrawPlanStore, FrameSourceId,
+    DrawPlanStore, DrawVertexBufferBinding, FrameSourceId,
 };
 use crate::pipeline::RenderPipelineId;
 
@@ -430,7 +430,7 @@ struct GpuIndexedIndirectBatchRecord {
 #[derive(Clone, Copy)]
 pub(crate) struct GpuIndexedIndirectBatchInput<'a> {
     pub(crate) pipeline: RenderPipelineId,
-    pub(crate) vertex_buffers: &'a [DrawBufferSlot],
+    pub(crate) vertex_buffers: &'a [DrawVertexBufferBinding],
     pub(crate) index_buffer: DrawBufferSlot,
     pub(crate) index_format: wgpu::IndexFormat,
     pub(crate) material_bind_group: DrawBindGroupSlot,
@@ -444,7 +444,7 @@ pub(crate) struct GpuIndexedIndirectBatchInput<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct GpuIndexedIndirectBatch<'a> {
     pub(crate) pipeline: RenderPipelineId,
-    pub(crate) vertex_buffers: &'a [DrawBufferSlot],
+    pub(crate) vertex_buffers: &'a [DrawVertexBufferBinding],
     pub(crate) index_buffer: DrawBufferSlot,
     pub(crate) index_format: wgpu::IndexFormat,
     pub(crate) material_bind_group: DrawBindGroupSlot,
@@ -462,7 +462,7 @@ pub(crate) struct GpuIndexedIndirectBatch<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct GpuIndexedIndirectStream<'a> {
     batches: &'a [GpuIndexedIndirectBatchRecord],
-    vertex_buffers: &'a [DrawBufferSlot],
+    vertex_buffers: &'a [DrawVertexBufferBinding],
 }
 
 impl<'a> GpuIndexedIndirectStream<'a> {
@@ -561,7 +561,7 @@ pub(crate) struct SceneSubmissionStore {
     gpu_indirect_plans: Vec<GpuIndirectPlanRecord>,
     gpu_indirect_lookup: FxHashMap<SceneSubmissionKey, GpuIndirectPlanId>,
     gpu_indirect_batches: Vec<GpuIndexedIndirectBatchRecord>,
-    gpu_indirect_vertex_buffers: Vec<DrawBufferSlot>,
+    gpu_indirect_vertex_buffers: Vec<DrawVertexBufferBinding>,
 }
 
 impl Default for SceneSubmissionStore {
@@ -1369,7 +1369,7 @@ impl<'a> SceneSubmissionResolver<'a> {
 
     #[inline]
     #[must_use]
-    pub(crate) fn vertex_buffers(self, command: &DrawCommand) -> &'a [DrawBufferSlot] {
+    pub(crate) fn vertex_buffers(self, command: &DrawCommand) -> &'a [DrawVertexBufferBinding] {
         self.draw_plan_store.command_vertex_buffers(command)
     }
 
@@ -1423,6 +1423,14 @@ mod tests {
         unsafe { std::mem::zeroed() }
     }
 
+    fn test_vertex_binding() -> DrawVertexBufferBinding {
+        DrawVertexBufferBinding {
+            buffer: test_buffer_slot(),
+            offset: 0,
+            size: 64,
+        }
+    }
+
     fn test_bind_group_slot() -> DrawBindGroupSlot {
         // SAFETY: `DrawBindGroupSlot` is an integer-only opaque ID with no
         // invalid bit pattern and is inspected only as copied metadata here.
@@ -1447,7 +1455,7 @@ mod tests {
     fn gpu_batch_input(
         pipeline: u32,
         indirect_offset: u64,
-        vertex_buffers: &[DrawBufferSlot],
+        vertex_buffers: &[DrawVertexBufferBinding],
     ) -> GpuIndexedIndirectBatchInput<'_> {
         GpuIndexedIndirectBatchInput {
             pipeline: RenderPipelineId(pipeline),
@@ -1557,7 +1565,7 @@ mod tests {
         let mut draw_plans = DrawPlanStore::new();
         let direct = finalized_direct(&mut draw_plans, None);
         let descriptor = test_gpu_descriptor();
-        let vertices = [test_buffer_slot()];
+        let vertices = [test_vertex_binding()];
         let mut first = SceneSubmissionStore::new();
 
         let direct_submission =
@@ -1731,7 +1739,7 @@ mod tests {
         let gpu = store
             .live_gpu_plan_for_submission(hybrid)
             .expect("live hybrid lost its GPU plan");
-        let vertices = [test_buffer_slot()];
+        let vertices = [test_vertex_binding()];
         store
             .publish_gpu_indexed_indirect_stream(
                 hybrid,
@@ -1807,7 +1815,7 @@ mod tests {
             .record(hybrid)
             .and_then(|record| record.backend.gpu_indirect())
             .expect("hybrid lost its private GPU plan");
-        let vertices = [test_buffer_slot()];
+        let vertices = [test_vertex_binding()];
         let input = [gpu_batch_input(3, 0, &vertices)];
 
         assert!(
@@ -1910,7 +1918,7 @@ mod tests {
             } else {
                 None
             };
-            let vertices = [test_buffer_slot()];
+            let vertices = [test_vertex_binding()];
             let capacities = (
                 store.gpu_indirect_batches.capacity(),
                 store.gpu_indirect_vertex_buffers.capacity(),
@@ -2000,7 +2008,11 @@ mod tests {
 
         let mut store = SceneSubmissionStore::new();
         let (submission, plan) = live_gpu_plan(&mut store);
-        let flat_vertices = [test_buffer_slot(), test_buffer_slot(), test_buffer_slot()];
+        let flat_vertices = [
+            test_vertex_binding(),
+            test_vertex_binding(),
+            test_vertex_binding(),
+        ];
         let batches = [
             ScratchBatch {
                 pipeline: 3,

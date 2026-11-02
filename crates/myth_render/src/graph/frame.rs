@@ -150,6 +150,15 @@ pub struct RenderFrameFeatureConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DrawBufferSlot(u32);
 
+/// Exact vertex slice of one interned physical buffer. Binding a page at the
+/// geometry's own byte range preserves geometry-local shader vertex IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrawVertexBufferBinding {
+    pub(crate) buffer: DrawBufferSlot,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
 /// Frame-local slot for one exact physical bind group owned by
 /// [`DrawPlanStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,8 +315,8 @@ pub(crate) struct DrawCommandObservation {
     pub(crate) frame_source: FrameSourceId,
     pub(crate) sort_key: u64,
     pub(crate) pipeline_id: RenderPipelineId,
-    /// Physical buffer IDs in vertex binding order.
-    pub(crate) vertex_buffer_ids: SmallVec<[u64; 2]>,
+    /// Exact physical IDs and slices in vertex binding order.
+    pub(crate) vertex_buffers: SmallVec<[DrawVertexBufferObservation; 2]>,
     pub(crate) index_buffer: Option<DrawIndexBufferObservation>,
     pub(crate) material_bind_group_id: Option<u64>,
     pub(crate) object_bind_group_id: u64,
@@ -324,6 +333,14 @@ pub(crate) struct DrawIndexBufferObservation {
     pub(crate) format: wgpu::IndexFormat,
     pub(crate) index_count: u32,
     pub(crate) first_index: u32,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrawVertexBufferObservation {
+    pub(crate) buffer_id: u64,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
 }
 
 /// Exact graph-attempt physical state unique to one prepared draw instance.
@@ -556,7 +573,7 @@ pub(crate) struct DrawPlanStore {
     commands: Vec<DrawCommand>,
     /// Flat variable-length payload addressed by DrawCommand ranges. This is
     /// retained across attempts and therefore allocation-free at warm shape.
-    command_vertex_buffers: Vec<DrawBufferSlot>,
+    command_vertex_buffers: Vec<DrawVertexBufferBinding>,
     plans: Vec<DrawPlanRecord>,
     plan_lookup: FxHashMap<DrawPlanKey, DrawPlanId>,
     /// Flat variable-length logical texture dependencies. The map owns only
@@ -1022,7 +1039,7 @@ impl DrawPlanStore {
     pub(crate) fn push_command(
         &mut self,
         mut command: DrawCommand,
-        vertex_buffers: &[DrawBufferSlot],
+        vertex_buffers: &[DrawVertexBufferBinding],
     ) {
         assert!(
             self.open_plan.is_some(),
@@ -1140,7 +1157,10 @@ impl DrawPlanStore {
 
     #[inline]
     #[must_use]
-    pub(crate) fn command_vertex_buffers(&self, command: &DrawCommand) -> &[DrawBufferSlot] {
+    pub(crate) fn command_vertex_buffers(
+        &self,
+        command: &DrawCommand,
+    ) -> &[DrawVertexBufferBinding] {
         &self.command_vertex_buffers
             [command.vertex_buffer_range.start as usize..command.vertex_buffer_range.end as usize]
     }
@@ -1177,13 +1197,16 @@ impl DrawPlanStore {
 
     #[cfg(test)]
     fn observe_command(&self, command: &DrawCommand) -> DrawCommandObservation {
-        let vertex_buffer_ids = self
+        let vertex_buffers = self
             .command_vertex_buffers(command)
             .iter()
-            .map(|&slot| {
-                self.resolve_buffer(slot)
+            .map(|binding| DrawVertexBufferObservation {
+                buffer_id: self
+                    .resolve_buffer(binding.buffer)
                     .expect("draw command references a missing vertex-buffer owner")
-                    .id()
+                    .id(),
+                offset: binding.offset,
+                size: binding.size,
             })
             .collect();
         let index_buffer =
@@ -1213,7 +1236,7 @@ impl DrawPlanStore {
             frame_source: command.frame_source,
             sort_key: command.sort_key,
             pipeline_id: command.pipeline_id,
-            vertex_buffer_ids,
+            vertex_buffers,
             index_buffer,
             material_bind_group_id,
             object_bind_group_id,
@@ -3267,9 +3290,21 @@ mod draw_plan_tests {
                 instance_range: 3..5,
             },
             &[
-                primary_buffer_slot,
-                secondary_buffer_slot,
-                primary_buffer_slot,
+                DrawVertexBufferBinding {
+                    buffer: primary_buffer_slot,
+                    offset: 0,
+                    size: 16,
+                },
+                DrawVertexBufferBinding {
+                    buffer: secondary_buffer_slot,
+                    offset: 0,
+                    size: 64,
+                },
+                DrawVertexBufferBinding {
+                    buffer: primary_buffer_slot,
+                    offset: 16,
+                    size: 16,
+                },
             ],
         );
         store.push_command(
@@ -3286,7 +3321,11 @@ mod draw_plan_tests {
                 vertex_range: 4..12,
                 instance_range: 0..2,
             },
-            &[secondary_buffer_slot],
+            &[DrawVertexBufferBinding {
+                buffer: secondary_buffer_slot,
+                offset: 16,
+                size: 32,
+            }],
         );
         store.sort_commands_from(transparent_start);
         store.finish_finalize(transparent, transparent_start);
@@ -3319,7 +3358,11 @@ mod draw_plan_tests {
                             frame_source: FrameSourceId::from_index(2),
                             sort_key: 10,
                             pipeline_id: RenderPipelineId(3),
-                            vertex_buffer_ids: smallvec::smallvec![202],
+                            vertex_buffers: smallvec::smallvec![DrawVertexBufferObservation {
+                                buffer_id: 202,
+                                offset: 16,
+                                size: 32
+                            }],
                             index_buffer: None,
                             material_bind_group_id: None,
                             object_bind_group_id: 404,
@@ -3332,7 +3375,23 @@ mod draw_plan_tests {
                             frame_source: FrameSourceId::from_index(8),
                             sort_key: 90,
                             pipeline_id: RenderPipelineId(19),
-                            vertex_buffer_ids: smallvec::smallvec![101, 202, 101],
+                            vertex_buffers: smallvec::smallvec![
+                                DrawVertexBufferObservation {
+                                    buffer_id: 101,
+                                    offset: 0,
+                                    size: 16
+                                },
+                                DrawVertexBufferObservation {
+                                    buffer_id: 202,
+                                    offset: 0,
+                                    size: 64
+                                },
+                                DrawVertexBufferObservation {
+                                    buffer_id: 101,
+                                    offset: 16,
+                                    size: 16
+                                },
+                            ],
                             index_buffer: Some(DrawIndexBufferObservation {
                                 buffer_id: 202,
                                 format: wgpu::IndexFormat::Uint32,

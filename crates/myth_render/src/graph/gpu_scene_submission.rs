@@ -23,7 +23,9 @@ use crate::graph::core::scene_submission::{
 };
 use crate::graph::core::{BufferNodeId, PrepareContext};
 use crate::graph::extracted::{ExtractedRenderItem, SceneFeatures};
-use crate::graph::frame::{DrawBindGroupSlot, DrawBufferSlot, DrawPlanStore};
+use crate::graph::frame::{
+    DrawBindGroupSlot, DrawBufferSlot, DrawPlanStore, DrawVertexBufferBinding,
+};
 use crate::graph::gpu_scene::GpuSceneMultiBinCandidate;
 use crate::graph::material_plan::{MaterialFrameId, PreparedMaterialFrame};
 use crate::graph::passes::gpu_scene::{
@@ -156,7 +158,7 @@ pub(crate) struct GpuSceneRenderFeature {
     prepared_bin_scratch: Vec<PreparedGpuSceneBin>,
     /// Variable-size vertex payload shared by every prepared batch record.
     /// Ranges in `prepared_bin_scratch` address this one retained allocation.
-    vertex_slot_scratch: Vec<DrawBufferSlot>,
+    vertex_slot_scratch: Vec<DrawVertexBufferBinding>,
 }
 
 impl GpuSceneRenderFeature {

@@ -21,7 +21,9 @@ use super::capacity::{
 use super::extracted::{ExtractedRenderItem, ExtractedScene};
 #[cfg(test)]
 use super::extracted::{ItemShaderFeatures, MaterialClassification};
-use super::frame::{DrawBufferSlot, DrawPlanStore, FrameSourceId, RenderLists};
+use super::frame::{
+    DrawBufferSlot, DrawPlanStore, DrawVertexBufferBinding, FrameSourceId, RenderLists,
+};
 
 /// Compact graph-attempt identity of one exact geometry owner.
 #[repr(transparent)]
@@ -132,7 +134,7 @@ impl GeometryFrameRecord {
 
 /// Physical geometry interface interned once for one exact generation.
 pub(crate) struct GeometryFramePhysical {
-    pub(crate) vertex_buffers: SmallVec<[DrawBufferSlot; 2]>,
+    pub(crate) vertex_buffers: SmallVec<[DrawVertexBufferBinding; 2]>,
     pub(crate) index_buffer: Option<(DrawBufferSlot, wgpu::IndexFormat, u32)>,
     pub(crate) index_first: u32,
     pub(crate) draw_range: std::ops::Range<u32>,
@@ -180,7 +182,7 @@ pub(crate) struct GeometryFrameStore {
     /// streams than the inline representation. A graph attempt owns each
     /// active list through `GeometryFramePhysical`; `clear` returns the list
     /// here instead of freeing and reallocating it every frame.
-    vertex_buffer_slot_scratch: Vec<SmallVec<[DrawBufferSlot; 2]>>,
+    vertex_buffer_slot_scratch: Vec<SmallVec<[DrawVertexBufferBinding; 2]>>,
     initialized: bool,
     live_captured: bool,
 }
@@ -474,11 +476,22 @@ impl GeometryFrameStore {
                 continue;
             }
             assert_eq!(gpu.vertex_buffers.len(), gpu.vertex_buffer_ids.len());
+            assert_eq!(gpu.vertex_buffers.len(), gpu.vertex_buffer_ranges.len());
             let mut vertex_buffers = self.vertex_buffer_slot_scratch.pop().unwrap_or_default();
             vertex_buffers.clear();
             vertex_buffers.reserve(gpu.vertex_buffers.len());
-            for (buffer, &physical_id) in gpu.vertex_buffers.iter().zip(&gpu.vertex_buffer_ids) {
-                vertex_buffers.push(draw_plans.intern_buffer(buffer, physical_id));
+            for ((buffer, &physical_id), range) in gpu
+                .vertex_buffers
+                .iter()
+                .zip(&gpu.vertex_buffer_ids)
+                .zip(&gpu.vertex_buffer_ranges)
+            {
+                debug_assert!(range.start < range.end && range.end <= buffer.size());
+                vertex_buffers.push(DrawVertexBufferBinding {
+                    buffer: draw_plans.intern_buffer(buffer, physical_id),
+                    offset: range.start,
+                    size: range.end - range.start,
+                });
             }
             let index_buffer =
                 gpu.index_buffer
@@ -775,8 +788,8 @@ impl GeometryFrameStore {
     }
 
     fn vertex_buffer_slot_scratch_usage(&self) -> CapacityUsage {
-        let slot_bytes = std::mem::size_of::<DrawBufferSlot>();
-        let outer_slot_bytes = std::mem::size_of::<SmallVec<[DrawBufferSlot; 2]>>();
+        let slot_bytes = std::mem::size_of::<DrawVertexBufferBinding>();
+        let outer_slot_bytes = std::mem::size_of::<SmallVec<[DrawVertexBufferBinding; 2]>>();
         let outer_retained = self
             .vertex_buffer_slot_scratch
             .capacity()
