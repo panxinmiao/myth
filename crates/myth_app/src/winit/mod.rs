@@ -399,6 +399,7 @@ pub struct App {
     title: String,
     init_config: RendererInitConfig,
     render_settings: RendererSettings,
+    max_frame_delta: Duration,
     #[cfg(not(target_arch = "wasm32"))]
     window_size: Option<(u32, u32)>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -419,6 +420,7 @@ impl App {
             title: "Myth Engine".into(),
             init_config: RendererInitConfig::default(),
             render_settings: RendererSettings::default(),
+            max_frame_delta: Duration::from_millis(100),
             #[cfg(not(target_arch = "wasm32"))]
             window_size: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -449,6 +451,15 @@ impl App {
     #[must_use]
     pub fn with_settings(mut self, settings: RendererSettings) -> Self {
         self.render_settings = settings;
+        self
+    }
+
+    /// Caps the delta passed to the application and engine updates after a slow frame.
+    /// The default is 100ms. Lifecycle resume still starts with a zero delta, and
+    /// [`FrameState::time`] remains elapsed active time rather than capped update time.
+    #[must_use]
+    pub fn with_max_frame_delta(mut self, max_delta: Duration) -> Self {
+        self.max_frame_delta = max_delta;
         self
     }
 
@@ -518,6 +529,7 @@ impl App {
             self.title,
             self.init_config,
             self.render_settings,
+            self.max_frame_delta,
             self.window_size,
         );
         runner.window_icon = self.window_icon;
@@ -552,6 +564,7 @@ impl App {
             self.title,
             self.init_config,
             self.render_settings,
+            self.max_frame_delta,
             self.canvas_id,
             lifecycle_wake,
         );
@@ -576,6 +589,7 @@ struct AppRunner<H: AppHandler> {
     title: String,
     init_config: RendererInitConfig,
     render_settings: RendererSettings,
+    max_frame_delta: Duration,
 
     #[cfg(not(target_arch = "wasm32"))]
     window_size: Option<(u32, u32)>,
@@ -647,6 +661,7 @@ impl<H: AppHandler> AppRunner<H> {
         title: String,
         init_config: RendererInitConfig,
         render_settings: RendererSettings,
+        max_frame_delta: Duration,
         #[cfg(not(target_arch = "wasm32"))] window_size: Option<(u32, u32)>,
         #[cfg(target_arch = "wasm32")] canvas_id: Option<String>,
         #[cfg(target_arch = "wasm32")] web_lifecycle_wake: WebLifecycleWake,
@@ -656,6 +671,7 @@ impl<H: AppHandler> AppRunner<H> {
             title,
             init_config,
             render_settings,
+            max_frame_delta,
             #[cfg(not(target_arch = "wasm32"))]
             window_size,
             #[cfg(not(target_arch = "wasm32"))]
@@ -694,6 +710,16 @@ impl<H: AppHandler> AppRunner<H> {
         }
     }
 
+    fn next_frame_delta(&mut self, now: Instant) -> f32 {
+        let elapsed = now.duration_since(self.last_loop_time);
+        self.last_loop_time = now;
+        if std::mem::take(&mut self.zero_dt_next_frame) {
+            0.0
+        } else {
+            elapsed.min(self.max_frame_delta).as_secs_f32()
+        }
+    }
+
     fn update_logic(&mut self) {
         if self.lifecycle_state != AppLifecycleState::Active {
             return;
@@ -701,15 +727,8 @@ impl<H: AppHandler> AppRunner<H> {
         let now = Instant::now();
         let total_time = now.duration_since(self.start_time).as_secs_f32();
 
-        // Limiting max dt to 100ms to prevent death spiral from window dragging or tab switching
-        let raw_dt = now.duration_since(self.last_loop_time).as_secs_f32();
-        let dt = if std::mem::take(&mut self.zero_dt_next_frame) {
-            0.0
-        } else {
-            raw_dt.min(0.1)
-        };
-
-        self.last_loop_time = now;
+        // Bound simulation catch-up after window dragging or a slow frame.
+        let dt = self.next_frame_delta(now);
 
         let (Some(window), Some(engine), Some(user_state)) =
             (&self.window, &mut self.engine, &mut self.user_state)
@@ -1245,6 +1264,42 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
 #[cfg(test)]
 mod tests {
     use super::PendingWebResize;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn frame_delta_caps_slow_frames_without_carrying_debt_and_resets_after_resume() {
+        use super::{App, AppRunner, Duration};
+
+        fn runner(app: App) -> AppRunner<crate::app::DefaultHandler> {
+            AppRunner::new(
+                app.title,
+                app.init_config,
+                app.render_settings,
+                app.max_frame_delta,
+                app.window_size,
+            )
+        }
+        for (app, cap) in [
+            (App::new(), 0.1),
+            (
+                App::new().with_max_frame_delta(Duration::from_millis(250)),
+                0.25,
+            ),
+        ] {
+            let mut runner = runner(app);
+            let resumed = runner.last_loop_time + Duration::from_secs(5);
+            assert_eq!(runner.next_frame_delta(resumed), 0.0);
+            let slow = resumed + Duration::from_secs(2);
+            assert_eq!(runner.next_frame_delta(slow), cap);
+            let normal = slow + Duration::from_millis(16);
+            assert_eq!(runner.next_frame_delta(normal), 0.016);
+            runner.zero_dt_next_frame = true;
+            assert_eq!(
+                runner.next_frame_delta(normal + Duration::from_secs(5)),
+                0.0
+            );
+        }
+    }
 
     #[test]
     fn pending_web_resize_keeps_the_latest_extent_until_the_engine_is_ready() {

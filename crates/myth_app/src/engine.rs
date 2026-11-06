@@ -670,7 +670,8 @@ mod view_tests {
 pub struct FrameState {
     /// Total elapsed time since the application started (in seconds).
     pub time: f32,
-    /// Delta time since the last frame (in seconds).
+    /// Update delta in seconds, capped by the application builder's maximum frame
+    /// delta and zero on the first frame after lifecycle resume.
     pub dt: f32,
     /// Total number of frames rendered since startup.
     pub frame_count: u64,

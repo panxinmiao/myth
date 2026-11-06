@@ -299,6 +299,19 @@ impl Scene {
         self.behaviors.instances.iter()
     }
 
+    /// Mutates a typed installed behavior between simulation callbacks, preserving
+    /// its identity and started state. The running callback batch is unavailable;
+    /// callbacks should use their own state or queue a later edit instead.
+    #[must_use]
+    pub fn behavior_mut<L: SceneLogic>(&mut self, id: &str) -> Option<&mut L> {
+        let instance = self
+            .behaviors
+            .instances
+            .iter_mut()
+            .find(|b| b.metadata.id == id)?;
+        (instance.logic.as_mut() as &mut dyn std::any::Any).downcast_mut()
+    }
+
     pub fn remove_behavior(&mut self, id: &str) -> bool {
         if !self.behaviors.contains(id) {
             return false;
@@ -613,6 +626,24 @@ mod tests {
 
     fn events() -> Events {
         Arc::new(Mutex::new(Vec::new()))
+    }
+
+    #[test]
+    fn idle_typed_rebind_preserves_the_running_lifecycle() {
+        let mut scene = Scene::new();
+        let first = events();
+        scene
+            .add_behavior(BehaviorMetadata::new("rebind"), Probe(first.clone()))
+            .unwrap();
+        scene.update(&Input::default(), 0.1);
+        let rebound = events();
+        scene.behavior_mut::<Probe>("rebind").unwrap().0 = rebound.clone();
+        assert!(scene.behavior_mut::<Probe>("missing").is_none());
+        scene.update(&Input::default(), 0.1);
+        assert_eq!(*first.lock(), ["start:rebind", "update:rebind"]);
+        assert_eq!(*rebound.lock(), ["update:rebind"]);
+        scene.remove_behavior("rebind");
+        assert_eq!(*rebound.lock(), ["update:rebind", "stop:rebind"]);
     }
 
     #[test]
