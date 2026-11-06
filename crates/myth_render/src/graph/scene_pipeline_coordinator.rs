@@ -663,23 +663,27 @@ fn coordinate_main_requests(
         let color_format = wgpu_ctx
             .render_path
             .main_color_format(wgpu_ctx.surface_view_format);
+        let color_write_mask = material_pipeline
+            .overrides()
+            .color_write_mask
+            .unwrap_or(wgpu::ColorWrites::ALL);
         let mut color_targets = smallvec::smallvec![ColorTargetKey::from(wgpu::ColorTargetState {
             format: color_format,
             blend: material_settings.resolved_blend_state(),
-            write_mask: wgpu::ColorWrites::ALL,
+            write_mask: color_write_mask,
         })];
         if has_specular_data_mrt {
             color_targets.push(ColorTargetKey::from(wgpu::ColorTargetState {
                 format: HDR_TEXTURE_FORMAT,
                 blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: color_write_mask,
             }));
         }
         if has_material_data_mrt {
             color_targets.push(ColorTargetKey::from(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: color_write_mask,
             }));
         }
         if has_reflection_data_mrt {
@@ -687,7 +691,7 @@ fn coordinate_main_requests(
                 color_targets.push(ColorTargetKey::from(wgpu::ColorTargetState {
                     format,
                     blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: color_write_mask,
                 }));
             }
         }
@@ -1075,7 +1079,16 @@ fn finalize_main_plan(
         } else {
             RenderKey::new(pipeline, recipe.material_index, recipe.distance_sq, false)
         };
-        push_resolved_command(draw_plans, source, geometry, pipeline, sort_key.bits());
+        push_resolved_command(
+            draw_plans,
+            source,
+            geometry,
+            pipeline,
+            sort_key.bits(),
+            recipe
+                .transparent_view_depth
+                .unwrap_or_else(|| -recipe.distance_sq.max(0.).sqrt()),
+        );
     }
     draw_plans.sort_commands_from(start);
     draw_plans.finish_finalize(plan, start);
@@ -1116,7 +1129,7 @@ fn finalize_prepass_plan(
             .physical(source.geometry)
             .expect("accepted Prepass source lost its immutable geometry physical");
         let sort_key = RenderKey::new(pipeline, recipe.material_index, recipe.distance_sq, false);
-        push_resolved_command(draw_plans, source, geometry, pipeline, sort_key.bits());
+        push_resolved_command(draw_plans, source, geometry, pipeline, sort_key.bits(), 0.);
     }
     draw_plans.sort_commands_from(start);
     draw_plans.finish_finalize(plan, start);
@@ -1145,7 +1158,7 @@ fn finalize_shadow_plan(
             .physical(source.geometry)
             .expect("accepted Shadow source lost its immutable geometry physical");
         let sort_key = u64::from(pipeline.0) << 32 | (source.material_bind_group_id & 0xffff_ffff);
-        push_resolved_command(draw_plans, source, geometry, pipeline, sort_key);
+        push_resolved_command(draw_plans, source, geometry, pipeline, sort_key, 0.);
     }
     draw_plans.sort_commands_from(start);
     draw_plans.finish_finalize(plan, start);
@@ -1173,14 +1186,15 @@ fn push_resolved_command(
     geometry: &GeometryFramePhysical,
     pipeline_id: RenderPipelineId,
     sort_key: u64,
+    transparent_merge_depth: f32,
 ) {
     if source.commits_deformation_history {
         draw_plans.record_emitted_deformation_history_source(source.frame_source);
     }
     draw_plans.push_command(
         DrawCommand {
-            #[cfg(test)]
             frame_source: source.frame_source,
+            transparent_merge_depth,
             sort_key,
             pipeline_id,
             vertex_buffer_range: 0..0,

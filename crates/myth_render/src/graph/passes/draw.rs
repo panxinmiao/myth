@@ -79,6 +79,31 @@ pub(crate) fn submit_scene_submission_range<'pass>(
 ) {
     match submissions.resolve(plan) {
         ResolvedSceneSubmission::CpuDirect(commands) => {
+            if submissions.has_custom_order(plan) {
+                // Composite application order need not be monotonic in depth.
+                // Submit maximal in-range runs in their final order. Each draw
+                // belongs to exactly one half-open segment, even after reordering.
+                let mut index = 0;
+                while index < commands.len() {
+                    while index < commands.len() && !sort_range.contains(&commands[index].sort_key)
+                    {
+                        index += 1;
+                    }
+                    let start = index;
+                    while index < commands.len() && sort_range.contains(&commands[index].sort_key) {
+                        index += 1;
+                    }
+                    if start < index {
+                        submit_cpu_direct(
+                            pass,
+                            submissions,
+                            &commands[start..index],
+                            pipeline_cache,
+                        );
+                    }
+                }
+                return;
+            }
             let start = commands.partition_point(|c| c.sort_key < sort_range.start);
             let end = commands.partition_point(|c| c.sort_key < sort_range.end);
             submit_cpu_direct(pass, submissions, &commands[start..end], pipeline_cache);

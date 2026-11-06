@@ -7102,6 +7102,7 @@ mod tests {
         storage.draw_plans.push_command(
             crate::graph::frame::DrawCommand {
                 frame_source,
+                transparent_merge_depth: 0.,
                 sort_key: 0,
                 pipeline_id: crate::pipeline::RenderPipelineId(0),
                 vertex_buffer_range: 0..0,

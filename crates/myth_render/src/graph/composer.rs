@@ -471,6 +471,7 @@ fn import_scene_lighting(
 /// a fluent API for injecting custom RDG passes via hooks.
 ///
 pub struct FrameComposer<'a> {
+    transparent_order: Option<crate::TransparentOrderCohort>,
     ctx: ComposerContext<'a>,
     frame_config: FrameConfig,
     #[allow(clippy::type_complexity)]
@@ -1093,6 +1094,7 @@ impl<'a> FrameComposer<'a> {
             ctx,
             frame_config,
             gpu_local_light_hook: None,
+            transparent_order: None,
             hooks: smallvec::SmallVec::new(),
             #[cfg(test)]
             forced_surface_acquisition_failure: None,
@@ -1107,6 +1109,20 @@ impl<'a> FrameComposer<'a> {
         reason: RdgSurfaceAcquireFailure,
     ) -> Self {
         self.forced_surface_acquisition_failure = Some(reason);
+        self
+    }
+
+    /// Install an already ordered application cohort for this view only.
+    /// A scene mismatch is rejected before any GPU preparation. Invisible or
+    /// stale leaf/material/geometry identities never enter the accepted stream.
+    #[must_use]
+    pub fn with_transparent_order(mut self, cohort: crate::TransparentOrderCohort) -> Self {
+        assert_eq!(
+            cohort.scene_id,
+            self.ctx.scene.id(),
+            "transparent cohort belongs to another scene"
+        );
+        self.transparent_order = Some(cohort);
         self
     }
 
@@ -4705,6 +4721,14 @@ impl<'a> FrameComposer<'a> {
                     let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::PipelineFinalize);
                     prepare_ctx.finalize_scene_draws(&mut graph.storage.draw_plans);
                 }
+            }
+
+            if let Some(cohort) = self.transparent_order.as_ref() {
+                graph.storage.draw_plans.apply_transparent_order(
+                    cohort,
+                    self.ctx.render_lists,
+                    self.ctx.extracted_scene,
+                );
             }
 
             graph

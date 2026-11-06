@@ -1265,6 +1265,12 @@ pub(crate) struct SceneSubmissionResolver<'a> {
 }
 
 impl<'a> SceneSubmissionResolver<'a> {
+    pub(crate) fn has_custom_order(self, plan: SceneSubmissionPlanId) -> bool {
+        self.submissions
+            .cpu_direct_plan(plan)
+            .is_some_and(|id| self.draw_plan_store.has_custom_order(id))
+    }
+
     #[must_use]
     pub(crate) fn new(
         submissions: &'a SceneSubmissionStore,

@@ -22,7 +22,11 @@ pub mod terrain;
 pub mod terrain_content;
 #[cfg(feature = "terrain")]
 pub mod terrain_linear;
+pub mod transparent_order;
 pub mod view;
+pub use transparent_order::{
+    TransparentDrawIdentity, TransparentOrderCohort, TransparentOrderEntry, TransparentOrderError,
+};
 #[cfg(feature = "3dgs")]
 pub mod visual_picker;
 

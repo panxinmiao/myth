@@ -863,6 +863,9 @@ impl MaterialSettings {
 /// struct. Shadow views keep their own light-space depth comparison.
 #[derive(PartialEq, Clone, Debug, Copy, Default)]
 pub struct MaterialPipelineOverrides {
+    /// Main color target write mask; None preserves all channels. This supports
+    /// depth-only copies in a sorted transparent stream without a new shader.
+    pub color_write_mask: Option<wgpu::ColorWrites>,
     /// Main color comparison when depth testing is enabled. Reverse-Z Greater
     /// and GreaterEqual can share the scene prepass when depth writes are on;
     /// non-writing sky surfaces never enter it. Other comparisons bypass it.

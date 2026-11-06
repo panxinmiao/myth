@@ -914,26 +914,30 @@ fn prepare_gpu_scene_main_pipeline(
     let depth_compare = material_pipeline
         .overrides()
         .main_depth_compare(&material_settings, use_depth_pre);
+    let color_write_mask = material_pipeline
+        .overrides()
+        .color_write_mask
+        .unwrap_or(wgpu::ColorWrites::ALL);
     let mut color_targets: SmallVec<[ColorTargetKey; 3]> =
         smallvec::smallvec![ColorTargetKey::from(wgpu::ColorTargetState {
             format: wgpu_ctx
                 .render_path
                 .main_color_format(wgpu_ctx.surface_view_format),
             blend: material_settings.resolved_blend_state(),
-            write_mask: wgpu::ColorWrites::ALL,
+            write_mask: color_write_mask,
         })];
     if has_specular_data_mrt {
         color_targets.push(ColorTargetKey::from(wgpu::ColorTargetState {
             format: crate::HDR_TEXTURE_FORMAT,
             blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
+            write_mask: color_write_mask,
         }));
     }
     if has_material_data_mrt {
         color_targets.push(ColorTargetKey::from(wgpu::ColorTargetState {
             format: wgpu::TextureFormat::Rgba8Unorm,
             blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
+            write_mask: color_write_mask,
         }));
     }
     if has_reflection_data_mrt {
@@ -941,7 +945,7 @@ fn prepare_gpu_scene_main_pipeline(
             color_targets.push(ColorTargetKey::from(wgpu::ColorTargetState {
                 format,
                 blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: color_write_mask,
             }));
         }
     }

@@ -205,6 +205,7 @@ pub(crate) enum DrawPlanKey {
 }
 
 struct DrawPlanRecord {
+    custom_order: bool,
     key: DrawPlanKey,
     commands: Option<std::ops::Range<u32>>,
     live: bool,
@@ -242,11 +243,10 @@ pub(crate) struct DrawPlanMeta {
 /// [`scene_pipeline_coordinator::finalize_live_draw_plans`]: super::scene_pipeline_coordinator::finalize_live_draw_plans
 /// [`submit_scene_submission`]: super::passes::draw::submit_scene_submission
 pub(crate) struct DrawCommand {
-    /// Test-only semantic identity used by Direct-stream equivalence checks.
-    /// Production commands need no source identity after morph-history
-    /// candidates have been recorded at finalization.
-    #[cfg(test)]
+    /// Accepted frame-local identity, retained for per-view order finalization.
     pub(crate) frame_source: FrameSourceId,
+    /// Unquantized merge depth captured with the accepted main recipe.
+    pub(crate) transparent_merge_depth: f32,
 
     /// Composite sort key for minimising GPU state switches.
     ///
@@ -815,6 +815,7 @@ impl DrawPlanStore {
             index,
         };
         self.plans.push(DrawPlanRecord {
+            custom_order: false,
             key,
             commands: None,
             live: false,
@@ -1068,6 +1069,7 @@ impl DrawPlanStore {
         self.push_command(
             DrawCommand {
                 frame_source: FrameSourceId::from_index(0),
+                transparent_merge_depth: 0.,
                 sort_key,
                 pipeline_id: RenderPipelineId(0),
                 vertex_buffer_range: 0..0,
@@ -1081,6 +1083,84 @@ impl DrawPlanStore {
             },
             &[],
         );
+    }
+
+    pub(crate) fn has_custom_order(&self, id: DrawPlanId) -> bool {
+        self.plan(id).is_some_and(|plan| plan.custom_order)
+    }
+
+    /// Reorder only an already accepted transparent stream. No asset is opened
+    /// and no draw is created. Physical binding ranges stay attached to commands.
+    pub(crate) fn apply_transparent_order(
+        &mut self,
+        cohort: &crate::TransparentOrderCohort,
+        lists: &RenderLists,
+        extracted: &super::extracted::ExtractedScene,
+    ) {
+        use crate::transparent_order::TransparentDrawIdentity;
+        let Some(&plan_id) = self.plan_lookup.get(&DrawPlanKey::Transparent) else {
+            return;
+        };
+        let Some(range) = self.plan(plan_id).and_then(|plan| plan.commands.clone()) else {
+            return;
+        };
+        let ranks: rustc_hash::FxHashMap<_, _> = cohort
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(rank, entry)| (entry.draw, (rank, entry.merge_depth)))
+            .collect();
+        let mut cohort_draws = Vec::new();
+        let mut others = Vec::new();
+        for mut command in self
+            .commands
+            .drain(range.start as usize..range.end as usize)
+        {
+            let matched = lists
+                .extracted_source(command.frame_source)
+                .and_then(|id| extracted.render_items.get(id.index()))
+                .and_then(|item| {
+                    ranks.get(&TransparentDrawIdentity {
+                        node: item.node_handle,
+                        geometry: item.geometry,
+                        material: item.material,
+                    })
+                });
+            if let Some(&(rank, depth)) = matched {
+                let depth_key =
+                    RenderKey::transparent(RenderPipelineId(0), 0, 0., Some(depth)).bits();
+                // Keep only the physical state tie bits; the real merge depth
+                // also selects the graph segment without encoding list rank.
+                command.transparent_merge_depth = depth;
+                command.sort_key =
+                    (depth_key & !((1u64 << 34) - 1)) | (command.sort_key & ((1u64 << 34) - 1));
+                cohort_draws.push((rank, command));
+            } else {
+                others.push(command);
+            }
+        }
+        cohort_draws.sort_by_key(|(rank, _)| *rank);
+        let mut cohort_draws = cohort_draws.into_iter().map(|(_, draw)| draw).peekable();
+        let mut others = others.into_iter().peekable();
+        let mut ordered = Vec::with_capacity((range.end - range.start) as usize);
+        loop {
+            let take_cohort = match (others.peek(), cohort_draws.peek()) {
+                (Some(other), Some(draw)) => {
+                    draw.transparent_merge_depth < other.transparent_merge_depth
+                }
+                (None, Some(_)) => true,
+                (Some(_), None) => false,
+                (None, None) => break,
+            };
+            ordered.push(if take_cohort {
+                cohort_draws.next().unwrap()
+            } else {
+                others.next().unwrap()
+            });
+        }
+        self.commands
+            .splice(range.start as usize..range.start as usize, ordered);
+        self.plan_mut(plan_id).unwrap().custom_order = true;
     }
 
     pub(crate) fn sort_commands_from(&mut self, start: u32) {
@@ -2853,6 +2933,7 @@ mod draw_plan_tests {
     fn test_command(sort_key: u64) -> DrawCommand {
         DrawCommand {
             frame_source: FrameSourceId::from_index(0),
+            transparent_merge_depth: 0.,
             sort_key,
             pipeline_id: RenderPipelineId(0),
             vertex_buffer_range: 0..0,
@@ -3278,6 +3359,7 @@ mod draw_plan_tests {
         store.push_command(
             DrawCommand {
                 frame_source: FrameSourceId::from_index(8),
+                transparent_merge_depth: 0.,
                 sort_key: 90,
                 pipeline_id: RenderPipelineId(19),
                 vertex_buffer_range: 0..0,
@@ -3310,6 +3392,7 @@ mod draw_plan_tests {
         store.push_command(
             DrawCommand {
                 frame_source: FrameSourceId::from_index(2),
+                transparent_merge_depth: 0.,
                 sort_key: 10,
                 pipeline_id: RenderPipelineId(3),
                 vertex_buffer_range: 0..0,
