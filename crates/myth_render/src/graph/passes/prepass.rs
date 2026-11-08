@@ -20,7 +20,9 @@ use crate::graph::core::scene_submission::{SceneSubmissionKey, SceneSubmissionPl
 use crate::graph::core::{
     ExecuteContext, PassNode, PrepareContext, RenderTargetOps, TextureDesc, TextureNodeId,
 };
-use crate::graph::passes::draw::submit_scene_submission;
+use crate::graph::passes::draw::{
+    submit_fallback_depth_submission, submit_native_depth_submission, submit_scene_submission,
+};
 use crate::graph::scene_pipeline_coordinator::resolve_prepared_source_for_frame;
 use crate::graph::scene_pipeline_prepare::PrepassPipelineL1Key;
 use crate::pipeline::RenderPipelineId;
@@ -99,6 +101,29 @@ impl PrepassFeature {
         Self {
             local_cache: FxHashMap::default(),
         }
+    }
+
+    /// Replay only deferred cohorts whose early custom pass did not confirm.
+    /// The original immutable depth commands and physical owners stay live.
+    pub(crate) fn add_deferred_depth_fill(
+        ctx: &mut GraphBuilderContext<'_, '_>,
+        scene_submission: SceneSubmissionPlanId,
+        global_state_key: GlobalStateKey,
+        depth: TextureNodeId,
+    ) -> TextureNodeId {
+        ctx.graph
+            .add_pass("Opaque_Replacement_Depth_Fallback", |builder| {
+                builder.demand_global_state(global_state_key);
+                builder.demand_scene_submission(scene_submission);
+                let depth = builder.mutate_texture(depth, "Opaque_Replacement_Complete_Depth");
+                (
+                    DeferredDepthFill {
+                        depth,
+                        scene_submission,
+                    },
+                    depth,
+                )
+            })
     }
 
     #[cfg(test)]
@@ -512,7 +537,58 @@ impl<'a> PassNode<'a> for PrepassPassNode<'a> {
 
         pass.set_bind_group(0, gpu_global_bind_group, &[]);
 
-        submit_scene_submission(
+        if !self.snapshot.unjittered
+            && !self.snapshot.outline_mask
+            && !self.snapshot.outline_occlusion
+        {
+            submit_native_depth_submission(
+                &mut pass,
+                ctx.scene_submissions,
+                self.scene_submission,
+                ctx.pipeline_cache,
+            );
+        } else {
+            submit_scene_submission(
+                &mut pass,
+                ctx.scene_submissions,
+                self.scene_submission,
+                ctx.pipeline_cache,
+            );
+        }
+    }
+}
+
+struct DeferredDepthFill {
+    depth: TextureNodeId,
+    scene_submission: SceneSubmissionPlanId,
+}
+impl PassNode<'_> for DeferredDepthFill {
+    fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+        if !ctx.scene_submissions.has_fallback_opaque_depth() {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Unconfirmed opaque replacement native depth"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: ctx.get_texture_view(self.depth),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(
+            0,
+            ctx.global_bind_group
+                .expect("deferred native depth global state"),
+            &[],
+        );
+        submit_fallback_depth_submission(
             &mut pass,
             ctx.scene_submissions,
             self.scene_submission,

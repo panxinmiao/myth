@@ -79,28 +79,33 @@ impl MipmapFeature {
         imported: TextureNodeId,
         needs_mipmap_generation: bool,
     ) -> TextureNodeId {
-        ctx.graph.assert_topology_mutable();
-        let resource_index = ctx
-            .graph
+        Self::add_asset_texture_to_graph_raw(ctx.graph, imported, needs_mipmap_generation)
+    }
+
+    pub(crate) fn add_asset_texture_to_graph_raw(
+        graph: &mut crate::graph::core::RenderGraph<'_>,
+        imported: TextureNodeId,
+        needs_mipmap_generation: bool,
+    ) -> TextureNodeId {
+        graph.assert_topology_mutable();
+        let resource_index = graph
             .storage
             .validate_resource_node(imported, "Asset Texture mip-chain construction");
-        let import = ctx.graph.storage.resources[resource_index]
+        let import = graph.storage.resources[resource_index]
             .asset_texture_import_id()
             .expect("asset texture chain target is not an asset import");
         if !needs_mipmap_generation {
             return imported;
         }
 
-        if let Some(mip_ready) = ctx.graph.storage.asset_texture_imports.mip_ready(import) {
+        if let Some(mip_ready) = graph.storage.asset_texture_imports.mip_ready(import) {
             mip_ready
         } else {
-            let mip_ready = ctx
-                .graph
-                .add_pass("Asset_Texture_Mipmap_Generation", |builder| {
-                    let output = builder.mutate_texture(imported, "Asset_Texture_MipReady");
-                    (AssetTextureMipmapNode { texture: imported }, output)
-                });
-            ctx.graph
+            let mip_ready = graph.add_pass("Asset_Texture_Mipmap_Generation", |builder| {
+                let output = builder.mutate_texture(imported, "Asset_Texture_MipReady");
+                (AssetTextureMipmapNode { texture: imported }, output)
+            });
+            graph
                 .storage
                 .asset_texture_imports
                 .set_mip_ready(import, mip_ready);

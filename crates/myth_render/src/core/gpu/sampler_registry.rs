@@ -96,13 +96,13 @@ impl SamplerRegistry {
         )
     }
 
-    /// Read-only index lookup for the fast path.
+    /// Resolve an authored descriptor using this registry's current policy.
     ///
-    /// Returns the cached sampler index if this descriptor has already been
-    /// registered, without mutating state or creating a new sampler.
+    /// The returned descriptor always has an explicit anisotropy clamp and
+    /// matches the descriptor used by [`Self::get_custom`]. No sampler is created.
     #[must_use]
     #[inline]
-    pub fn lookup_index(&self, key: &TextureSampler) -> Option<usize> {
+    pub fn resolve_descriptor(&self, key: &TextureSampler) -> TextureSampler {
         let mut actual_key = *key;
         actual_key.anisotropy_clamp = Some(match key.anisotropy_clamp {
             Some(v) => v,
@@ -116,6 +116,17 @@ impl SamplerRegistry {
                 }
             }
         });
+        actual_key
+    }
+
+    /// Read-only index lookup for the fast path.
+    ///
+    /// Returns the cached sampler index if this descriptor has already been
+    /// registered, without mutating state or creating a new sampler.
+    #[must_use]
+    #[inline]
+    pub fn lookup_index(&self, key: &TextureSampler) -> Option<usize> {
+        let actual_key = self.resolve_descriptor(key);
         self.lookup.get(&actual_key).copied()
     }
 
@@ -125,21 +136,7 @@ impl SamplerRegistry {
         device: &wgpu::Device,
         key: &TextureSampler,
     ) -> (usize, &wgpu::Sampler) {
-        let mut actual_key = *key;
-
-        let actual_af = match key.anisotropy_clamp {
-            Some(explicit_val) => explicit_val,
-            None => {
-                if key.min_filter == wgpu::FilterMode::Linear
-                    && key.mipmap_filter == wgpu::MipmapFilterMode::Linear
-                {
-                    self.global_anisotropy
-                } else {
-                    1
-                }
-            }
-        };
-        actual_key.anisotropy_clamp = Some(actual_af);
+        let actual_key = self.resolve_descriptor(key);
 
         if let Some(&index) = self.lookup.get(&actual_key) {
             return (index, &self.samplers[index]);
@@ -156,7 +153,7 @@ impl SamplerRegistry {
             lod_min_clamp: actual_key.lod_min_clamp,
             lod_max_clamp: actual_key.lod_max_clamp,
             compare: actual_key.compare,
-            anisotropy_clamp: actual_af,
+            anisotropy_clamp: actual_key.anisotropy_clamp.unwrap_or(1),
             border_color: actual_key.border_color,
         });
 

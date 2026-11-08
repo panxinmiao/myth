@@ -551,6 +551,7 @@ pub(crate) struct SceneSubmissionBackendCounts {
 /// Capacity-retaining plan registry for one GraphStorage attempt.
 pub(crate) struct SceneSubmissionStore {
     attempt_token: u64,
+    pub(crate) opaque_replacements: crate::opaque_replacement::OpaqueReplacementStore,
     plans: Vec<SceneSubmissionRecord>,
     lookup: FxHashMap<SceneSubmissionBackend, SceneSubmissionPlanId>,
     /// Dense one-owner claim for each attempt-local DrawPlanId. This keeps a
@@ -575,6 +576,7 @@ impl SceneSubmissionStore {
     pub(super) fn new() -> Self {
         Self {
             attempt_token: next_attempt_token(),
+            opaque_replacements: Default::default(),
             plans: Vec::with_capacity(16),
             lookup: FxHashMap::default(),
             cpu_direct_owners: Vec::with_capacity(16),
@@ -590,7 +592,8 @@ impl SceneSubmissionStore {
 
     #[must_use]
     pub(crate) fn capacity_usage(&self) -> CapacityUsage {
-        vec_footprint(&self.plans, 16)
+        self.opaque_replacements.capacity_usage()
+            + vec_footprint(&self.plans, 16)
             + estimated_hash_map_footprint(&self.lookup, 16)
             + vec_footprint(&self.cpu_direct_owners, 16)
             + vec_footprint(&self.dependencies, 64)
@@ -601,6 +604,8 @@ impl SceneSubmissionStore {
     }
 
     pub(crate) fn trim_capacity(&mut self, target_bytes: usize, retained_bytes: usize) {
+        self.opaque_replacements
+            .trim_capacity(target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(&mut self.plans, 16, target_bytes, retained_bytes);
         shrink_hash_map_by_family_ratio(&mut self.lookup, 16, target_bytes, retained_bytes);
         shrink_vec_by_family_ratio(
@@ -638,6 +643,7 @@ impl SceneSubmissionStore {
 
     /// Release attempt records while retaining every backing allocation.
     pub(super) fn clear(&mut self) {
+        self.opaque_replacements.clear();
         self.plans.clear();
         self.lookup.clear();
         self.cpu_direct_owners.clear();
@@ -1202,6 +1208,20 @@ impl SceneSubmissionStore {
         self.record(plan)?.backend.cpu_direct()
     }
 
+    pub(crate) fn validate_opaque_depth_ownership(&mut self, draw_plans: &DrawPlanStore) {
+        let Some(submission) = self.opaque_replacements.depth_submission() else {
+            return;
+        };
+        let cpu = self
+            .cpu_direct_plan(submission)
+            .and_then(|plan| draw_plans.resolve_plan(plan))
+            .into_iter()
+            .flatten()
+            .map(|command| command.frame_source)
+            .collect();
+        self.opaque_replacements.validate_depth_cpu_sources(&cpu);
+    }
+
     fn record(&self, id: SceneSubmissionPlanId) -> Option<&SceneSubmissionRecord> {
         self.validate_reserved(id)
             .then(|| self.plans.get(id.index as usize))
@@ -1265,6 +1285,39 @@ pub(crate) struct SceneSubmissionResolver<'a> {
 }
 
 impl<'a> SceneSubmissionResolver<'a> {
+    pub(crate) fn replacement_can_encode(
+        self,
+        id: crate::OpaqueDrawReplacementId,
+        pass: usize,
+    ) -> bool {
+        self.submissions.opaque_replacements.can_encode(id, pass)
+    }
+    pub(crate) fn confirm_replacement(
+        self,
+        id: crate::OpaqueDrawReplacementId,
+        pass: usize,
+    ) -> bool {
+        self.submissions.opaque_replacements.confirm(id, pass)
+    }
+    pub(crate) fn has_opaque_replacements(self) -> bool {
+        self.submissions.opaque_replacements.has_sources()
+    }
+    pub(crate) fn opaque_source_replaced(self, source: FrameSourceId) -> bool {
+        self.submissions.opaque_replacements.suppresses(source)
+    }
+    pub(crate) fn has_deferred_opaque_depth(self) -> bool {
+        self.submissions.opaque_replacements.has_deferred_depth()
+    }
+    pub(crate) fn opaque_depth_deferred(self, source: FrameSourceId) -> bool {
+        self.submissions.opaque_replacements.defers_depth(source)
+    }
+    pub(crate) fn has_fallback_opaque_depth(self) -> bool {
+        self.submissions.opaque_replacements.has_fallback_depth()
+    }
+    pub(crate) fn opaque_depth_fallback(self, source: FrameSourceId) -> bool {
+        self.submissions.opaque_replacements.fallback_depth(source)
+    }
+
     pub(crate) fn has_custom_order(self, plan: SceneSubmissionPlanId) -> bool {
         self.submissions
             .cpu_direct_plan(plan)

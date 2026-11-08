@@ -2074,6 +2074,24 @@ pub struct ExecuteContext<'a> {
 }
 
 impl ExecuteContext<'_> {
+    /// Whether this attempt's exact CPU-direct opaque cohort can be encoded.
+    /// Call immediately before drawing. Unsupported GPU ownership, auxiliary
+    /// material MRTs, stale tickets or already-confirmed cohorts return false.
+    #[must_use]
+    pub fn can_encode_opaque_replacement(&self, id: crate::OpaqueDrawReplacementId) -> bool {
+        self.scene_submissions
+            .replacement_can_encode(id, self.current_pass_index)
+    }
+    /// Confirm only after every replacement command was successfully encoded.
+    /// Scene visibility and shadow commands stay intact. The subsequent opaque
+    /// color pass suppresses this exact cohort. With explicit depth ownership,
+    /// confirmation also retires its deferred native depth fallback.
+    #[must_use]
+    pub fn confirm_opaque_replacement(&self, id: crate::OpaqueDrawReplacementId) -> bool {
+        self.scene_submissions
+            .confirm_replacement(id, self.current_pass_index)
+    }
+
     #[cfg(feature = "3dgs")]
     #[must_use]
     pub(crate) fn resolve_owned_shared_state<T>(&self, id: FrameOwnerId<T>) -> &T

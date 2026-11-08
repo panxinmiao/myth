@@ -472,6 +472,7 @@ fn import_scene_lighting(
 ///
 pub struct FrameComposer<'a> {
     transparent_order: Option<crate::TransparentOrderCohort>,
+    opaque_replacements: Vec<crate::OpaqueDrawReplacementCohort>,
     ctx: ComposerContext<'a>,
     frame_config: FrameConfig,
     #[allow(clippy::type_complexity)]
@@ -1095,6 +1096,7 @@ impl<'a> FrameComposer<'a> {
             frame_config,
             gpu_local_light_hook: None,
             transparent_order: None,
+            opaque_replacements: Vec::new(),
             hooks: smallvec::SmallVec::new(),
             #[cfg(test)]
             forced_surface_acquisition_failure: None,
@@ -1123,6 +1125,32 @@ impl<'a> FrameComposer<'a> {
             "transparent cohort belongs to another scene"
         );
         self.transparent_order = Some(cohort);
+        self
+    }
+
+    /// Register a view-local opaque color replacement. The custom pass must
+    /// run at BeforeOpaque, check ExecuteContext::can_encode_opaque_replacement,
+    /// encode all replacement draws, and then confirm that ticket. Unsupported
+    /// GPU-owned cohorts and frames with auxiliary opaque MRTs stay ordinary.
+    /// Nodes, picking, shadows and source ownership stay intact. The default
+    /// retains native prepass draws; explicit depth-only ownership defers them
+    /// with an exact native depth fallback when no replacement confirms.
+    #[must_use]
+    pub fn with_opaque_draw_replacement(
+        mut self,
+        cohort: crate::OpaqueDrawReplacementCohort,
+    ) -> Self {
+        assert_eq!(
+            cohort.scene_id,
+            self.ctx.scene.id(),
+            "opaque replacement belongs to another scene"
+        );
+        assert!(
+            self.ctx.wgpu_ctx.render_path.supports_post_processing()
+                && self.frame_config.msaa_samples == 1,
+            "opaque replacements require HighFidelity single-sample attachments"
+        );
+        self.opaque_replacements.push(cohort);
         self
     }
 
@@ -1195,7 +1223,9 @@ impl<'a> FrameComposer<'a> {
         assert!(
             !matches!(
                 stage,
-                HookStage::BeforeTransparent | HookStage::AfterTransparentDepth(_)
+                HookStage::BeforeOpaque
+                    | HookStage::BeforeTransparent
+                    | HookStage::AfterTransparentDepth(_)
             ) || self.ctx.wgpu_ctx.render_path.supports_post_processing(),
             "transparent hooks require the HighFidelity render path"
         );
@@ -1203,6 +1233,10 @@ impl<'a> FrameComposer<'a> {
             !matches!(stage, HookStage::AfterTransparentDepth(_))
                 || self.frame_config.msaa_samples == 1,
             "transparent sort-depth hooks require single-sample attachments"
+        );
+        assert!(
+            !matches!(stage, HookStage::BeforeOpaque) || self.frame_config.msaa_samples == 1,
+            "before-opaque hooks require single-sample attachments"
         );
         self.hooks.push((stage, depth, Some(Box::new(hook))));
         self
@@ -1751,6 +1785,12 @@ impl<'a> FrameComposer<'a> {
             self.ctx.graph_storage,
             self.ctx.frame_arena,
             rdg_diagnostics,
+        );
+        graph.storage.scene_submissions.opaque_replacements.capture(
+            std::mem::take(&mut self.opaque_replacements),
+            self.ctx.extracted_scene,
+            self.ctx.render_lists,
+            selected_families.contains(GpuDrivenFamilyMask::MAIN_PREPASS),
         );
         let global_state_key =
             GlobalStateKey::new(self.ctx.render_state.id, self.ctx.extracted_scene.scene_id);
@@ -2602,10 +2642,9 @@ impl<'a> FrameComposer<'a> {
                         && batch.depth_mode == myth_gizmos::HelperDepthMode::Scene
                         && !batch.primitives.is_empty()
                 });
-            let hook_needs_depth = self
-                .hooks
-                .iter()
-                .any(|(_, depth, _)| *depth == HookDepthRequirement::OutputGrid);
+            let hook_needs_depth = self.hooks.iter().any(|(stage, depth, _)| {
+                *stage != HookStage::BeforeOpaque && *depth == HookDepthRequirement::OutputGrid
+            });
             #[cfg(feature = "3dgs")]
             let gaussian_needs_depth = gaussian_snapshot.is_some();
             #[cfg(not(feature = "3dgs"))]
@@ -3154,6 +3193,11 @@ impl<'a> FrameComposer<'a> {
                                 })
                         });
                         diagnostic_main_submissions[0] = Some(prepass_submission);
+                        let deferred_depth = c.graph.storage.scene_submissions.opaque_replacements.configure_depth_only(
+                            prepass_submission,
+                            !needs_normal && !needs_feature_id && !needs_velocity && !is_msaa
+                                && self.hooks.iter().any(|(stage, _, hook)| *stage == HookStage::BeforeOpaque && hook.is_some()),
+                        );
                         let prepass_out = self.ctx.prepass.add_to_graph(
                             c,
                             prepass_submission,
@@ -3189,6 +3233,44 @@ impl<'a> FrameComposer<'a> {
                             None
                         };
 
+                        // Early opaque-color hooks share the native prepass
+                        // depth and one explicitly initialized HDR attachment.
+                        let early_color=if self.hooks.iter().any(|(s,_,h)|*s==HookStage::BeforeOpaque&&h.is_some()) {
+                            let color=crate::graph::passes::opaque::OpaqueFeature::initialize_color(
+                                c,self.ctx.extracted_scene.background.clear_color());
+                            let mut cursor=GraphBlackboard {
+                                scene_color:Some(color),scene_depth:Some(scene_depth),scene_hiz:None,
+                                environment_base_cube:environment_base,environment_pmrem:env_dependency_pmrem,
+                                environment_pmrem_max_mip_level,atmosphere_transmittance,atmosphere_bake_params,surface_out,
+                            };
+                            for (stage,_,hook) in &mut self.hooks {
+                                if *stage==HookStage::BeforeOpaque && let Some(hook)=hook.take() {
+                                    let previous_depth=cursor.scene_depth;
+                                    let previous_hiz=cursor.scene_hiz;
+                                    cursor=normalize_hook_cursor(previous_depth,previous_hiz,hook(c.graph,cursor));
+                                }
+                            }
+                            let color=cursor.scene_color.expect("before-opaque hooks must retain HDR color");
+                            let depth=cursor.scene_depth.expect("before-opaque hooks must retain native depth");
+                            let desc=c.graph.texture_desc(color);
+                            assert!(desc.size.width==self.frame_config.width && desc.size.height==self.frame_config.height
+                                && desc.size.depth_or_array_layers==1 && desc.format==crate::HDR_TEXTURE_FORMAT
+                                && desc.sample_count==1 && desc.mip_level_count==1,
+                                "before-opaque color must retain the single-sample HDR frame descriptor");
+                            assert_eq!(c.graph.texture_desc(depth),c.graph.texture_desc(scene_depth),
+                                "before-opaque depth must retain the native descriptor");
+                            Some((color,depth))
+                        } else {None};
+
+                        // A depth-writing early hook advances the canonical
+                        // depth for Opaque, Hi-Z and all later sampled consumers.
+                        let scene_depth=early_color.map_or(scene_depth,|(_,depth)|depth);
+                        let scene_depth = if deferred_depth {
+                            PrepassFeature::add_deferred_depth_fill(c, prepass_submission, global_state_key, scene_depth)
+                        } else {
+                            scene_depth
+                        };
+
                         // 3. Opaque
                         let opaque_submission = gpu_opaque_submission.unwrap_or_else(|| {
                             c.graph.reserve_scene_submission(SceneSubmissionKey::Opaque)
@@ -3200,6 +3282,7 @@ impl<'a> FrameComposer<'a> {
                             global_state_key,
                             scene_depth,
                             self.ctx.extracted_scene.background.clear_color(),
+                            early_color.map(|(color,_)|color),
                             ssss_enabled || ssr_enabled,
                             ssgi_enabled || ssr_enabled,
                             ssr_enabled,
@@ -3246,7 +3329,7 @@ impl<'a> FrameComposer<'a> {
                                 c,
                                 ssss_snapshot,
                                 active_color,
-                                prepass_out.scene_depth,
+                                scene_depth,
                                 prepass_out.scene_normals.unwrap(),
                                 prepass_out.feature_id.unwrap(),
                                 opaque_out.specular_mrt.unwrap(),
@@ -4735,6 +4818,10 @@ impl<'a> FrameComposer<'a> {
                 .storage
                 .scene_submissions
                 .assert_all_live_finalized(&graph.storage.draw_plans);
+            graph
+                .storage
+                .scene_submissions
+                .validate_opaque_depth_ownership(&graph.storage.draw_plans);
 
             #[cfg(feature = "3dgs")]
             if let Some(snapshot) = gaussian_snapshot {

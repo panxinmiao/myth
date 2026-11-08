@@ -1,0 +1,315 @@
+//! Exact, per-view handoff from ordinary opaque color to a custom pass.
+//!
+//! The original scene remains authoritative for visibility, picking, shadows
+//! and auxiliary attributes. Explicit depth-only ownership defers native depth
+//! with an unconfirmed-cohort replay. A cohort may only suppress ordinary color
+//! after its custom pass has encoded the replacement in this graph attempt.
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::graph::capacity::{
+    CapacityUsage, estimated_hash_map_footprint, shrink_hash_map_by_family_ratio,
+    shrink_vec_by_family_ratio, vec_footprint,
+};
+use crate::graph::core::scene_submission::SceneSubmissionPlanId;
+use crate::graph::extracted::{ExtractedScene, MaterialClassification};
+use crate::graph::frame::{FrameSourceId, RenderLists};
+
+/// Generational leaf and exact asset handles, shared with transparent ordering.
+pub type OpaqueDrawIdentity = crate::TransparentDrawIdentity;
+
+/// Copy ticket for one consumed cohort; an old ticket cannot match a new frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OpaqueDrawReplacementId(u64);
+
+/// Caller-owned draw cohort for one view. Deliberately not Clone: registering it
+/// consumes its fresh ticket and a later frame must create another cohort.
+#[derive(Debug)]
+pub struct OpaqueDrawReplacementCohort {
+    pub(crate) scene_id: u32,
+    id: OpaqueDrawReplacementId,
+    draws: Vec<OpaqueDrawIdentity>,
+    depth_only_ownership: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpaqueDrawReplacementError {
+    Empty,
+    DuplicateDraw,
+}
+impl std::fmt::Display for OpaqueDrawReplacementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid opaque replacement cohort: {self:?}")
+    }
+}
+impl std::error::Error for OpaqueDrawReplacementError {}
+
+impl OpaqueDrawReplacementCohort {
+    pub fn new(
+        scene_id: u32,
+        draws: Vec<OpaqueDrawIdentity>,
+    ) -> Result<Self, OpaqueDrawReplacementError> {
+        if draws.is_empty() {
+            return Err(OpaqueDrawReplacementError::Empty);
+        }
+        let mut seen = FxHashSet::default();
+        if draws.iter().any(|draw| !seen.insert(*draw)) {
+            return Err(OpaqueDrawReplacementError::DuplicateDraw);
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("opaque replacement ticket exhausted");
+        Ok(Self {
+            scene_id,
+            id: OpaqueDrawReplacementId(id),
+            draws,
+            depth_only_ownership: false,
+        })
+    }
+    /// Own depth as well as opaque color in a CPU depth-only native view.
+    ///
+    /// The native prepass defers these exact draws until after BeforeOpaque.
+    /// A confirmed replacement supplies their depth; an unconfirmed attempt
+    /// replays their native depth commands before ordinary opaque color. Views
+    /// needing normal, feature-ID or velocity outputs remain entirely native.
+    #[must_use]
+    pub fn with_depth_only_ownership(mut self) -> Self {
+        self.depth_only_ownership = true;
+        self
+    }
+    #[must_use]
+    pub const fn id(&self) -> OpaqueDrawReplacementId {
+        self.id
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.draws.len()
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.draws.is_empty()
+    }
+}
+
+struct ReplacementState {
+    id: OpaqueDrawReplacementId,
+    can_encode: bool,
+    confirmed: AtomicBool,
+    depth_only_ownership: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct OpaqueReplacementStore {
+    states: Vec<ReplacementState>,
+    lookup: FxHashMap<OpaqueDrawReplacementId, usize>,
+    sources: FxHashMap<FrameSourceId, usize>,
+    boundary: Option<usize>,
+    depth_submission: Option<SceneSubmissionPlanId>,
+}
+impl OpaqueReplacementStore {
+    pub(crate) fn capacity_usage(&self) -> CapacityUsage {
+        vec_footprint(&self.states, 0)
+            + estimated_hash_map_footprint(&self.lookup, 0)
+            + estimated_hash_map_footprint(&self.sources, 0)
+    }
+    pub(crate) fn trim_capacity(&mut self, target: usize, retained: usize) {
+        assert!(
+            self.states.is_empty(),
+            "live opaque cohorts cannot be trimmed"
+        );
+        shrink_vec_by_family_ratio(&mut self.states, 0, target, retained);
+        shrink_hash_map_by_family_ratio(&mut self.lookup, 0, target, retained);
+        shrink_hash_map_by_family_ratio(&mut self.sources, 0, target, retained);
+    }
+    pub(crate) fn clear(&mut self) {
+        self.states.clear();
+        self.lookup.clear();
+        self.sources.clear();
+        self.boundary = None;
+        self.depth_submission = None;
+    }
+    pub(crate) fn capture(
+        &mut self,
+        cohorts: Vec<OpaqueDrawReplacementCohort>,
+        scene: &ExtractedScene,
+        lists: &RenderLists,
+        gpu_main_selected: bool,
+    ) {
+        debug_assert!(self.states.is_empty());
+        if cohorts.is_empty() {
+            return;
+        }
+        let extracted: FxHashMap<_, _> = scene
+            .render_items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                (
+                    OpaqueDrawIdentity {
+                        node: item.node_handle,
+                        geometry: item.geometry,
+                        material: item.material,
+                    },
+                    (index, item),
+                )
+            })
+            .collect();
+        let cpu_domain: FxHashSet<_> = if gpu_main_selected {
+            (0..lists.gpu_cpu_main_complement_len())
+                .map(|i| lists.gpu_cpu_main_complement(i).index())
+                .collect()
+        } else {
+            FxHashSet::default()
+        };
+        let accepted: FxHashSet<_> = lists
+            .opaque
+            .iter()
+            .filter_map(|intent| {
+                lists
+                    .extracted_source(intent.source)
+                    .and_then(|id| scene.render_items.get(id.index()))
+                    .map(|item| OpaqueDrawIdentity {
+                        node: item.node_handle,
+                        geometry: item.geometry,
+                        material: item.material,
+                    })
+            })
+            .collect();
+        let mut ownership = FxHashMap::<OpaqueDrawIdentity, usize>::default();
+        for cohort in cohorts {
+            let slot = self.states.len();
+            let mut can_encode = cohort.scene_id == scene.scene_id;
+            for draw in cohort.draws {
+                assert!(
+                    ownership.insert(draw, slot).is_none(),
+                    "opaque replacement cohorts overlap in one view"
+                );
+                let Some(&(index, item)) = extracted.get(&draw) else {
+                    can_encode = false;
+                    continue;
+                };
+                if item.material_classification.intersects(
+                    MaterialClassification::TRANSPARENT | MaterialClassification::USES_TRANSMISSION,
+                ) || (gpu_main_selected && !cpu_domain.contains(&index))
+                    || !accepted.contains(&draw)
+                {
+                    can_encode = false;
+                }
+            }
+            self.lookup.insert(cohort.id, slot);
+            self.states.push(ReplacementState {
+                id: cohort.id,
+                can_encode,
+                confirmed: AtomicBool::new(false),
+                depth_only_ownership: cohort.depth_only_ownership,
+            });
+        }
+        for intent in &lists.opaque {
+            let Some(item) = lists
+                .extracted_source(intent.source)
+                .and_then(|id| scene.render_items.get(id.index()))
+            else {
+                continue;
+            };
+            let draw = OpaqueDrawIdentity {
+                node: item.node_handle,
+                geometry: item.geometry,
+                material: item.material,
+            };
+            if let Some(&slot) = ownership.get(&draw) {
+                self.sources.insert(intent.source, slot);
+            }
+        }
+    }
+    pub(crate) fn set_opaque_boundary(&mut self, index: usize, auxiliary_targets: bool) {
+        self.boundary = Some(index);
+        if auxiliary_targets {
+            // The replacement contract only supplies HDR/depth. Preserve every
+            // native material/specular MRT by keeping ordinary draws intact.
+            for state in &mut self.states {
+                state.can_encode = false;
+            }
+        }
+    }
+    pub(crate) fn configure_depth_only(
+        &mut self,
+        submission: SceneSubmissionPlanId,
+        allowed: bool,
+    ) -> bool {
+        let requested = self.states.iter().any(|s| s.depth_only_ownership);
+        if !requested {
+            return false;
+        }
+        for state in &mut self.states {
+            if state.depth_only_ownership && !allowed {
+                state.can_encode = false;
+            }
+        }
+        self.depth_submission = allowed.then_some(submission);
+        allowed
+    }
+    pub(crate) fn depth_submission(&self) -> Option<SceneSubmissionPlanId> {
+        self.depth_submission
+    }
+    pub(crate) fn validate_depth_cpu_sources(&mut self, cpu: &FxHashSet<FrameSourceId>) {
+        for (&source, &slot) in &self.sources {
+            let state = &mut self.states[slot];
+            if state.depth_only_ownership && !cpu.contains(&source) {
+                // A GPU-owned or unprepared depth command cannot be deferred.
+                state.can_encode = false;
+            }
+        }
+    }
+    pub(crate) fn has_deferred_depth(&self) -> bool {
+        self.depth_submission.is_some()
+            && self
+                .states
+                .iter()
+                .any(|s| s.depth_only_ownership && s.can_encode)
+    }
+    pub(crate) fn defers_depth(&self, source: FrameSourceId) -> bool {
+        self.depth_submission.is_some()
+            && self.sources.get(&source).is_some_and(|&slot| {
+                let state = &self.states[slot];
+                state.depth_only_ownership && state.can_encode
+            })
+    }
+    pub(crate) fn has_fallback_depth(&self) -> bool {
+        self.depth_submission.is_some()
+            && self.states.iter().any(|s| {
+                s.depth_only_ownership && s.can_encode && !s.confirmed.load(Ordering::Acquire)
+            })
+    }
+    pub(crate) fn fallback_depth(&self, source: FrameSourceId) -> bool {
+        self.defers_depth(source) && !self.suppresses(source)
+    }
+    pub(crate) fn has_sources(&self) -> bool {
+        !self.sources.is_empty()
+            && self
+                .states
+                .iter()
+                .any(|state| state.confirmed.load(Ordering::Acquire))
+    }
+    pub(crate) fn can_encode(&self, id: OpaqueDrawReplacementId, pass: usize) -> bool {
+        self.boundary.is_some_and(|boundary| pass < boundary)
+            && self.lookup.get(&id).is_some_and(|&slot| {
+                let state = &self.states[slot];
+                state.id == id && state.can_encode && !state.confirmed.load(Ordering::Acquire)
+            })
+    }
+    pub(crate) fn confirm(&self, id: OpaqueDrawReplacementId, pass: usize) -> bool {
+        if !self.can_encode(id, pass) {
+            return false;
+        }
+        !self.states[self.lookup[&id]]
+            .confirmed
+            .swap(true, Ordering::AcqRel)
+    }
+    pub(crate) fn suppresses(&self, source: FrameSourceId) -> bool {
+        self.sources
+            .get(&source)
+            .is_some_and(|&slot| self.states[slot].confirmed.load(Ordering::Acquire))
+    }
+}

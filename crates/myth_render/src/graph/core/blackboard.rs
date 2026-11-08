@@ -102,6 +102,14 @@ pub struct GraphBlackboard {
 /// Determines **when** in the pipeline the hook's passes are wired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HookStage {
+    /// HighFidelity, single-sample only: after the native prepass/SSAO and the
+    /// HDR background clear, before main opaque color. Returned color and depth
+    /// must remain present and retain their frame extent/format/sample count.
+    /// Native prepass auxiliary attachments are preserved; this hook does not
+    /// replace their normal, velocity or feature-ID semantics.
+    /// Depth is the native raster grid (jittered under TAA). This early stage
+    /// cannot request the later post-TAA output-grid depth publication.
+    BeforeOpaque,
     /// HighFidelity only: after opaque/marker rendering and before native
     /// transmission and transparent draws. The cursor exposes current HDR
     /// colour and depth so depth-tested effects can precede transparent surfaces.

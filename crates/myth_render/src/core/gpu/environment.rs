@@ -130,6 +130,11 @@ pub(super) fn snapshot_ready_asset_texture_source(
     texture.image.hash(&mut hasher);
     texture.view_dimension.hash(&mut hasher);
     texture.color_space.hash(&mut hasher);
+    if texture.copy_source {
+        // Preserve the legacy logical stamp for ordinary sampled textures.
+        // A copy-capable publication has distinct physical usage intent.
+        0x434f_5059_5352_4301u64.hash(&mut hasher);
+    }
     1u8.hash(&mut hasher);
     image.uuid.hash(&mut hasher);
     image_version.hash(&mut hasher);
@@ -281,6 +286,9 @@ impl ResourceManager {
                     texture.image.hash(&mut hasher);
                     texture.view_dimension.hash(&mut hasher);
                     texture.color_space.hash(&mut hasher);
+                    if texture.copy_source {
+                        0x434f_5059_5352_4301u64.hash(&mut hasher);
+                    }
                     0u8.hash(&mut hasher);
                     return LogicalTextureSourceSnapshot {
                         version: hasher.finish(),

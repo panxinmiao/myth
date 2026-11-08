@@ -36,7 +36,7 @@ use crate::graph::core::{
     ClusteredScreenBindings, ExecuteContext, PassNode, PrepareContext, RenderTargetOps,
     TextureDesc, TextureNodeId, build_screen_bind_group,
 };
-use crate::graph::passes::draw::submit_scene_submission;
+use crate::graph::passes::draw::submit_opaque_scene_submission;
 
 /// Outputs produced by the Opaque pass, returned to the Composer for
 /// explicit downstream wiring.
@@ -71,6 +71,25 @@ impl OpaqueFeature {
         Self
     }
 
+    /// Initialize the ordinary HDR target only when an early color hook exists.
+    pub(crate) fn initialize_color(
+        ctx: &mut GraphBuilderContext<'_, '_>,
+        clear: wgpu::Color,
+    ) -> TextureNodeId {
+        let desc = TextureDesc::new_2d(
+            ctx.frame_config.width,
+            ctx.frame_config.height,
+            HDR_TEXTURE_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        ctx.graph.add_pass("Before_Opaque_HDR_Clear", |builder| {
+            let color = builder.create_texture("Scene_Color_Initialized", desc);
+            (InitializeOpaqueColor { color, clear }, color)
+        })
+    }
+
     #[allow(
         clippy::unused_self,
         reason = "the stateless Feature facade keeps pass construction uniform with stateful Features"
@@ -82,6 +101,7 @@ impl OpaqueFeature {
         global_state_key: GlobalStateKey,
         scene_depth_ss: TextureNodeId,
         clear_color: wgpu::Color,
+        initial_color: Option<TextureNodeId>,
         needs_specular_data: bool,
         needs_material_data: bool,
         needs_reflection_data: bool,
@@ -103,6 +123,14 @@ impl OpaqueFeature {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
         );
+        ctx.graph
+            .storage
+            .scene_submissions
+            .opaque_replacements
+            .set_opaque_boundary(
+                ctx.graph.storage.passes.len(),
+                needs_specular_data || needs_material_data || needs_reflection_data || is_msaa,
+            );
         ctx.graph.add_pass("Opaque_Pass", |builder| {
             builder.demand_global_state(global_state_key);
             builder.demand_scene_submission(scene_submission);
@@ -134,7 +162,11 @@ impl OpaqueFeature {
 
                 (msaa_color, msaa_depth)
             } else {
-                let scene_hdr = builder.create_texture("Scene_Color_HDR", hdr_desc);
+                let scene_hdr = if let Some(initial) = initial_color {
+                    builder.mutate_texture(initial, "Scene_Color_Opaque")
+                } else {
+                    builder.create_texture("Scene_Color_HDR", hdr_desc)
+                };
                 let depth = builder.read_texture(scene_depth_ss);
                 (scene_hdr, depth)
             };
@@ -281,6 +313,7 @@ impl OpaqueFeature {
                 color_target,
                 depth_target,
                 clear_color,
+                initial_color.is_some(),
                 needs_specular_data,
                 needs_material_data,
                 ssao_tex,
@@ -341,6 +374,7 @@ pub struct OpaquePassNode {
 
     // ─── Push Parameters ───────────────────────────────────────────
     pub clear_color: wgpu::Color,
+    load_color: bool,
     pub needs_specular_data: bool,
     pub needs_material_data: bool,
     pub ssao_input: Option<TextureNodeId>,
@@ -359,6 +393,7 @@ impl OpaquePassNode {
         color_target: TextureNodeId,
         depth_target: TextureNodeId,
         clear_color: wgpu::Color,
+        load_color: bool,
         needs_specular_data: bool,
         needs_material_data: bool,
         ssao_input: Option<TextureNodeId>,
@@ -387,6 +422,7 @@ impl OpaquePassNode {
             indirect_specular_tex,
             indirect_specular_resolve_target,
             clear_color,
+            load_color,
             needs_specular_data,
             needs_material_data,
             ssao_input,
@@ -422,7 +458,11 @@ impl<'a> PassNode<'a> for OpaquePassNode {
             [Option<wgpu::RenderPassColorAttachment>; 5],
         > = smallvec::smallvec![ctx.get_color_attachment(
             self.color_target,
-            RenderTargetOps::Clear(self.clear_color),
+            if self.load_color {
+                RenderTargetOps::Load
+            } else {
+                RenderTargetOps::Clear(self.clear_color)
+            },
             None
         )];
 
@@ -487,11 +527,32 @@ impl<'a> PassNode<'a> for OpaquePassNode {
         let screen_bg = ctx.resolve_prepared_bind_group(self.screen_bind_group.unwrap());
         pass.set_bind_group(3, screen_bg, &[]);
 
-        submit_scene_submission(
+        submit_opaque_scene_submission(
             &mut pass,
             ctx.scene_submissions,
             self.scene_submission,
             ctx.pipeline_cache,
         );
+    }
+}
+
+/// Color initialization is separate from custom and native opaque drawing, so
+/// later Load operations preserve both the scene background and early geometry.
+struct InitializeOpaqueColor {
+    color: TextureNodeId,
+    clear: wgpu::Color,
+}
+impl PassNode<'_> for InitializeOpaqueColor {
+    fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+        let attachments =
+            [ctx.get_color_attachment(self.color, RenderTargetOps::Clear(self.clear), None)];
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Before Opaque HDR Clear"),
+            color_attachments: &attachments,
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
     }
 }

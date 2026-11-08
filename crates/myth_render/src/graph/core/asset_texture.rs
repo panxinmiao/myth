@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use myth_assets::AssetServer;
+use myth_resources::texture::TextureSampler;
 use rustc_hash::FxHashMap;
 
 use crate::core::ResourceManager;
@@ -26,6 +27,62 @@ use crate::graph::capacity::{
 };
 
 use super::types::{ResourceRecord, TextureDesc, TextureNodeId};
+
+/// An exact, attempt-local logical read of an AssetServer texture.
+///
+/// The node becomes sampling-ready through its mip producer. No physical GPU
+/// resource escapes this value: prepare must resolve its node through the live
+/// view resolver and fail closed if source versions drifted before materialization.
+#[derive(Debug, Clone, Copy)]
+pub struct AssetTextureRead {
+    pub(crate) node: TextureNodeId,
+    pub(crate) snapshot: AssetTextureSnapshot,
+}
+/// Exact logical source epochs and descriptor intent, with no physical handle.
+pub type AssetTextureVersionKey = [u64; 7];
+impl AssetTextureRead {
+    #[must_use]
+    pub const fn node(self) -> TextureNodeId {
+        self.node
+    }
+    #[must_use]
+    pub fn desc(self) -> TextureDesc {
+        snapshot_texture_desc(self.snapshot)
+    }
+    /// Exact logical content identity, including both source storage epochs.
+    #[must_use]
+    pub fn version_key(self) -> AssetTextureVersionKey {
+        [
+            self.snapshot.texture_identity,
+            self.snapshot.texture_version as u64,
+            self.snapshot.image_identity,
+            self.snapshot.image_version as u64,
+            self.snapshot.logical_version,
+            self.snapshot.usage.bits() as u64,
+            u64::from(self.snapshot.mip_count),
+        ]
+    }
+    /// Return the authored sampler only while the captured Texture asset is exact.
+    ///
+    /// This performs no GPU allocation. Resolve implicit anisotropy through the
+    /// live sampler registry before using the descriptor for a custom pass.
+    #[must_use]
+    pub fn sampler_exact(self, assets: &AssetServer) -> Option<TextureSampler> {
+        let (texture, version, identity) = assets
+            .textures
+            .get_entry_with_identity(self.snapshot.texture_handle)?;
+        (version == self.snapshot.texture_version && identity == self.snapshot.texture_identity)
+            .then_some(texture.sampler)
+    }
+    #[must_use]
+    pub const fn mip_count(self) -> u32 {
+        self.snapshot.mip_count
+    }
+    #[must_use]
+    pub const fn view_dimension(self) -> wgpu::TextureViewDimension {
+        self.snapshot.view_dimension
+    }
+}
 
 const ASSET_TEXTURE_IMPORT_BASELINE: usize = 32;
 

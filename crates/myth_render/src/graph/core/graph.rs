@@ -3382,6 +3382,44 @@ impl<'a> RenderGraph<'a> {
         self.import_scene_buffer(name, SceneBufferRecipe::LightStorage, buffer.stamp())
     }
 
+    /// Capture and import an exact AssetServer texture for a custom pass.
+    ///
+    /// This performs CPU-only source reads. Materialization revalidates both
+    /// storage epochs after dead-pass elimination and reuses the canonical GPU
+    /// image; callers must use `try_get_tracked_texture_view` in prepare when
+    /// ordinary drawing is their fallback. Generated mips are an explicit
+    /// dependency of the returned node. `desc().format` is the actual sampled
+    /// color-space format, not an unqualified underlying storage format.
+    pub fn import_texture_asset(
+        &mut self,
+        name: &'static str,
+        assets: &myth_assets::AssetServer,
+        handle: myth_assets::TextureHandle,
+    ) -> Option<super::AssetTextureRead> {
+        let snapshot = crate::core::gpu::snapshot_asset_texture(assets, handle)?;
+        let imported = self.import_asset_texture(name, snapshot);
+        let import = self.storage.resources[imported.index() as usize]
+            .asset_texture_import_id()
+            .expect("Asset Texture import must retain its logical backing");
+        let owner_plan = self.storage.asset_texture_imports.entry(import).owner_plan;
+        if let Some(ready) = owner_plan.and_then(|owner| self.planned_asset_texture_ready(owner)) {
+            // Canonical consumers already chose this snapshot's sampling-ready
+            // version. A warm root must stay a read: introducing a redundant
+            // mip write after its existing readers would form an SSA WAR cycle
+            // with an early-color pass that precedes those same readers.
+            return Some(super::AssetTextureRead {
+                node: ready,
+                snapshot,
+            });
+        }
+        let node = crate::graph::passes::mipmap::MipmapFeature::add_asset_texture_to_graph_raw(
+            self,
+            imported,
+            snapshot.generate_mipmaps && snapshot.mip_count > 1,
+        );
+        Some(super::AssetTextureRead { node, snapshot })
+    }
+
     /// Import one exact CPU-only asset snapshot as a lazy external, non-root
     /// texture. A live read of this root is the materialization demand; the
     /// post-DPE graph batch fills its frame slot before any PassNode prepare

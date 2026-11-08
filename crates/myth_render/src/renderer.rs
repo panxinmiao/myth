@@ -2598,6 +2598,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     include!("terrain_tests.rs");
+    include!("opaque_replacement_gpu_tests.rs");
     use super::*;
 
     use crate::graph::core::scene_submission::SceneSubmissionPlanId;

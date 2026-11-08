@@ -125,6 +125,9 @@ impl AssetTextureSnapshot {
         let mip_count = requested_mip_count(image.width, image.height, generate_mipmaps)
             .max(authored_mip_count);
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        if texture.copy_source {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         if generate_mipmaps && mip_count > 1 {
             usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
         }
@@ -874,6 +877,9 @@ impl ResourceManager {
                 .max(gpu_image.authored_mip_count);
                 let mut expected_usage =
                     wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+                if texture_asset.copy_source {
+                    expected_usage |= wgpu::TextureUsages::COPY_SRC;
+                }
                 if expected_mips > 1
                     && texture_asset.generate_mipmaps
                     && gpu_image.authored_mip_count == 1

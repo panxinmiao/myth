@@ -43,9 +43,59 @@ pub(crate) fn submit_scene_submission<'pass>(
     plan: SceneSubmissionPlanId,
     pipeline_cache: &'pass PipelineCache,
 ) {
+    submit_scene_submission_impl::<0>(pass, submissions, plan, pipeline_cache);
+}
+
+pub(crate) fn submit_opaque_scene_submission<'pass>(
+    pass: &mut wgpu::RenderPass<'pass>,
+    submissions: SceneSubmissionResolver<'pass>,
+    plan: SceneSubmissionPlanId,
+    pipeline_cache: &'pass PipelineCache,
+) {
+    if submissions.has_opaque_replacements() {
+        submit_scene_submission_impl::<1>(pass, submissions, plan, pipeline_cache);
+    } else {
+        submit_scene_submission_impl::<0>(pass, submissions, plan, pipeline_cache);
+    }
+}
+
+pub(crate) fn submit_native_depth_submission<'pass>(
+    pass: &mut wgpu::RenderPass<'pass>,
+    submissions: SceneSubmissionResolver<'pass>,
+    plan: SceneSubmissionPlanId,
+    pipeline_cache: &'pass PipelineCache,
+) {
+    if submissions.has_deferred_opaque_depth() {
+        submit_scene_submission_impl::<2>(pass, submissions, plan, pipeline_cache);
+    } else {
+        submit_scene_submission_impl::<0>(pass, submissions, plan, pipeline_cache);
+    }
+}
+
+pub(crate) fn submit_fallback_depth_submission<'pass>(
+    pass: &mut wgpu::RenderPass<'pass>,
+    submissions: SceneSubmissionResolver<'pass>,
+    plan: SceneSubmissionPlanId,
+    pipeline_cache: &'pass PipelineCache,
+) {
+    // Only exact CPU-direct members were admitted for deferred depth ownership.
+    let commands = match submissions.resolve(plan) {
+        ResolvedSceneSubmission::CpuDirect(commands) => commands,
+        ResolvedSceneSubmission::Hybrid { cpu_direct, .. } => cpu_direct,
+        ResolvedSceneSubmission::GpuIndexedIndirect(_) => return,
+    };
+    submit_cpu_direct::<3>(pass, submissions, commands, pipeline_cache);
+}
+
+fn submit_scene_submission_impl<'pass, const FILTER: u8>(
+    pass: &mut wgpu::RenderPass<'pass>,
+    submissions: SceneSubmissionResolver<'pass>,
+    plan: SceneSubmissionPlanId,
+    pipeline_cache: &'pass PipelineCache,
+) {
     match submissions.resolve(plan) {
         ResolvedSceneSubmission::CpuDirect(commands) => {
-            submit_cpu_direct(pass, submissions, commands, pipeline_cache);
+            submit_cpu_direct::<FILTER>(pass, submissions, commands, pipeline_cache);
         }
         ResolvedSceneSubmission::GpuIndexedIndirect(stream) => {
             submit_gpu_indexed_indirect(pass, submissions, stream, pipeline_cache);
@@ -63,7 +113,7 @@ pub(crate) fn submit_scene_submission<'pass>(
             // clean local baseline and overwrites every dynamic state it may
             // use (including stencil reference). The current GPU Scene tier
             // owns no dynamic stencil state, matching a pure-GPU pass start.
-            submit_cpu_direct(pass, submissions, cpu_direct, pipeline_cache);
+            submit_cpu_direct::<FILTER>(pass, submissions, cpu_direct, pipeline_cache);
         }
     }
 }
@@ -94,7 +144,7 @@ pub(crate) fn submit_scene_submission_range<'pass>(
                         index += 1;
                     }
                     if start < index {
-                        submit_cpu_direct(
+                        submit_cpu_direct::<0>(
                             pass,
                             submissions,
                             &commands[start..index],
@@ -106,7 +156,7 @@ pub(crate) fn submit_scene_submission_range<'pass>(
             }
             let start = commands.partition_point(|c| c.sort_key < sort_range.start);
             let end = commands.partition_point(|c| c.sort_key < sort_range.end);
-            submit_cpu_direct(pass, submissions, &commands[start..end], pipeline_cache);
+            submit_cpu_direct::<0>(pass, submissions, &commands[start..end], pipeline_cache);
         }
         _ => panic!("transparent sort-depth segments require the CPU-direct sorted queue"),
     }
@@ -236,7 +286,7 @@ fn submit_gpu_indexed_indirect<'pass>(
 /// Preserve the CPU-direct backend's original zero-copy command slice and
 /// state-change elision. Backend selection happens once before entering this
 /// loop; no per-command tag dispatch is introduced.
-fn submit_cpu_direct<'pass>(
+fn submit_cpu_direct<'pass, const FILTER: u8>(
     pass: &mut wgpu::RenderPass<'pass>,
     submissions: SceneSubmissionResolver<'pass>,
     commands: &'pass [DrawCommand],
@@ -256,6 +306,15 @@ fn submit_cpu_direct<'pass>(
     let mut observed = RdgMeshSubmissionSnapshot::default();
 
     for cmd in commands {
+        let skip = match FILTER {
+            1 => submissions.opaque_source_replaced(cmd.frame_source),
+            2 => submissions.opaque_depth_deferred(cmd.frame_source),
+            3 => !submissions.opaque_depth_fallback(cmd.frame_source),
+            _ => false,
+        };
+        if skip {
+            continue;
+        }
         if Some(cmd.pipeline_id) != cur_pipeline {
             pass.set_pipeline(pipeline_cache.get_render_pipeline(cmd.pipeline_id));
             cur_pipeline = Some(cmd.pipeline_id);

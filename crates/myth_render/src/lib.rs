@@ -12,6 +12,7 @@
 
 pub mod core;
 pub mod graph;
+pub mod opaque_replacement;
 pub mod pipeline;
 pub mod renderer;
 pub mod scene_input;
@@ -22,6 +23,10 @@ pub mod terrain;
 pub mod terrain_content;
 #[cfg(feature = "terrain")]
 pub mod terrain_linear;
+pub use opaque_replacement::{
+    OpaqueDrawIdentity, OpaqueDrawReplacementCohort, OpaqueDrawReplacementError,
+    OpaqueDrawReplacementId,
+};
 pub mod transparent_order;
 pub mod view;
 pub use transparent_order::{

@@ -196,6 +196,10 @@ pub struct Texture {
     pub view_dimension: TextureViewDimension,
     pub sampler: TextureSampler,
     pub generate_mipmaps: bool,
+    /// Permit graph consumers to copy the exact renderer-resident image into
+    /// derived GPU resources. Opt in before publication; ordinary textures keep
+    /// their original allocation usage and resource-sharing policy.
+    pub copy_source: bool,
     /// Colour-space intent — determines the sRGB / Linear GPU format variant.
     pub color_space: ColorSpace,
 }
@@ -230,6 +234,7 @@ impl Texture {
             view_dimension,
             sampler: TextureSampler::default(),
             generate_mipmaps: false,
+            copy_source: false,
             color_space: ColorSpace::Srgb,
         }
     }

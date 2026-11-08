@@ -783,25 +783,13 @@ impl Scene {
     ///
     /// This does not run simulation or advance animation. Skeleton and Morph
     /// preparation runs only when its inputs have changed since [`Self::update`]
-    /// or [`Self::prepare_render`]; already-prepared state is reused with O(1)
-    /// checks. A paused scene can render the same publication repeatedly without
+    /// or [`Self::prepare_render`]/[`Self::flush_render_state`]; already-prepared
+    /// state is reused with O(1) checks. A paused scene can render the same
+    /// publication repeatedly without
     /// advancing its state or recomputing its pose for each view.
     #[inline]
     pub fn publish_frame(&mut self) -> crate::SceneFrame<'_> {
-        self.flush_dirty_world_matrices();
-        if !self.skins.is_empty()
-            && (self.render_preparation.skeletons_dirty
-                || self.render_preparation.prepared_skeleton_inputs != self.skeleton_inputs())
-        {
-            self.update_skeletons();
-        }
-        if !self.morph_weights.is_empty()
-            && (self.render_preparation.morph_dirty
-                || self.render_preparation.prepared_morph_inputs != self.morph_inputs())
-        {
-            self.sync_morph_weights();
-        }
-        self.sync_shader_defines();
+        self.flush_render_state();
         self.world_origin_initialized = true;
         self.published_frame_sequence = self
             .published_frame_sequence
@@ -2536,6 +2524,34 @@ impl Scene {
 
     /// Refreshes derived scene state without executing logic or advancing animation.
     ///
+    /// Flushes late current-pose state for a render-side query or composition.
+    ///
+    /// Uses the same dirty/input-stamp checks as [`Self::publish_frame`], so an
+    /// already prepared scene does not repeat skin or Morph passes. Tracked and
+    /// raw-storage edits remain visible through their existing mutation authority.
+    /// This does not publish/acknowledge a frame, initialize the world origin,
+    /// execute behaviors or sample animation. Dirty transforms are materialized
+    /// without consuming the pending `previous_world_matrix` settlement; that
+    /// remains owned by the next simulation/compatibility update.
+    ///
+    /// [`Self::prepare_render`] retains its force-refresh compatibility behavior.
+    pub fn flush_render_state(&mut self) {
+        self.flush_dirty_world_matrices();
+        if !self.skins.is_empty()
+            && (self.render_preparation.skeletons_dirty
+                || self.render_preparation.prepared_skeleton_inputs != self.skeleton_inputs())
+        {
+            self.update_skeletons();
+        }
+        if !self.morph_weights.is_empty()
+            && (self.render_preparation.morph_dirty
+                || self.render_preparation.prepared_morph_inputs != self.morph_inputs())
+        {
+            self.sync_morph_weights();
+        }
+        self.sync_shader_defines();
+    }
+
     /// Updates world transforms, skinning matrices, Morph buffers and cached
     /// shader definitions after authored scene changes. Editors and headless
     /// tools can call this before rendering without running gameplay callbacks
@@ -3031,7 +3047,19 @@ mod tests {
         let morph_passes = scene.render_preparation.morph_passes;
 
         for _ in 0..120 {
+            let publication = scene.published_frame_sequence;
+            let origin_initialized = scene.world_origin_initialized;
+            let pending = !scene.render_mutations().entries.is_empty();
+            for _ in 0..3 {
+                scene.flush_render_state();
+                assert_eq!(scene.published_frame_sequence, publication);
+                assert_eq!(scene.world_origin_initialized, origin_initialized);
+                assert_eq!(!scene.render_mutations().entries.is_empty(), pending);
+                assert_eq!(scene.render_preparation.skeleton_passes, skeleton_passes);
+                assert_eq!(scene.render_preparation.morph_passes, morph_passes);
+            }
             let frame = scene.publish_frame();
+            assert_eq!(frame.id().publication(), publication + 1);
             let first_view = frame.scene();
             let second_view = frame.scene();
             assert!(std::ptr::eq(first_view, second_view));
@@ -3051,6 +3079,12 @@ mod tests {
     fn publication_refreshes_late_bones_even_after_an_earlier_transform_flush() {
         let (mut scene, _, bone, skeleton) = prepared_pose_scene();
         scene.update(&Input::default(), 0.0);
+        // Start from an acknowledged scene: the initial full-rebuild sentinel
+        // need not retain per-node entries. The following late edit must have
+        // its own incremental frontier which a render-only flush cannot consume.
+        let initial_frontier = scene.render_mutations().cursor;
+        assert!(scene.acknowledge_render_mutations(initial_frontier));
+        assert!(!scene.render_mutations().requires_full_rebuild);
         let prepared_passes = scene.render_preparation.skeleton_passes;
         let morph_passes = scene.render_preparation.morph_passes;
 
@@ -3062,7 +3096,37 @@ mod tests {
                 assert_eq!(scene.flush_dirty_world_matrices().changed_world_matrices, 1);
                 assert_eq!(scene.flush_dirty_world_matrices().changed_world_matrices, 0);
             }
+            let publication = scene.published_frame_sequence;
+            scene.flush_render_state();
+            let previous = scene.node(bone).unwrap().transform.previous_world_matrix;
+            assert_ne!(previous, scene.node(bone).unwrap().transform.world_matrix);
+            assert_eq!(
+                scene.render_preparation.skeleton_passes,
+                prepared_passes + index as u64 + 1
+            );
+            let joint_version = scene.skeleton_pool[skeleton].joint_matrices.version();
+            for _ in 0..3 {
+                scene.flush_render_state();
+                assert_eq!(
+                    scene.node(bone).unwrap().transform.previous_world_matrix,
+                    previous
+                );
+                assert_eq!(
+                    scene.render_preparation.skeleton_passes,
+                    prepared_passes + index as u64 + 1
+                );
+                assert_eq!(
+                    scene.skeleton_pool[skeleton].joint_matrices.version(),
+                    joint_version
+                );
+                assert_eq!(scene.published_frame_sequence, publication);
+                assert!(
+                    !scene.render_mutations().entries.is_empty(),
+                    "flush must not acknowledge the late edit"
+                );
+            }
             let frame = scene.publish_frame();
+            assert_eq!(frame.id().publication(), publication + 1);
             let published = frame.scene();
             assert_eq!(
                 published.skeleton_pool[skeleton].joint_matrices.read()[0]
@@ -3118,12 +3182,33 @@ mod tests {
     fn publication_refreshes_late_morph_components_and_replaced_meshes() {
         let (mut scene, mesh, _, _) = prepared_pose_scene();
         scene.update(&Input::default(), 0.0);
+        // Start from an acknowledged scene: the initial full-rebuild sentinel
+        // need not retain per-node entries. The following late edit must have
+        // its own incremental frontier which a render-only flush cannot consume.
+        let initial_frontier = scene.render_mutations().cursor;
+        assert!(scene.acknowledge_render_mutations(initial_frontier));
+        assert!(!scene.render_mutations().requires_full_rebuild);
         let skeleton_passes = scene.render_preparation.skeleton_passes;
         let morph_passes = scene.render_preparation.morph_passes;
         scene
             .morph_weights_mut(mesh)
             .unwrap()
             .copy_from_slice(&[0.8, 0.2]);
+        let publication = scene.published_frame_sequence;
+        for _ in 0..3 {
+            scene.flush_render_state();
+            assert_eq!(
+                scene.mesh(mesh).unwrap().morph_target_influences(),
+                &[0.8, 0.2]
+            );
+            assert_eq!(scene.render_preparation.morph_passes, morph_passes + 1);
+            assert_eq!(scene.render_preparation.skeleton_passes, skeleton_passes);
+            assert_eq!(scene.published_frame_sequence, publication);
+            assert!(
+                !scene.render_mutations().entries.is_empty(),
+                "flush must not consume morph mutations"
+            );
+        }
         {
             let frame = scene.publish_frame();
             assert_eq!(
@@ -3289,9 +3374,44 @@ mod tests {
 
     #[test]
     fn prepare_render_refreshes_world_transforms_without_executing_logic() {
+        use myth_animation::{
+            AnimationAction, AnimationClip, ClipBinding, InterpolationMode, KeyframeTrack, Rig,
+            TargetPath, Track, TrackBinding, TrackData, TrackMeta,
+        };
         let mut scene = Scene::new();
         let parent = scene.add_node(Node::new());
         let child = scene.add_to_parent(Node::new(), parent);
+        let clip = std::sync::Arc::new(AnimationClip::new(
+            "render must not sample".into(),
+            vec![Track {
+                meta: TrackMeta {
+                    path: vec!["child".into()],
+                    target: TargetPath::Translation,
+                },
+                data: TrackData::Vector3(KeyframeTrack::new(
+                    vec![0., 1.],
+                    vec![Vec3::ZERO, Vec3::Y * 10.],
+                    InterpolationMode::Linear,
+                )),
+            }],
+        ));
+        let mut action = AnimationAction::new(clip);
+        action.time = 0.25;
+        action.clip_binding = ClipBinding {
+            bindings: vec![TrackBinding {
+                track_index: 0,
+                bone_index: 0,
+                target: TargetPath::Translation,
+            }],
+        };
+        let mut mixer = AnimationMixer::new();
+        mixer.set_rig(Rig {
+            bones: vec![child],
+            bone_paths: vec![vec!["child".into()]],
+        });
+        mixer.add_action(action);
+        mixer.play("render must not sample");
+        scene.animation_mixers.insert(child, mixer);
         let calls = std::sync::Arc::new(AtomicU32::new(0));
         let callback_calls = calls.clone();
         scene.on_update(move |_, _, _| {
@@ -3306,14 +3426,42 @@ mod tests {
         assert!(position.abs_diff_eq(Vec3::new(3.0, 2.0, 0.0), f32::EPSILON));
 
         scene.edit_node(parent).set_position(5.0, 0.0, 0.0);
-        scene.prepare_render();
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        scene.flush_render_state();
+        let previous = scene.node(child).unwrap().transform.previous_world_matrix;
+        let publication = scene.published_frame_sequence;
+        for _ in 0..3 {
+            scene.flush_render_state();
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                scene.animation_mixers[child]
+                    .get_action("render must not sample")
+                    .unwrap()
+                    .time,
+                0.25
+            );
+            assert_eq!(scene.animation_mixers[child].time, 0.);
+            assert_eq!(scene.node(child).unwrap().transform.position, Vec3::Y * 2.);
+            assert_eq!(
+                scene.node(child).unwrap().transform.previous_world_matrix,
+                previous
+            );
+            assert_eq!(scene.published_frame_sequence, publication);
+        }
         let position = Vec3::from(scene.world_transform(child).unwrap().translation);
         assert!(position.abs_diff_eq(Vec3::new(5.0, 2.0, 0.0), f32::EPSILON));
 
-        // The normal simulation entry point still dispatches the callback.
+        // The normal simulation entry point still dispatches the callback
+        // and evaluates the enabled action even at zero delta.
         scene.update(&Input::default(), 0.0);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(
+            scene
+                .node(child)
+                .unwrap()
+                .transform
+                .position
+                .abs_diff_eq(Vec3::Y * 2.5, 1e-5)
+        );
     }
 
     #[test]
