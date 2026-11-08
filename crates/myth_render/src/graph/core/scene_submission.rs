@@ -1215,11 +1215,9 @@ impl SceneSubmissionStore {
         let cpu = self
             .cpu_direct_plan(submission)
             .and_then(|plan| draw_plans.resolve_plan(plan))
-            .into_iter()
-            .flatten()
-            .map(|command| command.frame_source)
-            .collect();
-        self.opaque_replacements.validate_depth_cpu_sources(&cpu);
+            .unwrap_or_default();
+        self.opaque_replacements
+            .validate_depth_cpu_sources(cpu.iter().map(|command| command.frame_source));
     }
 
     fn record(&self, id: SceneSubmissionPlanId) -> Option<&SceneSubmissionRecord> {

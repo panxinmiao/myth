@@ -100,11 +100,22 @@ struct ReplacementState {
     depth_only_ownership: bool,
 }
 
+struct ClaimedDraw {
+    slot: usize,
+    accepted: bool,
+}
+
+struct ReplacementSource {
+    slot: usize,
+    depth_cpu_seen: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct OpaqueReplacementStore {
     states: Vec<ReplacementState>,
     lookup: FxHashMap<OpaqueDrawReplacementId, usize>,
-    sources: FxHashMap<FrameSourceId, usize>,
+    sources: FxHashMap<FrameSourceId, ReplacementSource>,
+    claimed_draws: FxHashMap<OpaqueDrawIdentity, ClaimedDraw>,
     boundary: Option<usize>,
     depth_submission: Option<SceneSubmissionPlanId>,
 }
@@ -113,6 +124,7 @@ impl OpaqueReplacementStore {
         vec_footprint(&self.states, 0)
             + estimated_hash_map_footprint(&self.lookup, 0)
             + estimated_hash_map_footprint(&self.sources, 0)
+            + estimated_hash_map_footprint(&self.claimed_draws, 0)
     }
     pub(crate) fn trim_capacity(&mut self, target: usize, retained: usize) {
         assert!(
@@ -122,11 +134,13 @@ impl OpaqueReplacementStore {
         shrink_vec_by_family_ratio(&mut self.states, 0, target, retained);
         shrink_hash_map_by_family_ratio(&mut self.lookup, 0, target, retained);
         shrink_hash_map_by_family_ratio(&mut self.sources, 0, target, retained);
+        shrink_hash_map_by_family_ratio(&mut self.claimed_draws, 0, target, retained);
     }
     pub(crate) fn clear(&mut self) {
         self.states.clear();
         self.lookup.clear();
         self.sources.clear();
+        self.claimed_draws.clear();
         self.boundary = None;
         self.depth_submission = None;
     }
@@ -141,76 +155,37 @@ impl OpaqueReplacementStore {
         if cohorts.is_empty() {
             return;
         }
-        let extracted: FxHashMap<_, _> = scene
-            .render_items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                (
-                    OpaqueDrawIdentity {
-                        node: item.node_handle,
-                        geometry: item.geometry,
-                        material: item.material,
-                    },
-                    (index, item),
-                )
-            })
-            .collect();
-        let cpu_domain: FxHashSet<_> = if gpu_main_selected {
-            (0..lists.gpu_cpu_main_complement_len())
-                .map(|i| lists.gpu_cpu_main_complement(i).index())
-                .collect()
-        } else {
-            FxHashSet::default()
-        };
-        let accepted: FxHashSet<_> = lists
-            .opaque
-            .iter()
-            .filter_map(|intent| {
-                lists
-                    .extracted_source(intent.source)
-                    .and_then(|id| scene.render_items.get(id.index()))
-                    .map(|item| OpaqueDrawIdentity {
-                        node: item.node_handle,
-                        geometry: item.geometry,
-                        material: item.material,
-                    })
-            })
-            .collect();
-        let mut ownership = FxHashMap::<OpaqueDrawIdentity, usize>::default();
+        // Retain only requested identities. The view's accepted opaque stream
+        // supplies extraction and ownership facts without indexing the scene.
         for cohort in cohorts {
             let slot = self.states.len();
-            let mut can_encode = cohort.scene_id == scene.scene_id;
             for draw in cohort.draws {
                 assert!(
-                    ownership.insert(draw, slot).is_none(),
+                    self.claimed_draws
+                        .insert(
+                            draw,
+                            ClaimedDraw {
+                                slot,
+                                accepted: false
+                            }
+                        )
+                        .is_none(),
                     "opaque replacement cohorts overlap in one view"
                 );
-                let Some(&(index, item)) = extracted.get(&draw) else {
-                    can_encode = false;
-                    continue;
-                };
-                if item.material_classification.intersects(
-                    MaterialClassification::TRANSPARENT | MaterialClassification::USES_TRANSMISSION,
-                ) || (gpu_main_selected && !cpu_domain.contains(&index))
-                    || !accepted.contains(&draw)
-                {
-                    can_encode = false;
-                }
             }
             self.lookup.insert(cohort.id, slot);
             self.states.push(ReplacementState {
                 id: cohort.id,
-                can_encode,
+                can_encode: cohort.scene_id == scene.scene_id,
                 confirmed: AtomicBool::new(false),
                 depth_only_ownership: cohort.depth_only_ownership,
             });
         }
         for intent in &lists.opaque {
-            let Some(item) = lists
-                .extracted_source(intent.source)
-                .and_then(|id| scene.render_items.get(id.index()))
-            else {
+            let Some(extracted) = lists.extracted_source(intent.source) else {
+                continue;
+            };
+            let Some(item) = scene.render_items.get(extracted.index()) else {
                 continue;
             };
             let draw = OpaqueDrawIdentity {
@@ -218,8 +193,27 @@ impl OpaqueReplacementStore {
                 geometry: item.geometry,
                 material: item.material,
             };
-            if let Some(&slot) = ownership.get(&draw) {
-                self.sources.insert(intent.source, slot);
+            if let Some(claim) = self.claimed_draws.get_mut(&draw) {
+                claim.accepted = true;
+                let state = &mut self.states[claim.slot];
+                if item.material_classification.intersects(
+                    MaterialClassification::TRANSPARENT | MaterialClassification::USES_TRANSMISSION,
+                ) || (gpu_main_selected && !lists.gpu_cpu_main_complement_contains(extracted))
+                {
+                    state.can_encode = false;
+                }
+                self.sources.insert(
+                    intent.source,
+                    ReplacementSource {
+                        slot: claim.slot,
+                        depth_cpu_seen: false,
+                    },
+                );
+            }
+        }
+        for claim in self.claimed_draws.values() {
+            if !claim.accepted {
+                self.states[claim.slot].can_encode = false;
             }
         }
     }
@@ -253,10 +247,24 @@ impl OpaqueReplacementStore {
     pub(crate) fn depth_submission(&self) -> Option<SceneSubmissionPlanId> {
         self.depth_submission
     }
-    pub(crate) fn validate_depth_cpu_sources(&mut self, cpu: &FxHashSet<FrameSourceId>) {
-        for (&source, &slot) in &self.sources {
-            let state = &mut self.states[slot];
-            if state.depth_only_ownership && !cpu.contains(&source) {
+    pub(crate) fn validate_depth_cpu_sources(
+        &mut self,
+        cpu: impl IntoIterator<Item = FrameSourceId>,
+    ) {
+        for source in self.sources.values_mut() {
+            source.depth_cpu_seen = false;
+        }
+        // The finalized commands are authoritative, including Hybrid's CPU
+        // complement. Mark requested sources only; duplicate commands do not
+        // substitute for a missing cohort member.
+        for source in cpu {
+            if let Some(member) = self.sources.get_mut(&source) {
+                member.depth_cpu_seen = true;
+            }
+        }
+        for source in self.sources.values() {
+            let state = &mut self.states[source.slot];
+            if state.depth_only_ownership && !source.depth_cpu_seen {
                 // A GPU-owned or unprepared depth command cannot be deferred.
                 state.can_encode = false;
             }
@@ -271,8 +279,8 @@ impl OpaqueReplacementStore {
     }
     pub(crate) fn defers_depth(&self, source: FrameSourceId) -> bool {
         self.depth_submission.is_some()
-            && self.sources.get(&source).is_some_and(|&slot| {
-                let state = &self.states[slot];
+            && self.sources.get(&source).is_some_and(|member| {
+                let state = &self.states[member.slot];
                 state.depth_only_ownership && state.can_encode
             })
     }
@@ -310,6 +318,6 @@ impl OpaqueReplacementStore {
     pub(crate) fn suppresses(&self, source: FrameSourceId) -> bool {
         self.sources
             .get(&source)
-            .is_some_and(|&slot| self.states[slot].confirmed.load(Ordering::Acquire))
+            .is_some_and(|member| self.states[member.slot].confirmed.load(Ordering::Acquire))
     }
 }

@@ -1767,6 +1767,14 @@ impl RenderLists {
         self.gpu_cpu_main_complement[index]
     }
 
+    /// Publication scans extraction order, so membership needs no secondary set.
+    #[inline]
+    pub(crate) fn gpu_cpu_main_complement_contains(&self, source: ExtractedSourceId) -> bool {
+        self.gpu_cpu_main_complement
+            .binary_search_by_key(&source.index(), |item| item.index())
+            .is_ok()
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn gpu_cpu_shadow_complement_len(&self) -> usize {
