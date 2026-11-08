@@ -11,6 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use glam::Affine3A;
 use myth_core::{NodeHandle, Transform};
 use myth_resources::Input;
+use rustc_hash::FxHashSet;
 
 use crate::{Scene, SceneLogic};
 
@@ -179,6 +180,7 @@ impl BehaviorContext<'_> {
 enum BehaviorCommand {
     Add(BehaviorInstance),
     Remove(BehaviorId),
+    RemoveBatch(FxHashSet<BehaviorId>),
     Enable(BehaviorId, bool),
     Shutdown,
 }
@@ -188,12 +190,14 @@ pub(crate) struct BehaviorStorage {
     instances: Vec<BehaviorInstance>,
     active: Option<Vec<BehaviorMetadata>>,
     metadata_scratch: Vec<BehaviorMetadata>,
+    retired_active: FxHashSet<BehaviorId>,
     pending: VecDeque<BehaviorCommand>,
     diagnostics: Vec<BehaviorDiagnostic>,
 }
 
 impl BehaviorStorage {
     fn snapshot_active(&mut self, instances: &[BehaviorInstance]) {
+        self.retired_active.clear();
         if self.active.is_none() {
             self.active = Some(std::mem::take(&mut self.metadata_scratch));
         }
@@ -218,7 +222,7 @@ impl BehaviorStorage {
 
     fn contains(&self, id: &str) -> bool {
         self.instances.iter().any(|instance| instance.metadata.id == id)
-            || self.active.as_ref().is_some_and(|active| active.iter().any(|metadata| metadata.id == id))
+            || self.active.as_ref().is_some_and(|active| active.iter().any(|metadata| metadata.id == id && !self.retired_active.contains(&metadata.id)))
             || self.pending.iter().any(|command| matches!(command, BehaviorCommand::Add(instance) if instance.metadata.id == id))
     }
     fn suppresses(&self, id: &str) -> bool {
@@ -226,6 +230,7 @@ impl BehaviorStorage {
             BehaviorCommand::Remove(target) | BehaviorCommand::Enable(target, false) => {
                 target == id
             }
+            BehaviorCommand::RemoveBatch(targets) => targets.contains(id),
             BehaviorCommand::Shutdown => true,
             _ => false,
         })
@@ -432,6 +437,18 @@ impl Scene {
                             self.stop_behavior(&mut removed, input);
                         }
                     }
+                    BehaviorCommand::RemoveBatch(ids) => {
+                        let removed: Vec<_> = instances
+                            .extract_if(.., |instance| ids.contains(&instance.metadata.id))
+                            .collect();
+                        for mut removed in removed {
+                            self.stop_behavior(&mut removed, input);
+                            // During Stop, this identity is still occupied. Later
+                            // Stops may reuse earlier removed identities, as with
+                            // individual FIFO removals, without cloning metadata.
+                            self.behaviors.retired_active.insert(removed.metadata.id);
+                        }
+                    }
                     BehaviorCommand::Enable(id, enabled) => {
                         if let Some(instance) = instances
                             .iter_mut()
@@ -477,14 +494,15 @@ impl Scene {
         self.behaviors.metadata_scratch = self.behaviors.active.take().unwrap_or_default();
     }
 
-    pub(crate) fn remove_owned_behaviors(&mut self, nodes: &[NodeHandle]) {
+    pub(crate) fn remove_owned_behaviors(&mut self, nodes: &FxHashSet<NodeHandle>) {
         let owns = |metadata: &BehaviorMetadata| matches!(metadata.owner, BehaviorOwner::Node(node) if nodes.contains(&node));
-        let mut ids: Vec<_> = self
+        let mut ids: FxHashSet<_> = self
             .behaviors
             .instances
             .iter()
             .map(|instance| &instance.metadata)
             .chain(self.behaviors.active.iter().flatten())
+            .filter(|metadata| !self.behaviors.retired_active.contains(&metadata.id))
             .filter(|metadata| owns(metadata))
             .map(|metadata| metadata.id.clone())
             .collect();
@@ -499,11 +517,12 @@ impl Scene {
                     _ => None,
                 }),
         );
-        for id in ids {
-            self.behaviors
-                .pending
-                .push_back(BehaviorCommand::Remove(id));
+        if ids.is_empty() {
+            return;
         }
+        self.behaviors
+            .pending
+            .push_back(BehaviorCommand::RemoveBatch(ids));
         self.flush_behavior_commands();
     }
 
@@ -948,6 +967,158 @@ mod tests {
         scene.update(&Input::default(), 0.0);
         assert!(log.lock().is_empty());
         assert_eq!(scene.behavior_instances().len(), 0);
+    }
+
+    struct ForestController {
+        roots: [NodeHandle; 3],
+        survivor: NodeHandle,
+        primed: bool,
+        log: Events,
+    }
+    impl SceneLogic for ForestController {
+        fn update_context(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+            if !std::mem::replace(&mut self.primed, true) {
+                return Ok(());
+            }
+            for (id, owner) in [
+                ("doomed-add", self.roots[1]),
+                ("surviving-add", self.survivor),
+            ] {
+                let mut metadata = BehaviorMetadata::new(id);
+                metadata.owner = BehaviorOwner::Node(owner);
+                context
+                    .scene_mut()
+                    .add_behavior(metadata, Probe(self.log.clone()))?;
+            }
+            context.scene_mut().remove_nodes(&[
+                self.roots[1],
+                self.roots[0],
+                self.roots[0],
+                self.roots[2],
+            ]);
+            assert!(
+                self.roots
+                    .iter()
+                    .all(|node| context.scene().node(*node).is_none())
+            );
+            assert!(context.scene_mut().remove_behavior("child"));
+            assert!(context.scene_mut().remove_behavior("forest-controller"));
+            Ok(())
+        }
+    }
+    struct ForestProbe {
+        roots: [NodeHandle; 3],
+        reuse_earlier_id: bool,
+        log: Events,
+    }
+    impl SceneLogic for ForestProbe {
+        fn on_start(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+            self.log.lock().push(format!("start:{}", context.id()));
+            Ok(())
+        }
+        fn update_context(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+            self.log.lock().push(format!("update:{}", context.id()));
+            Ok(())
+        }
+        fn on_stop(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+            assert!(
+                self.roots
+                    .iter()
+                    .all(|node| context.scene().node(*node).is_none())
+            );
+            self.log.lock().push(format!("stop:{}", context.id()));
+            if self.reuse_earlier_id {
+                context
+                    .scene_mut()
+                    .add_behavior(BehaviorMetadata::new("parent"), Probe(self.log.clone()))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn forest_removal_is_atomic_and_keeps_owned_stop_order_and_queued_identity_reuse() {
+        let mut scene = Scene::new();
+        let parent = scene.add_node(Node::new());
+        let child = scene.add_to_parent(Node::new(), parent);
+        let other = scene.add_node(Node::new());
+        let survivor = scene.add_node(Node::new());
+        let roots = [parent, child, other];
+        let log = events();
+        scene
+            .add_behavior(
+                BehaviorMetadata::new("forest-controller"),
+                ForestController {
+                    roots,
+                    survivor,
+                    primed: false,
+                    log: log.clone(),
+                },
+            )
+            .unwrap();
+        for (id, node) in [("parent", parent), ("child", child), ("other", other)] {
+            let mut metadata = BehaviorMetadata::new(id);
+            metadata.owner = BehaviorOwner::Node(node);
+            scene
+                .add_behavior(
+                    metadata,
+                    ForestProbe {
+                        roots,
+                        reuse_earlier_id: id == "other",
+                        log: log.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        for (id, owner) in [
+            ("survivor", BehaviorOwner::Node(survivor)),
+            ("scene", BehaviorOwner::Scene),
+        ] {
+            let mut metadata = BehaviorMetadata::new(id);
+            metadata.owner = owner;
+            scene.add_behavior(metadata, Probe(log.clone())).unwrap();
+        }
+        scene.update(&Input::default(), 0.);
+        log.lock().clear();
+        scene.update(&Input::default(), 0.);
+        assert!(scene.behavior_diagnostics().is_empty());
+        assert!(roots.iter().all(|node| scene.node(*node).is_none()));
+        assert!(scene.node(survivor).is_some());
+        assert_eq!(
+            *log.lock(),
+            [
+                "update:survivor",
+                "update:scene",
+                "stop:parent",
+                "stop:child",
+                "stop:other"
+            ]
+        );
+        assert_eq!(
+            scene
+                .behavior_instances()
+                .map(|instance| (instance.metadata().id.as_str(), instance.is_started()))
+                .collect::<Vec<_>>(),
+            [
+                ("survivor", true),
+                ("scene", true),
+                ("surviving-add", false),
+                ("parent", false)
+            ]
+        );
+        log.lock().clear();
+        scene.update(&Input::default(), 0.);
+        assert_eq!(
+            *log.lock(),
+            [
+                "update:survivor",
+                "update:scene",
+                "start:surviving-add",
+                "update:surviving-add",
+                "start:parent",
+                "update:parent"
+            ]
+        );
     }
 
     struct Fails {

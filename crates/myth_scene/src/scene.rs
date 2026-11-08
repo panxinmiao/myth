@@ -39,6 +39,8 @@ use crate::skeleton::{BindMode, Skeleton, SkinBinding};
 use crate::transform_system;
 use crate::world_marker::WorldMarkerBatch;
 use glam::{Affine3A, Quat, Vec3};
+#[cfg(feature = "terrain")]
+use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap};
 
@@ -986,19 +988,30 @@ impl Scene {
 
     /// Removes a node and all its descendants recursively.
     pub fn remove_node(&mut self, handle: NodeHandle) {
-        // 1. Collect all nodes to remove (depth-first)
-        let mut to_remove = Vec::new();
-        self.collect_subtree(handle, &mut to_remove);
-
-        // Runtime ownership survives reparenting. Remove generated subtrees
-        // whose terrain owner is being removed even if they were detached.
+        #[cfg(not(feature = "terrain"))]
+        self.remove_nodes(&[handle]);
         #[cfg(feature = "terrain")]
         {
+            // Legacy terrain teardown stops detached generated subtrees while
+            // their authored owner still exists. Capture the authored subtree
+            // first: those callbacks may themselves edit the live hierarchy.
+            let mut to_remove = Vec::new();
+            let mut removed = FxHashSet::default();
+            let mut pending = vec![handle];
+            while let Some(node) = pending.pop() {
+                if !removed.insert(node) {
+                    continue;
+                }
+                to_remove.push(node);
+                if let Some(value) = self.nodes.get(node) {
+                    pending.extend(value.children.iter().rev().copied());
+                }
+            }
             let generated: Vec<_> = self
                 .terrain_generated_owners
                 .iter()
                 .filter_map(|(node, owner)| {
-                    (to_remove.contains(owner) && !to_remove.contains(&node)).then_some(node)
+                    (removed.contains(owner) && !removed.contains(&node)).then_some(node)
                 })
                 .collect();
             for node in generated {
@@ -1006,20 +1019,68 @@ impl Scene {
                     self.remove_node(node);
                 }
             }
+            self.remove_collected_nodes(to_remove, removed);
         }
+    }
 
-        // 2. Handle parent relationship
-        if let Some(node) = self.nodes.get(handle) {
-            if let Some(parent_handle) = node.parent {
-                if let Some(parent) = self.nodes.inner_mut_for(self.id).get_mut(parent_handle) {
-                    parent.children.retain(|&h| h != handle);
+    /// Removes a forest atomically, including overlapping or repeated roots.
+    /// All selected nodes are gone before owned behaviors stop in registry order.
+    pub fn remove_nodes(&mut self, roots: &[NodeHandle]) {
+        if roots.is_empty() {
+            return;
+        }
+        let mut to_remove = Vec::new();
+        let mut removed = FxHashSet::default();
+        let mut pending: Vec<_> = roots.iter().rev().copied().collect();
+        #[cfg(feature = "terrain")]
+        let mut generated = {
+            let mut generated = FxHashMap::<NodeHandle, Vec<NodeHandle>>::default();
+            for (node, owner) in &self.terrain_generated_owners {
+                if self.nodes.contains_key(node) {
+                    generated.entry(*owner).or_default().push(node);
                 }
-            } else {
-                self.root_nodes.retain(|&h| h != handle);
+            }
+            generated
+        };
+        while let Some(handle) = pending.pop() {
+            if !removed.insert(handle) {
+                continue;
+            }
+            to_remove.push(handle);
+            if let Some(node) = self.nodes.get(handle) {
+                pending.extend(node.children.iter().rev().copied());
+            }
+            // Runtime ownership survives reparenting and can itself own more
+            // generated subtrees. Expand that closure without rescanning owners.
+            #[cfg(feature = "terrain")]
+            if let Some(owned) = generated.remove(&handle) {
+                pending.extend(owned.into_iter().rev());
             }
         }
+        self.remove_collected_nodes(to_remove, removed);
+    }
 
-        // 3. Remove all nodes and their components
+    fn remove_collected_nodes(
+        &mut self,
+        to_remove: Vec<NodeHandle>,
+        removed: FxHashSet<NodeHandle>,
+    ) {
+        let parents: FxHashSet<_> = to_remove
+            .iter()
+            .filter_map(|handle| {
+                self.nodes
+                    .get(*handle)
+                    .and_then(|node| node.parent)
+                    .filter(|parent| !removed.contains(parent))
+            })
+            .collect();
+        for parent in parents {
+            if let Some(parent) = self.nodes.inner_mut_for(self.id).get_mut(parent) {
+                parent.children.retain(|child| !removed.contains(child));
+            }
+        }
+        self.root_nodes.retain(|handle| !removed.contains(handle));
+
         for &node_handle in &to_remove {
             #[cfg(feature = "terrain")]
             {
@@ -1052,17 +1113,7 @@ impl Scene {
                     | SceneMutationFlags::REMOVED,
             );
         }
-        self.remove_owned_behaviors(&to_remove);
-    }
-
-    /// Collects all nodes in a subtree (depth-first).
-    fn collect_subtree(&self, handle: NodeHandle, result: &mut Vec<NodeHandle>) {
-        result.push(handle);
-        if let Some(node) = self.nodes.get(handle) {
-            for &child in &node.children {
-                self.collect_subtree(child, result);
-            }
-        }
+        self.remove_owned_behaviors(&removed);
     }
 
     /// Attaches a node as a child of another (establishes parent-child relationship).
