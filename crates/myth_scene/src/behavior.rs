@@ -304,6 +304,29 @@ impl Scene {
         self.behaviors.instances.iter()
     }
 
+    /// Move an installed behavior behind the others without restarting it.
+    /// Phase membership is unchanged. Only idle-time edits are accepted; a
+    /// running callback batch keeps its original order until it completes.
+    #[must_use]
+    pub fn move_behavior_to_end(&mut self, id: &str) -> bool {
+        if self.behaviors.active.is_some() {
+            return false;
+        }
+        let Some(index) = self
+            .behaviors
+            .instances
+            .iter()
+            .position(|b| b.metadata.id == id)
+        else {
+            return false;
+        };
+        if index + 1 != self.behaviors.instances.len() {
+            let instance = self.behaviors.instances.remove(index);
+            self.behaviors.instances.push(instance);
+        }
+        true
+    }
+
     /// Mutates a typed installed behavior between simulation callbacks, preserving
     /// its identity and started state. The running callback batch is unavailable;
     /// callbacks should use their own state or queue a later edit instead.
@@ -663,6 +686,47 @@ mod tests {
         assert_eq!(*rebound.lock(), ["update:rebind"]);
         scene.remove_behavior("rebind");
         assert_eq!(*rebound.lock(), ["update:rebind", "stop:rebind"]);
+    }
+
+    #[test]
+    fn idle_reordering_preserves_live_callback_state_and_exact_teardown() {
+        let mut scene = Scene::new();
+        let log = events();
+        for id in ["effect", "pose"] {
+            scene
+                .add_behavior(BehaviorMetadata::new(id), Probe(log.clone()))
+                .unwrap();
+        }
+        scene.update(&Input::default(), 0.1);
+        log.lock().clear();
+        assert!(scene.move_behavior_to_end("effect"));
+        assert!(!scene.move_behavior_to_end("missing"));
+        assert!(scene.move_behavior_to_end("effect"));
+        assert!(
+            log.lock().is_empty(),
+            "reordering invokes no lifecycle callbacks"
+        );
+        scene.update(&Input::default(), 0.1);
+        assert_eq!(*log.lock(), ["update:pose", "update:effect"]);
+        scene.shutdown_behaviors(&Input::default());
+        assert_eq!(
+            *log.lock(),
+            ["update:pose", "update:effect", "stop:effect", "stop:pose"]
+        );
+
+        struct Running;
+        impl SceneLogic for Running {
+            fn update_context(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+                assert!(!context.scene_mut().move_behavior_to_end("running"));
+                Ok(())
+            }
+        }
+        let mut active = Scene::new();
+        active
+            .add_behavior(BehaviorMetadata::new("running"), Running)
+            .unwrap();
+        active.update(&Input::default(), 0.1);
+        assert!(active.move_behavior_to_end("running"));
     }
 
     #[test]
