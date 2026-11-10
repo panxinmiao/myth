@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use glam::Affine3A;
 use myth_core::{NodeHandle, Transform};
 use myth_resources::Input;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{Scene, SceneLogic};
 
@@ -188,59 +188,131 @@ enum BehaviorCommand {
 #[derive(Default)]
 pub(crate) struct BehaviorStorage {
     instances: Vec<BehaviorInstance>,
-    active: Option<Vec<BehaviorMetadata>>,
-    metadata_scratch: Vec<BehaviorMetadata>,
-    retired_active: FxHashSet<BehaviorId>,
+    active: bool,
+    registered: FxHashMap<BehaviorId, RegisteredBehavior>,
+    owned: FxHashMap<NodeHandle, FxHashSet<BehaviorId>>,
+    phase_indices: [Vec<usize>; 2],
+    schedule_dirty: bool,
+    suppressed: FxHashSet<BehaviorId>,
+    shutdown_pending: bool,
+    observed_nodes: crate::mutation::SceneStorageStamp,
+    structure_revision: u64,
+    access_revision: u64,
     pending: VecDeque<BehaviorCommand>,
     diagnostics: Vec<BehaviorDiagnostic>,
 }
 
+struct RegisteredBehavior {
+    owner: BehaviorOwner,
+    enabled: bool,
+}
+
+/// The scheduler lends out the original instance vector and its cached phase
+/// indices together. Scene callbacks cannot borrow either through the registry.
+pub(crate) struct BehaviorTick {
+    instances: Vec<BehaviorInstance>,
+    phase_indices: [Vec<usize>; 2],
+}
+
+impl BehaviorTick {
+    #[cfg(feature = "scene_bench_support")]
+    pub(crate) fn len(&self) -> usize {
+        self.instances.len()
+    }
+}
+
+fn phase_index(phase: BehaviorPhase) -> usize {
+    match phase {
+        BehaviorPhase::BeforeAnimation => 0,
+        BehaviorPhase::AfterAnimation => 1,
+    }
+}
+
 impl BehaviorStorage {
-    fn snapshot_active(&mut self, instances: &[BehaviorInstance]) {
-        self.retired_active.clear();
-        if self.active.is_none() {
-            self.active = Some(std::mem::take(&mut self.metadata_scratch));
+    fn register(&mut self, metadata: &BehaviorMetadata) {
+        self.registered.insert(
+            metadata.id.clone(),
+            RegisteredBehavior {
+                owner: metadata.owner,
+                enabled: metadata.enabled,
+            },
+        );
+        if let BehaviorOwner::Node(node) = metadata.owner {
+            self.owned
+                .entry(node)
+                .or_default()
+                .insert(metadata.id.clone());
         }
-        let active = self.active.as_mut().expect("active behavior snapshot");
-        for (index, instance) in instances.iter().enumerate() {
-            let source = &instance.metadata;
-            if let Some(metadata) = active.get_mut(index) {
-                metadata.id.clone_from(&source.id);
-                match (&mut metadata.type_id, &source.type_id) {
-                    (Some(target), Some(source)) => target.clone_from(source),
-                    (target, source) => target.clone_from(source),
+        self.membership_changed();
+    }
+
+    fn unregister(&mut self, id: &str) {
+        let Some(registered) = self.registered.remove(id) else {
+            return;
+        };
+        if let BehaviorOwner::Node(node) = registered.owner {
+            if let Some(ids) = self.owned.get_mut(&node) {
+                ids.remove(id);
+                if ids.is_empty() {
+                    self.owned.remove(&node);
                 }
-                metadata.owner = source.owner;
-                metadata.enabled = source.enabled;
-                metadata.phase = source.phase;
-            } else {
-                active.push(source.clone());
             }
         }
-        active.truncate(instances.len());
+        self.membership_changed();
+    }
+
+    fn membership_changed(&mut self) {
+        self.structure_revision = self
+            .structure_revision
+            .checked_add(1)
+            .expect("behavior structure revision exhausted");
+        self.schedule_dirty = true;
+    }
+
+    fn accessed(&mut self) {
+        self.access_revision = self
+            .access_revision
+            .checked_add(1)
+            .expect("behavior access revision exhausted");
+    }
+
+    fn rebuild_schedule(&mut self) {
+        for indices in &mut self.phase_indices {
+            indices.clear();
+        }
+        for (index, instance) in self.instances.iter().enumerate() {
+            if instance.metadata.enabled {
+                self.phase_indices[phase_index(instance.metadata.phase)].push(index);
+            }
+        }
+        self.schedule_dirty = false;
+    }
+
+    fn enqueue(&mut self, command: BehaviorCommand) {
+        match &command {
+            BehaviorCommand::Remove(id) | BehaviorCommand::Enable(id, false) => {
+                self.suppressed.insert(id.clone());
+            }
+            BehaviorCommand::RemoveBatch(ids) => self.suppressed.extend(ids.iter().cloned()),
+            BehaviorCommand::Shutdown => self.shutdown_pending = true,
+            _ => {}
+        }
+        self.pending.push_back(command);
     }
 
     fn contains(&self, id: &str) -> bool {
-        self.instances.iter().any(|instance| instance.metadata.id == id)
-            || self.active.as_ref().is_some_and(|active| active.iter().any(|metadata| metadata.id == id && !self.retired_active.contains(&metadata.id)))
+        self.registered.contains_key(id)
             || self.pending.iter().any(|command| matches!(command, BehaviorCommand::Add(instance) if instance.metadata.id == id))
     }
     fn suppresses(&self, id: &str) -> bool {
-        self.pending.iter().any(|command| match command {
-            BehaviorCommand::Remove(target) | BehaviorCommand::Enable(target, false) => {
-                target == id
-            }
-            BehaviorCommand::RemoveBatch(targets) => targets.contains(id),
-            BehaviorCommand::Shutdown => true,
-            _ => false,
-        })
+        self.shutdown_pending || self.suppressed.contains(id)
     }
 }
 
 impl Scene {
     pub(crate) fn has_origin_sensitive_behaviors(&self) -> bool {
         !self.behaviors.instances.is_empty()
-            || self.behaviors.active.is_some()
+            || self.behaviors.active
             || !self.behaviors.pending.is_empty()
     }
     /// Register an already constructed native instance. Construction and adding
@@ -279,11 +351,10 @@ impl Scene {
             logic,
             started: false,
         };
-        if self.behaviors.active.is_some() {
-            self.behaviors
-                .pending
-                .push_back(BehaviorCommand::Add(instance));
+        if self.behaviors.active {
+            self.behaviors.enqueue(BehaviorCommand::Add(instance));
         } else {
+            self.behaviors.register(&instance.metadata);
             self.behaviors.instances.push(instance);
         }
         Ok(id)
@@ -304,12 +375,27 @@ impl Scene {
         self.behaviors.instances.iter()
     }
 
+    /// Changes only when a behavior is actually installed or removed. Pair with
+    /// `Scene::id` and `behavior_access_revision` for cached typed inspection.
+    #[must_use]
+    pub fn behavior_structure_revision(&self) -> u64 {
+        self.behaviors.structure_revision
+    }
+
+    /// Conservative invalidation for successful mutable logic access and actual
+    /// inspection-order edits. Callbacks' own state edits do not increment it;
+    /// behavior-specific mutable payloads retain their own change authority.
+    #[must_use]
+    pub fn behavior_access_revision(&self) -> u64 {
+        self.behaviors.access_revision
+    }
+
     /// Move an installed behavior behind the others without restarting it.
     /// Phase membership is unchanged. Only idle-time edits are accepted; a
     /// running callback batch keeps its original order until it completes.
     #[must_use]
     pub fn move_behavior_to_end(&mut self, id: &str) -> bool {
-        if self.behaviors.active.is_some() {
+        if self.behaviors.active {
             return false;
         }
         let Some(index) = self
@@ -323,6 +409,8 @@ impl Scene {
         if index + 1 != self.behaviors.instances.len() {
             let instance = self.behaviors.instances.remove(index);
             self.behaviors.instances.push(instance);
+            self.behaviors.schedule_dirty = true;
+            self.behaviors.accessed();
         }
         true
     }
@@ -337,16 +425,20 @@ impl Scene {
             .instances
             .iter_mut()
             .find(|b| b.metadata.id == id)?;
-        (instance.logic.as_mut() as &mut dyn std::any::Any).downcast_mut()
+        let logic = (instance.logic.as_mut() as &mut dyn std::any::Any).downcast_mut()?;
+        self.behaviors.access_revision = self
+            .behaviors
+            .access_revision
+            .checked_add(1)
+            .expect("behavior access revision exhausted");
+        Some(logic)
     }
 
     pub fn remove_behavior(&mut self, id: &str) -> bool {
         if !self.behaviors.contains(id) {
             return false;
         }
-        self.behaviors
-            .pending
-            .push_back(BehaviorCommand::Remove(id.into()));
+        self.behaviors.enqueue(BehaviorCommand::Remove(id.into()));
         self.flush_behavior_commands();
         true
     }
@@ -357,9 +449,21 @@ impl Scene {
         if !self.behaviors.contains(id) {
             return false;
         }
+        // Repeated idle publication of an unchanged flag needs no command or
+        // lifecycle walk. During callbacks even disable/enable pairs retain FIFO.
+        if !self.behaviors.active
+            && self.behaviors.pending.is_empty()
+            && self.behaviors.observed_nodes == self.nodes.external_mutation_generation()
+            && self
+                .behaviors
+                .registered
+                .get(id)
+                .is_some_and(|r| r.enabled == enabled)
+        {
+            return true;
+        }
         self.behaviors
-            .pending
-            .push_back(BehaviorCommand::Enable(id.into(), enabled));
+            .enqueue(BehaviorCommand::Enable(id.into(), enabled));
         self.flush_behavior_commands();
         true
     }
@@ -368,9 +472,9 @@ impl Scene {
     /// flags remain intact, so another simulation update begins a fresh session.
     /// Drop itself never executes arbitrary application code.
     pub fn shutdown_behaviors(&mut self, input: &Input) {
-        self.behaviors.pending.push_back(BehaviorCommand::Shutdown);
-        if self.behaviors.active.is_none() {
-            let instances = self.begin_behavior_tick();
+        self.behaviors.enqueue(BehaviorCommand::Shutdown);
+        if !self.behaviors.active {
+            let instances = self.begin_behavior_batch();
             self.finish_behavior_tick(instances, input);
         }
     }
@@ -385,32 +489,41 @@ impl Scene {
     }
 
     fn flush_behavior_commands(&mut self) {
-        if self.behaviors.active.is_none() {
-            let instances = self.begin_behavior_tick();
+        if !self.behaviors.active {
+            let instances = self.begin_behavior_batch();
             self.finish_behavior_tick(instances, &Input::default());
         }
     }
 
     pub(crate) fn behavior_tick_active(&self) -> bool {
-        self.behaviors.active.is_some()
+        self.behaviors.active
     }
 
-    pub(crate) fn begin_behavior_tick(&mut self) -> Vec<BehaviorInstance> {
-        let instances = std::mem::take(&mut self.behaviors.instances);
-        self.behaviors.snapshot_active(&instances);
-        instances
+    pub(crate) fn begin_behavior_tick(&mut self) -> BehaviorTick {
+        if self.behaviors.schedule_dirty {
+            self.behaviors.rebuild_schedule();
+        }
+        self.begin_behavior_batch()
+    }
+
+    fn begin_behavior_batch(&mut self) -> BehaviorTick {
+        self.behaviors.active = true;
+        BehaviorTick {
+            instances: std::mem::take(&mut self.behaviors.instances),
+            phase_indices: std::mem::take(&mut self.behaviors.phase_indices),
+        }
     }
 
     pub(crate) fn run_behavior_phase(
         &mut self,
-        instances: &mut [BehaviorInstance],
+        tick: &mut BehaviorTick,
         phase: BehaviorPhase,
         input: &Input,
         dt: f32,
     ) {
-        for instance in instances {
-            if instance.metadata.phase != phase
-                || !instance.metadata.enabled
+        for &index in &tick.phase_indices[phase_index(phase)] {
+            let instance = &mut tick.instances[index];
+            if !instance.metadata.enabled
                 || self.behaviors.suppresses(&instance.metadata.id)
                 || !self.behavior_owner_exists(instance.metadata.owner)
             {
@@ -438,16 +551,18 @@ impl Scene {
         }
     }
 
-    pub(crate) fn finish_behavior_tick(
-        &mut self,
-        mut instances: Vec<BehaviorInstance>,
-        input: &Input,
-    ) {
+    pub(crate) fn finish_behavior_tick(&mut self, tick: BehaviorTick, input: &Input) {
+        let BehaviorTick {
+            mut instances,
+            phase_indices,
+        } = tick;
+        let mut cleanup_retired: Vec<BehaviorId> = Vec::new();
         loop {
             while let Some(command) = self.behaviors.pending.pop_front() {
                 match command {
                     BehaviorCommand::Add(instance) => {
                         if self.behavior_owner_exists(instance.metadata.owner) {
+                            self.behaviors.register(&instance.metadata);
                             instances.push(instance);
                         }
                     }
@@ -458,6 +573,7 @@ impl Scene {
                         {
                             let mut removed = instances.remove(index);
                             self.stop_behavior(&mut removed, input);
+                            self.behaviors.unregister(&removed.metadata.id);
                         }
                     }
                     BehaviorCommand::RemoveBatch(ids) => {
@@ -469,7 +585,7 @@ impl Scene {
                             // During Stop, this identity is still occupied. Later
                             // Stops may reuse earlier removed identities, as with
                             // individual FIFO removals, without cloning metadata.
-                            self.behaviors.retired_active.insert(removed.metadata.id);
+                            self.behaviors.unregister(&removed.metadata.id);
                         }
                     }
                     BehaviorCommand::Enable(id, enabled) => {
@@ -477,7 +593,13 @@ impl Scene {
                             .iter_mut()
                             .find(|instance| instance.metadata.id == id)
                         {
+                            if instance.metadata.enabled != enabled {
+                                self.behaviors.schedule_dirty = true;
+                            }
                             instance.metadata.enabled = enabled;
+                            if let Some(registered) = self.behaviors.registered.get_mut(&id) {
+                                registered.enabled = enabled;
+                            }
                             if !enabled {
                                 self.stop_behavior(instance, input);
                             }
@@ -498,36 +620,53 @@ impl Scene {
                         }
                     }
                 }
-                self.behaviors.snapshot_active(&instances);
-            }
-            let mut index = 0;
-            while index < instances.len() {
-                if self.behavior_owner_exists(instances[index].metadata.owner) {
-                    index += 1;
-                } else {
-                    let mut removed = instances.remove(index);
-                    self.stop_behavior(&mut removed, input);
+                // The old active snapshot retained identities removed by a raw
+                // owner sweep until the next command completed. Keep that Stop
+                // reentrancy boundary without snapshotting all other metadata.
+                for id in cleanup_retired.drain(..) {
+                    self.behaviors.unregister(&id);
                 }
             }
+            // Tracked removals already enqueue exact owner identities. Only the
+            // public raw-storage escape hatch needs a conservative full sweep.
+            // Keep this stamp across ticks so a raw deletion before begin is seen.
+            let nodes = self.nodes.external_mutation_generation();
+            if self.behaviors.observed_nodes != nodes {
+                let mut index = 0;
+                while index < instances.len() {
+                    if self.behavior_owner_exists(instances[index].metadata.owner) {
+                        index += 1;
+                    } else {
+                        let mut removed = instances.remove(index);
+                        self.stop_behavior(&mut removed, input);
+                        cleanup_retired.push(removed.metadata.id);
+                    }
+                }
+                // Stop can itself mutate raw storage; such edits must still be
+                // visible at the next cleanup boundary, not acknowledged unseen.
+                self.behaviors.observed_nodes = nodes;
+            }
             if self.behaviors.pending.is_empty() {
+                for id in cleanup_retired.drain(..) {
+                    self.behaviors.unregister(&id);
+                }
                 break;
             }
         }
         self.behaviors.instances = instances;
-        self.behaviors.metadata_scratch = self.behaviors.active.take().unwrap_or_default();
+        self.behaviors.phase_indices = phase_indices;
+        self.behaviors.active = false;
+        self.behaviors.suppressed.clear();
+        self.behaviors.shutdown_pending = false;
     }
 
     pub(crate) fn remove_owned_behaviors(&mut self, nodes: &FxHashSet<NodeHandle>) {
         let owns = |metadata: &BehaviorMetadata| matches!(metadata.owner, BehaviorOwner::Node(node) if nodes.contains(&node));
-        let mut ids: FxHashSet<_> = self
-            .behaviors
-            .instances
+        let mut ids: FxHashSet<_> = nodes
             .iter()
-            .map(|instance| &instance.metadata)
-            .chain(self.behaviors.active.iter().flatten())
-            .filter(|metadata| !self.behaviors.retired_active.contains(&metadata.id))
-            .filter(|metadata| owns(metadata))
-            .map(|metadata| metadata.id.clone())
+            .filter_map(|node| self.behaviors.owned.get(node))
+            .flatten()
+            .cloned()
             .collect();
         ids.extend(
             self.behaviors
@@ -543,9 +682,7 @@ impl Scene {
         if ids.is_empty() {
             return;
         }
-        self.behaviors
-            .pending
-            .push_back(BehaviorCommand::RemoveBatch(ids));
+        self.behaviors.enqueue(BehaviorCommand::RemoveBatch(ids));
         self.flush_behavior_commands();
     }
 
@@ -616,9 +753,9 @@ impl Scene {
         // Native callbacks may already have changed scene/application state.
         // Containment disables this instance; it is not a transaction rollback.
         instance.metadata.enabled = false;
+        self.behaviors.schedule_dirty = true;
         self.behaviors
-            .pending
-            .push_back(BehaviorCommand::Enable(instance.metadata.id.clone(), false));
+            .enqueue(BehaviorCommand::Enable(instance.metadata.id.clone(), false));
         log::error!("Behavior '{}' {stage:?}: {error}", instance.metadata.id);
         self.behaviors.diagnostics.push(BehaviorDiagnostic {
             id: instance.metadata.id.clone(),
@@ -990,6 +1127,144 @@ mod tests {
         );
         scene.update(&Input::default(), 0.0);
         assert_eq!(log.lock().last().unwrap(), "update:scene");
+    }
+
+    #[test]
+    fn raw_owner_deletions_are_cleaned_at_idle_commands_and_tick_end() {
+        struct RawDelete {
+            nodes: [NodeHandle; 2],
+            primed: bool,
+        }
+        impl SceneLogic for RawDelete {
+            fn update_context(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+                if std::mem::replace(&mut self.primed, true) {
+                    for node in self.nodes {
+                        context.scene_mut().nodes.remove(node);
+                    }
+                }
+                Ok(())
+            }
+        }
+        struct RawReuseProbe(Probe);
+        impl SceneLogic for RawReuseProbe {
+            fn on_start(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+                self.0.on_start(context)
+            }
+            fn update_context(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+                self.0.update_context(context)
+            }
+            fn on_stop(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+                self.0.on_stop(context)?;
+                assert!(
+                    context
+                        .scene_mut()
+                        .add_behavior(BehaviorMetadata::new("raw-first"), Probe(self.0.0.clone()))
+                        .is_err(),
+                    "earlier raw-cleanup identities remain occupied throughout this Stop sweep"
+                );
+                Ok(())
+            }
+        }
+        let mut scene = Scene::new();
+        let before = scene.add_node(Node::new());
+        let first = scene.add_node(Node::new());
+        let during = scene.add_node(Node::new());
+        let log = events();
+        scene
+            .add_behavior(
+                BehaviorMetadata::new("raw-delete"),
+                RawDelete {
+                    nodes: [first, during],
+                    primed: false,
+                },
+            )
+            .unwrap();
+        for (id, node, phase) in [
+            ("before", before, BehaviorPhase::BeforeAnimation),
+            ("raw-first", first, BehaviorPhase::BeforeAnimation),
+            ("during", during, BehaviorPhase::AfterAnimation),
+        ] {
+            let mut metadata = BehaviorMetadata::new(id);
+            metadata.owner = BehaviorOwner::Node(node);
+            metadata.phase = phase;
+            let logic: Box<dyn SceneLogic> = if id == "during" {
+                Box::new(RawReuseProbe(Probe(log.clone())))
+            } else {
+                Box::new(Probe(log.clone()))
+            };
+            scene.add_boxed_behavior(metadata, logic).unwrap();
+        }
+        scene
+            .add_behavior(BehaviorMetadata::new("survivor"), Probe(log.clone()))
+            .unwrap();
+        scene.update(&Input::default(), 0.);
+        log.lock().clear();
+        scene.nodes.remove(before);
+        assert!(scene.set_behavior_enabled("before", true));
+        assert_eq!(*log.lock(), ["stop:before"]);
+        assert!(
+            scene
+                .behavior_instances()
+                .all(|b| b.metadata().id != "before")
+        );
+        scene.update(&Input::default(), 0.);
+        assert_eq!(
+            *log.lock(),
+            [
+                "stop:before",
+                "update:survivor",
+                "stop:raw-first",
+                "stop:during"
+            ]
+        );
+        log.lock().clear();
+        scene.update(&Input::default(), 0.);
+        assert_eq!(*log.lock(), ["update:survivor"]);
+    }
+
+    #[test]
+    fn queued_phase_enables_start_next_tick_and_disable_enable_stops_before_restart() {
+        struct Toggle {
+            ticks: u8,
+        }
+        impl SceneLogic for Toggle {
+            fn update_context(&mut self, context: &mut BehaviorContext<'_>) -> BehaviorResult {
+                self.ticks += 1;
+                if self.ticks == 2 {
+                    assert!(context.scene_mut().set_behavior_enabled("late", false));
+                    assert!(context.scene_mut().set_behavior_enabled("late", true));
+                    assert!(context.scene_mut().set_behavior_enabled("sleeping", true));
+                }
+                Ok(())
+            }
+        }
+        let mut scene = Scene::new();
+        let log = events();
+        scene
+            .add_behavior(BehaviorMetadata::new("toggle"), Toggle { ticks: 0 })
+            .unwrap();
+        for (id, enabled) in [("late", true), ("sleeping", false)] {
+            let mut metadata = BehaviorMetadata::new(id);
+            metadata.phase = BehaviorPhase::AfterAnimation;
+            metadata.enabled = enabled;
+            scene.add_behavior(metadata, Probe(log.clone())).unwrap();
+        }
+        scene.update(&Input::default(), 0.);
+        assert_eq!(*log.lock(), ["start:late", "update:late"]);
+        log.lock().clear();
+        scene.update(&Input::default(), 0.);
+        assert_eq!(*log.lock(), ["stop:late"]);
+        log.lock().clear();
+        scene.update(&Input::default(), 0.);
+        assert_eq!(
+            *log.lock(),
+            [
+                "start:late",
+                "update:late",
+                "start:sleeping",
+                "update:sleeping"
+            ]
+        );
     }
 
     struct DeleteOwner {
