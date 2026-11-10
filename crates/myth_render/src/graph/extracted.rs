@@ -874,7 +874,11 @@ impl ExtractedScene {
             }
             RenderWorldSyncPlan::UpdateTransforms => {
                 self.material_fact_scratch.begin();
+                let mut has_transform_mutations = false;
                 for &mutation in self.render_world.mutations() {
+                    has_transform_mutations |= mutation
+                        .flags
+                        .contains(myth_scene::SceneMutationFlags::TRANSFORM);
                     let entry = self.render_world_pending.entry(mutation.node).or_default();
                     let propagate_transform = mutation
                         .flags
@@ -897,22 +901,26 @@ impl ExtractedScene {
                         }
                     }
                 }
-                // A skin's culling bounds live in its root-bone space. That
-                // bone can be a sibling of the mesh, so hierarchy propagation
-                // alone cannot invalidate the mesh's retained world bounds.
-                // Visit only skin bindings, not the entire render-item table.
-                for (mesh_node, binding) in &scene.skins {
-                    let root = scene
-                        .skeleton_pool
-                        .get(binding.skeleton)
-                        .and_then(myth_scene::Skeleton::root_bone);
-                    if root.is_some_and(|root| {
-                        self.render_world_pending.get(&root).is_some_and(|flags| {
-                            flags.contains(myth_scene::SceneMutationFlags::TRANSFORM)
-                        })
-                    }) {
-                        *self.render_world_pending.entry(mesh_node).or_default() |=
-                            myth_scene::SceneMutationFlags::TRANSFORM;
+                // Descendant propagation cannot introduce TRANSFORM without a
+                // source transform mutation in this transaction.
+                if has_transform_mutations {
+                    // A skin's culling bounds live in its root-bone space. That
+                    // bone can be a sibling of the mesh, so hierarchy propagation
+                    // alone cannot invalidate the mesh's retained world bounds.
+                    // Visit only skin bindings, not the entire render-item table.
+                    for (mesh_node, binding) in &scene.skins {
+                        let root = scene
+                            .skeleton_pool
+                            .get(binding.skeleton)
+                            .and_then(myth_scene::Skeleton::root_bone);
+                        if root.is_some_and(|root| {
+                            self.render_world_pending.get(&root).is_some_and(|flags| {
+                                flags.contains(myth_scene::SceneMutationFlags::TRANSFORM)
+                            })
+                        }) {
+                            *self.render_world_pending.entry(mesh_node).or_default() |=
+                                myth_scene::SceneMutationFlags::TRANSFORM;
+                        }
                     }
                 }
                 self.render_world_ordered_changes.extend(
