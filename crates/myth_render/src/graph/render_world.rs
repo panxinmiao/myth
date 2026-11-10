@@ -24,7 +24,7 @@ use slotmap::Key;
 
 #[cfg(feature = "3dgs")]
 use super::extracted::ExtractedGaussianInstance;
-use super::extracted::{ExtractedRenderItem, capture_coherent_material_facts};
+use super::extracted::{ExtractedRenderItem, capture_coherent_material_facts_with_revision};
 use super::frame::ExtractedSourceId;
 use super::gpu_driven_policy::{GpuDrivenWorkloadSynopsis, mix64};
 
@@ -115,7 +115,7 @@ struct GeometryAuthorityStamp {
     gpu_facts_valid: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 struct MaterialAuthorityStamp {
     asset_version: u32,
     asset_identity: u64,
@@ -123,7 +123,29 @@ struct MaterialAuthorityStamp {
     classification: u8,
     gpu_compatible: bool,
     gpu_facts_valid: bool,
+    validated: Option<ValidatedMaterialRevision>,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct ValidatedMaterialRevision {
+    revision: u64,
+    gpu_facts_valid: bool,
+}
+
+impl PartialEq for MaterialAuthorityStamp {
+    fn eq(&self, other: &Self) -> bool {
+        // Validation metadata is not material authority. Uniform-only writes
+        // must not create conflicting semantic stamps for shared handles.
+        self.asset_version == other.asset_version
+            && self.asset_identity == other.asset_identity
+            && self.material_version == other.material_version
+            && self.classification == other.classification
+            && self.gpu_compatible == other.gpu_compatible
+            && self.gpu_facts_valid == other.gpu_facts_valid
+    }
+}
+
+impl Eq for MaterialAuthorityStamp {}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ShadowCasterFact {
@@ -373,11 +395,22 @@ impl RenderWorldDomain {
         }
 
         let material_guard = assets.materials.read_lock();
-        for (&handle, expected) in &self.material_stamps {
+        for (&handle, expected) in &mut self.material_stamps {
             let Some(current) = material_guard.get_loaded(handle) else {
+                expected.validated = None;
                 self.asset_authority_drifted = true;
                 return;
             };
+            if current.version == expected.asset_version
+                && current.identity == expected.asset_identity
+                && expected.validated.is_some_and(|validated| {
+                    (!capture_gpu_facts || (expected.gpu_facts_valid && validated.gpu_facts_valid))
+                        && current.publication_gate().idle_revision() == Some(validated.revision)
+                })
+            {
+                continue;
+            }
+            expected.validated = None;
             let Some(actual) = capture_material_authority_stamp(current, capture_gpu_facts) else {
                 // Never publish a stamp assembled from two material states.
                 // The next sync takes the typed conservative rebuild path.
@@ -404,6 +437,10 @@ impl RenderWorldDomain {
                 self.asset_authority_drifted = true;
                 return;
             }
+            expected.validated = actual.validated.map(|mut validated| {
+                validated.gpu_facts_valid &= expected.gpu_facts_valid;
+                validated
+            });
         }
         drop(material_guard);
 
@@ -1744,7 +1781,8 @@ fn capture_material_authority_stamp(
     current: &AssetEntry<Material>,
     capture_gpu_facts: bool,
 ) -> Option<MaterialAuthorityStamp> {
-    let facts = capture_coherent_material_facts(current, capture_gpu_facts)?;
+    let (facts, revision) =
+        capture_coherent_material_facts_with_revision(current, capture_gpu_facts)?;
     Some(MaterialAuthorityStamp {
         asset_version: current.version,
         asset_identity: current.identity,
@@ -1752,6 +1790,10 @@ fn capture_material_authority_stamp(
         classification: facts.classification.bits(),
         gpu_compatible: facts.gpu_scene_compatible,
         gpu_facts_valid: capture_gpu_facts,
+        validated: Some(ValidatedMaterialRevision {
+            revision,
+            gpu_facts_valid: capture_gpu_facts,
+        }),
     })
 }
 
@@ -1787,6 +1829,7 @@ fn material_authority_stamp(
         classification: record.material_classification.bits(),
         gpu_compatible: record.material_gpu_scene_compatible,
         gpu_facts_valid,
+        validated: None,
     }
 }
 

@@ -1694,9 +1694,18 @@ pub(crate) fn capture_coherent_material_facts(
     material: &AssetEntry<Material>,
     capture_gpu_driven_facts: bool,
 ) -> Option<CoherentMaterialFacts> {
+    capture_coherent_material_facts_with_revision(material, capture_gpu_driven_facts)
+        .map(|(facts, _)| facts)
+}
+
+#[inline]
+pub(crate) fn capture_coherent_material_facts_with_revision(
+    material: &AssetEntry<Material>,
+    capture_gpu_driven_facts: bool,
+) -> Option<(CoherentMaterialFacts, u64)> {
     // Never wait for a gameplay/editor writer from the render front end. A
     // busy material is retried through RenderWorld's unstable-authority latch.
-    let _publication = material.try_read_publication()?;
+    let publication = material.try_read_publication()?;
     let settings = material.settings();
     let mut classification = MaterialClassification::empty();
     classification.set(
@@ -1708,14 +1717,15 @@ pub(crate) fn capture_coherent_material_facts(
         material.use_transmission(),
     );
     classification.set(MaterialClassification::DEPTH_WRITE, settings.depth_write);
-    Some(CoherentMaterialFacts {
+    let facts = CoherentMaterialFacts {
         material_version: material.data.version(),
         classification,
         casts_shadows: settings.alpha_mode != AlphaMode::Blend,
         gpu_scene_compatible: capture_gpu_driven_facts
             && !matches!(&material.data, MaterialType::Custom(_)),
         available: true,
-    })
+    };
+    Some((facts, publication.revision()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2470,7 +2480,7 @@ mod tests {
 
     #[test]
     fn static_warm_scene_reuses_dense_items_without_rebuild_or_update() {
-        let (assets, mut scene, _) = loaded_mesh_fixture();
+        let (assets, mut scene, node) = loaded_mesh_fixture();
         let mut extracted = ExtractedScene::new();
 
         let cold = extract(&mut extracted, &mut scene, &assets);
@@ -2482,6 +2492,70 @@ mod tests {
         assert_eq!(warm.items_updated, 0);
         assert_eq!(warm.items_rebuilt, 0);
         assert_eq!(warm.shadow_casters_examined, 0);
+
+        let lanes = |extracted: &ExtractedScene| {
+            let mut lists = crate::graph::frame::RenderLists::new();
+            crate::graph::culling::collect_draw_intents(
+                extracted,
+                &mut lists,
+                &test_camera(),
+                false,
+                false,
+            );
+            (lists.opaque.len(), lists.transparent.len())
+        };
+        // The first warm extraction validates the retained material; another
+        // warm extraction must still produce the actual unchanged draw.
+        extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(lanes(&extracted), (1, 0));
+        let handle = scene.mesh(node).unwrap().material;
+        let material = assets.materials.get(handle).unwrap();
+        material
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(myth_resources::material::AlphaMode::Blend);
+        assert!(scene.render_mutations().entries.is_empty());
+        extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(lanes(&extracted), (0, 1));
+        assert!(
+            extracted.render_items[0]
+                .material_classification
+                .contains(super::MaterialClassification::TRANSPARENT)
+        );
+
+        extract(&mut extracted, &mut scene, &assets);
+        extract(&mut extracted, &mut scene, &assets);
+        // A writer without a pipeline-epoch publication must also invalidate
+        // a warmed authority. Its previous draw cannot survive a busy gate.
+        let writer = material.publication_gate().write();
+        extract(&mut extracted, &mut scene, &assets);
+        assert!(extracted.render_items.is_empty());
+        assert_eq!(lanes(&extracted), (0, 0));
+        drop(writer);
+        extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(lanes(&extracted), (0, 1));
+
+        extract(&mut extracted, &mut scene, &assets);
+        extract(&mut extracted, &mut scene, &assets);
+        // Repopulating a retained handle can reset its public version. Even
+        // equal completed gate revisions cannot alias a different loaded Arc.
+        let revision = material.publication_gate().read().revision();
+        let replacement = Material::new_unlit(Vec4::ONE);
+        while replacement.publication_gate().idle_revision().unwrap() < revision {
+            drop(replacement.publication_gate().write());
+        }
+        assert_eq!(
+            replacement.publication_gate().idle_revision(),
+            Some(revision)
+        );
+        assets.materials.insert_ready(handle, replacement);
+        extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(lanes(&extracted), (1, 0));
+        assert!(
+            !extracted.render_items[0]
+                .material_classification
+                .contains(super::MaterialClassification::TRANSPARENT)
+        );
     }
 
     #[test]
