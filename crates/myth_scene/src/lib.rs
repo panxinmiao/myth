@@ -28,6 +28,7 @@ pub mod skeleton;
 #[cfg(feature = "terrain")]
 pub mod terrain;
 pub mod transform_system;
+pub mod visibility_changes;
 pub mod world_marker;
 pub mod world_origin;
 pub use world_origin::{OriginToken, WorldOrigin, WorldOriginError, WorldOriginShift};
@@ -118,6 +119,7 @@ pub use skeleton::{BindMode, Skeleton, SkinBinding};
 #[cfg(feature = "terrain")]
 pub use terrain::{TerrainContentPrototypeBinding, TerrainInstance};
 pub use transform_system::TransformUpdateStats;
+pub use visibility_changes::{NodeVisibilityChanges, NodeVisibilityCursor};
 pub use world_marker::{
     WorldMarker, WorldMarkerBatch, WorldMarkerHit, WorldMarkerOcclusion, WorldMarkerScreenRegion,
     hit_test_world_markers, hit_test_world_markers_with_view_projection,

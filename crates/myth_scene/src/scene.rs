@@ -37,6 +37,7 @@ use crate::node::Node;
 use crate::node_editor::NodeEditor;
 use crate::skeleton::{BindMode, Skeleton, SkinBinding};
 use crate::transform_system;
+use crate::visibility_changes::{NodeVisibilityChanges, NodeVisibilityCursor, NodeVisibilityJournal};
 use crate::world_marker::WorldMarkerBatch;
 use glam::{Affine3A, Quat, Vec3};
 #[cfg(feature = "terrain")]
@@ -595,6 +596,7 @@ pub struct Scene {
     last_env_version: u64,
 
     mutation_journal: SceneMutationJournal,
+    node_visibility_journal: NodeVisibilityJournal,
     render_frontend_idle_acknowledgements: u16,
 
     transform_update_state: TransformUpdateState,
@@ -676,6 +678,7 @@ impl Scene {
             last_env_version: 0,
 
             mutation_journal: SceneMutationJournal::new(id),
+            node_visibility_journal: NodeVisibilityJournal::default(),
             render_frontend_idle_acknowledgements: 0,
             transform_update_state: TransformUpdateState::new(),
             pending_render_transform_update_stats: transform_system::TransformUpdateStats::default(
@@ -770,6 +773,32 @@ impl Scene {
     #[must_use]
     pub fn render_mutations(&self) -> SceneMutationBatch<'_> {
         self.mutation_journal.batch(self.storage_generations())
+    }
+
+    /// Captures the node-visibility frontier independently of render consumers.
+    /// This is not proof that a caller's cached node state is current.
+    #[inline]
+    #[must_use]
+    pub fn node_visibility_cursor(&self) -> NodeVisibilityCursor {
+        self.node_visibility_journal
+            .cursor(self.id, self.nodes.external_mutation_generation())
+    }
+
+    /// Reads retained potential visibility changes after `previous` in O(new
+    /// events). Raw storage edits, foreign/future cursors and expired history
+    /// require a full scan. Queries do not acknowledge or consume any history.
+    /// A later scene write requires another query before reusing derived state.
+    #[inline]
+    #[must_use]
+    pub fn node_visibility_changes_since(
+        &self,
+        previous: NodeVisibilityCursor,
+    ) -> NodeVisibilityChanges<'_> {
+        self.node_visibility_journal.changes_since(
+            self.id,
+            self.nodes.external_mutation_generation(),
+            previous,
+        )
     }
 
     /// Publishes a read-only rendering boundary for any number of views.
@@ -876,6 +905,9 @@ impl Scene {
     #[inline]
     fn record_render_mutation(&mut self, node: NodeHandle, flags: SceneMutationFlags) {
         self.render_frontend_idle_acknowledgements = 0;
+        if flags.intersects(SceneMutationFlags::ADDED | SceneMutationFlags::REMOVED) {
+            self.node_visibility_journal.record(node);
+        }
         if flags.contains(SceneMutationFlags::TOPOLOGY) {
             self.render_preparation.skeletons_dirty = true;
             self.render_preparation.morph_dirty = true;
@@ -1232,6 +1264,9 @@ impl Scene {
         if !self.nodes.contains_key(handle) {
             return None;
         }
+        // An escaping mutable reference can change visibility without using
+        // the narrow setter. Keep the event even if the caller only edits TRS.
+        self.node_visibility_journal.record(handle);
         self.record_render_mutation(
             handle,
             SceneMutationFlags::TRANSFORM | SceneMutationFlags::RENDERABLE,
@@ -1309,6 +1344,8 @@ impl Scene {
         if node.visible == visible {
             return false;
         }
+
+        self.node_visibility_journal.record(handle);
 
         self.nodes
             .inner_mut_for(self.id)
