@@ -973,13 +973,17 @@ impl MaterialPlanStore {
             let record = &self.plans[id.index()];
             let texture_sources = &self.texture_sources[record.texture_plan_range.clone()];
             let texture_plan_ids = &self.texture_plan_ids[record.texture_plan_range.clone()];
-            if !material_record_content_matches_batch(
-                material,
-                record,
-                texture_sources,
-                texture_plan_ids,
-                asset_textures,
-            ) {
+            // This sealed source/plan join is immutable attempt data. The
+            // recipe capture below checks the mutable Material epoch and full
+            // topology in one coherent read before any GPU candidate exists.
+            if texture_sources.len() != texture_plan_ids.len()
+                || !texture_sources
+                    .iter()
+                    .zip(texture_plan_ids)
+                    .all(|(&source, &batch_id)| {
+                        material_texture_source_matches_batch(source, batch_id, asset_textures)
+                    })
+            {
                 self.selected_current[live_index] = false;
                 continue;
             }
@@ -1695,6 +1699,22 @@ fn material_publication_is_current(
         })
 }
 
+/// Validate one immutable source/plan join without reopening AssetStorage.
+#[inline]
+fn material_texture_source_matches_batch(
+    source: TextureSource,
+    batch_id: Option<AssetTextureBatchId>,
+    asset_textures: &AssetTextureBatch,
+) -> bool {
+    match (source, batch_id) {
+        (TextureSource::Asset(handle), Some(batch_id)) => asset_textures
+            .state(batch_id)
+            .is_some_and(|state| state.texture_handle == handle),
+        (TextureSource::Attachment(_, _), None) => true,
+        _ => false,
+    }
+}
+
 /// Validate the owner-local Material epoch and binding order against the
 /// already sealed cross-storage batch. This is the graph-publication path: it
 /// performs no per-binding AssetStorage query.
@@ -1723,12 +1743,8 @@ fn material_record_content_matches_batch(
         return texture_sources
             .iter()
             .zip(texture_plan_ids)
-            .all(|(&source, &batch_id)| match (source, batch_id) {
-                (TextureSource::Asset(handle), Some(batch_id)) => asset_textures
-                    .state(batch_id)
-                    .is_some_and(|state| state.texture_handle == handle),
-                (TextureSource::Attachment(_, _), None) => true,
-                _ => false,
+            .all(|(&source, &batch_id)| {
+                material_texture_source_matches_batch(source, batch_id, asset_textures)
             })
             && material.data.version() == record.key.material_version;
     }
@@ -1752,13 +1768,7 @@ fn material_record_content_matches_batch(
             matches = false;
             return;
         }
-        matches = match (*source, batch_id) {
-            (TextureSource::Asset(handle), Some(batch_id)) => asset_textures
-                .state(batch_id)
-                .is_some_and(|state| state.texture_handle == handle),
-            (TextureSource::Attachment(_, _), None) => true,
-            _ => false,
-        };
+        matches = material_texture_source_matches_batch(*source, batch_id, asset_textures);
     });
 
     matches
@@ -2239,6 +2249,57 @@ mod tests {
             Arc::ptr_eq(next_snapshot, &cached_snapshot),
             "an exact persistent GPU material must reuse its canonical snapshot Arc"
         );
+
+        // A writer can become active after topology finalization. Even an
+        // exact warm GPU cache cannot authorize a frame-local interface then.
+        let (busy_scene, _lists, mut busy_store, mut busy_textures, busy_sources) =
+            capture_untextured_live_plan(&assets, geometry, material, 1);
+        let owner = assets.materials.get(material).expect("material missing");
+        let writer = owner.publication_gate().write();
+        busy_store.prepare_live(
+            &assets,
+            &mut busy_textures,
+            &mut resource_manager,
+            &busy_sources,
+        );
+        assert!(busy_store.interfaces.is_empty());
+        assert!(busy_store.plans[0].pipeline.is_none());
+        assert!(
+            busy_store
+                .resolver()
+                .prepared_material(busy_sources[0], &busy_scene.render_items[0])
+                .is_none(),
+            "a late writer must close the source join despite the warm cache"
+        );
+        assert!(Arc::ptr_eq(
+            &resource_manager
+                .get_material(material)
+                .unwrap()
+                .pipeline_snapshot,
+            &cached_snapshot,
+        ));
+        drop(writer);
+
+        let (fresh_scene, _lists, mut fresh_store, mut fresh_textures, fresh_sources) =
+            capture_untextured_live_plan(&assets, geometry, material, 1);
+        fresh_store.prepare_live(
+            &assets,
+            &mut fresh_textures,
+            &mut resource_manager,
+            &fresh_sources,
+        );
+        assert_eq!(fresh_store.interfaces.len(), 1);
+        assert!(
+            fresh_store
+                .resolver()
+                .prepared_material(fresh_sources[0], &fresh_scene.render_items[0])
+                .is_some(),
+            "a released writer must not poison the next graph attempt"
+        );
+        assert!(Arc::ptr_eq(
+            fresh_store.plans[0].pipeline.as_ref().unwrap(),
+            &cached_snapshot,
+        ));
     }
 
     #[test]
