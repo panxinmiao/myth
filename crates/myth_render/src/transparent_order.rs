@@ -1,8 +1,8 @@
 //! Per-view ordering of an application-owned transparent draw cohort.
 //! Entries identify mesh leaves, not shared material assets. The list is consumed
 //! only after physical source acceptance; it cannot make a hidden/dead draw live.
-use myth_resources::{GeometryHandle, MaterialHandle};
-use myth_scene::NodeHandle;
+use myth_resources::{AlphaMode, GeometryHandle, MaterialHandle};
+use myth_scene::{NodeHandle, Scene, camera::RenderCamera};
 use rustc_hash::FxHashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -18,6 +18,26 @@ pub struct TransparentOrderEntry {
     /// Actual signed view depth used only when merging with non-cohort draws
     /// and selecting explicit graph depth segments. It is not a sorting rank.
     pub merge_depth: f32,
+}
+
+/// One logical identity in the current view's physically accepted transparent
+/// commands. Material ordering facts come from the same sealed recipe.
+#[derive(Clone, Copy, Debug)]
+pub struct TransparentOrderDraw {
+    pub draw: TransparentDrawIdentity,
+    pub alpha_mode: AlphaMode,
+    pub transparent_sort_bias: Option<f32>,
+}
+
+/// Read-only input for a view-local transparent ordering provider. The scene
+/// remains published; the provider can reorder accepted draws but cannot
+/// create draws or change scene, material or view eligibility.
+pub struct TransparentOrderView<'a> {
+    pub scene: &'a Scene,
+    pub camera: &'a RenderCamera,
+    /// Unique logical identities, in first accepted-command order. This is a
+    /// membership/fact view, not the application's requested sorting order.
+    pub draws: &'a [TransparentOrderDraw],
 }
 
 /// A caller-sorted subsequence for one scene and one rendering view.

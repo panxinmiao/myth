@@ -472,6 +472,15 @@ fn import_scene_lighting(
 ///
 pub struct FrameComposer<'a> {
     transparent_order: Option<crate::TransparentOrderCohort>,
+    #[allow(clippy::type_complexity)]
+    transparent_order_provider: Option<
+        Box<
+            dyn for<'view> FnOnce(
+                    crate::TransparentOrderView<'view>,
+                ) -> crate::TransparentOrderCohort
+                + 'a,
+        >,
+    >,
     opaque_replacements: Vec<crate::OpaqueDrawReplacementCohort>,
     ctx: ComposerContext<'a>,
     frame_config: FrameConfig,
@@ -1096,6 +1105,7 @@ impl<'a> FrameComposer<'a> {
             frame_config,
             gpu_local_light_hook: None,
             transparent_order: None,
+            transparent_order_provider: None,
             opaque_replacements: Vec::new(),
             hooks: smallvec::SmallVec::new(),
             #[cfg(test)]
@@ -1119,12 +1129,36 @@ impl<'a> FrameComposer<'a> {
     /// stale leaf/material/geometry identities never enter the accepted stream.
     #[must_use]
     pub fn with_transparent_order(mut self, cohort: crate::TransparentOrderCohort) -> Self {
+        assert!(
+            self.transparent_order_provider.is_none(),
+            "transparent ordering already has a provider"
+        );
         assert_eq!(
             cohort.scene_id,
             self.ctx.scene.id(),
             "transparent cohort belongs to another scene"
         );
         self.transparent_order = Some(cohort);
+        self
+    }
+
+    /// Generate a cohort once, after this view's ordinary Cull and physical
+    /// preparation have accepted its transparent commands. The provider sees
+    /// the published Scene and sealed material ordering facts; it cannot make
+    /// a hidden, stale or unavailable draw live. It runs at most once after
+    /// target acquisition and draw preparation; encoding/submission may still
+    /// fail afterward. Mutually exclusive with an eagerly supplied cohort.
+    #[must_use]
+    pub fn with_transparent_order_provider<F>(mut self, provider: F) -> Self
+    where
+        F: for<'view> FnOnce(crate::TransparentOrderView<'view>) -> crate::TransparentOrderCohort
+            + 'a,
+    {
+        assert!(
+            self.transparent_order.is_none() && self.transparent_order_provider.is_none(),
+            "transparent ordering already configured"
+        );
+        self.transparent_order_provider = Some(Box::new(provider));
         self
     }
 
@@ -4806,6 +4840,24 @@ impl<'a> FrameComposer<'a> {
                 }
             }
 
+            if let Some(provider) = self.transparent_order_provider.take() {
+                let draws = graph.storage.draw_plans.accepted_transparent_draws(
+                    self.ctx.render_lists,
+                    self.ctx.extracted_scene,
+                    graph.storage.material_plans.resolver(),
+                );
+                let cohort = provider(crate::TransparentOrderView {
+                    scene: &self.ctx.scene,
+                    camera: &self.ctx.camera,
+                    draws: &draws,
+                });
+                assert_eq!(
+                    cohort.scene_id,
+                    self.ctx.scene.id(),
+                    "transparent cohort belongs to another scene"
+                );
+                self.transparent_order = Some(cohort);
+            }
             if let Some(cohort) = self.transparent_order.as_ref() {
                 graph.storage.draw_plans.apply_transparent_order(
                     cohort,

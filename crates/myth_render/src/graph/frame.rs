@@ -42,7 +42,7 @@ use super::capacity::{
 use super::core::TextureNodeId;
 use super::extracted::{ExtractedScene, SceneFeatures};
 use super::gpu_driven_policy::GpuDrivenFamilyMask;
-use super::material_plan::MaterialFrameId;
+use super::material_plan::{MaterialFrameId, MaterialPlanResolver};
 use super::render_state::RenderState;
 use super::render_world::RenderWorldSyncStats;
 use super::shadow_utils;
@@ -1087,6 +1087,46 @@ impl DrawPlanStore {
 
     pub(crate) fn has_custom_order(&self, id: DrawPlanId) -> bool {
         self.plan(id).is_some_and(|plan| plan.custom_order)
+    }
+
+    /// Read only finalized commands and their exact prepared material recipe.
+    /// This shares the ordinary Cull/physical acceptance domain instead of
+    /// reculling the Scene or reopening live material state for an extension.
+    pub(crate) fn accepted_transparent_draws(
+        &self,
+        lists: &RenderLists,
+        extracted: &ExtractedScene,
+        materials: MaterialPlanResolver<'_>,
+    ) -> Vec<crate::TransparentOrderDraw> {
+        let Some(&plan_id) = self.plan_lookup.get(&DrawPlanKey::Transparent) else {
+            return Vec::new();
+        };
+        let Some(range) = self.plan(plan_id).and_then(|plan| plan.commands.clone()) else {
+            return Vec::new();
+        };
+        let mut seen = rustc_hash::FxHashSet::default();
+        self.commands[range.start as usize..range.end as usize]
+            .iter()
+            .filter_map(|command| {
+                let source = lists.extracted_source(command.frame_source)?;
+                let item = extracted.render_items.get(source.index())?;
+                let material = materials.prepared_material(command.frame_source, item)?;
+                let pipeline = material.pipeline();
+                let draw = crate::TransparentDrawIdentity {
+                    node: item.node_handle,
+                    geometry: item.geometry,
+                    material: item.material,
+                };
+                if !seen.insert(draw) {
+                    return None;
+                }
+                Some(crate::TransparentOrderDraw {
+                    draw,
+                    alpha_mode: pipeline.settings().alpha_mode,
+                    transparent_sort_bias: pipeline.overrides().transparent_sort_bias,
+                })
+            })
+            .collect()
     }
 
     /// Reorder only an already accepted transparent stream. No asset is opened

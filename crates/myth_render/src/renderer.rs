@@ -8136,7 +8136,42 @@ mod tests {
             .expect("transparent test mesh missing")
             .material;
 
-        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
+        let render_ordered = |renderer: &mut Renderer,
+                              scene: &mut Scene,
+                              frame_count: u64,
+                              visible: bool,
+                              change_live_alpha: bool| {
+            let calls = std::cell::Cell::new(0);
+            renderer
+                .begin_frame(scene, make_camera(), &assets, FrameTime { frame_count, ..FrameTime::default() })
+                .unwrap()
+                .with_transparent_order_provider(|view| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(view.draws.len(), usize::from(visible));
+                    if visible {
+                        assert_eq!(view.draws[0].draw.node, mesh_node);
+                        assert_eq!(view.draws[0].draw.material, material_handle);
+                        assert_eq!(view.draws[0].alpha_mode, AlphaMode::Blend);
+                        assert_eq!(view.draws[0].transparent_sort_bias, None);
+                    }
+                    if change_live_alpha {
+                        let material = assets.materials.get(material_handle).unwrap();
+                        material.as_unlit().unwrap().set_alpha_mode(AlphaMode::Mask);
+                        assert!(!material.is_transparent());
+                        assert_eq!(view.draws[0].alpha_mode, AlphaMode::Blend,
+                            "provider facts remain the accepted sealed recipe after a live owner changes");
+                    }
+                    crate::TransparentOrderCohort::new(view.scene.id(), Vec::new()).unwrap()
+                })
+                .render();
+            assert_eq!(
+                calls.get(),
+                1,
+                "one provider call per completed preparation"
+            );
+            assert!(renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
+        };
+        render_ordered(&mut renderer, &mut scene, 0, true, false);
         let writer_physical_texture_count;
         {
             let state = renderer.context.as_ref().expect("renderer state missing");
@@ -8175,7 +8210,7 @@ mod tests {
             .edit_node(mesh_node)
             .set_position(1_000_000.0, 0.0, 0.0);
         scene.update_matrix_world();
-        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 1);
+        render_ordered(&mut renderer, &mut scene, 1, false, false);
         {
             let state = renderer.context.as_ref().expect("renderer state missing");
             assert!(state.render_lists.transparent.is_empty());
@@ -8199,7 +8234,7 @@ mod tests {
             .set_depth_write(false);
         scene.edit_node(mesh_node).set_position(0.0, 0.0, 0.0);
         scene.update_matrix_world();
-        render_frame(&mut renderer, &mut scene, make_camera(), &assets, 2);
+        render_ordered(&mut renderer, &mut scene, 2, true, true);
         {
             let state = renderer.context.as_ref().expect("renderer state missing");
             assert_eq!(state.render_lists.transparent.len(), 1);
@@ -8226,6 +8261,17 @@ mod tests {
                 "the depth-writing topology must not increase physical texture count"
             );
         }
+        render_ordered(&mut renderer, &mut scene, 3, false, false);
+        assert!(
+            renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .render_lists
+                .transparent
+                .is_empty(),
+            "the next extraction observes the new opaque mask lane"
+        );
     }
 
     #[test]

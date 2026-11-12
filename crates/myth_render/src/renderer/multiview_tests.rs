@@ -210,6 +210,15 @@ fn same_scene_camera_supports_two_extents_aa_modes_and_either_render_order() {
     let assets = AssetServer::new();
     let mut scene = Scene::new();
     let node = scene.spawn_box(1.0, 1.0, 1.0, UnlitMaterial::new(Vec4::ONE), &assets);
+    let transparent = scene.spawn_box(
+        0.5,
+        0.5,
+        0.5,
+        UnlitMaterial::new(Vec4::new(0.2, 0.7, 1., 0.5))
+            .with_alpha_mode(myth_resources::AlphaMode::Blend),
+        &assets,
+    );
+    scene.edit_node(transparent).set_position(-0.75, 0., 0.);
     add_translation_animation(&mut scene, node);
     let updates = Arc::new(AtomicUsize::new(0));
     let observed_updates = Arc::clone(&updates);
@@ -228,10 +237,40 @@ fn same_scene_camera_supports_two_extents_aa_modes_and_either_render_order() {
     let cursor = frame.mutation_cursor();
     let pending = frame.scene().render_mutation_journal_stats();
     // Both orders consume precisely one publication and one source sample.
-    draw(&mut main, &frame, &mut main_view, &sample, &assets, 0);
-    draw(&mut inset, &frame, &mut inset_view, &sample, &assets, 0);
-    draw(&mut inset, &frame, &mut inset_view, &sample, &assets, 1);
-    draw(&mut main, &frame, &mut main_view, &sample, &assets, 1);
+    let observed_views = std::cell::RefCell::new(Vec::new());
+    let ordered = |backend: &mut Renderer, view: &mut ViewInstance, frame_count: u64| {
+        let calls = std::cell::Cell::new(0);
+        backend
+            .begin_view(
+                &frame,
+                view,
+                &sample,
+                &assets,
+                FrameTime {
+                    frame_count,
+                    ..FrameTime::default()
+                },
+            )
+            .unwrap()
+            .with_transparent_order_provider(|input| {
+                calls.set(calls.get() + 1);
+                assert_eq!(input.scene.id(), frame.scene().id());
+                assert!(input.draws.iter().any(|draw| draw.draw.node == transparent));
+                observed_views.borrow_mut().push(matches!(
+                    &input.camera.aa_mode,
+                    AntiAliasingMode::TAA { .. }
+                ));
+                crate::TransparentOrderCohort::new(input.scene.id(), Vec::new()).unwrap()
+            })
+            .render();
+        assert_eq!(calls.get(), 1);
+        assert!(backend.latest_rdg_diagnostics().unwrap().queue_submitted());
+    };
+    ordered(&mut main, &mut main_view, 0);
+    ordered(&mut inset, &mut inset_view, 0);
+    ordered(&mut inset, &mut inset_view, 1);
+    ordered(&mut main, &mut main_view, 1);
+    assert_eq!(*observed_views.borrow(), [true, false, false, true]);
 
     assert_eq!(frame.mutations().cursor, cursor);
     assert_eq!(frame.scene().render_mutation_journal_stats(), pending);
@@ -376,30 +415,58 @@ fn abandoned_and_failed_views_do_not_advance_camera_or_output_submission() {
     draw(&mut backend, &frame, &mut view, &sample, &assets, 0);
     let committed = view.output().unwrap();
     let submitted_jitter = jitter(&backend);
+    let order_calls = std::cell::Cell::new(0);
 
     drop(
         backend
             .begin_view(&frame, &mut view, &sample, &assets, FrameTime::default())
-            .unwrap(),
+            .unwrap()
+            .with_transparent_order_provider(|input| {
+                order_calls.set(order_calls.get() + 1);
+                crate::TransparentOrderCohort::new(input.scene.id(), Vec::new()).unwrap()
+            }),
     );
     let attempted_jitter = jitter(&backend);
     assert_ne!(attempted_jitter, submitted_jitter);
     assert_eq!(view.submission_serial(), 1);
     assert_eq!(view.output(), Some(committed));
     assert!(backend.is_output_current(committed));
+    assert_eq!(
+        order_calls.get(),
+        0,
+        "dropped composers never run providers"
+    );
 
     backend
         .begin_view(&frame, &mut view, &sample, &assets, FrameTime::default())
         .unwrap()
         .with_forced_surface_acquisition_failure(RdgSurfaceAcquireFailure::Timeout)
+        .with_transparent_order_provider(|input| {
+            order_calls.set(order_calls.get() + 1);
+            crate::TransparentOrderCohort::new(input.scene.id(), Vec::new()).unwrap()
+        })
         .render();
     assert!(!backend.latest_rdg_diagnostics().unwrap().queue_submitted());
     assert_eq!(jitter(&backend), attempted_jitter);
     assert_eq!(view.submission_serial(), 1);
     assert_eq!(view.output(), Some(committed));
     assert!(backend.is_output_current(committed));
+    assert_eq!(
+        order_calls.get(),
+        0,
+        "failed acquisition precedes provider preparation"
+    );
 
-    draw(&mut backend, &frame, &mut view, &sample, &assets, 1);
+    backend
+        .begin_view(&frame, &mut view, &sample, &assets, FrameTime::default())
+        .unwrap()
+        .with_transparent_order_provider(|input| {
+            order_calls.set(order_calls.get() + 1);
+            crate::TransparentOrderCohort::new(input.scene.id(), Vec::new()).unwrap()
+        })
+        .render();
+    assert_eq!(order_calls.get(), 1);
+    assert!(backend.latest_rdg_diagnostics().unwrap().queue_submitted());
     assert_eq!(jitter(&backend), attempted_jitter);
     assert_eq!(view.submission_serial(), 2);
     assert!(!backend.is_output_current(committed));
