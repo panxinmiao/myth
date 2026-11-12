@@ -4603,6 +4603,9 @@ impl<'a> FrameComposer<'a> {
                     self.ctx.resource_manager,
                     storage.scene_source_prepare.live_sources(),
                 );
+                #[cfg(feature = "rdg_bench_support")]
+                rdg_diagnostics
+                    .record_material_preparation(storage.material_plans.preparation_snapshot());
             }
             {
                 #[cfg(feature = "rdg_bench_support")]

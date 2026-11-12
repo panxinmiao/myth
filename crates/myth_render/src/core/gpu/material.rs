@@ -265,6 +265,8 @@ impl SharedStorageMaterialCache {
 /// upload/layout/BindGroup/WGPU work cannot observe owner-local mutation and
 /// never needs to hold either the Material gate or AssetStorage gate.
 pub(crate) struct PlannedMaterialRecipe {
+    #[cfg(feature = "rdg_bench_support")]
+    builder_capture_calls: u64,
     pipeline_snapshot: Option<Arc<MaterialPipelineSnapshot>>,
     canonical_binding_stamp: Option<CanonicalMaterialBindingStamp>,
     canonical_fast_path: bool,
@@ -285,6 +287,8 @@ impl PlannedMaterialRecipe {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(feature = "rdg_bench_support")]
+            builder_capture_calls: 0,
             pipeline_snapshot: None,
             canonical_binding_stamp: None,
             canonical_fast_path: false,
@@ -313,6 +317,10 @@ impl PlannedMaterialRecipe {
         shared_cache: Option<&SharedStorageMaterialCache>,
     ) -> Result<(), PlannedMaterialRecipeCaptureError> {
         self.clear();
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.builder_capture_calls = 0;
+        }
 
         let Some(publication) = material.try_read_publication() else {
             return Err(PlannedMaterialRecipeCaptureError::PublicationBusy);
@@ -360,6 +368,10 @@ impl PlannedMaterialRecipe {
                 .zip(shared_cache)
                 .is_some_and(|(snapshot, cache)| cache.accepts(snapshot));
         if !self.canonical_fast_path && !self.shared_fast_path {
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                self.builder_capture_calls += 1;
+            }
             let mut builder = ResourceBuilder::new();
             material.define_bindings(&mut builder);
             if !builder_texture_topology_matches(&builder, expected_topology) {
@@ -447,6 +459,22 @@ impl PlannedMaterialRecipe {
         self.pipeline_snapshot
             .as_ref()
             .expect("captured Material recipe lost its pipeline snapshot")
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) const fn benchmark_builder_capture_calls(&self) -> u64 {
+        self.builder_capture_calls
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) const fn benchmark_recipe_kind(&self) -> u8 {
+        if self.canonical_fast_path {
+            0
+        } else if self.shared_fast_path {
+            1
+        } else {
+            2
+        }
     }
 
     pub(crate) fn take_pipeline_snapshot(&mut self) -> Arc<MaterialPipelineSnapshot> {
@@ -785,6 +813,14 @@ pub(crate) struct PlannedMaterialCandidateBatch {
 }
 
 impl PlannedMaterialCandidateBatch {
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn benchmark_candidate_kind(&self, id: PlannedMaterialCandidateId) -> u8 {
+        match self.candidates[id.index()].source {
+            PlannedMaterialCandidateSource::Existing { .. } => 0,
+            PlannedMaterialCandidateSource::Rebuild { .. } => 1,
+            PlannedMaterialCandidateSource::Unavailable => 2,
+        }
+    }
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
@@ -1050,6 +1086,10 @@ fn same_uniform_region(
 }
 
 impl ResourceManager {
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) const fn benchmark_material_uniform_upload_totals(&self) -> (u64, u64) {
+        self.material_uniform_pages.benchmark_upload_totals()
+    }
     fn material_uniform_is_exact(
         &self,
         material: &GpuMaterial,

@@ -1100,6 +1100,10 @@ impl Renderer {
             camera.camera_cut = 1;
         }
         let render_world_stats = state.render_frame.last_render_world_sync_stats();
+        #[cfg(feature = "rdg_bench_support")]
+        state
+            .rdg_diagnostics
+            .record_extract_preparation(render_world_stats.preparation);
         let hierarchy_stats = scene.last_transform_update_stats();
         let mutation_journal = scene.render_mutation_journal_stats();
         let retained_bytes = render_world_stats
@@ -8961,8 +8965,14 @@ mod tests {
                 .rigid_object_bind_group_l0_contains_model(old_model_physical_id)
         );
 
-        for _ in 0..4 {
-            scene.add_mesh(template.clone());
+        for index in 0..4 {
+            let node = scene.add_mesh(template.clone());
+            // Identical model payloads intentionally share one uniform slot;
+            // distinct visible transforms must exceed the four-slot arena.
+            let offset = (index + 1) as f32 * 0.125;
+            scene
+                .edit_node(node)
+                .set_position(offset, offset * 0.5, 0.0);
         }
         scene.update_matrix_world();
 

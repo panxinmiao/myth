@@ -201,6 +201,8 @@ pub(crate) struct PlannedAssetTextureSnapshot {
 
 /// Destructor-aware material owners and source joins for one graph attempt.
 pub(crate) struct MaterialPlanStore {
+    #[cfg(feature = "rdg_bench_support")]
+    preparation: super::core::RdgMaterialPreparation,
     /// Stable first-occurrence handle order for bounded AssetStorage capture.
     asset_handles: Vec<MaterialHandle>,
     asset_handle_lookup: FxHashMap<MaterialHandle, MaterialAssetSnapshotId>,
@@ -419,6 +421,8 @@ impl MaterialPlanStore {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(feature = "rdg_bench_support")]
+            preparation: super::core::RdgMaterialPreparation::default(),
             asset_handles: Vec::with_capacity(MATERIAL_PLAN_BASELINE),
             asset_handle_lookup: FxHashMap::default(),
             asset_snapshots: Vec::with_capacity(MATERIAL_PLAN_BASELINE),
@@ -903,6 +907,19 @@ impl MaterialPlanStore {
         after_reservations: impl FnOnce(&ResourceManager),
     ) {
         assert!(self.initialized, "material plans were not captured");
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.preparation = super::core::RdgMaterialPreparation {
+                captured_sources: self.source_snapshots.active_len as u64,
+                captured_materials: self.asset_handles.len() as u64,
+                captured_plans: self.plans.len() as u64,
+                captured_texture_sources: self.texture_sources.len() as u64,
+                live_sources: live_sources.len() as u64,
+                ..Default::default()
+            };
+        }
+        #[cfg(feature = "rdg_bench_support")]
+        let uniform_uploads_before = resource_manager.benchmark_material_uniform_upload_totals();
 
         self.selected_snapshot_indices.clear();
         self.selected_current.clear();
@@ -946,6 +963,11 @@ impl MaterialPlanStore {
         // their exact physical tokens are consumed below. One final complete
         // T -> I -> T barrier after candidate work remains the publication
         // linearization point for both ready and unavailable dependencies.
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.preparation.live_materials = self.live_plans.len() as u64;
+            self.preparation.live_textures = self.selected_texture_plan_ids.len() as u64;
+        }
         assets.materials.revalidate_selected_batched(
             &self.asset_snapshots,
             &self.selected_snapshot_indices,
@@ -1024,8 +1046,24 @@ impl MaterialPlanStore {
                 )
                 .is_err()
             {
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    self.preparation.recipe_failed += 1;
+                    self.preparation.resource_builder_capture_calls +=
+                        self.candidate_recipe.benchmark_builder_capture_calls();
+                }
                 self.selected_current[live_index] = false;
                 continue;
+            }
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                self.preparation.resource_builder_capture_calls +=
+                    self.candidate_recipe.benchmark_builder_capture_calls();
+                match self.candidate_recipe.benchmark_recipe_kind() {
+                    0 => self.preparation.recipe_canonical += 1,
+                    1 => self.preparation.recipe_shared += 1,
+                    _ => self.preparation.recipe_generic += 1,
+                }
             }
             for snapshot in self.candidate_recipe.shared_buffers() {
                 shared_buffers.observe(snapshot, live_index);
@@ -1044,6 +1082,12 @@ impl MaterialPlanStore {
                 &self.candidate_recipe,
                 &self.candidate_textures,
             );
+            #[cfg(feature = "rdg_bench_support")]
+            match self.candidates.benchmark_candidate_kind(candidate) {
+                0 => self.preparation.candidate_existing += 1,
+                1 => self.preparation.candidate_rebuild += 1,
+                _ => self.preparation.candidate_unavailable += 1,
+            }
             // Rebuild candidates clone this Arc into their unpublished owner;
             // warm candidates do not. Move the recipe's sole remaining owner
             // into the frame plan without another atomic increment/decrement.
@@ -1169,6 +1213,10 @@ impl MaterialPlanStore {
                 continue;
             };
             if !self.candidate_current[candidate.index()] {
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    self.preparation.candidate_rejected += 1;
+                }
                 continue;
             }
             let id = self.live_plans[live_index];
@@ -1195,6 +1243,15 @@ impl MaterialPlanStore {
             self.plans[id.index()].interface = Some(interface_id);
         }
 
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            let after = resource_manager.benchmark_material_uniform_upload_totals();
+            self.preparation.published_interfaces = self.interfaces.len() as u64;
+            self.preparation.uniform_page_uploads =
+                after.0.saturating_sub(uniform_uploads_before.0);
+            self.preparation.uniform_page_upload_bytes =
+                after.1.saturating_sub(uniform_uploads_before.1);
+        }
         self.candidate_textures.clear();
         self.candidate_recipe.clear();
         self.candidate_current.clear();
@@ -1246,6 +1303,11 @@ impl MaterialPlanStore {
     #[must_use]
     pub(crate) const fn resolver(&self) -> MaterialPlanResolver<'_> {
         MaterialPlanResolver { store: self }
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) const fn preparation_snapshot(&self) -> super::core::RdgMaterialPreparation {
+        self.preparation
     }
 
     pub(crate) fn clear(&mut self) {

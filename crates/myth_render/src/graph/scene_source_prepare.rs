@@ -813,6 +813,11 @@ mod tests {
             store.push_test_recipe(Some(skeleton(index as u64)));
         }
         store.plan();
+        // Skeleton planning does not materialize model uniforms. Warm this
+        // lazy family too before asserting the complete retained baseline.
+        store
+            .model_uniform_lookup
+            .reserve(SCENE_SOURCE_RECIPE_BASELINE);
         let populated = store.capacity_usage();
         assert!(populated.active_bytes > 0);
         assert!(populated.retained_bytes > populated.baseline_bytes);

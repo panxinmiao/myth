@@ -65,12 +65,20 @@ pub(super) struct StaleMaterialUniform;
 
 #[derive(Default)]
 pub(super) struct MaterialUniformPagePool {
+    #[cfg(feature = "rdg_bench_support")]
+    upload_calls: u64,
+    #[cfg(feature = "rdg_bench_support")]
+    upload_bytes: u64,
     pages: Vec<UniformPageCursor>,
     entries: FxHashMap<(u64, u64), UniformEntry>,
     cold_misses: u32,
 }
 
 impl MaterialUniformPagePool {
+    #[cfg(feature = "rdg_bench_support")]
+    pub(super) const fn benchmark_upload_totals(&self) -> (u64, u64) {
+        (self.upload_calls, self.upload_bytes)
+    }
     #[cfg(feature = "rdg_bench_support")]
     pub(super) fn stats(&self) -> (usize, usize, u64) {
         let regions = self
@@ -155,6 +163,11 @@ impl MaterialUniformPagePool {
             if region.matches_shape(owner, stamp) {
                 if entry.stamp != stamp {
                     queue.write_buffer(region.buffer(), region.offset, bytes);
+                    #[cfg(feature = "rdg_bench_support")]
+                    {
+                        self.upload_calls = self.upload_calls.saturating_add(1);
+                        self.upload_bytes = self.upload_bytes.saturating_add(bytes.len() as u64);
+                    }
                     entry.stamp = stamp;
                 }
                 return Ok(Some(region));
@@ -210,6 +223,11 @@ impl MaterialUniformPagePool {
             (page, 0)
         };
         queue.write_buffer(&page.buffer.buffer, offset, bytes);
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.upload_calls = self.upload_calls.saturating_add(1);
+            self.upload_bytes = self.upload_bytes.saturating_add(bytes.len() as u64);
+        }
         let region = Arc::new(MaterialUniformRegion {
             page,
             owner,

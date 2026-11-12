@@ -223,6 +223,8 @@ pub(crate) struct RenderWorldDelta<'a> {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RenderWorldSyncStats {
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) preparation: super::core::RdgExtractPreparation,
     pub(crate) scene_id: u32,
     pub(crate) revision: u64,
     pub(crate) resident_domain_count: u32,
@@ -335,7 +337,12 @@ impl RenderWorldDomain {
         }
     }
 
-    fn validate_asset_authority(&mut self, assets: &AssetServer, capture_gpu_facts: bool) {
+    fn validate_asset_authority(
+        &mut self,
+        assets: &AssetServer,
+        capture_gpu_facts: bool,
+        #[cfg(feature = "rdg_bench_support")] preparation: &mut super::core::RdgExtractPreparation,
+    ) {
         if self.scene_id.is_none() || self.asset_authority_drifted || self.has_unstable_authority {
             return;
         }
@@ -358,6 +365,10 @@ impl RenderWorldDomain {
         if geometry_epoch != self.geometry_asset_epoch {
             let geometry_guard = assets.geometries.read_lock();
             for (&handle, expected) in &self.geometry_stamps {
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    preparation.geometry_authorities_checked += 1;
+                }
                 let Some(current) = geometry_guard.get_loaded(handle) else {
                     self.asset_authority_drifted = true;
                     return;
@@ -396,6 +407,10 @@ impl RenderWorldDomain {
 
         let material_guard = assets.materials.read_lock();
         for (&handle, expected) in &mut self.material_stamps {
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                preparation.material_authorities_checked += 1;
+            }
             let Some(current) = material_guard.get_loaded(handle) else {
                 expected.validated = None;
                 self.asset_authority_drifted = true;
@@ -408,9 +423,17 @@ impl RenderWorldDomain {
                         && current.publication_gate().idle_revision() == Some(validated.revision)
                 })
             {
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    preparation.material_revision_fast_hits += 1;
+                }
                 continue;
             }
             expected.validated = None;
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                preparation.material_authorities_recaptured += 1;
+            }
             let Some(actual) = capture_material_authority_stamp(current, capture_gpu_facts) else {
                 // Never publish a stamp assembled from two material states.
                 // The next sync takes the typed conservative rebuild path.
@@ -1448,9 +1471,14 @@ impl PersistentRenderWorld {
         &mut self,
         assets: &AssetServer,
         capture_gpu_facts: bool,
+        #[cfg(feature = "rdg_bench_support")] preparation: &mut super::core::RdgExtractPreparation,
     ) {
-        self.active
-            .validate_asset_authority(assets, capture_gpu_facts);
+        self.active.validate_asset_authority(
+            assets,
+            capture_gpu_facts,
+            #[cfg(feature = "rdg_bench_support")]
+            preparation,
+        );
     }
 
     /// Mark the active authority incomplete when an eligible Scene source is

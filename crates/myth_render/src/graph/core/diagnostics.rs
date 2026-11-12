@@ -466,6 +466,52 @@ pub struct RdgRenderWorldSnapshot {
     pub(crate) rebuild_reason: Option<RdgRenderWorldRebuildReason>,
 }
 
+/// Benchmark-only work performed inside the existing Extract transaction.
+/// Child intervals exclude each other and remain children of Extract.
+#[cfg(feature = "rdg_bench_support")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RdgExtractPreparation {
+    pub(crate) child_ns: [u64; 5],
+    pub(crate) geometry_authorities_checked: u64,
+    pub(crate) material_authorities_checked: u64,
+    pub(crate) material_revision_fast_hits: u64,
+    pub(crate) material_authorities_recaptured: u64,
+    pub(crate) mutation_entries: u64,
+    pub(crate) propagated_children: u64,
+    pub(crate) skin_bindings_scanned: u64,
+    pub(crate) skin_bounds_roots_changed: u64,
+    pub(crate) ordered_candidates: u64,
+    pub(crate) refresh_sources_found: u64,
+    pub(crate) refresh_sources_missing: u64,
+    pub(crate) unique_material_facts: u64,
+}
+
+/// Benchmark-only counts produced by the existing unique/live material loops.
+/// Uniform uploads count primary uniform-page Queue writes, not all GPU work.
+#[cfg(feature = "rdg_bench_support")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RdgMaterialPreparation {
+    pub(crate) captured_sources: u64,
+    pub(crate) captured_materials: u64,
+    pub(crate) captured_plans: u64,
+    pub(crate) captured_texture_sources: u64,
+    pub(crate) live_sources: u64,
+    pub(crate) live_materials: u64,
+    pub(crate) live_textures: u64,
+    pub(crate) recipe_canonical: u64,
+    pub(crate) recipe_shared: u64,
+    pub(crate) recipe_generic: u64,
+    pub(crate) recipe_failed: u64,
+    pub(crate) resource_builder_capture_calls: u64,
+    pub(crate) candidate_existing: u64,
+    pub(crate) candidate_rebuild: u64,
+    pub(crate) candidate_unavailable: u64,
+    pub(crate) candidate_rejected: u64,
+    pub(crate) published_interfaces: u64,
+    pub(crate) uniform_page_uploads: u64,
+    pub(crate) uniform_page_upload_bytes: u64,
+}
+
 impl RdgRenderWorldSnapshot {
     #[must_use]
     pub const fn scene_id(self) -> Option<u32> {
@@ -831,6 +877,10 @@ pub struct RdgFrameDiagnostics {
     gpu_driven_policy: RdgGpuDrivenPolicySnapshot,
     render_world: RdgRenderWorldSnapshot,
     #[cfg(feature = "rdg_bench_support")]
+    extract_preparation: RdgExtractPreparation,
+    #[cfg(feature = "rdg_bench_support")]
+    material_preparation: RdgMaterialPreparation,
+    #[cfg(feature = "rdg_bench_support")]
     mesh_submissions: RdgMeshSubmissionSnapshot,
     #[cfg(feature = "rdg_bench_support")]
     mesh_cohorts: RdgMeshCohortSnapshot,
@@ -843,6 +893,86 @@ pub struct RdgFrameDiagnostics {
 }
 
 impl RdgFrameDiagnostics {
+    /// Per-attempt counts collected without any additional resource traversal.
+    /// These benchmark observations are not GPU upload or timing estimates.
+    #[cfg(feature = "rdg_bench_support")]
+    pub fn preparation_counters(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        let e = self.extract_preparation;
+        let m = self.material_preparation;
+        [
+            (
+                "extract/geometry_authorities_checked",
+                e.geometry_authorities_checked,
+            ),
+            (
+                "extract/material_authorities_checked",
+                e.material_authorities_checked,
+            ),
+            (
+                "extract/material_revision_fast_hits",
+                e.material_revision_fast_hits,
+            ),
+            (
+                "extract/material_authorities_recaptured",
+                e.material_authorities_recaptured,
+            ),
+            ("extract/mutation_entries", e.mutation_entries),
+            ("extract/propagated_children", e.propagated_children),
+            ("extract/skin_bindings_scanned", e.skin_bindings_scanned),
+            (
+                "extract/skin_bounds_roots_changed",
+                e.skin_bounds_roots_changed,
+            ),
+            ("extract/ordered_candidates", e.ordered_candidates),
+            ("extract/refresh_sources_found", e.refresh_sources_found),
+            ("extract/refresh_sources_missing", e.refresh_sources_missing),
+            ("extract/unique_material_facts", e.unique_material_facts),
+            ("material/captured_sources", m.captured_sources),
+            ("material/captured_materials", m.captured_materials),
+            ("material/captured_plans", m.captured_plans),
+            (
+                "material/captured_texture_sources",
+                m.captured_texture_sources,
+            ),
+            ("material/live_sources", m.live_sources),
+            ("material/live_materials", m.live_materials),
+            ("material/live_textures", m.live_textures),
+            ("material/recipe_canonical", m.recipe_canonical),
+            ("material/recipe_shared", m.recipe_shared),
+            ("material/recipe_generic", m.recipe_generic),
+            ("material/recipe_failed", m.recipe_failed),
+            (
+                "material/resource_builder_capture_calls",
+                m.resource_builder_capture_calls,
+            ),
+            ("material/candidate_existing", m.candidate_existing),
+            ("material/candidate_rebuild", m.candidate_rebuild),
+            ("material/candidate_unavailable", m.candidate_unavailable),
+            ("material/candidate_rejected", m.candidate_rejected),
+            ("material/published_interfaces", m.published_interfaces),
+            ("material/uniform_page_uploads", m.uniform_page_uploads),
+            (
+                "material/uniform_page_upload_bytes",
+                m.uniform_page_upload_bytes,
+            ),
+        ]
+        .into_iter()
+    }
+
+    /// Five disjoint CPU intervals nested in this attempt's Extract phase.
+    #[cfg(feature = "rdg_bench_support")]
+    pub fn extract_detail_elapsed_ns(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        [
+            "lights",
+            "asset_authority",
+            "journal_expand_skin_bounds",
+            "item_refresh",
+            "environment",
+        ]
+        .into_iter()
+        .zip(self.extract_preparation.child_ns)
+    }
+
     fn new(attempt_id: u64, renderer_frame: Option<u64>, phase: RdgFramePhase) -> Self {
         Self {
             attempt_id,
@@ -858,6 +988,10 @@ impl RdgFrameDiagnostics {
                 RdgSceneSubmissionFamily::COUNT],
             gpu_driven_policy: RdgGpuDrivenPolicySnapshot::default(),
             render_world: RdgRenderWorldSnapshot::default(),
+            #[cfg(feature = "rdg_bench_support")]
+            extract_preparation: RdgExtractPreparation::default(),
+            #[cfg(feature = "rdg_bench_support")]
+            material_preparation: RdgMaterialPreparation::default(),
             #[cfg(feature = "rdg_bench_support")]
             mesh_submissions: RdgMeshSubmissionSnapshot::default(),
             #[cfg(feature = "rdg_bench_support")]
@@ -1042,6 +1176,10 @@ pub(crate) struct RdgDiagnosticsRecorder {
     gpu_driven_policy: Cell<RdgGpuDrivenPolicySnapshot>,
     render_world: Cell<RdgRenderWorldSnapshot>,
     #[cfg(feature = "rdg_bench_support")]
+    extract_preparation: Cell<RdgExtractPreparation>,
+    #[cfg(feature = "rdg_bench_support")]
+    material_preparation: Cell<RdgMaterialPreparation>,
+    #[cfg(feature = "rdg_bench_support")]
     mesh_submissions: Cell<RdgMeshSubmissionSnapshot>,
     #[cfg(feature = "rdg_bench_support")]
     mesh_cohorts: Cell<RdgMeshCohortSnapshot>,
@@ -1075,6 +1213,10 @@ impl Default for RdgDiagnosticsRecorder {
             }),
             gpu_driven_policy: Cell::new(RdgGpuDrivenPolicySnapshot::default()),
             render_world: Cell::new(RdgRenderWorldSnapshot::default()),
+            #[cfg(feature = "rdg_bench_support")]
+            extract_preparation: Cell::new(RdgExtractPreparation::default()),
+            #[cfg(feature = "rdg_bench_support")]
+            material_preparation: Cell::new(RdgMaterialPreparation::default()),
             #[cfg(feature = "rdg_bench_support")]
             mesh_submissions: Cell::new(RdgMeshSubmissionSnapshot::default()),
             #[cfg(feature = "rdg_bench_support")]
@@ -1130,6 +1272,13 @@ impl RdgDiagnosticsRecorder {
         self.gpu_driven_policy
             .set(RdgGpuDrivenPolicySnapshot::default());
         self.render_world.set(RdgRenderWorldSnapshot::default());
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.extract_preparation
+                .set(RdgExtractPreparation::default());
+            self.material_preparation
+                .set(RdgMaterialPreparation::default());
+        }
         #[cfg(feature = "rdg_bench_support")]
         self.mesh_submissions
             .set(RdgMeshSubmissionSnapshot::default());
@@ -1268,6 +1417,18 @@ impl RdgDiagnosticsRecorder {
     pub(crate) fn record_render_world(&self, snapshot: RdgRenderWorldSnapshot) {
         self.assert_active();
         self.render_world.set(snapshot);
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn record_extract_preparation(&self, snapshot: RdgExtractPreparation) {
+        self.assert_active();
+        self.extract_preparation.set(snapshot);
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn record_material_preparation(&self, snapshot: RdgMaterialPreparation) {
+        self.assert_active();
+        self.material_preparation.set(snapshot);
     }
 
     /// Mutate the current fixed-width snapshot without exposing the recorder's
@@ -1519,6 +1680,10 @@ impl RdgDiagnosticsRecorder {
             }),
             gpu_driven_policy: self.gpu_driven_policy.get(),
             render_world: self.render_world.get(),
+            #[cfg(feature = "rdg_bench_support")]
+            extract_preparation: self.extract_preparation.get(),
+            #[cfg(feature = "rdg_bench_support")]
+            material_preparation: self.material_preparation.get(),
             #[cfg(feature = "rdg_bench_support")]
             mesh_submissions: self.mesh_submissions.get(),
             #[cfg(feature = "rdg_bench_support")]

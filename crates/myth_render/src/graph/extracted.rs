@@ -811,7 +811,15 @@ impl ExtractedScene {
         let submitted_history_settled = self.commit_marked_submitted_world_history();
         self.clear();
         self.gpu_driven_facts_captured = capture_gpu_driven_facts;
+        #[cfg(feature = "rdg_bench_support")]
+        let mut preparation = super::core::RdgExtractPreparation::default();
+        #[cfg(feature = "rdg_bench_support")]
+        let detail_started = web_time::Instant::now();
         self.extract_lights(scene, camera, max_light_count);
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            preparation.child_ns[0] = detail_started.elapsed().as_nanos() as u64;
+        }
 
         let scene_id = mutation_batch.scene_id;
         let topology_epoch = mutation_batch.topology_epoch;
@@ -824,8 +832,18 @@ impl ExtractedScene {
         self.render_world_hierarchy_stack.clear();
         self.render_world_ordered_changes.clear();
         self.render_world_changed_sources.clear();
-        self.render_world
-            .validate_asset_authority(assets, capture_gpu_driven_facts);
+        #[cfg(feature = "rdg_bench_support")]
+        let detail_started = web_time::Instant::now();
+        self.render_world.validate_asset_authority(
+            assets,
+            capture_gpu_driven_facts,
+            #[cfg(feature = "rdg_bench_support")]
+            &mut preparation,
+        );
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            preparation.child_ns[1] = detail_started.elapsed().as_nanos() as u64;
+        }
         let retained_gpu_facts_complete = self.render_world.gpu_facts_complete();
         let geometry_asset_epoch = assets.geometries.global_version();
         let material_asset_epoch = assets.materials.global_version();
@@ -873,6 +891,12 @@ impl ExtractedScene {
                 );
             }
             RenderWorldSyncPlan::UpdateTransforms => {
+                #[cfg(feature = "rdg_bench_support")]
+                let detail_started = web_time::Instant::now();
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    preparation.mutation_entries = self.render_world.mutations().len() as u64;
+                }
                 self.material_fact_scratch.begin();
                 let mut has_transform_mutations = false;
                 for &mutation in self.render_world.mutations() {
@@ -893,6 +917,10 @@ impl ExtractedScene {
                             continue;
                         };
                         for &child in parent_node.children() {
+                            #[cfg(feature = "rdg_bench_support")]
+                            {
+                                preparation.propagated_children += 1;
+                            }
                             let child_flags = self.render_world_pending.entry(child).or_default();
                             if !child_flags.contains(myth_scene::SceneMutationFlags::TRANSFORM) {
                                 *child_flags |= myth_scene::SceneMutationFlags::TRANSFORM;
@@ -909,6 +937,10 @@ impl ExtractedScene {
                     // alone cannot invalidate the mesh's retained world bounds.
                     // Visit only skin bindings, not the entire render-item table.
                     for (mesh_node, binding) in &scene.skins {
+                        #[cfg(feature = "rdg_bench_support")]
+                        {
+                            preparation.skin_bindings_scanned += 1;
+                        }
                         let root = scene
                             .skeleton_pool
                             .get(binding.skeleton)
@@ -918,6 +950,10 @@ impl ExtractedScene {
                                 flags.contains(myth_scene::SceneMutationFlags::TRANSFORM)
                             })
                         }) {
+                            #[cfg(feature = "rdg_bench_support")]
+                            {
+                                preparation.skin_bounds_roots_changed += 1;
+                            }
                             *self.render_world_pending.entry(mesh_node).or_default() |=
                                 myth_scene::SceneMutationFlags::TRANSFORM;
                         }
@@ -930,7 +966,14 @@ impl ExtractedScene {
                 );
                 self.render_world_ordered_changes
                     .sort_unstable_by_key(|(node, _)| node_order(*node));
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    preparation.ordered_candidates = self.render_world_ordered_changes.len() as u64;
+                    preparation.child_ns[2] = detail_started.elapsed().as_nanos() as u64;
+                }
 
+                #[cfg(feature = "rdg_bench_support")]
+                let detail_started = web_time::Instant::now();
                 let mut structural_fallback = false;
                 let geo_guard = assets.geometries.read_lock();
                 let mat_guard = assets.materials.read_lock();
@@ -942,6 +985,10 @@ impl ExtractedScene {
                         && mesh.is_some_and(|mesh| mesh.visible);
 
                     let Some(source) = source else {
+                        #[cfg(feature = "rdg_bench_support")]
+                        {
+                            preparation.refresh_sources_missing += 1;
+                        }
                         if active {
                             let assets_ready = mesh.is_some_and(|mesh| {
                                 geo_guard.get_loaded(mesh.geometry).is_some()
@@ -964,6 +1011,10 @@ impl ExtractedScene {
                         }
                         continue;
                     };
+                    #[cfg(feature = "rdg_bench_support")]
+                    {
+                        preparation.refresh_sources_found += 1;
+                    }
                     let Some(previous_item) = self.render_items.get(source.index()).cloned() else {
                         structural_fallback = true;
                         continue;
@@ -1031,6 +1082,10 @@ impl ExtractedScene {
                 self.material_fact_scratch.finish();
                 drop(geo_guard);
                 drop(mat_guard);
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    preparation.child_ns[3] = detail_started.elapsed().as_nanos() as u64;
+                }
 
                 if structural_fallback {
                     self.submitted_previous_scratch.clear();
@@ -1105,7 +1160,13 @@ impl ExtractedScene {
         } else {
             GpuDrivenWorkloadSynopsis::default()
         };
+        #[cfg(feature = "rdg_bench_support")]
+        let detail_started = web_time::Instant::now();
         self.extract_environment(scene);
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            preparation.child_ns[4] = detail_started.elapsed().as_nanos() as u64;
+        }
         self.maybe_trim_render_world_scratch();
 
         self.scene_variants.clear();
@@ -1155,6 +1216,11 @@ impl ExtractedScene {
         }
 
         let mut stats = self.render_world.last_stats();
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            preparation.unique_material_facts = self.material_fact_scratch.last_unique_count as u64;
+            stats.preparation = preparation;
+        }
         stats.submitted_history_settled =
             u32::try_from(submitted_history_settled).unwrap_or(u32::MAX);
         stats.retained_bytes =

@@ -46,6 +46,8 @@ pub(crate) use diagnostics::{
 };
 #[cfg(feature = "rdg_bench_support")]
 pub use diagnostics::{RdgDetailPhase, RdgMeshCohortSnapshot, RdgMeshSubmissionSnapshot};
+#[cfg(feature = "rdg_bench_support")]
+pub(crate) use diagnostics::{RdgExtractPreparation, RdgMaterialPreparation};
 pub(crate) use global_state::{GlobalStateMaterializationFailure, GlobalStateSources};
 #[cfg(feature = "rdg_bench_support")]
 pub(crate) use gpu_timing::RdgGpuTimingRecorder;
