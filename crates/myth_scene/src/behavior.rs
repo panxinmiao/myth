@@ -371,7 +371,9 @@ impl Scene {
 
     /// Idle-time inspection for typed persistence codecs and editor diagnostics.
     /// The active callback batch is temporarily borrowed by the scheduler.
-    pub fn behavior_instances(&self) -> impl ExactSizeIterator<Item = &BehaviorInstance> {
+    pub fn behavior_instances(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &BehaviorInstance> + DoubleEndedIterator {
         self.behaviors.instances.iter()
     }
 

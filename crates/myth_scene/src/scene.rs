@@ -37,7 +37,9 @@ use crate::node::Node;
 use crate::node_editor::NodeEditor;
 use crate::skeleton::{BindMode, Skeleton, SkinBinding};
 use crate::transform_system;
-use crate::visibility_changes::{NodeVisibilityChanges, NodeVisibilityCursor, NodeVisibilityJournal};
+use crate::visibility_changes::{
+    NodeVisibilityChanges, NodeVisibilityCursor, NodeVisibilityJournal,
+};
 use crate::world_marker::WorldMarkerBatch;
 use glam::{Affine3A, Quat, Vec3};
 #[cfg(feature = "terrain")]
@@ -53,9 +55,29 @@ static NEXT_SCENE_ID: AtomicU32 = AtomicU32::new(1);
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SceneUpdateTimings {
     pub elapsed_ns: [u64; 10],
+    pub skeletons: SkeletonUpdateTimings,
     pub behavior_instances: usize,
     pub behavior_classes_sampled: bool,
     pub behavior_classes: [BehaviorClassTiming; 16],
+}
+
+/// Nested work and consecutive CPU intervals from the simulation's skeleton pass.
+/// Render-only flushes do not replace this completed-update sample.
+#[cfg(feature = "scene_bench_support")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SkeletonUpdateTimings {
+    /// Binding scan and last-binding-wins deduplication, including scratch setup.
+    pub collect_dedup_ns: u64,
+    /// Joint computation, lazy bounds and prepared-state publication.
+    pub compute_ns: u64,
+    /// Skin bindings visited, including bindings whose node is absent.
+    pub bindings_scanned: usize,
+    /// Distinct skeleton keys selected by bindings with a live node.
+    pub unique_skeletons: usize,
+    /// Joint slots examined in skeletons that reached matrix computation.
+    pub joints_checked: usize,
+    /// Computed palettes whose existing CPU buffer version changed.
+    pub palettes_changed: usize,
 }
 
 /// Actual Update callback costs on sparse sampled updates, excluding scheduler
@@ -2512,6 +2534,9 @@ impl Scene {
         self.refresh_behavior_world_matrices();
         #[cfg(feature = "scene_bench_support")]
         probe.mark(6);
+        #[cfg(feature = "scene_bench_support")]
+        self.update_skeletons_impl(Some(&mut probe.sample.skeletons));
+        #[cfg(not(feature = "scene_bench_support"))]
         self.update_skeletons();
         #[cfg(feature = "scene_bench_support")]
         probe.mark(7);
@@ -2537,8 +2562,13 @@ impl Scene {
         self.latest_scene_update_timings
     }
 
+    /// Whether the current update uses the existing every-120-updates callback sample.
+    ///
+    /// Read-only: querying neither advances nor arms the benchmark cadence. Consumers
+    /// can align sparse nested measurements with the sampled behavior callbacks.
     #[cfg(feature = "scene_bench_support")]
-    pub(crate) fn behavior_bench_sampling_active(&self) -> bool {
+    #[must_use]
+    pub fn behavior_bench_sampling_active(&self) -> bool {
         self.bench_behavior_classes.is_some()
     }
 
@@ -2620,6 +2650,18 @@ impl Scene {
     }
 
     pub fn update_skeletons(&mut self) {
+        #[cfg(feature = "scene_bench_support")]
+        self.update_skeletons_impl(None);
+        #[cfg(not(feature = "scene_bench_support"))]
+        self.update_skeletons_impl();
+    }
+
+    fn update_skeletons_impl(
+        &mut self,
+        #[cfg(feature = "scene_bench_support")] mut profile: Option<&mut SkeletonUpdateTimings>,
+    ) {
+        #[cfg(feature = "scene_bench_support")]
+        let collect_started = profile.as_ref().map(|_| web_time::Instant::now());
         let mut tasks = rustc_hash::FxHashMap::default();
 
         for (node_handle, binding) in &self.skins {
@@ -2632,6 +2674,18 @@ impl Scene {
                 );
             }
         }
+
+        #[cfg(feature = "scene_bench_support")]
+        let compute_started = profile.as_deref_mut().map(|sample| {
+            let now = web_time::Instant::now();
+            sample.collect_dedup_ns = now
+                .saturating_duration_since(collect_started.unwrap())
+                .as_nanos()
+                .min(u128::from(u64::MAX)) as u64;
+            sample.bindings_scanned = self.skins.len();
+            sample.unique_skeletons = tasks.len();
+            now
+        });
 
         for (skeleton_id, (node_handle, bind_mode, bind_matrix_inv)) in tasks {
             let Some(node) = self.nodes.get(node_handle) else {
@@ -2646,7 +2700,17 @@ impl Scene {
                 .inner_mut_for(self.id)
                 .get_mut(skeleton_id)
             {
+                #[cfg(feature = "scene_bench_support")]
+                let previous_version = profile.as_ref().map(|_| skeleton.joint_matrices.version());
                 skeleton.compute_joint_matrices(&self.nodes, root_inv);
+                #[cfg(feature = "scene_bench_support")]
+                if let Some(sample) = profile.as_deref_mut() {
+                    sample.joints_checked =
+                        sample.joints_checked.saturating_add(skeleton.bones.len());
+                    sample.palettes_changed = sample.palettes_changed.saturating_add(usize::from(
+                        previous_version != Some(skeleton.joint_matrices.version()),
+                    ));
+                }
                 // Bounds depend on the root bone's current world matrix, not
                 // this mesh binding or the just-computed palette.
                 if skeleton.local_bounds.is_none() {
@@ -2659,6 +2723,13 @@ impl Scene {
         #[cfg(test)]
         {
             self.render_preparation.skeleton_passes += 1;
+        }
+        #[cfg(feature = "scene_bench_support")]
+        if let Some(sample) = profile {
+            sample.compute_ns = web_time::Instant::now()
+                .saturating_duration_since(compute_started.unwrap())
+                .as_nanos()
+                .min(u128::from(u64::MAX)) as u64;
         }
     }
 
