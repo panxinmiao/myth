@@ -224,8 +224,7 @@ impl Attribute {
             let slice = data.as_ref();
             if offset + size <= slice.len() {
                 let bytes: &[u8] = &slice[offset..offset + size];
-                let val: &T = bytemuck::from_bytes(bytes);
-                return Some(*val);
+                return Some(bytemuck::pod_read_unaligned(bytes));
             }
         }
         None
@@ -1135,5 +1134,57 @@ impl Geometry {
             tube,
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_vec4_reads_are_values_across_shared_stream_edits() {
+        let rows = [
+            [99.0_f32, 1.25, -2.5, 3.75, 4.5],
+            [88.0_f32, 5.25, 6.5, -7.75, 8.5],
+        ];
+        let bytes = rows
+            .iter()
+            .flatten()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        let shared = Attribute::new_from_owned_bytes(bytes, VertexFormat::Float32x4, 20, 2);
+        // A GPU Float32x4 attribute can have byte offset 4 and stride 20.
+        // Reading its values must not require SIMD Vec4's 16-byte alignment.
+        let mut attribute = Attribute::new_interleaved(
+            shared.buffer.clone(),
+            shared.data.clone(),
+            VertexFormat::Float32x4,
+            4,
+            2,
+            20,
+            shared.step_mode,
+        );
+        let original = attribute.clone();
+        let first = attribute.read::<Vec4>(0).unwrap();
+        let second = attribute.read::<Vec4>(1).unwrap();
+        assert_eq!(first.to_array(), [1.25, -2.5, 3.75, 4.5]);
+        assert_eq!(second.to_array(), [5.25, 6.5, -7.75, 8.5]);
+        assert!(attribute.read::<Vec4>(2).is_none());
+
+        attribute.update_region(4, &[[9.0_f32, 10.0, 11.0, 12.0]]);
+        assert_eq!(first.to_array(), [1.25, -2.5, 3.75, 4.5]);
+        assert_eq!(second.to_array(), [5.25, 6.5, -7.75, 8.5]);
+        assert_eq!(
+            attribute.read::<Vec4>(0).unwrap().to_array(),
+            [9.0, 10.0, 11.0, 12.0]
+        );
+        assert_eq!(
+            attribute.read::<Vec4>(1).unwrap().to_array(),
+            [5.25, 6.5, -7.75, 8.5]
+        );
+        assert_eq!(
+            original.read::<Vec4>(0).unwrap().to_array(),
+            [1.25, -2.5, 3.75, 4.5]
+        );
     }
 }
