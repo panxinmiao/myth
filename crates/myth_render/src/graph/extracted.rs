@@ -936,6 +936,8 @@ impl ExtractedScene {
                     // bone can be a sibling of the mesh, so hierarchy propagation
                     // alone cannot invalidate the mesh's retained world bounds.
                     // Visit only skin bindings, not the entire render-item table.
+                    #[cfg(feature = "rdg_bench_support")]
+                    let skin_scan_started = (!scene.skins.is_empty()).then(web_time::Instant::now);
                     for (mesh_node, binding) in &scene.skins {
                         #[cfg(feature = "rdg_bench_support")]
                         {
@@ -957,6 +959,11 @@ impl ExtractedScene {
                             *self.render_world_pending.entry(mesh_node).or_default() |=
                                 myth_scene::SceneMutationFlags::TRANSFORM;
                         }
+                    }
+                    #[cfg(feature = "rdg_bench_support")]
+                    if let Some(started) = skin_scan_started {
+                        preparation.skin_bounds_dependency_scan_ns =
+                            started.elapsed().as_nanos() as u64;
                     }
                 }
                 self.render_world_ordered_changes.extend(

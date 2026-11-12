@@ -472,6 +472,7 @@ pub struct RdgRenderWorldSnapshot {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RdgExtractPreparation {
     pub(crate) child_ns: [u64; 5],
+    pub(crate) skin_bounds_dependency_scan_ns: u64,
     pub(crate) geometry_authorities_checked: u64,
     pub(crate) material_authorities_checked: u64,
     pub(crate) material_revision_fast_hits: u64,
@@ -971,6 +972,14 @@ impl RdgFrameDiagnostics {
         ]
         .into_iter()
         .zip(self.extract_preparation.child_ns)
+    }
+
+    /// Time inside the existing skin-bound dependency loop. This is nested
+    /// within journal_expand_skin_bounds, never another disjoint child.
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub const fn skin_bounds_dependency_scan_elapsed_ns(&self) -> u64 {
+        self.extract_preparation.skin_bounds_dependency_scan_ns
     }
 
     fn new(attempt_id: u64, renderer_frame: Option<u64>, phase: RdgFramePhase) -> Self {

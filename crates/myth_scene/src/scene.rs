@@ -44,7 +44,7 @@ use crate::world_marker::WorldMarkerBatch;
 use glam::{Affine3A, Quat, Vec3};
 #[cfg(feature = "terrain")]
 use rustc_hash::FxHashMap;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap};
 
 static NEXT_SCENE_ID: AtomicU32 = AtomicU32::new(1);
@@ -543,7 +543,7 @@ pub struct Scene {
     // === Sparse Components (only some nodes have these) ===
     /// Low-level mesh storage. Prefer [`Scene::mesh`] and [`Scene::mesh_mut`].
     /// Direct mutable access forces a conservative RenderWorld rebuild.
-    pub meshes: SceneStorage<SparseSecondaryMap<NodeHandle, Mesh>>,
+    pub meshes: SceneStorage<SparseSecondaryMap<NodeHandle, Mesh, FxBuildHasher>>,
     /// Camera components stored directly on nodes
     pub cameras: SparseSecondaryMap<NodeHandle, Camera>,
     /// Light components stored directly on nodes
@@ -556,7 +556,7 @@ pub struct Scene {
     /// RenderWorld rebuild.
     pub morph_weights: SceneStorage<SparseSecondaryMap<NodeHandle, Vec<f32>>>,
     /// Animation mixer components (sparse, only character roots have animations)
-    pub animation_mixers: SparseSecondaryMap<NodeHandle, AnimationMixer>,
+    pub animation_mixers: SparseSecondaryMap<NodeHandle, AnimationMixer, FxBuildHasher>,
     /// Authored scene schedules. Re-select after modifying the active definition.
     pub animation_sequences: std::collections::BTreeMap<String, crate::AnimationSequence>,
     pub(crate) sequence_playback: Option<crate::sequence::SequencePlayback>,
@@ -660,12 +660,12 @@ impl Scene {
             names: SecondaryMap::new(),
 
             // Sparse components (direct storage)
-            meshes: SceneStorage::new(SparseSecondaryMap::new(), id),
+            meshes: SceneStorage::new(SparseSecondaryMap::with_hasher(FxBuildHasher), id),
             cameras: SparseSecondaryMap::new(),
             lights: SparseSecondaryMap::new(),
             skins: SceneStorage::new(SparseSecondaryMap::new(), id),
             morph_weights: SceneStorage::new(SparseSecondaryMap::new(), id),
-            animation_mixers: SparseSecondaryMap::new(),
+            animation_mixers: SparseSecondaryMap::with_hasher(FxBuildHasher),
             animation_sequences: std::collections::BTreeMap::new(),
             sequence_playback: None,
             rest_transforms: SparseSecondaryMap::new(),
@@ -1531,6 +1531,7 @@ impl Scene {
     }
 
     /// Gets a reference to the node's Mesh component
+    #[inline]
     pub fn mesh(&self, handle: NodeHandle) -> Option<&Mesh> {
         self.meshes.get(handle)
     }
@@ -2819,6 +2820,7 @@ impl Scene {
     }
 
     /// Returns the world transform of a node.
+    #[inline]
     pub fn world_transform(&self, handle: NodeHandle) -> Option<Affine3A> {
         self.nodes
             .get(handle)
