@@ -269,9 +269,50 @@ pub enum ShaderSource<'a> {
 /// Owned by `RendererState`; references are handed out via `PrepareContext`.
 pub struct ShaderManager {
     /// xxh3-128 of final WGSL → compiled module.
-    module_cache: FxHashMap<u128, wgpu::ShaderModule>,
+    module_cache: FxHashMap<u128, CachedShader>,
     /// User-registered custom shader templates (name → WGSL source).
     custom_templates: FxHashMap<String, RegisteredShaderTemplate>,
+}
+
+struct CachedShader {
+    module: wgpu::ShaderModule,
+    /// Computed only for modules requested by the main opaque pass.
+    geometry_uses_screen_group: Option<bool>,
+}
+
+/// Use the same WGSL parser as wgpu. Entry-point usage includes functions
+/// called by either stage, but excludes declarations used only by other entries.
+fn geometry_uses_screen_group(wgsl: &str) -> Option<bool> {
+    let module = naga::front::wgsl::parse_str(wgsl).ok()?;
+    let screen_variables = || {
+        module.global_variables.iter().filter_map(|(handle, var)| {
+            var.binding
+                .filter(|binding| binding.group == 3)
+                .map(|_| handle)
+        })
+    };
+    if screen_variables().next().is_none() {
+        return Some(false);
+    }
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    let info = validator.validate(&module).ok()?;
+    for (stage, name) in [
+        (naga::ShaderStage::Vertex, "vs_main"),
+        (naga::ShaderStage::Fragment, "fs_main"),
+    ] {
+        let index = module
+            .entry_points
+            .iter()
+            .position(|ep| ep.stage == stage && ep.name == name)?;
+        let entry = info.get_entry_point(index);
+        if screen_variables().any(|handle| !entry[handle].is_empty()) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 #[derive(Debug, Clone)]
@@ -395,6 +436,31 @@ impl ShaderManager {
         source: ShaderSource,
         options: &ShaderCompilationOptions,
     ) -> (&wgpu::ShaderModule, u128) {
+        let (shader, hash) = self.cached_shader(device, source, options, false);
+        (&shader.module, hash)
+    }
+
+    pub(crate) fn get_or_compile_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        source: ShaderSource,
+        options: &ShaderCompilationOptions,
+        optional_screen_group: bool,
+    ) -> (&wgpu::ShaderModule, bool) {
+        let (shader, _) = self.cached_shader(device, source, options, optional_screen_group);
+        (
+            &shader.module,
+            !optional_screen_group || shader.geometry_uses_screen_group.unwrap_or(true),
+        )
+    }
+
+    fn cached_shader(
+        &mut self,
+        device: &wgpu::Device,
+        source: ShaderSource,
+        options: &ShaderCompilationOptions,
+        inspect_screen_group: bool,
+    ) -> (&CachedShader, u128) {
         let final_wgsl = match source {
             ShaderSource::File(path) => {
                 if let Some(custom_src) = self.custom_templates.get(path) {
@@ -437,14 +503,23 @@ impl ShaderManager {
             ShaderSource::Inline { name, .. } => name,
         };
 
-        let module = self.module_cache.entry(hash).or_insert_with(|| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(&format!("Shader Module {label}")),
-                source: wgpu::ShaderSource::Wgsl(final_wgsl.into()),
-            })
-        });
-
-        (module, hash)
+        let shader = self
+            .module_cache
+            .entry(hash)
+            .or_insert_with(|| CachedShader {
+                module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(&format!("Shader Module {label}")),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(&final_wgsl)),
+                }),
+                geometry_uses_screen_group: None,
+            });
+        if inspect_screen_group {
+            shader.geometry_uses_screen_group.get_or_insert_with(|| {
+                // Unknown reflection must preserve the pass's full layout.
+                geometry_uses_screen_group(&final_wgsl).unwrap_or(true)
+            });
+        }
+        (shader, hash)
     }
 
     /// Returns the number of cached shader modules.

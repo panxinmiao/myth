@@ -215,6 +215,8 @@ bitflags! {
         const DEPTH_WRITE         = 1 << 0;
         /// Enables Alpha-to-Coverage for multisampling.
         const ALPHA_TO_COVERAGE   = 1 << 1;
+        /// Main opaque pass may omit its trailing, pass-owned screen group.
+        const OPTIONAL_SCREEN_GROUP = 1 << 2;
     }
 }
 

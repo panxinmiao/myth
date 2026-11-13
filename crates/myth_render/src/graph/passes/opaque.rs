@@ -525,6 +525,8 @@ impl<'a> PassNode<'a> for OpaquePassNode {
         pass.set_bind_group(0, gpu_global_bind_group, &[]);
 
         let screen_bg = ctx.resolve_prepared_bind_group(self.screen_bind_group.unwrap());
+        // WGPU retains this assignment across pipeline changes. Three-group
+        // layouts skip it; four-group layouts restore it on their next draw.
         pass.set_bind_group(3, screen_bg, &[]);
 
         submit_opaque_scene_submission(

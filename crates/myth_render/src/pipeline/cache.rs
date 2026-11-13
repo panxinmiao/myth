@@ -363,17 +363,27 @@ impl PipelineCache {
             clustered_lighting_structs_wgsl(),
         );
 
-        let (shader_module, _code_hash) =
-            shader_manager.get_or_compile(device, shader_source, &opts);
-
+        let (shader_module, needs_screen_group) = shader_manager.get_or_compile_geometry(
+            device,
+            shader_source,
+            &opts,
+            canonical_key
+                .flags
+                .contains(PipelineFlags::OPTIONAL_SCREEN_GROUP),
+        );
+        let bind_group_layouts = [
+            Some(&gpu_world.layout),
+            Some(material_layout),
+            Some(object_layout),
+            Some(screen_bind_group_layout),
+        ];
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Render Pipeline Layout"),
-            bind_group_layouts: &[
-                Some(&gpu_world.layout),
-                Some(material_layout),
-                Some(object_layout),
-                Some(screen_bind_group_layout),
-            ],
+            bind_group_layouts: if needs_screen_group {
+                &bind_group_layouts
+            } else {
+                &bind_group_layouts[..3]
+            },
             immediate_size: 0,
         });
 

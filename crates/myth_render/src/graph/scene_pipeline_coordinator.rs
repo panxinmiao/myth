@@ -605,6 +605,9 @@ fn coordinate_main_requests(
             options.add_define("HDR", "1");
         }
         let is_opaque = !is_transparent;
+        if is_opaque && wgpu_ctx.render_path == RenderPath::HighFidelity {
+            flags |= PipelineFlags::OPTIONAL_SCREEN_GROUP;
+        }
         if !is_opaque {
             options.add_define("IN_TRANSPARENT_PASS", "1");
         }

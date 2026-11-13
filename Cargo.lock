@@ -2470,6 +2470,7 @@ dependencies = [
  "myth_resources",
  "myth_scene",
  "myth_terrain",
+ "naga",
  "parking_lot",
  "paste",
  "pollster",

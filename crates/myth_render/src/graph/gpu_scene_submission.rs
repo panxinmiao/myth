@@ -862,6 +862,9 @@ fn prepare_gpu_scene_main_pipeline(
     }
 
     let mut flags = PipelineFlags::empty();
+    if wgpu_ctx.render_path == crate::settings::RenderPath::HighFidelity {
+        flags |= PipelineFlags::OPTIONAL_SCREEN_GROUP;
+    }
     let mut options = ShaderCompilationOptions::from_merged(
         material_pipeline.shader_defines(),
         geometry.shader_defines(),
