@@ -476,6 +476,15 @@ impl SceneSourcePrepareStore {
         self.phase = SceneSourcePreparePhase::Materialized;
     }
 
+    /// Current-attempt recipe and unique model counts, observed after materialization.
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn model_preparation_counts(&self) -> [u64; 2] {
+        [
+            self.recipes.len() as u64,
+            self.model_uniform_lookup.len() as u64,
+        ]
+    }
+
     /// Publish only still-current physical sources into the existing compact
     /// Direct-backend stores.
     #[allow(clippy::too_many_arguments)]

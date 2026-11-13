@@ -4650,6 +4650,10 @@ impl<'a> FrameComposer<'a> {
                         storage.material_plans.resolver(),
                     );
                 }
+                #[cfg(feature = "rdg_bench_support")]
+                rdg_diagnostics.record_source_model_preparation(
+                    storage.scene_source_prepare.model_preparation_counts(),
+                );
                 {
                     #[cfg(feature = "rdg_bench_support")]
                     let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::SourceFinalize);

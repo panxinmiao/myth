@@ -882,6 +882,8 @@ pub struct RdgFrameDiagnostics {
     #[cfg(feature = "rdg_bench_support")]
     material_preparation: RdgMaterialPreparation,
     #[cfg(feature = "rdg_bench_support")]
+    source_model_preparation: [u64; 2],
+    #[cfg(feature = "rdg_bench_support")]
     mesh_submissions: RdgMeshSubmissionSnapshot,
     #[cfg(feature = "rdg_bench_support")]
     mesh_cohorts: RdgMeshCohortSnapshot,
@@ -900,6 +902,7 @@ impl RdgFrameDiagnostics {
     pub fn preparation_counters(&self) -> impl Iterator<Item = (&'static str, u64)> {
         let e = self.extract_preparation;
         let m = self.material_preparation;
+        let source = self.source_model_preparation;
         [
             (
                 "extract/geometry_authorities_checked",
@@ -956,6 +959,8 @@ impl RdgFrameDiagnostics {
                 "material/uniform_page_upload_bytes",
                 m.uniform_page_upload_bytes,
             ),
+            ("source/gathered_model_recipes", source[0]),
+            ("source/unique_model_uniforms", source[1]),
         ]
         .into_iter()
     }
@@ -1001,6 +1006,8 @@ impl RdgFrameDiagnostics {
             extract_preparation: RdgExtractPreparation::default(),
             #[cfg(feature = "rdg_bench_support")]
             material_preparation: RdgMaterialPreparation::default(),
+            #[cfg(feature = "rdg_bench_support")]
+            source_model_preparation: [0; 2],
             #[cfg(feature = "rdg_bench_support")]
             mesh_submissions: RdgMeshSubmissionSnapshot::default(),
             #[cfg(feature = "rdg_bench_support")]
@@ -1189,6 +1196,8 @@ pub(crate) struct RdgDiagnosticsRecorder {
     #[cfg(feature = "rdg_bench_support")]
     material_preparation: Cell<RdgMaterialPreparation>,
     #[cfg(feature = "rdg_bench_support")]
+    source_model_preparation: Cell<[u64; 2]>,
+    #[cfg(feature = "rdg_bench_support")]
     mesh_submissions: Cell<RdgMeshSubmissionSnapshot>,
     #[cfg(feature = "rdg_bench_support")]
     mesh_cohorts: Cell<RdgMeshCohortSnapshot>,
@@ -1226,6 +1235,8 @@ impl Default for RdgDiagnosticsRecorder {
             extract_preparation: Cell::new(RdgExtractPreparation::default()),
             #[cfg(feature = "rdg_bench_support")]
             material_preparation: Cell::new(RdgMaterialPreparation::default()),
+            #[cfg(feature = "rdg_bench_support")]
+            source_model_preparation: Cell::new([0; 2]),
             #[cfg(feature = "rdg_bench_support")]
             mesh_submissions: Cell::new(RdgMeshSubmissionSnapshot::default()),
             #[cfg(feature = "rdg_bench_support")]
@@ -1287,6 +1298,7 @@ impl RdgDiagnosticsRecorder {
                 .set(RdgExtractPreparation::default());
             self.material_preparation
                 .set(RdgMaterialPreparation::default());
+            self.source_model_preparation.set([0; 2]);
         }
         #[cfg(feature = "rdg_bench_support")]
         self.mesh_submissions
@@ -1438,6 +1450,13 @@ impl RdgDiagnosticsRecorder {
     pub(crate) fn record_material_preparation(&self, snapshot: RdgMaterialPreparation) {
         self.assert_active();
         self.material_preparation.set(snapshot);
+    }
+
+    /// Completed source materialization counts: gathered recipes, unique model uniforms.
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn record_source_model_preparation(&self, snapshot: [u64; 2]) {
+        self.assert_active();
+        self.source_model_preparation.set(snapshot);
     }
 
     /// Mutate the current fixed-width snapshot without exposing the recorder's
@@ -1693,6 +1712,8 @@ impl RdgDiagnosticsRecorder {
             extract_preparation: self.extract_preparation.get(),
             #[cfg(feature = "rdg_bench_support")]
             material_preparation: self.material_preparation.get(),
+            #[cfg(feature = "rdg_bench_support")]
+            source_model_preparation: self.source_model_preparation.get(),
             #[cfg(feature = "rdg_bench_support")]
             mesh_submissions: self.mesh_submissions.get(),
             #[cfg(feature = "rdg_bench_support")]
