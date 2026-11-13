@@ -765,6 +765,13 @@ pub trait RenderableMaterialTrait: MaterialTrait {
         None
     }
 
+    /// A shared-storage material may bind the same immutable primary uniform
+    /// and physical resources as another material. Logical owners and versions
+    /// remain independent. Unrecognized binding shapes keep private bindings.
+    fn share_material_binding_snapshot(&self) -> bool {
+        false
+    }
+
     fn extra_defines(&self, _defines: &mut ShaderDefines) {
         // Default implementation does nothing
     }
@@ -1216,6 +1223,10 @@ impl RenderableMaterialTrait for MaterialType {
             Self::Physical(m) => m.canonical_binding_stamp(),
             Self::Custom(m) => m.canonical_binding_stamp(),
         }
+    }
+
+    fn share_material_binding_snapshot(&self) -> bool {
+        matches!(self, Self::Custom(material) if material.share_material_binding_snapshot())
     }
 
     fn shared_storage_binding_snapshot(&self) -> Option<SharedStorageMaterialBindingSnapshot> {

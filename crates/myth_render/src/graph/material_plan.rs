@@ -109,6 +109,7 @@ pub(crate) struct MaterialFrameInterface {
     pub(crate) layout_id: u64,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) bind_group_id: u64,
+    pub(crate) physical_bind_group_id: u64,
     pub(crate) binding_wgsl: Arc<str>,
     pub(crate) binding_interface_id: BindingInterfaceId,
 }
@@ -1234,7 +1235,8 @@ impl MaterialPlanStore {
                 layout: gpu_material.layout.clone(),
                 layout_id: gpu_material.layout_id,
                 bind_group: gpu_material.bind_group.clone(),
-                bind_group_id: gpu_material.bind_group_id,
+                bind_group_id: gpu_material.sort_bind_group_id,
+                physical_bind_group_id: gpu_material.physical_bind_group_id(),
                 binding_wgsl: gpu_material.binding_wgsl.clone(),
                 binding_interface_id: gpu_material.binding_interface_id,
             };

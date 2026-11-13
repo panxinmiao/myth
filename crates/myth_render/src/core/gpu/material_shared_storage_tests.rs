@@ -60,6 +60,10 @@ impl RenderableMaterialTrait for SharedTailMaterial {
             );
         }
     }
+    fn share_material_binding_snapshot(&self) -> bool {
+        true
+    }
+
     fn uniform_buffer(&self) -> BufferRef {
         self.base.uniform_buffer()
     }
@@ -91,17 +95,21 @@ fn prepare_shared_tail(
     material: &Material,
     handle: MaterialHandle,
 ) -> (bool, u64) {
+    prepare_shared_owner(resources, material, handle, ASSET_IDENTITY)
+}
+
+fn prepare_shared_owner(
+    resources: &mut ResourceManager,
+    material: &Material,
+    handle: MaterialHandle,
+    owner: u64,
+) -> (bool, u64) {
     let version = material.data.version();
     let pipeline = resources
-        .exact_material_recipe_cache(handle, ASSET_VERSION, ASSET_IDENTITY, version, &[])
+        .exact_material_recipe_cache(handle, ASSET_VERSION, owner, version, &[])
         .map(|(pipeline, _)| pipeline);
-    let shared = resources.exact_shared_storage_material_cache(
-        handle,
-        ASSET_VERSION,
-        ASSET_IDENTITY,
-        version,
-        &[],
-    );
+    let shared =
+        resources.exact_shared_storage_material_cache(handle, ASSET_VERSION, owner, version, &[]);
     let mut recipe = PlannedMaterialRecipe::new();
     recipe
         .capture(material, version, &[], pipeline, None, shared.as_ref())
@@ -112,7 +120,7 @@ fn prepare_shared_tail(
         &mut candidates,
         handle,
         ASSET_VERSION,
-        ASSET_IDENTITY,
+        owner,
         version,
         &recipe,
         &[],
@@ -142,6 +150,133 @@ fn assert_shared_tail_uploaded(
         assert_eq!(gpu.last_uploaded_version, cpu.version);
         assert_eq!(ids[1 + index * 2], gpu.id, "ordered storage owner");
         assert_eq!(ids[2 + index * 2], cpu.size as u64, "binding length");
+    }
+}
+
+#[test]
+fn shared_material_snapshots_keep_owner_edits_and_storage_ranges_independent() {
+    use super::uniform_page_tests::draw_primary;
+    let mut resources = shared_tail_resources();
+    let handle = |index| MaterialHandle::from(KeyData::from_ffi((1u64 << 32) | index));
+    let storage = [
+        Arc::new(SharedBuffer::new(Arc::new(vec![1u32; 4]), Some("frame"))),
+        Arc::new(SharedBuffer::new(Arc::new(vec![2u32; 8]), Some("probes"))),
+    ];
+    let new_material = |storage| {
+        Material::new_custom(SharedTailMaterial {
+            base: UnlitMaterial::new(glam::Vec4::new(1., 0., 0., 1.)),
+            storage,
+            define_calls: Default::default(),
+        })
+    };
+    let a = new_material(storage.clone());
+    let b = new_material(storage.clone());
+    let c = new_material([
+        storage[0].clone(),
+        Arc::new(SharedBuffer::new(
+            Arc::new(vec![2u32; 8]),
+            Some("other owner"),
+        )),
+    ]);
+    let first = prepare_shared_owner(&mut resources, &a, handle(811), 21).1;
+    let second = prepare_shared_owner(&mut resources, &b, handle(812), 22).1;
+    prepare_shared_owner(&mut resources, &c, handle(813), 23);
+    let phys = |r: &ResourceManager, idx| {
+        r.get_material(handle(idx))
+            .unwrap()
+            .physical_bind_group_id()
+    };
+    assert_ne!(first, second, "publication CAS tokens remain per owner");
+    assert_eq!(phys(&resources, 811), phys(&resources, 812));
+    assert_ne!(
+        phys(&resources, 811),
+        phys(&resources, 813),
+        "storage owner is part of the physical group"
+    );
+    let old_group = phys(&resources, 812);
+    let color = |r: &ResourceManager, idx| draw_primary(r, r.get_material(handle(idx)).unwrap());
+    assert_eq!(color(&resources, 811), [255, 0, 0, 255]);
+    for (i, rgba) in [
+        ([0., 1., 0., 1.], [0, 255, 0, 255]),
+        ([0., 0., 1., 1.], [0, 0, 255, 255]),
+    ] {
+        a.as_custom::<SharedTailMaterial>()
+            .unwrap()
+            .base
+            .set_color(glam::Vec4::from_array(i));
+        prepare_shared_owner(&mut resources, &a, handle(811), 21);
+        assert_eq!(color(&resources, 811), rgba);
+        assert_eq!(color(&resources, 812), [255, 0, 0, 255]);
+        assert_eq!(phys(&resources, 812), old_group);
+        assert_ne!(phys(&resources, 811), old_group);
+    }
+}
+
+#[test]
+fn private_animated_material_joins_a_shared_range_after_settling() {
+    use super::uniform_page_tests::draw_primary;
+    let mut resources = shared_tail_resources();
+    let storage = [
+        Arc::new(SharedBuffer::new(Arc::new(vec![1u32; 4]), Some("frame"))),
+        Arc::new(SharedBuffer::new(Arc::new(vec![2u32; 8]), Some("probes"))),
+    ];
+    let owners: Vec<_> = (0..2)
+        .map(|index| {
+            let material = Material::new_custom(SharedTailMaterial {
+                base: UnlitMaterial::new(glam::Vec4::ONE),
+                storage: storage.clone(),
+                define_calls: Default::default(),
+            });
+            let handle = MaterialHandle::from(KeyData::from_ffi((1u64 << 32) | 821 + index));
+            (material, handle, 61 + index)
+        })
+        .collect();
+    for (material, handle, owner) in &owners {
+        prepare_shared_owner(&mut resources, material, *handle, *owner);
+    }
+    for frame in 1..=16 {
+        resources.next_frame();
+        for (material, handle, owner) in &owners {
+            material
+                .as_custom::<SharedTailMaterial>()
+                .unwrap()
+                .base
+                .set_color(glam::Vec4::new(frame as f32 / 16., 0., 0., 1.));
+            prepare_shared_owner(&mut resources, material, *handle, *owner);
+            assert!(
+                resources
+                    .get_material(*handle)
+                    .unwrap()
+                    .shared_group
+                    .is_none()
+            );
+        }
+    }
+    let before: Vec<_> = owners
+        .iter()
+        .map(|(_, handle, _)| {
+            let gpu = resources.get_material(*handle).unwrap();
+            (gpu.bind_group_id, gpu.sort_bind_group_id)
+        })
+        .collect();
+    for _ in 0..8 {
+        resources.next_frame();
+        for (material, handle, owner) in &owners {
+            prepare_shared_owner(&mut resources, material, *handle, *owner);
+        }
+    }
+    let mut common = None;
+    for ((material, handle, owner), (old_cas, old_order)) in owners.iter().zip(before) {
+        let gpu = resources.get_material(*handle).unwrap();
+        assert_ne!(gpu.bind_group_id, old_cas);
+        assert_eq!(gpu.sort_bind_group_id, old_order);
+        assert!(gpu.shared_group.is_some());
+        assert_eq!(
+            gpu.physical_bind_group_id(),
+            *common.get_or_insert(gpu.physical_bind_group_id())
+        );
+        assert_eq!(draw_primary(&resources, gpu), [255, 0, 0, 255]);
+        assert!(prepare_shared_owner(&mut resources, material, *handle, *owner).0);
     }
 }
 

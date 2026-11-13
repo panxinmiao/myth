@@ -126,6 +126,10 @@ pub struct ResourceManager {
     index_pages: index_pages::IndexPagePool,
     vertex_pages: vertex_pages::VertexPagePool,
     material_uniform_pages: uniform_pages::MaterialUniformPagePool,
+    material_groups: rustc_hash::FxHashMap<
+        material::MaterialGroupKey,
+        std::sync::Weak<Tracked<wgpu::BindGroup>>,
+    >,
 
     /// Number of transient WGPU buffer clones performed by cold/rebind Group
     /// 0 construction. Absent from shipping builds.
@@ -193,6 +197,7 @@ impl ResourceManager {
             index_pages: index_pages::IndexPagePool::default(),
             vertex_pages: vertex_pages::VertexPagePool::default(),
             material_uniform_pages: uniform_pages::MaterialUniformPagePool::default(),
+            material_groups: Default::default(),
             #[cfg(any(test, feature = "rdg_bench_support"))]
             global_state_cold_buffer_clones: 0,
             system_textures,
@@ -204,7 +209,11 @@ impl ResourceManager {
         self.model_allocator.reset();
         self.index_pages.prune_empty();
         self.vertex_pages.prune_empty();
-        self.material_uniform_pages.prune_empty();
+        self.material_uniform_pages.begin_frame(self.frame_index);
+        if self.frame_index % 64 == 0 {
+            self.material_groups
+                .retain(|_, group| group.strong_count() > 0);
+        }
         #[cfg(feature = "rdg_bench_support")]
         if self.frame_index % 300 == 0 {
             let vertex = self.vertex_pages.stats();

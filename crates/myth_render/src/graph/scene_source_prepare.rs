@@ -517,7 +517,7 @@ impl SceneSourcePrepareStore {
             let material_interface = material.interface();
             let material_bind_group_slot = draw_plans.intern_bind_group(
                 &material_interface.bind_group,
-                material_interface.bind_group_id,
+                material_interface.physical_bind_group_id,
             );
             let object_bind_group_slot = draw_plans.intern_bind_group(
                 &object_bind_group.bind_group,

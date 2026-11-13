@@ -18,16 +18,35 @@ struct UniformPage {
     buffer: GpuBuffer,
 }
 
+struct SharedUniformRange {
+    page: Arc<UniformPage>,
+    offset: u64,
+}
+
 pub(super) struct MaterialUniformRegion {
     page: Arc<UniformPage>,
-    owner: u64,
-    logical_id: u64,
-    usage: wgpu::BufferUsages,
+    // Immutable ranges are never written again, including after a single
+    // remaining logical owner outlives all the others.
+    snapshot: Option<Arc<SharedUniformRange>>,
     pub(super) offset: u64,
     pub(super) size: u64,
+    // Only eligible private owners pay one recapture after their content
+    // settles. The warm path checks a deadline, never the uniform bytes.
+    promote_after: std::sync::atomic::AtomicU64,
 }
 
 impl MaterialUniformRegion {
+    pub(super) fn immutable(&self) -> bool {
+        self.snapshot.is_some()
+    }
+
+    pub(super) fn promotion_due(&self, frame: u64) -> bool {
+        frame
+            >= self
+                .promote_after
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(super) fn buffer(&self) -> &wgpu::Buffer {
         &self.page.buffer.buffer
     }
@@ -40,13 +59,6 @@ impl MaterialUniformRegion {
         self.physical_id() == other.physical_id()
             && self.offset == other.offset
             && self.size == other.size
-    }
-
-    fn matches_shape(&self, owner: u64, stamp: CpuBufferStamp) -> bool {
-        self.owner == owner
-            && self.logical_id == stamp.id
-            && self.usage == stamp.usage
-            && self.size == stamp.size as u64
     }
 }
 
@@ -71,7 +83,9 @@ pub(super) struct MaterialUniformPagePool {
     upload_bytes: u64,
     pages: Vec<UniformPageCursor>,
     entries: FxHashMap<(u64, u64), UniformEntry>,
+    snapshots: FxHashMap<Box<[u8]>, Weak<SharedUniformRange>>,
     cold_misses: u32,
+    frame: u64,
 }
 
 impl MaterialUniformPagePool {
@@ -95,10 +109,16 @@ impl MaterialUniformPagePool {
         (regions, pages, bytes)
     }
 
-    pub(super) fn prune_empty(&mut self) {
+    pub(super) fn begin_frame(&mut self, frame: u64) {
+        self.frame = frame;
+        self.prune_empty();
+    }
+
+    fn prune_empty(&mut self) {
         self.pages.retain(|cursor| cursor.page.strong_count() > 0);
         if self.pages.is_empty() {
             self.entries.clear();
+            self.snapshots.clear();
             self.cold_misses = 0;
         }
     }
@@ -111,8 +131,7 @@ impl MaterialUniformPagePool {
         region: &Arc<MaterialUniformRegion>,
         physical_id: u64,
     ) -> bool {
-        region.matches_shape(owner, stamp)
-            && region.physical_id() == physical_id
+        region.physical_id() == physical_id
             && self.entries.get(&(owner, stamp.id)).is_some_and(|entry| {
                 entry.stamp == stamp && entry.region.as_ptr() == Arc::as_ptr(region)
             })
@@ -127,6 +146,7 @@ impl MaterialUniformPagePool {
         owner: u64,
         stamp: CpuBufferStamp,
         bytes: &[u8],
+        share_snapshot: bool,
     ) -> Result<Option<Arc<MaterialUniformRegion>>, StaleMaterialUniform> {
         let allowed = wgpu::BufferUsages::UNIFORM
             | wgpu::BufferUsages::COPY_DST
@@ -154,22 +174,65 @@ impl MaterialUniformPagePool {
             return Ok(None);
         }
         let key = (owner, stamp.id);
+        let promotion_deadline = if share_snapshot {
+            self.frame.saturating_add(8)
+        } else {
+            u64::MAX
+        };
+        let mut first_snapshot = share_snapshot;
         if let Some(entry) = self.entries.get_mut(&key)
             && let Some(region) = entry.region.upgrade()
         {
             if entry.stamp.version > stamp.version {
                 return Err(StaleMaterialUniform);
             }
-            if region.matches_shape(owner, stamp) {
-                if entry.stamp != stamp {
-                    queue.write_buffer(region.buffer(), region.offset, bytes);
-                    #[cfg(feature = "rdg_bench_support")]
-                    {
-                        self.upload_calls = self.upload_calls.saturating_add(1);
-                        self.upload_bytes = self.upload_bytes.saturating_add(bytes.len() as u64);
+            let promote =
+                share_snapshot && entry.stamp == stamp && region.promotion_due(self.frame);
+            if entry.stamp == stamp && (!region.immutable() || share_snapshot) && !promote {
+                return Ok(Some(region));
+            }
+            first_snapshot = false;
+            // Every actual change can rejoin an immutable value; animation
+            // misses update the private slot and postpone its one-time promotion.
+            if !region.immutable() && region.size == size && entry.stamp.usage == stamp.usage {
+                let existing = share_snapshot
+                    .then(|| self.snapshots.get(bytes).and_then(Weak::upgrade))
+                    .flatten();
+                let snapshot = existing.or_else(|| {
+                    if !promote {
+                        return None;
                     }
+                    // The old lease is no longer current once the new lease is
+                    // installed. No future writer can mutate this frozen range.
+                    let range = Arc::new(SharedUniformRange {
+                        page: region.page.clone(),
+                        offset: region.offset,
+                    });
+                    self.snapshots.insert(bytes.into(), Arc::downgrade(&range));
+                    Some(range)
+                });
+                if let Some(snapshot) = snapshot {
+                    let next = Arc::new(MaterialUniformRegion {
+                        page: snapshot.page.clone(),
+                        offset: snapshot.offset,
+                        size,
+                        snapshot: Some(snapshot),
+                        promote_after: u64::MAX.into(),
+                    });
                     entry.stamp = stamp;
+                    entry.region = Arc::downgrade(&next);
+                    return Ok(Some(next));
                 }
+                queue.write_buffer(region.buffer(), region.offset, bytes);
+                region
+                    .promote_after
+                    .store(promotion_deadline, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    self.upload_calls = self.upload_calls.saturating_add(1);
+                    self.upload_bytes = self.upload_bytes.saturating_add(bytes.len() as u64);
+                }
+                entry.stamp = stamp;
                 return Ok(Some(region));
             }
         }
@@ -179,7 +242,29 @@ impl MaterialUniformPagePool {
         if self.cold_misses >= 64 {
             self.entries
                 .retain(|_, entry| entry.region.strong_count() > 0);
+            self.snapshots
+                .retain(|_, snapshot| snapshot.strong_count() > 0);
             self.cold_misses = 0;
+        }
+        if share_snapshot && let Some(snapshot) = self.snapshots.get(bytes).and_then(Weak::upgrade)
+        {
+            // Each logical owner gets a distinct lease, so its weak stamp
+            // expires even when other owners keep this common allocation alive.
+            let region = Arc::new(MaterialUniformRegion {
+                page: snapshot.page.clone(),
+                offset: snapshot.offset,
+                size,
+                snapshot: Some(snapshot),
+                promote_after: u64::MAX.into(),
+            });
+            self.entries.insert(
+                key,
+                UniformEntry {
+                    region: Arc::downgrade(&region),
+                    stamp,
+                },
+            );
+            return Ok(Some(region));
         }
         let mut allocation = None;
         for cursor in &mut self.pages {
@@ -228,11 +313,23 @@ impl MaterialUniformPagePool {
             self.upload_calls = self.upload_calls.saturating_add(1);
             self.upload_bytes = self.upload_bytes.saturating_add(bytes.len() as u64);
         }
+        let snapshot = first_snapshot.then(|| {
+            let range = Arc::new(SharedUniformRange {
+                page: page.clone(),
+                offset,
+            });
+            self.snapshots.insert(bytes.into(), Arc::downgrade(&range));
+            range
+        });
         let region = Arc::new(MaterialUniformRegion {
             page,
-            owner,
-            logical_id: stamp.id,
-            usage: stamp.usage,
+            promote_after: if snapshot.is_some() {
+                u64::MAX
+            } else {
+                promotion_deadline
+            }
+            .into(),
+            snapshot,
             offset,
             size,
         });

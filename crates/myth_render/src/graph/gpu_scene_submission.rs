@@ -710,7 +710,7 @@ fn finalize_gpu_scene_multi_bin_submission(
                 .expect("validated GPU Scene geometry lost its index Buffer");
             let material_bind_group = draw_plans.intern_bind_group(
                 &material.interface().bind_group,
-                material.interface().bind_group_id,
+                material.interface().physical_bind_group_id,
             );
             (
                 pipeline,

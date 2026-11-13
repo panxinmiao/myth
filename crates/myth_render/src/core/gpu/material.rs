@@ -272,6 +272,7 @@ pub(crate) struct PlannedMaterialRecipe {
     canonical_fast_path: bool,
     shared_storage: Option<SharedStorageMaterialBindingSnapshot>,
     shared_fast_path: bool,
+    share_binding_snapshot: bool,
     uniform_buffer: Option<BufferRef>,
     uniform_bytes: Vec<u8>,
     topology_sources: Vec<TextureSource>,
@@ -294,6 +295,7 @@ impl PlannedMaterialRecipe {
             canonical_fast_path: false,
             shared_storage: None,
             shared_fast_path: false,
+            share_binding_snapshot: false,
             uniform_buffer: None,
             uniform_bytes: Vec::with_capacity(MATERIAL_RECIPE_BYTE_BASELINE),
             topology_sources: Vec::with_capacity(MATERIAL_RECIPE_BINDING_BASELINE),
@@ -348,6 +350,7 @@ impl PlannedMaterialRecipe {
             .data
             .shared_storage_binding_snapshot()
             .filter(|snapshot| snapshot.primary.topology_epoch == expected_version);
+        self.share_binding_snapshot = material.data.share_material_binding_snapshot();
         let has_exact_cached_pipeline = cached_pipeline.is_some();
         self.pipeline_snapshot = Some(
             cached_pipeline
@@ -1048,7 +1051,10 @@ pub struct GpuMaterial {
     pub asset_version: u32,
     pub asset_identity: u64,
     pub bind_group: wgpu::BindGroup,
+    /// Distinct logical material publication token used by the CAS and draw ordering.
     pub bind_group_id: u64,
+    pub(crate) sort_bind_group_id: u64,
+    shared_group: Option<Arc<super::Tracked<wgpu::BindGroup>>>,
     pub layout: wgpu::BindGroupLayout,
     pub layout_id: u64,
     /// Diagnostic hash of the canonical layout entries. Exact entry equality,
@@ -1074,12 +1080,28 @@ pub struct GpuMaterial {
     pub last_verified_frame: u64,
 }
 
+impl GpuMaterial {
+    pub(crate) fn physical_bind_group_id(&self) -> u64 {
+        self.shared_group
+            .as_ref()
+            .map_or(self.bind_group_id, |group| group.id())
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(super) struct MaterialGroupKey {
+    layout_id: u64,
+    resources: SmallVec<[u64; 16]>,
+    uniform_offset: u64,
+    uniform_size: u64,
+}
+
 fn same_uniform_region(
     old: Option<&MaterialUniformRegion>,
     new: Option<&MaterialUniformRegion>,
 ) -> bool {
     match (old, new) {
-        (Some(old), Some(new)) => old.same_allocation(new),
+        (Some(old), Some(new)) => old.immutable() == new.immutable() && old.same_allocation(new),
         (None, None) => true,
         _ => false,
     }
@@ -1215,6 +1237,7 @@ impl ResourceManager {
                 asset_identity,
                 stamp,
                 &recipe.uniform_bytes,
+                recipe.share_binding_snapshot && recipe.shared_storage.is_some(),
             ) {
                 Ok(region) => region,
                 Err(_) => {
@@ -1322,7 +1345,7 @@ impl ResourceManager {
             .material(handle)
             .map(|material| material.bind_group_id);
         let full_builder = recipe.borrowed_builder(true);
-        let candidate = Box::new(self.build_material_from_builder(
+        let mut candidate = Box::new(self.build_material_from_builder(
             &full_builder,
             current_resource_ids,
             asset_version,
@@ -1333,6 +1356,21 @@ impl ResourceManager {
             canonical_binding_stamp,
             uniform_page,
         ));
+        // Moving just the primary uniform between material pages is invisible
+        // to shader and routing. Preserve the previous shadow ordering while
+        // assigning the rebuilt owner a fresh publication CAS token.
+        if recipe.share_binding_snapshot
+            && let Some(old) = self.resources.material(handle)
+            && (old.asset_version, old.asset_identity, old.version)
+                == (asset_version, asset_identity, material_version)
+            && old.layout_id == candidate.layout_id
+            && old.binding_interface_id == candidate.binding_interface_id
+            && old.resource_ids.as_slice().get(1..) == candidate.resource_ids.as_slice().get(1..)
+            && old.uniform_page.is_some()
+            && candidate.uniform_page.is_some()
+        {
+            candidate.sort_bind_group_id = old.sort_bind_group_id;
+        }
         let private_slot = batch.private_materials.len();
         batch.private_materials.push(Some(candidate));
         batch.push_with_stamp(
@@ -1396,6 +1434,15 @@ impl ResourceManager {
         textures: &[PlannedMaterialTexture],
     ) -> Option<SharedStorageMaterialCache> {
         let stamp = material.shared_storage_stamp.as_ref()?;
+        if material
+            .uniform_page
+            .as_ref()
+            .is_some_and(|region| region.promotion_due(self.frame_index))
+        {
+            // Capture the actual bytes under the normal publication gate once.
+            // Continuous edits keep moving the deadline through private writes.
+            return None;
+        }
         let ids = material.resource_ids.as_slice();
         let tail = 1 + textures.len() * 2;
         if ids.len() != tail + stamp.storage.len() * 2
@@ -1942,8 +1989,41 @@ impl ResourceManager {
         // is never a correctness condition for WGPU layout reuse.
         let (layout, layout_id) = self.get_or_create_layout(&layout_entries);
 
-        let (bind_group, bg_id) =
-            self.create_material_bind_group(&layout, builder, uniform_page.as_deref());
+        // An immutable region is only issued for an opt-in, verified shared
+        // recipe: one complete primary uniform, texture/sampler pairs and whole
+        // shared-buffer ranges. The ordered resource IDs include storage sizes.
+        let shared_key = uniform_page
+            .as_ref()
+            .filter(|region| region.immutable() && !has_pending_textures)
+            .map(|region| MaterialGroupKey {
+                layout_id,
+                resources: SmallVec::from_slice(resource_ids.as_slice()),
+                uniform_offset: region.offset,
+                uniform_size: region.size,
+            });
+        let (bind_group, bg_id, shared_group) = if let Some(key) = shared_key {
+            if let Some(shared) = self
+                .material_groups
+                .get(&key)
+                .and_then(std::sync::Weak::upgrade)
+            {
+                (
+                    (**shared).clone(),
+                    super::generate_gpu_resource_id(),
+                    Some(shared),
+                )
+            } else {
+                let (group, id) =
+                    self.create_material_bind_group(&layout, builder, uniform_page.as_deref());
+                let shared = Arc::new(super::Tracked::with_id(group.clone(), id));
+                self.material_groups.insert(key, Arc::downgrade(&shared));
+                (group, id, Some(shared))
+            }
+        } else {
+            let (group, id) =
+                self.create_material_bind_group(&layout, builder, uniform_page.as_deref());
+            (group, id, None)
+        };
         let binding_wgsl: Arc<str> = builder.generate_wgsl(1).into();
         let binding_interface_id = self
             .bind_groups
@@ -1954,6 +2034,8 @@ impl ResourceManager {
             asset_identity,
             bind_group,
             bind_group_id: bg_id,
+            sort_bind_group_id: bg_id,
+            shared_group,
             layout,
             layout_id,
             layout_hash,
@@ -2242,6 +2324,8 @@ mod tests {
             asset_identity: source.asset_identity,
             bind_group: source.bind_group.clone(),
             bind_group_id,
+            sort_bind_group_id: source.sort_bind_group_id,
+            shared_group: source.shared_group.clone(),
             layout: source.layout.clone(),
             layout_id: source.layout_id,
             layout_hash: source.layout_hash,

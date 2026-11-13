@@ -60,7 +60,7 @@ fn region_bytes(resources: &ResourceManager, region: &MaterialUniformRegion) -> 
     mapped_bytes(resources, &readback, region.size as usize)
 }
 
-fn draw_primary(resources: &ResourceManager, material: &GpuMaterial) -> [u8; 4] {
+pub(super) fn draw_primary(resources: &ResourceManager, material: &GpuMaterial) -> [u8; 4] {
     let shader = resources
         .device
         .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -281,6 +281,7 @@ fn material_uniform_pages_preserve_binding_ranges_updates_and_retained_owners() 
             11,
             resized,
             &resized_bytes,
+            false,
         )
         .unwrap()
         .unwrap();
@@ -301,7 +302,8 @@ fn material_uniform_pages_preserve_binding_ranges_updates_and_retained_owners() 
                 &resources.queue,
                 11,
                 stamp,
-                &before_resize
+                &before_resize,
+                false,
             )
             .is_err()
     );
@@ -314,6 +316,7 @@ fn material_uniform_pages_preserve_binding_ranges_updates_and_retained_owners() 
             91,
             resized,
             &replacement_bytes,
+            false,
         )
         .unwrap()
         .unwrap();
