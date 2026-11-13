@@ -140,6 +140,10 @@ pub enum HookStage {
 pub enum HookDepthRequirement {
     /// The hook does not read scene depth. It can avoid post-TAA depth work.
     None,
+    /// BeforeOpaque only: this hook draws ordinary depth-writing opaque
+    /// surfaces. Its depth attachment may initially contain just the far clear
+    /// and previous early draws; it does not require the native scene prefilled.
+    OpaqueDepthAttachment,
     /// Scene depth matching the unjittered output grid after TAA.
     #[default]
     OutputGrid,

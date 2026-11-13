@@ -80,6 +80,10 @@ impl OpaqueDrawReplacementCohort {
         self
     }
     #[must_use]
+    pub(crate) const fn owns_depth(&self) -> bool {
+        self.depth_only_ownership
+    }
+    #[must_use]
     pub const fn id(&self) -> OpaqueDrawReplacementId {
         self.id
     }
@@ -118,6 +122,7 @@ pub(crate) struct OpaqueReplacementStore {
     claimed_draws: FxHashMap<OpaqueDrawIdentity, ClaimedDraw>,
     boundary: Option<usize>,
     depth_submission: Option<SceneSubmissionPlanId>,
+    forward_depth_owner: Option<SceneSubmissionPlanId>,
 }
 impl OpaqueReplacementStore {
     pub(crate) fn capacity_usage(&self) -> CapacityUsage {
@@ -143,6 +148,7 @@ impl OpaqueReplacementStore {
         self.claimed_draws.clear();
         self.boundary = None;
         self.depth_submission = None;
+        self.forward_depth_owner = None;
     }
     pub(crate) fn capture(
         &mut self,
@@ -198,7 +204,11 @@ impl OpaqueReplacementStore {
                 let state = &mut self.states[claim.slot];
                 if item.material_classification.intersects(
                     MaterialClassification::TRANSPARENT | MaterialClassification::USES_TRANSMISSION,
-                ) || (gpu_main_selected && !lists.gpu_cpu_main_complement_contains(extracted))
+                ) || (state.depth_only_ownership
+                    && !item
+                        .material_classification
+                        .contains(MaterialClassification::DEPTH_WRITE))
+                    || (gpu_main_selected && !lists.gpu_cpu_main_complement_contains(extracted))
                 {
                     state.can_encode = false;
                 }
@@ -217,8 +227,16 @@ impl OpaqueReplacementStore {
             }
         }
     }
-    pub(crate) fn set_opaque_boundary(&mut self, index: usize, auxiliary_targets: bool) {
+    pub(crate) fn set_opaque_boundary(
+        &mut self,
+        index: usize,
+        auxiliary_targets: bool,
+        forward_owner: Option<SceneSubmissionPlanId>,
+    ) {
         self.boundary = Some(index);
+        if !self.states.is_empty() {
+            self.forward_depth_owner = forward_owner;
+        }
         if auxiliary_targets {
             // The replacement contract only supplies HDR/depth. Preserve every
             // native material/specular MRT by keeping ordinary draws intact.
@@ -244,8 +262,10 @@ impl OpaqueReplacementStore {
         self.depth_submission = allowed.then_some(submission);
         allowed
     }
-    pub(crate) fn depth_submission(&self) -> Option<SceneSubmissionPlanId> {
-        self.depth_submission
+    pub(crate) fn depth_owner_submission(&self) -> Option<SceneSubmissionPlanId> {
+        // Verify the finalized native command that would supply depth if this
+        // early replacement fails. Only a separate prepass may defer/replay.
+        self.depth_submission.or(self.forward_depth_owner)
     }
     pub(crate) fn validate_depth_cpu_sources(
         &mut self,
@@ -265,7 +285,7 @@ impl OpaqueReplacementStore {
         for source in self.sources.values() {
             let state = &mut self.states[source.slot];
             if state.depth_only_ownership && !source.depth_cpu_seen {
-                // A GPU-owned or unprepared depth command cannot be deferred.
+                // A GPU-owned or unprepared source cannot transfer depth ownership.
                 state.can_encode = false;
             }
         }

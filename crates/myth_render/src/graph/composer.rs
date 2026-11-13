@@ -1272,6 +1272,11 @@ impl<'a> FrameComposer<'a> {
             !matches!(stage, HookStage::BeforeOpaque) || self.frame_config.msaa_samples == 1,
             "before-opaque hooks require single-sample attachments"
         );
+        assert!(
+            depth != HookDepthRequirement::OpaqueDepthAttachment
+                || stage == HookStage::BeforeOpaque,
+            "incremental opaque depth attachments are only available before opaque"
+        );
         self.hooks.push((stage, depth, Some(Box::new(hook))));
         self
     }
@@ -1348,6 +1353,60 @@ impl<'a> FrameComposer<'a> {
         } else {
             mode
         };
+        let is_high_fidelity = self.ctx.wgpu_ctx.render_path.supports_post_processing();
+        let msaa_samples = self.ctx.wgpu_ctx.msaa_samples;
+        let is_msaa = msaa_samples > 1;
+
+        let ssao_enabled = self.ctx.scene.ssao.enabled && is_high_fidelity;
+        let ssgi_enabled = is_high_fidelity
+            && self
+                .ctx
+                .extracted_scene
+                .scene_variants
+                .contains(SceneFeatures::USE_SSGI);
+        let ssr_enabled = is_high_fidelity
+            && self
+                .ctx
+                .extracted_scene
+                .scene_variants
+                .contains(SceneFeatures::USE_SSR);
+        let needs_scene_hiz = ssgi_enabled || ssr_enabled;
+
+        let needs_feature_id = is_high_fidelity && self.ctx.scene.ssss.enabled;
+
+        #[cfg(feature = "debug_view")]
+        let (dbg_needs_normal, dbg_needs_velocity, ssr_trace_diagnostics) = {
+            use crate::graph::render_state::DebugViewTarget;
+            let target = DebugViewTarget::from_mode(self.ctx.camera.debug_view.mode);
+            (
+                target == DebugViewTarget::SceneNormal,
+                target == DebugViewTarget::Velocity,
+                target == DebugViewTarget::SsrTraceDebug,
+            )
+        };
+
+        #[cfg(not(feature = "debug_view"))]
+        let (dbg_needs_normal, dbg_needs_velocity, ssr_trace_diagnostics) = (false, false, false);
+
+        // TAA is a path-effective capability, not just a camera request.
+        // Keep this gate local even though Renderer already normalizes its
+        // camera snapshot so no alternate construction path can plan history
+        // that this topology will never import, resolve, or submit.
+        let taa_enabled = is_high_fidelity && self.ctx.camera.aa_mode.is_taa();
+        let needs_normal =
+            ssao_enabled || ssgi_enabled || ssr_enabled || needs_feature_id || dbg_needs_normal;
+        let needs_velocity = taa_enabled || ssgi_enabled || ssr_enabled || dbg_needs_velocity;
+        // Built-in auxiliary attachments, prefilled custom depth and independent
+        // MSAA depth can be decided before the GPU policy prices view reuse.
+        let can_use_forward_depth = is_high_fidelity
+            && !is_msaa
+            && !needs_normal
+            && !needs_velocity
+            && !self.ctx.shader_manager.has_template_overrides()
+            && self.opaque_replacements.iter().all(|cohort| cohort.owns_depth())
+            && !self.hooks.iter().any(|(stage, requirement, _)| {
+                *stage == HookStage::BeforeOpaque && *requirement == HookDepthRequirement::OutputGrid
+            });
         let mut synopsis = self.ctx.extracted_scene.gpu_driven_workload_synopsis();
         let mut gpu_scene_preflight = None;
         let mut selection_projection = None;
@@ -1553,20 +1612,8 @@ impl<'a> FrameComposer<'a> {
                                         .transform_changed_count
                                         .min(projection.candidate_count),
                                     indexed_primitive_count: selected_index_work,
-                                    main_submission_count: if self
-                                        .ctx
-                                        .wgpu_ctx
-                                        .render_path
-                                        .supports_post_processing()
-                                    {
-                                        // Optional post-TAA depth demand is established later.
-                                        // Price only guaranteed opaque/prepass reuse here;
-                                        // this is a benefit lower bound, not the eventual
-                                        // number of live scene submissions.
-                                        2
-                                    } else {
-                                        1
-                                    },
+                                    // Unknown material eligibility can only add a prepass.
+                                    main_submission_count: 1 + u32::from(is_high_fidelity && !can_use_forward_depth),
                                     shadow_2d_view_count: u32::try_from(
                                         shadow_workload.d2_view_count,
                                     )
@@ -1936,51 +1983,32 @@ impl<'a> FrameComposer<'a> {
         // Only the swapchain surface is truly external.
         // Scene colour and depth are transient — owned and aliased by the RDG.
 
-        let is_high_fidelity = self.ctx.wgpu_ctx.render_path.supports_post_processing();
-        let msaa_samples = self.ctx.wgpu_ctx.msaa_samples;
-        let is_msaa = msaa_samples > 1;
-
-        // ── 2d. Scene Configuration ────────────────────────────────────
-        let ssao_enabled = self.ctx.scene.ssao.enabled && is_high_fidelity;
-        let ssgi_enabled = is_high_fidelity
+        let forward_opaque_depth = can_use_forward_depth
             && self
                 .ctx
-                .extracted_scene
-                .scene_variants
-                .contains(SceneFeatures::USE_SSGI);
-        let ssr_enabled = is_high_fidelity
-            && self
-                .ctx
-                .extracted_scene
-                .scene_variants
-                .contains(SceneFeatures::USE_SSR);
-        let needs_scene_hiz = ssgi_enabled || ssr_enabled;
-
-        let needs_feature_id = is_high_fidelity && self.ctx.scene.ssss.enabled;
-
-        #[cfg(feature = "debug_view")]
-        let (dbg_needs_normal, dbg_needs_velocity, ssr_trace_diagnostics) = {
-            use crate::graph::render_state::DebugViewTarget;
-            let target = DebugViewTarget::from_mode(self.ctx.camera.debug_view.mode);
-            (
-                target == DebugViewTarget::SceneNormal,
-                target == DebugViewTarget::Velocity,
-                target == DebugViewTarget::SsrTraceDebug,
-            )
-        };
-
-        #[cfg(not(feature = "debug_view"))]
-        let (dbg_needs_normal, dbg_needs_velocity, ssr_trace_diagnostics) = (false, false, false);
-
-        // TAA is a path-effective capability, not just a camera request.
-        // Keep this gate local even though Renderer already normalizes its
-        // camera snapshot so no alternate construction path can plan history
-        // that this topology will never import, resolve, or submit.
-        let taa_enabled = is_high_fidelity && self.ctx.camera.aa_mode.is_taa();
-        let needs_normal =
-            ssao_enabled || ssgi_enabled || ssr_enabled || needs_feature_id || dbg_needs_normal;
-        let needs_velocity = taa_enabled || ssgi_enabled || ssr_enabled || dbg_needs_velocity;
-        let prepass_snapshot = is_high_fidelity.then(|| {
+                .render_lists
+                .opaque
+                .iter()
+                .map(|intent| intent.source)
+                .chain(self.ctx.render_lists.gpu_opaque_representatives())
+                .all(|source| {
+                    self.ctx
+                        .render_lists
+                        .extracted_source(source)
+                        .and_then(|source| {
+                            self.ctx.extracted_scene.render_items.get(source.index())
+                        })
+                        .is_some_and(|item| {
+                            item.material_classification.contains(
+                            crate::graph::extracted::MaterialClassification::FORWARD_OPAQUE_DEPTH)
+                        })
+                });
+        graph_ctx
+            .graph
+            .storage
+            .scene_submissions
+            .forward_opaque_depth = forward_opaque_depth;
+        let prepass_snapshot = (is_high_fidelity && !forward_opaque_depth).then(|| {
             self.ctx.prepass.extract(
                 GlobalStateKey::new(self.ctx.render_state.id, self.ctx.extracted_scene.scene_id),
                 needs_normal,
@@ -2788,7 +2816,7 @@ impl<'a> FrameComposer<'a> {
                     });
                     Some(submission)
                 });
-            let gpu_prepass_submission = if is_high_fidelity {
+            let gpu_prepass_submission = if prepass_snapshot.is_some() {
                 gpu_scene_topology.as_ref().and_then(|(patched, culled)| {
                     let culled = culled.as_ref()?;
                     let key = SceneSubmissionKey::Prepass {
@@ -3216,28 +3244,25 @@ impl<'a> FrameComposer<'a> {
                             dbg_clustered_records = clustered_out.cluster_records;
                         }
 
-                        // 1. Prepass
-                        let prepass_submission = gpu_prepass_submission.unwrap_or_else(|| {
-                            c.graph
-                                .reserve_scene_submission(SceneSubmissionKey::Prepass {
-                                    unjittered: false,
-                                    needs_normal,
-                                    needs_feature_id,
-                                    needs_velocity,
+                        let (prepass_out, deferred_depth) = if let Some(snapshot) = prepass_snapshot {
+                            let submission = gpu_prepass_submission.unwrap_or_else(|| {
+                                c.graph.reserve_scene_submission(SceneSubmissionKey::Prepass {
+                                    unjittered: false, needs_normal, needs_feature_id, needs_velocity,
                                 })
-                        });
-                        diagnostic_main_submissions[0] = Some(prepass_submission);
-                        let deferred_depth = c.graph.storage.scene_submissions.opaque_replacements.configure_depth_only(
-                            prepass_submission,
-                            !needs_normal && !needs_feature_id && !needs_velocity && !is_msaa
-                                && self.hooks.iter().any(|(stage, _, hook)| *stage == HookStage::BeforeOpaque && hook.is_some()),
-                        );
-                        let prepass_out = self.ctx.prepass.add_to_graph(
-                            c,
-                            prepass_submission,
-                            prepass_snapshot
-                                .expect("HighFidelity path must capture a Prepass snapshot"),
-                        );
+                            });
+                            diagnostic_main_submissions[0] = Some(submission);
+                            let defer = c.graph.storage.scene_submissions.opaque_replacements.configure_depth_only(
+                                submission, !needs_normal && !needs_feature_id && !needs_velocity && !is_msaa
+                                    && self.hooks.iter().any(|(stage, _, hook)| *stage == HookStage::BeforeOpaque && hook.is_some()),
+                            );
+                            (self.ctx.prepass.add_to_graph(c, submission, snapshot), defer.then_some(submission))
+                        } else {
+                            let desc = c.frame_config.create_depth_desc(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC);
+                            let scene_depth = c.graph.register_texture("Scene_Depth", desc, false);
+                            (crate::graph::passes::prepass::PrepassOutputs {
+                                scene_depth, scene_normals: None, feature_id: None, velocity_buffer: None,
+                            }, None)
+                        };
 
                         let scene_depth = prepass_out.scene_depth;
 
@@ -3271,7 +3296,7 @@ impl<'a> FrameComposer<'a> {
                         // depth and one explicitly initialized HDR attachment.
                         let early_color=if self.hooks.iter().any(|(s,_,h)|*s==HookStage::BeforeOpaque&&h.is_some()) {
                             let color=crate::graph::passes::opaque::OpaqueFeature::initialize_color(
-                                c,self.ctx.extracted_scene.background.clear_color());
+                                c,self.ctx.extracted_scene.background.clear_color(),forward_opaque_depth.then_some(scene_depth));
                             let mut cursor=GraphBlackboard {
                                 scene_color:Some(color),scene_depth:Some(scene_depth),scene_hiz:None,
                                 environment_base_cube:environment_base,environment_pmrem:env_dependency_pmrem,
@@ -3299,7 +3324,7 @@ impl<'a> FrameComposer<'a> {
                         // A depth-writing early hook advances the canonical
                         // depth for Opaque, Hi-Z and all later sampled consumers.
                         let scene_depth=early_color.map_or(scene_depth,|(_,depth)|depth);
-                        let scene_depth = if deferred_depth {
+                        let scene_depth = if let Some(prepass_submission) = deferred_depth {
                             PrepassFeature::add_deferred_depth_fill(c, prepass_submission, global_state_key, scene_depth)
                         } else {
                             scene_depth
@@ -3328,6 +3353,7 @@ impl<'a> FrameComposer<'a> {
                             scene_lighting,
                         );
 
+                        let scene_depth = if forward_opaque_depth { opaque_out.active_depth } else { scene_depth };
                         let mut active_color = opaque_out.active_color;
                         // This SSA version may be extended by native marker
                         // depth for GS/transparent occlusion. Screen-space

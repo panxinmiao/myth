@@ -112,7 +112,8 @@ pub(crate) struct GpuDrivenExactWorkload {
     pub(crate) dirty_candidate_count: u32,
     pub(crate) indexed_primitive_count: u64,
     /// Guaranteed Main/Prepass consumers sharing one visibility result: one
-    /// for BasicForward, two for HighFidelity. Auto conservatively excludes the
+    /// for forward rendering, two if HighFidelity already requires a prepass.
+    /// Optional material-dependent prepass fallback also adds no credit. Auto excludes the
     /// optional post-TAA depth raster, whose demand is established later; this
     /// is a reuse-benefit lower bound rather than a live-submission count.
     pub(crate) main_submission_count: u32,

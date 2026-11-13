@@ -54,6 +54,8 @@ bitflags! {
         /// The exact captured material generation may write its depth
         /// attachment when submitted through the transparent draw plan.
         const DEPTH_WRITE = 1 << 2;
+        /// The captured main material can draw against incrementally produced depth.
+        const FORWARD_OPAQUE_DEPTH = 1 << 3;
     }
 }
 
@@ -1790,6 +1792,23 @@ pub(crate) fn capture_coherent_material_facts_with_revision(
         material.use_transmission(),
     );
     classification.set(MaterialClassification::DEPTH_WRITE, settings.depth_write);
+    if classification.is_gpu_scene_prefrustum_opaque() {
+        let policy = material.pipeline_overrides();
+        let forward_depth =
+            policy.writes_scene_depth(&settings) && material.data.supports_forward_opaque_depth();
+        let far_background = !settings.depth_write
+            && settings.depth_test
+            && policy.depth_compare == Some(wgpu::CompareFunction::GreaterEqual)
+            && policy.resolved_raster_depth_bias() == wgpu::DepthBiasState::default()
+            && material.data.is_opaque_far_background();
+        classification.set(
+            MaterialClassification::FORWARD_OPAQUE_DEPTH,
+            (forward_depth || far_background)
+                && settings.blend_state.is_none()
+                && policy.color_write_mask.unwrap_or(wgpu::ColorWrites::ALL)
+                    == wgpu::ColorWrites::ALL,
+        );
+    }
     let facts = CoherentMaterialFacts {
         material_version: material.data.version(),
         classification,

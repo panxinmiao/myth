@@ -702,6 +702,17 @@ pub trait RenderableMaterialTrait: MaterialTrait {
     fn depth_shader_template(&self) -> Option<&'static str> {
         None
     }
+    /// Both shader paths produce identical vertex positions, fragment depths and
+    /// coverage for opaque single-sample rendering. Custom materials opt in;
+    /// blending, color masks and depth state are checked independently.
+    fn supports_forward_opaque_depth(&self) -> bool {
+        false
+    }
+    /// The opaque shader only emits depth 0 (the reverse-Z far plane). A
+    /// non-writing GreaterEqual background can be drawn amid depth producers.
+    fn is_opaque_far_background(&self) -> bool {
+        false
+    }
     /// Returns this material's publication gate.
     ///
     /// Custom materials must return the same per-instance gate for their
@@ -1071,6 +1082,16 @@ impl MaterialTrait for MaterialType {
 }
 
 impl RenderableMaterialTrait for MaterialType {
+    fn supports_forward_opaque_depth(&self) -> bool {
+        match self {
+            Self::Custom(material) => material.supports_forward_opaque_depth(),
+            Self::Unlit(_) | Self::Phong(_) | Self::Physical(_) => true,
+        }
+    }
+    fn is_opaque_far_background(&self) -> bool {
+        matches!(self, Self::Custom(material) if material.is_opaque_far_background())
+    }
+
     fn depth_shader_template(&self) -> Option<&'static str> {
         match self {
             Self::Unlit(m) => m.depth_shader_template(),

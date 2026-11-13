@@ -116,6 +116,14 @@ pub struct FastShadowPipelineKey {
 
 // ─── Pipeline Cache ──────────────────────────────────────────────────────────
 
+/// The physical pipeline and its stable opaque draw-order group. Forward depth
+/// can combine pipelines that used different tests against prefilled depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScenePipeline {
+    pub(crate) physical: RenderPipelineId,
+    pub(crate) sort_group: u32,
+}
+
 /// Central pipeline storage and deduplication cache.
 ///
 /// Alongside every compiled pipeline, the cache can optionally store the
@@ -141,7 +149,8 @@ pub struct PipelineCache {
     compute_lookup: FxHashMap<ComputePipelineKey, ComputePipelineId>,
 
     // ---- L1 fast lookups (handle+version → Id) ----
-    fast_cache: FxHashMap<FastPipelineKey, RenderPipelineId>,
+    fast_cache: FxHashMap<(FastPipelineKey, bool), ScenePipeline>,
+    opaque_sort_groups: FxHashMap<GraphicsPipelineKey, u32>,
     fast_shadow_cache: FxHashMap<FastShadowPipelineKey, RenderPipelineId>,
 }
 
@@ -164,6 +173,7 @@ impl PipelineCache {
             simple_geometry_lookup: FxHashMap::default(),
             compute_lookup: FxHashMap::default(),
             fast_cache: FxHashMap::default(),
+            opaque_sort_groups: FxHashMap::default(),
             fast_shadow_cache: FxHashMap::default(),
         }
     }
@@ -293,6 +303,7 @@ impl PipelineCache {
         self.simple_geometry_lookup.clear();
         self.compute_lookup.clear();
         self.fast_cache.clear();
+        self.opaque_sort_groups.clear();
         self.fast_shadow_cache.clear();
     }
 
@@ -300,11 +311,69 @@ impl PipelineCache {
 
     #[must_use]
     pub fn get_pipeline_fast(&self, fast_key: FastPipelineKey) -> Option<RenderPipelineId> {
-        self.fast_cache.get(&fast_key).copied()
+        self.get_scene_pipeline_fast(fast_key, false)
+            .map(|pipeline| pipeline.physical)
+    }
+
+    pub(crate) fn get_scene_pipeline_fast(
+        &self,
+        fast_key: FastPipelineKey,
+        forward_opaque_depth: bool,
+    ) -> Option<ScenePipeline> {
+        self.fast_cache
+            .get(&(fast_key, forward_opaque_depth))
+            .copied()
     }
 
     pub fn insert_pipeline_fast(&mut self, fast_key: FastPipelineKey, id: RenderPipelineId) {
-        self.fast_cache.insert(fast_key, id);
+        self.insert_scene_pipeline_fast(
+            fast_key,
+            false,
+            ScenePipeline {
+                physical: id,
+                sort_group: id.0,
+            },
+        );
+    }
+
+    pub(crate) fn insert_scene_pipeline_fast(
+        &mut self,
+        fast_key: FastPipelineKey,
+        forward_opaque_depth: bool,
+        pipeline: ScenePipeline,
+    ) {
+        self.fast_cache
+            .insert((fast_key, forward_opaque_depth), pipeline);
+    }
+
+    pub(crate) fn scene_pipeline_order(
+        &mut self,
+        physical: RenderPipelineId,
+        mut canonical: GraphicsPipelineKey,
+        opaque_hdr: bool,
+        prefilled_compare: Option<wgpu::CompareFunction>,
+    ) -> ScenePipeline {
+        if !opaque_hdr {
+            return ScenePipeline {
+                physical,
+                sort_group: physical.0,
+            };
+        }
+        if let Some(compare) = prefilled_compare {
+            canonical.depth_compare = compare;
+            canonical.flags.remove(PipelineFlags::DEPTH_WRITE);
+        }
+        // The legacy color sort first grouped by the creation order of the
+        // prefilled-depth PSO, then material and distance. Retain that logical
+        // order across views and depth-mode switches, even when forward PSOs
+        // merge or acquire physical IDs in a different order.
+        let next =
+            u32::try_from(self.opaque_sort_groups.len()).expect("too many opaque sort groups");
+        let sort_group = *self.opaque_sort_groups.entry(canonical).or_insert(next);
+        ScenePipeline {
+            physical,
+            sort_group,
+        }
     }
 
     #[must_use]
@@ -750,7 +819,7 @@ impl PipelineCache {
     }
 
     #[cfg(test)]
-    pub(crate) fn fast_pipeline_keys(&self) -> impl Iterator<Item = FastPipelineKey> + '_ {
+    pub(crate) fn fast_pipeline_keys(&self) -> impl Iterator<Item = (FastPipelineKey, bool)> + '_ {
         self.fast_cache.keys().copied()
     }
 

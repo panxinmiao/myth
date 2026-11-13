@@ -414,6 +414,13 @@ mod opaque_replacement_contract {
             );
         }
     }
+    #[derive(Clone, Copy)]
+    enum FrameMutation {
+        None,
+        RemoveReplacementTexture,
+        RemoveNativeGeometry,
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn depth_frame(
         renderer: &mut Renderer,
@@ -423,7 +430,8 @@ mod opaque_replacement_contract {
         source: TextureHandle,
         draw: Option<OpaqueDrawIdentity>,
         encode: bool,
-        drift: bool,
+        depth_requirement: crate::graph::core::HookDepthRequirement,
+        mutation: FrameMutation,
         camera: RenderCamera,
     ) -> (Vec<u8>, f32, f32) {
         let scene_id = scene.id();
@@ -437,38 +445,53 @@ mod opaque_replacement_contract {
             let ticket = cohort.id();
             composer
                 .with_opaque_draw_replacement(cohort)
-                .add_custom_pass(HookStage::BeforeOpaque, move |graph, bb| {
-                    let source_read = graph
-                        .import_texture_asset("depth replacement exact source", assets, source)
-                        .unwrap();
-                    let (color, depth) = graph.add_pass("Depth_Ownership_Replacement", |builder| {
-                        builder.read_texture(source_read.node());
-                        let color =
-                            builder.mutate_texture(bb.scene_color.unwrap(), "Owned_Depth_Color");
-                        let depth =
-                            builder.mutate_texture(bb.scene_depth.unwrap(), "Owned_Depth_Geometry");
-                        (
-                            DepthPaint {
-                                state,
-                                source: source_read,
-                                color,
-                                depth,
-                                ticket,
-                                encode,
-                                ready: false,
-                            },
-                            (color, depth),
-                        )
-                    });
-                    if drift {
-                        assets.textures.remove(source);
-                    }
-                    GraphBlackboard {
-                        scene_color: Some(color),
-                        scene_depth: Some(depth),
-                        ..bb
-                    }
-                })
+                .add_custom_pass_with_depth(
+                    HookStage::BeforeOpaque,
+                    depth_requirement,
+                    move |graph, bb| {
+                        let source_read = graph
+                            .import_texture_asset("depth replacement exact source", assets, source)
+                            .unwrap();
+                        let (color, depth) =
+                            graph.add_pass("Depth_Ownership_Replacement", |builder| {
+                                builder.read_texture(source_read.node());
+                                let color = builder
+                                    .mutate_texture(bb.scene_color.unwrap(), "Owned_Depth_Color");
+                                let depth = builder.mutate_texture(
+                                    bb.scene_depth.unwrap(),
+                                    "Owned_Depth_Geometry",
+                                );
+                                (
+                                    DepthPaint {
+                                        state,
+                                        source: source_read,
+                                        color,
+                                        depth,
+                                        ticket,
+                                        encode,
+                                        ready: false,
+                                    },
+                                    (color, depth),
+                                )
+                            });
+                        match mutation {
+                            FrameMutation::RemoveReplacementTexture => {
+                                assets.textures.remove(source);
+                            }
+                            FrameMutation::RemoveNativeGeometry => {
+                                // The logical opaque cohort and asset snapshot already exist.
+                                // Source preparation must revalidate before emitting a command.
+                                assert!(assets.geometries.remove(draw.geometry).is_some());
+                            }
+                            FrameMutation::None => {}
+                        }
+                        GraphBlackboard {
+                            scene_color: Some(color),
+                            scene_depth: Some(depth),
+                            ..bb
+                        }
+                    },
+                )
         } else {
             composer
         };
@@ -543,7 +566,8 @@ mod opaque_replacement_contract {
             texture,
             None,
             false,
-            false,
+            crate::graph::core::HookDepthRequirement::OutputGrid,
+            FrameMutation::None,
             make_camera(),
         );
         red(pixel(&baseline, 64, 64));
@@ -559,7 +583,8 @@ mod opaque_replacement_contract {
             texture,
             Some(exact),
             true,
-            false,
+            crate::graph::core::HookDepthRequirement::OutputGrid,
+            FrameMutation::None,
             make_camera(),
         );
         blue(pixel(&replacement, 64, 64));
@@ -581,7 +606,8 @@ mod opaque_replacement_contract {
             texture,
             Some(exact),
             false,
-            false,
+            crate::graph::core::HookDepthRequirement::OutputGrid,
+            FrameMutation::None,
             make_camera(),
         );
         assert_eq!(
@@ -603,7 +629,8 @@ mod opaque_replacement_contract {
             texture,
             Some(exact),
             true,
-            false,
+            crate::graph::core::HookDepthRequirement::OutputGrid,
+            FrameMutation::None,
             make_camera(),
         );
         red(pixel(&normal, 64, 64));
@@ -631,7 +658,8 @@ mod opaque_replacement_contract {
             texture,
             Some(exact),
             true,
-            false,
+            crate::graph::core::HookDepthRequirement::OutputGrid,
+            FrameMutation::None,
             make_taa_camera(),
         );
         red(pixel(&velocity, 64, 64));
@@ -669,7 +697,8 @@ mod opaque_replacement_contract {
             texture,
             Some(draw),
             true,
-            false,
+            crate::graph::core::HookDepthRequirement::OutputGrid,
+            FrameMutation::None,
             make_camera(),
         );
         red(pixel(&mrt, 64, 64));
@@ -694,7 +723,8 @@ mod opaque_replacement_contract {
             texture,
             Some(exact),
             true,
-            false,
+            crate::graph::core::HookDepthRequirement::OutputGrid,
+            FrameMutation::None,
             make_camera(),
         );
         red(pixel(&gpu_pixels, 64, 64));
@@ -715,7 +745,8 @@ mod opaque_replacement_contract {
             texture,
             Some(exact),
             true,
-            true,
+            crate::graph::core::HookDepthRequirement::OutputGrid,
+            FrameMutation::RemoveReplacementTexture,
             make_camera(),
         );
         assert_eq!(
@@ -731,6 +762,154 @@ mod opaque_replacement_contract {
         eprintln!(
             "OPAQUE_DEPTH_OWNERSHIP_CONTRACT encoded=1 native_depth={native_depth} replacement_depth=0.01 no_confirm_exact=true unready_exact=true normal_velocity_mrt_gpu_native=true"
         );
+    }
+
+    #[test]
+    fn coplanar_opaque_colors_keep_prefilled_order_when_depth_modes_switch() {
+        use myth_resources::{Geometry, Material, mesh::Mesh};
+
+        for default_first in [true, false] {
+            let mut renderer =
+                init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+            let assets = AssetServer::new();
+            let geometry = assets.geometries.add(Geometry::new_box(0.9, 1.4, 0.1));
+            let blue_material = Material::new_unlit(Vec4::new(0., 0., 1., 1.));
+            blue_material
+                .as_unlit()
+                .unwrap()
+                .pipeline_overrides_mut()
+                .depth_compare = Some(wgpu::CompareFunction::GreaterEqual);
+            // Material creation order deliberately disagrees with one node order.
+            let ge = assets.materials.add(blue_material);
+            let default = assets
+                .materials
+                .add(Material::new_unlit(Vec4::new(1., 0., 0., 1.)));
+            let mut scene = Scene::new();
+            scene.bloom.set_enabled(false);
+            let nodes = if default_first {
+                [(default, -0.18), (ge, 0.18)]
+            } else {
+                [(ge, 0.18), (default, -0.18)]
+            };
+            for (material, x) in nodes {
+                let node = scene.add_mesh(Mesh::new(geometry, material));
+                scene.edit_node(node).set_position(x, 0., 0.);
+            }
+            scene.update_matrix_world();
+            let mut first = None;
+            for early_reader in [false, true, false] {
+                let frame = renderer
+                    .begin_frame(&mut scene, make_camera(), &assets, FrameTime::default())
+                    .unwrap();
+                if early_reader {
+                    frame
+                        .add_custom_pass(HookStage::BeforeOpaque, |_, bb| bb)
+                        .render();
+                } else {
+                    frame.render();
+                }
+                assert_eq!(
+                    execution_contains_pass(renderer.context.as_ref().unwrap(), "Pre_Pass"),
+                    early_reader
+                );
+                let pixels = renderer.readback_pixels().unwrap();
+                if default_first {
+                    blue(pixel(&pixels, 64, 64));
+                } else {
+                    red(pixel(&pixels, 64, 64));
+                }
+                if let Some(reference) = &first {
+                    assert_eq!(&pixels, reference);
+                } else {
+                    first = Some(pixels);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forward_opaque_replacement_validates_native_commands_and_restores_fallback() {
+        use crate::graph::core::HookDepthRequirement;
+
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let image = assets.images.add(Image::new(
+            1,
+            1,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(vec![8, 32, 224, 255]),
+        ));
+        let source = || {
+            let mut texture = Texture::new_2d(Some("forward replacement blue"), image);
+            texture.color_space = ColorSpace::Linear;
+            assets.textures.add(texture)
+        };
+        let texture = source();
+        let mut scene = Scene::new();
+        let target = scene.spawn_box(
+            1.,
+            1.,
+            1.,
+            UnlitMaterial::new(Vec4::new(1., 0., 0., 1.)),
+            &assets,
+        );
+        let mesh = scene.mesh(target).unwrap();
+        let exact = OpaqueDrawIdentity {
+            node: target,
+            geometry: mesh.geometry,
+            material: mesh.material,
+        };
+        let state = Mutex::new(DepthState::default());
+        let mut frame = |draw, encode, mutation, replacement_texture| {
+            let result = depth_frame(
+                &mut renderer,
+                &state,
+                &mut scene,
+                &assets,
+                replacement_texture,
+                draw,
+                encode,
+                HookDepthRequirement::OpaqueDepthAttachment,
+                mutation,
+                make_camera(),
+            );
+            assert!(!execution_contains_pass(
+                renderer.context.as_ref().unwrap(),
+                "Pre_Pass"
+            ));
+            result
+        };
+        let (native_color, _, native_depth) = frame(None, false, FrameMutation::None, texture);
+        red(pixel(&native_color, 64, 64));
+        assert!(native_depth > 0.01);
+
+        let (color, pre, post) = frame(Some(exact), true, FrameMutation::None, texture);
+        blue(pixel(&color, 64, 64));
+        assert_eq!(pre.to_bits(), 0.0f32.to_bits());
+        assert_eq!(post.to_bits(), 0.01f32.to_bits());
+        for (encode, mutation, replacement_texture) in [
+            (false, FrameMutation::None, texture),
+            (true, FrameMutation::RemoveReplacementTexture, source()),
+        ] {
+            let (color, pre, post) = frame(Some(exact), encode, mutation, replacement_texture);
+            assert_eq!(color, native_color);
+            assert_eq!(pre.to_bits(), 0.0f32.to_bits());
+            assert_eq!(post.to_bits(), native_depth.to_bits());
+        }
+
+        let (_, pre, post) = frame(
+            Some(exact),
+            true,
+            FrameMutation::RemoveNativeGeometry,
+            texture,
+        );
+        assert_eq!(pre.to_bits(), 0.0f32.to_bits());
+        assert_eq!(post.to_bits(), 0.0f32.to_bits());
+        let state = state.lock().unwrap();
+        assert_eq!(state.encoded, 1);
+        assert_eq!(state.rejected, 3);
     }
 
     #[test]

@@ -56,6 +56,7 @@ use super::{
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gather_live_pipeline_recipes(
     store: &mut ScenePipelinePrepareStore,
+    forward_opaque_depth: bool,
     draw_plans: &DrawPlanStore,
     prepared_draws: &PreparedDrawStore,
     geometry_frames: GeometryFrameResolver<'_>,
@@ -87,6 +88,8 @@ pub(crate) fn gather_live_pipeline_recipes(
                 };
                 let kind = if matches!(meta.key, DrawPlanKey::Transparent) {
                     MainPipelineKind::Transparent
+                } else if forward_opaque_depth {
+                    MainPipelineKind::ForwardOpaque
                 } else {
                     MainPipelineKind::Opaque
                 };
@@ -542,9 +545,10 @@ fn coordinate_main_requests(
     let mut scene_defines_hash = None;
     for order_index in 0..store.main_request_count() {
         let request = store.main_request_at(order_index);
-        let (fast_key, _kind, owner, result) = store.main_request(request);
+        let (fast_key, kind, owner, result) = store.main_request(request);
+        let forward_opaque_depth = kind == MainPipelineKind::ForwardOpaque;
         debug_assert!(result.is_none());
-        if let Some(pipeline) = pipeline_cache.get_pipeline_fast(fast_key) {
+        if let Some(pipeline) = pipeline_cache.get_scene_pipeline_fast(fast_key, forward_opaque_depth) {
             store.resolve_main_request(request, pipeline, false);
             continue;
         }
@@ -649,7 +653,8 @@ fn coordinate_main_requests(
             fast_key.shader_source_identity
         );
         let shader_hash = shader_manager.pipeline_shader_hash(shader_source, &options);
-        let use_depth_pre = wgpu_ctx.msaa_samples == 1
+        let use_depth_pre = !forward_opaque_depth
+            && wgpu_ctx.msaa_samples == 1
             && wgpu_ctx.render_path.requires_z_prepass()
             && material_pipeline.writes_scene_depth();
         let depth_write = if is_opaque && use_depth_pre {
@@ -660,9 +665,15 @@ fn coordinate_main_requests(
         if depth_write {
             flags |= PipelineFlags::DEPTH_WRITE;
         }
-        let depth_compare = material_pipeline
-            .overrides()
-            .main_depth_compare(&material_settings, is_opaque && use_depth_pre);
+        let depth_compare =
+            if forward_opaque_depth && material_pipeline.writes_scene_depth() {
+                // Equal in the prefilled color pass let the last coplanar draw win.
+                wgpu::CompareFunction::GreaterEqual
+            } else {
+                material_pipeline
+                    .overrides()
+                    .main_depth_compare(&material_settings, is_opaque && use_depth_pre)
+            };
         let color_format = wgpu_ctx
             .render_path
             .main_color_format(wgpu_ctx.surface_view_format);
@@ -741,6 +752,18 @@ fn coordinate_main_requests(
             &resolved.object_interface.binding_wgsl,
             gpu_world,
             screen_layout,
+        );
+        let prefilled_compare = (forward_opaque_depth && material_pipeline.writes_scene_depth())
+            .then(|| {
+                material_pipeline
+                    .overrides()
+                    .main_depth_compare(&material_settings, true)
+            });
+        let pipeline = pipeline_cache.scene_pipeline_order(
+            pipeline,
+            canonical_key,
+            is_opaque && wgpu_ctx.render_path == RenderPath::HighFidelity,
+            prefilled_compare,
         );
         store.resolve_main_request(request, pipeline, true);
     }
@@ -1062,7 +1085,7 @@ fn finalize_main_plan(
     let start = draw_plans.begin_finalize(plan);
     for &recipe in recipes {
         assert_recipe_plan(recipe.draw_plan, recipe.ordinal, plan, plan_index);
-        debug_assert_eq!(recipe.kind, kind);
+        debug_assert_eq!(recipe.kind.is_transparent(), kind.is_transparent());
         let Some(pipeline) = store.main_result(recipe.pipeline) else {
             continue;
         };
@@ -1074,19 +1097,23 @@ fn finalize_main_plan(
             .expect("accepted main source lost its immutable geometry physical");
         let sort_key = if kind.is_transparent() {
             RenderKey::transparent(
-                pipeline,
+                pipeline.physical,
                 recipe.material_index,
                 recipe.distance_sq,
                 recipe.transparent_view_depth,
             )
         } else {
-            RenderKey::new(pipeline, recipe.material_index, recipe.distance_sq, false)
+            RenderKey::opaque(
+                pipeline.sort_group,
+                recipe.material_index,
+                recipe.distance_sq,
+            )
         };
         push_resolved_command(
             draw_plans,
             source,
             geometry,
-            pipeline,
+            pipeline.physical,
             sort_key.bits(),
             recipe
                 .transparent_view_depth

@@ -75,6 +75,7 @@ impl OpaqueFeature {
     pub(crate) fn initialize_color(
         ctx: &mut GraphBuilderContext<'_, '_>,
         clear: wgpu::Color,
+        clear_depth: Option<TextureNodeId>,
     ) -> TextureNodeId {
         let desc = TextureDesc::new_2d(
             ctx.frame_config.width,
@@ -86,7 +87,15 @@ impl OpaqueFeature {
         );
         ctx.graph.add_pass("Before_Opaque_HDR_Clear", |builder| {
             let color = builder.create_texture("Scene_Color_Initialized", desc);
-            (InitializeOpaqueColor { color, clear }, color)
+            let depth = clear_depth.map(|depth| builder.write_texture(depth));
+            (
+                InitializeOpaqueColor {
+                    color,
+                    clear,
+                    depth,
+                },
+                color,
+            )
         })
     }
 
@@ -123,6 +132,7 @@ impl OpaqueFeature {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
         );
+        let forward_opaque_depth = ctx.graph.storage.scene_submissions.forward_opaque_depth;
         ctx.graph
             .storage
             .scene_submissions
@@ -130,6 +140,7 @@ impl OpaqueFeature {
             .set_opaque_boundary(
                 ctx.graph.storage.passes.len(),
                 needs_specular_data || needs_material_data || needs_reflection_data || is_msaa,
+                forward_opaque_depth.then_some(scene_submission),
             );
         ctx.graph.add_pass("Opaque_Pass", |builder| {
             builder.demand_global_state(global_state_key);
@@ -167,7 +178,15 @@ impl OpaqueFeature {
                 } else {
                     builder.create_texture("Scene_Color_HDR", hdr_desc)
                 };
-                let depth = builder.read_texture(scene_depth_ss);
+                let depth = if forward_opaque_depth {
+                    if initial_color.is_some() {
+                        builder.mutate_texture(scene_depth_ss, "Scene_Depth_Opaque")
+                    } else {
+                        builder.write_texture(scene_depth_ss)
+                    }
+                } else {
+                    builder.read_texture(scene_depth_ss)
+                };
                 (scene_hdr, depth)
             };
 
@@ -542,6 +561,7 @@ impl<'a> PassNode<'a> for OpaquePassNode {
 /// later Load operations preserve both the scene background and early geometry.
 struct InitializeOpaqueColor {
     color: TextureNodeId,
+    depth: Option<TextureNodeId>,
     clear: wgpu::Color,
 }
 impl PassNode<'_> for InitializeOpaqueColor {
@@ -551,7 +571,9 @@ impl PassNode<'_> for InitializeOpaqueColor {
         let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Before Opaque HDR Clear"),
             color_attachments: &attachments,
-            depth_stencil_attachment: None,
+            depth_stencil_attachment: self
+                .depth
+                .and_then(|depth| ctx.get_depth_stencil_attachment(depth, 0.0)),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,

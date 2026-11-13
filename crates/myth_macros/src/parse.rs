@@ -18,6 +18,8 @@ pub struct MaterialAttrs {
     pub shader_src: Option<Expr>,
     pub shader_template_src: Option<Expr>,
     pub depth_shader_template_src: Option<Expr>,
+    pub forward_opaque_depth: bool,
+    pub opaque_far_background: bool,
     pub crate_path: Path,
 }
 
@@ -27,13 +29,22 @@ impl Parse for MaterialAttrs {
         let mut shader_src = None;
         let mut shader_template_src = None;
         let mut depth_shader_template_src = None;
+        let mut forward_opaque_depth = false;
+        let mut opaque_far_background = false;
         let mut crate_path = None;
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
-            input.parse::<Token![=]>()?;
-
-            match key.to_string().as_str() {
+            let name = key.to_string();
+            if !matches!(
+                name.as_str(),
+                "forward_opaque_depth" | "opaque_far_background"
+            ) {
+                input.parse::<Token![=]>()?;
+            }
+            match name.as_str() {
+                "forward_opaque_depth" => forward_opaque_depth = true,
+                "opaque_far_background" => opaque_far_background = true,
                 "shader" => {
                     let lit: LitStr = input.parse()?;
                     shader = Some(lit.value());
@@ -69,6 +80,8 @@ impl Parse for MaterialAttrs {
             shader_src,
             shader_template_src,
             depth_shader_template_src,
+            forward_opaque_depth,
+            opaque_far_background,
             crate_path: crate_path
                 .unwrap_or_else(|| syn::parse_str("myth_resources").expect("valid path")),
         })
@@ -91,6 +104,8 @@ pub struct MaterialDef {
     pub shader: String,
     pub shader_source: Option<MaterialShaderSource>,
     pub depth_shader_template_src: Option<Expr>,
+    pub forward_opaque_depth: bool,
+    pub opaque_far_background: bool,
     pub crate_path: Path,
     pub uniform_fields: Vec<UniformField>,
     pub texture_fields: Vec<TextureField>,
@@ -225,6 +240,8 @@ impl MaterialDef {
             shader: attrs.shader,
             shader_source,
             depth_shader_template_src: attrs.depth_shader_template_src,
+            forward_opaque_depth: attrs.forward_opaque_depth,
+            opaque_far_background: attrs.opaque_far_background,
             crate_path: attrs.crate_path,
             uniform_fields,
             texture_fields,

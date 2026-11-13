@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     core::{BindingInterfaceId, gpu::Tracked},
-    pipeline::{FastPipelineKey, FastShadowPipelineKey, RenderPipelineId},
+    pipeline::{FastPipelineKey, FastShadowPipelineKey, RenderPipelineId, cache::ScenePipeline},
 };
 
 use super::{
@@ -144,6 +144,7 @@ struct MaterialShaderIdentityKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MainPipelineKind {
     Opaque,
+    ForwardOpaque,
     Transparent,
 }
 
@@ -161,7 +162,7 @@ struct MainPipelineRequest {
     kind: MainPipelineKind,
     owner: PreparedSourceId,
     owner_ordinal: SceneRecipeOrdinal,
-    result: Option<RenderPipelineId>,
+    result: Option<ScenePipeline>,
     publish_l1: bool,
 }
 
@@ -961,7 +962,7 @@ impl ScenePipelinePrepareStore {
         FastPipelineKey,
         MainPipelineKind,
         PreparedSourceId,
-        Option<RenderPipelineId>,
+        Option<ScenePipeline>,
     ) {
         let request = self.main_requests[id.index()];
         (request.key, request.kind, request.owner, request.result)
@@ -970,7 +971,7 @@ impl ScenePipelinePrepareStore {
     pub(crate) fn resolve_main_request(
         &mut self,
         id: MainPipelineRequestId,
-        result: RenderPipelineId,
+        result: ScenePipeline,
         publish_l1: bool,
     ) {
         let request = &mut self.main_requests[id.index()];
@@ -1040,7 +1041,7 @@ impl ScenePipelinePrepareStore {
     }
 
     #[must_use]
-    pub(crate) fn main_result(&self, id: MainPipelineRequestId) -> Option<RenderPipelineId> {
+    pub(crate) fn main_result(&self, id: MainPipelineRequestId) -> Option<ScenePipeline> {
         self.main_requests[id.index()].result
     }
 
@@ -1061,8 +1062,9 @@ impl ScenePipelinePrepareStore {
         );
         for request in &self.main_requests {
             if request.publish_l1 {
-                cache.insert_pipeline_fast(
+                cache.insert_scene_pipeline_fast(
                     request.key,
+                    request.kind == MainPipelineKind::ForwardOpaque,
                     request
                         .result
                         .expect("publishable main request lacks a result"),

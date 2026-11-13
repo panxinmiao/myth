@@ -2003,6 +2003,11 @@ impl RenderKey {
         if transparent {
             return Self::transparent(pipeline_id, material_index, depth, None);
         }
+        Self::opaque(pipeline_id.0, material_index, depth)
+    }
+
+    #[inline]
+    pub(crate) fn opaque(sort_group: u32, material_index: u32, depth: f32) -> Self {
         // 1. Compress depth into 30 bits.
         // Note: assumes depth >= 0.0. Clamping negative values to 0 is safe.
         let d_u32 = if depth.is_sign_negative() {
@@ -2013,7 +2018,7 @@ impl RenderKey {
         let raw_d_bits = u64::from(d_u32) & 0x3FFF_FFFF;
 
         // 2. Prepare other fields
-        let p_bits = u64::from(pipeline_id.0 & 0x3FFF); // 14 bits
+        let p_bits = u64::from(sort_group & 0x3FFF); // 14 bits
         let m_bits = u64::from(material_index & 0xFFFFF); // 20 bits
 
         // [Opaque]: Pipeline > Material > Depth (near→far).

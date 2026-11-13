@@ -230,6 +230,7 @@ impl<'a> SceneDrawPrepareContext<'a> {
                 .detail_timer(RdgDetailPhase::PipelineGather);
             gather_live_pipeline_recipes(
                 self.scene_pipeline_prepare,
+                self.scene_submissions.forward_opaque_depth,
                 draw_plans,
                 self.prepared_draws,
                 self.geometry_frames,

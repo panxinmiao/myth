@@ -57,6 +57,8 @@ mod parse;
 /// | `shader_src = EXPR` | No | Embedded material shader body wrapped by the engine's standard prelude |
 /// | `shader_template_src = EXPR` | No | Embedded full WGSL template source for advanced manual control |
 /// | `depth_shader_template_src = EXPR` | No | Full depth/shadow template sharing the material bindings and coverage |
+/// | `forward_opaque_depth` | No | Color shader matches depth shader coverage, depth, and vertex position |
+/// | `opaque_far_background` | No | Opaque background shader produces depth zero throughout |
 /// | `crate_path = "path"` | No | Path to `myth_resources` (default: `myth_resources`) |
 ///
 /// # Field Attributes

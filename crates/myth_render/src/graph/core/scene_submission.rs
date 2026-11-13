@@ -550,6 +550,7 @@ pub(crate) struct SceneSubmissionBackendCounts {
 
 /// Capacity-retaining plan registry for one GraphStorage attempt.
 pub(crate) struct SceneSubmissionStore {
+    pub(crate) forward_opaque_depth: bool,
     attempt_token: u64,
     pub(crate) opaque_replacements: crate::opaque_replacement::OpaqueReplacementStore,
     plans: Vec<SceneSubmissionRecord>,
@@ -577,6 +578,7 @@ impl SceneSubmissionStore {
         Self {
             attempt_token: next_attempt_token(),
             opaque_replacements: Default::default(),
+            forward_opaque_depth: false,
             plans: Vec::with_capacity(16),
             lookup: FxHashMap::default(),
             cpu_direct_owners: Vec::with_capacity(16),
@@ -644,6 +646,7 @@ impl SceneSubmissionStore {
     /// Release attempt records while retaining every backing allocation.
     pub(super) fn clear(&mut self) {
         self.opaque_replacements.clear();
+        self.forward_opaque_depth = false;
         self.plans.clear();
         self.lookup.clear();
         self.cpu_direct_owners.clear();
@@ -1209,7 +1212,7 @@ impl SceneSubmissionStore {
     }
 
     pub(crate) fn validate_opaque_depth_ownership(&mut self, draw_plans: &DrawPlanStore) {
-        let Some(submission) = self.opaque_replacements.depth_submission() else {
+        let Some(submission) = self.opaque_replacements.depth_owner_submission() else {
             return;
         };
         let cpu = self

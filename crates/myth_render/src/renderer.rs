@@ -4717,10 +4717,13 @@ mod tests {
             let merged = execution_contains_pass(state, "Merge_Local_Lights");
             let keys: Vec<_> = state.pipeline_cache.fast_pipeline_keys().collect();
             let material_pipeline = !keys.is_empty()
-                && keys.iter().all(|key| {
+                && keys.iter().all(|&(key, forward_depth)| {
                     key.scene_variants
                         .contains(SceneFeatures::USE_CLUSTERED_SHADING)
-                        && state.pipeline_cache.get_pipeline_fast(*key).is_some()
+                        && state
+                            .pipeline_cache
+                            .get_scene_pipeline_fast(key, forward_depth)
+                            .is_some()
                 });
             observed_paths.push((
                 cpu_variant,
@@ -7895,6 +7898,8 @@ mod tests {
         material.set_map(Some(texture));
         let mut scene = Scene::new();
         scene.spawn_box(1.0, 1.0, 1.0, material, &assets);
+        // Request a prepass; DPE can still discard SSAO and the unused color path.
+        scene.ssao.set_enabled(true);
         let camera = make_camera();
         let initial_main_l1_count = renderer
             .context
@@ -7958,6 +7963,7 @@ mod tests {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
         let mut scene = Scene::new();
+        scene.ssao.set_enabled(true);
         let mesh_node = scene.spawn_box(
             1.0,
             1.0,
@@ -8389,6 +8395,7 @@ mod tests {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
         let mut scene = Scene::new();
+        scene.ssao.set_enabled(true);
         let mesh = scene.spawn_box(1.0, 1.0, 1.0, PhysicalMaterial::new(Vec4::ONE), &assets);
         let material_handle = scene.meshes.get(mesh).expect("test mesh missing").material;
         let captured_epoch = assets

@@ -635,6 +635,7 @@ fn finalize_gpu_scene_multi_bin_submission(
                         .expect("validated GPU Scene global state disappeared");
                     prepare_gpu_scene_main_pipeline(
                         feature,
+                        scene_draws.scene_submissions.forward_opaque_depth,
                         ctx.pipeline_cache,
                         ctx.shader_manager,
                         ctx.device,
@@ -807,6 +808,7 @@ fn material_matches_multi_bin_candidate(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn prepare_gpu_scene_main_pipeline(
     feature: &mut GpuSceneRenderFeature,
+    forward_opaque_depth: bool,
     pipeline_cache: &mut crate::pipeline::PipelineCache,
     shader_manager: &mut crate::pipeline::ShaderManager,
     device: &wgpu::Device,
@@ -857,8 +859,8 @@ fn prepare_gpu_scene_main_pipeline(
         #[cfg(feature = "debug_view")]
         debug_view_mode: canonical_material_debug_view_mode(camera.debug_view.mode),
     };
-    if let Some(pipeline) = pipeline_cache.get_pipeline_fast(fast_key) {
-        return pipeline;
+    if let Some(pipeline) = pipeline_cache.get_scene_pipeline_fast(fast_key, forward_opaque_depth) {
+        return pipeline.physical;
     }
 
     let mut flags = PipelineFlags::empty();
@@ -903,7 +905,8 @@ fn prepare_gpu_scene_main_pipeline(
         options.add_define("ALPHA_TO_COVERAGE", "1");
         flags |= PipelineFlags::ALPHA_TO_COVERAGE;
     }
-    let use_depth_pre = wgpu_ctx.msaa_samples == 1
+    let use_depth_pre = !forward_opaque_depth
+        && wgpu_ctx.msaa_samples == 1
         && wgpu_ctx.render_path.requires_z_prepass()
         && material_pipeline.writes_scene_depth();
     let depth_write = if use_depth_pre {
@@ -914,9 +917,13 @@ fn prepare_gpu_scene_main_pipeline(
     if depth_write {
         flags |= PipelineFlags::DEPTH_WRITE;
     }
-    let depth_compare = material_pipeline
-        .overrides()
-        .main_depth_compare(&material_settings, use_depth_pre);
+    let depth_compare = if forward_opaque_depth && material_pipeline.writes_scene_depth() {
+        wgpu::CompareFunction::GreaterEqual
+    } else {
+        material_pipeline
+            .overrides()
+            .main_depth_compare(&material_settings, use_depth_pre)
+    };
     let color_write_mask = material_pipeline
         .overrides()
         .color_write_mask
@@ -997,8 +1004,20 @@ fn prepare_gpu_scene_main_pipeline(
         gpu_world,
         screen_layout,
     );
-    pipeline_cache.insert_pipeline_fast(fast_key, pipeline);
-    pipeline
+    let prefilled_compare =
+        (forward_opaque_depth && material_pipeline.writes_scene_depth()).then(|| {
+            material_pipeline
+                .overrides()
+                .main_depth_compare(&material_settings, true)
+        });
+    let pipeline = pipeline_cache.scene_pipeline_order(
+        pipeline,
+        canonical_key,
+        wgpu_ctx.render_path == crate::settings::RenderPath::HighFidelity,
+        prefilled_compare,
+    );
+    pipeline_cache.insert_scene_pipeline_fast(fast_key, forward_opaque_depth, pipeline);
+    pipeline.physical
 }
 
 #[inline]
