@@ -13,6 +13,10 @@ use super::GpuBuffer;
 
 const UNIFORM_PAGE_BYTES: u64 = 1024 * 1024;
 const MAX_LIVE_UNIFORM_PAGE_BYTES: u64 = 64 * UNIFORM_PAGE_BYTES;
+// Debounce edits before recapturing an eligible private uniform for sharing.
+// This bounds repeated full-byte captures during animation while allowing a
+// settled owner to rejoin the immutable pool. It does not affect correctness.
+const SNAPSHOT_SETTLE_FRAMES: u64 = 8;
 
 struct UniformPage {
     buffer: GpuBuffer,
@@ -30,21 +34,11 @@ pub(super) struct MaterialUniformRegion {
     snapshot: Option<Arc<SharedUniformRange>>,
     pub(super) offset: u64,
     pub(super) size: u64,
-    // Only eligible private owners pay one recapture after their content
-    // settles. The warm path checks a deadline, never the uniform bytes.
-    promote_after: std::sync::atomic::AtomicU64,
 }
 
 impl MaterialUniformRegion {
     pub(super) fn immutable(&self) -> bool {
         self.snapshot.is_some()
-    }
-
-    pub(super) fn promotion_due(&self, frame: u64) -> bool {
-        frame
-            >= self
-                .promote_after
-                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(super) fn buffer(&self) -> &wgpu::Buffer {
@@ -70,6 +64,15 @@ struct UniformPageCursor {
 struct UniformEntry {
     region: Weak<MaterialUniformRegion>,
     stamp: CpuBufferStamp,
+    // Scheduling belongs to the current logical owner, not its shared GPU lease.
+    // u64::MAX leaves immutable and ineligible owners unscheduled.
+    promote_after: u64,
+}
+
+impl UniformEntry {
+    fn promotion_due(&self, frame: u64) -> bool {
+        frame >= self.promote_after
+    }
 }
 
 #[derive(Debug)]
@@ -131,10 +134,36 @@ impl MaterialUniformPagePool {
         region: &Arc<MaterialUniformRegion>,
         physical_id: u64,
     ) -> bool {
-        region.physical_id() == physical_id
-            && self.entries.get(&(owner, stamp.id)).is_some_and(|entry| {
-                entry.stamp == stamp && entry.region.as_ptr() == Arc::as_ptr(region)
-            })
+        self.exact_entry(owner, stamp, region, physical_id)
+            .is_some()
+    }
+
+    /// A capture hint: due private owners must visit their bytes once under the
+    /// material publication gate before re-entering the shared binding path.
+    pub(super) fn is_settled_exact(
+        &self,
+        owner: u64,
+        stamp: CpuBufferStamp,
+        region: &Arc<MaterialUniformRegion>,
+        physical_id: u64,
+    ) -> bool {
+        self.exact_entry(owner, stamp, region, physical_id)
+            .is_some_and(|entry| !entry.promotion_due(self.frame))
+    }
+
+    fn exact_entry(
+        &self,
+        owner: u64,
+        stamp: CpuBufferStamp,
+        region: &Arc<MaterialUniformRegion>,
+        physical_id: u64,
+    ) -> Option<&UniformEntry> {
+        if region.physical_id() != physical_id {
+            return None;
+        }
+        self.entries
+            .get(&(owner, stamp.id))
+            .filter(|entry| entry.stamp == stamp && entry.region.as_ptr() == Arc::as_ptr(region))
     }
 
     /// `Ok(None)` retains private-buffer fallback. A stale frozen version must
@@ -175,7 +204,7 @@ impl MaterialUniformPagePool {
         }
         let key = (owner, stamp.id);
         let promotion_deadline = if share_snapshot {
-            self.frame.saturating_add(8)
+            self.frame.saturating_add(SNAPSHOT_SETTLE_FRAMES)
         } else {
             u64::MAX
         };
@@ -186,8 +215,7 @@ impl MaterialUniformPagePool {
             if entry.stamp.version > stamp.version {
                 return Err(StaleMaterialUniform);
             }
-            let promote =
-                share_snapshot && entry.stamp == stamp && region.promotion_due(self.frame);
+            let promote = share_snapshot && entry.stamp == stamp && entry.promotion_due(self.frame);
             if entry.stamp == stamp && (!region.immutable() || share_snapshot) && !promote {
                 return Ok(Some(region));
             }
@@ -217,16 +245,14 @@ impl MaterialUniformPagePool {
                         offset: snapshot.offset,
                         size,
                         snapshot: Some(snapshot),
-                        promote_after: u64::MAX.into(),
                     });
                     entry.stamp = stamp;
                     entry.region = Arc::downgrade(&next);
+                    entry.promote_after = u64::MAX;
                     return Ok(Some(next));
                 }
                 queue.write_buffer(region.buffer(), region.offset, bytes);
-                region
-                    .promote_after
-                    .store(promotion_deadline, std::sync::atomic::Ordering::Relaxed);
+                entry.promote_after = promotion_deadline;
                 #[cfg(feature = "rdg_bench_support")]
                 {
                     self.upload_calls = self.upload_calls.saturating_add(1);
@@ -255,13 +281,13 @@ impl MaterialUniformPagePool {
                 offset: snapshot.offset,
                 size,
                 snapshot: Some(snapshot),
-                promote_after: u64::MAX.into(),
             });
             self.entries.insert(
                 key,
                 UniformEntry {
                     region: Arc::downgrade(&region),
                     stamp,
+                    promote_after: u64::MAX,
                 },
             );
             return Ok(Some(region));
@@ -321,14 +347,13 @@ impl MaterialUniformPagePool {
             self.snapshots.insert(bytes.into(), Arc::downgrade(&range));
             range
         });
+        let promote_after = if snapshot.is_some() {
+            u64::MAX
+        } else {
+            promotion_deadline
+        };
         let region = Arc::new(MaterialUniformRegion {
             page,
-            promote_after: if snapshot.is_some() {
-                u64::MAX
-            } else {
-                promotion_deadline
-            }
-            .into(),
             snapshot,
             offset,
             size,
@@ -338,6 +363,7 @@ impl MaterialUniformPagePool {
             UniformEntry {
                 region: Arc::downgrade(&region),
                 stamp,
+                promote_after,
             },
         );
         Ok(Some(region))

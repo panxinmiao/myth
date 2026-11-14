@@ -765,9 +765,15 @@ pub trait RenderableMaterialTrait: MaterialTrait {
         None
     }
 
-    /// A shared-storage material may bind the same immutable primary uniform
-    /// and physical resources as another material. Logical owners and versions
-    /// remain independent. Unrecognized binding shapes keep private bindings.
+    /// Opt into deduplicating immutable primary uniforms and physical bindings
+    /// between recognized shared-storage materials. Logical owners, publication
+    /// gates and versions remain independent; other binding shapes stay private.
+    ///
+    /// Initial captures can share immediately. An edit first tries an existing
+    /// exact value, otherwise it uses a private writable range. A settled private
+    /// owner is later recaptured once under its publication gate to rejoin the
+    /// immutable pool. The settling interval is renderer policy, not an API
+    /// guarantee. This hint does not change material mutation or drawing order.
     fn share_material_binding_snapshot(&self) -> bool {
         false
     }

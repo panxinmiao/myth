@@ -1434,20 +1434,23 @@ impl ResourceManager {
         textures: &[PlannedMaterialTexture],
     ) -> Option<SharedStorageMaterialCache> {
         let stamp = material.shared_storage_stamp.as_ref()?;
-        if material
-            .uniform_page
-            .as_ref()
-            .is_some_and(|region| region.promotion_due(self.frame_index))
-        {
-            // Capture the actual bytes under the normal publication gate once.
-            // Continuous edits keep moving the deadline through private writes.
-            return None;
-        }
         let ids = material.resource_ids.as_slice();
         let tail = 1 + textures.len() * 2;
-        if ids.len() != tail + stamp.storage.len() * 2
-            || !self.material_uniform_is_exact(material, stamp.primary.uniform, ids[0])
-        {
+        if ids.len() != tail + stamp.storage.len() * 2 {
+            return None;
+        }
+        let uniform_is_settled = if let Some(region) = &material.uniform_page {
+            self.material_uniform_pages.is_settled_exact(
+                material.asset_identity,
+                stamp.primary.uniform,
+                region,
+                ids[0],
+            )
+        } else {
+            self.resources
+                .buffer_is_exact(stamp.primary.uniform, ids[0])
+        };
+        if !uniform_is_settled {
             return None;
         }
         for (i, texture) in textures.iter().enumerate() {

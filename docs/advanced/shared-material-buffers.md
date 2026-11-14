@@ -47,6 +47,33 @@ Import `ResourceBuilder` and `WgslStructName` from `myth::resources`. The builde
 
 Custom materials with this extra binding must return `None` from `canonical_binding_stamp` (the trait default). Do not forward a base material's canonical stamp: that stamp describes only its canonical uniform/texture layout and would bypass discovery of the extra resource. Every logical material still owns a distinct `MaterialPublicationGate`; sharing the storage owner does not mean sharing material gates.
 
+## Optional material-binding sharing
+
+A custom material that implements `shared_storage_binding_snapshot` can also
+return `true` from `share_material_binding_snapshot` to permit physical binding
+sharing. The default is `false`; ordinary built-in and canonical-only materials
+are not opted in. This is useful when distinct logical materials often publish
+identical primary constants and use the same shared storage, textures and samplers.
+
+The renderer compares all primary uniform bytes and the exact layout, physical
+resources and binding ranges. Equal owners can share one immutable uniform range
+and bind group. Each material retains its own publication gate, version and
+publication token; sharing does not merge logical owners or change draw order.
+
+First captures can share immediately. On an edit, a matching immutable value can
+be reused; otherwise the owner gets a private writable range. Further edits update
+that private range. After eight renderer frames with the same content stamp, the
+current renderer policy recaptures that owner once and attempts sharing again.
+The interval debounces animated edits and is not a public timing guarantee.
+
+The mutable recapture deadline lives in the uniform pool's logical-owner entry.
+GPU range leases remain immutable. A warm exact lookup checks the current owner,
+stamp, lease and deadline together without reading uniform bytes or adding a
+second lookup. Full-byte capture and hashing occur on cold preparation, actual
+edits or the one scheduled recapture. Unique values may add CPU keys and uniform
+ranges, so applications should opt in based on measured reuse. The existing
+64 MiB live uniform-page budget and private-buffer fallback still apply.
+
 ## Coherence and lifecycle
 
 1. Publish once before rendering a frame, then keep that generation fixed while its views prepare and submit. Every material in the sharing domain must use the same snapshot generation. A background worker may prepare a new vector, but its owner swap belongs at the application's frame boundary.
