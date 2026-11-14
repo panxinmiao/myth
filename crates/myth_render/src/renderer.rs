@@ -1660,6 +1660,12 @@ impl Renderer {
                 );
             }
 
+            if old.opaque_depth != self.settings.opaque_depth {
+                // The number of main-view submissions is part of the GPU
+                // policy's cost model. Reprice after an explicit topology change.
+                state.gpu_driven_policy.bump_epoch();
+            }
+
             if old.gpu_driven != self.settings.gpu_driven {
                 state.gpu_driven_policy.bump_epoch();
                 if self.settings.gpu_driven == GpuDrivenMode::Off {

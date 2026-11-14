@@ -172,7 +172,8 @@ pub mod render {
     #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
     pub use myth_render::settings::GaussianVisibleWorksetDiagnostics;
     pub use myth_render::settings::{
-        ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
+        ClusteredShadingMode, GpuDrivenMode, OpaqueDepthMode, RenderPath, RendererInitConfig,
+        RendererSettings,
     };
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::{
@@ -334,8 +335,8 @@ pub mod prelude {
     #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
     pub use myth_render::settings::GaussianVisibleWorksetDiagnostics;
     pub use myth_render::settings::{
-        AntiAliasingMode, ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig,
-        RendererSettings,
+        AntiAliasingMode, ClusteredShadingMode, GpuDrivenMode, OpaqueDepthMode, RenderPath,
+        RendererInitConfig, RendererSettings,
     };
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::{
@@ -545,7 +546,7 @@ pub use myth_animation::{
 // Renderer
 pub use myth_render::Renderer;
 pub use myth_render::graph::FrameComposer;
-pub use myth_render::settings::{RenderPath, RendererInitConfig, RendererSettings};
+pub use myth_render::settings::{OpaqueDepthMode, RenderPath, RendererInitConfig, RendererSettings};
 pub use myth_render::wgpu;
 
 // Errors

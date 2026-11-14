@@ -143,6 +143,27 @@ impl RenderPath {
 }
 
 // ---------------------------------------------------------------------------
+// OpaqueDepthMode
+// ---------------------------------------------------------------------------
+
+/// Controls depth production for the main opaque view in [`RenderPath::HighFidelity`].
+///
+/// This is a performance policy, independent of material depth comparisons.
+/// Neither mode bypasses attachment dependencies or material equivalence checks.
+/// [`RenderPath::BasicForward`] always retains its ordinary forward path.
+#[derive(Debug, Default, Clone, Copy, Hash, PartialEq, Eq)]
+pub enum OpaqueDepthMode {
+    /// Write depth in the color pass when all view and material requirements allow it.
+    /// Otherwise use the separate depth/auxiliary prepass. This preserves the
+    /// default behavior; it does not estimate overdraw or pixel-shader cost.
+    #[default]
+    Auto,
+    /// Keep the separate depth/auxiliary prepass, including when color-pass depth
+    /// would be valid. Useful when profiling shows an Early-Z benefit.
+    ForcePrepass,
+}
+
+// ---------------------------------------------------------------------------
 // ClusteredShadingMode
 // ---------------------------------------------------------------------------
 
@@ -1603,6 +1624,11 @@ pub struct RendererSettings {
     /// post-processing effects are available. See [`RenderPath`].
     pub path: RenderPath,
 
+    /// Main-view opaque depth policy. The default [`OpaqueDepthMode::Auto`]
+    /// selects color-pass depth only when safe, without predicting which path
+    /// is faster for a particular scene. Ignored by [`RenderPath::BasicForward`].
+    pub opaque_depth: OpaqueDepthMode,
+
     /// Enable vertical synchronization (VSync).
     ///
     /// When `true`, the frame rate is capped to the display refresh rate,
@@ -1651,6 +1677,7 @@ impl Default for RendererSettings {
     fn default() -> Self {
         Self {
             path: RenderPath::default(),
+            opaque_depth: OpaqueDepthMode::default(),
             vsync: true,
             anisotropy_clamp: 1,
             clustered_shading: ClusteredShadingMode::default(),

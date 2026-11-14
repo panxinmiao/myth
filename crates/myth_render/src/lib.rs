@@ -57,7 +57,8 @@ pub use settings::GaussianLodPolicy;
 #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
 pub use settings::GaussianVisibleWorksetDiagnostics;
 pub use settings::{
-    ClusteredShadingMode, GpuDrivenMode, RenderPath, RendererInitConfig, RendererSettings,
+    ClusteredShadingMode, GpuDrivenMode, OpaqueDepthMode, RenderPath, RendererInitConfig,
+    RendererSettings,
 };
 #[cfg(feature = "3dgs")]
 pub use settings::{

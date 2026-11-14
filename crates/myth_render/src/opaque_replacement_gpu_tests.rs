@@ -737,6 +737,51 @@ mod opaque_replacement_contract {
                 > 0
         );
         assert_eq!(gpu_state.lock().unwrap().encoded, 0);
+        let mut gpu_reference = None;
+        for depth_mode in [
+            crate::OpaqueDepthMode::Auto,
+            crate::OpaqueDepthMode::ForcePrepass,
+            crate::OpaqueDepthMode::Auto,
+        ] {
+            let mut settings = gpu.settings().clone();
+            settings.opaque_depth = depth_mode;
+            gpu.update_settings(settings);
+            let (pixels, _, depth) = depth_frame(
+                &mut gpu,
+                &gpu_state,
+                &mut scene,
+                &assets,
+                texture,
+                None,
+                false,
+                crate::graph::core::HookDepthRequirement::OpaqueDepthAttachment,
+                FrameMutation::None,
+                make_camera(),
+            );
+            let prepass = depth_mode == crate::OpaqueDepthMode::ForcePrepass;
+            assert_eq!(
+                execution_contains_pass(gpu.context.as_ref().unwrap(), "Pre_Pass"),
+                prepass
+            );
+            let diagnostics = gpu.latest_rdg_diagnostics().unwrap();
+            assert!(diagnostics.queue_submitted());
+            // This fixture has only an opaque GPU submission and its optional
+            // prepass; MainPrepass is the shared diagnostics family for both.
+            assert_eq!(
+                diagnostics
+                    .scene_submission_family(RdgSceneSubmissionFamily::MainPrepass)
+                    .live_gpu_submissions(),
+                1 + u32::from(prepass)
+            );
+            red(pixel(&pixels, 64, 64));
+            assert!(depth > 0.01);
+            if let Some((reference_pixels, reference_depth)) = &gpu_reference {
+                assert_eq!(&pixels, reference_pixels);
+                assert_eq!(depth.to_bits(), *reference_depth);
+            } else {
+                gpu_reference = Some((pixels, depth.to_bits()));
+            }
+        }
         let (missing, pre, post) = depth_frame(
             &mut renderer,
             &state,
@@ -766,6 +811,7 @@ mod opaque_replacement_contract {
 
     #[test]
     fn coplanar_opaque_colors_keep_prefilled_order_when_depth_modes_switch() {
+        use crate::settings::OpaqueDepthMode::{Auto, ForcePrepass};
         use myth_resources::{Geometry, Material, mesh::Mesh};
 
         for default_first in [true, false] {
@@ -797,7 +843,16 @@ mod opaque_replacement_contract {
             }
             scene.update_matrix_world();
             let mut first = None;
-            for early_reader in [false, true, false] {
+            for (depth_mode, early_reader) in [
+                (Auto, false),
+                (ForcePrepass, false),
+                (Auto, false),
+                (Auto, true),
+                (Auto, false),
+            ] {
+                let mut settings = renderer.settings().clone();
+                settings.opaque_depth = depth_mode;
+                renderer.update_settings(settings);
                 let frame = renderer
                     .begin_frame(&mut scene, make_camera(), &assets, FrameTime::default())
                     .unwrap();
@@ -810,7 +865,7 @@ mod opaque_replacement_contract {
                 }
                 assert_eq!(
                     execution_contains_pass(renderer.context.as_ref().unwrap(), "Pre_Pass"),
-                    early_reader
+                    depth_mode == ForcePrepass || early_reader
                 );
                 let pixels = renderer.readback_pixels().unwrap();
                 if default_first {

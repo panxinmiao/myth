@@ -37,6 +37,25 @@ fn pipeline_overrides(&self) -> MaterialPipelineOverrides {
 
 A fully handwritten implementation must freeze and mutate the returned state under its own existing publication gate and advance its material epoch when the state changes.
 
+## Main-view opaque depth scheduling
+
+`RendererSettings::opaque_depth` selects a runtime policy for `HighFidelity`:
+
+| Mode | Behavior |
+| --- | --- |
+| `OpaqueDepthMode::Auto` (default) | Write depth in the opaque color pass when view dependencies and every accepted material permit it; otherwise keep the depth/auxiliary prepass. |
+| `OpaqueDepthMode::ForcePrepass` | Keep the separate depth/auxiliary prepass even when color-pass depth would be valid. |
+
+`Auto` checks correctness requirements; it does not predict the fastest path from overdraw or fragment-shader cost. Profile the actual scene before choosing a mode. Effects requiring normals or velocity, MSAA, pre-opaque consumers of complete depth, template overrides, and materials without the depth-equivalence contract continue to retain the required prepass. `ForcePrepass` has no effect on `BasicForward`.
+
+The policy can change between frames through `Renderer::update_settings`, and is available from `myth::render`, `myth::prelude`, and `myth_render`. It does not alter material comparisons, coverage, draw order, shadow rendering, or transparency. Custom shaders still opt into color-pass depth equivalence through `RenderableMaterialTrait::supports_forward_opaque_depth` or the `forward_opaque_depth` flag on `#[myth_material]`.
+
+```rust,ignore
+let mut settings = renderer.settings().clone();
+settings.opaque_depth = OpaqueDepthMode::ForcePrepass;
+renderer.update_settings(settings);
+```
+
 ## One transparent queue
 
 `transparent_sort_bias = Some(bias)` chooses the mesh origin's view-space Z plus `bias`, ascending. Camera forward is negative Z. Bias is solely an ordering offset; it never moves geometry or changes raster depth. Opaque materials ignore this sorting option. Non-finite bias or resulting depth falls back to ordinary radial sorting.

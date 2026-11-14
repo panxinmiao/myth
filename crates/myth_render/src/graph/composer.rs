@@ -133,7 +133,7 @@ use crate::graph::passes::{
 use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature};
 use crate::pipeline::{PipelineCache, ShaderCompilationOptions, ShaderManager, ShaderSource};
 use crate::renderer::FrameTime;
-use crate::settings::{GpuDrivenMode, RendererSettings};
+use crate::settings::{GpuDrivenMode, OpaqueDepthMode, RendererSettings};
 use myth_assets::AssetServer;
 use myth_resources::texture::TextureSource;
 use myth_scene::background::BackgroundMapping;
@@ -1399,6 +1399,7 @@ impl<'a> FrameComposer<'a> {
         // Built-in auxiliary attachments, prefilled custom depth and independent
         // MSAA depth can be decided before the GPU policy prices view reuse.
         let can_use_forward_depth = is_high_fidelity
+            && self.ctx.renderer_settings.opaque_depth == OpaqueDepthMode::Auto
             && !is_msaa
             && !needs_normal
             && !needs_velocity
