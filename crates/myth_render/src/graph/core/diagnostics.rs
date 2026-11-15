@@ -487,11 +487,13 @@ pub(crate) struct RdgExtractPreparation {
     pub(crate) unique_material_facts: u64,
 }
 
-/// Benchmark-only counts produced by the existing unique/live material loops.
+/// Benchmark-only observations from the existing unique/live material loops.
 /// Uniform uploads count primary uniform-page Queue writes, not all GPU work.
 #[cfg(feature = "rdg_bench_support")]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RdgMaterialPreparation {
+    /// Eight whole-chunk wall intervals; separate from the semantic counters.
+    pub(crate) stage_elapsed_ns: [u64; 8],
     pub(crate) captured_sources: u64,
     pub(crate) captured_materials: u64,
     pub(crate) captured_plans: u64,
@@ -1010,6 +1012,26 @@ impl RdgFrameDiagnostics {
     #[must_use]
     pub const fn slowest_pass_prepare(&self) -> Option<RdgSlowPassPrepareSnapshot> {
         self.slowest_pass_prepare
+    }
+
+    /// Eight whole-chunk CPU wall intervals inside this attempt's MaterialPlan.
+    /// The intervals exclude test hooks and final scratch/destructor cleanup;
+    /// they are not an exhaustive decomposition of the enclosing detail timer.
+    /// No per-material clocks or resource traversal are performed by this getter.
+    #[cfg(feature = "rdg_bench_support")]
+    pub fn material_plan_stage_elapsed_ns(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        [
+            "selection",
+            "material_preflight",
+            "recipe_candidate",
+            "texture_postflight",
+            "content_postflight",
+            "reservations",
+            "publish_gate",
+            "interfaces",
+        ]
+        .into_iter()
+        .zip(self.material_preparation.stage_elapsed_ns)
     }
 
     /// Per-attempt counts collected without any additional resource traversal.

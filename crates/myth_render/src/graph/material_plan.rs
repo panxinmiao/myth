@@ -922,6 +922,8 @@ impl MaterialPlanStore {
         #[cfg(feature = "rdg_bench_support")]
         let uniform_uploads_before = resource_manager.benchmark_material_uniform_upload_totals();
 
+        #[cfg(feature = "rdg_bench_support")]
+        let selection_started = web_time::Instant::now();
         self.selected_snapshot_indices.clear();
         self.selected_current.clear();
         self.live_plans.clear();
@@ -969,15 +971,35 @@ impl MaterialPlanStore {
             self.preparation.live_materials = self.live_plans.len() as u64;
             self.preparation.live_textures = self.selected_texture_plan_ids.len() as u64;
         }
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.preparation.stage_elapsed_ns[0] = selection_started
+                .elapsed()
+                .as_nanos()
+                .min(u128::from(u64::MAX))
+                as u64;
+        }
+        #[cfg(feature = "rdg_bench_support")]
+        let material_preflight_started = web_time::Instant::now();
         assets.materials.revalidate_selected_batched(
             &self.asset_snapshots,
             &self.selected_snapshot_indices,
             &mut self.selected_current,
         );
         debug_assert_eq!(self.live_plans.len(), self.selected_current.len());
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.preparation.stage_elapsed_ns[1] = material_preflight_started
+                .elapsed()
+                .as_nanos()
+                .min(u128::from(u64::MAX))
+                as u64;
+        }
 
         // Immutable shared snapshots are retained through publication. Later
         // conflicts close every affected source, including earlier candidates.
+        #[cfg(feature = "rdg_bench_support")]
+        let recipe_candidate_started = web_time::Instant::now();
         let mut shared_buffers = shared_buffers::SharedBufferBatch::default();
 
         for live_index in 0..self.live_plans.len() {
@@ -1087,16 +1109,37 @@ impl MaterialPlanStore {
             self.live_candidates[live_index] = Some(candidate);
         }
 
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.preparation.stage_elapsed_ns[2] = recipe_candidate_started
+                .elapsed()
+                .as_nanos()
+                .min(u128::from(u64::MAX))
+                as u64;
+        }
+
         after_candidates(resource_manager);
 
         // GPU buffer/layout/BG work may overlap a Texture state or owner-local
         // Material mutation. Repeat the complete-state Texture barrier and all
         // potentially locking Material recipe checks before opening the final
         // bounded AssetStorage publication gate.
+        #[cfg(feature = "rdg_bench_support")]
+        let texture_postflight_started = web_time::Instant::now();
         self.selected_texture_current.clear();
         self.selected_texture_current.extend_from_slice(
             asset_textures.postflight_states_selected(assets, &self.selected_texture_plan_ids),
         );
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.preparation.stage_elapsed_ns[3] = texture_postflight_started
+                .elapsed()
+                .as_nanos()
+                .min(u128::from(u64::MAX))
+                as u64;
+        }
+        #[cfg(feature = "rdg_bench_support")]
+        let content_postflight_started = web_time::Instant::now();
         for live_index in 0..self.live_plans.len() {
             if self.live_candidates[live_index].is_none() || shared_buffers.rejects(live_index) {
                 self.selected_current[live_index] = false;
@@ -1126,10 +1169,21 @@ impl MaterialPlanStore {
                 self.selected_current[live_index] && textures_current && content_current;
         }
 
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.preparation.stage_elapsed_ns[4] = content_postflight_started
+                .elapsed()
+                .as_nanos()
+                .min(u128::from(u64::MAX))
+                as u64;
+        }
+
         // Interface growth and WGPU owner clones must happen outside the
         // Material storage guard. The callback below is intentionally bounded
         // to exact asset checks and cache CAS.
         if !self.candidates.is_empty() {
+            #[cfg(feature = "rdg_bench_support")]
+            let reservations_started = web_time::Instant::now();
             for (live_index, candidate) in self.live_candidates.iter().copied().enumerate() {
                 if let Some(candidate) = candidate {
                     self.candidate_current[candidate.index()] = self.selected_current[live_index];
@@ -1139,7 +1193,18 @@ impl MaterialPlanStore {
                 &self.candidates,
                 &mut self.candidate_current,
             );
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                self.preparation.stage_elapsed_ns[5] = reservations_started
+                    .elapsed()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX))
+                    as u64;
+            }
+
             after_reservations(resource_manager);
+            #[cfg(feature = "rdg_bench_support")]
+            let publish_gate_started = web_time::Instant::now();
 
             let asset_snapshots = &self.asset_snapshots;
             let selected_snapshot_indices = &self.selected_snapshot_indices;
@@ -1183,8 +1248,18 @@ impl MaterialPlanStore {
                 },
             );
             debug_assert!(self.candidates.all_published());
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                self.preparation.stage_elapsed_ns[6] = publish_gate_started
+                    .elapsed()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX))
+                    as u64;
+            }
         }
 
+        #[cfg(feature = "rdg_bench_support")]
+        let interfaces_started = web_time::Instant::now();
         self.interfaces.reserve(
             self.candidate_current
                 .iter()
@@ -1231,6 +1306,15 @@ impl MaterialPlanStore {
             let interface_id = MaterialFrameInterfaceId::from_index(self.interfaces.len());
             self.interfaces.push(interface);
             self.plans[id.index()].interface = Some(interface_id);
+        }
+
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.preparation.stage_elapsed_ns[7] = interfaces_started
+                .elapsed()
+                .as_nanos()
+                .min(u128::from(u64::MAX))
+                as u64;
         }
 
         #[cfg(feature = "rdg_bench_support")]
