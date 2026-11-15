@@ -22,8 +22,9 @@ use crate::{
     },
     pipeline::{
         BlendStateKey, ColorTargetKey, DepthStencilKey, FastPipelineKey, FastShadowPipelineKey,
-        GraphicsPipelineKey, PipelineCache, RenderPipelineId, ShaderCompilationOptions,
-        ShaderManager, ShaderSource, SimpleGeometryPipelineKey, pipeline_key::PipelineFlags,
+        GraphicsPipelineKey, PipelineCache, PipelineCompilationMode, RenderPipelineId,
+        ShaderCompilationOptions, ShaderManager, ShaderSource, SimpleGeometryPipelineKey,
+        pipeline_key::PipelineFlags,
     },
     settings::RenderPath,
 };
@@ -223,6 +224,10 @@ pub(crate) fn coordinate_scene_pipelines(
         render_lists,
         extracted_scene,
     );
+    // Only asynchronous requests can leave a source waiting on another pass.
+    if pipeline_cache.compilation_mode() == PipelineCompilationMode::Background {
+        store.finalize_pipeline_readiness();
+    }
 
     // The gate above is this attempt's source linearization point. Every L1
     // publication and the later immutable Direct stream must derive only from
@@ -548,7 +553,9 @@ fn coordinate_main_requests(
         let (fast_key, kind, owner, result) = store.main_request(request);
         let forward_opaque_depth = kind == MainPipelineKind::ForwardOpaque;
         debug_assert!(result.is_none());
-        if let Some(pipeline) = pipeline_cache.get_scene_pipeline_fast(fast_key, forward_opaque_depth) {
+        if let Some(pipeline) =
+            pipeline_cache.get_scene_pipeline_fast(fast_key, forward_opaque_depth)
+        {
             store.resolve_main_request(request, pipeline, false);
             continue;
         }
@@ -665,15 +672,14 @@ fn coordinate_main_requests(
         if depth_write {
             flags |= PipelineFlags::DEPTH_WRITE;
         }
-        let depth_compare =
-            if forward_opaque_depth && material_pipeline.writes_scene_depth() {
-                // Equal in the prefilled color pass let the last coplanar draw win.
-                wgpu::CompareFunction::GreaterEqual
-            } else {
-                material_pipeline
-                    .overrides()
-                    .main_depth_compare(&material_settings, is_opaque && use_depth_pre)
-            };
+        let depth_compare = if forward_opaque_depth && material_pipeline.writes_scene_depth() {
+            // Equal in the prefilled color pass let the last coplanar draw win.
+            wgpu::CompareFunction::GreaterEqual
+        } else {
+            material_pipeline
+                .overrides()
+                .main_depth_compare(&material_settings, is_opaque && use_depth_pre)
+        };
         let color_format = wgpu_ctx
             .render_path
             .main_color_format(wgpu_ctx.surface_view_format);
@@ -739,7 +745,18 @@ fn coordinate_main_requests(
             front_face: item_front_face(resolved.item),
             flags,
         };
-        let pipeline = pipeline_cache.get_or_create_graphics(
+        let prefilled_compare = (forward_opaque_depth && material_pipeline.writes_scene_depth())
+            .then(|| {
+                material_pipeline
+                    .overrides()
+                    .main_depth_compare(&material_settings, true)
+            });
+        pipeline_cache.reserve_scene_pipeline_order(
+            canonical_key.clone(),
+            is_opaque && wgpu_ctx.render_path == RenderPath::HighFidelity,
+            prefilled_compare,
+        );
+        let Some(pipeline) = pipeline_cache.request_graphics(
             &wgpu_ctx.device,
             shader_manager,
             shader_source,
@@ -752,13 +769,9 @@ fn coordinate_main_requests(
             &resolved.object_interface.binding_wgsl,
             gpu_world,
             screen_layout,
-        );
-        let prefilled_compare = (forward_opaque_depth && material_pipeline.writes_scene_depth())
-            .then(|| {
-                material_pipeline
-                    .overrides()
-                    .main_depth_compare(&material_settings, true)
-            });
+        ) else {
+            continue;
+        };
         let pipeline = pipeline_cache.scene_pipeline_order(
             pipeline,
             canonical_key,
@@ -926,14 +939,16 @@ fn coordinate_prepass_requests(
             front_face: key.front_face,
             sample_count: 1,
         };
-        let pipeline = pipeline_cache.get_or_create_simple_geometry(
+        let Some(pipeline) = pipeline_cache.request_simple_geometry(
             &wgpu_ctx.device,
             shader_module,
             &layout,
             &canonical_key,
             "Prepass Pipeline",
             &vertex_buffers_layout,
-        );
+        ) else {
+            continue;
+        };
         store.resolve_prepass_request(request, pipeline, true);
     }
 }
@@ -1059,14 +1074,16 @@ fn coordinate_shadow_requests(
             front_face: item_front_face(resolved.item),
             sample_count: 1,
         };
-        let pipeline = pipeline_cache.get_or_create_simple_geometry(
+        let Some(pipeline) = pipeline_cache.request_simple_geometry(
             &wgpu_ctx.device,
             shader_module,
             &layout,
             &canonical_key,
             "Shadow Pipeline",
             &vertex_buffers_layout,
-        );
+        ) else {
+            continue;
+        };
         store.resolve_shadow_request(request, pipeline, true);
     }
 }
@@ -1089,6 +1106,9 @@ fn finalize_main_plan(
         let Some(pipeline) = store.main_result(recipe.pipeline) else {
             continue;
         };
+        if !store.source_pipelines_ready(recipe.prepared_source) {
+            continue;
+        }
         let Some(source) = store.accepted_source(recipe.prepared_source) else {
             continue;
         };
@@ -1097,7 +1117,7 @@ fn finalize_main_plan(
             .expect("accepted main source lost its immutable geometry physical");
         let sort_key = if kind.is_transparent() {
             RenderKey::transparent(
-                pipeline.physical,
+                RenderPipelineId(pipeline.sort_group),
                 recipe.material_index,
                 recipe.distance_sq,
                 recipe.transparent_view_depth,
@@ -1152,6 +1172,9 @@ fn finalize_prepass_plan(
         let Some(pipeline) = store.prepass_result(recipe.pipeline) else {
             continue;
         };
+        if !store.source_pipelines_ready(recipe.prepared_source) {
+            continue;
+        }
         let Some(source) = store.accepted_source(recipe.prepared_source) else {
             continue;
         };
@@ -1181,6 +1204,9 @@ fn finalize_shadow_plan(
         let Some(pipeline) = store.shadow_result(recipe.pipeline) else {
             continue;
         };
+        if !store.source_pipelines_ready(recipe.prepared_source) {
+            continue;
+        }
         let Some(source) = store.accepted_source(recipe.prepared_source) else {
             continue;
         };

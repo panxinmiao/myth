@@ -271,6 +271,9 @@ pub(crate) struct ScenePipelinePrepareStore {
     /// Unique sources referenced by at least one gathered recipe. Stamped
     /// joins avoid an O(high-water) clear on every warm frame.
     participating_sources: Vec<PreparedSourceId>,
+    /// Sources with any missing required pass pipeline, independent of epoch
+    /// acceptance. Retained scratch stays empty on fully warm attempts.
+    pipeline_unready_sources: Vec<PreparedSourceId>,
     participating_source_stamps: Vec<u32>,
     accepted_sources: Vec<AcceptedPreparedSource>,
     accepted_source_indices: Vec<u32>,
@@ -310,6 +313,7 @@ impl ScenePipelinePrepareStore {
             shadow_layouts: Vec::with_capacity(SHADOW_LAYOUT_BASELINE),
             shadow_layout_lookup: FxHashMap::default(),
             participating_sources: Vec::with_capacity(PIPELINE_SOURCE_BASELINE),
+            pipeline_unready_sources: Vec::new(),
             participating_source_stamps: Vec::with_capacity(PIPELINE_SOURCE_BASELINE),
             accepted_sources: Vec::with_capacity(PIPELINE_SOURCE_BASELINE),
             accepted_source_indices: Vec::with_capacity(PIPELINE_SOURCE_BASELINE),
@@ -341,6 +345,7 @@ impl ScenePipelinePrepareStore {
         self.shadow_layout_lookup.clear();
         self.shadow_layouts.clear();
         self.participating_sources.clear();
+        self.pipeline_unready_sources.clear();
         self.accepted_sources.clear();
         self.source_domain_len = 0;
         self.source_gate_finalized = false;
@@ -370,6 +375,7 @@ impl ScenePipelinePrepareStore {
             && self.shadow_layouts.is_empty()
             && self.shadow_layout_lookup.is_empty()
             && self.participating_sources.is_empty()
+            && self.pipeline_unready_sources.is_empty()
             && self.accepted_sources.is_empty()
             && self.source_domain_len == 0
             && !self.source_gate_finalized
@@ -397,6 +403,7 @@ impl ScenePipelinePrepareStore {
             + vec_footprint(&self.shadow_layouts, SHADOW_LAYOUT_BASELINE)
             + estimated_hash_map_footprint(&self.shadow_layout_lookup, SHADOW_LAYOUT_BASELINE)
             + vec_footprint(&self.participating_sources, PIPELINE_SOURCE_BASELINE)
+            + vec_footprint(&self.pipeline_unready_sources, 0)
             + vec_footprint(&self.accepted_sources, PIPELINE_SOURCE_BASELINE)
             + source_join_footprint(
                 self.source_domain_len,
@@ -525,6 +532,12 @@ impl ScenePipelinePrepareStore {
             target_bytes,
             retained_bytes,
         );
+        shrink_vec_by_family_ratio(
+            &mut self.pipeline_unready_sources,
+            0,
+            target_bytes,
+            retained_bytes,
+        );
         trim_source_join(
             &mut self.participating_source_stamps,
             &mut self.accepted_source_indices,
@@ -627,6 +640,45 @@ impl ScenePipelinePrepareStore {
     pub(crate) fn participating_source_at(&self, index: usize) -> PreparedSourceId {
         assert!(self.planned, "source epoch gate requires planned recipes");
         self.participating_sources[index]
+    }
+
+    /// Withhold each source consistently from color, depth, outlines and shadow
+    /// while any one of its required pipelines is unavailable. Keep this separate
+    /// from epoch acceptance: a shared request may have a valid owner that is
+    /// itself waiting on another pass, and its L1 result remains safe to publish.
+    pub(crate) fn finalize_pipeline_readiness(&mut self) {
+        assert!(self.source_gate_finalized);
+        self.pipeline_unready_sources.clear();
+        for recipe in &self.main_draws {
+            if self.main_requests[recipe.pipeline.index()].result.is_none() {
+                self.pipeline_unready_sources.push(recipe.prepared_source);
+            }
+        }
+        for recipe in &self.prepass_draws {
+            if self.prepass_requests[recipe.pipeline.index()]
+                .result
+                .is_none()
+            {
+                self.pipeline_unready_sources.push(recipe.prepared_source);
+            }
+        }
+        for recipe in &self.shadow_draws {
+            if self.shadow_requests[recipe.pipeline.index()]
+                .result
+                .is_none()
+            {
+                self.pipeline_unready_sources.push(recipe.prepared_source);
+            }
+        }
+        self.pipeline_unready_sources.sort_unstable();
+        self.pipeline_unready_sources.dedup();
+    }
+
+    #[inline]
+    pub(crate) fn source_pipelines_ready(&self, source: PreparedSourceId) -> bool {
+        self.pipeline_unready_sources
+            .binary_search(&source)
+            .is_err()
     }
 
     /// Publish one source into the immutable accepted stream. The coordinator

@@ -26,10 +26,21 @@
 //!
 //! [`ShaderManager`]: super::shader_manager::ShaderManager
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::background::{
+    BackgroundCompiler, BackgroundPipelineKey, PendingPipeline, PipelineCompletion, PipelineJob,
+    PreparedRenderPipeline,
+};
 #[cfg(feature = "debug_view")]
 use myth_scene::DebugViewMode;
 use rustc_hash::FxHashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::gpu::{BindingInterfaceId, GpuGlobalState, Tracked};
 use crate::graph::extracted::{ItemShaderFeatures, SceneFeatures};
@@ -124,6 +135,41 @@ pub(crate) struct ScenePipeline {
     pub(crate) sort_group: u32,
 }
 
+/// Compilation policy for material, prepass and shadow geometry pipelines.
+///
+/// Background mode moves native driver PSO creation off the renderer thread.
+/// Shader generation and layout preparation remain on the renderer thread.
+/// Web targets retain synchronous compilation because WGPU handles cannot be
+/// sent to a native worker there. Other pipeline families remain synchronous.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PipelineCompilationMode {
+    #[default]
+    Synchronous,
+    Background,
+}
+
+/// Readiness of the background geometry-pipeline compiler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PipelineCompilationStatus {
+    /// Exact canonical requests currently queued or being compiled.
+    pub pending: usize,
+    /// Distinct requests deferred by the bounded queue during this frame.
+    pub deferred: usize,
+    /// Failed canonical requests, or a failed compiler worker.
+    pub failed: usize,
+    /// Successful background PSOs accepted during this cache's lifetime.
+    pub completed: u64,
+    /// Cumulative worker `create_render_pipeline` wall time for accepted PSOs.
+    pub create_ns: u64,
+}
+
+impl PipelineCompilationStatus {
+    #[must_use]
+    pub const fn all_ready(self) -> bool {
+        self.pending == 0 && self.deferred == 0 && self.failed == 0
+    }
+}
+
 /// Central pipeline storage and deduplication cache.
 ///
 /// Alongside every compiled pipeline, the cache can optionally store the
@@ -132,6 +178,25 @@ pub(crate) struct ScenePipeline {
 /// ID without holding onto layout objects themselves, enabling stateless
 /// pass-node designs.
 pub struct PipelineCache {
+    compilation_mode: PipelineCompilationMode,
+    #[cfg(not(target_arch = "wasm32"))]
+    background: Option<BackgroundCompiler>,
+    #[cfg(not(target_arch = "wasm32"))]
+    background_generation: Arc<AtomicU64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    next_background_ticket: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: FxHashMap<BackgroundPipelineKey, PendingPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    deferred: FxHashSet<BackgroundPipelineKey>,
+    #[cfg(not(target_arch = "wasm32"))]
+    failed: FxHashSet<BackgroundPipelineKey>,
+    #[cfg(not(target_arch = "wasm32"))]
+    background_failed: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    background_completed: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    background_create_ns: u64,
     // ---- Storage (contiguous, indexed by Id) ----
     render_pipelines: Vec<wgpu::RenderPipeline>,
     compute_pipelines: Vec<wgpu::ComputePipeline>,
@@ -164,6 +229,25 @@ impl PipelineCache {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            compilation_mode: PipelineCompilationMode::Synchronous,
+            #[cfg(not(target_arch = "wasm32"))]
+            background: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            background_generation: Arc::new(AtomicU64::new(1)),
+            #[cfg(not(target_arch = "wasm32"))]
+            next_background_ticket: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending: FxHashMap::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            deferred: FxHashSet::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            failed: FxHashSet::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            background_failed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            background_completed: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            background_create_ns: 0,
             render_pipelines: Vec::with_capacity(64),
             compute_pipelines: Vec::with_capacity(8),
             render_layouts: Vec::with_capacity(64),
@@ -176,6 +260,245 @@ impl PipelineCache {
             opaque_sort_groups: FxHashMap::default(),
             fast_shadow_cache: FxHashMap::default(),
         }
+    }
+
+    pub(crate) fn compilation_mode(&self) -> PipelineCompilationMode {
+        self.compilation_mode
+    }
+
+    /// Select compilation for geometry requests. Existing synchronous entry
+    /// points always retain their blocking contract. Changing mode invalidates
+    /// only main L1 sort records; already compiled physical PSOs remain usable.
+    pub fn set_compilation_mode(&mut self, mode: PipelineCompilationMode) {
+        // The scheduling policy also determines the transparent sort group.
+        // Keep both on the synchronous path when no worker exists on the target.
+        let mode = if cfg!(target_arch = "wasm32") {
+            PipelineCompilationMode::Synchronous
+        } else {
+            mode
+        };
+        if self.compilation_mode == mode {
+            return;
+        }
+        self.compilation_mode = mode;
+        self.fast_cache.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        if mode == PipelineCompilationMode::Background {
+            self.background_failed = false;
+            self.ensure_background_worker();
+        }
+    }
+
+    /// Poll completed native geometry pipelines without waiting. Call once at
+    /// the start of each renderer frame, before collecting readiness requests.
+    pub fn begin_frame(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.deferred.clear();
+            self.poll_background();
+        }
+    }
+
+    #[must_use]
+    pub fn compilation_status(&self) -> PipelineCompilationStatus {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            PipelineCompilationStatus {
+                pending: self.pending.len(),
+                deferred: self.deferred.len(),
+                failed: self.failed.len().max(usize::from(
+                    self.background_failed
+                        && self.compilation_mode == PipelineCompilationMode::Background,
+                )),
+                completed: self.background_completed,
+                create_ns: self.background_create_ns,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        PipelineCompilationStatus::default()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ensure_background_worker(&mut self) {
+        if self.background.is_some() || self.background_failed {
+            return;
+        }
+        match BackgroundCompiler::new() {
+            Ok(worker) => self.background = Some(worker),
+            Err(error) => self.fail_background_worker(&format!("could not spawn worker: {error}")),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fail_background_worker(&mut self, reason: &str) {
+        if !self.background_failed {
+            log::error!("Background pipeline compiler failed: {reason}");
+        }
+        self.background_failed = true;
+        // A lost executor says nothing about the validity of these descriptors.
+        // Drop its endpoints without waiting. Synchronous callers can rebuild.
+        self.pending.clear();
+        self.deferred.clear();
+        self.background = None;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn can_queue_background(&mut self, key: &BackgroundPipelineKey) -> bool {
+        if self.pending.contains_key(key) || self.failed.contains(key) {
+            return false;
+        }
+        self.ensure_background_worker();
+        if self.background_failed {
+            return false;
+        }
+        let worker = self
+            .background
+            .as_ref()
+            .expect("compiler was not initialized");
+        if worker.jobs.is_disconnected() {
+            self.fail_background_worker("request channel disconnected");
+            return false;
+        }
+        if self.pending.len() >= super::background::PIPELINE_JOB_CAPACITY || worker.jobs.is_full() {
+            self.deferred.insert(key.clone());
+            return false;
+        }
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn queue_background(&mut self, key: BackgroundPipelineKey, pipeline: PreparedRenderPipeline) {
+        self.next_background_ticket = self
+            .next_background_ticket
+            .checked_add(1)
+            .expect("background pipeline ticket exhausted");
+        let ticket = self.next_background_ticket;
+        let (reply, completion) = flume::bounded(1);
+        let job = PipelineJob {
+            key: key.clone(),
+            generation: self.background_generation.load(Ordering::Acquire),
+            current_generation: Arc::clone(&self.background_generation),
+            ticket,
+            pipeline,
+            reply,
+        };
+        match self
+            .background
+            .as_ref()
+            .expect("compiler was not initialized")
+            .jobs
+            .try_send(job)
+        {
+            Ok(()) => {
+                self.deferred.remove(&key);
+                assert!(
+                    self.pending
+                        .insert(key, PendingPipeline { ticket, completion })
+                        .is_none()
+                );
+            }
+            Err(flume::TrySendError::Full(_)) => {
+                self.deferred.insert(key);
+            }
+            Err(flume::TrySendError::Disconnected(_)) => {
+                self.fail_background_worker("request channel disconnected while queueing");
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn accept_background_completion(&mut self, completion: PipelineCompletion) {
+        if completion.generation != self.background_generation.load(Ordering::Acquire)
+            || self
+                .pending
+                .get(&completion.key)
+                .map(|pending| pending.ticket)
+                != Some(completion.ticket)
+        {
+            return;
+        }
+        self.pending.remove(&completion.key);
+        match completion.result {
+            Ok(pipeline) => {
+                self.background_completed = self.background_completed.saturating_add(1);
+                self.background_create_ns = self
+                    .background_create_ns
+                    .saturating_add(completion.create_ns);
+                let id = self.push_render_pipeline(pipeline);
+                match completion.key {
+                    BackgroundPipelineKey::Graphics(key) => {
+                        assert!(self.graphics_lookup.insert(key, id).is_none());
+                    }
+                    BackgroundPipelineKey::SimpleGeometry(key) => {
+                        assert!(self.simple_geometry_lookup.insert(key, id).is_none());
+                    }
+                }
+            }
+            Err(error) => {
+                log::error!(
+                    "Background pipeline compilation failed: {error}; key={:?}",
+                    completion.key,
+                );
+                self.failed.insert(completion.key);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_background(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut ready = SmallVec::<[PipelineCompletion; 4]>::new();
+        let mut disconnected = false;
+        // At most PIPELINE_JOB_CAPACITY entries per renderer. Each owns an
+        // independent reply so an idle auxiliary view cannot stall this one.
+        for pending in self.pending.values() {
+            match pending.completion.try_recv() {
+                Ok(completion) => ready.push(completion),
+                Err(flume::TryRecvError::Empty) => {}
+                Err(flume::TryRecvError::Disconnected) => disconnected = true,
+            }
+        }
+        // A hash-map iteration must not choose physical publication order:
+        // preserve deterministic request order among this frame's ready jobs.
+        ready.sort_unstable_by_key(|completion| completion.ticket);
+        for completion in ready {
+            self.accept_background_completion(completion);
+        }
+        if disconnected
+            || self
+                .background
+                .as_ref()
+                .is_some_and(|worker| worker.jobs.is_disconnected())
+        {
+            self.fail_background_worker("request or completion channel disconnected");
+        }
+    }
+
+    /// The explicit synchronous API may encounter a request queued earlier by
+    /// background mode. Consume that single compilation instead of creating a
+    /// second PSO or later publishing two IDs for one canonical key.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_pending(&mut self, key: &BackgroundPipelineKey) {
+        self.poll_background();
+        if let Some(pending) = self.pending.get(key) {
+            // This receiver has no sender on the cache. If the worker dies or
+            // the queued job is dropped, recv returns an error rather than
+            // waiting forever on an otherwise ownerless completion channel.
+            match pending.completion.recv() {
+                Ok(completion) => self.accept_background_completion(completion),
+                Err(_) => {
+                    self.fail_background_worker(
+                        "completion channel disconnected during synchronous join",
+                    );
+                }
+            }
+        }
+        assert!(
+            !self.failed.contains(key),
+            "requested pipeline failed background compilation"
+        );
     }
 
     // ── Pipeline Retrieval (execute-phase, O(1)) ─────────────────────────────
@@ -296,7 +619,19 @@ impl PipelineCache {
     /// is independent of these settings.
     #[deprecated(note = "Prefer targeted invalidation via version increments")]
     pub fn clear(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Reuse the one worker: old queued jobs observe this generation
+            // before compilation, and any running old result is ignored.
+            self.background_generation.fetch_add(1, Ordering::AcqRel);
+            self.pending.clear();
+            self.deferred.clear();
+            self.failed.clear();
+            self.background_failed = false;
+        }
         self.render_pipelines.clear();
+        self.render_layouts.clear();
+        self.compute_layouts.clear();
         self.compute_pipelines.clear();
         self.graphics_lookup.clear();
         self.fullscreen_lookup.clear();
@@ -346,6 +681,26 @@ impl PipelineCache {
             .insert((fast_key, forward_opaque_depth), pipeline);
     }
 
+    pub(crate) fn reserve_scene_pipeline_order(
+        &mut self,
+        mut canonical: GraphicsPipelineKey,
+        opaque_hdr: bool,
+        prefilled_compare: Option<wgpu::CompareFunction>,
+    ) {
+        if !opaque_hdr && self.compilation_mode == PipelineCompilationMode::Synchronous {
+            return;
+        }
+        if let Some(compare) = prefilled_compare.filter(|_| opaque_hdr) {
+            canonical.depth_compare = compare;
+            canonical.flags.remove(PipelineFlags::DEPTH_WRITE);
+        }
+        // Reserve in deterministic request order, before asynchronous completion
+        // can change physical creation order or coplanar opaque draw order.
+        let next =
+            u32::try_from(self.opaque_sort_groups.len()).expect("too many opaque sort groups");
+        self.opaque_sort_groups.entry(canonical).or_insert(next);
+    }
+
     pub(crate) fn scene_pipeline_order(
         &mut self,
         physical: RenderPipelineId,
@@ -353,26 +708,20 @@ impl PipelineCache {
         opaque_hdr: bool,
         prefilled_compare: Option<wgpu::CompareFunction>,
     ) -> ScenePipeline {
-        if !opaque_hdr {
+        self.reserve_scene_pipeline_order(canonical.clone(), opaque_hdr, prefilled_compare);
+        if !opaque_hdr && self.compilation_mode == PipelineCompilationMode::Synchronous {
             return ScenePipeline {
                 physical,
                 sort_group: physical.0,
             };
         }
-        if let Some(compare) = prefilled_compare {
+        if let Some(compare) = prefilled_compare.filter(|_| opaque_hdr) {
             canonical.depth_compare = compare;
             canonical.flags.remove(PipelineFlags::DEPTH_WRITE);
         }
-        // The legacy color sort first grouped by the creation order of the
-        // prefilled-depth PSO, then material and distance. Retain that logical
-        // order across views and depth-mode switches, even when forward PSOs
-        // merge or acquire physical IDs in a different order.
-        let next =
-            u32::try_from(self.opaque_sort_groups.len()).expect("too many opaque sort groups");
-        let sort_group = *self.opaque_sort_groups.entry(canonical).or_insert(next);
         ScenePipeline {
             physical,
-            sort_group,
+            sort_group: self.opaque_sort_groups[&canonical],
         }
     }
 
@@ -413,9 +762,107 @@ impl PipelineCache {
         gpu_world: &GpuGlobalState,
         screen_bind_group_layout: &wgpu::BindGroupLayout,
     ) -> RenderPipelineId {
-        if let Some(&id) = self.graphics_lookup.get(canonical_key) {
-            return id;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_pending(&BackgroundPipelineKey::Graphics(canonical_key.clone()));
+        self.create_or_queue_graphics(
+            device,
+            shader_manager,
+            shader_source,
+            canonical_key,
+            options,
+            vertex_layout,
+            material_layout,
+            material_binding_wgsl,
+            object_layout,
+            object_binding_wgsl,
+            gpu_world,
+            screen_bind_group_layout,
+            false,
+        )
+        .expect("synchronous pipeline creation did not publish a result")
+    }
+
+    /// Request a geometry pipeline without waiting for native background PSO
+    /// creation. `None` means this exact request is not ready for drawing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_graphics(
+        &mut self,
+        device: &wgpu::Device,
+        shader_manager: &mut ShaderManager,
+        shader_source: ShaderSource<'_>,
+        canonical_key: &GraphicsPipelineKey,
+        options: &ShaderCompilationOptions,
+        vertex_layout: &GeneratedVertexLayout,
+        material_layout: &wgpu::BindGroupLayout,
+        material_binding_wgsl: &str,
+        object_layout: &wgpu::BindGroupLayout,
+        object_binding_wgsl: &str,
+        gpu_world: &GpuGlobalState,
+        screen_bind_group_layout: &wgpu::BindGroupLayout,
+    ) -> Option<RenderPipelineId> {
+        if self.compilation_mode == PipelineCompilationMode::Synchronous
+            || cfg!(target_arch = "wasm32")
+        {
+            return Some(self.get_or_create_graphics(
+                device,
+                shader_manager,
+                shader_source,
+                canonical_key,
+                options,
+                vertex_layout,
+                material_layout,
+                material_binding_wgsl,
+                object_layout,
+                object_binding_wgsl,
+                gpu_world,
+                screen_bind_group_layout,
+            ));
         }
+        self.create_or_queue_graphics(
+            device,
+            shader_manager,
+            shader_source,
+            canonical_key,
+            options,
+            vertex_layout,
+            material_layout,
+            material_binding_wgsl,
+            object_layout,
+            object_binding_wgsl,
+            gpu_world,
+            screen_bind_group_layout,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn create_or_queue_graphics(
+        &mut self,
+        device: &wgpu::Device,
+        shader_manager: &mut ShaderManager,
+        shader_source: ShaderSource<'_>,
+        canonical_key: &GraphicsPipelineKey,
+        options: &ShaderCompilationOptions,
+        vertex_layout: &GeneratedVertexLayout,
+        material_layout: &wgpu::BindGroupLayout,
+        material_binding_wgsl: &str,
+        object_layout: &wgpu::BindGroupLayout,
+        object_binding_wgsl: &str,
+        gpu_world: &GpuGlobalState,
+        screen_bind_group_layout: &wgpu::BindGroupLayout,
+        background: bool,
+    ) -> Option<RenderPipelineId> {
+        if let Some(&id) = self.graphics_lookup.get(canonical_key) {
+            return Some(id);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let background_key = BackgroundPipelineKey::Graphics(canonical_key.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        if background && !self.can_queue_background(&background_key) {
+            return None;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = background;
 
         // Compile shader via ShaderManager
         let binding_code = format!(
@@ -482,7 +929,7 @@ impl PipelineCache {
             })
             .collect();
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let descriptor = wgpu::RenderPipelineDescriptor {
             label: Some("Scene Render Pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
@@ -523,11 +970,17 @@ impl PipelineCache {
             },
             multiview_mask: None,
             cache: None,
-        });
-
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if background {
+            let prepared = PreparedRenderPipeline::from_descriptor(device, &descriptor);
+            self.queue_background(background_key, prepared);
+            return None;
+        }
+        let pipeline = device.create_render_pipeline(&descriptor);
         let id = self.push_render_pipeline(pipeline);
         self.graphics_lookup.insert(canonical_key.clone(), id);
-        id
+        Some(id)
     }
 
     // ── L2 Canonical: Fullscreen / Post-Process Pipeline ─────────────────────
@@ -681,9 +1134,79 @@ impl PipelineCache {
         label: &str,
         vertex_buffers: &[wgpu::VertexBufferLayout<'_>],
     ) -> RenderPipelineId {
-        if let Some(&id) = self.simple_geometry_lookup.get(canonical_key) {
-            return id;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_pending(&BackgroundPipelineKey::SimpleGeometry(
+            canonical_key.clone(),
+        ));
+        self.create_or_queue_simple_geometry(
+            device,
+            shader_module,
+            pipeline_layout,
+            canonical_key,
+            label,
+            vertex_buffers,
+            false,
+        )
+        .expect("synchronous pipeline creation did not publish a result")
+    }
+
+    /// Request a geometry pipeline without waiting for native background PSO
+    /// creation. `None` means this exact request is not ready for drawing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_simple_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        shader_module: &wgpu::ShaderModule,
+        pipeline_layout: &wgpu::PipelineLayout,
+        canonical_key: &SimpleGeometryPipelineKey,
+        label: &str,
+        vertex_buffers: &[wgpu::VertexBufferLayout<'_>],
+    ) -> Option<RenderPipelineId> {
+        if self.compilation_mode == PipelineCompilationMode::Synchronous
+            || cfg!(target_arch = "wasm32")
+        {
+            return Some(self.get_or_create_simple_geometry(
+                device,
+                shader_module,
+                pipeline_layout,
+                canonical_key,
+                label,
+                vertex_buffers,
+            ));
         }
+        self.create_or_queue_simple_geometry(
+            device,
+            shader_module,
+            pipeline_layout,
+            canonical_key,
+            label,
+            vertex_buffers,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn create_or_queue_simple_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        shader_module: &wgpu::ShaderModule,
+        pipeline_layout: &wgpu::PipelineLayout,
+        canonical_key: &SimpleGeometryPipelineKey,
+        label: &str,
+        vertex_buffers: &[wgpu::VertexBufferLayout<'_>],
+        background: bool,
+    ) -> Option<RenderPipelineId> {
+        if let Some(&id) = self.simple_geometry_lookup.get(canonical_key) {
+            return Some(id);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let background_key = BackgroundPipelineKey::SimpleGeometry(canonical_key.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        if background && !self.can_queue_background(&background_key) {
+            return None;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = background;
 
         // Rebuild wgpu types from key mirrors
         let color_targets: Vec<Option<wgpu::ColorTargetState>> = canonical_key
@@ -737,7 +1260,7 @@ impl PipelineCache {
             },
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let descriptor = wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
@@ -766,12 +1289,18 @@ impl PipelineCache {
             },
             multiview_mask: None,
             cache: None,
-        });
-
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if background {
+            let prepared = PreparedRenderPipeline::from_descriptor(device, &descriptor);
+            self.queue_background(background_key, prepared);
+            return None;
+        }
+        let pipeline = device.create_render_pipeline(&descriptor);
         let id = self.push_render_pipeline(pipeline);
         self.simple_geometry_lookup
             .insert(canonical_key.clone(), id);
-        id
+        Some(id)
     }
 
     // ── L2 Canonical: Compute Pipeline ───────────────────────────────────────
@@ -845,3 +1374,15 @@ impl PipelineCache {
         id
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PipelineCache {
+    fn drop(&mut self) {
+        // Jobs retain only this generation token, never the cache or its
+        // renderer. Cancel queued work before dropping the private receivers.
+        self.background_generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod background_tests;

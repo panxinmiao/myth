@@ -17,6 +17,10 @@ fn next_backend_identity() -> u64 {
     )
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "renderer/pipeline_compilation_tests.rs"]
+mod pipeline_compilation_tests;
+
 #[cfg(test)]
 #[path = "renderer/multiview_tests.rs"]
 mod multiview_tests;
@@ -87,8 +91,8 @@ use crate::graph::passes::GaussianShadowProjectionCacheStats;
 use crate::graph::{FrameComposer, RenderFrame};
 use crate::pipeline::{
     ColorTargetKey, ComputePipelineId, ComputePipelineKey, DepthStencilKey, FullscreenPipelineKey,
-    MultisampleKey, PipelineCache, RenderPipelineId, ShaderCompilationOptions, ShaderManager,
-    ShaderSource,
+    MultisampleKey, PipelineCache, PipelineCompilationMode, PipelineCompilationStatus,
+    RenderPipelineId, ShaderCompilationOptions, ShaderManager, ShaderSource,
 };
 #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
 use crate::settings::GaussianVisibleWorksetDiagnostics;
@@ -360,6 +364,7 @@ pub struct Renderer {
     debug_view_mode_override: Option<DebugViewMode>,
     #[cfg(feature = "3dgs")]
     gaussian_shadow_projection_cache_enabled: bool,
+    pipeline_compilation_mode: PipelineCompilationMode,
     context: Option<RendererState>,
 }
 
@@ -544,9 +549,33 @@ impl Renderer {
             #[cfg(feature = "3dgs")]
             gaussian_shadow_projection_cache_enabled:
                 gaussian_shadow_projection_cache_enabled_from_environment(),
+            pipeline_compilation_mode: PipelineCompilationMode::Synchronous,
             context: None,
             size: (0, 0),
         }
+    }
+
+    /// Select how CPU-direct scene graphics pipelines are prepared. Background
+    /// requests never block submission on PSO creation; platforms without a
+    /// native compilation worker retain synchronous preparation. Fullscreen,
+    /// compute and custom application passes keep their own preparation policy.
+    pub fn set_pipeline_compilation_mode(&mut self, mode: PipelineCompilationMode) {
+        self.pipeline_compilation_mode = mode;
+        if let Some(state) = &mut self.context {
+            state.pipeline_cache.set_compilation_mode(mode);
+        }
+    }
+
+    /// Readiness of the engine's requested scene graphics pipelines after the
+    /// most recent attempt. A submitted graph may omit sources whose pipelines
+    /// are pending; loading covers and one-shot views must check this status.
+    #[must_use]
+    pub fn pipeline_compilation_status(&self) -> PipelineCompilationStatus {
+        self.context
+            .as_ref()
+            .map_or_else(PipelineCompilationStatus::default, |state| {
+                state.pipeline_cache.compilation_status()
+            })
     }
 
     /// Returns the current surface size in pixels as `(width, height)`.
@@ -698,13 +727,15 @@ impl Renderer {
         #[cfg(feature = "3dgs")]
         let gaussian_shadow_raster_pass = GaussianShadowRasterFeature::new();
 
+        let mut pipeline_cache = PipelineCache::new();
+        pipeline_cache.set_compilation_mode(self.pipeline_compilation_mode);
         self.context = Some(RendererState {
             #[cfg(feature = "terrain")]
             terrain_runtime: crate::terrain::TerrainRenderRuntime::default(),
             wgpu_ctx,
             frame_readback: FrameReadbackQueue::default(),
             resource_manager,
-            pipeline_cache: PipelineCache::new(),
+            pipeline_cache,
             shader_manager: ShaderManager::new(),
 
             render_frame,
@@ -1097,6 +1128,7 @@ impl Renderer {
 
         // Advance the bind-group cache's frame counter for TTL tracking.
         state.global_bind_group_cache.begin_frame();
+        state.pipeline_cache.begin_frame();
 
         // ── Phase 1: Extract a CPU-only frame snapshot ─────────────────
 

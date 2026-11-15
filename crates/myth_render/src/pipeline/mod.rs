@@ -30,6 +30,8 @@
 //! Materials declare their required macros via `shader_defines()`, which
 //! are passed to the shader compiler.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod background;
 pub mod cache;
 pub mod pipeline_id;
 pub mod pipeline_key;
@@ -37,7 +39,10 @@ pub mod shader_gen;
 pub mod shader_manager;
 pub mod vertex;
 
-pub use cache::{FastPipelineKey, FastShadowPipelineKey, PipelineCache};
+pub use cache::{
+    FastPipelineKey, FastShadowPipelineKey, PipelineCache, PipelineCompilationMode,
+    PipelineCompilationStatus,
+};
 pub use pipeline_id::{ComputePipelineId, RenderPipelineId};
 pub use pipeline_key::{
     BlendStateKey, ColorTargetKey, ComputePipelineKey, DepthStencilKey, FullscreenPipelineKey,

@@ -2482,6 +2482,7 @@ dependencies = [
  "slotmap",
  "smallvec",
  "uuid",
+ "wasm-bindgen-test",
  "web-sys",
  "web-time",
  "wgpu",

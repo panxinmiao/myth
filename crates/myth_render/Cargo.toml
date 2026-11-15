@@ -47,6 +47,9 @@ web-time = { workspace = true, optional = true }
 minijinja = { workspace = true }
 rust-embed = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = { workspace = true }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rust-embed = { workspace = true, features = ["debug-embed"] }
 wgpu = { workspace = true, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
@@ -55,6 +58,9 @@ web-sys = { workspace = true, features = ["Location", "Navigator", "UrlSearchPar
 [dev-dependencies]
 pollster = { workspace = true }
 rust-embed = { workspace = true, features = ["debug-embed"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = { workspace = true }
 
 [features]
 default = ["advanced_noise"]
