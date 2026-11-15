@@ -1024,38 +1024,38 @@ impl MaterialPlanStore {
                     physical: texture.and_then(|texture| asset_textures.physical_binding(texture)),
                 });
             }
-            let (cached_pipeline, cached_canonical_stamp, shared_cache) = resource_manager
-                .exact_material_preparation_cache(
-                    key.handle,
-                    key.asset_version,
-                    key.asset_identity,
-                    key.material_version,
-                    &self.candidate_textures,
-                )
-                .map_or((None, None, None), |(pipeline, stamp, shared)| {
-                    (Some(pipeline), stamp, shared)
-                });
-            if self
-                .candidate_recipe
-                .capture(
-                    material,
-                    key.material_version,
-                    texture_sources,
-                    cached_pipeline,
-                    cached_canonical_stamp,
-                    shared_cache.as_ref(),
-                )
-                .is_err()
-            {
-                #[cfg(feature = "rdg_bench_support")]
-                {
-                    self.preparation.recipe_failed += 1;
-                    self.preparation.resource_builder_capture_calls +=
-                        self.candidate_recipe.benchmark_builder_capture_calls();
+            // Keep lookup -> capture -> conflict check -> candidate inside one
+            // exclusive manager call. The callback cannot borrow that manager.
+            let captured = resource_manager.capture_and_prepare_planned_material_candidate(
+                &mut self.candidates,
+                key.handle,
+                key.asset_version,
+                key.asset_identity,
+                key.material_version,
+                material,
+                texture_sources,
+                &mut self.candidate_recipe,
+                &self.candidate_textures,
+                |recipe| {
+                    for snapshot in recipe.shared_buffers() {
+                        shared_buffers.observe(snapshot, live_index);
+                    }
+                    !shared_buffers.rejects(live_index)
+                },
+            );
+            let candidate = match captured {
+                Ok(candidate) => candidate,
+                Err(_) => {
+                    #[cfg(feature = "rdg_bench_support")]
+                    {
+                        self.preparation.recipe_failed += 1;
+                        self.preparation.resource_builder_capture_calls +=
+                            self.candidate_recipe.benchmark_builder_capture_calls();
+                    }
+                    self.selected_current[live_index] = false;
+                    continue;
                 }
-                self.selected_current[live_index] = false;
-                continue;
-            }
+            };
             #[cfg(feature = "rdg_bench_support")]
             {
                 self.preparation.resource_builder_capture_calls +=
@@ -1066,23 +1066,11 @@ impl MaterialPlanStore {
                     _ => self.preparation.recipe_generic += 1,
                 }
             }
-            for snapshot in self.candidate_recipe.shared_buffers() {
-                shared_buffers.observe(snapshot, live_index);
-            }
-            if shared_buffers.rejects(live_index) {
+            let Some(candidate) = candidate else {
                 self.selected_current[live_index] = false;
                 self.candidate_recipe.clear();
                 continue;
-            }
-            let candidate = resource_manager.prepare_planned_material_candidate(
-                &mut self.candidates,
-                key.handle,
-                key.asset_version,
-                key.asset_identity,
-                key.material_version,
-                &self.candidate_recipe,
-                &self.candidate_textures,
-            );
+            };
             #[cfg(feature = "rdg_bench_support")]
             match self.candidates.benchmark_candidate_kind(candidate) {
                 0 => self.preparation.candidate_existing += 1,

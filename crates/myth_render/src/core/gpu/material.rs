@@ -256,6 +256,28 @@ impl SharedStorageMaterialCache {
     }
 }
 
+/// Private to one owned capture -> candidate call. Never returned, retained
+/// across calls, or supplied by a graph callback. ResourceManager stays
+/// exclusively borrowed until this proof is consumed by candidate preparation.
+struct OwnedSharedMaterialProof {
+    handle: MaterialHandle,
+    asset_version: u32,
+    asset_identity: u64,
+    material_version: u64,
+    bind_group_id: u64,
+    cache: SharedStorageMaterialCache,
+}
+
+impl OwnedSharedMaterialProof {
+    fn matches(&self, handle: MaterialHandle, material: &GpuMaterial) -> bool {
+        self.handle == handle
+            && self.asset_version == material.asset_version
+            && self.asset_identity == material.asset_identity
+            && self.material_version == material.version
+            && self.bind_group_id == material.bind_group_id
+    }
+}
+
 /// Attempt-owned immutable CPU recipe copied from one coherent Material read
 /// window.
 ///
@@ -1130,6 +1152,70 @@ impl ResourceManager {
         }
     }
 
+    /// Capture and prepare one graph-owned candidate while this manager stays
+    /// exclusively borrowed. The veto callback sees only the frozen recipe;
+    /// it can detect shared-buffer conflicts but cannot mutate this manager.
+    /// Exact shared proofs stay local to this call, and all postflight/owner
+    /// publication gates remain the graph coordinator's responsibility.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_and_prepare_planned_material_candidate(
+        &mut self,
+        batch: &mut PlannedMaterialCandidateBatch,
+        handle: MaterialHandle,
+        asset_version: u32,
+        asset_identity: u64,
+        material_version: u64,
+        material: &Material,
+        topology: &[TextureSource],
+        recipe: &mut PlannedMaterialRecipe,
+        textures: &[PlannedMaterialTexture],
+        accept_recipe: impl FnOnce(&PlannedMaterialRecipe) -> bool,
+    ) -> Result<Option<PlannedMaterialCandidateId>, PlannedMaterialRecipeCaptureError> {
+        let (pipeline, canonical, shared) = self
+            .exact_material_preparation_cache(
+                handle,
+                asset_version,
+                asset_identity,
+                material_version,
+                textures,
+            )
+            .map_or((None, None, None), |(pipeline, canonical, shared)| {
+                (Some(pipeline), canonical, shared)
+            });
+        let proof = shared.and_then(|cache| {
+            let resident = self.resources.material(handle)?;
+            Some(OwnedSharedMaterialProof {
+                handle,
+                asset_version: resident.asset_version,
+                asset_identity: resident.asset_identity,
+                material_version: resident.version,
+                bind_group_id: resident.bind_group_id,
+                cache,
+            })
+        });
+        recipe.capture(
+            material,
+            material_version,
+            topology,
+            pipeline,
+            canonical,
+            proof.as_ref().map(|proof| &proof.cache),
+        )?;
+        if !accept_recipe(recipe) {
+            return Ok(None);
+        }
+        Ok(Some(self.prepare_planned_material_candidate_impl(
+            batch,
+            handle,
+            asset_version,
+            asset_identity,
+            material_version,
+            recipe,
+            textures,
+            proof.as_ref(),
+        )))
+    }
+
     /// Build one unpublished exact Material candidate from retained CPU state.
     ///
     /// AssetStorage currency is owned by the graph coordinator's batched
@@ -1137,6 +1223,7 @@ impl ResourceManager {
     /// into the persistent Material cache. Ready Asset Textures must already
     /// have published an exact [`TextureBinding`](super::TextureBinding); an
     /// unavailable dependency retains the legacy lagging/fallback semantics.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_planned_material_candidate(
         &mut self,
@@ -1148,6 +1235,30 @@ impl ResourceManager {
         recipe: &PlannedMaterialRecipe,
         textures: &[PlannedMaterialTexture],
     ) -> PlannedMaterialCandidateId {
+        self.prepare_planned_material_candidate_impl(
+            batch,
+            handle,
+            asset_version,
+            asset_identity,
+            material_version,
+            recipe,
+            textures,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_planned_material_candidate_impl(
+        &mut self,
+        batch: &mut PlannedMaterialCandidateBatch,
+        handle: MaterialHandle,
+        asset_version: u32,
+        asset_identity: u64,
+        material_version: u64,
+        recipe: &PlannedMaterialRecipe,
+        textures: &[PlannedMaterialTexture],
+        proof: Option<&OwnedSharedMaterialProof>,
+    ) -> PlannedMaterialCandidateId {
         let candidate = if recipe.shared_fast_path {
             self.try_prepare_exact_shared_material(
                 batch,
@@ -1157,6 +1268,7 @@ impl ResourceManager {
                 material_version,
                 recipe.shared_storage.as_ref().expect("shared fast recipe"),
                 textures,
+                proof,
             )
             .unwrap_or_else(|| {
                 batch.push_unavailable(handle, asset_version, asset_identity, material_version)
@@ -1498,6 +1610,7 @@ impl ResourceManager {
         material_version: u64,
         snapshot: &SharedStorageMaterialBindingSnapshot,
         textures: &[PlannedMaterialTexture],
+        proof: Option<&OwnedSharedMaterialProof>,
     ) -> Option<PlannedMaterialCandidateId> {
         let incoming = SharedStorageMaterialStamp::capture(snapshot);
         let (expected_bind_group_id, uniform_id, storage_ids, private_uniform) = {
@@ -1505,10 +1618,20 @@ impl ResourceManager {
             if material.asset_version != asset_version
                 || material.asset_identity != asset_identity
                 || material.version != material_version
-                || !self
-                    .shared_storage_material_cache(material, textures)?
-                    .accepts(snapshot)
             {
+                return None;
+            }
+            // A proof can only originate inside the owned transaction above:
+            // no ResourceManager mutation or callback with manager access can
+            // intervene. Legacy/external candidates still perform the full
+            // independent physical proof here.
+            let exact = if let Some(proof) = proof {
+                proof.matches(handle, material) && proof.cache.accepts(snapshot)
+            } else {
+                self.shared_storage_material_cache(material, textures)?
+                    .accepts(snapshot)
+            };
+            if !exact {
                 return None;
             }
             let ids = material.resource_ids.as_slice();

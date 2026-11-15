@@ -104,27 +104,36 @@ fn prepare_shared_owner(
     handle: MaterialHandle,
     owner: u64,
 ) -> (bool, u64) {
+    prepare_shared_owner_textures(resources, material, handle, owner, &[])
+}
+
+fn prepare_shared_owner_textures(
+    resources: &mut ResourceManager,
+    material: &Material,
+    handle: MaterialHandle,
+    owner: u64,
+    textures: &[PlannedMaterialTexture],
+) -> (bool, u64) {
     let version = material.data.version();
-    let pipeline = resources
-        .exact_material_recipe_cache(handle, ASSET_VERSION, owner, version, &[])
-        .map(|(pipeline, _)| pipeline);
-    let shared =
-        resources.exact_shared_storage_material_cache(handle, ASSET_VERSION, owner, version, &[]);
+    let topology: Vec<_> = textures.iter().map(|texture| texture.source).collect();
     let mut recipe = PlannedMaterialRecipe::new();
-    recipe
-        .capture(material, version, &[], pipeline, None, shared.as_ref())
-        .expect("coherent shared-tail recipe");
-    let fast = recipe.shared_fast_path;
     let mut candidates = PlannedMaterialCandidateBatch::new();
-    let candidate = resources.prepare_planned_material_candidate(
-        &mut candidates,
-        handle,
-        ASSET_VERSION,
-        owner,
-        version,
-        &recipe,
-        &[],
-    );
+    let candidate = resources
+        .capture_and_prepare_planned_material_candidate(
+            &mut candidates,
+            handle,
+            ASSET_VERSION,
+            owner,
+            version,
+            material,
+            &topology,
+            &mut recipe,
+            textures,
+            |_| true,
+        )
+        .expect("coherent shared-tail capture")
+        .expect("accepted recipe");
+    let fast = recipe.shared_fast_path;
     resources.publish_planned_material_candidates(&mut candidates, &[true]);
     assert!(
         candidates.result(candidate),
@@ -416,4 +425,190 @@ fn shared_storage_cache_reuses_content_and_recovers_binding_lifecycle() {
     assert_shared_tail_uploaded(&resources, handle, &storage);
     assert!(prepare_shared_tail(&mut resources, &material, handle).0);
     assert_eq!(calls.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn owned_shared_capture_veto_precedes_upload_and_cache_eviction_recovers() {
+    let mut resources = shared_tail_resources();
+    resources.frame_index = 1;
+    let handle = MaterialHandle::from(KeyData::from_ffi((1u64 << 32) | 841));
+    let storage = [
+        Arc::new(SharedBuffer::new(
+            Arc::new(vec![1u32; 4]),
+            Some("owned frame"),
+        )),
+        Arc::new(SharedBuffer::new(
+            Arc::new(vec![2u32; 8]),
+            Some("owned probes"),
+        )),
+    ];
+    let material = Material::new_custom(SharedTailMaterial {
+        base: UnlitMaterial::new(glam::Vec4::ONE),
+        storage: storage.clone(),
+        define_calls: Default::default(),
+    });
+    let (_, original_group) = prepare_shared_tail(&mut resources, &material, handle);
+    let initial = storage[0].snapshot();
+    storage[0].publish(Arc::new(vec![9u32; 4]));
+    let mut recipe = PlannedMaterialRecipe::new();
+    let mut candidates = PlannedMaterialCandidateBatch::new();
+    let vetoed = resources
+        .capture_and_prepare_planned_material_candidate(
+            &mut candidates,
+            handle,
+            ASSET_VERSION,
+            ASSET_IDENTITY,
+            material.data.version(),
+            &material,
+            &[],
+            &mut recipe,
+            &[],
+            |recipe| {
+                assert!(
+                    recipe.shared_fast_path,
+                    "this rejects an actual warm shared recipe"
+                );
+                false
+            },
+        )
+        .expect("coherent capture");
+    assert!(vetoed.is_none());
+    assert!(
+        candidates.is_empty(),
+        "rejection precedes candidate staging"
+    );
+    assert_eq!(
+        resources
+            .get_gpu_buffer_by_cpu_id(initial.buffer().id)
+            .unwrap()
+            .last_uploaded_version,
+        initial.buffer().version,
+        "veto must not upload the newer shared payload"
+    );
+    assert_eq!(
+        resources.get_material(handle).unwrap().bind_group_id,
+        original_group
+    );
+    let (fast, updated_group) = prepare_shared_tail(&mut resources, &material, handle);
+    assert!(fast);
+    assert_eq!(updated_group, original_group);
+    assert_shared_tail_uploaded(&resources, handle, &storage);
+
+    // Destroy the actual resident Material and buffers between owned calls.
+    // No transient proof may survive and authorize this missing generation.
+    resources.resources.prune(2);
+    assert!(resources.get_material(handle).is_none());
+    assert!(
+        resources
+            .get_gpu_buffer_by_cpu_id(initial.buffer().id)
+            .is_none()
+    );
+    resources.frame_index = 2;
+    let (fast, recovered_group) = prepare_shared_tail(&mut resources, &material, handle);
+    assert!(!fast);
+    assert_ne!(recovered_group, original_group);
+    assert_shared_tail_uploaded(&resources, handle, &storage);
+}
+
+#[test]
+fn owned_shared_capture_reproves_rematerialized_texture_before_fast_reuse() {
+    use myth_assets::AssetServer;
+    use myth_resources::image::{Image, ImageDimension, PixelFormat};
+    use myth_resources::texture::Texture;
+    let mut resources = shared_tail_resources();
+    let assets = AssetServer::new();
+    let image = |size: u32| {
+        Image::new(
+            size,
+            size,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(vec![127; (size * size * 4) as usize]),
+        )
+    };
+    let image_handle = assets.images.add(image(4));
+    let texture = assets
+        .textures
+        .add(Texture::new_2d(Some("owned texture"), image_handle));
+    let handle = MaterialHandle::from(KeyData::from_ffi((1u64 << 32) | 842));
+    let base = UnlitMaterial::new(glam::Vec4::ONE);
+    base.set_map(Some(texture));
+    let material = Material::new_custom(SharedTailMaterial {
+        base,
+        storage: [
+            Arc::new(SharedBuffer::new(Arc::new(vec![1u32; 4]), Some("frame"))),
+            Arc::new(SharedBuffer::new(Arc::new(vec![2u32; 8]), Some("probes"))),
+        ],
+        define_calls: Default::default(),
+    });
+    let material_version = material.data.version();
+    let materialize = |resources: &mut ResourceManager| {
+        let state = crate::core::gpu::snapshot_asset_texture_state(&assets, texture);
+        let ready = state.ready.expect("ready source texture");
+        let prepared = resources.materialize_asset_texture_for_graph(&assets, ready);
+        PlannedMaterialTexture {
+            source: TextureSource::Asset(texture),
+            asset: Some(state),
+            physical: prepared
+                .texture
+                .as_ref()
+                .map(crate::core::gpu::MaterializedAssetTexture::physical_binding),
+        }
+    };
+    let first = [materialize(&mut resources)];
+    let (fast, first_group) =
+        prepare_shared_owner_textures(&mut resources, &material, handle, ASSET_IDENTITY, &first);
+    assert!(!fast);
+    assert!(
+        prepare_shared_owner_textures(&mut resources, &material, handle, ASSET_IDENTITY, &first).0
+    );
+    // Same-spec content/owner replacement advances the content generation,
+    // but its physical view allocation and the existing BindGroup stay valid.
+    assets.images.insert_ready(image_handle, image(4));
+    let content = [materialize(&mut resources)];
+    let first_binding = first[0].physical.expect("initial physical binding");
+    let content_binding = content[0].physical.expect("updated physical binding");
+    assert_eq!(
+        first_binding.generation_key.allocation,
+        content_binding.generation_key.allocation
+    );
+    assert_ne!(first_binding.generation_key, content_binding.generation_key);
+    let (fast, content_group) =
+        prepare_shared_owner_textures(&mut resources, &material, handle, ASSET_IDENTITY, &content);
+    assert!(
+        fast,
+        "same allocation content refresh preserves the warm binding"
+    );
+    assert_eq!(content_group, first_group);
+
+    // A real descriptor/size change must allocate a different physical image,
+    // so the owned transaction must independently prove/rebuild its binding.
+    assets.images.insert_ready(image_handle, image(8));
+    let second = [materialize(&mut resources)];
+    assert_ne!(
+        first_binding.generation_key.allocation,
+        second[0]
+            .physical
+            .expect("resized physical binding")
+            .generation_key
+            .allocation,
+        "the fixture must actually replace the texture allocation"
+    );
+    assert_ne!(
+        first[0].physical, second[0].physical,
+        "actual image owner rematerialization"
+    );
+    assert_eq!(
+        material.data.version(),
+        material_version,
+        "independent Texture change"
+    );
+    let (fast, second_group) =
+        prepare_shared_owner_textures(&mut resources, &material, handle, ASSET_IDENTITY, &second);
+    assert!(!fast, "old physical proof must not cross owned calls");
+    assert_ne!(second_group, first_group);
+    assert!(
+        prepare_shared_owner_textures(&mut resources, &material, handle, ASSET_IDENTITY, &second).0
+    );
 }
