@@ -401,7 +401,7 @@ pub struct App {
     render_settings: RendererSettings,
     max_frame_delta: Duration,
     #[cfg(not(target_arch = "wasm32"))]
-    window_size: Option<(u32, u32)>,
+    window_size: Option<winit::dpi::Size>,
     #[cfg(not(target_arch = "wasm32"))]
     window_icon: Option<winit::window::Icon>,
     #[cfg(target_os = "windows")]
@@ -467,7 +467,17 @@ impl App {
     /// Sets the initial logical size of the window (only effective for native, WASM is controlled by CSS).
     #[must_use]
     pub fn with_inner_size(mut self, width: u32, height: u32) -> Self {
-        self.window_size = Some((width, height));
+        self.window_size = Some(winit::dpi::LogicalSize::new(width, height).into());
+        self
+    }
+
+    /// Sets the initial physical pixel size of the native window's client area.
+    /// The window manager may still constrain the requested size. This and
+    /// [`Self::with_inner_size`] replace each other; the last call wins.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_physical_size(mut self, width: u32, height: u32) -> Self {
+        self.window_size = Some(winit::dpi::PhysicalSize::new(width, height).into());
         self
     }
 
@@ -592,7 +602,7 @@ struct AppRunner<H: AppHandler> {
     max_frame_delta: Duration,
 
     #[cfg(not(target_arch = "wasm32"))]
-    window_size: Option<(u32, u32)>,
+    window_size: Option<winit::dpi::Size>,
     #[cfg(not(target_arch = "wasm32"))]
     window_icon: Option<winit::window::Icon>,
     #[cfg(target_os = "windows")]
@@ -662,7 +672,7 @@ impl<H: AppHandler> AppRunner<H> {
         init_config: RendererInitConfig,
         render_settings: RendererSettings,
         max_frame_delta: Duration,
-        #[cfg(not(target_arch = "wasm32"))] window_size: Option<(u32, u32)>,
+        #[cfg(not(target_arch = "wasm32"))] window_size: Option<winit::dpi::Size>,
         #[cfg(target_arch = "wasm32")] canvas_id: Option<String>,
         #[cfg(target_arch = "wasm32")] web_lifecycle_wake: WebLifecycleWake,
     ) -> Self {
@@ -884,10 +894,12 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         }
         self.transition_lifecycle(lifecycle);
 
-        let (width, height) = self.window_size.unwrap_or((1280, 720));
+        let size = self
+            .window_size
+            .unwrap_or_else(|| winit::dpi::LogicalSize::new(1280, 720).into());
         let window_attributes = Window::default_attributes()
             .with_title(&self.title)
-            .with_inner_size(winit::dpi::LogicalSize::new(width, height))
+            .with_inner_size(size)
             .with_window_icon(self.window_icon.clone());
         #[cfg(target_os = "windows")]
         let defer_taskbar = self.window_icon.is_some() || self.taskbar_icon.is_some();
@@ -1299,6 +1311,23 @@ mod tests {
                 0.0
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_window_size_units_are_explicit_and_last_call_wins() {
+        use super::App;
+        use winit::dpi::{LogicalSize, PhysicalSize, Size};
+
+        assert_eq!(App::new().window_size, None);
+        let logical = App::new().with_inner_size(1440, 900);
+        assert_eq!(logical.window_size, Some(Size::Logical(LogicalSize::new(1440., 900.))));
+        assert_eq!(logical.window_size.unwrap().to_physical::<u32>(1.25), PhysicalSize::new(1800, 1125));
+        let physical = logical.with_physical_size(1440, 900);
+        assert_eq!(physical.window_size, Some(Size::Physical(PhysicalSize::new(1440, 900))));
+        assert_eq!(physical.window_size.unwrap().to_physical::<u32>(1.25), PhysicalSize::new(1440, 900));
+        assert_eq!(physical.with_inner_size(800, 600).window_size,
+            Some(Size::Logical(LogicalSize::new(800., 600.))));
     }
 
     #[test]
