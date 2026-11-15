@@ -756,11 +756,22 @@ pub enum RdgDetailPhase {
     PipelineFinalize,
     EncoderFinish,
     QueueSubmit,
+    GlobalReadCamera,
+    GlobalReadEnvironment,
+    GlobalReadLights,
+    GlobalUploadBatch,
+    GlobalUploadPreflight,
+    GlobalUploadCamera,
+    GlobalUploadEnvironment,
+    GlobalUploadLights,
+    GlobalQueueWriteCamera,
+    GlobalQueueWriteEnvironment,
+    GlobalQueueWriteLights,
 }
 
 #[cfg(feature = "rdg_bench_support")]
 impl RdgDetailPhase {
-    pub const COUNT: usize = 23;
+    pub const COUNT: usize = 34;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::GpuBackendSelection,
@@ -786,6 +797,17 @@ impl RdgDetailPhase {
         Self::PipelineFinalize,
         Self::EncoderFinish,
         Self::QueueSubmit,
+        Self::GlobalReadCamera,
+        Self::GlobalReadEnvironment,
+        Self::GlobalReadLights,
+        Self::GlobalUploadBatch,
+        Self::GlobalUploadPreflight,
+        Self::GlobalUploadCamera,
+        Self::GlobalUploadEnvironment,
+        Self::GlobalUploadLights,
+        Self::GlobalQueueWriteCamera,
+        Self::GlobalQueueWriteEnvironment,
+        Self::GlobalQueueWriteLights,
     ];
 
     const fn timing_index(self) -> usize {
@@ -813,8 +835,77 @@ impl RdgDetailPhase {
             Self::PipelineFinalize => 20,
             Self::EncoderFinish => 21,
             Self::QueueSubmit => 22,
+            Self::GlobalReadCamera => 23,
+            Self::GlobalReadEnvironment => 24,
+            Self::GlobalReadLights => 25,
+            Self::GlobalUploadBatch => 26,
+            Self::GlobalUploadPreflight => 27,
+            Self::GlobalUploadCamera => 28,
+            Self::GlobalUploadEnvironment => 29,
+            Self::GlobalUploadLights => 30,
+            Self::GlobalQueueWriteCamera => 31,
+            Self::GlobalQueueWriteEnvironment => 32,
+            Self::GlobalQueueWriteLights => 33,
         }
     }
+}
+
+/// One fixed Group 0 slot's actual snapshot write. Slots are camera,
+/// environment and directional lights in that order. `uploads` includes the
+/// initial mapped contents of create_buffer_init; queue_write_* counts only
+/// the Queue::write_buffer API itself, excluding resize and CPU bookkeeping.
+#[cfg(feature = "rdg_bench_support")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RdgGlobalBufferUploadSnapshot {
+    pub observed: bool,
+    pub cpu_id: u64,
+    pub version: u64,
+    pub byte_len: u64,
+    pub gpu_resource_id: u64,
+    pub previous_uploaded_version: Option<u64>,
+    pub capacity_before: Option<u64>,
+    pub hint_hit: bool,
+    pub creates: u32,
+    pub resizes: u32,
+    pub uploads: u32,
+    pub upload_bytes: u64,
+    pub queue_write_calls: u32,
+    pub queue_write_elapsed_ns: u64,
+}
+
+/// Attempt-owned fixed-width observations from live asset-texture
+/// materialization. These are CPU API intervals, not GPU completion times.
+#[cfg(feature = "rdg_bench_support")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RdgAssetTextureSnapshot {
+    pub resident_logical_imports: u64,
+    pub candidate_logical_imports: u64,
+    pub generic_logical_imports: u64,
+    pub unavailable_logical_imports: u64,
+    pub physical_new_allocations: u64,
+    pub physical_refreshes: u64,
+    pub create_texture_calls: u64,
+    pub create_view_calls: u64,
+    pub write_texture_calls: u64,
+    pub upload_bytes: u64,
+    pub selection_ns: u64,
+    pub postflight_ns: u64,
+    pub materialize_ns: u64,
+    pub publish_ns: u64,
+    pub layout_ns: u64,
+    pub data_access_wait_ns: u64,
+    pub create_texture_ns: u64,
+    pub create_view_ns: u64,
+    pub write_texture_ns: u64,
+}
+
+/// Slowest completed live pass prepare, with no per-pass allocation or log.
+#[cfg(feature = "rdg_bench_support")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RdgSlowPassPrepareSnapshot {
+    pub pass_index: usize,
+    pub pass_name: &'static str,
+    pub elapsed_ns: u64,
 }
 
 /// Actual mesh commands recorded by the common scene-submission execute path.
@@ -887,6 +978,12 @@ pub struct RdgFrameDiagnostics {
     mesh_submissions: RdgMeshSubmissionSnapshot,
     #[cfg(feature = "rdg_bench_support")]
     mesh_cohorts: RdgMeshCohortSnapshot,
+    #[cfg(feature = "rdg_bench_support")]
+    global_buffer_uploads: [RdgGlobalBufferUploadSnapshot; 3],
+    #[cfg(feature = "rdg_bench_support")]
+    asset_texture: RdgAssetTextureSnapshot,
+    #[cfg(feature = "rdg_bench_support")]
+    slowest_pass_prepare: Option<RdgSlowPassPrepareSnapshot>,
     target: Option<RdgRenderTargetKind>,
     flags: u8,
     #[cfg(feature = "rdg_bench_support")]
@@ -896,6 +993,25 @@ pub struct RdgFrameDiagnostics {
 }
 
 impl RdgFrameDiagnostics {
+    /// Actual camera/environment/directional-light writes for this attempt.
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub const fn global_buffer_uploads(&self) -> [RdgGlobalBufferUploadSnapshot; 3] {
+        self.global_buffer_uploads
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub const fn asset_texture(&self) -> RdgAssetTextureSnapshot {
+        self.asset_texture
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub const fn slowest_pass_prepare(&self) -> Option<RdgSlowPassPrepareSnapshot> {
+        self.slowest_pass_prepare
+    }
+
     /// Per-attempt counts collected without any additional resource traversal.
     /// These benchmark observations are not GPU upload or timing estimates.
     #[cfg(feature = "rdg_bench_support")]
@@ -1012,6 +1128,12 @@ impl RdgFrameDiagnostics {
             mesh_submissions: RdgMeshSubmissionSnapshot::default(),
             #[cfg(feature = "rdg_bench_support")]
             mesh_cohorts: RdgMeshCohortSnapshot::default(),
+            #[cfg(feature = "rdg_bench_support")]
+            global_buffer_uploads: [RdgGlobalBufferUploadSnapshot::default(); 3],
+            #[cfg(feature = "rdg_bench_support")]
+            asset_texture: RdgAssetTextureSnapshot::default(),
+            #[cfg(feature = "rdg_bench_support")]
+            slowest_pass_prepare: None,
             target: None,
             flags: 0,
             #[cfg(feature = "rdg_bench_support")]
@@ -1201,6 +1323,12 @@ pub(crate) struct RdgDiagnosticsRecorder {
     mesh_submissions: Cell<RdgMeshSubmissionSnapshot>,
     #[cfg(feature = "rdg_bench_support")]
     mesh_cohorts: Cell<RdgMeshCohortSnapshot>,
+    #[cfg(feature = "rdg_bench_support")]
+    global_buffer_uploads: Cell<[RdgGlobalBufferUploadSnapshot; 3]>,
+    #[cfg(feature = "rdg_bench_support")]
+    asset_texture: Cell<RdgAssetTextureSnapshot>,
+    #[cfg(feature = "rdg_bench_support")]
+    slowest_pass_prepare: Cell<Option<RdgSlowPassPrepareSnapshot>>,
     target: Cell<Option<RdgRenderTargetKind>>,
     flags: Cell<u8>,
     latest: Cell<Option<RdgFrameDiagnostics>>,
@@ -1241,6 +1369,12 @@ impl Default for RdgDiagnosticsRecorder {
             mesh_submissions: Cell::new(RdgMeshSubmissionSnapshot::default()),
             #[cfg(feature = "rdg_bench_support")]
             mesh_cohorts: Cell::new(RdgMeshCohortSnapshot::default()),
+            #[cfg(feature = "rdg_bench_support")]
+            global_buffer_uploads: Cell::new([RdgGlobalBufferUploadSnapshot::default(); 3]),
+            #[cfg(feature = "rdg_bench_support")]
+            asset_texture: Cell::new(RdgAssetTextureSnapshot::default()),
+            #[cfg(feature = "rdg_bench_support")]
+            slowest_pass_prepare: Cell::new(None),
             target: Cell::new(None),
             flags: Cell::new(0),
             latest: Cell::new(None),
@@ -1305,6 +1439,13 @@ impl RdgDiagnosticsRecorder {
             .set(RdgMeshSubmissionSnapshot::default());
         #[cfg(feature = "rdg_bench_support")]
         self.mesh_cohorts.set(RdgMeshCohortSnapshot::default());
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.global_buffer_uploads
+                .set([RdgGlobalBufferUploadSnapshot::default(); 3]);
+            self.asset_texture.set(RdgAssetTextureSnapshot::default());
+            self.slowest_pass_prepare.set(None);
+        }
         self.target.set(None);
         self.flags.set(0);
         #[cfg(feature = "rdg_bench_support")]
@@ -1438,6 +1579,54 @@ impl RdgDiagnosticsRecorder {
     pub(crate) fn record_render_world(&self, snapshot: RdgRenderWorldSnapshot) {
         self.assert_active();
         self.render_world.set(snapshot);
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn record_global_buffer_upload(
+        &self,
+        index: usize,
+        snapshot: RdgGlobalBufferUploadSnapshot,
+    ) {
+        self.assert_active();
+        let mut slots = self.global_buffer_uploads.get();
+        if let Some(slot) = slots.get_mut(index) {
+            *slot = snapshot;
+            self.global_buffer_uploads.set(slots);
+            let phase = [
+                RdgDetailPhase::GlobalQueueWriteCamera,
+                RdgDetailPhase::GlobalQueueWriteEnvironment,
+                RdgDetailPhase::GlobalQueueWriteLights,
+            ][index];
+            self.record_detail_elapsed(phase, snapshot.queue_write_elapsed_ns);
+        }
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn record_asset_texture(&self, snapshot: RdgAssetTextureSnapshot) {
+        self.assert_active();
+        self.asset_texture.set(snapshot);
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn record_pass_prepare(
+        &self,
+        pass_index: usize,
+        pass_name: &'static str,
+        elapsed_ns: u64,
+    ) {
+        self.assert_active();
+        if self
+            .slowest_pass_prepare
+            .get()
+            .is_none_or(|previous| elapsed_ns > previous.elapsed_ns)
+        {
+            self.slowest_pass_prepare
+                .set(Some(RdgSlowPassPrepareSnapshot {
+                    pass_index,
+                    pass_name,
+                    elapsed_ns,
+                }));
+        }
     }
 
     #[cfg(feature = "rdg_bench_support")]
@@ -1718,6 +1907,12 @@ impl RdgDiagnosticsRecorder {
             mesh_submissions: self.mesh_submissions.get(),
             #[cfg(feature = "rdg_bench_support")]
             mesh_cohorts: self.mesh_cohorts.get(),
+            #[cfg(feature = "rdg_bench_support")]
+            global_buffer_uploads: self.global_buffer_uploads.get(),
+            #[cfg(feature = "rdg_bench_support")]
+            asset_texture: self.asset_texture.get(),
+            #[cfg(feature = "rdg_bench_support")]
+            slowest_pass_prepare: self.slowest_pass_prepare.get(),
             target: self.target.get(),
             flags: self.flags.get() | if panicked { FLAG_PANICKED } else { 0 },
             #[cfg(feature = "rdg_bench_support")]

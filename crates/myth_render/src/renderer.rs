@@ -266,6 +266,68 @@ fn camera_for_render_path(mut camera: RenderCamera, render_path: RenderPath) -> 
     camera
 }
 
+/// O(1) pipeline/module ownership counts for correlating diagnostic attempts.
+/// Counts include all views using this renderer, not only its main surface.
+#[cfg(feature = "rdg_bench_support")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RdgPipelineCacheSnapshot {
+    render_pipeline_count: usize,
+    compute_pipeline_count: usize,
+    shader_module_count: usize,
+    pipeline_settings_version: u64,
+    mipmap_pipeline_count: usize,
+    mipmap_pipeline_builds: u64,
+    mipmap_shader_builds: u64,
+    mipmap_last_pipeline_format: Option<wgpu::TextureFormat>,
+    mipmap_pipeline_factory_ns: u64,
+    mipmap_static_resource_factory_ns: u64,
+}
+
+#[cfg(feature = "rdg_bench_support")]
+impl RdgPipelineCacheSnapshot {
+    #[must_use]
+    pub const fn render_pipeline_count(self) -> usize {
+        self.render_pipeline_count
+    }
+
+    #[must_use]
+    pub const fn compute_pipeline_count(self) -> usize {
+        self.compute_pipeline_count
+    }
+
+    #[must_use]
+    pub const fn shader_module_count(self) -> usize {
+        self.shader_module_count
+    }
+
+    #[must_use]
+    pub const fn pipeline_settings_version(self) -> u64 {
+        self.pipeline_settings_version
+    }
+
+    /// MipmapGenerator owns a separate per-format factory, outside PipelineCache.
+    pub const fn mipmap_pipeline_count(self) -> usize {
+        self.mipmap_pipeline_count
+    }
+    pub const fn mipmap_pipeline_builds(self) -> u64 {
+        self.mipmap_pipeline_builds
+    }
+    pub const fn mipmap_shader_builds(self) -> u64 {
+        self.mipmap_shader_builds
+    }
+    pub const fn mipmap_last_pipeline_format(self) -> Option<wgpu::TextureFormat> {
+        self.mipmap_last_pipeline_format
+    }
+    /// Cumulative CPU factory wall time, including pipeline-layout creation.
+    pub const fn mipmap_pipeline_factory_ns(self) -> u64 {
+        self.mipmap_pipeline_factory_ns
+    }
+    /// Cumulative shader/layout/sampler factory wall time.
+    pub const fn mipmap_static_resource_factory_ns(self) -> u64 {
+        self.mipmap_static_resource_factory_ns
+    }
+}
+
 /// The main renderer responsible for GPU rendering operations.
 ///
 /// The renderer manages the complete rendering pipeline including:
@@ -2016,6 +2078,25 @@ impl Renderer {
     /// Only available after renderer initialization.
     pub fn wgpu_ctx(&self) -> Option<&WgpuContext> {
         self.context.as_ref().map(|s| &s.wgpu_ctx)
+    }
+
+    /// Snapshot retained pipeline/module counts without traversing resources.
+    /// A count increase proves creation, but does not isolate driver CPU time.
+    #[cfg(feature = "rdg_bench_support")]
+    #[must_use]
+    pub fn rdg_pipeline_cache_snapshot(&self) -> Option<RdgPipelineCacheSnapshot> {
+        self.context.as_ref().map(|state| RdgPipelineCacheSnapshot {
+            render_pipeline_count: state.pipeline_cache.render_pipeline_count(),
+            compute_pipeline_count: state.pipeline_cache.compute_pipeline_count(),
+            shader_module_count: state.shader_manager.module_count(),
+            pipeline_settings_version: state.wgpu_ctx.pipeline_settings_version,
+            mipmap_pipeline_count: state.mipmap_pass.generator().bench_snapshot().0,
+            mipmap_pipeline_builds: state.mipmap_pass.generator().bench_snapshot().1,
+            mipmap_shader_builds: state.mipmap_pass.generator().bench_snapshot().2,
+            mipmap_last_pipeline_format: state.mipmap_pass.generator().bench_snapshot().3,
+            mipmap_pipeline_factory_ns: state.mipmap_pass.generator().bench_snapshot().4,
+            mipmap_static_resource_factory_ns: state.mipmap_pass.generator().bench_snapshot().5,
+        })
     }
 
     /// Returns the immutable GPU-driven capability snapshot captured during

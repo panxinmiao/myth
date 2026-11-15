@@ -6,6 +6,9 @@
 //! graph attempt. Physical buffers and the finalized bind group are retained
 //! only after that demand survives DPE.
 
+#[cfg(feature = "rdg_bench_support")]
+use super::diagnostics::{RdgDetailPhase, RdgDiagnosticsRecorder};
+
 use myth_resources::buffer::{CpuBuffer, CpuBufferStamp, GpuData};
 use myth_resources::uniforms::{EnvironmentUniforms, GpuLightStorage, RenderStateUniforms};
 
@@ -230,6 +233,7 @@ impl GlobalStateAttempt {
         &mut self,
         sources: GlobalStateSources<'_>,
         uploads: &mut BufferUploadContext<'_>,
+        #[cfg(feature = "rdg_bench_support")] diagnostics: Option<&RdgDiagnosticsRecorder>,
     ) -> Result<(), GlobalStateMaterializationFailure> {
         let Some(live_key) = self.live_key else {
             return Ok(());
@@ -248,9 +252,24 @@ impl GlobalStateAttempt {
 
         // Hold all three guards through validation and upload. A CPU writer
         // cannot produce a split Group 0 snapshot while this batch is active.
-        let (camera_stamp, camera) = sources.camera.read_stamped();
-        let (environment_stamp, environment) = sources.environment.read_stamped();
-        let (directional_stamp, directional_lights) = sources.directional_lights.read_stamped();
+        let (camera_stamp, camera) = {
+            #[cfg(feature = "rdg_bench_support")]
+            let _timing =
+                diagnostics.map(|recorder| recorder.detail_timer(RdgDetailPhase::GlobalReadCamera));
+            sources.camera.read_stamped()
+        };
+        let (environment_stamp, environment) = {
+            #[cfg(feature = "rdg_bench_support")]
+            let _timing = diagnostics
+                .map(|recorder| recorder.detail_timer(RdgDetailPhase::GlobalReadEnvironment));
+            sources.environment.read_stamped()
+        };
+        let (directional_stamp, directional_lights) = {
+            #[cfg(feature = "rdg_bench_support")]
+            let _timing =
+                diagnostics.map(|recorder| recorder.detail_timer(RdgDetailPhase::GlobalReadLights));
+            sources.directional_lights.read_stamped()
+        };
         if camera_stamp != plan.camera
             || environment_stamp != plan.environment
             || directional_stamp != plan.directional_lights
@@ -259,28 +278,38 @@ impl GlobalStateAttempt {
             return Err(GlobalStateMaterializationFailure::SnapshotDrift);
         }
 
+        #[cfg(feature = "rdg_bench_support")]
+        let upload_timing =
+            diagnostics.map(|recorder| recorder.detail_timer(RdgDetailPhase::GlobalUploadBatch));
         let Some([camera_buffer, environment_buffer, directional_buffer]) = uploads
-            .materialize_hinted_buffer_snapshot_batch([
-                HintedBufferSnapshotInput {
-                    stamp: camera_stamp,
-                    bytes: camera.as_bytes(),
-                    cached_handle: sources.camera.gpu_handle(),
-                },
-                HintedBufferSnapshotInput {
-                    stamp: environment_stamp,
-                    bytes: environment.as_bytes(),
-                    cached_handle: sources.environment.gpu_handle(),
-                },
-                HintedBufferSnapshotInput {
-                    stamp: directional_stamp,
-                    bytes: directional_lights.as_bytes(),
-                    cached_handle: sources.directional_lights.gpu_handle(),
-                },
-            ])
+            .materialize_hinted_buffer_snapshot_batch(
+                [
+                    HintedBufferSnapshotInput {
+                        stamp: camera_stamp,
+                        bytes: camera.as_bytes(),
+                        cached_handle: sources.camera.gpu_handle(),
+                    },
+                    HintedBufferSnapshotInput {
+                        stamp: environment_stamp,
+                        bytes: environment.as_bytes(),
+                        cached_handle: sources.environment.gpu_handle(),
+                    },
+                    HintedBufferSnapshotInput {
+                        stamp: directional_stamp,
+                        bytes: directional_lights.as_bytes(),
+                        cached_handle: sources.directional_lights.gpu_handle(),
+                    },
+                ],
+                #[cfg(feature = "rdg_bench_support")]
+                diagnostics,
+            )
         else {
             self.prepared.record_failure();
             return Err(GlobalStateMaterializationFailure::ConflictingPhysicalState);
         };
+
+        #[cfg(feature = "rdg_bench_support")]
+        drop(upload_timing);
 
         // Publish cached handles only after the complete atomic batch has
         // materialized exactly. Subsequent warm attempts can then bypass the
@@ -411,7 +440,12 @@ mod tests {
             &mut resources.resources,
             &resources.internal_textures,
         );
-        graph.materialize_live_global_state(sources.get(), &mut uploads)
+        graph.materialize_live_global_state(
+            sources.get(),
+            &mut uploads,
+            #[cfg(feature = "rdg_bench_support")]
+            None,
+        )
     }
 
     fn live_graph<'a>(

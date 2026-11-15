@@ -1,5 +1,7 @@
 //! GPU-side asset arenas and reverse indices.
 
+#[cfg(feature = "rdg_bench_support")]
+use crate::graph::core::RdgGlobalBufferUploadSnapshot;
 use std::{mem::size_of, num::NonZeroU32};
 
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -1519,6 +1521,28 @@ impl GpuResourceStore {
         buffer_ref: &BufferRef,
         data: &[u8],
     ) -> (GpuBufferHandle, EnsureResult) {
+        self.write_buffer_observed(
+            device,
+            queue,
+            frame_index,
+            buffer_ref,
+            data,
+            #[cfg(feature = "rdg_bench_support")]
+            None,
+        )
+    }
+
+    fn write_buffer_observed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame_index: u64,
+        buffer_ref: &BufferRef,
+        data: &[u8],
+        #[cfg(feature = "rdg_bench_support")] mut observation: Option<
+            &mut RdgGlobalBufferUploadSnapshot,
+        >,
+    ) -> (GpuBufferHandle, EnsureResult) {
         let cpu_id = buffer_ref.id();
 
         if let Some(&handle) = self.buffer_index.get(&cpu_id) {
@@ -1527,9 +1551,20 @@ impl GpuResourceStore {
             {
                 let mut was_recreated = false;
 
+                #[cfg(feature = "rdg_bench_support")]
+                if let Some(observation) = observation.as_deref_mut() {
+                    observation.previous_uploaded_version = Some(gpu_buf.last_uploaded_version);
+                    observation.capacity_before = Some(gpu_buf.size);
+                }
                 if buffer_ref.version > gpu_buf.last_uploaded_version {
                     let old_id = gpu_buf.id;
-                    was_recreated = gpu_buf.write_to_gpu(device, queue, data);
+                    was_recreated = gpu_buf.write_to_gpu_observed(
+                        device,
+                        queue,
+                        data,
+                        #[cfg(feature = "rdg_bench_support")]
+                        observation.as_deref_mut(),
+                    );
                     if !was_recreated && gpu_buf.id != old_id {
                         was_recreated = true;
                     }
@@ -1542,6 +1577,13 @@ impl GpuResourceStore {
         }
 
         let mut buf = GpuBuffer::new(device, cpu_id, data, buffer_ref.usage, buffer_ref.label());
+        #[cfg(feature = "rdg_bench_support")]
+        if let Some(observation) = observation {
+            // Initial contents use create_buffer_init, not Queue::write_buffer.
+            observation.creates = 1;
+            observation.uploads = 1;
+            observation.upload_bytes = data.len() as u64;
+        }
         buf.last_uploaded_version = buffer_ref.version;
         buf.last_used_frame = frame_index;
         let phys_id = buf.id;
@@ -1563,6 +1605,9 @@ impl GpuResourceStore {
         stamp: CpuBufferStamp,
         data: &[u8],
         cached_handle: Option<GpuBufferHandle>,
+        #[cfg(feature = "rdg_bench_support")] mut observation: Option<
+            &mut RdgGlobalBufferUploadSnapshot,
+        >,
     ) -> (GpuBufferHandle, EnsureResult) {
         if let Some(handle) = cached_handle
             && let Some(gpu_buf) = self.gpu_buffers.get_mut(handle)
@@ -1572,10 +1617,22 @@ impl GpuResourceStore {
             {
                 self.hinted_buffer_write_hits = self.hinted_buffer_write_hits.saturating_add(1);
             }
+            #[cfg(feature = "rdg_bench_support")]
+            if let Some(observation) = observation.as_deref_mut() {
+                observation.hint_hit = true;
+                observation.previous_uploaded_version = Some(gpu_buf.last_uploaded_version);
+                observation.capacity_before = Some(gpu_buf.size);
+            }
             let mut was_recreated = false;
             if stamp.version > gpu_buf.last_uploaded_version {
                 let old_id = gpu_buf.id;
-                was_recreated = gpu_buf.write_to_gpu(device, queue, data);
+                was_recreated = gpu_buf.write_to_gpu_observed(
+                    device,
+                    queue,
+                    data,
+                    #[cfg(feature = "rdg_bench_support")]
+                    observation.as_deref_mut(),
+                );
                 if !was_recreated && gpu_buf.id != old_id {
                     was_recreated = true;
                 }
@@ -1587,7 +1644,15 @@ impl GpuResourceStore {
 
         let buffer_ref =
             BufferRef::with_fixed_id(stamp.id, stamp.size, stamp.usage, stamp.version, None);
-        self.write_buffer(device, queue, frame_index, &buffer_ref, data)
+        self.write_buffer_observed(
+            device,
+            queue,
+            frame_index,
+            &buffer_ref,
+            data,
+            #[cfg(feature = "rdg_bench_support")]
+            observation,
+        )
     }
 
     pub(super) fn write_uniform_slot(

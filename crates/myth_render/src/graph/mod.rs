@@ -51,7 +51,10 @@ pub use core::{
     RdgSceneSubmissionSelectionReason, RdgSurfaceAcquireFailure,
 };
 #[cfg(feature = "rdg_bench_support")]
-pub use core::{RdgDetailPhase, RdgGpuFrameTimings, RdgGpuPassTiming};
+pub use core::{
+    RdgAssetTextureSnapshot, RdgDetailPhase, RdgGlobalBufferUploadSnapshot, RdgGpuFrameTimings,
+    RdgGpuPassTiming, RdgSlowPassPrepareSnapshot,
+};
 pub use extracted::{ExtractedRenderItem, ExtractedScene, ExtractedSkeleton, ItemShaderFeatures};
 pub use frame::{RenderFrame, RenderIntent, RenderKey, RenderLists, ShadowRenderIntent};
 #[cfg(feature = "debug_view")]

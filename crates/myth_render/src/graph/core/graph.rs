@@ -4129,14 +4129,20 @@ impl<'a> RenderGraph<'a> {
         &mut self,
         sources: GlobalStateSources<'_>,
         uploads: &mut BufferUploadContext<'_>,
+        #[cfg(feature = "rdg_bench_support")] diagnostics: Option<
+            &RdgDiagnosticsRecorder,
+        >,
     ) -> Result<(), GlobalStateMaterializationFailure> {
         assert!(
             self.storage.compile_phase.topology_compiled(),
             "Global State materialization requires a compiled graph"
         );
-        self.storage
-            .global_state_attempt
-            .materialize_live(sources, uploads)
+        self.storage.global_state_attempt.materialize_live(
+            sources,
+            uploads,
+            #[cfg(feature = "rdg_bench_support")]
+            diagnostics,
+        )
     }
 
     /// Key authorized for ResourceManager Group 0 finalization after exact

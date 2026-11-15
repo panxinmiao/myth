@@ -169,6 +169,16 @@ struct MipmapStaticResources {
 pub struct MipmapGenerator {
     static_resources: Option<MipmapStaticResources>,
     pipelines: FxHashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    #[cfg(feature = "rdg_bench_support")]
+    pipeline_builds: u64,
+    #[cfg(feature = "rdg_bench_support")]
+    shader_builds: u64,
+    #[cfg(feature = "rdg_bench_support")]
+    last_pipeline_format: Option<wgpu::TextureFormat>,
+    #[cfg(feature = "rdg_bench_support")]
+    pipeline_factory_ns: u64,
+    #[cfg(feature = "rdg_bench_support")]
+    static_resource_factory_ns: u64,
 }
 
 impl MipmapGenerator {
@@ -179,7 +189,31 @@ impl MipmapGenerator {
         Self {
             static_resources: None,
             pipelines: FxHashMap::default(),
+            #[cfg(feature = "rdg_bench_support")]
+            pipeline_builds: 0,
+            #[cfg(feature = "rdg_bench_support")]
+            shader_builds: 0,
+            #[cfg(feature = "rdg_bench_support")]
+            last_pipeline_format: None,
+            #[cfg(feature = "rdg_bench_support")]
+            pipeline_factory_ns: 0,
+            #[cfg(feature = "rdg_bench_support")]
+            static_resource_factory_ns: 0,
         }
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn bench_snapshot(
+        &self,
+    ) -> (usize, u64, u64, Option<wgpu::TextureFormat>, u64, u64) {
+        (
+            self.pipelines.len(),
+            self.pipeline_builds,
+            self.shader_builds,
+            self.last_pipeline_format,
+            self.pipeline_factory_ns,
+            self.static_resource_factory_ns,
+        )
     }
 
     fn ensure_static_resources(&mut self, device: &wgpu::Device) {
@@ -187,6 +221,8 @@ impl MipmapGenerator {
             return;
         }
 
+        #[cfg(feature = "rdg_bench_support")]
+        let factory_started = web_time::Instant::now();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Mipmap Blit Shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
@@ -231,6 +267,12 @@ impl MipmapGenerator {
             sampler,
             shader,
         });
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            self.shader_builds += 1;
+            self.static_resource_factory_ns +=
+                factory_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        }
     }
 
     fn create_pipeline(
@@ -283,8 +325,17 @@ impl MipmapGenerator {
     pub fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if !self.pipelines.contains_key(&format) {
             self.ensure_static_resources(device);
+            #[cfg(feature = "rdg_bench_support")]
+            let factory_started = web_time::Instant::now();
             let pipeline = self.create_pipeline(device, format);
             self.pipelines.insert(format, pipeline);
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                self.pipeline_builds += 1;
+                self.last_pipeline_format = Some(format);
+                self.pipeline_factory_ns +=
+                    factory_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            }
         }
     }
 

@@ -14,6 +14,14 @@ use myth_resources::texture::{Texture, TextureSampler, TextureSource};
 
 use super::environment::snapshot_ready_asset_texture_source;
 use super::{GpuResourceStore, MipmapRequest, ResourceManager};
+#[cfg(feature = "rdg_bench_support")]
+#[path = "texture_bench.rs"]
+mod bench;
+#[cfg(feature = "rdg_bench_support")]
+pub(crate) use bench::{
+    AssetTextureBenchScope, asset_texture_bench_elapsed, asset_texture_bench_merge,
+    asset_texture_bench_record, asset_texture_bench_start,
+};
 
 /// Texture resource mapping
 ///
@@ -466,6 +474,8 @@ impl GpuImage {
         image_version: u32,
         image_identity: u64,
     ) -> Self {
+        #[cfg(feature = "rdg_bench_support")]
+        let create_started = asset_texture_bench_start();
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: spec.extent,
@@ -477,9 +487,17 @@ impl GpuImage {
             view_formats: &[],
         });
 
+        #[cfg(feature = "rdg_bench_support")]
+        asset_texture_bench_record(|stats| {
+            stats.physical_new_allocations += 1;
+            stats.create_texture_calls += 1;
+            stats.create_texture_ns += asset_texture_bench_elapsed(create_started);
+        });
         let uploaded_mips = Self::upload_data(queue, &texture, image);
         let authored_mip_count = cpu_authored_mip_count(image).unwrap_or(1);
 
+        #[cfg(feature = "rdg_bench_support")]
+        let view_started = asset_texture_bench_start();
         let default_view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: None,
             format: Some(spec.format),
@@ -487,6 +505,11 @@ impl GpuImage {
             ..Default::default()
         });
 
+        #[cfg(feature = "rdg_bench_support")]
+        asset_texture_bench_record(|stats| {
+            stats.create_view_calls += 1;
+            stats.create_view_ns += asset_texture_bench_elapsed(view_started);
+        });
         let generation_id = generate_gpu_resource_id();
         let submitted_mipmap_generation = Arc::new(AtomicU64::new(
             if spec.mip_count <= 1 || uploaded_mips == spec.mip_count {
@@ -575,6 +598,8 @@ impl GpuImage {
         image_identity: u64,
     ) {
         if self.image_version != image_version || self.image_identity != image_identity {
+            #[cfg(feature = "rdg_bench_support")]
+            asset_texture_bench_record(|stats| stats.physical_refreshes += 1);
             let uploaded_mips = Self::upload_data(queue, &self.texture, image);
             self.authored_mip_count = cpu_authored_mip_count(image).unwrap_or(1);
             self.image_version = image_version;
@@ -584,7 +609,14 @@ impl GpuImage {
     }
 
     fn upload_data(queue: &wgpu::Queue, texture: &wgpu::Texture, image: &Image) -> u32 {
-        let Some(layout) = CpuMipLayout::from_image(image) else {
+        #[cfg(feature = "rdg_bench_support")]
+        let layout_started = asset_texture_bench_start();
+        let layout = CpuMipLayout::from_image(image);
+        #[cfg(feature = "rdg_bench_support")]
+        asset_texture_bench_record(|stats| {
+            stats.layout_ns += asset_texture_bench_elapsed(layout_started)
+        });
+        let Some(layout) = layout else {
             log::error!("invalid tightly packed CPU image layout; texture upload refused");
             return 0;
         };
@@ -592,9 +624,22 @@ impl GpuImage {
             log::error!("CPU image mip chain exceeds physical allocation; upload refused");
             return 0;
         }
-        image
+        #[cfg(feature = "rdg_bench_support")]
+        let data_started = asset_texture_bench_start();
+        #[cfg(feature = "rdg_bench_support")]
+        let mut data_entered = false;
+        let uploaded = image
             .with_data(|data| {
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    data_entered = true;
+                    asset_texture_bench_record(|stats| {
+                        stats.data_access_wait_ns += asset_texture_bench_elapsed(data_started)
+                    });
+                }
                 for mip in &layout.uploads {
+                    #[cfg(feature = "rdg_bench_support")]
+                    let write_started = asset_texture_bench_start();
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture,
@@ -610,10 +655,25 @@ impl GpuImage {
                         },
                         mip.extent,
                     );
+                    #[cfg(feature = "rdg_bench_support")]
+                    asset_texture_bench_record(|stats| {
+                        stats.write_texture_calls += 1;
+                        stats.upload_bytes += u64::from(mip.bytes_per_row)
+                            * u64::from(mip.extent.height)
+                            * u64::from(mip.extent.depth_or_array_layers);
+                        stats.write_texture_ns += asset_texture_bench_elapsed(write_started);
+                    });
                 }
                 layout.uploads.len() as u32
             })
-            .unwrap_or(0)
+            .unwrap_or(0);
+        #[cfg(feature = "rdg_bench_support")]
+        if !data_entered {
+            asset_texture_bench_record(|stats| {
+                stats.data_access_wait_ns += asset_texture_bench_elapsed(data_started)
+            });
+        }
+        uploaded
     }
 }
 

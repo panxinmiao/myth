@@ -47,6 +47,11 @@ impl MipmapFeature {
         MipmapSnapshot::from_requests(resource_manager.take_mipmap_requests())
     }
 
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn generator(&self) -> &MipmapGenerator {
+        &self.generator
+    }
+
     pub(crate) fn generator_mut(&mut self) -> &mut MipmapGenerator {
         &mut self.generator
     }

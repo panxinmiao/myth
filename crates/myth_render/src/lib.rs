@@ -51,6 +51,8 @@ pub use graph::passes::{
     GaussianShadowAtlasDepthReadback, GaussianShadowAtlasReadback,
     GaussianShadowAtlasReadbackError, GaussianShadowAtlasReadbackRequestId,
 };
+#[cfg(feature = "rdg_bench_support")]
+pub use renderer::RdgPipelineCacheSnapshot;
 pub use renderer::Renderer;
 #[cfg(feature = "3dgs")]
 pub use settings::GaussianLodPolicy;

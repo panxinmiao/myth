@@ -14,11 +14,17 @@ use myth_assets::AssetServer;
 use myth_resources::texture::TextureSampler;
 use rustc_hash::FxHashMap;
 
+#[cfg(feature = "rdg_bench_support")]
+use super::RdgAssetTextureSnapshot;
 use crate::core::ResourceManager;
 use crate::core::gpu::{
     AssetTextureCandidateBatch, AssetTextureCandidateId, AssetTextureMaterialization,
     AssetTextureSnapshot, ExactAssetTextureResidency, MaterializedAssetTexture, MipmapRequest,
     Tracked,
+};
+#[cfg(feature = "rdg_bench_support")]
+use crate::core::gpu::{
+    asset_texture_bench_elapsed, asset_texture_bench_merge, asset_texture_bench_start,
 };
 use crate::graph::asset_texture_batch::{AssetTextureBatch, AssetTextureBatchId};
 use crate::graph::capacity::{
@@ -487,6 +493,10 @@ impl AssetTextureImportStore {
         debug_assert!(self.live_current.is_empty());
         debug_assert!(self.candidate_current.is_empty());
         debug_assert!(self.candidates.is_empty());
+        #[cfg(feature = "rdg_bench_support")]
+        let mut bench = RdgAssetTextureSnapshot::default();
+        #[cfg(feature = "rdg_bench_support")]
+        let selection_started = asset_texture_bench_start();
 
         for index in 0..self.entries.len() {
             let id = AssetTextureImportId::from_index(index);
@@ -502,12 +512,21 @@ impl AssetTextureImportStore {
                 // All built-in production imports carry an owner plan.
                 let result =
                     resource_manager.materialize_asset_texture_for_graph(assets, entry.snapshot);
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    bench.generic_logical_imports += 1;
+                    bench.unavailable_logical_imports += u64::from(result.texture.is_none());
+                }
                 assert!(entry.materialization.set(result).is_ok());
                 continue;
             };
             let Some((texture, image)) = owner_plans.ready_owners(owner_plan, entry.snapshot)
             else {
                 owner_plans.publish_physical_binding(owner_plan, entry.snapshot, None);
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    bench.unavailable_logical_imports += 1;
+                }
                 assert!(
                     entry
                         .materialization
@@ -531,20 +550,37 @@ impl AssetTextureImportStore {
                 self.candidate_current.push(false);
                 LiveAssetTexturePath::Candidate(candidate)
             };
+            #[cfg(feature = "rdg_bench_support")]
+            match path {
+                LiveAssetTexturePath::Resident(_) => bench.resident_logical_imports += 1,
+                LiveAssetTexturePath::Candidate(_) => bench.candidate_logical_imports += 1,
+            }
             self.live_imports.push(id);
             self.live_owner_plans.push(owner_plan);
             self.live_paths.push(path);
         }
 
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            bench.selection_ns += asset_texture_bench_elapsed(selection_started);
+        }
         after_candidates(resource_manager);
 
         if !self.live_paths.is_empty() {
+            #[cfg(feature = "rdg_bench_support")]
+            let postflight_started = asset_texture_bench_start();
             self.live_current.extend(
                 owner_plans
                     .postflight_selected(assets, &self.live_owner_plans)
                     .iter()
                     .copied(),
             );
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                bench.postflight_ns += asset_texture_bench_elapsed(postflight_started);
+            }
+            #[cfg(feature = "rdg_bench_support")]
+            let materialize_started = asset_texture_bench_start();
             let mut uploaded_any = false;
             for index in 0..self.live_paths.len() {
                 if !self.live_current[index] {
@@ -567,8 +603,14 @@ impl AssetTextureImportStore {
                 );
                 self.candidate_current[candidate.index()] = true;
             }
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                bench.materialize_ns += asset_texture_bench_elapsed(materialize_started);
+            }
             after_materialize(resource_manager);
             if uploaded_any {
+                #[cfg(feature = "rdg_bench_support")]
+                let postflight_started = asset_texture_bench_start();
                 let upload_current =
                     owner_plans.postflight_selected(assets, &self.live_owner_plans);
                 for (current, upload_current) in
@@ -576,7 +618,13 @@ impl AssetTextureImportStore {
                 {
                     *current &= *upload_current;
                 }
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    bench.postflight_ns += asset_texture_bench_elapsed(postflight_started);
+                }
             }
+            #[cfg(feature = "rdg_bench_support")]
+            let publish_started = asset_texture_bench_start();
             for (live_index, &path) in self.live_paths.iter().enumerate() {
                 if let LiveAssetTexturePath::Candidate(candidate) = path {
                     self.candidate_current[candidate.index()] &= self.live_current[live_index];
@@ -605,6 +653,10 @@ impl AssetTextureImportStore {
                         self.candidates.take_result(candidate)
                     }
                 };
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    bench.unavailable_logical_imports += u64::from(result.texture.is_none());
+                }
                 owner_plans.publish_physical_binding(
                     self.live_owner_plans[index],
                     self.entries[import.index()].snapshot,
@@ -621,8 +673,14 @@ impl AssetTextureImportStore {
                     "Asset Texture import materialized more than once"
                 );
             }
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                bench.publish_ns += asset_texture_bench_elapsed(publish_started);
+            }
         }
 
+        #[cfg(feature = "rdg_bench_support")]
+        asset_texture_bench_merge(bench);
         self.candidate_current.clear();
         self.live_current.clear();
         self.live_paths.clear();

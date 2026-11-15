@@ -4467,6 +4467,8 @@ impl<'a> FrameComposer<'a> {
                                 .directional_light_storage_buffer,
                         },
                         &mut uploads,
+                        #[cfg(feature = "rdg_bench_support")]
+                        Some(rdg_diagnostics),
                     )
                 } else {
                     Ok(())
@@ -4547,7 +4549,11 @@ impl<'a> FrameComposer<'a> {
             {
                 #[cfg(feature = "rdg_bench_support")]
                 let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::AssetTexture);
+                #[cfg(feature = "rdg_bench_support")]
+                let asset_texture_bench = crate::core::gpu::AssetTextureBenchScope::begin();
                 graph.materialize_live_asset_textures(self.ctx.assets, self.ctx.resource_manager);
+                #[cfg(feature = "rdg_bench_support")]
+                rdg_diagnostics.record_asset_texture(asset_texture_bench.finish());
             }
 
             // Group 0 keeps a stable layout/WGSL interface, but its PMREM
@@ -4802,11 +4808,21 @@ impl<'a> FrameComposer<'a> {
                     #[cfg(debug_assertions)]
                     let _logical_access_scope =
                         graph.storage.logical_access_validation.enter_pass(pass_idx);
+                    #[cfg(feature = "rdg_bench_support")]
+                    let prepare_name = graph.storage.passes[pass_idx].name;
                     // SAFETY: RenderGraph still owns the live FrameArena and
                     // the execution queue is traversed sequentially, so this
                     // pass has no competing mutable reference.
                     let pass = unsafe { graph.storage.passes[pass_idx].get_pass_mut() };
+                    #[cfg(feature = "rdg_bench_support")]
+                    let prepare_started = web_time::Instant::now();
                     pass.prepare(&mut prepare_ctx);
+                    #[cfg(feature = "rdg_bench_support")]
+                    rdg_diagnostics.record_pass_prepare(
+                        pass_idx,
+                        prepare_name,
+                        prepare_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    );
                     rdg_diagnostics.record_prepared_pass();
                 }
                 prepare_ctx.current_pass_index = None;

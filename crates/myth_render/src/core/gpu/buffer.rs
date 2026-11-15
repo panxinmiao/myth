@@ -21,6 +21,10 @@
 //! consumers (e.g. `ResourceIdSet` fingerprints) that the physical resource has
 //! changed and dependent `BindGroup`s must be rebuilt.
 
+#[cfg(feature = "rdg_bench_support")]
+use crate::graph::core::{RdgDetailPhase, RdgDiagnosticsRecorder, RdgGlobalBufferUploadSnapshot};
+#[cfg(feature = "rdg_bench_support")]
+use web_time::Instant;
 use std::{marker::PhantomData, rc::Rc};
 
 use myth_assets::AssetServer;
@@ -251,21 +255,45 @@ impl<'a> BufferUploadContext<'a> {
     pub(crate) fn materialize_hinted_buffer_snapshot_batch<const N: usize>(
         &mut self,
         snapshots: [HintedBufferSnapshotInput<'_>; N],
+        #[cfg(feature = "rdg_bench_support")] diagnostics: Option<&RdgDiagnosticsRecorder>,
     ) -> Option<[MaterializedBufferToken; N]> {
-        if !hinted_buffer_snapshot_ids_are_unique(&snapshots)
-            || snapshots.iter().any(|snapshot| {
+        #[cfg(feature = "rdg_bench_support")]
+        let preflight_timing = diagnostics
+            .map(|recorder| recorder.detail_timer(RdgDetailPhase::GlobalUploadPreflight));
+        let preflight_ok = hinted_buffer_snapshot_ids_are_unique(&snapshots)
+            && !snapshots.iter().any(|snapshot| {
                 !self.preflight_hinted_buffer_snapshot(
                     snapshot.stamp,
                     snapshot.bytes,
                     snapshot.cached_handle,
                 )
-            })
-        {
+            });
+        #[cfg(feature = "rdg_bench_support")]
+        drop(preflight_timing);
+        if !preflight_ok {
             return None;
         }
 
         let mut materialized = [None; N];
         for (index, snapshot) in snapshots.into_iter().enumerate() {
+            #[cfg(feature = "rdg_bench_support")]
+            let _slot_timing = diagnostics.and_then(|recorder| {
+                [
+                    RdgDetailPhase::GlobalUploadCamera,
+                    RdgDetailPhase::GlobalUploadEnvironment,
+                    RdgDetailPhase::GlobalUploadLights,
+                ]
+                .get(index)
+                .map(|phase| recorder.detail_timer(*phase))
+            });
+            #[cfg(feature = "rdg_bench_support")]
+            let mut observation = diagnostics.map(|_| RdgGlobalBufferUploadSnapshot {
+                observed: true,
+                cpu_id: snapshot.stamp.id,
+                version: snapshot.stamp.version,
+                byte_len: snapshot.bytes.len() as u64,
+                ..RdgGlobalBufferUploadSnapshot::default()
+            });
             let (handle, result) = self.resources.write_buffer_snapshot_with_hint(
                 self.device,
                 self.queue,
@@ -273,7 +301,14 @@ impl<'a> BufferUploadContext<'a> {
                 snapshot.stamp,
                 snapshot.bytes,
                 snapshot.cached_handle,
+                #[cfg(feature = "rdg_bench_support")]
+                observation.as_mut(),
             );
+            #[cfg(feature = "rdg_bench_support")]
+            if let (Some(recorder), Some(mut observation)) = (diagnostics, observation) {
+                observation.gpu_resource_id = result.resource_id;
+                recorder.record_global_buffer_upload(index, observation);
+            }
             materialized[index] = Some(MaterializedBufferToken::new(
                 snapshot.stamp,
                 handle,
@@ -596,14 +631,44 @@ impl GpuBuffer {
         queue: &wgpu::Queue,
         data: &[u8],
     ) -> bool {
+        self.write_to_gpu_observed(
+            device,
+            queue,
+            data,
+            #[cfg(feature = "rdg_bench_support")]
+            None,
+        )
+    }
+
+    // The optional observer is erased from production builds. It follows the
+    // existing Queue-owned write without introducing another upload path.
+    pub(super) fn write_to_gpu_observed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &[u8],
+        #[cfg(feature = "rdg_bench_support")] observation: Option<
+            &mut RdgGlobalBufferUploadSnapshot,
+        >,
+    ) -> bool {
         let new_size = data.len() as u64;
-        if new_size > self.size {
+        let resized = new_size > self.size;
+        if resized {
             self.resize(device, new_size);
-            queue.write_buffer(&self.buffer, 0, data);
-            return true;
         }
+        #[cfg(feature = "rdg_bench_support")]
+        let queue_started = observation.as_ref().map(|_| Instant::now());
         queue.write_buffer(&self.buffer, 0, data);
-        false
+        #[cfg(feature = "rdg_bench_support")]
+        if let (Some(observation), Some(started)) = (observation, queue_started) {
+            observation.queue_write_elapsed_ns =
+                started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            observation.queue_write_calls = 1;
+            observation.uploads = 1;
+            observation.upload_bytes = new_size;
+            observation.resizes = u32::from(resized);
+        }
+        resized
     }
 
     /// Destroy the current `wgpu::Buffer` and allocate a larger one.

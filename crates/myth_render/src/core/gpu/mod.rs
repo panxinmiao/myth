@@ -76,6 +76,11 @@ pub(crate) use bind_group_store::{BindGroupStore, ObjectBindGroupKey, RigidObjec
 pub(crate) use binding::GlobalStatePhysicalFailure;
 pub(crate) use environment_store::EnvironmentStore;
 pub(crate) use internal_texture_registry::InternalTextureRegistry;
+#[cfg(feature = "rdg_bench_support")]
+pub(crate) use texture::{
+    AssetTextureBenchScope, asset_texture_bench_elapsed, asset_texture_bench_merge,
+    asset_texture_bench_start,
+};
 
 pub use crate::core::gpu::mipmap::MipmapGenerator;
 pub(crate) use crate::core::gpu::mipmap::{
