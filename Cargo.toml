@@ -358,6 +358,8 @@ name = "gaussian_lego_lighting"
 required-features = ["winit", "http", "3dgs-npz"]
 
 [features]
+# Compile the native diagnostic probes. Recording also requires MYTH_FRAME_TIMELINE.
+frame_timeline = ["myth_app/frame_timeline", "myth_core/frame_timeline", "myth_render/frame_timeline", "myth_scene/frame_timeline"]
 # Request the in-memory driver pipeline cache when the adapter supports it.
 driver_pipeline_cache = ["myth_render/driver_pipeline_cache"]
 default = ["winit", "gltf", "http", "advanced_noise"]

@@ -32,6 +32,8 @@
 //! ```
 
 use myth_core::Error;
+#[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+use myth_core::frame_timeline::{self, FrameKeys};
 use myth_render::core::{
     FrameReadback, FrameReadbackError, FrameReadbackRequestId, ReadbackFrame, ReadbackStream,
 };
@@ -505,8 +507,9 @@ impl Engine {
     ///
     /// * `dt` - Delta time since the last frame in seconds
     pub fn update(&mut self, dt: f32) {
-        use myth_core::frame_timeline::{self, FrameKeys};
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let keys = FrameKeys::tick(self.frame_time.frame_count.saturating_add(1));
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         frame_timeline::mark(keys, "engine_update_begin", "");
         // Promote any assets that finished loading in the background.
         self.assets.process_loading_events();
@@ -523,6 +526,7 @@ impl Engine {
         }
 
         self.input.start_frame();
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         frame_timeline::mark(keys, "engine_update_end", "");
     }
 
@@ -567,21 +571,29 @@ impl Engine {
     ///
     /// Returns a `FrameComposer` if a frame could be prepared, or `None` if no active scene or camera is available.
     pub fn compose_frame(&mut self) -> Option<FrameComposer<'_>> {
-        use myth_core::frame_timeline::{self, FrameKeys};
-        let mut keys = FrameKeys::tick(self.frame_time.frame_count);
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+        let keys = FrameKeys::tick(self.frame_time.frame_count);
         let Some(scene) = self.scene_manager.active_scene_mut() else {
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             frame_timeline::mark(keys, "skip", "NoActiveScene");
             return None;
         };
         let frame = scene.publish_frame();
-        keys.scene = Some(frame.id().scene_id());
-        keys.publication = Some(frame.id().publication());
         let scene = frame.scene();
         let Some(sample) = scene.active_camera.and_then(|node| {
             let world = scene.world_transform(node)?;
             scene.cameras.get(node)?.sample_for_world(&world)
         }) else {
-            frame_timeline::mark(keys, "skip", "NoActiveCameraSample");
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+            frame_timeline::mark(
+                FrameKeys {
+                    scene: Some(frame.id().scene_id()),
+                    publication: Some(frame.id().publication()),
+                    ..keys
+                },
+                "skip",
+                "NoActiveCameraSample",
+            );
             return None;
         };
         self.renderer.begin_owned_view(

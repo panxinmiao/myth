@@ -49,6 +49,7 @@ console_log = { workspace = true }
 getrandom = { workspace = true }
 
 [features]
+frame_timeline = ["myth_core/frame_timeline", "myth_scene/frame_timeline", "myth_render/frame_timeline"]
 default = []
 winit = ["dep:winit"]
 advanced_noise = ["myth_render/advanced_noise"]

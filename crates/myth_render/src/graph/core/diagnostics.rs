@@ -1320,6 +1320,7 @@ pub(crate) enum RdgAttemptOwner {
 /// rather than mutating it concurrently.
 #[derive(Debug)]
 pub(crate) struct RdgDiagnosticsRecorder {
+    #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
     timeline_keys: Cell<Option<myth_core::frame_timeline::FrameKeys>>,
     next_attempt_id: Cell<u64>,
     active_owner: Cell<Option<RdgAttemptOwner>>,
@@ -1366,6 +1367,7 @@ pub(crate) struct RdgDiagnosticsRecorder {
 impl Default for RdgDiagnosticsRecorder {
     fn default() -> Self {
         Self {
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             timeline_keys: Cell::new(None),
             next_attempt_id: Cell::new(0),
             active_owner: Cell::new(None),
@@ -1413,6 +1415,7 @@ impl Default for RdgDiagnosticsRecorder {
 }
 
 impl RdgDiagnosticsRecorder {
+    #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
     pub(crate) fn attach_timeline(&self, mut keys: myth_core::frame_timeline::FrameKeys) {
         if myth_core::frame_timeline::enabled() {
             keys.attempt = Some(self.active_attempt_id.get());
@@ -1422,6 +1425,7 @@ impl RdgDiagnosticsRecorder {
     }
 
     #[inline]
+    #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
     fn trace(&self, event: &'static str, detail: impl std::fmt::Display) {
         if let Some(keys) = self.timeline_keys.get() {
             myth_core::frame_timeline::mark(keys, event, detail);
@@ -1505,6 +1509,7 @@ impl RdgDiagnosticsRecorder {
         #[cfg(feature = "rdg_bench_support")]
         self.seal_phase_interval(Instant::now(), true);
         self.phase.set(phase);
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         self.trace("phase", format_args!("{phase:?}"));
     }
 
@@ -1743,6 +1748,7 @@ impl RdgDiagnosticsRecorder {
     ) {
         self.assert_active();
         self.target.set(Some(target));
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         self.trace("target_acquired", format_args!("{target:?}"));
         self.set_flag(FLAG_SURFACE_SUBOPTIMAL, surface_suboptimal);
     }
@@ -1815,6 +1821,7 @@ impl RdgDiagnosticsRecorder {
     /// intentionally a single infallible `Cell` update.
     pub(crate) fn mark_queue_submitted(&self) {
         self.set_flag(FLAG_QUEUE_SUBMITTED, true);
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         self.trace("submit_return", "");
     }
 
@@ -1825,6 +1832,7 @@ impl RdgDiagnosticsRecorder {
         #[cfg(feature = "rdg_bench_support")]
         self.seal_phase_interval(Instant::now(), true);
         self.phase.set(RdgFramePhase::Publish);
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         self.trace("phase", "Publish");
     }
 
@@ -1834,6 +1842,7 @@ impl RdgDiagnosticsRecorder {
         #[cfg(feature = "rdg_bench_support")]
         self.seal_phase_interval(Instant::now(), true);
         self.phase.set(RdgFramePhase::Present);
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         self.trace("phase", "Present");
     }
 
@@ -1851,6 +1860,7 @@ impl RdgDiagnosticsRecorder {
         // Presentation has already returned at this call site. Recording that
         // irreversible fact must not introduce a second failure point.
         self.set_flag(FLAG_PRESENTED, true);
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         self.trace("present_return", "");
     }
 
@@ -1858,6 +1868,7 @@ impl RdgDiagnosticsRecorder {
         #[cfg(feature = "rdg_bench_support")]
         self.seal_phase_interval(Instant::now(), true);
         self.phase.set(RdgFramePhase::Complete);
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         self.trace("phase", "Complete");
         if self.requested_outcome.get().is_none() {
             self.requested_outcome
@@ -1923,11 +1934,14 @@ impl RdgDiagnosticsRecorder {
         if !panicking {
             debug_validate_snapshot(&snapshot);
         }
-        if panicking {
-            self.trace("unwinding", "");
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+        {
+            if panicking {
+                self.trace("unwinding", "");
+            }
+            self.trace("attempt_end", format_args!("{outcome:?}"));
+            self.timeline_keys.set(None);
         }
-        self.trace("attempt_end", format_args!("{outcome:?}"));
-        self.timeline_keys.set(None);
         self.latest.set(Some(snapshot));
         self.active_owner.set(None);
     }
@@ -2564,7 +2578,7 @@ mod tests {
         assert!(!encoding_failure.presented());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
     #[test]
     fn frame_timeline_joins_views_and_ends_abandoned_attempts() {
         use myth_core::frame_timeline::FrameKeys;

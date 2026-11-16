@@ -1,4 +1,5 @@
-//! Opt-in CPU timeline for ordinary clients. Set MYTH_FRAME_TIMELINE to a new CSV file
+//! Native CPU timeline for clients built with the `frame_timeline` feature.
+//! To record, set MYTH_FRAME_TIMELINE to a new CSV file
 //! before process startup. Each row is an observation on the emitting thread. On Windows
 //! wall_counter uses raw QPC and thread_cpu_100ns is cumulative kernel + user time;
 //! on other native platforms wall_counter is process-relative nanoseconds and CPU is absent.

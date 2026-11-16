@@ -9,6 +9,7 @@
 //! - The `Transform` component
 
 pub mod errors;
+#[cfg(feature = "frame_timeline")]
 pub mod frame_timeline;
 pub mod handles;
 pub mod transform;

@@ -35,6 +35,8 @@ use crate::app::AppHandler;
 use crate::engine::{Engine, FrameState};
 use crate::lifecycle::AppLifecycleState;
 use crate::window::{CursorCaptureMode, CursorIcon, Window as WindowTrait};
+#[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+use myth_core::frame_timeline::{self, FrameKeys};
 use myth_core::{Error, PlatformError};
 use myth_render::settings::{RendererInitConfig, RendererSettings};
 
@@ -668,6 +670,7 @@ impl<H: AppHandler> WasmInitState<H> {
 
 // Keep input payloads out of diagnostics. These are OS callback observations;
 // the last completed engine tick can precede the input-consuming update.
+#[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
 fn window_input_kind(event: &WindowEvent) -> Option<&'static str> {
     use winit::event::ElementState;
     match event {
@@ -754,8 +757,8 @@ impl<H: AppHandler> AppRunner<H> {
         }
     }
 
+    #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
     fn trace_input_callback(&self, kind: &'static str) {
-        use myth_core::frame_timeline::{self, FrameKeys};
         let keys = self
             .engine
             .as_ref()
@@ -788,10 +791,12 @@ impl<H: AppHandler> AppRunner<H> {
         };
 
         // Pass &dyn WindowTrait (winit::Window implements our Window trait)
-        use myth_core::frame_timeline::{self, FrameKeys};
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let keys = FrameKeys::tick(frame_state.frame_count.saturating_add(1));
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         frame_timeline::mark(keys, "game_update_begin", "");
         user_state.update(engine, window.as_ref(), &frame_state);
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         frame_timeline::mark(keys, "game_update_end", "");
         engine.update(dt);
     }
@@ -911,6 +916,7 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         if myth_core::frame_timeline::enabled() && matches!(event, DeviceEvent::MouseMotion { .. })
         {
             self.trace_input_callback("raw_mouse_motion");
@@ -1119,6 +1125,7 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         if myth_core::frame_timeline::enabled()
             && let Some(kind) = window_input_kind(&event)
         {
@@ -1285,12 +1292,15 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
                 if let (Some(window), Some(engine), Some(user_state)) =
                     (&self.window, &mut self.engine, &mut self.user_state)
                 {
-                    use myth_core::frame_timeline::{self, FrameKeys};
+                    #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
                     let keys = FrameKeys::tick(engine.frame_count());
+                    #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
                     frame_timeline::mark(keys, "render_callback_begin", "");
                     user_state.render(engine, window.as_ref());
+                    #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
                     frame_timeline::mark(keys, "render_callback_end", "");
                     engine.maybe_prune();
+                    #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
                     frame_timeline::mark(keys, "redraw_end", "");
                 }
             }
@@ -1366,7 +1376,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
     #[test]
     fn input_timeline_ignores_payloads_and_unrelated_events() {
         use super::window_input_kind;

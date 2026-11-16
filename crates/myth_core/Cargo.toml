@@ -25,6 +25,7 @@ lasso = { workspace = true, features = ["multi-threaded"] }
 talc = { version = "=5.1.1", default-features = false, optional = true }
 
 [features]
+frame_timeline = []
 default = []
 wasm-allocator = ["dep:talc"]
 

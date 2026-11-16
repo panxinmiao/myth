@@ -29,6 +29,7 @@ rustc-hash = { workspace = true }
 web-time = { workspace = true, optional = true }
 
 [features]
+frame_timeline = ["myth_core/frame_timeline"]
 default = []
 scene_bench_support = ["dep:web-time"]
 terrain = ["myth_resources/terrain"]

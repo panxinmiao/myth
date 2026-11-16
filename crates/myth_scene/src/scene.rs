@@ -3,6 +3,8 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use myth_animation::{AnimationMixer, AnimationTarget};
+#[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+use myth_core::frame_timeline::{self, FrameKeys};
 use myth_core::{NodeHandle, SkeletonKey, Transform};
 use myth_gizmos::HelperBatch;
 #[cfg(feature = "3dgs")]
@@ -840,12 +842,13 @@ impl Scene {
     /// advancing its state or recomputing its pose for each view.
     #[inline]
     pub fn publish_frame(&mut self) -> crate::SceneFrame<'_> {
-        use myth_core::frame_timeline::{self, FrameKeys};
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let keys = FrameKeys {
             scene: Some(self.id()),
             publication: self.published_frame_sequence.checked_add(1),
             ..FrameKeys::default()
         };
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         frame_timeline::mark(keys, "publication_begin", "");
         self.flush_render_state();
         self.world_origin_initialized = true;
@@ -855,6 +858,7 @@ impl Scene {
             .expect("Scene frame publication sequence exhausted");
         let publication = self.published_frame_sequence;
         let frame = crate::SceneFrame::new(self, publication);
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         if frame_timeline::enabled() {
             // Borrow retained mutation metadata only. These counts describe the
             // journal since acknowledgement, including its full-rebuild fallback.

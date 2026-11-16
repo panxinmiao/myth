@@ -963,16 +963,16 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        let camera = self
-            .prepare_view_camera(view, sample, frame.scene().id(), self.size)
-            .or_else(|| {
-                myth_core::frame_timeline::mark(
-                    self.timeline_keys(frame.id(), view.id().as_u128(), frame_time),
-                    "skip",
-                    "ViewCameraUnavailable",
-                );
-                None
-            })?;
+        let Some(camera) = self.prepare_view_camera(view, sample, frame.scene().id(), self.size)
+        else {
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+            myth_core::frame_timeline::mark(
+                self.timeline_keys(frame.id(), view.id().as_u128(), frame_time),
+                "skip",
+                "ViewCameraUnavailable",
+            );
+            return None;
+        };
         self.begin_prepared_view(frame, view, camera, assets, frame_time)
     }
 
@@ -1008,21 +1008,20 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        let camera = view
-            .accept_prepared(
-                camera,
-                frame.scene().id(),
-                self.backend_id,
-                self.target_generation,
-            )
-            .or_else(|| {
-                myth_core::frame_timeline::mark(
-                    self.timeline_keys(frame.id(), view.id().as_u128(), frame_time),
-                    "skip",
-                    "PreparedViewRejected",
-                );
-                None
-            })?;
+        let Some(camera) = view.accept_prepared(
+            camera,
+            frame.scene().id(),
+            self.backend_id,
+            self.target_generation,
+        ) else {
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+            myth_core::frame_timeline::mark(
+                self.timeline_keys(frame.id(), view.id().as_u128(), frame_time),
+                "skip",
+                "PreparedViewRejected",
+            );
+            return None;
+        };
         self.begin_published_frame(
             SceneInput::borrowed(frame),
             Some(view),
@@ -1069,19 +1068,19 @@ impl Renderer {
     ) -> Option<FrameComposer<'a>> {
         view.bind_backend(self.backend_id);
         let input = SceneInput::owned(frame);
-        let camera = view
-            .prepare(sample, input.id(), self.size.0, self.size.1)
-            .or_else(|| {
-                myth_core::frame_timeline::mark(
-                    self.timeline_keys(input.frame_id(), view.id().as_u128(), frame_time),
-                    "skip",
-                    "ViewCameraUnavailable",
-                );
-                None
-            })?;
+        let Some(camera) = view.prepare(sample, input.id(), self.size.0, self.size.1) else {
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+            myth_core::frame_timeline::mark(
+                self.timeline_keys(input.frame_id(), view.id().as_u128(), frame_time),
+                "skip",
+                "ViewCameraUnavailable",
+            );
+            return None;
+        };
         self.begin_published_frame(input, Some(view), camera, assets, frame_time)
     }
 
+    #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
     fn timeline_keys(
         &self,
         frame: myth_scene::SceneFrameId,
@@ -1109,21 +1108,24 @@ impl Renderer {
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
         let view_key = view_instance.as_ref().map_or(0, |view| view.id().as_u128());
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let trace_keys = self.timeline_keys(scene.frame_id(), view_key, frame_time);
         // Own cancellation before any fallible target/backend preparation.
         // The guard moves into the composer only after construction succeeds.
         let view_attempt = crate::graph::composer::ViewAttempt(view_instance);
         if self.size.0 == 0 || self.size.1 == 0 {
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(trace_keys, "skip", "ZeroSize");
             return None;
         }
 
         #[cfg(feature = "debug_view")]
         let camera = camera_with_debug_view_override(camera, self.debug_view_mode_override);
-        let state = self.context.as_mut().or_else(|| {
+        let Some(state) = self.context.as_mut() else {
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(trace_keys, "skip", "NoContext");
-            None
-        })?;
+            return None;
+        };
         let mut camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
         #[cfg(feature = "terrain")]
         if state
@@ -1147,6 +1149,7 @@ impl Renderer {
         state
             .rdg_diagnostics
             .start_renderer_attempt(frame_time.frame_count);
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         state.rdg_diagnostics.attach_timeline(trace_keys);
         // Invalidate every arena node before GPU Scene maintenance can clear
         // or shrink slices borrowed by the previous graph's pass payloads.
