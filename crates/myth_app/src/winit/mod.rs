@@ -666,6 +666,30 @@ impl<H: AppHandler> WasmInitState<H> {
     }
 }
 
+// Keep input payloads out of diagnostics. These are OS callback observations;
+// the last completed engine tick can precede the input-consuming update.
+fn window_input_kind(event: &WindowEvent) -> Option<&'static str> {
+    use winit::event::ElementState;
+    match event {
+        WindowEvent::KeyboardInput { event, .. } => Some(match (event.state, event.repeat) {
+            (ElementState::Pressed, true) => "key_repeat",
+            (ElementState::Pressed, false) => "key_pressed",
+            (ElementState::Released, _) => "key_released",
+        }),
+        WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            ..
+        } => Some("button_pressed"),
+        WindowEvent::MouseInput {
+            state: ElementState::Released,
+            ..
+        } => Some("button_released"),
+        WindowEvent::MouseWheel { .. } => Some("wheel"),
+        WindowEvent::CursorMoved { .. } => Some("cursor_motion"),
+        _ => None,
+    }
+}
+
 impl<H: AppHandler> AppRunner<H> {
     fn new(
         title: String,
@@ -730,6 +754,17 @@ impl<H: AppHandler> AppRunner<H> {
         }
     }
 
+    fn trace_input_callback(&self, kind: &'static str) {
+        use myth_core::frame_timeline::{self, FrameKeys};
+        let keys = self
+            .engine
+            .as_ref()
+            .map_or_else(FrameKeys::default, |engine| {
+                FrameKeys::tick(engine.frame_count())
+            });
+        frame_timeline::mark(keys, "winit_input", kind);
+    }
+
     fn update_logic(&mut self) {
         if self.lifecycle_state != AppLifecycleState::Active {
             return;
@@ -753,7 +788,11 @@ impl<H: AppHandler> AppRunner<H> {
         };
 
         // Pass &dyn WindowTrait (winit::Window implements our Window trait)
+        use myth_core::frame_timeline::{self, FrameKeys};
+        let keys = FrameKeys::tick(frame_state.frame_count.saturating_add(1));
+        frame_timeline::mark(keys, "game_update_begin", "");
         user_state.update(engine, window.as_ref(), &frame_state);
+        frame_timeline::mark(keys, "game_update_end", "");
         engine.update(dt);
     }
 
@@ -872,6 +911,10 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         _device_id: winit::event::DeviceId,
         event: DeviceEvent,
     ) {
+        if myth_core::frame_timeline::enabled() && matches!(event, DeviceEvent::MouseMotion { .. })
+        {
+            self.trace_input_callback("raw_mouse_motion");
+        }
         if self.lifecycle_state == AppLifecycleState::Active
             && let Some(engine) = &mut self.engine
         {
@@ -998,7 +1041,7 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
 
         let dpr = effective_web_dpr(&web_window);
         if dpr < web_window.device_pixel_ratio() {
-            log::info!("📱 Mobile device detected. Clamping initial DPR to {dpr:.2}");
+            log::info!("馃摫 Mobile device detected. Clamping initial DPR to {dpr:.2}");
         }
 
         let width = (f64::from(canvas.client_width()) * dpr) as u32;
@@ -1076,6 +1119,11 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if myth_core::frame_timeline::enabled()
+            && let Some(kind) = window_input_kind(&event)
+        {
+            self.trace_input_callback(kind);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let WindowEvent::Occluded(occluded) = &event {
             self.occluded = *occluded;
@@ -1237,8 +1285,13 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
                 if let (Some(window), Some(engine), Some(user_state)) =
                     (&self.window, &mut self.engine, &mut self.user_state)
                 {
+                    use myth_core::frame_timeline::{self, FrameKeys};
+                    let keys = FrameKeys::tick(engine.frame_count());
+                    frame_timeline::mark(keys, "render_callback_begin", "");
                     user_state.render(engine, window.as_ref());
+                    frame_timeline::mark(keys, "render_callback_end", "");
                     engine.maybe_prune();
+                    frame_timeline::mark(keys, "redraw_end", "");
                 }
             }
 
@@ -1311,6 +1364,22 @@ mod tests {
                 0.0
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn input_timeline_ignores_payloads_and_unrelated_events() {
+        use super::window_input_kind;
+        use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+        for button in [MouseButton::Left, MouseButton::Other(17)] {
+            let event = WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state: ElementState::Released,
+                button,
+            };
+            assert_eq!(window_input_kind(&event), Some("button_released"));
+        }
+        assert_eq!(window_input_kind(&WindowEvent::RedrawRequested), None);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

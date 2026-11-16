@@ -390,6 +390,9 @@ pub use myth_render::{GpuDrivenCapabilities, GpuDrivenMode, GpuDrivenTier};
 
 // Scene
 pub use myth_core::{NodeHandle, Transform};
+
+/// Opt-in native frame timeline and matching application observations.
+pub use myth_core::frame_timeline;
 pub use myth_scene::{
     BackgroundMapping, BackgroundMode, BackgroundSettings, Camera, DayNightCycle, GeometryQuery,
     GeometrySnapshot, Light, Node, OutlineSettings, ProceduralSkyParams, Scene, SceneHit,

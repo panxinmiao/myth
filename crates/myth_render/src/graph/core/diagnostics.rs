@@ -1320,6 +1320,7 @@ pub(crate) enum RdgAttemptOwner {
 /// rather than mutating it concurrently.
 #[derive(Debug)]
 pub(crate) struct RdgDiagnosticsRecorder {
+    timeline_keys: Cell<Option<myth_core::frame_timeline::FrameKeys>>,
     next_attempt_id: Cell<u64>,
     active_owner: Cell<Option<RdgAttemptOwner>>,
     active_attempt_id: Cell<u64>,
@@ -1365,6 +1366,7 @@ pub(crate) struct RdgDiagnosticsRecorder {
 impl Default for RdgDiagnosticsRecorder {
     fn default() -> Self {
         Self {
+            timeline_keys: Cell::new(None),
             next_attempt_id: Cell::new(0),
             active_owner: Cell::new(None),
             active_attempt_id: Cell::new(0),
@@ -1411,6 +1413,21 @@ impl Default for RdgDiagnosticsRecorder {
 }
 
 impl RdgDiagnosticsRecorder {
+    pub(crate) fn attach_timeline(&self, mut keys: myth_core::frame_timeline::FrameKeys) {
+        if myth_core::frame_timeline::enabled() {
+            keys.attempt = Some(self.active_attempt_id.get());
+            self.timeline_keys.set(Some(keys));
+            self.trace("phase", format_args!("{:?}", RdgFramePhase::Begin));
+        }
+    }
+
+    #[inline]
+    fn trace(&self, event: &'static str, detail: impl std::fmt::Display) {
+        if let Some(keys) = self.timeline_keys.get() {
+            myth_core::frame_timeline::mark(keys, event, detail);
+        }
+    }
+
     pub(crate) fn start_renderer_attempt(&self, renderer_frame: u64) {
         self.start(RdgAttemptOwner::Renderer, Some(renderer_frame));
     }
@@ -1488,6 +1505,7 @@ impl RdgDiagnosticsRecorder {
         #[cfg(feature = "rdg_bench_support")]
         self.seal_phase_interval(Instant::now(), true);
         self.phase.set(phase);
+        self.trace("phase", format_args!("{phase:?}"));
     }
 
     #[inline]
@@ -1725,6 +1743,7 @@ impl RdgDiagnosticsRecorder {
     ) {
         self.assert_active();
         self.target.set(Some(target));
+        self.trace("target_acquired", format_args!("{target:?}"));
         self.set_flag(FLAG_SURFACE_SUBOPTIMAL, surface_suboptimal);
     }
 
@@ -1796,6 +1815,7 @@ impl RdgDiagnosticsRecorder {
     /// intentionally a single infallible `Cell` update.
     pub(crate) fn mark_queue_submitted(&self) {
         self.set_flag(FLAG_QUEUE_SUBMITTED, true);
+        self.trace("submit_return", "");
     }
 
     /// Enter publication after Queue acceptance without repeating active-state
@@ -1805,6 +1825,7 @@ impl RdgDiagnosticsRecorder {
         #[cfg(feature = "rdg_bench_support")]
         self.seal_phase_interval(Instant::now(), true);
         self.phase.set(RdgFramePhase::Publish);
+        self.trace("phase", "Publish");
     }
 
     /// Enter presentation after Queue acceptance without introducing a new
@@ -1813,6 +1834,7 @@ impl RdgDiagnosticsRecorder {
         #[cfg(feature = "rdg_bench_support")]
         self.seal_phase_interval(Instant::now(), true);
         self.phase.set(RdgFramePhase::Present);
+        self.trace("phase", "Present");
     }
 
     pub(crate) fn mark_post_submit_publication_failed(
@@ -1829,12 +1851,14 @@ impl RdgDiagnosticsRecorder {
         // Presentation has already returned at this call site. Recording that
         // irreversible fact must not introduce a second failure point.
         self.set_flag(FLAG_PRESENTED, true);
+        self.trace("present_return", "");
     }
 
     pub(crate) fn mark_completed(&self) {
         #[cfg(feature = "rdg_bench_support")]
         self.seal_phase_interval(Instant::now(), true);
         self.phase.set(RdgFramePhase::Complete);
+        self.trace("phase", "Complete");
         if self.requested_outcome.get().is_none() {
             self.requested_outcome
                 .set(Some(RdgAttemptOutcome::Submitted));
@@ -1899,6 +1923,11 @@ impl RdgDiagnosticsRecorder {
         if !panicking {
             debug_validate_snapshot(&snapshot);
         }
+        if panicking {
+            self.trace("unwinding", "");
+        }
+        self.trace("attempt_end", format_args!("{outcome:?}"));
+        self.timeline_keys.set(None);
         self.latest.set(Some(snapshot));
         self.active_owner.set(None);
     }
@@ -2533,6 +2562,87 @@ mod tests {
         assert_eq!(encoding_failure.executed_passes(), 1);
         assert!(!encoding_failure.queue_submitted());
         assert!(!encoding_failure.presented());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn frame_timeline_joins_views_and_ends_abandoned_attempts() {
+        use myth_core::frame_timeline::FrameKeys;
+        const CHILD: &str = "MYTH_TIMELINE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let recorder = RdgDiagnosticsRecorder::default();
+            for view in [11, 12] {
+                recorder.start_renderer_attempt(9);
+                recorder.attach_timeline(FrameKeys {
+                    tick: Some(9),
+                    renderer: Some(4),
+                    scene: Some(7),
+                    publication: Some(8),
+                    view: Some(view),
+                    target_generation: Some(2),
+                    ..FrameKeys::default()
+                });
+                let _guard = RdgRendererAttemptGuard::new(&recorder);
+                recorder.enter_phase(RdgFramePhase::Extract);
+                if view == 12 {
+                    recorder.mark_no_render_target();
+                }
+            }
+            return;
+        }
+        // Isolate the opt-in file and process-wide clock from other libtest threads.
+        let path = std::env::temp_dir().join(format!(
+            "myth-timeline-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("MYTH_FRAME_TIMELINE", &path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let csv = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let rows: Vec<Vec<_>> = csv
+            .lines()
+            .skip(1)
+            .map(|line| line.split(',').collect())
+            .collect();
+        assert_eq!(rows.len(), 6);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row.len(), 14);
+            let first = index < 3;
+            assert_eq!(
+                &row[2..9],
+                &[
+                    "9",
+                    "4",
+                    if first { "1" } else { "2" },
+                    "7",
+                    "8",
+                    if first { "11" } else { "12" },
+                    "2"
+                ]
+            );
+            assert_eq!(row[9], rows[0][9]);
+            assert!(row[11].parse::<u64>().unwrap() > 0);
+            if index > 0 {
+                assert!(
+                    row[10].parse::<u128>().unwrap()
+                        >= rows[index - 1][10].parse::<u128>().unwrap()
+                );
+            }
+            if cfg!(windows) {
+                assert!(row[12].parse::<u64>().is_ok() && row[13].parse::<u64>().is_ok());
+            }
+        }
+        assert_eq!(&rows[2][..2], &["attempt_end", "Abandoned"]);
+        assert_eq!(&rows[5][..2], &["attempt_end", "NoRenderTarget"]);
     }
 
     #[test]

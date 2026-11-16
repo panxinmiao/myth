@@ -963,7 +963,16 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        let camera = self.prepare_view_camera(view, sample, frame.scene().id(), self.size)?;
+        let camera = self
+            .prepare_view_camera(view, sample, frame.scene().id(), self.size)
+            .or_else(|| {
+                myth_core::frame_timeline::mark(
+                    self.timeline_keys(frame.id(), view.id().as_u128(), frame_time),
+                    "skip",
+                    "ViewCameraUnavailable",
+                );
+                None
+            })?;
         self.begin_prepared_view(frame, view, camera, assets, frame_time)
     }
 
@@ -999,12 +1008,21 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        let camera = view.accept_prepared(
-            camera,
-            frame.scene().id(),
-            self.backend_id,
-            self.target_generation,
-        )?;
+        let camera = view
+            .accept_prepared(
+                camera,
+                frame.scene().id(),
+                self.backend_id,
+                self.target_generation,
+            )
+            .or_else(|| {
+                myth_core::frame_timeline::mark(
+                    self.timeline_keys(frame.id(), view.id().as_u128(), frame_time),
+                    "skip",
+                    "PreparedViewRejected",
+                );
+                None
+            })?;
         self.begin_published_frame(
             SceneInput::borrowed(frame),
             Some(view),
@@ -1051,8 +1069,34 @@ impl Renderer {
     ) -> Option<FrameComposer<'a>> {
         view.bind_backend(self.backend_id);
         let input = SceneInput::owned(frame);
-        let camera = view.prepare(sample, input.id(), self.size.0, self.size.1)?;
+        let camera = view
+            .prepare(sample, input.id(), self.size.0, self.size.1)
+            .or_else(|| {
+                myth_core::frame_timeline::mark(
+                    self.timeline_keys(input.frame_id(), view.id().as_u128(), frame_time),
+                    "skip",
+                    "ViewCameraUnavailable",
+                );
+                None
+            })?;
         self.begin_published_frame(input, Some(view), camera, assets, frame_time)
+    }
+
+    fn timeline_keys(
+        &self,
+        frame: myth_scene::SceneFrameId,
+        view: u128,
+        time: FrameTime,
+    ) -> myth_core::frame_timeline::FrameKeys {
+        myth_core::frame_timeline::FrameKeys {
+            tick: Some(time.frame_count),
+            renderer: Some(self.backend_id),
+            scene: Some(frame.scene_id()),
+            publication: Some(frame.publication()),
+            view: Some(view),
+            target_generation: Some(self.target_generation),
+            attempt: None,
+        }
     }
 
     #[allow(clippy::large_types_passed_by_value)] // Own the adjustable snapshot through frame composition.
@@ -1064,16 +1108,22 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
+        let view_key = view_instance.as_ref().map_or(0, |view| view.id().as_u128());
+        let trace_keys = self.timeline_keys(scene.frame_id(), view_key, frame_time);
         // Own cancellation before any fallible target/backend preparation.
         // The guard moves into the composer only after construction succeeds.
         let view_attempt = crate::graph::composer::ViewAttempt(view_instance);
         if self.size.0 == 0 || self.size.1 == 0 {
+            myth_core::frame_timeline::mark(trace_keys, "skip", "ZeroSize");
             return None;
         }
 
         #[cfg(feature = "debug_view")]
         let camera = camera_with_debug_view_override(camera, self.debug_view_mode_override);
-        let state = self.context.as_mut()?;
+        let state = self.context.as_mut().or_else(|| {
+            myth_core::frame_timeline::mark(trace_keys, "skip", "NoContext");
+            None
+        })?;
         let mut camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
         #[cfg(feature = "terrain")]
         if state
@@ -1097,6 +1147,7 @@ impl Renderer {
         state
             .rdg_diagnostics
             .start_renderer_attempt(frame_time.frame_count);
+        state.rdg_diagnostics.attach_timeline(trace_keys);
         // Invalidate every arena node before GPU Scene maintenance can clear
         // or shrink slices borrowed by the previous graph's pass payloads.
         state.graph_storage.clear();
@@ -1105,10 +1156,6 @@ impl Renderer {
         // Preserve per-view CPU history by moving retained caches, never
         // cloning scene tables. The common one-view path does not allocate a
         // map entry or scan objects for this switch.
-        let view_key = view_attempt
-            .0
-            .as_ref()
-            .map_or(0, |view| view.id().as_u128());
         if state.active_view != Some(view_key) {
             if let Some(previous) = state.active_view {
                 let mut next = state.dormant_views.remove(&view_key).unwrap_or_default();

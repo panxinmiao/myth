@@ -505,6 +505,9 @@ impl Engine {
     ///
     /// * `dt` - Delta time since the last frame in seconds
     pub fn update(&mut self, dt: f32) {
+        use myth_core::frame_timeline::{self, FrameKeys};
+        let keys = FrameKeys::tick(self.frame_time.frame_count.saturating_add(1));
+        frame_timeline::mark(keys, "engine_update_begin", "");
         // Promote any assets that finished loading in the background.
         self.assets.process_loading_events();
 
@@ -520,6 +523,7 @@ impl Engine {
         }
 
         self.input.start_frame();
+        frame_timeline::mark(keys, "engine_update_end", "");
     }
 
     /// Performs periodic resource cleanup.
@@ -563,13 +567,23 @@ impl Engine {
     ///
     /// Returns a `FrameComposer` if a frame could be prepared, or `None` if no active scene or camera is available.
     pub fn compose_frame(&mut self) -> Option<FrameComposer<'_>> {
-        let scene_handle = self.scene_manager.active_handle()?;
-        let scene = self.scene_manager.get_scene_mut(scene_handle)?;
+        use myth_core::frame_timeline::{self, FrameKeys};
+        let mut keys = FrameKeys::tick(self.frame_time.frame_count);
+        let Some(scene) = self.scene_manager.active_scene_mut() else {
+            frame_timeline::mark(keys, "skip", "NoActiveScene");
+            return None;
+        };
         let frame = scene.publish_frame();
+        keys.scene = Some(frame.id().scene_id());
+        keys.publication = Some(frame.id().publication());
         let scene = frame.scene();
-        let camera_node = scene.active_camera?;
-        let world = scene.world_transform(camera_node)?;
-        let sample = scene.cameras.get(camera_node)?.sample_for_world(&world)?;
+        let Some(sample) = scene.active_camera.and_then(|node| {
+            let world = scene.world_transform(node)?;
+            scene.cameras.get(node)?.sample_for_world(&world)
+        }) else {
+            frame_timeline::mark(keys, "skip", "NoActiveCameraSample");
+            return None;
+        };
         self.renderer.begin_owned_view(
             frame,
             &mut self.default_view,

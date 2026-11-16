@@ -840,6 +840,13 @@ impl Scene {
     /// advancing its state or recomputing its pose for each view.
     #[inline]
     pub fn publish_frame(&mut self) -> crate::SceneFrame<'_> {
+        use myth_core::frame_timeline::{self, FrameKeys};
+        let keys = FrameKeys {
+            scene: Some(self.id()),
+            publication: self.published_frame_sequence.checked_add(1),
+            ..FrameKeys::default()
+        };
+        frame_timeline::mark(keys, "publication_begin", "");
         self.flush_render_state();
         self.world_origin_initialized = true;
         self.published_frame_sequence = self
@@ -847,7 +854,26 @@ impl Scene {
             .checked_add(1)
             .expect("Scene frame publication sequence exhausted");
         let publication = self.published_frame_sequence;
-        crate::SceneFrame::new(self, publication)
+        let frame = crate::SceneFrame::new(self, publication);
+        if frame_timeline::enabled() {
+            // Borrow retained mutation metadata only. These counts describe the
+            // journal since acknowledgement, including its full-rebuild fallback.
+            let batch = frame.mutations();
+            frame_timeline::mark(
+                keys,
+                "publication_end",
+                format_args!(
+                    "entries={}|sequence={}|topology_epoch={}|full={}|overflow={}|untracked={}",
+                    batch.entries.len(),
+                    batch.cursor.sequence(),
+                    batch.topology_epoch,
+                    batch.requires_full_rebuild,
+                    batch.overflowed,
+                    batch.untracked_storage_mutation,
+                ),
+            );
+        }
+        frame
     }
 
     /// Acknowledges the CPU-derived state captured through `cursor`.
