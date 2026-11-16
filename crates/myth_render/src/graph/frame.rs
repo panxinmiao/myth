@@ -2258,10 +2258,46 @@ impl RenderFrame {
         feature_config: RenderFrameFeatureConfig,
         published_pmrem_max_mip: Option<f32>,
     ) {
-        use crate::core::view::RenderView;
-
         resource_manager.next_frame();
+        self.extract_world_inputs(
+            resource_manager,
+            scene,
+            mutations,
+            camera,
+            assets,
+            frame_time,
+            render_lists,
+            surface_size,
+            max_extracted_lights,
+            feature_config,
+            published_pmrem_max_mip,
+        );
+        // ── 7. Global CPU snapshot ─────────────────────────────────────
+        self.render_state.update(
+            scene.id(),
+            camera,
+            frame_time,
+            resource_manager.frame_index(),
+            surface_size,
+        );
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extract_world_inputs(
+        &mut self,
+        resource_manager: &mut ResourceManager,
+        scene: &Scene,
+        mutations: &myth_scene::SceneMutationBatch<'_>,
+        camera: &RenderCamera,
+        assets: &AssetServer,
+        frame_time: FrameTime,
+        render_lists: &mut RenderLists,
+        surface_size: (u32, u32),
+        max_extracted_lights: usize,
+        feature_config: RenderFrameFeatureConfig,
+        published_pmrem_max_mip: Option<f32>,
+    ) {
+        use crate::core::view::RenderView;
         // ── 1. Extract ─────────────────────────────────────────────────
         let render_world_stats = self.extracted_scene.extract_published(
             scene,
@@ -2331,15 +2367,6 @@ impl RenderFrame {
 
         // ── 6. Update light storage buffer with shadow metadata ────────
         Self::update_light_shadow_metadata(&render_lists.active_views, &mut self.extracted_scene);
-
-        // ── 7. Global CPU snapshot ─────────────────────────────────────
-        self.render_state.update(
-            scene.id(),
-            camera,
-            frame_time,
-            resource_manager.frame_index(),
-            surface_size,
-        );
 
         self.last_render_world_sync_stats = render_world_stats;
     }

@@ -1678,6 +1678,11 @@ impl RdgDiagnosticsRecorder {
     }
 
     #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn record_deferred_extract_elapsed(&self, ns: u64) {
+        self.phase_elapsed_ns[RdgFramePhase::Extract.timing_index()].set(ns);
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
     pub(crate) fn record_extract_preparation(&self, snapshot: RdgExtractPreparation) {
         self.assert_active();
         self.extract_preparation.set(snapshot);

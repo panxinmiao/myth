@@ -2,9 +2,10 @@ mod native_pipeline {
     use super::render_publication::{depth_buffer, read_buffer, read_depth};
     use super::skin_publication::{palette_reader, read_joint};
     use super::*;
+    use crate::graph::core::RenderGraph;
     use crate::native_pipeline::{NativeFrameMode, NativeFramePipeline};
     use myth_scene::{SceneFrameId, SkeletonKey};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, ThreadId};
     use std::time::{Duration, Instant};
 
@@ -42,6 +43,50 @@ mod native_pipeline {
                 end.duration_since(self.started).as_nanos(),
                 self.started.elapsed().as_nanos()
             );
+        }
+    }
+
+    /// Rendering the first view releases update 1; an actual scene behavior
+    /// then waits until the last view before allowing animation/skinning to finish.
+    struct BatchGraphProbe {
+        release: mpsc::Sender<()>,
+        acknowledged: Mutex<mpsc::Receiver<ThreadId>>,
+    }
+
+    struct BatchProbePass<'a>(&'a BatchGraphProbe, usize);
+
+    impl PassNode<'_> for BatchProbePass<'_> {
+        fn execute(&self, _: &ExecuteContext, _: &mut wgpu::CommandEncoder) {
+            let worker = self
+                .0
+                .acknowledged
+                .lock()
+                .unwrap()
+                .recv_timeout(TIMEOUT)
+                .expect("world update must cross both submitted view graphs");
+            let render = thread::current().id();
+            assert_ne!(worker, render);
+            eprintln!(
+                "BATCH_OVERLAP render={render:?} worker={worker:?} tick=0 next=1 view={}",
+                self.1
+            );
+        }
+    }
+
+    impl BatchGraphProbe {
+        fn depth_hook<'a>(
+            &'a self,
+            view: usize,
+            depth: &'a wgpu::Buffer,
+        ) -> impl FnOnce(&mut RenderGraph<'a>, GraphBlackboard) -> GraphBlackboard + 'a {
+            move |graph, output| {
+                self.release.send(()).unwrap();
+                graph.add_pass("Observe_Concurrent_Multiview_Update", |builder| {
+                    builder.mark_side_effect();
+                    (BatchProbePass(self, view), ())
+                });
+                read_depth(depth)(graph, output)
+            }
         }
     }
 
@@ -143,53 +188,66 @@ mod native_pipeline {
         }
     }
 
-    fn capture(
-        renderer: &mut Renderer,
-        depth: &wgpu::Buffer,
-        probe: &PaletteProbe,
-        ticks: [u64; 2],
-        view: &ViewInstance,
-        view_index: usize,
-        frame: SceneFrameId,
-    ) -> Sample {
-        let tick = ticks[0];
-        let output = view.output().unwrap();
-        assert_eq!(output.scene_frame, frame);
-        let serial = view.submission_serial();
-        assert_eq!(serial, output.submission_serial);
-        let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
-        assert!(diagnostics.queue_submitted());
-        assert_eq!(diagnostics.render_world().render_item_count(), 1024);
-        let mesh = diagnostics.mesh_submissions();
-        let draws = mesh.cpu_indexed_draws + mesh.cpu_nonindexed_draws;
-        let instances = mesh.cpu_instances;
-        assert_eq!((draws, instances), (1024, 1024));
-        let poses = probe.observe(renderer, ticks);
-        let color = renderer.readback_pixels().unwrap();
-        let pixels = (SIZE * SIZE * 4) as usize;
-        assert_eq!(color.len(), pixels);
-        let pitch = (SIZE * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
-        let bytes = read_buffer(renderer.device().unwrap(), depth);
-        let depth: Vec<_> = bytes
-            .chunks_exact(pitch)
-            .flat_map(|row| &row[..(SIZE * 4) as usize])
-            .copied()
-            .collect();
-        assert_eq!(depth.len(), pixels);
-        Sample {
-            tick,
-            view: view_index,
-            serial,
-            publication: frame.publication(),
-            color,
-            depth,
-            draws,
-            instances,
-            poses,
+    #[derive(Default)]
+    struct SubmittedViews {
+        last: [Option<u64>; 2],
+        serials: [u64; 2],
+        samples: Vec<Sample>,
+    }
+
+    impl SubmittedViews {
+        fn capture(
+            &mut self,
+            renderer: &mut Renderer,
+            depth: &wgpu::Buffer,
+            probe: &PaletteProbe,
+            tick: u64,
+            view: &ViewInstance,
+            view_index: usize,
+            frame: SceneFrameId,
+        ) {
+            let ticks = [tick, self.last[view_index].unwrap_or(tick)];
+            let output = view.output().unwrap();
+            assert_eq!(output.scene_frame, frame);
+            let serial = view.submission_serial();
+            assert_eq!(serial, output.submission_serial);
+            let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
+            assert!(diagnostics.queue_submitted());
+            assert_eq!(diagnostics.render_world().render_item_count(), 1024);
+            let mesh = diagnostics.mesh_submissions();
+            let draws = mesh.cpu_indexed_draws + mesh.cpu_nonindexed_draws;
+            let instances = mesh.cpu_instances;
+            assert_eq!((draws, instances), (1024, 1024));
+            let poses = probe.observe(renderer, ticks);
+            let color = renderer.readback_pixels().unwrap();
+            let pixels = (SIZE * SIZE * 4) as usize;
+            assert_eq!(color.len(), pixels);
+            let pitch = (SIZE * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
+            let bytes = read_buffer(renderer.device().unwrap(), depth);
+            let depth: Vec<_> = bytes
+                .chunks_exact(pitch)
+                .flat_map(|row| &row[..(SIZE * 4) as usize])
+                .copied()
+                .collect();
+            assert_eq!(depth.len(), pixels);
+            self.samples.push(Sample {
+                tick,
+                view: view_index,
+                serial,
+                publication: frame.publication(),
+                color,
+                depth,
+                draws,
+                instances,
+                poses,
+            });
+            self.last[view_index] = Some(tick);
+            self.serials[view_index] += 1;
+            assert_eq!(view.submission_serial(), self.serials[view_index]);
         }
     }
 
-    fn run(mode: NativeFrameMode, rigs: usize) -> Vec<Sample> {
+    fn run(mode: NativeFrameMode, rigs: usize, batched: bool) -> Vec<Sample> {
         let mut renderer = Renderer::new(
             RendererInitConfig::default(),
             RendererSettings {
@@ -201,8 +259,9 @@ mod native_pipeline {
         pollster::block_on(renderer.init_headless(SIZE, SIZE, None)).unwrap();
         let adapter = renderer.wgpu_ctx().unwrap().adapter_info().unwrap();
         assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+        let entry = if batched { "BATCH" } else { "NATIVE" };
         eprintln!(
-            "NATIVE_GPU mode={mode:?} adapter={:?} backend={:?}",
+            "{entry}_GPU mode={mode:?} adapter={:?} backend={:?}",
             adapter.name, adapter.backend
         );
         let tap = depth_buffer(&renderer);
@@ -218,21 +277,49 @@ mod native_pipeline {
         assert_eq!(world.scene.animation_mixers.len(), animated);
         let mut palettes = PaletteProbe::new(renderer.device().unwrap(), &world.skeletons);
         eprintln!(
-            "NATIVE_ANIMATION mode={mode:?} rigs={rigs} logic={animated} mixers={animated} sampled_rigs={} joints_per_rig={}",
+            "{entry}_ANIMATION mode={mode:?} rigs={rigs} logic={animated} mixers={animated} sampled_rigs={} joints_per_rig={}",
             palettes.keys.len(),
             palettes.readers.len()
         );
         let mut views = [ViewInstance::new(), ViewInstance::new()];
         let cameras = cameras();
-        let mut last = [None; 2];
-        let mut serials = [0; 2];
-        let mut samples = Vec::new();
+        let mut submitted = SubmittedViews::default();
         let (started_tx, started_rx) = mpsc::channel::<()>();
         let (done_tx, done_rx) = mpsc::channel();
         let done = Mutex::new(done_rx);
-        let probe = mode == NativeFrameMode::Pipelined;
+        let probe = mode == NativeFrameMode::Pipelined && !batched;
+        let batch_probe = mode == NativeFrameMode::Pipelined && batched;
+        let (render_tx, render_rx) = mpsc::channel::<()>();
+        let (ack, worker_rx) = mpsc::channel();
+        let render_rx = Arc::new(Mutex::new(render_rx));
+        let graph_probe = BatchGraphProbe {
+            release: render_tx,
+            acknowledged: Mutex::new(worker_rx),
+        };
+        if batch_probe {
+            let (render_rx, ack) = (Arc::clone(&render_rx), ack.clone());
+            let mut first = true;
+            world.scene.on_update(move |_, _, _| {
+                if std::mem::take(&mut first) {
+                    ack.send(thread::current().id()).unwrap();
+                    render_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(TIMEOUT)
+                        .expect("last view must enter its graph");
+                }
+            });
+        }
         let mut pipeline = NativeFramePipeline::new(mode, world, move |world, tick| {
-            if probe && tick == PROBE_FRAME + 1 {
+            if batch_probe && tick == 1 {
+                render_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(TIMEOUT)
+                    .expect("first view must enter its graph");
+                world.update(tick);
+                ack.send(thread::current().id()).unwrap();
+            } else if probe && tick == PROBE_FRAME + 1 {
                 started_rx
                     .recv_timeout(TIMEOUT)
                     .expect("render N must enter its graph while update N+1 is active");
@@ -256,6 +343,91 @@ mod native_pipeline {
             let frame = world.scene.publish_frame();
             palettes.record(frame.scene(), &world.skeletons, tick);
             let id = frame.id();
+            if batched {
+                let outputs = views.each_ref().map(|v| v.output());
+                if tick == 4 {
+                    // Reject view 1 after the supported view 0 has been visited.
+                    let mut invalid = cameras[1];
+                    invalid.aa_mode = myth_resources::AntiAliasingMode::TAA(Default::default());
+                    let [a, b] = &mut views;
+                    assert!(
+                        renderer
+                            .extract_views(
+                                &frame,
+                                [(a, &cameras[0]), (b, &invalid)],
+                                &world.assets,
+                                time
+                            )
+                            .is_err()
+                    );
+                    assert_eq!(views.each_ref().map(|v| v.output()), outputs);
+                    assert_eq!(
+                        views.each_ref().map(|v| v.submission_serial()),
+                        submitted.serials
+                    );
+                    eprintln!(
+                        "BATCH_REJECT mode={mode:?} tick={tick} serials={:?}",
+                        submitted.serials
+                    );
+                }
+                let batch = renderer
+                    .extract_views(&frame, views.iter_mut().zip(&cameras), &world.assets, time)
+                    .unwrap();
+                drop(frame);
+                // Both attempts must still use the asset revision selected by Extract.
+                let edited = (tick == 4).then(|| {
+                    let handle = world.scene.meshes[world.meshes[0]].material;
+                    let material = world.assets.materials.get(handle).unwrap();
+                    let pbr = material.as_physical().unwrap();
+                    let original = pbr.color();
+                    pbr.set_color(Vec4::new(1.0, 0.0, 0.9, 1.0));
+                    eprintln!(
+                        "BATCH_ASSET_EDIT mode={mode:?} tick={tick} between_extract_and_render=true"
+                    );
+                    (material, original)
+                });
+                let render = |mut batch: crate::renderer::ExtractedViews<'_, '_>| {
+                    if tick == 2 {
+                        drop(batch.take_view(1).unwrap());
+                        assert!(batch.take_view(1).is_none());
+                    }
+                    for &v in views_for_tick(tick) {
+                        let view = batch.take_view(v).unwrap();
+                        let view = if batch_probe && tick == 0 {
+                            view.add_custom_pass(
+                                HookStage::BeforeTransparent,
+                                graph_probe.depth_hook(v, &tap),
+                            )
+                        } else {
+                            view.add_custom_pass(HookStage::BeforeTransparent, read_depth(&tap))
+                        };
+                        view.render();
+                        let (renderer, view) = batch.observe_view(v);
+                        submitted.capture(renderer, &tap, &palettes, tick, view, v, id);
+                    }
+                    // At tick 6 view 0 submits, while view 1 is still pending when the batch drops.
+                };
+                if tick + 1 < FRAMES {
+                    pipeline
+                        .render_views_and_update_with(batch, tick + 1, render)
+                        .unwrap();
+                } else {
+                    let mut render = render;
+                    render(batch);
+                }
+                if let Some((material, original)) = edited {
+                    material.as_physical().unwrap().set_color(original);
+                }
+                if tick % 4 == 2 {
+                    assert_eq!(views[1].output(), outputs[1]);
+                    assert_eq!(views[1].submission_serial(), submitted.serials[1]);
+                    eprintln!(
+                        "BATCH_ABANDON mode={mode:?} tick={tick} view=1 serial={}",
+                        submitted.serials[1]
+                    );
+                }
+                continue;
+            }
             if tick % 4 == 2 {
                 let before = views[1].output().unwrap();
                 drop(
@@ -264,11 +436,11 @@ mod native_pipeline {
                         .unwrap(),
                 );
                 assert_eq!(views[1].output(), Some(before));
-                assert_eq!(views[1].submission_serial(), serials[1]);
+                assert_eq!(views[1].submission_serial(), submitted.serials[1]);
                 assert!(!renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
                 eprintln!(
                     "NATIVE_ABANDON mode={mode:?} tick={tick} view=1 serial={}",
-                    serials[1]
+                    submitted.serials[1]
                 );
             }
             let (&final_view, earlier) = views_for_tick(tick).split_last().unwrap();
@@ -278,18 +450,7 @@ mod native_pipeline {
                     .unwrap()
                     .add_custom_pass(HookStage::BeforeTransparent, read_depth(&tap))
                     .render();
-                samples.push(capture(
-                    &mut renderer,
-                    &tap,
-                    &palettes,
-                    [tick, last[v].unwrap_or(tick)],
-                    &views[v],
-                    v,
-                    id,
-                ));
-                last[v] = Some(tick);
-                serials[v] += 1;
-                assert_eq!(views[v].submission_serial(), serials[v]);
+                submitted.capture(&mut renderer, &tap, &palettes, tick, &views[v], v, id);
             }
             let v = final_view;
             let mut pending = renderer
@@ -322,22 +483,11 @@ mod native_pipeline {
             } else {
                 pending.render();
             }
-            samples.push(capture(
-                &mut renderer,
-                &tap,
-                &palettes,
-                [tick, last[v].unwrap_or(tick)],
-                &views[v],
-                v,
-                id,
-            ));
-            last[v] = Some(tick);
-            serials[v] += 1;
-            assert_eq!(views[v].submission_serial(), serials[v]);
+            submitted.capture(&mut renderer, &tap, &palettes, tick, &views[v], v, id);
         }
         pipeline.finish().unwrap();
-        assert_eq!(serials, [8, 6]);
-        samples
+        assert_eq!(submitted.serials, [8, 6]);
+        submitted.samples
     }
 
     fn changed(a: &[u8], b: &[u8]) -> usize {
@@ -350,12 +500,22 @@ mod native_pipeline {
 
     fn compare(rigs: usize) {
         eprintln!("NATIVE_RIGS rigs={rigs}");
-        let reference = run(NativeFrameMode::Synchronous, rigs);
-        let candidate = run(NativeFrameMode::Pipelined, rigs);
+        let reference = run(NativeFrameMode::Synchronous, rigs, false);
+        for (mode, batched, label) in [
+            (NativeFrameMode::Pipelined, false, "pipelined"),
+            (NativeFrameMode::Synchronous, true, "batch-sync"),
+            (NativeFrameMode::Pipelined, true, "batch-pipe"),
+        ] {
+            let candidate = run(mode, rigs, batched);
+            compare_outputs(&reference, &candidate, rigs, label);
+        }
+    }
+
+    fn compare_outputs(reference: &[Sample], candidate: &[Sample], rigs: usize, label: &str) {
         assert_eq!(reference.len(), 14);
         assert_eq!(candidate.len(), reference.len());
         let mut last: [Option<&Sample>; 2] = [None, None];
-        for (a, b) in reference.iter().zip(&candidate) {
+        for (a, b) in reference.iter().zip(candidate) {
             let (tick, view) = (a.tick, a.view);
             assert_eq!(
                 a.poses, b.poses,
@@ -400,7 +560,7 @@ mod native_pipeline {
             let prior = last[view].map_or(tick, |p| p.tick);
             last[view] = Some(a);
             eprintln!(
-                "NATIVE_VIEW tick={tick} view={view} prior={prior} serial={} publication={} draws={} instances={} color_diff=0 depth_diff=0",
+                "NATIVE_VIEW tick={tick} view={view} prior={prior} serial={} publication={} draws={} instances={} color_diff=0 depth_diff=0 candidate={label}",
                 a.serial, a.publication, a.draws, a.instances
             );
             if let Some(dir) = std::env::var_os("MYTH_PUBLICATION_TEST_ARTIFACTS") {
@@ -409,7 +569,7 @@ mod native_pipeline {
                     dir.push(format!("rigs-{rigs}"));
                 }
                 std::fs::create_dir_all(&dir).unwrap();
-                for (mode, sample) in [("synchronous", a), ("pipelined", b)] {
+                for (mode, sample) in [("synchronous", a), (label, b)] {
                     let prefix = format!("{tick}-{view}-{mode}");
                     std::fs::write(dir.join(format!("{prefix}.rgba")), &sample.color).unwrap();
                     std::fs::write(dir.join(format!("{prefix}.depth32")), &sample.depth).unwrap();
@@ -430,5 +590,149 @@ mod native_pipeline {
         for rigs in [32, 128, 512] {
             compare(rigs);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn abandoning_a_batch_rebind_preserves_the_last_submitted_scene_and_asset_history() {
+        let mut renderer = Renderer::new(
+            RendererInitConfig::default(),
+            RendererSettings {
+                path: RenderPath::HighFidelity,
+                gpu_driven: GpuDrivenMode::Off,
+                ..Default::default()
+            },
+        );
+        pollster::block_on(renderer.init_headless(SIZE, SIZE, None)).unwrap();
+        let reader = palette_reader(renderer.device().unwrap(), 0);
+        let [camera, second_camera] = cameras();
+        let mut invalid = second_camera;
+        invalid.aa_mode = myth_resources::AntiAliasingMode::TAA(Default::default());
+        let mut primary = ViewInstance::new();
+        let mut secondary = ViewInstance::new();
+        let mut a = PipelineScene::new();
+        let mut b = PipelineScene::new();
+        let mut mismatches = Vec::new();
+        let mut submit = |renderer: &mut Renderer,
+                          view: &mut ViewInstance,
+                          world: &mut PipelineScene,
+                          tick: u64,
+                          last: Option<(Mat4, Mat4)>,
+                          label| {
+            world.update(tick);
+            let mesh = world.meshes[1];
+            let model = Mat4::from(world.scene.world_transform(mesh).unwrap());
+            let joint = Mat4::from_translation(joint_translation(tick));
+            let frame = world.scene.publish_frame();
+            renderer
+                .extract_views(
+                    &frame,
+                    [(view, &camera)],
+                    &world.assets,
+                    FrameTime::default(),
+                )
+                .unwrap()
+                .render();
+            assert!(renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
+            let item = renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .render_frame
+                .extracted_scene
+                .render_items
+                .iter()
+                .find(|item| item.node_handle == mesh)
+                .unwrap();
+            let uploaded = read_joint(renderer, &reader, world.skeletons[0], None).0;
+            let (previous_model, previous_joint) = last.unwrap_or((model, joint));
+            assert_eq!(item.world_matrix, model);
+            assert_eq!(uploaded[0], joint);
+            if item.prev_world_matrix != previous_model {
+                mismatches.push((label, "previous model transform"));
+            }
+            if uploaded[1] != previous_joint {
+                mismatches.push((label, "previous GPU joint"));
+            }
+            (model, joint)
+        };
+        let mut last = submit(&mut renderer, &mut primary, &mut a, 0, None, "A initial");
+        // Use A's asset namespace for scene rebinds to isolate the source of invalidation.
+        for (tick, label) in [
+            (1, "dropped scene rebind"),
+            (2, "late extraction failure"),
+            (3, "only sibling submits"),
+            (4, "dropped namespace rebind"),
+            (5, "dropped single-view scene rebind"),
+            (6, "batch target acquisition failure"),
+        ] {
+            let before = primary.output();
+            b.update(20 + tick);
+            if tick == 4 {
+                let frame = a.scene.publish_frame();
+                drop(
+                    renderer
+                        .extract_views(
+                            &frame,
+                            [(&mut primary, &camera)],
+                            &b.assets,
+                            FrameTime::default(),
+                        )
+                        .unwrap(),
+                );
+            } else if tick == 5 {
+                let frame = b.scene.publish_frame();
+                drop(
+                    renderer
+                        .extract_view(
+                            &frame,
+                            &mut primary,
+                            &camera,
+                            &a.assets,
+                            FrameTime::default(),
+                        )
+                        .unwrap(),
+                );
+            } else {
+                let frame = b.scene.publish_frame();
+                let targets = [
+                    (&mut primary, &camera),
+                    (
+                        &mut secondary,
+                        if tick == 2 { &invalid } else { &second_camera },
+                    ),
+                ];
+                let result =
+                    renderer.extract_views(&frame, targets, &a.assets, FrameTime::default());
+                if tick == 2 {
+                    assert!(result.is_err());
+                } else {
+                    let mut batch = result.unwrap();
+                    if tick == 3 {
+                        batch.take_view(1).unwrap().render();
+                    } else if tick == 6 {
+                        batch.take_view(0).unwrap().render_with_acquire_timeout();
+                    }
+                }
+            }
+            if tick == 6 {
+                assert!(!renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
+            }
+            assert_eq!(primary.output(), before);
+            last = submit(&mut renderer, &mut primary, &mut a, tick, Some(last), label);
+        }
+        let first_b = submit(&mut renderer, &mut primary, &mut b, 25, None, "B committed");
+        submit(
+            &mut renderer,
+            &mut primary,
+            &mut b,
+            26,
+            Some(first_b),
+            "B next",
+        );
+        assert!(
+            mismatches.is_empty(),
+            "lost committed history: {mismatches:?}"
+        );
     }
 }

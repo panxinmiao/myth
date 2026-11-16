@@ -2,7 +2,7 @@
 //!
 //! The main [`Renderer`] struct orchestrating GPU rendering operations.
 
-use crate::scene_input::{ComposerScene, ExtractedSceneSettings, SceneInput};
+use crate::scene_input::{ComposerScene, ExtractedSceneSettings, ExtractedViewInputs, SceneInput};
 use crate::view::{PreparedViewCamera, ViewInstance, ViewOutput};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
@@ -394,10 +394,12 @@ struct RendererState {
     pipeline_cache: PipelineCache,
     shader_manager: ShaderManager,
 
-    render_frame: RenderFrame,
+    render_frame: Box<RenderFrame>,
     view_extraction_cache: ViewExtractionCache,
     active_view: Option<u128>,
-    dormant_views: rustc_hash::FxHashMap<u128, DormantViewState>,
+    dormant_views: rustc_hash::FxHashMap<u128, Box<DormantViewState>>,
+    // Only a tentative scene or asset rebind needs a second domain for this view.
+    displaced_views: rustc_hash::FxHashMap<u128, Box<DormantViewState>>,
     /// Render lists (separated from `render_frame` to avoid borrow conflicts)
     render_lists: RenderLists,
     // /// Frame blackboard (cross-pass transient data communication, cleared each frame)
@@ -493,7 +495,8 @@ struct RendererState {
 /// previous transforms, so they must follow the view together with CPU history.
 struct DormantViewState {
     last_used_frame: u64,
-    frame: RenderFrame,
+    frame: Box<RenderFrame>,
+    active_views: Vec<crate::core::RenderView>,
     gpu_scene: GpuScene,
     capacity: GpuSceneCapacityLedger,
     render: GpuSceneRenderFeature,
@@ -505,7 +508,8 @@ impl Default for DormantViewState {
     fn default() -> Self {
         Self {
             last_used_frame: 0,
-            frame: RenderFrame::new(),
+            frame: Box::new(RenderFrame::new()),
+            active_views: Vec::new(),
             gpu_scene: GpuScene::new(),
             capacity: GpuSceneCapacityLedger::new(),
             render: GpuSceneRenderFeature::new(),
@@ -518,6 +522,7 @@ impl Default for DormantViewState {
 impl DormantViewState {
     fn swap_active(&mut self, state: &mut RendererState) {
         std::mem::swap(&mut self.frame, &mut state.render_frame);
+        std::mem::swap(&mut self.active_views, &mut state.render_lists.active_views);
         std::mem::swap(&mut self.gpu_scene, &mut state.gpu_scene);
         std::mem::swap(&mut self.capacity, &mut state.gpu_scene_capacity);
         std::mem::swap(&mut self.render, &mut state.gpu_scene_render);
@@ -545,6 +550,14 @@ impl<'r> ExtractedView<'r> {
     }
 
     #[cfg(all(test, feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    fn render_with_acquire_timeout(self) {
+        Self(self.0.with_forced_surface_acquisition_failure(
+            crate::graph::core::RdgSurfaceAcquireFailure::Timeout,
+        ))
+        .render();
+    }
+
+    #[cfg(all(test, feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     fn add_custom_pass(
         self,
         stage: crate::graph::core::HookStage,
@@ -555,6 +568,277 @@ impl<'r> ExtractedView<'r> {
         + 'r,
     ) -> Self {
         Self(self.0.add_custom_pass(stage, hook))
+    }
+}
+
+struct PendingView<'v> {
+    view: crate::graph::composer::ViewAttempt<'v>,
+    camera: RenderCamera,
+    inputs: Option<ExtractedViewInputs>,
+    #[cfg(feature = "rdg_bench_support")]
+    extract_elapsed_ns: u64,
+}
+
+/// A publication extracted into the ordinary RenderWorld of each requested view.
+/// No authoring world or source asset borrow crosses this boundary. Each view
+/// retains its own history; graph storage and submission stay on the renderer.
+#[must_use = "render the extracted views or drop them to abandon their attempts"]
+pub struct ExtractedViews<'r, 'v> {
+    renderer: &'r mut Renderer,
+    views: Vec<PendingView<'v>>,
+    next: usize,
+    hierarchy: myth_scene::TransformUpdateStats,
+    mutation_journal_bytes: usize,
+    frame_time: FrameTime,
+}
+
+impl ExtractedViews<'_, '_> {
+    /// Submit the remaining views in extraction order.
+    pub fn render(mut self) {
+        while let Some(view) = self.next_view() {
+            view.render();
+        }
+    }
+
+    /// Yield the next available view in extraction order.
+    pub fn next_view(&mut self) -> Option<ExtractedView<'_>> {
+        let index = (self.next..self.views.len()).find(|&i| self.views[i].inputs.is_some())?;
+        self.next = index + 1;
+        self.take_view(index)
+    }
+
+    /// Begin submission for the view at this extraction index. Each index is
+    /// available once. Dropping the result abandons that view's submission.
+    pub fn take_view(&mut self, index: usize) -> Option<ExtractedView<'_>> {
+        let pending = self.views.get_mut(index)?;
+        let inputs = pending.inputs.take()?;
+        let view = pending
+            .view
+            .0
+            .as_deref_mut()
+            .expect("batch uses explicit views");
+        let key = view.id().as_u128();
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+        let trace = self
+            .renderer
+            .timeline_keys(inputs.frame_id(), key, self.frame_time);
+        let state = self
+            .renderer
+            .context
+            .as_mut()
+            .expect("batch borrows an initialized renderer");
+        // No previous graph may refer to state being switched or scratch being reset.
+        state.graph_storage.clear();
+        state.activate_view(key);
+        state
+            .rdg_diagnostics
+            .start_renderer_attempt(self.frame_time.frame_count);
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+        state.rdg_diagnostics.attach_timeline(trace);
+        let world_stats = state.render_frame.last_render_world_sync_stats();
+        state
+            .rdg_diagnostics
+            .record_render_world(render_world_snapshot(
+                self.hierarchy,
+                self.mutation_journal_bytes,
+                world_stats,
+            ));
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            state
+                .rdg_diagnostics
+                .record_extract_preparation(world_stats.preparation);
+            state
+                .rdg_diagnostics
+                .record_deferred_extract_elapsed(pending.extract_elapsed_ns);
+            state
+                .rdg_gpu_timings
+                .poll(&state.wgpu_ctx.device, self.frame_time.frame_count);
+        }
+        state.begin_graph(GpuDrivenMode::Off, self.frame_time);
+        state.set_view_msaa(&pending.camera);
+        // Upload allocators, GPU cache ages and temporal liveness advance in
+        // actual submission order, including when the caller reorders views.
+        state.resource_manager.next_frame();
+        let mut camera = pending.camera;
+        state.render_frame.render_state.update(
+            inputs.frame_id().scene_id(),
+            &camera,
+            self.frame_time,
+            state.resource_manager.frame_index(),
+            state.wgpu_ctx.size(),
+        );
+        if state.render_frame.render_state.temporal_serial() == 1 {
+            camera.camera_cut = 1;
+        }
+        let Ok(composer) = self.renderer.compose_view(
+            crate::graph::composer::ViewAttempt(Some(view)),
+            camera,
+            self.frame_time,
+            |_, namespace, cache| {
+                Ok::<_, std::convert::Infallible>((inputs.with_skins(&cache.skin_poses), namespace))
+            },
+        );
+        Some(ExtractedView(composer))
+    }
+
+    #[cfg(all(test, feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    fn observe_view(&mut self, index: usize) -> (&mut Renderer, &ViewInstance) {
+        (self.renderer, self.views[index].view.0.as_deref().unwrap())
+    }
+}
+
+impl Drop for ExtractedViews<'_, '_> {
+    fn drop(&mut self) {
+        self.renderer
+            .context
+            .as_mut()
+            .expect("batch owns renderer")
+            .settle_view_rebinds();
+    }
+}
+
+impl RendererState {
+    fn activate_view(&mut self, view_key: u128) {
+        if self.active_view != Some(view_key) {
+            if let Some(previous) = self.active_view {
+                let mut next = self.dormant_views.remove(&view_key).unwrap_or_default();
+                next.swap_active(self);
+                next.last_used_frame = self.resource_manager.frame_index();
+                self.dormant_views.insert(previous, next);
+            }
+            self.active_view = Some(view_key);
+        }
+    }
+
+    fn bind_view_domain(
+        &mut self,
+        assets: &AssetServer,
+        scene_id: u32,
+        committed_scene: Option<u32>,
+    ) {
+        let current = &self.render_frame.asset_namespace;
+        let new_namespace = current
+            .as_ref()
+            .is_some_and(|old| !old.same_namespace(assets));
+        let rebind = current.is_some() && committed_scene.is_some_and(|old| old != scene_id);
+        if rebind || new_namespace {
+            let mut displaced = Box::<DormantViewState>::default();
+            displaced.swap_active(self);
+            if committed_scene.is_some() {
+                let key = self.active_view.expect("explicit view has a domain");
+                let old = self.displaced_views.insert(key, displaced);
+                debug_assert!(old.is_none());
+            } else {
+                displaced
+                    .gpu_scene
+                    .reset_residency(&mut self.persistent_buffer_registry);
+            }
+        }
+        if self.render_frame.asset_namespace.is_none() {
+            self.render_frame.asset_namespace = Some(assets.clone());
+        }
+    }
+
+    /// Settle completed attempts before the next extraction or cache retirement.
+    /// A fresh candidate has its own RenderState. Only a successful GPU submission
+    /// sets its normal temporal commit marker, including when a graph has no draws.
+    fn settle_view_rebinds(&mut self) {
+        if self.displaced_views.is_empty() {
+            return;
+        }
+        let mut displaced = std::mem::take(&mut self.displaced_views);
+        for (key, mut old) in displaced.drain() {
+            if self.active_view == Some(key) {
+                if !self.render_frame.render_state.was_submitted() {
+                    self.graph_storage.clear();
+                    old.swap_active(self);
+                }
+            } else {
+                let candidate = self
+                    .dormant_views
+                    .get_mut(&key)
+                    .expect("rebound view is retained");
+                if !candidate.frame.render_state.was_submitted() {
+                    old.last_used_frame = candidate.last_used_frame;
+                    std::mem::swap(candidate, &mut old);
+                }
+            }
+            old.gpu_scene
+                .reset_residency(&mut self.persistent_buffer_registry);
+        }
+        self.displaced_views = displaced;
+    }
+
+    fn begin_graph(&mut self, mode: GpuDrivenMode, frame_time: FrameTime) {
+        if mode != GpuDrivenMode::Off {
+            self.gpu_scene_maintenance_armed = true;
+        }
+        if self.gpu_scene_maintenance_armed {
+            self.gpu_scene.maintain_residency(
+                &mut self.persistent_buffer_registry,
+                f64::from(frame_time.time),
+            );
+        }
+        if self.gpu_scene_maintenance_armed || self.gpu_scene_capacity.has_queued_maintenance() {
+            self.gpu_scene_capacity
+                .maintain(&mut self.gpu_scene, &mut self.gpu_scene_render);
+        }
+        // Reset the arena in O(1) — all previous PassNodes are trivially
+        // forgotten (no Drop needed).
+        self.frame_arena.reset();
+
+        // Advance the bind-group cache's frame counter for TTL tracking.
+        self.global_bind_group_cache.begin_frame();
+        self.pipeline_cache.begin_frame();
+    }
+
+    fn set_view_msaa(&mut self, camera: &RenderCamera) {
+        let requested_msaa = camera.aa_mode.msaa_sample_count();
+        if self.wgpu_ctx.msaa_samples != requested_msaa {
+            self.wgpu_ctx.msaa_samples = requested_msaa;
+            self.wgpu_ctx.pipeline_settings_version += 1;
+        }
+    }
+}
+
+fn render_world_snapshot(
+    hierarchy_stats: myth_scene::TransformUpdateStats,
+    mutation_journal_bytes: usize,
+    render_world_stats: crate::graph::render_world::RenderWorldSyncStats,
+) -> RdgRenderWorldSnapshot {
+    let retained_bytes = render_world_stats
+        .retained_bytes
+        .saturating_add(hierarchy_stats.retained_bytes)
+        .saturating_add(mutation_journal_bytes);
+    RdgRenderWorldSnapshot {
+        scene_id: Some(render_world_stats.scene_id),
+        revision: render_world_stats.revision,
+        resident_scene_count: render_world_stats.resident_domain_count,
+        mutation_count: render_world_stats.mutation_count,
+        hierarchy_dirty_roots_examined: u32::try_from(hierarchy_stats.dirty_roots_examined)
+            .unwrap_or(u32::MAX),
+        hierarchy_dirty_parent_links_examined: u32::try_from(
+            hierarchy_stats.dirty_root_parent_links_examined,
+        )
+        .unwrap_or(u32::MAX),
+        hierarchy_nodes_visited: u32::try_from(hierarchy_stats.visited_nodes).unwrap_or(u32::MAX),
+        hierarchy_nodes_updated: u32::try_from(hierarchy_stats.updated_world_matrices)
+            .unwrap_or(u32::MAX),
+        hierarchy_full_traversal: hierarchy_stats.full_traversal,
+        render_item_count: render_world_stats.item_count,
+        render_items_reused: render_world_stats.items_reused,
+        render_items_examined: render_world_stats.items_examined,
+        render_items_added: render_world_stats.items_added,
+        render_items_updated: render_world_stats.items_updated,
+        render_items_removed: render_world_stats.items_removed,
+        render_items_rebuilt: render_world_stats.items_rebuilt,
+        shadow_casters_examined: render_world_stats.shadow_casters_examined,
+        shadow_aggregate_rebuilt: render_world_stats.shadow_union_rebuilt,
+        submitted_history_settled: render_world_stats.submitted_history_settled,
+        retained_bytes: u64::try_from(retained_bytes).unwrap_or(u64::MAX),
+        rebuild_reason: rdg_render_world_rebuild_reason(render_world_stats.full_rebuild_reason),
+        ..RdgRenderWorldSnapshot::default()
     }
 }
 
@@ -773,7 +1057,7 @@ impl Renderer {
             self.settings.anisotropy_clamp,
         );
 
-        let render_frame = RenderFrame::new();
+        let render_frame = Box::new(RenderFrame::new());
         let global_bind_group_cache = GlobalBindGroupCache::new();
 
         let shadow_pass = ShadowFeature::new(&wgpu_ctx.device);
@@ -810,6 +1094,7 @@ impl Renderer {
             view_extraction_cache: ViewExtractionCache::default(),
             active_view: None,
             dormant_views: rustc_hash::FxHashMap::default(),
+            displaced_views: rustc_hash::FxHashMap::default(),
             render_lists: RenderLists::new(),
             global_bind_group_cache,
 
@@ -1043,6 +1328,138 @@ impl Renderer {
         assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Result<ExtractedView<'r>> {
+        ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
+        let camera = self.independent_camera(view, sample, frame.id().scene_id())?;
+        self.start_view::<true, _, _>(
+            SceneInput::borrowed(frame),
+            Some(view),
+            camera,
+            assets,
+            frame_time,
+            |_, items, namespace, cache| {
+                let versions = ExtractedAssets::capture(
+                    assets,
+                    &items.render_items,
+                    &mut cache.material_recipes,
+                )?;
+                cache.skin_poses.capture(frame);
+                let settings =
+                    ExtractedViewInputs::capture(frame, versions).with_skins(&cache.skin_poses);
+                Ok((settings, namespace))
+            },
+        )
+        .map_err(myth_core::Error::General)?
+        .map(ExtractedView)
+        .ok_or_else(|| myth_core::Error::General("renderer or target is unavailable".into()))
+    }
+
+    /// Extract all requested CPU-direct opaque views of one publication before
+    /// building the first render graph. Input and submission order may differ.
+    /// The returned batch exclusively owns access to this renderer and its
+    /// view attempts until it is submitted or abandoned. The scene and asset
+    /// server can be updated immediately after this call.
+    ///
+    /// Accepts the same scene and camera features as [`Self::extract_view`].
+    /// If any extraction fails, no view submits or advances its history.
+    pub fn extract_views<'r, 'v, 'camera>(
+        &'r mut self,
+        frame: &myth_scene::SceneFrame<'_>,
+        views: impl IntoIterator<Item = (&'v mut ViewInstance, &'camera myth_scene::CameraSample)>,
+        assets: &AssetServer,
+        frame_time: FrameTime,
+    ) -> Result<ExtractedViews<'r, 'v>> {
+        ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
+        if self.size.0 == 0 || self.size.1 == 0 {
+            return Err(myth_core::Error::General(
+                "renderer or target is unavailable".into(),
+            ));
+        }
+        let state = self
+            .context
+            .as_mut()
+            .ok_or_else(|| myth_core::Error::General("renderer or target is unavailable".into()))?;
+        state.settle_view_rebinds();
+        state.graph_storage.clear();
+        let views = views.into_iter();
+        let mut batch = ExtractedViews {
+            renderer: self,
+            views: Vec::with_capacity(views.size_hint().0),
+            next: 0,
+            hierarchy: frame.scene().last_transform_update_stats(),
+            mutation_journal_bytes: frame
+                .scene()
+                .render_mutation_journal_stats()
+                .estimated_retained_bytes,
+            frame_time,
+        };
+        let renderer = &mut *batch.renderer;
+        for (view, sample) in views {
+            #[cfg(feature = "rdg_bench_support")]
+            let started = web_time::Instant::now();
+            let camera = renderer.independent_camera(view, sample, frame.id().scene_id())?;
+            let key = view.id().as_u128();
+            let committed_scene = view.committed_scene();
+            let attempt = crate::graph::composer::ViewAttempt(Some(view));
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+            let trace = renderer.timeline_keys(frame.id(), key, frame_time);
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+            myth_core::frame_timeline::mark(trace, "begin", "ExtractView");
+            let state = renderer.context.as_mut().expect("checked renderer above");
+            state.activate_view(key);
+            state.bind_view_domain(assets, frame.id().scene_id(), committed_scene);
+            #[cfg(feature = "debug_view")]
+            let camera = camera_with_debug_view_override(camera, renderer.debug_view_mode_override);
+            let camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
+            // Independent views have no terrain or environment-map producers.
+            // The normal RenderWorld still resolves all meshes, lights, shadow
+            // views and material generations for this camera.
+            let config = RenderFrameFeatureConfig {
+                clustered_shading: renderer.settings.clustered_shading,
+                gpu_driven: GpuDrivenMode::Off,
+                render_path: state.wgpu_ctx.render_path,
+                msaa_samples: camera.aa_mode.msaa_sample_count(),
+            };
+            state.render_frame.extract_world_inputs(
+                &mut state.resource_manager,
+                frame.scene(),
+                &frame.mutations(),
+                &camera,
+                assets,
+                frame_time,
+                &mut state.render_lists,
+                state.wgpu_ctx.size(),
+                max_extracted_light_count(&state.wgpu_ctx.device),
+                config,
+                None,
+            );
+            let inputs = ExtractedAssets::capture(
+                assets,
+                &state.render_frame.extracted_scene.render_items,
+                &mut state.view_extraction_cache.material_recipes,
+            )
+            .map(|versions| {
+                state.view_extraction_cache.skin_poses.capture(frame);
+                ExtractedViewInputs::capture(frame, versions)
+            });
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+            myth_core::frame_timeline::mark(trace, "end", "ExtractView");
+            batch.views.push(PendingView {
+                view: attempt,
+                camera,
+                inputs: Some(inputs.map_err(myth_core::Error::General)?),
+                #[cfg(feature = "rdg_bench_support")]
+                extract_elapsed_ns: started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            });
+        }
+        Ok(batch)
+    }
+
+    fn independent_camera(
+        &self,
+        view: &mut ViewInstance,
+        sample: &myth_scene::CameraSample,
+        scene_id: u32,
+    ) -> Result<RenderCamera> {
         if self.settings.gpu_driven != GpuDrivenMode::Off {
             return Err(myth_core::Error::General(
                 "independent view extraction requires CPU-direct submission".into(),
@@ -1068,31 +1485,9 @@ impl Renderer {
                 "independent view extraction does not support debug views yet".into(),
             ));
         }
-        ExtractedSceneSettings::validate(frame.scene()).map_err(myth_core::Error::General)?;
         view.bind_backend(self.backend_id);
-        let camera = view
-            .prepare(sample, frame.id().scene_id(), self.size.0, self.size.1)
-            .ok_or_else(|| myth_core::Error::General("view camera is unavailable".into()))?;
-        self.start_view(
-            SceneInput::borrowed(frame),
-            Some(view),
-            camera,
-            assets,
-            frame_time,
-            |_, items, namespace, cache| {
-                let versions = ExtractedAssets::capture(
-                    assets,
-                    &items.render_items,
-                    &mut cache.material_recipes,
-                )?;
-                let settings =
-                    ExtractedSceneSettings::capture(frame, versions, &mut cache.skin_poses);
-                Ok((settings, namespace))
-            },
-        )
-        .map_err(myth_core::Error::General)?
-        .map(ExtractedView)
-        .ok_or_else(|| myth_core::Error::General("renderer or target is unavailable".into()))
+        view.prepare(sample, scene_id, self.size.0, self.size.1)
+            .ok_or_else(|| myth_core::Error::General("view camera is unavailable".into()))
     }
 
     /// Resolve a view camera before applying a presentation-specific clip-space
@@ -1226,7 +1621,7 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        let Ok(attempt) = self.start_view(
+        let Ok(attempt) = self.start_view::<false, _, _>(
             scene,
             view_instance,
             camera,
@@ -1238,7 +1633,7 @@ impl Renderer {
     }
 
     #[allow(clippy::large_types_passed_by_value)]
-    fn start_view<'r, 'scene, S: ComposerScene, E>(
+    fn start_view<'r, 'scene, const INDEPENDENT: bool, S: ComposerScene, E>(
         &'r mut self,
         scene: SceneInput<'scene>,
         view_instance: Option<&'r mut ViewInstance>,
@@ -1310,58 +1705,22 @@ impl Renderer {
             .0
             .as_ref()
             .map_or(0, |view| view.id().as_u128());
-        if state.active_view != Some(view_key) {
-            if let Some(previous) = state.active_view {
-                let mut next = state.dormant_views.remove(&view_key).unwrap_or_default();
-                next.swap_active(state);
-                next.last_used_frame = state.resource_manager.frame_index();
-                state.dormant_views.insert(previous, next);
-            }
-            state.active_view = Some(view_key);
-        }
-        // Local handles/versions are scoped to storage owners. The retained
-        // owner follows its view: alternating two independent scene libraries
-        // must not invalidate each other's derived caches on every frame.
-        let namespace_changed = state
-            .render_frame
-            .asset_namespace
-            .as_ref()
-            .is_some_and(|previous| !previous.same_namespace(assets));
-        if namespace_changed {
-            state
-                .gpu_scene
-                .reset_residency(&mut state.persistent_buffer_registry);
-            state.render_frame = RenderFrame::new();
-            state.gpu_scene_capacity = GpuSceneCapacityLedger::new();
-            state.gpu_scene_render = GpuSceneRenderFeature::new();
-            state.gpu_scene_cull = GpuSceneCullFeature::new();
-            state.gpu_driven_policy = GpuDrivenAutoPolicy::new();
-        }
-        if namespace_changed || state.render_frame.asset_namespace.is_none() {
-            state.render_frame.asset_namespace = Some(assets.clone());
-        }
+        state.settle_view_rebinds();
+        state.activate_view(view_key);
+        // The live composer keeps its existing per-(scene, camera) temporal cache.
+        // An independently extracted attempt can be abandoned after its scene has advanced.
+        let committed_scene = if INDEPENDENT {
+            view_attempt
+                .0
+                .as_deref()
+                .and_then(ViewInstance::committed_scene)
+        } else {
+            None
+        };
+        state.bind_view_domain(assets, scene.id(), committed_scene);
+        state.begin_graph(self.settings.gpu_driven, frame_time);
+        state.set_view_msaa(&camera);
         let frame_attempt = RdgRendererAttemptGuard::new(&state.rdg_diagnostics);
-        if self.settings.gpu_driven != GpuDrivenMode::Off {
-            state.gpu_scene_maintenance_armed = true;
-        }
-        if state.gpu_scene_maintenance_armed {
-            state.gpu_scene.maintain_residency(
-                &mut state.persistent_buffer_registry,
-                f64::from(frame_time.time),
-            );
-        }
-        if state.gpu_scene_maintenance_armed || state.gpu_scene_capacity.has_queued_maintenance() {
-            state
-                .gpu_scene_capacity
-                .maintain(&mut state.gpu_scene, &mut state.gpu_scene_render);
-        }
-        // Reset the arena in O(1) — all previous PassNodes are trivially
-        // forgotten (no Drop needed).
-        state.frame_arena.reset();
-
-        // Advance the bind-group cache's frame counter for TTL tracking.
-        state.global_bind_group_cache.begin_frame();
-        state.pipeline_cache.begin_frame();
 
         // ── Phase 1: Extract a CPU-only frame snapshot ─────────────────
 
@@ -1369,12 +1728,6 @@ impl Renderer {
 
         let surface_size = state.wgpu_ctx.size();
         let max_extracted_lights = max_extracted_light_count(&state.wgpu_ctx.device);
-        let requested_msaa = camera.aa_mode.msaa_sample_count();
-        if state.wgpu_ctx.msaa_samples != requested_msaa {
-            state.wgpu_ctx.msaa_samples = requested_msaa;
-            state.wgpu_ctx.pipeline_settings_version += 1;
-        }
-
         let feature_config = RenderFrameFeatureConfig {
             clustered_shading: self.settings.clustered_shading,
             gpu_driven: self.settings.gpu_driven,
@@ -1431,47 +1784,42 @@ impl Renderer {
         state
             .rdg_diagnostics
             .record_extract_preparation(render_world_stats.preparation);
-        let hierarchy_stats = scene.last_transform_update_stats();
-        let mutation_journal = scene.render_mutation_journal_stats();
-        let retained_bytes = render_world_stats
-            .retained_bytes
-            .saturating_add(hierarchy_stats.retained_bytes)
-            .saturating_add(mutation_journal.estimated_retained_bytes);
         state
             .rdg_diagnostics
-            .record_render_world(RdgRenderWorldSnapshot {
-                scene_id: Some(render_world_stats.scene_id),
-                revision: render_world_stats.revision,
-                resident_scene_count: render_world_stats.resident_domain_count,
-                mutation_count: render_world_stats.mutation_count,
-                hierarchy_dirty_roots_examined: u32::try_from(hierarchy_stats.dirty_roots_examined)
-                    .unwrap_or(u32::MAX),
-                hierarchy_dirty_parent_links_examined: u32::try_from(
-                    hierarchy_stats.dirty_root_parent_links_examined,
-                )
-                .unwrap_or(u32::MAX),
-                hierarchy_nodes_visited: u32::try_from(hierarchy_stats.visited_nodes)
-                    .unwrap_or(u32::MAX),
-                hierarchy_nodes_updated: u32::try_from(hierarchy_stats.updated_world_matrices)
-                    .unwrap_or(u32::MAX),
-                hierarchy_full_traversal: hierarchy_stats.full_traversal,
-                render_item_count: render_world_stats.item_count,
-                render_items_reused: render_world_stats.items_reused,
-                render_items_examined: render_world_stats.items_examined,
-                render_items_added: render_world_stats.items_added,
-                render_items_updated: render_world_stats.items_updated,
-                render_items_removed: render_world_stats.items_removed,
-                render_items_rebuilt: render_world_stats.items_rebuilt,
-                shadow_casters_examined: render_world_stats.shadow_casters_examined,
-                shadow_aggregate_rebuilt: render_world_stats.shadow_union_rebuilt,
-                submitted_history_settled: render_world_stats.submitted_history_settled,
-                retained_bytes: u64::try_from(retained_bytes).unwrap_or(u64::MAX),
-                rebuild_reason: rdg_render_world_rebuild_reason(
-                    render_world_stats.full_rebuild_reason,
-                ),
-                ..RdgRenderWorldSnapshot::default()
-            });
+            .record_render_world(render_world_snapshot(
+                scene.last_transform_update_stats(),
+                scene
+                    .render_mutation_journal_stats()
+                    .estimated_retained_bytes,
+                render_world_stats,
+            ));
 
+        frame_attempt.hand_off();
+        self.compose_view(
+            view_attempt,
+            camera,
+            frame_time,
+            |items, namespace, cache| finish_extract(scene, items, namespace, cache),
+        )
+        .map(Some)
+    }
+
+    fn compose_view<'r, S: ComposerScene, E>(
+        &'r mut self,
+        view_attempt: crate::graph::composer::ViewAttempt<'r>,
+        camera: RenderCamera,
+        frame_time: FrameTime,
+        inputs: impl FnOnce(
+            &crate::graph::extracted::ExtractedScene,
+            &'r AssetServer,
+            &'r mut ViewExtractionCache,
+        ) -> std::result::Result<(S, &'r AssetServer), E>,
+    ) -> std::result::Result<FrameComposer<'r, S>, E> {
+        let state = self
+            .context
+            .as_mut()
+            .expect("extracted view has a renderer");
+        let frame_attempt = RdgRendererAttemptGuard::new(&state.rdg_diagnostics);
         frame_attempt.enter_phase(RdgFramePhase::Maintenance);
 
         let clustered_lighting_enabled = state
@@ -1500,9 +1848,7 @@ impl Renderer {
                 .maintain(&mut state.history_registry, environment_cache_frame);
         }
 
-        // ── Phase 3: Build ComposerContext ──────────────────────────────
-        let (scene, assets) = finish_extract(
-            scene,
+        let (scene, assets) = inputs(
             &state.render_frame.extracted_scene,
             state
                 .render_frame
@@ -1604,7 +1950,7 @@ impl Renderer {
         // Return FrameComposer, defer Surface acquisition to render() call
         let composer = FrameComposer::new(ctx, self.size);
         frame_attempt.hand_off();
-        Ok(Some(composer))
+        Ok(composer)
     }
 
     /// Performs periodic resource cleanup.
@@ -1613,6 +1959,7 @@ impl Renderer {
     /// Uses internal heuristics to avoid expensive cleanup every frame.
     pub fn maybe_prune(&mut self) {
         if let Some(state) = &mut self.context {
+            state.settle_view_rebinds();
             state.render_frame.maybe_prune(&mut state.resource_manager);
             // Evict stale bind groups that haven't been touched recently.
             state.global_bind_group_cache.garbage_collect();

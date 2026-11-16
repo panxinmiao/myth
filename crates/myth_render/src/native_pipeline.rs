@@ -1,9 +1,8 @@
-//! Native execution of the next world update alongside an independently
-//! extracted view. The renderer and presentation surface stay on their owner
+//! Native execution of the next world update alongside the current frame's
+//! extracted views. The renderer and presentation surface stay on their owner
 //! thread. The worker receives exclusive ownership of the application's world.
 //!
-//! For a scene supported by [`Renderer::extract_view`](crate::Renderer::extract_view),
-//! the publication can be released as soon as the last view is extracted.
+//! Publish once, extract all cameras, then release the world for the next update.
 //!
 //! ```no_run
 //! use myth_render::{NativeFrameMode, NativeFramePipeline, Renderer, ViewInstance};
@@ -12,19 +11,19 @@
 //! # use myth_assets::AssetServer;
 //! # use myth_scene::{CameraSample, Scene};
 //! # fn draw(renderer: &mut Renderer, scene: Scene, assets: &AssetServer,
-//! #         camera: &CameraSample) -> myth_core::Result<Scene> {
+//! #         cameras: &[CameraSample; 2]) -> myth_core::Result<Scene> {
 //! let dt = 1.0 / 60.0;
 //! let mut pipeline = NativeFramePipeline::new(NativeFrameMode::Pipelined, scene,
 //!     move |scene, input: Input| scene.update(&input, dt))?;
-//! let mut view = ViewInstance::new();
+//! let mut views = [ViewInstance::new(), ViewInstance::new()];
 //! for tick in 0..3 {
 //!     let time = FrameTime { time: tick as f32 * dt, delta_time: dt, frame_count: tick };
 //!     let extracted = {
 //!         let frame = pipeline.world_mut()?.publish_frame();
-//!         renderer.extract_view(&frame, &mut view, camera, assets, time)?
+//!         renderer.extract_views(&frame, views.iter_mut().zip(cameras), assets, time)?
 //!     };
 //!     if tick < 2 {
-//!         pipeline.render_and_update(extracted, Input::new())?;
+//!         pipeline.render_views_and_update(extracted, Input::new())?;
 //!     } else {
 //!         extracted.render();
 //!     }
@@ -38,15 +37,15 @@ use std::thread::{self, JoinHandle};
 
 use myth_core::{Error, Result};
 
-use crate::ExtractedView;
+use crate::{ExtractedView, ExtractedViews};
 
 /// Selects how the next world update is executed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NativeFrameMode {
-    /// Submit the extracted view, then update the world on the calling thread.
+    /// Render the current frame, then update the world on the calling thread.
     #[default]
     Synchronous,
-    /// Hand the world to one persistent worker before submitting the view.
+    /// Hand the world to one persistent worker before rendering.
     Pipelined,
 }
 
@@ -59,16 +58,13 @@ enum Executor<W, I> {
 
 /// An explicitly driven, one-frame-ahead world update pipeline.
 ///
-/// Use [`Self::world_mut`] to access the latest world and publish the scene.
-/// Extract the view with [`Renderer::extract_view`](crate::Renderer::extract_view),
-/// release the publication, then call [`Self::render_and_update`] with the
-/// next tick's input. The renderer and all view histories stay on the caller's
-/// thread. The next access to the world waits for that update to finish.
-///
-/// Several views can share a single scene publication. Render or abandon the
-/// earlier views before extracting the last view on the same renderer. Its
-/// graph can execute while the worker updates the next tick. A final view can
-/// also be rendered directly when there is no next update to schedule.
+/// Use [`Self::world_mut`] to publish the scene and
+/// [`Renderer::extract_views`](crate::Renderer::extract_views) to extract its views.
+/// Release the publication and call [`Self::render_views_and_update`] with the
+/// next tick's input. A single update can overlap rendering every extracted
+/// view. The renderer and submission histories stay on the caller's thread.
+/// The next access to the world waits for that update to finish. To render
+/// the final frame without scheduling another update, call [`ExtractedViews::render`].
 pub struct NativeFramePipeline<W, I> {
     world: Option<Box<W>>,
     executor: Executor<W, I>,
@@ -112,6 +108,26 @@ impl<W: Send + 'static, I: Send + 'static> NativeFramePipeline<W, I> {
         render: impl FnOnce(ExtractedView<'r>) -> R,
     ) -> Result<R> {
         self.run(input, || render(view))
+    }
+
+    /// Renders every pending view in extraction order and runs one world update.
+    pub fn render_views_and_update(
+        &mut self,
+        views: ExtractedViews<'_, '_>,
+        input: I,
+    ) -> Result<()> {
+        self.render_views_and_update_with(views, input, ExtractedViews::render)
+    }
+
+    /// Schedules the same update while the caller drives the batch, for example
+    /// to present individual views or abandon a view whose target is unavailable.
+    pub fn render_views_and_update_with<'r, 'v, R>(
+        &mut self,
+        views: ExtractedViews<'r, 'v>,
+        input: I,
+        render: impl FnOnce(ExtractedViews<'r, 'v>) -> R,
+    ) -> Result<R> {
+        self.run(input, || render(views))
     }
 
     /// Completes the last update, joins the worker, and returns the world.

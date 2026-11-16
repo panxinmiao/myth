@@ -57,7 +57,7 @@ pub use graph::passes::{
 pub use native_pipeline::{NativeFrameMode, NativeFramePipeline};
 #[cfg(feature = "rdg_bench_support")]
 pub use renderer::RdgPipelineCacheSnapshot;
-pub use renderer::{ExtractedView, Renderer};
+pub use renderer::{ExtractedView, ExtractedViews, Renderer};
 #[cfg(feature = "3dgs")]
 pub use settings::GaussianLodPolicy;
 #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]

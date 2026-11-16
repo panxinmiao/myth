@@ -11,6 +11,7 @@ use myth_resources::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::Key;
+use std::sync::Arc;
 
 use super::ExtractedRenderItem;
 use crate::core::gpu::PlannedMaterialRecipe;
@@ -49,12 +50,13 @@ struct ExtractedMaterial {
     recipe: PlannedMaterialRecipe,
 }
 
-/// Immutable material inputs shared by successive extracted views on this renderer.
-/// Keep at most one generation of each handle in the current selection. The
-/// view borrows the cache until submission or abandonment.
+type MaterialRecipes = Arc<FxHashMap<MaterialHandle, Arc<ExtractedMaterial>>>;
+
+/// Views sharing a selection retain one table. Replacing a generation while a
+/// view is pending shares the unchanged recipes with the previous table.
 #[derive(Default)]
 pub(crate) struct ExtractedMaterialRecipes {
-    entries: FxHashMap<MaterialHandle, ExtractedMaterial>,
+    entries: MaterialRecipes,
     #[cfg(test)]
     captures: usize,
 }
@@ -66,8 +68,9 @@ impl ExtractedMaterialRecipes {
     }
 
     fn select(&mut self, materials: &Selection<MaterialHandle, Material>) -> Result<(), String> {
-        self.entries
-            .retain(|handle, _| materials.contains_key(handle));
+        if self.entries.keys().any(|h| !materials.contains_key(h)) {
+            Arc::make_mut(&mut self.entries).retain(|h, _| materials.contains_key(h));
+        }
         for (&handle, snapshot) in materials {
             let loaded = snapshot
                 .loaded()
@@ -132,8 +135,8 @@ impl ExtractedMaterialRecipes {
             {
                 return Err("material content changed during extraction".into());
             }
-            self.entries
-                .insert(handle, ExtractedMaterial { generation, recipe });
+            Arc::make_mut(&mut self.entries)
+                .insert(handle, Arc::new(ExtractedMaterial { generation, recipe }));
             #[cfg(test)]
             {
                 self.captures += 1;
@@ -146,19 +149,19 @@ impl ExtractedMaterialRecipes {
 /// The original storage stamps identify GPU cache entries. Immutable CPU
 /// allocations are retained, while mutable pixels and uniform data are read
 /// during extraction. No asset handles are allocated by the renderer.
-pub(crate) struct ExtractedAssets<'a> {
+pub(crate) struct ExtractedAssets {
     geometries: Selection<GeometryHandle, Geometry>,
     materials: Selection<MaterialHandle, Material>,
     textures: Selection<TextureHandle, Texture>,
     images: Selection<ImageHandle, Image>,
-    recipes: &'a ExtractedMaterialRecipes,
+    recipes: MaterialRecipes,
 }
 
-impl<'a> ExtractedAssets<'a> {
+impl ExtractedAssets {
     pub(crate) fn capture(
         source: &AssetServer,
         items: &[ExtractedRenderItem],
-        recipes: &'a mut ExtractedMaterialRecipes,
+        recipes: &mut ExtractedMaterialRecipes,
     ) -> Result<Self, String> {
         let epochs = || {
             [
@@ -224,7 +227,7 @@ impl<'a> ExtractedAssets<'a> {
                 .entry(handle)
                 .or_insert_with(|| source.images.snapshot_image(handle));
         }
-        for (handle, entry) in &recipes.entries {
+        for (handle, entry) in recipes.entries.iter() {
             if materials[handle]
                 .loaded()
                 .unwrap()
@@ -249,7 +252,7 @@ impl<'a> ExtractedAssets<'a> {
             materials,
             textures,
             images,
-            recipes,
+            recipes: Arc::clone(&recipes.entries),
         })
     }
 }
@@ -264,7 +267,7 @@ fn still_selected<H: Key, T>(storage: &AssetStorage<H, T>, retained: &Selection<
 #[derive(Clone, Copy)]
 pub(crate) enum RenderAssetSource<'a> {
     Live(&'a AssetServer),
-    Extracted(&'a ExtractedAssets<'a>),
+    Extracted(&'a ExtractedAssets),
 }
 
 impl<'a> From<&'a AssetServer> for RenderAssetSource<'a> {
@@ -277,11 +280,7 @@ impl<'a> RenderAssetSource<'a> {
     pub(crate) fn recipe(self, handle: MaterialHandle) -> Option<&'a PlannedMaterialRecipe> {
         match self {
             Self::Live(_) => None,
-            Self::Extracted(frame) => frame
-                .recipes
-                .entries
-                .get(&handle)
-                .map(|entry| &entry.recipe),
+            Self::Extracted(frame) => frame.recipes.get(&handle).map(|entry| &entry.recipe),
         }
     }
     pub(crate) fn is_extracted(self) -> bool {
@@ -396,7 +395,35 @@ impl<H: Key, T> AssetRead<'_, H, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use myth_resources::UnlitMaterial;
+    use myth_resources::{PhysicalMaterial, UnlitMaterial};
+
+    #[test]
+    fn pending_material_selection_keeps_its_texture_after_rebinding() {
+        let mut textures = slotmap::SlotMap::<TextureHandle, ()>::with_key();
+        let old = textures.insert(());
+        let new = textures.insert(());
+        let storage = AssetStorage::<MaterialHandle, Material>::new();
+        let handle = storage.add(PhysicalMaterial::new(glam::Vec4::ONE).with_map(old));
+        let selected = select(&storage, std::iter::once(handle));
+        let mut recipes = ExtractedMaterialRecipes::default();
+        recipes.select(&selected).unwrap();
+        let pending = Arc::clone(&recipes.entries);
+        storage
+            .get(handle)
+            .unwrap()
+            .as_physical()
+            .unwrap()
+            .set_map(Some(new));
+        recipes.select(&selected).unwrap();
+        assert_eq!(
+            pending[&handle].recipe.topology_sources(),
+            &[TextureSource::Asset(old)]
+        );
+        assert_eq!(
+            recipes.entries[&handle].recipe.topology_sources(),
+            &[TextureSource::Asset(new)]
+        );
+    }
 
     #[test]
     fn warm_material_selection_rejects_a_busy_writer_and_recovers() {

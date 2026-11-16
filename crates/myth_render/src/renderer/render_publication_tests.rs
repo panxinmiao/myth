@@ -446,6 +446,59 @@ mod render_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
+    fn extracted_views_apply_their_own_msaa_in_submission_order() {
+        let init = || init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut ordinary = init();
+        let mut batched = init();
+        let mut scene = Scene::new();
+        scene.bloom.set_enabled(false);
+        scene.ssao.set_enabled(false);
+        let assets = AssetServer::new();
+        let object = scene.spawn_box(1.0, 1.0, 0.3, UnlitMaterial::new(Vec4::ONE), &assets);
+        scene
+            .edit_node(object)
+            .set_rotation(glam::Quat::from_rotation_z(0.39));
+        let cameras = [camera(0.0); 2];
+        let mut reference = [ViewInstance::new(), ViewInstance::new()];
+        let mut views = [ViewInstance::new(), ViewInstance::new()];
+        for pair in [&mut reference, &mut views] {
+            pair[1].camera_settings.aa_mode = Some(AntiAliasingMode::MSAA(4));
+        }
+        let mut first = None;
+        for (tick, order) in [[1, 0], [0, 1]].into_iter().enumerate() {
+            let frame = scene.publish_frame();
+            let time = FrameTime {
+                frame_count: tick as u64,
+                ..Default::default()
+            };
+            for i in order {
+                ordinary
+                    .begin_view(&frame, &mut reference[i], &cameras[i], &assets, time)
+                    .unwrap()
+                    .render();
+            }
+            let expected = ordinary.readback_pixels().unwrap();
+            let mut batch = batched
+                .extract_views(&frame, views.iter_mut().zip(&cameras), &assets, time)
+                .unwrap();
+            drop(frame);
+            for i in order {
+                batch.take_view(i).unwrap().render();
+            }
+            drop(batch);
+            let actual = batched.readback_pixels().unwrap();
+            assert_eq!(diff(&actual, &expected), 0);
+            if let Some(previous) = first.replace(actual) {
+                assert!(
+                    diff(&previous, &expected) > 0,
+                    "MSAA must change edge coverage"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
     fn a_rejected_material_can_submit_through_the_same_view() {
         let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
         let mut scene = Scene::new();

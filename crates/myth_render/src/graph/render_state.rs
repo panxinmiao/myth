@@ -251,6 +251,11 @@ impl RenderState {
         self.submitted.store(true, Ordering::Release);
     }
 
+    /// Read a fresh domain's queue marker before another attempt can settle it.
+    pub(crate) fn was_submitted(&self) -> bool {
+        self.submitted.load(Ordering::Acquire)
+    }
+
     fn settle_submission(&mut self) {
         if self.submitted.swap(false, Ordering::AcqRel) {
             if let Some((key, state)) = self.pending_temporal_view.take() {

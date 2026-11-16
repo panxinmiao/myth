@@ -67,7 +67,7 @@ pub(crate) trait ComposerScene {
     fn frame_id(&self) -> SceneFrameId;
     fn live_scene(&self) -> Option<&Scene>;
     fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>>;
-    fn extracted_assets(&self) -> Option<&ExtractedAssets<'_>>;
+    fn extracted_assets(&self) -> Option<&ExtractedAssets>;
     fn sky_uniforms(&self) -> SkyboxParamsUniforms;
     fn tone_mapping(&self) -> (ToneMappingMode, ToneMappingUniforms, Option<TextureHandle>);
 
@@ -86,7 +86,7 @@ impl ComposerScene for SceneInput<'_> {
     fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
         self.skeleton_pool.get(key).map(CurrentSkin::from)
     }
-    fn extracted_assets(&self) -> Option<&ExtractedAssets<'_>> {
+    fn extracted_assets(&self) -> Option<&ExtractedAssets> {
         None
     }
     fn sky_uniforms(&self) -> SkyboxParamsUniforms {
@@ -102,17 +102,20 @@ impl ComposerScene for SceneInput<'_> {
     }
 }
 
-/// Per-view settings read by passes outside the mesh/light extraction tables.
-pub(crate) struct ExtractedSceneSettings<'a> {
+/// Selected assets and pass settings for one independently extracted view.
+pub(crate) struct ExtractedViewInputs {
     id: SceneFrameId,
     sky: SkyboxParamsUniforms,
     tone_mode: ToneMappingMode,
     tone_uniforms: ToneMappingUniforms,
-    assets: ExtractedAssets<'a>,
-    skins: &'a ExtractedSkinPoses,
+    assets: ExtractedAssets,
 }
 
-impl<'a> ExtractedSceneSettings<'a> {
+impl ExtractedViewInputs {
+    pub(crate) fn frame_id(&self) -> SceneFrameId {
+        self.id
+    }
+
     pub(crate) fn validate(scene: &Scene) -> Result<(), String> {
         if !matches!(
             scene.background.mode,
@@ -152,12 +155,7 @@ impl<'a> ExtractedSceneSettings<'a> {
         Ok(())
     }
 
-    pub(crate) fn capture(
-        frame: &SceneFrame<'_>,
-        assets: ExtractedAssets<'a>,
-        skins: &'a mut ExtractedSkinPoses,
-    ) -> Self {
-        skins.capture(frame);
+    pub(crate) fn capture(frame: &SceneFrame<'_>, assets: ExtractedAssets) -> Self {
         let scene = frame.scene();
         Self {
             id: frame.id(),
@@ -165,14 +163,26 @@ impl<'a> ExtractedSceneSettings<'a> {
             tone_mode: scene.tone_mapping.mode,
             tone_uniforms: *scene.tone_mapping.uniforms.read(),
             assets,
+        }
+    }
+
+    pub(crate) fn with_skins(self, skins: &ExtractedSkinPoses) -> ExtractedSceneSettings<'_> {
+        ExtractedSceneSettings {
+            inputs: self,
             skins,
         }
     }
 }
 
+/// All views in a publication use the same extracted current skin poses.
+pub(crate) struct ExtractedSceneSettings<'a> {
+    inputs: ExtractedViewInputs,
+    skins: &'a ExtractedSkinPoses,
+}
+
 impl ComposerScene for ExtractedSceneSettings<'_> {
     fn frame_id(&self) -> SceneFrameId {
-        self.id
+        self.inputs.id
     }
     fn live_scene(&self) -> Option<&Scene> {
         None
@@ -180,13 +190,13 @@ impl ComposerScene for ExtractedSceneSettings<'_> {
     fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
         self.skins.get(key)
     }
-    fn extracted_assets(&self) -> Option<&ExtractedAssets<'_>> {
-        Some(&self.assets)
+    fn extracted_assets(&self) -> Option<&ExtractedAssets> {
+        Some(&self.inputs.assets)
     }
     fn sky_uniforms(&self) -> SkyboxParamsUniforms {
-        self.sky
+        self.inputs.sky
     }
     fn tone_mapping(&self) -> (ToneMappingMode, ToneMappingUniforms, Option<TextureHandle>) {
-        (self.tone_mode, self.tone_uniforms, None)
+        (self.inputs.tone_mode, self.inputs.tone_uniforms, None)
     }
 }

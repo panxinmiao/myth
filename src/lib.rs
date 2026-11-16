@@ -168,7 +168,7 @@ pub mod render {
     pub use myth_render::graph::{FrameComposer, RenderState};
     #[cfg(not(target_arch = "wasm32"))]
     pub use myth_render::native_pipeline::{NativeFrameMode, NativeFramePipeline};
-    pub use myth_render::renderer::{ExtractedView, Renderer};
+    pub use myth_render::renderer::{ExtractedView, ExtractedViews, Renderer};
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::GaussianLodPolicy;
     #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
@@ -555,7 +555,7 @@ pub use myth_render::settings::{
     OpaqueDepthMode, RenderPath, RendererInitConfig, RendererSettings,
 };
 pub use myth_render::wgpu;
-pub use myth_render::{ExtractedView, Renderer};
+pub use myth_render::{ExtractedView, ExtractedViews, Renderer};
 #[cfg(not(target_arch = "wasm32"))]
 pub use myth_render::{NativeFrameMode, NativeFramePipeline};
 
