@@ -63,6 +63,8 @@ rust-embed = { workspace = true, features = ["debug-embed"] }
 wasm-bindgen-test = { workspace = true }
 
 [features]
+# Request the in-memory driver pipeline cache when the adapter supports it.
+driver_pipeline_cache = []
 default = ["advanced_noise"]
 terrain = ["myth_assets/terrain", "dep:myth_terrain"]
 deadlock_detection = [

@@ -258,23 +258,22 @@ pub struct WgpuContext {
 impl WgpuContext {
     fn requested_device_features(
         init_config: &RendererInitConfig,
-        #[cfg_attr(not(feature = "rdg_bench_support"), allow(unused_variables))]
         adapter: &wgpu::Adapter,
     ) -> wgpu::Features {
+        let mut features = init_config.required_features;
+        // Only request the optional driver cache for applications that opt in.
+        if cfg!(feature = "driver_pipeline_cache") {
+            features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
+        }
         #[cfg(feature = "rdg_bench_support")]
         {
-            let mut features = init_config.required_features;
             let timestamps =
                 wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
             if adapter.features().contains(timestamps) {
                 features |= timestamps;
             }
-            features
         }
-        #[cfg(not(feature = "rdg_bench_support"))]
-        {
-            init_config.required_features
-        }
+        features
     }
 
     pub async fn new<W>(

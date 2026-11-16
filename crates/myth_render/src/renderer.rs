@@ -279,6 +279,7 @@ pub struct RdgPipelineCacheSnapshot {
     compute_pipeline_count: usize,
     shader_module_count: usize,
     pipeline_settings_version: u64,
+    driver_cache_created: bool,
     mipmap_pipeline_count: usize,
     mipmap_pipeline_builds: u64,
     mipmap_shader_builds: u64,
@@ -309,6 +310,10 @@ impl RdgPipelineCacheSnapshot {
         self.pipeline_settings_version
     }
 
+    #[must_use]
+    pub const fn driver_cache_created(self) -> bool {
+        self.driver_cache_created
+    }
     /// MipmapGenerator owns a separate per-format factory, outside PipelineCache.
     pub const fn mipmap_pipeline_count(self) -> usize {
         self.mipmap_pipeline_count
@@ -2122,6 +2127,7 @@ impl Renderer {
             compute_pipeline_count: state.pipeline_cache.compute_pipeline_count(),
             shader_module_count: state.shader_manager.module_count(),
             pipeline_settings_version: state.wgpu_ctx.pipeline_settings_version,
+            driver_cache_created: state.pipeline_cache.driver_cache_created(),
             mipmap_pipeline_count: state.mipmap_pass.generator().bench_snapshot().0,
             mipmap_pipeline_builds: state.mipmap_pass.generator().bench_snapshot().1,
             mipmap_shader_builds: state.mipmap_pass.generator().bench_snapshot().2,

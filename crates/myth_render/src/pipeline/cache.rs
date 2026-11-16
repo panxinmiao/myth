@@ -197,6 +197,8 @@ pub struct PipelineCache {
     background_completed: u64,
     #[cfg(not(target_arch = "wasm32"))]
     background_create_ns: u64,
+    /// Driver compilation reuse within this device's lifetime; never persisted.
+    driver_cache: Option<wgpu::PipelineCache>,
     // ---- Storage (contiguous, indexed by Id) ----
     render_pipelines: Vec<wgpu::RenderPipeline>,
     compute_pipelines: Vec<wgpu::ComputePipeline>,
@@ -248,6 +250,7 @@ impl PipelineCache {
             background_completed: 0,
             #[cfg(not(target_arch = "wasm32"))]
             background_create_ns: 0,
+            driver_cache: None,
             render_pipelines: Vec::with_capacity(64),
             compute_pipelines: Vec::with_capacity(8),
             render_layouts: Vec::with_capacity(64),
@@ -629,6 +632,7 @@ impl PipelineCache {
             self.failed.clear();
             self.background_failed = false;
         }
+        self.driver_cache = None;
         self.render_pipelines.clear();
         self.render_layouts.clear();
         self.compute_layouts.clear();
@@ -969,7 +973,7 @@ impl PipelineCache {
                     .contains(PipelineFlags::ALPHA_TO_COVERAGE),
             },
             multiview_mask: None,
-            cache: None,
+            cache: self.driver_cache(device),
         };
         #[cfg(not(target_arch = "wasm32"))]
         if background {
@@ -1110,7 +1114,7 @@ impl PipelineCache {
                 alpha_to_coverage_enabled: canonical_key.multisample.alpha_to_coverage_enabled,
             },
             multiview_mask: None,
-            cache: None,
+            cache: self.driver_cache(device),
         });
 
         let id = self.push_render_pipeline(pipeline);
@@ -1288,7 +1292,7 @@ impl PipelineCache {
                 alpha_to_coverage_enabled: false,
             },
             multiview_mask: None,
-            cache: None,
+            cache: self.driver_cache(device),
         };
         #[cfg(not(target_arch = "wasm32"))]
         if background {
@@ -1325,7 +1329,7 @@ impl PipelineCache {
             module: shader_module,
             entry_point: Some(canonical_key.entry_point),
             compilation_options: compilation_options.clone(),
-            cache: None,
+            cache: self.driver_cache(device),
         });
 
         let id = self.push_compute_pipeline(pipeline);
@@ -1360,6 +1364,28 @@ impl PipelineCache {
 
     // ── Internal helpers ─────────────────────────────────────────────────────
 
+    #[cfg(feature = "rdg_bench_support")]
+    pub(crate) fn driver_cache_created(&self) -> bool {
+        self.driver_cache.is_some()
+    }
+
+    fn driver_cache(&mut self, device: &wgpu::Device) -> Option<&wgpu::PipelineCache> {
+        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return None;
+        }
+        Some(self.driver_cache.get_or_insert_with(|| {
+            // SAFETY: data=None imports no untrusted or foreign cache bytes.
+            // WGPU permits sharing this handle across pipeline creation calls.
+            unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                    label: Some("Myth In-Memory Pipeline Cache"),
+                    data: None,
+                    fallback: true,
+                })
+            }
+        }))
+    }
+
     fn push_render_pipeline(&mut self, pipeline: wgpu::RenderPipeline) -> RenderPipelineId {
         let id = RenderPipelineId(self.render_pipelines.len() as u32);
         self.render_pipelines.push(pipeline);
@@ -1386,3 +1412,6 @@ impl Drop for PipelineCache {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod background_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod driver_cache_tests;
