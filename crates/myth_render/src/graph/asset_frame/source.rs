@@ -77,7 +77,9 @@ impl ExtractedAssets {
                 || geometry.attributes().values().any(|a| a.data.is_none())
                 || geometry.index_attribute().is_some_and(|a| a.data.is_none())
             {
-                return Err("extracted meshes require CPU-backed rigid geometry".into());
+                return Err(
+                    "extracted meshes require CPU-backed geometry without morph targets".into(),
+                );
             }
         }
 

@@ -68,8 +68,11 @@ impl ViewPoseBenchHarness {
             .previous
             .read()
             .len();
-        self.view
-            .commit_source(self.node, &self.mesh, Some((self.skin, &self.skeleton)));
+        self.view.commit_source(
+            self.node,
+            Some(&self.mesh),
+            Some((self.skin, (&self.skeleton).into())),
+        );
         assert!(!self.mesh.morph_uniforms.is_initialized());
         (count, joints)
     }

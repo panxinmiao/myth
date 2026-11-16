@@ -26,8 +26,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::{Key, KeyData};
 
 use crate::core::ResourceManager;
+use crate::scene_input::ComposerScene;
 use myth_resources::uniforms::{DynamicModelUniforms, Mat3Uniform};
-use myth_scene::{NodeHandle, Scene, SkeletonKey};
+use myth_scene::{NodeHandle, SkeletonKey};
 
 use super::asset_frame::{GeometryFrameId, GeometryFrameResolver, ObjectInterfaceStore};
 use super::capacity::{
@@ -359,7 +360,7 @@ impl SceneSourcePrepareStore {
     /// attempted GPU payload; author Scene state and committed history stay read-only.
     pub(crate) fn materialize(
         &mut self,
-        pose_scene: Option<&Scene>,
+        scene: &impl ComposerScene,
         resource_manager: &mut ResourceManager,
         view_poses: &mut ViewPoseHistory,
         geometry_frames: GeometryFrameResolver<'_>,
@@ -395,11 +396,9 @@ impl SceneSourcePrepareStore {
         }
 
         for &skeleton_key in &self.skeleton_plan {
-            if let Some(skeleton) =
-                pose_scene.and_then(|scene| scene.skeleton_pool.get(skeleton_key))
-            {
-                view_poses.prepare_skin(skeleton_key, skeleton);
-                if let Some(buffers) = view_poses.skin_buffers(skeleton_key, skeleton) {
+            if let Some(current) = scene.skin(skeleton_key) {
+                view_poses.prepare_skin(skeleton_key, current);
+                if let Some(buffers) = view_poses.skin_buffers(skeleton_key, current) {
                     resource_manager.prepare_skin_buffers(buffers);
                 }
             }
@@ -412,36 +411,38 @@ impl SceneSourcePrepareStore {
                 continue;
             };
             let has_morph_targets = geometry.asset.has_morph_targets();
-            let (skin_buffers, commits_deformation_history) =
-                if has_morph_targets || recipe.skeleton.is_some() {
-                    // Pose evaluation still belongs to the borrowed Scene path. A rigid
-                    // source has no dependency here, including generated terrain.
-                    let Some(scene) = pose_scene else {
-                        continue;
-                    };
-                    let Some(mesh) = scene.mesh(recipe.node_handle) else {
-                        continue;
-                    };
-                    let Some(material) = material_plans.material(recipe.material) else {
-                        continue;
-                    };
-                    if (mesh.geometry, mesh.material) != (geometry.key.handle, material.handle()) {
-                        continue;
-                    }
-                    if has_morph_targets {
-                        view_poses.prepare_morph(recipe.node_handle, mesh);
-                    }
-                    let skeleton = recipe
-                        .skeleton
-                        .and_then(|key| scene.skeleton_pool.get(key).map(|pose| (key, pose)));
-                    (
-                        skeleton.and_then(|(key, pose)| view_poses.skin_buffers(key, pose)),
-                        skeleton.is_some()
-                            || (has_morph_targets && !mesh.morph_target_influences().is_empty()),
-                    )
-                } else {
-                    (None, false)
+            let commits_morph_history = if has_morph_targets {
+                let Some(mesh) = scene
+                    .live_scene()
+                    .and_then(|scene| scene.mesh(recipe.node_handle))
+                else {
+                    continue;
                 };
+                let Some(material) = material_plans.material(recipe.material) else {
+                    continue;
+                };
+                if (mesh.geometry, mesh.material) != (geometry.key.handle, material.handle()) {
+                    continue;
+                }
+                view_poses.prepare_morph(recipe.node_handle, mesh);
+                !mesh.morph_target_influences().is_empty()
+            } else {
+                false
+            };
+            let skin_buffers = if let Some(key) = recipe.skeleton {
+                let Some(buffers) = scene
+                    .skin(key)
+                    .and_then(|pose| view_poses.skin_buffers(key, pose))
+                else {
+                    // This recipe's pipeline requires joint bindings. Extract
+                    // already classifies deleted-skeleton fallbacks as rigid.
+                    continue;
+                };
+                Some(buffers)
+            } else {
+                None
+            };
+            let commits_deformation_history = skin_buffers.is_some() || commits_morph_history;
             let morph_buffer = has_morph_targets
                 .then(|| view_poses.morph_buffer(recipe.node_handle))
                 .flatten();

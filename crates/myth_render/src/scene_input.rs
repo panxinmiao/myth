@@ -1,10 +1,11 @@
 //! Read-only scene publication retained for the lifetime of a render attempt.
 
 use crate::graph::asset_frame::ExtractedAssets;
+use crate::graph::view_pose::{CurrentSkin, ExtractedSkinPoses};
 use myth_assets::TextureHandle;
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
-use myth_scene::{Scene, SceneFrame, SceneFrameId, SceneMutationBatch};
+use myth_scene::{Scene, SceneFrame, SceneFrameId, SceneMutationBatch, SkeletonKey};
 use std::ops::Deref;
 
 enum Publication<'a> {
@@ -65,6 +66,7 @@ impl Deref for SceneInput<'_> {
 pub(crate) trait ComposerScene {
     fn frame_id(&self) -> SceneFrameId;
     fn live_scene(&self) -> Option<&Scene>;
+    fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>>;
     fn extracted_assets(&self) -> Option<&ExtractedAssets>;
     fn sky_uniforms(&self) -> SkyboxParamsUniforms;
     fn tone_mapping(&self) -> (ToneMappingMode, ToneMappingUniforms, Option<TextureHandle>);
@@ -80,6 +82,9 @@ impl ComposerScene for SceneInput<'_> {
     }
     fn live_scene(&self) -> Option<&Scene> {
         Some(self)
+    }
+    fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
+        self.skeleton_pool.get(key).map(CurrentSkin::from)
     }
     fn extracted_assets(&self) -> Option<&ExtractedAssets> {
         None
@@ -98,15 +103,16 @@ impl ComposerScene for SceneInput<'_> {
 }
 
 /// Per-view settings read by passes outside the mesh/light extraction tables.
-pub(crate) struct ExtractedSceneSettings {
+pub(crate) struct ExtractedSceneSettings<'a> {
     id: SceneFrameId,
     sky: SkyboxParamsUniforms,
     tone_mode: ToneMappingMode,
     tone_uniforms: ToneMappingUniforms,
     assets: ExtractedAssets,
+    skins: &'a ExtractedSkinPoses,
 }
 
-impl ExtractedSceneSettings {
+impl<'a> ExtractedSceneSettings<'a> {
     pub(crate) fn validate(scene: &Scene) -> Result<(), String> {
         if !matches!(
             scene.background.mode,
@@ -132,8 +138,8 @@ impl ExtractedSceneSettings {
                 "selection, world markers and helper overlays require live scene inputs".into(),
             );
         }
-        if !scene.skins.is_empty() || !scene.morph_weights.is_empty() {
-            return Err("skin and morph pose extraction requires live scene inputs".into());
+        if !scene.morph_weights.is_empty() {
+            return Err("morph pose extraction requires live scene inputs".into());
         }
         #[cfg(feature = "3dgs")]
         if !scene.gaussian_instances.is_empty() {
@@ -146,7 +152,12 @@ impl ExtractedSceneSettings {
         Ok(())
     }
 
-    pub(crate) fn capture(frame: &SceneFrame<'_>, assets: ExtractedAssets) -> Self {
+    pub(crate) fn capture(
+        frame: &SceneFrame<'_>,
+        assets: ExtractedAssets,
+        skins: &'a mut ExtractedSkinPoses,
+    ) -> Self {
+        skins.capture(frame);
         let scene = frame.scene();
         Self {
             id: frame.id(),
@@ -154,16 +165,20 @@ impl ExtractedSceneSettings {
             tone_mode: scene.tone_mapping.mode,
             tone_uniforms: *scene.tone_mapping.uniforms.read(),
             assets,
+            skins,
         }
     }
 }
 
-impl ComposerScene for ExtractedSceneSettings {
+impl ComposerScene for ExtractedSceneSettings<'_> {
     fn frame_id(&self) -> SceneFrameId {
         self.id
     }
     fn live_scene(&self) -> Option<&Scene> {
         None
+    }
+    fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
+        self.skins.get(key)
     }
     fn extracted_assets(&self) -> Option<&ExtractedAssets> {
         Some(&self.assets)

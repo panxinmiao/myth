@@ -143,7 +143,7 @@ mod render_publication {
         }
     }
 
-    fn camera(x: f32) -> CameraSample {
+    pub(super) fn camera(x: f32) -> CameraSample {
         let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
         camera.set_viewport_size(SIDE as f32, SIDE as f32);
         camera.set_aa_mode(AntiAliasingMode::None);
@@ -151,29 +151,41 @@ mod render_publication {
         camera.sample()
     }
 
-    fn depth_buffer(renderer: &Renderer) -> wgpu::Buffer {
+    pub(super) fn depth_buffer(renderer: &Renderer) -> wgpu::Buffer {
         renderer
             .device()
             .unwrap()
             .create_buffer(&wgpu::BufferDescriptor {
-                label: Some("PBR publication depth"),
+                label: Some("publication depth"),
                 size: u64::from(SIDE * SIDE * 4),
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             })
     }
 
-    fn read_depth<'a>(
+    pub(super) fn read_depth<'a>(
         buffer: &'a wgpu::Buffer,
     ) -> impl FnOnce(&mut RenderGraph<'a>, GraphBlackboard) -> GraphBlackboard + 'a {
         move |graph, output| {
-            graph.add_pass("Read_PBR_Publication_Depth", |builder| {
+            graph.add_pass("Read_Publication_Depth", |builder| {
                 let depth = builder.read_texture(output.scene_depth.unwrap());
                 builder.mark_side_effect();
                 (CopyDepth { depth, buffer }, ())
             });
             output
         }
+    }
+
+    pub(super) fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |s| tx.send(s).unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        let bytes = buffer.slice(..).get_mapped_range().to_vec();
+        buffer.unmap();
+        bytes
     }
 
     struct Observation {
@@ -198,18 +210,7 @@ mod render_publication {
         assert!(draws > 0 && submissions.cpu_instances >= 2);
         assert_eq!(submissions.gpu_indexed_indirect_draws, 0);
         let color = renderer.readback_pixels().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        depth
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |s| tx.send(s).unwrap());
-        renderer
-            .device()
-            .unwrap()
-            .poll(wgpu::PollType::wait_indefinitely())
-            .unwrap();
-        rx.recv().unwrap().unwrap();
-        let bytes = depth.slice(..).get_mapped_range().to_vec();
-        depth.unmap();
+        let bytes = read_buffer(renderer.device().unwrap(), depth);
         let rw = diagnostics.render_world();
         assert_eq!(rw.render_item_count(), 2);
         let items = &renderer
@@ -237,7 +238,7 @@ mod render_publication {
         }
     }
 
-    fn diff(a: &[u8], b: &[u8]) -> usize {
+    pub(super) fn diff(a: &[u8], b: &[u8]) -> usize {
         assert_eq!(a.len(), (SIDE * SIDE * 4) as usize);
         assert_eq!(a.len(), b.len());
         a.chunks_exact(4)

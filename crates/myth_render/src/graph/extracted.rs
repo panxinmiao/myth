@@ -1708,15 +1708,11 @@ impl ExtractedScene {
     /// this commit boundary.
     pub(crate) fn commit_prepared_draw_history(
         &self,
-        pose_scene: Option<&Scene>,
+        scene: &impl crate::scene_input::ComposerScene,
         view_poses: &mut super::view_pose::ViewPoseHistory,
         render_lists: &RenderLists,
         draw_plans: &DrawPlanStore,
     ) {
-        let Some(scene) = pose_scene else {
-            debug_assert!(draw_plans.emitted_deformation_history_sources().is_empty());
-            return;
-        };
         for &frame_source in draw_plans.emitted_deformation_history_sources() {
             let Some(extracted_source) = render_lists.extracted_source(frame_source) else {
                 continue;
@@ -1724,12 +1720,11 @@ impl ExtractedScene {
             let Some(item) = self.render_items.get(extracted_source.index()) else {
                 continue;
             };
-            if let Some(mesh) = scene.meshes.get(item.node_handle) {
-                let skeleton = item
-                    .skeleton
-                    .and_then(|key| scene.skeleton_pool.get(key).map(|skeleton| (key, skeleton)));
-                view_poses.commit_source(item.node_handle, mesh, skeleton);
-            }
+            let mesh = scene
+                .live_scene()
+                .and_then(|scene| scene.meshes.get(item.node_handle));
+            let skeleton = item.skeleton.and_then(|key| Some((key, scene.skin(key)?)));
+            view_poses.commit_source(item.node_handle, mesh, skeleton);
         }
     }
 

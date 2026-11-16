@@ -4700,7 +4700,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     #[cfg(feature = "rdg_bench_support")]
                     let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::SourceMaterialize);
                     storage.scene_source_prepare.materialize(
-                        self.ctx.scene.live_scene(),
+                        &self.ctx.scene,
                         self.ctx.resource_manager,
                         self.ctx.view_poses,
                         storage.geometry_frames.resolver(),
@@ -5187,7 +5187,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 *self.ctx.submitted_output = None;
             }
             self.ctx.extracted_scene.commit_prepared_draw_history(
-                self.ctx.scene.live_scene(),
+                &self.ctx.scene,
                 self.ctx.view_poses,
                 self.ctx.render_lists,
                 &graph.storage.draw_plans,

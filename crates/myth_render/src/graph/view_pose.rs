@@ -1,6 +1,6 @@
 //! Last-submitted deformation poses, owned by one render view.
 //!
-//! Current poses remain borrowed from the published Scene. Preparation only
+//! Current poses are borrowed from the scene or its extracted publication. Preparation only
 //! packs the attempted frame; successful submission commits exactly the sources
 //! that emitted live commands. An abandoned frame cannot advance previous data.
 //! Rigid views allocate no pose entries. Vectors and buffers are retained, so
@@ -12,7 +12,7 @@ use myth_resources::buffer::{CpuBuffer, CpuBufferStamp};
 use myth_resources::uniforms::MorphUniforms;
 use myth_resources::{GeometryHandle, Mesh};
 use myth_scene::skeleton::Skeleton;
-use myth_scene::{NodeHandle, Scene, SkeletonKey};
+use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SkeletonKey};
 use rustc_hash::FxHashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,8 +93,87 @@ impl MorphPose {
     }
 }
 
+/// A renderer-owned palette keeps a stable upload buffer between publications.
+/// History always compares the identity and revision of the author's pose.
+#[derive(Clone, Copy)]
+pub(crate) struct CurrentSkin<'a> {
+    pub(crate) buffer: &'a CpuBuffer<Vec<Mat4>>,
+    source_stamp: Option<CpuBufferStamp>,
+}
+
+impl<'a> From<&'a Skeleton> for CurrentSkin<'a> {
+    fn from(skeleton: &'a Skeleton) -> Self {
+        Self {
+            buffer: &skeleton.joint_matrices,
+            source_stamp: None,
+        }
+    }
+}
+
+struct ExtractedSkin {
+    buffer: CpuBuffer<Vec<Mat4>>,
+    source_stamp: CpuBufferStamp,
+    last_seen: SceneFrameId,
+}
+
+/// Current joint palettes shared by views of one renderer. A view borrowing
+/// these values prevents their replacement until its render attempt finishes.
+#[derive(Default)]
+pub(crate) struct ExtractedSkinPoses {
+    publication: Option<SceneFrameId>,
+    skins: FxHashMap<SkeletonKey, ExtractedSkin>,
+}
+
+impl ExtractedSkinPoses {
+    pub(crate) fn capture(&mut self, frame: &SceneFrame<'_>) {
+        let id = frame.id();
+        if self.publication == Some(id) {
+            return;
+        }
+        let scene = frame.scene();
+        for (_, binding) in &scene.skins {
+            let key = binding.skeleton;
+            if self
+                .skins
+                .get(&key)
+                .is_some_and(|skin| skin.last_seen == id)
+            {
+                continue;
+            }
+            // Extract selects a rigid draw when the bound skeleton disappeared.
+            let Some(skeleton) = scene.skeleton_pool.get(key) else {
+                continue;
+            };
+            let (stamp, matrices) = skeleton.joint_matrices.read_stamped();
+            self.skins
+                .entry(key)
+                .and_modify(|skin| {
+                    if skin.source_stamp != stamp {
+                        skin.buffer.write().clone_from(&matrices);
+                        skin.source_stamp = stamp;
+                    }
+                    skin.last_seen = id;
+                })
+                .or_insert_with(|| ExtractedSkin {
+                    buffer: CpuBuffer::new(matrices.clone(), stamp.usage, Some("ExtractedJoints")),
+                    source_stamp: stamp,
+                    last_seen: id,
+                });
+        }
+        self.skins.retain(|_, skin| skin.last_seen == id);
+        self.publication = Some(id);
+    }
+
+    pub(crate) fn get(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
+        let skin = self.skins.get(&key)?;
+        Some(CurrentSkin {
+            buffer: &skin.buffer,
+            source_stamp: Some(skin.source_stamp),
+        })
+    }
+}
+
 struct SkinPose {
-    current_buffer_id: u64,
     previous: CpuBuffer<Vec<Mat4>>,
     previous_stamp: Option<CpuBufferStamp>,
     prepared_stamp: Option<CpuBufferStamp>,
@@ -102,9 +181,8 @@ struct SkinPose {
 }
 
 impl SkinPose {
-    fn new(skeleton: &Skeleton) -> Self {
+    fn new() -> Self {
         Self {
-            current_buffer_id: skeleton.joint_matrices.id(),
             previous: CpuBuffer::new_storage(Some("ViewPreviousJoints")),
             previous_stamp: None,
             prepared_stamp: None,
@@ -112,29 +190,27 @@ impl SkinPose {
         }
     }
 
-    fn prepare(&mut self, skeleton: &Skeleton, reset: bool) {
-        let stamp = skeleton.joint_matrices.stamp();
-        if self.current_buffer_id != stamp.id
+    fn prepare(&mut self, current: CurrentSkin<'_>, reset: bool) {
+        let stamp = current
+            .source_stamp
+            .unwrap_or_else(|| current.buffer.stamp());
+        self.reset = reset
             || self
                 .previous_stamp
-                .is_some_and(|previous| previous.size != stamp.size)
-        {
-            self.current_buffer_id = stamp.id;
-            self.previous_stamp = None;
-        }
-        self.reset = reset || self.previous_stamp.is_none();
+                .is_none_or(|previous| previous.id != stamp.id || previous.size != stamp.size);
         self.prepared_stamp = Some(stamp);
     }
 
-    fn commit(&mut self, skeleton: &Skeleton) {
-        let stamp = skeleton.joint_matrices.stamp();
-        if self.prepared_stamp != Some(stamp) {
+    fn commit(&mut self, current: CurrentSkin<'_>) {
+        // Many draws can share these joints. Once this attempted pose has
+        // been committed, successive draws do not need to lock its buffer.
+        if self.prepared_stamp == self.previous_stamp {
             return;
         }
-        if self.previous_stamp != Some(stamp) {
-            self.previous
-                .write()
-                .clone_from(&skeleton.joint_matrices.read());
+        let (buffer_stamp, matrices) = current.buffer.read_stamped();
+        let stamp = current.source_stamp.unwrap_or(buffer_stamp);
+        if self.prepared_stamp == Some(stamp) {
+            self.previous.write().clone_from(&matrices);
             self.previous_stamp = Some(stamp);
         }
     }
@@ -179,26 +255,27 @@ impl ViewPoseHistory {
         self.morphs.get(&node).map(|pose| pose.uniforms.as_ref())
     }
 
-    pub(crate) fn prepare_skin(&mut self, key: SkeletonKey, skeleton: &Skeleton) {
+    pub(crate) fn prepare_skin<'a>(
+        &mut self,
+        key: SkeletonKey,
+        current: impl Into<CurrentSkin<'a>>,
+    ) {
         self.skins
             .entry(key)
-            .or_insert_with(|| SkinPose::new(skeleton))
-            .prepare(skeleton, self.reset);
+            .or_insert_with(SkinPose::new)
+            .prepare(current.into(), self.reset);
     }
 
     pub(crate) fn skin_buffers<'a>(
         &'a self,
         key: SkeletonKey,
-        skeleton: &'a Skeleton,
+        current: impl Into<CurrentSkin<'a>>,
     ) -> Option<SkinBuffers<'a>> {
         let pose = self.skins.get(&key)?;
+        let current = current.into().buffer;
         Some(SkinBuffers {
-            current: &skeleton.joint_matrices,
-            previous: if pose.reset {
-                &skeleton.joint_matrices
-            } else {
-                &pose.previous
-            },
+            current,
+            previous: if pose.reset { current } else { &pose.previous },
         })
     }
 
@@ -207,10 +284,12 @@ impl ViewPoseHistory {
     pub(crate) fn commit_source(
         &mut self,
         node: NodeHandle,
-        mesh: &Mesh,
-        skeleton: Option<(SkeletonKey, &Skeleton)>,
+        mesh: Option<&Mesh>,
+        skeleton: Option<(SkeletonKey, CurrentSkin<'_>)>,
     ) {
-        if let Some(pose) = self.morphs.get_mut(&node) {
+        if let Some(mesh) = mesh
+            && let Some(pose) = self.morphs.get_mut(&node)
+        {
             pose.commit(mesh);
         }
         if let Some((key, skeleton)) = skeleton
@@ -261,6 +340,66 @@ mod tests {
     }
 
     #[test]
+    fn extracted_skin_replacement_resets_history_and_releases_missing_bindings() {
+        fn attach(scene: &mut Scene, offset: Vec3) -> (NodeHandle, SkeletonKey) {
+            let bone = scene.add_node(myth_scene::Node::new());
+            scene
+                .edit_node(bone)
+                .set_position(offset.x, offset.y, offset.z);
+            let model = scene.add_node(myth_scene::Node::new());
+            let skin = scene.add_skeleton(Skeleton::new(
+                "character",
+                vec![bone],
+                vec![Affine3A::IDENTITY],
+                0,
+            ));
+            scene.bind_skeleton(model, skin, myth_scene::BindMode::Attached);
+            (bone, skin)
+        }
+
+        let mut cache = ExtractedSkinPoses::default();
+        let mut scene = Scene::new();
+        let (bone, key) = attach(&mut scene, Vec3::X);
+        cache.capture(&scene.publish_frame());
+        let mut history = SkinPose::new();
+        let initial = cache.get(key).unwrap();
+        assert_eq!(initial.buffer.read()[0], Mat4::from_translation(Vec3::X));
+        history.prepare(initial, false);
+        history.commit(initial);
+
+        // A prefab reload may replace the palette while preserving the component key.
+        scene.skeleton_pool[key] = Skeleton::new(
+            "reloaded",
+            vec![bone],
+            vec![Affine3A::from_translation(Vec3::Y)],
+            0,
+        );
+        cache.capture(&scene.publish_frame());
+        let replaced = cache.get(key).unwrap();
+        assert_eq!(
+            replaced.buffer.read()[0],
+            Mat4::from_translation(Vec3::X + Vec3::Y)
+        );
+        history.prepare(replaced, false);
+        assert!(
+            history.reset,
+            "a replacement skeleton must start at its own pose"
+        );
+        scene.skeleton_pool.remove(key);
+        cache.capture(&scene.publish_frame());
+        assert!(cache.get(key).is_none());
+
+        let mut other = Scene::new();
+        let (_, other_key) = attach(&mut other, Vec3::Z);
+        assert_eq!(key, other_key, "the two scene-local slots must collide");
+        cache.capture(&other.publish_frame());
+        assert_eq!(
+            cache.get(other_key).unwrap().buffer.read()[0],
+            Mat4::from_translation(Vec3::Z)
+        );
+    }
+
+    #[test]
     fn slow_morph_view_keeps_its_own_last_submitted_pose() {
         let mut mesh = mesh();
         let mut fast = ViewPoseHistory::default();
@@ -268,11 +407,11 @@ mod tests {
         for view in [&mut fast, &mut slow] {
             view.begin_attempt(1, false);
             view.prepare_morph(node(), &mesh);
-            view.commit_source(node(), &mesh, None);
+            view.commit_source(node(), Some(&mesh), None);
         }
         mesh.set_morph_target_influences(&[0.5, 0.0]);
         fast.prepare_morph(node(), &mesh);
-        fast.commit_source(node(), &mesh, None);
+        fast.commit_source(node(), Some(&mesh), None);
         mesh.set_morph_target_influences(&[0.25, 0.0]);
         fast.prepare_morph(node(), &mesh);
         slow.prepare_morph(node(), &mesh);
@@ -290,7 +429,7 @@ mod tests {
         let mut view = ViewPoseHistory::default();
         view.begin_attempt(1, false);
         view.prepare_morph(node(), &mesh);
-        view.commit_source(node(), &mesh, None);
+        view.commit_source(node(), Some(&mesh), None);
         mesh.set_morph_target_influences(&[0.5, 0.0]);
         view.prepare_morph(node(), &mesh);
         mesh.set_morph_target_influences(&[0.25, 0.0]);
@@ -310,7 +449,7 @@ mod tests {
         let mut view = ViewPoseHistory::default();
         view.begin_attempt(1, false);
         view.prepare_morph(node(), &mesh);
-        view.commit_source(node(), &mesh, None);
+        view.commit_source(node(), Some(&mesh), None);
         mesh.set_morph_target_influences(&[0.0, 0.5]);
         view.prepare_morph(node(), &mesh);
         {
@@ -320,7 +459,7 @@ mod tests {
             assert_eq!(packed.prev_count, 1);
             assert_eq!(packed.prev_indices[0].x, 0);
         }
-        view.commit_source(node(), &mesh, None);
+        view.commit_source(node(), Some(&mesh), None);
         mesh.set_morph_target_influences(&[0.0, 0.0]);
         view.prepare_morph(node(), &mesh);
         {
@@ -344,11 +483,11 @@ mod tests {
         let mut view = ViewPoseHistory::default();
         view.begin_attempt(1, false);
         view.prepare_morph(node(), &mesh);
-        view.commit_source(node(), &mesh, None);
+        view.commit_source(node(), Some(&mesh), None);
         mesh.set_morph_target_influences(&[0.5, 0.0]);
         view.prepare_morph(node(), &mesh);
         mesh.set_morph_target_influences(&[0.25, 0.0]);
-        view.commit_source(node(), &mesh, None);
+        view.commit_source(node(), Some(&mesh), None);
         view.prepare_morph(node(), &mesh);
         assert_eq!(morph_previous(&view), 1.0);
     }
@@ -366,11 +505,11 @@ mod tests {
                 view.skin_buffers(key(), &skeleton).unwrap().previous.id(),
                 skeleton.joint_matrices.id()
             );
-            view.commit_source(node(), &mesh, Some((key(), &skeleton)));
+            view.commit_source(node(), Some(&mesh), Some((key(), (&skeleton).into())));
         }
         skeleton.joint_matrices.write()[0] = Mat4::from_translation(Vec3::X);
         fast.prepare_skin(key(), &skeleton);
-        fast.commit_source(node(), &mesh, Some((key(), &skeleton)));
+        fast.commit_source(node(), Some(&mesh), Some((key(), (&skeleton).into())));
         skeleton.joint_matrices.write()[0] = Mat4::from_translation(Vec3::Y);
         fast.prepare_skin(key(), &skeleton);
         slow.prepare_skin(key(), &skeleton);
@@ -391,11 +530,11 @@ mod tests {
         let mut view = ViewPoseHistory::default();
         view.begin_attempt(1, false);
         view.prepare_skin(key(), &skeleton);
-        view.commit_source(node(), &mesh, Some((key(), &skeleton)));
+        view.commit_source(node(), Some(&mesh), Some((key(), (&skeleton).into())));
         skeleton.joint_matrices.write()[0] = Mat4::from_translation(Vec3::X);
         view.prepare_skin(key(), &skeleton);
         skeleton.joint_matrices.write()[0] = Mat4::from_translation(Vec3::Y);
-        view.commit_source(node(), &mesh, Some((key(), &skeleton)));
+        view.commit_source(node(), Some(&mesh), Some((key(), (&skeleton).into())));
         view.prepare_skin(key(), &skeleton);
         assert_eq!(
             view.skin_buffers(key(), &skeleton).unwrap().previous.read()[0],
@@ -405,18 +544,30 @@ mod tests {
 
     #[test]
     fn skeleton_reset_is_view_local_and_abandonable() {
+        let replacement = skeleton();
         let skeleton = skeleton();
         let mesh = mesh();
         let mut view = ViewPoseHistory::default();
         view.begin_attempt(1, false);
         view.prepare_skin(key(), &skeleton);
-        view.commit_source(node(), &mesh, Some((key(), &skeleton)));
+        view.commit_source(node(), Some(&mesh), Some((key(), (&skeleton).into())));
         skeleton.joint_matrices.write()[0] = Mat4::from_translation(Vec3::X);
         view.begin_attempt(1, true);
         view.prepare_skin(key(), &skeleton);
         assert_eq!(
             view.skin_buffers(key(), &skeleton).unwrap().previous.id(),
             skeleton.joint_matrices.id()
+        );
+        // Abandon a different source buffer in the same slot, then resume the
+        // original character. Only a submission can replace its history.
+        view.begin_attempt(1, false);
+        view.prepare_skin(key(), &replacement);
+        assert_eq!(
+            view.skin_buffers(key(), &replacement)
+                .unwrap()
+                .previous
+                .id(),
+            replacement.joint_matrices.id()
         );
         view.begin_attempt(1, false);
         view.prepare_skin(key(), &skeleton);
@@ -434,7 +585,7 @@ mod tests {
         view.begin_attempt(1, false);
         view.prepare_morph(node(), &mesh);
         view.prepare_skin(key(), &skeleton);
-        view.commit_source(node(), &mesh, Some((key(), &skeleton)));
+        view.commit_source(node(), Some(&mesh), Some((key(), (&skeleton).into())));
         let morph_ptr = view.morphs[&node()].previous.as_ptr();
         let skin_ptr = view.skins[&key()].previous.read().as_ptr();
         for index in 1..100 {
@@ -442,7 +593,7 @@ mod tests {
             skeleton.joint_matrices.write()[0] = Mat4::from_translation(Vec3::splat(index as f32));
             view.prepare_morph(node(), &mesh);
             view.prepare_skin(key(), &skeleton);
-            view.commit_source(node(), &mesh, Some((key(), &skeleton)));
+            view.commit_source(node(), Some(&mesh), Some((key(), (&skeleton).into())));
         }
         assert_eq!(view.morphs[&node()].previous.as_ptr(), morph_ptr);
         assert_eq!(view.skins[&key()].previous.read().as_ptr(), skin_ptr);
@@ -460,7 +611,7 @@ mod tests {
         view.begin_attempt(1, false);
         view.prepare_morph(node(), &mesh);
         view.prepare_skin(key(), &skeleton);
-        view.commit_source(node(), &mesh, Some((key(), &skeleton)));
+        view.commit_source(node(), Some(&mesh), Some((key(), (&skeleton).into())));
 
         // Keep the same handles and source identities so only the scene switch
         // can discard the previous scene's submitted deformation history.

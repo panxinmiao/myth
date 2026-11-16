@@ -70,6 +70,7 @@ use crate::graph::passes::{
 #[cfg(feature = "3dgs")]
 use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature};
 use crate::graph::render_world::RenderWorldFullRebuildReason;
+use crate::graph::view_pose::ExtractedSkinPoses;
 use myth_assets::AssetServer;
 use myth_core::Result;
 use myth_resources::AntiAliasingMode;
@@ -385,6 +386,9 @@ struct RendererState {
     shader_manager: ShaderManager,
 
     render_frame: RenderFrame,
+    // Current joint palettes can serve every view of a scene publication.
+    // Submitted previous palettes belong to RenderFrame and move with the view.
+    extracted_skin_poses: ExtractedSkinPoses,
     active_view: Option<u128>,
     dormant_views: rustc_hash::FxHashMap<u128, DormantViewState>,
     /// Render lists (separated from `render_frame` to avoid borrow conflicts)
@@ -525,7 +529,7 @@ pub struct FrameTime {
 /// A render attempt whose scene and mesh asset inputs have already been extracted.
 /// It retains the ordinary renderer's per-view caches until submission or abandonment.
 #[must_use = "render or drop the extracted attempt"]
-pub struct ExtractedView<'r>(FrameComposer<'r, ExtractedSceneSettings>);
+pub struct ExtractedView<'r>(FrameComposer<'r, ExtractedSceneSettings<'r>>);
 
 impl<'r> ExtractedView<'r> {
     /// Builds the ordinary render graph, prepares its live resources, and submits it.
@@ -796,6 +800,7 @@ impl Renderer {
             shader_manager: ShaderManager::new(),
 
             render_frame,
+            extracted_skin_poses: ExtractedSkinPoses::default(),
             active_view: None,
             dormant_views: rustc_hash::FxHashMap::default(),
             render_lists: RenderLists::new(),
@@ -1001,18 +1006,21 @@ impl Renderer {
         self.begin_prepared_view(frame, view, camera, assets, frame_time)
     }
 
-    /// Extracts a rigid opaque view into this renderer's ordinary RenderWorld.
+    /// Extracts an opaque view into this renderer's ordinary RenderWorld.
     ///
     /// The returned attempt borrows only the renderer and its view. The caller
     /// can release the scene publication, edit the world or its assets, then
     /// render the extracted version. Dropping the attempt abandons the view
     /// without advancing its submitted history.
     ///
-    /// The current scope is CPU-direct rigid meshes with opaque built-in
-    /// Physical, Phong, or Unlit materials and CPU-backed geometry. Material
-    /// textures may change after this call. The view accepts color or gradient
-    /// backgrounds. Features requiring live inputs (for example skinning,
-    /// environment maps, and screen-space effects) return an error at extraction.
+    /// Views of the same scene publication share its current skeletal pose.
+    /// Each view keeps the previous pose of each skeleton it actually drew.
+    /// The current scope is CPU-direct rigid and skinned meshes with opaque
+    /// built-in Physical, Phong, or Unlit materials and CPU-backed geometry.
+    /// Material textures and joint transforms may change after this call.
+    /// The view accepts color or gradient backgrounds. Features requiring live
+    /// inputs (for example morph targets, environment maps, and screen-space
+    /// effects) return an error at extraction.
     /// Use [`Self::begin_view`] for the full compositor and scene-aware hooks.
     pub fn extract_view<'r>(
         &'r mut self,
@@ -1058,12 +1066,12 @@ impl Renderer {
             camera,
             assets,
             frame_time,
-            |_, items, namespace| {
+            |_, items, namespace, poses| {
                 let versions = crate::graph::asset_frame::ExtractedAssets::capture(
                     assets,
                     &items.render_items,
                 )?;
-                let settings = ExtractedSceneSettings::capture(frame, versions);
+                let settings = ExtractedSceneSettings::capture(frame, versions, poses);
                 Ok((settings, namespace))
             },
         )
@@ -1209,7 +1217,7 @@ impl Renderer {
             camera,
             assets,
             frame_time,
-            |scene, _, _| Ok::<_, std::convert::Infallible>((scene, assets)),
+            |scene, _, _, _| Ok::<_, std::convert::Infallible>((scene, assets)),
         );
         attempt
     }
@@ -1226,6 +1234,7 @@ impl Renderer {
             SceneInput<'scene>,
             &crate::graph::extracted::ExtractedScene,
             &'r AssetServer,
+            &'r mut ExtractedSkinPoses,
         ) -> std::result::Result<(S, &'r AssetServer), E>,
     ) -> std::result::Result<Option<FrameComposer<'r, S>>, E> {
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
@@ -1485,6 +1494,7 @@ impl Renderer {
                 .asset_namespace
                 .as_ref()
                 .expect("view has an asset namespace"),
+            &mut state.extracted_skin_poses,
         )?;
         frame_attempt.enter_phase(RdgFramePhase::AwaitingRender);
         let ctx = ComposerContext {
@@ -2945,6 +2955,8 @@ impl Renderer {
 mod tests {
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     include!("renderer/render_publication_tests.rs");
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    include!("renderer/skin_publication_tests.rs");
     include!("terrain_tests.rs");
     include!("opaque_replacement_gpu_tests.rs");
     use super::*;
