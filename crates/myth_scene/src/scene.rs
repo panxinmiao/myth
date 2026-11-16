@@ -265,6 +265,8 @@ struct TransformUpdateState {
     settle_full_traversal: bool,
     update_stack: Vec<(NodeHandle, Affine3A, bool)>,
     settle_stack: Vec<NodeHandle>,
+    #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+    parallel_forest: Option<Box<transform_system::parallel::ForestCache>>,
 }
 
 impl TransformUpdateState {
@@ -279,6 +281,8 @@ impl TransformUpdateState {
             settle_full_traversal: false,
             update_stack: Vec::with_capacity(64),
             settle_stack: Vec::with_capacity(64),
+            #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+            parallel_forest: None,
         }
     }
 
@@ -447,9 +451,16 @@ impl TransformUpdateState {
             .update_stack
             .capacity()
             .saturating_mul(std::mem::size_of::<(NodeHandle, Affine3A, bool)>());
-        handles
+        let bytes = handles
             .saturating_add(dirty_index)
-            .saturating_add(update_stack)
+            .saturating_add(update_stack);
+        #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+        let bytes = bytes.saturating_add(
+            self.parallel_forest
+                .as_ref()
+                .map_or(0, |f| f.retained_bytes()),
+        );
+        bytes
     }
 
     fn trim_idle_capacity(&mut self) -> bool {
@@ -467,6 +478,10 @@ impl TransformUpdateState {
         self.settle_root_set.shrink_to(64);
         self.update_stack.shrink_to(64);
         self.settle_stack.shrink_to(64);
+        #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+        {
+            self.parallel_forest = None;
+        }
         self.estimated_retained_bytes() < before
     }
 }
@@ -564,6 +579,11 @@ pub struct Scene {
     /// and behavior callbacks remain on the world thread.
     #[cfg(all(feature = "parallel_animation", not(target_arch = "wasm32")))]
     pub parallel_animation_sampling: bool,
+    /// Update sufficiently dense forests of disjoint dirty subtrees on the current
+    /// Rayon pool. Small or sparse updates use the ordinary incremental traversal.
+    /// Independent of animation sampling. Defaults to false.
+    #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+    pub parallel_world_transforms: bool,
     /// Authored scene schedules. Re-select after modifying the active definition.
     pub animation_sequences: std::collections::BTreeMap<String, crate::AnimationSequence>,
     pub(crate) sequence_playback: Option<crate::sequence::SequencePlayback>,
@@ -675,6 +695,8 @@ impl Scene {
             animation_mixers: SparseSecondaryMap::with_hasher(FxBuildHasher),
             #[cfg(all(feature = "parallel_animation", not(target_arch = "wasm32")))]
             parallel_animation_sampling: false,
+            #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+            parallel_world_transforms: false,
             animation_sequences: std::collections::BTreeMap::new(),
             sequence_playback: None,
             rest_transforms: SparseSecondaryMap::new(),
@@ -968,6 +990,10 @@ impl Scene {
             self.node_visibility_journal.record(node);
         }
         if flags.contains(SceneMutationFlags::TOPOLOGY) {
+            #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+            {
+                self.transform_update_state.parallel_forest = None;
+            }
             self.render_preparation.skeletons_dirty = true;
             self.render_preparation.morph_dirty = true;
         }
@@ -1326,6 +1352,12 @@ impl Scene {
         // An escaping mutable reference can change visibility without using
         // the narrow setter. Keep the event even if the caller only edits TRS.
         self.node_visibility_journal.record(handle);
+        // A whole Node can be replaced through the escaping reference, even
+        // without calling one of the low-level hierarchy setters.
+        #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+        {
+            self.transform_update_state.parallel_forest = None;
+        }
         self.record_render_mutation(
             handle,
             SceneMutationFlags::TRANSFORM | SceneMutationFlags::RENDERABLE,
@@ -2314,6 +2346,10 @@ impl Scene {
             return stats;
         }
         if self.transform_update_state.full_traversal_required {
+            #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+            {
+                self.transform_update_state.parallel_forest = None;
+            }
             let update = transform_system::update_hierarchy_iterative_with_scratch(
                 self.nodes.inner_mut_for(self.id),
                 &mut self.cameras,
@@ -2362,12 +2398,27 @@ impl Scene {
         }
 
         if !self.transform_update_state.dirty_roots.is_empty() {
-            let update = transform_system::update_subtrees_iterative_with_scratch(
-                self.nodes.inner_mut_for(self.id),
-                &mut self.cameras,
-                &self.transform_update_state.dirty_roots,
-                &mut self.transform_update_state.update_stack,
-            );
+            #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+            let parallel = if self.parallel_world_transforms {
+                transform_system::parallel::try_update(
+                    &mut self.transform_update_state.parallel_forest,
+                    self.nodes.inner_mut_for(self.id),
+                    &mut self.cameras,
+                    &self.transform_update_state.dirty_roots,
+                )
+            } else {
+                None
+            };
+            #[cfg(not(all(feature = "parallel_transforms", not(target_arch = "wasm32"))))]
+            let parallel = None;
+            let update = parallel.unwrap_or_else(|| {
+                transform_system::update_subtrees_iterative_with_scratch(
+                    self.nodes.inner_mut_for(self.id),
+                    &mut self.cameras,
+                    &self.transform_update_state.dirty_roots,
+                    &mut self.transform_update_state.update_stack,
+                )
+            });
             stats.merge(update);
             if settle_previous {
                 self.transform_update_state

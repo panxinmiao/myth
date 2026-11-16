@@ -266,6 +266,10 @@ mod native_pipeline {
         );
         let tap = depth_buffer(&renderer);
         let rigs = world.skeletons.len();
+        #[cfg(feature = "parallel_transforms")]
+        let transform_mode = world.scene.parallel_world_transforms;
+        #[cfg(feature = "parallel_transforms")]
+        let mut transform_jobs = 0;
         world.update(0);
         let animated = if rigs == 1 { 0 } else { rigs };
         assert_eq!(world.scene.logic_instances().len(), animated);
@@ -336,6 +340,13 @@ mod native_pipeline {
             };
             let world = pipeline.world_mut().unwrap();
             let frame = world.scene.publish_frame();
+            #[cfg(feature = "parallel_transforms")]
+            {
+                transform_jobs += frame
+                    .scene()
+                    .last_transform_update_stats()
+                    .parallel_subtree_jobs;
+            }
             palettes.record(frame.scene(), &world.skeletons, tick);
             let id = frame.id();
             if batched {
@@ -481,6 +492,15 @@ mod native_pipeline {
             submitted.capture(&mut renderer, &tap, &palettes, tick, &views[v], v, id);
         }
         pipeline.finish().unwrap();
+        #[cfg(feature = "parallel_transforms")]
+        {
+            eprintln!(
+                "WORLD_TRANSFORM_JOBS rigs={rigs} parallel={transform_mode} jobs={transform_jobs}"
+            );
+            if !transform_mode {
+                assert_eq!(transform_jobs, 0);
+            }
+        }
         assert_eq!(submitted.serials, [8, 6]);
         submitted.samples
     }
@@ -614,6 +634,30 @@ mod native_pipeline {
                 rigs,
                 "serial-animation",
                 "parallel-animation",
+            );
+        }
+    }
+
+    #[cfg(feature = "parallel_transforms")]
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn parallel_world_transforms_preserve_multiview_pixels_depth_and_pose_history() {
+        for rigs in [1, 32, 128, 512] {
+            eprintln!("WORLD_TRANSFORMS rigs={rigs}");
+            let serial = run(
+                NativeFrameMode::Pipelined,
+                PipelineScene::with_rigs(rigs),
+                true,
+            );
+            let mut world = PipelineScene::with_rigs(rigs);
+            world.scene.parallel_world_transforms = true;
+            let parallel = run(NativeFrameMode::Pipelined, world, true);
+            compare_outputs(
+                &serial,
+                &parallel,
+                rigs,
+                "serial-transforms",
+                "parallel-transforms",
             );
         }
     }

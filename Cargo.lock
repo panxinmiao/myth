@@ -2547,6 +2547,7 @@ dependencies = [
  "myth_gizmos",
  "myth_resources",
  "parking_lot",
+ "rayon",
  "rustc-hash 2.1.2",
  "slotmap",
  "uuid",

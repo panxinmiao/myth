@@ -11,9 +11,11 @@
 //! 2. Level 1: Direct children of root nodes (depend on level 0, parallelizable within level)
 //! 3. ...and so on
 //!
-//! Use `build_level_order_batches` to precompute level batches, then you can:
-//! - Execute batches sequentially on a single thread
-//! - Use rayon to parallelize nodes within each batch
+//! The native `parallel_transforms` feature partitions dense dirty forests by
+//! subtree. The level-order helpers below are alternate serial traversals.
+
+#[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+pub(crate) mod parallel;
 
 use glam::Affine3A;
 use slotmap::{SlotMap, SparseSecondaryMap};
@@ -36,11 +38,26 @@ pub struct TransformUpdateStats {
     pub untracked_hierarchy_mutations: usize,
     pub full_traversal: bool,
     pub retained_bytes: usize,
+    /// Independent subtree batches actually visited by the native Rayon traversal.
+    #[cfg(all(
+        feature = "parallel_transforms",
+        feature = "scene_bench_support",
+        not(target_arch = "wasm32")
+    ))]
+    pub parallel_subtree_jobs: usize,
 }
 
 impl TransformUpdateStats {
     #[inline]
     pub(crate) fn merge(&mut self, other: Self) {
+        #[cfg(all(
+            feature = "parallel_transforms",
+            feature = "scene_bench_support",
+            not(target_arch = "wasm32")
+        ))]
+        {
+            self.parallel_subtree_jobs += other.parallel_subtree_jobs;
+        }
         self.visited_nodes = self.visited_nodes.saturating_add(other.visited_nodes);
         self.updated_world_matrices = self
             .updated_world_matrices
@@ -159,8 +176,7 @@ pub fn build_level_order_batches(
 
 /// Uses precomputed batches for hierarchy updates (prepared for parallelization).
 ///
-/// This is currently a single-threaded version, but the structure is ready for rayon parallelization.
-/// To enable parallelization, simply change the inner loop to `par_iter`.
+/// This serial helper recomputes descendants by level.
 pub fn update_hierarchy_batched(
     nodes: &mut SlotMap<NodeHandle, Node>,
     cameras: &mut SparseSecondaryMap<NodeHandle, Camera>,
@@ -264,26 +280,10 @@ fn update_from_stack(
                 continue;
             };
 
-            if node.take_untracked_hierarchy_mutation() {
-                stats.untracked_hierarchy_mutations += 1;
-            }
-
-            node.transform.previous_world_matrix = node.transform.world_matrix;
-
-            let local_changed = node.transform.update_local_matrix();
-            let world_needs_update = local_changed || parent_changed;
-
-            if world_needs_update {
-                stats.updated_world_matrices += 1;
-                let new_world = parent_world_matrix * *node.transform.local_matrix();
-                if new_world != node.transform.world_matrix {
-                    stats.changed_world_matrices += 1;
-                }
-                node.transform.set_world_matrix(new_world);
-
-                if let Some(camera) = cameras.get_mut(node_handle) {
-                    camera.update_view_projection(&new_world);
-                }
+            let world_needs_update =
+                update_node(node, parent_world_matrix, parent_changed, &mut stats);
+            if world_needs_update && let Some(camera) = cameras.get_mut(node_handle) {
+                camera.update_view_projection(&node.transform.world_matrix);
             }
 
             (node.transform.world_matrix, world_needs_update)
@@ -300,6 +300,30 @@ fn update_from_stack(
         }
     }
     stats
+}
+
+#[inline]
+fn update_node(
+    node: &mut Node,
+    parent_world: Affine3A,
+    parent_changed: bool,
+    stats: &mut TransformUpdateStats,
+) -> bool {
+    if node.take_untracked_hierarchy_mutation() {
+        stats.untracked_hierarchy_mutations += 1;
+    }
+    node.transform.previous_world_matrix = node.transform.world_matrix;
+    let local_changed = node.transform.update_local_matrix();
+    let world_needs_update = local_changed || parent_changed;
+    if world_needs_update {
+        stats.updated_world_matrices += 1;
+        let new_world = parent_world * *node.transform.local_matrix();
+        if new_world != node.transform.world_matrix {
+            stats.changed_world_matrices += 1;
+        }
+        node.transform.set_world_matrix(new_world);
+    }
+    world_needs_update
 }
 
 /// Updates a coalesced set of dirty roots and all of their descendants.
