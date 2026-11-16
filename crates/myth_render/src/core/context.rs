@@ -699,22 +699,24 @@ impl WgpuContext {
     ///
     /// This is a no-op in headless mode where no surface exists.
     pub fn set_vsync(&mut self, vsync: bool) {
-        let Some(config) = &mut self.config else {
-            return;
-        };
-
-        let present_mode = if vsync {
+        self.set_present_mode(if vsync {
             wgpu::PresentMode::AutoVsync
         } else {
             wgpu::PresentMode::AutoNoVsync
-        };
+        });
+    }
 
-        if config.present_mode != present_mode {
-            config.present_mode = present_mode;
+    /// Keep the stored mode authoritative for resize and surface recreation.
+    pub(crate) fn set_present_mode(&mut self, mode: wgpu::PresentMode) {
+        let Some(config) = &mut self.config else {
+            return;
+        };
+        if config.present_mode != mode {
+            config.present_mode = mode;
             if let Some(surface) = &self.surface {
                 surface.configure(&self.device, config);
             }
-            log::info!("Surface reconfigured — VSync: {vsync}");
+            log::info!("Surface present mode changed to {mode:?}");
         }
     }
 

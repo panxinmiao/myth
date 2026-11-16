@@ -359,6 +359,7 @@ pub struct Renderer {
     size: (u32, u32),
     init_config: RendererInitConfig,
     settings: RendererSettings,
+    surface_present_mode_override: Option<wgpu::PresentMode>,
     #[cfg(feature = "terrain")]
     terrain_config: crate::terrain::TerrainRenderConfig,
     /// Persistent renderer-wide override applied to the copied camera snapshot
@@ -547,6 +548,7 @@ impl Renderer {
             legacy_show_helpers: true,
             init_config,
             settings,
+            surface_present_mode_override: None,
             #[cfg(feature = "terrain")]
             terrain_config: crate::terrain::TerrainRenderConfig::default(),
             #[cfg(feature = "debug_view")]
@@ -557,6 +559,28 @@ impl Renderer {
             pipeline_compilation_mode: PipelineCompilationMode::Synchronous,
             context: None,
             size: (0, 0),
+        }
+    }
+
+    /// Override the surface's present mode independently of logical VSync.
+    ///
+    /// `None` preserves the default AutoVsync/AutoNoVsync policy. The override
+    /// survives initialization, runtime VSync changes, resize and surface recovery.
+    /// Headless views have no surface and are unaffected. Explicit modes must be
+    /// supported by the surface; the Auto modes always provide a supported fallback.
+    pub fn set_surface_present_mode_override(&mut self, mode: Option<wgpu::PresentMode>) {
+        if self.surface_present_mode_override == mode {
+            return;
+        }
+        self.surface_present_mode_override = mode;
+        if let Some(state) = &mut self.context {
+            state.wgpu_ctx.set_present_mode(mode.unwrap_or_else(|| {
+                if self.settings.vsync {
+                    wgpu::PresentMode::AutoVsync
+                } else {
+                    wgpu::PresentMode::AutoNoVsync
+                }
+            }));
         }
     }
 
@@ -697,7 +721,10 @@ impl Renderer {
     }
 
     /// Assembles the internal renderer state from a fully initialised GPU context.
-    fn assemble_state(&mut self, wgpu_ctx: WgpuContext) {
+    fn assemble_state(&mut self, mut wgpu_ctx: WgpuContext) {
+        if let Some(mode) = self.surface_present_mode_override {
+            wgpu_ctx.set_present_mode(mode);
+        }
         self.backend_id = next_backend_identity();
         self.target_generation = self
             .target_generation
@@ -1723,7 +1750,11 @@ impl Renderer {
         if let Some(state) = &mut self.context {
             // VSync
             if old.vsync != self.settings.vsync {
-                state.wgpu_ctx.set_vsync(self.settings.vsync);
+                if let Some(mode) = self.surface_present_mode_override {
+                    state.wgpu_ctx.set_present_mode(mode);
+                } else {
+                    state.wgpu_ctx.set_vsync(self.settings.vsync);
+                }
             }
 
             // Render path
