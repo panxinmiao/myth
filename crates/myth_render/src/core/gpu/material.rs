@@ -18,6 +18,9 @@
 
 use std::{mem::size_of, num::NonZeroU32, ops::Range, sync::Arc};
 
+#[cfg(feature = "frozen_opaque")]
+pub(crate) mod frozen;
+
 use crate::core::gpu::{AssetTexturePhysicalBinding, AssetTextureStateSnapshot};
 use myth_assets::MaterialHandle;
 use myth_resources::buffer::CpuBufferStamp;

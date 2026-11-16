@@ -920,6 +920,8 @@ pub struct RdgSlowPassPrepareSnapshot {
 pub struct RdgMeshSubmissionSnapshot {
     pub cpu_indexed_draws: u32,
     pub cpu_nonindexed_draws: u32,
+    /// Sum of instance counts supplied to executed CPU-direct mesh draws.
+    pub cpu_instances: u64,
     pub gpu_indexed_indirect_draws: u32,
     pub pipeline_sets: u32,
     pub material_bind_group_sets: u32,
@@ -1536,6 +1538,7 @@ impl RdgDiagnosticsRecorder {
         current.cpu_nonindexed_draws = current
             .cpu_nonindexed_draws
             .saturating_add(added.cpu_nonindexed_draws);
+        current.cpu_instances = current.cpu_instances.saturating_add(added.cpu_instances);
         current.gpu_indexed_indirect_draws = current
             .gpu_indexed_indirect_draws
             .saturating_add(added.gpu_indexed_indirect_draws);

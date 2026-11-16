@@ -45,9 +45,9 @@ fn camera() -> RenderCamera {
     camera.extract_render_camera()
 }
 
-struct CopyDepth<'a> {
-    depth: TextureNodeId,
-    buffer: &'a wgpu::Buffer,
+pub(super) struct CopyDepth<'a> {
+    pub(super) depth: TextureNodeId,
+    pub(super) buffer: &'a wgpu::Buffer,
 }
 
 impl PassNode<'_> for CopyDepth<'_> {

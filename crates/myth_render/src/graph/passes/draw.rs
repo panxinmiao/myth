@@ -398,6 +398,10 @@ fn submit_cpu_direct<'pass, const FILTER: u8>(
                 observed.cpu_nonindexed_draws += 1;
             }
         }
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            observed.cpu_instances += u64::from(cmd.instance_range.end - cmd.instance_range.start);
+        }
     }
     #[cfg(feature = "rdg_bench_support")]
     submissions.record_mesh_submissions(observed);

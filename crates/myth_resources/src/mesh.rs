@@ -180,6 +180,8 @@ pub struct Mesh {
     // === Rescources ===
     pub geometry: GeometryHandle,
     pub material: MaterialHandle,
+    #[cfg(feature = "frozen_opaque")]
+    source_material_sort_index: Option<u32>,
 
     // === Instance-specific rendering settings ===
     pub visible: bool,
@@ -220,6 +222,8 @@ impl Mesh {
             name: format!("Mesh_{uuid}"),
             geometry,
             material,
+            #[cfg(feature = "frozen_opaque")]
+            source_material_sort_index: None,
             visible: true,
             cast_shadows: true,
             receive_shadows: true,
@@ -228,6 +232,23 @@ impl Mesh {
             morph: None,
             morph_uniforms: LazyMorphUniformBuffer::default(),
         }
+    }
+
+    /// Keeps the source's opaque draw ordering while the projected mesh uses
+    /// a different local material handle for resource lookup.
+    #[cfg(feature = "frozen_opaque")]
+    #[doc(hidden)]
+    pub fn set_source_material_sort_index(&mut self, index: u32) {
+        self.source_material_sort_index = Some(index);
+    }
+
+    #[cfg(feature = "frozen_opaque")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn material_sort_index(&self) -> u32 {
+        use slotmap::Key;
+        self.source_material_sort_index
+            .unwrap_or_else(|| self.material.data().as_ffi() as u32)
     }
 
     /// Returns the morph target influences as a slice

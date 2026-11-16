@@ -16,6 +16,7 @@ const ASSET_IDENTITY: u64 = 11;
 struct SharedTailMaterial {
     base: UnlitMaterial,
     storage: [Arc<SharedBuffer>; 2],
+    read_only: bool,
     define_calls: Arc<AtomicUsize>,
 }
 
@@ -54,7 +55,7 @@ impl RenderableMaterialTrait for SharedTailMaterial {
             builder.add_shared_storage_buffer(
                 name,
                 &buffer.snapshot(),
-                true,
+                self.read_only,
                 wgpu::ShaderStages::VERTEX_FRAGMENT,
                 Some(WgslStructName::Name("vec4<f32>".into())),
             );
@@ -75,6 +76,73 @@ impl RenderableMaterialTrait for SharedTailMaterial {
             self.base.canonical_binding_stamp()?,
             self.storage.iter().map(|buffer| buffer.snapshot()),
         ))
+    }
+}
+
+#[cfg(feature = "frozen_opaque")]
+#[test]
+fn frozen_opaque_rejects_order_dependent_depth_and_writable_storage() {
+    let base = UnlitMaterial::new(glam::Vec4::ONE);
+    base.set_depth_test(false);
+    let source = Material::from(base);
+    assert!(frozen::FrozenMaterialRecipe::capture(&source).is_err());
+    let base = source.as_unlit().unwrap();
+    base.set_depth_test(true);
+    base.set_depth_write(false);
+    assert!(frozen::FrozenMaterialRecipe::capture(&source).is_err());
+    base.set_depth_write(true);
+    base.pipeline_overrides_mut().depth_compare = Some(wgpu::CompareFunction::Always);
+    assert!(frozen::FrozenMaterialRecipe::capture(&source).is_err());
+    base.pipeline_overrides_mut().depth_compare = None;
+    base.pipeline_overrides_mut().color_write_mask = Some(wgpu::ColorWrites::RED);
+    assert!(frozen::FrozenMaterialRecipe::capture(&source).is_err());
+
+    let source = Material::new_custom(SharedTailMaterial {
+        base: UnlitMaterial::new(glam::Vec4::ONE),
+        storage: [
+            Arc::new(SharedBuffer::new(Arc::new(vec![0u32; 4]), None)),
+            Arc::new(SharedBuffer::new(Arc::new(vec![0u32; 4]), None)),
+        ],
+        read_only: false,
+        define_calls: Default::default(),
+    });
+    assert!(
+        frozen::FrozenMaterialRecipe::capture(&source)
+            .is_err_and(|msg| msg.contains("writable GPU storage"))
+    );
+}
+
+#[cfg(feature = "frozen_opaque")]
+#[test]
+fn frozen_opaque_retains_old_lighting_when_the_material_epoch_does_not_change() {
+    let frame = Arc::new(SharedBuffer::new(Arc::new(vec![1u32; 4]), None));
+    let source = Material::new_custom(SharedTailMaterial {
+        base: UnlitMaterial::new(glam::Vec4::ONE),
+        storage: [
+            frame.clone(),
+            Arc::new(SharedBuffer::new(Arc::new(vec![2u32; 4]), None)),
+        ],
+        read_only: true,
+        define_calls: Default::default(),
+    });
+    let before = Arc::new(frozen::FrozenMaterialRecipe::capture(&source).unwrap());
+    assert!(before.current(&source));
+    frame.publish(Arc::new(vec![3u32; 4]));
+    assert!(!before.current(&source));
+    let after = Arc::new(frozen::FrozenMaterialRecipe::capture(&source).unwrap());
+    for (recipe, value) in [(before, 1u32), (after, 3u32)] {
+        let copy = recipe.instantiate(&Default::default());
+        let mut builder = ResourceBuilder::new();
+        copy.define_bindings(&mut builder);
+        let bytes = builder
+            .bindings
+            .iter()
+            .find_map(|b| match &b.resource {
+                BindingResource::SharedBuffer(s) if b.name == "frame" => Some(s.bytes()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(bytes, bytemuck::cast_slice::<_, u8>(&[value; 4]));
     }
 }
 
@@ -175,6 +243,7 @@ fn shared_material_snapshots_keep_owner_edits_and_storage_ranges_independent() {
         Material::new_custom(SharedTailMaterial {
             base: UnlitMaterial::new(glam::Vec4::new(1., 0., 0., 1.)),
             storage,
+            read_only: true,
             define_calls: Default::default(),
         })
     };
@@ -234,6 +303,7 @@ fn private_animated_material_joins_a_shared_range_after_settling() {
             let material = Material::new_custom(SharedTailMaterial {
                 base: UnlitMaterial::new(glam::Vec4::ONE),
                 storage: storage.clone(),
+                read_only: true,
                 define_calls: Default::default(),
             });
             let handle = MaterialHandle::from(KeyData::from_ffi((1u64 << 32) | 821 + index));
@@ -302,6 +372,7 @@ fn shared_storage_cache_reuses_content_and_recovers_binding_lifecycle() {
     let material = Material::new_custom(SharedTailMaterial {
         base: UnlitMaterial::new(glam::Vec4::ONE),
         storage: storage.clone(),
+        read_only: true,
         define_calls: calls.clone(),
     });
     assert!(material.data.canonical_binding_stamp().is_none());
@@ -445,6 +516,7 @@ fn owned_shared_capture_veto_precedes_upload_and_cache_eviction_recovers() {
     let material = Material::new_custom(SharedTailMaterial {
         base: UnlitMaterial::new(glam::Vec4::ONE),
         storage: storage.clone(),
+        read_only: true,
         define_calls: Default::default(),
     });
     let (_, original_group) = prepare_shared_tail(&mut resources, &material, handle);
@@ -540,6 +612,7 @@ fn owned_shared_capture_reproves_rematerialized_texture_before_fast_reuse() {
             Arc::new(SharedBuffer::new(Arc::new(vec![1u32; 4]), Some("frame"))),
             Arc::new(SharedBuffer::new(Arc::new(vec![2u32; 8]), Some("probes"))),
         ],
+        read_only: true,
         define_calls: Default::default(),
     });
     let material_version = material.data.version();

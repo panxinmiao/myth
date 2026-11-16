@@ -34,6 +34,8 @@ mod geometry;
 mod index_pages;
 mod internal_texture_registry;
 mod material;
+#[cfg(feature = "frozen_opaque")]
+pub(crate) use material::frozen::FrozenMaterialRecipe;
 mod mipmap;
 mod resource_ids;
 mod resource_store;

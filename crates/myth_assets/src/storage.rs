@@ -431,6 +431,27 @@ impl<H: Key, T> AssetStorage<H, T> {
         }
     }
 
+    /// Publishes an already-owned generation into a reserved or populated slot.
+    /// The receiving store assigns its own identity and advances its version.
+    #[cfg(feature = "frozen_opaque")]
+    pub fn publish_retained(&self, handle: H, asset: Arc<T>) -> Option<u32> {
+        let mut guard = self.inner.write();
+        let slot = guard.map.get_mut(handle)?;
+        let version = slot.as_loaded().map_or(1, |entry| {
+            entry
+                .version
+                .checked_add(1)
+                .expect("asset version exhausted")
+        });
+        self.begin_mutation();
+        *slot = AssetSlot::Loaded(AssetEntry {
+            asset,
+            version,
+            identity: Self::allocate_identity(),
+        });
+        Some(version)
+    }
+
     /// Marks a previously-reserved handle as failed.
     pub fn mark_failed(&self, handle: H, error: String) {
         let mut guard = self.inner.write();

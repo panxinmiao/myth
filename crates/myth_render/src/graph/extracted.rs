@@ -41,6 +41,7 @@ use myth_scene::environment::Environment;
 use myth_scene::light::{LightKind, ShadowConfig, SpotLight};
 use myth_scene::{NodeHandle, Scene, SkeletonKey};
 use rustc_hash::FxHashMap;
+#[cfg(not(feature = "frozen_opaque"))]
 use slotmap::Key;
 
 const SPOT_TIGHT_SPHERE_COS_THRESHOLD: f32 = std::f32::consts::FRAC_1_SQRT_2; // ~ 0.70710678, corresponds to a 90-degree outer cone angle
@@ -1872,7 +1873,10 @@ fn extract_render_item(
         geometry.bounding_box.transform(&node_world)
     };
 
+    #[cfg(not(feature = "frozen_opaque"))]
     let material_index = mesh.material.data().as_ffi() as u32;
+    #[cfg(feature = "frozen_opaque")]
+    let material_index = mesh.material_sort_index();
     let cast_shadows = mesh.cast_shadows && material_facts.casts_shadows;
 
     let mut item_shader_features = ItemShaderFeatures::empty();

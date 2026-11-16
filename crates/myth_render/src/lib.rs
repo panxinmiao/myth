@@ -11,6 +11,10 @@
 //! - **[`settings`]**: Render path configuration and quality knobs.
 
 pub mod core;
+#[cfg(feature = "frozen_opaque")]
+mod frozen_assets;
+#[cfg(feature = "frozen_opaque")]
+pub mod frozen_opaque;
 pub mod graph;
 pub mod opaque_replacement;
 pub mod pipeline;

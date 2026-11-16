@@ -63,6 +63,7 @@ rust-embed = { workspace = true, features = ["debug-embed"] }
 wasm-bindgen-test = { workspace = true }
 
 [features]
+frozen_opaque = ["myth_assets/frozen_opaque", "myth_resources/frozen_opaque"]
 frame_timeline = ["myth_core/frame_timeline", "myth_scene/frame_timeline"]
 # Request the in-memory driver pipeline cache when the adapter supports it.
 driver_pipeline_cache = []

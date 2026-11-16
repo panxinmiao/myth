@@ -2813,6 +2813,8 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "frozen_opaque", not(target_arch = "wasm32")))]
+    include!("frozen_opaque_gpu_tests.rs");
     include!("terrain_tests.rs");
     include!("opaque_replacement_gpu_tests.rs");
     use super::*;
