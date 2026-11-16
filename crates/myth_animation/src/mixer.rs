@@ -277,14 +277,22 @@ impl AnimationMixer {
         target: &mut dyn AnimationTarget,
         excluded: &AnimationMask,
     ) {
+        if self.sample(dt, excluded) {
+            self.apply_sample(target, excluded);
+        }
+    }
+
+    // Clocks, events, track cursors and blend buffers belong to this mixer.
+    // An early exit must leave its last applied pose and restoration set intact.
+    pub(crate) fn sample(&mut self, dt: f32, excluded: &AnimationMask) -> bool {
         self.fired_events.clear();
         if !self.enabled {
-            return;
+            return false;
         }
 
         let dt = dt * self.time_scale;
         if !dt.is_finite() {
-            return;
+            return false;
         }
         self.time += dt;
 
@@ -353,7 +361,7 @@ impl AnimationMixer {
         if !self.pose_evaluation_enabled {
             // Keep the last applied property set: an action may stop while
             // evaluation is parked, and must restore those properties on resume.
-            return;
+            return false;
         }
         self.blend_state.clear();
 
@@ -411,6 +419,14 @@ impl AnimationMixer {
             }
         }
 
+        true
+    }
+
+    pub(crate) fn apply_sample(
+        &mut self,
+        target: &mut dyn AnimationTarget,
+        excluded: &AnimationMask,
+    ) {
         // Restore only properties which lost all animation influence. The old
         // restore-everything/apply-everything sequence manufactured two Scene
         // mutations per animated node even for a paused or constant pose.

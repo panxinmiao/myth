@@ -485,13 +485,9 @@ impl Scene {
     pub(crate) fn update_animations(&mut self, dt: f32) {
         let mut playback = self.sequence_playback.take();
         let mut mixers = std::mem::take(&mut self.animation_mixers);
-        for (_, mixer) in &mut mixers {
-            if let Some(playback) = &playback {
-                mixer.update_masked(dt, self, &playback.owned);
-            } else {
-                mixer.update(dt, self);
-            }
-        }
+        let no_exclusions = AnimationMask::default();
+        let excluded = playback.as_ref().map_or(&no_exclusions, |p| &p.owned);
+        self.update_mixers(mixers.values_mut(), dt, excluded);
         self.animation_mixers = mixers;
         if let Some(playback) = &mut playback {
             if playback.playing && dt.is_finite() && dt > 0.0 {
@@ -500,6 +496,22 @@ impl Scene {
             playback.evaluate(self);
         }
         self.sequence_playback = playback;
+    }
+
+    fn update_mixers<'a>(
+        &mut self,
+        mixers: impl ExactSizeIterator<Item = &'a mut AnimationMixer>,
+        dt: f32,
+        excluded: &AnimationMask,
+    ) {
+        #[cfg(all(feature = "parallel_animation", not(target_arch = "wasm32")))]
+        if self.parallel_animation_sampling && mixers.len() > 1 {
+            myth_animation::AnimationSystem::update_parallel(mixers, self, dt, excluded);
+            return;
+        }
+        for mixer in mixers {
+            mixer.update_masked(dt, self, excluded);
+        }
     }
 }
 

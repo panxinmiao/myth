@@ -32,6 +32,7 @@ web-time = { workspace = true, optional = true }
 frame_timeline = ["myth_core/frame_timeline"]
 default = []
 scene_bench_support = ["dep:web-time"]
+parallel_animation = ["myth_animation/parallel_animation"]
 terrain = ["myth_resources/terrain"]
 deadlock_detection = [
     "parking_lot/deadlock_detection",

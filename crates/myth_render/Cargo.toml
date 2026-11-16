@@ -77,6 +77,7 @@ deadlock_detection = [
 advanced_noise = []
 rdg_inspector = []
 rdg_bench_support = ["dep:web-time", "myth_scene/scene_bench_support"]
+parallel_animation = ["myth_scene/parallel_animation"]
 debug_view = ["myth_scene/debug_view"]
 3dgs = [
     "myth_resources/3dgs",

@@ -247,7 +247,7 @@ mod native_pipeline {
         }
     }
 
-    fn run(mode: NativeFrameMode, rigs: usize, batched: bool) -> Vec<Sample> {
+    fn run(mode: NativeFrameMode, mut world: PipelineScene, batched: bool) -> Vec<Sample> {
         let mut renderer = Renderer::new(
             RendererInitConfig::default(),
             RendererSettings {
@@ -265,13 +265,8 @@ mod native_pipeline {
             adapter.name, adapter.backend
         );
         let tap = depth_buffer(&renderer);
-        let mut world = if rigs == 1 {
-            PipelineScene::new()
-        } else {
-            PipelineScene::with_rigs(rigs)
-        };
+        let rigs = world.skeletons.len();
         world.update(0);
-        assert_eq!(world.skeletons.len(), rigs);
         let animated = if rigs == 1 { 0 } else { rigs };
         assert_eq!(world.scene.logic_instances().len(), animated);
         assert_eq!(world.scene.animation_mixers.len(), animated);
@@ -500,18 +495,28 @@ mod native_pipeline {
 
     fn compare(rigs: usize) {
         eprintln!("NATIVE_RIGS rigs={rigs}");
-        let reference = run(NativeFrameMode::Synchronous, rigs, false);
+        let reference = run(
+            NativeFrameMode::Synchronous,
+            PipelineScene::with_rigs(rigs),
+            false,
+        );
         for (mode, batched, label) in [
             (NativeFrameMode::Pipelined, false, "pipelined"),
             (NativeFrameMode::Synchronous, true, "batch-sync"),
             (NativeFrameMode::Pipelined, true, "batch-pipe"),
         ] {
-            let candidate = run(mode, rigs, batched);
-            compare_outputs(&reference, &candidate, rigs, label);
+            let candidate = run(mode, PipelineScene::with_rigs(rigs), batched);
+            compare_outputs(&reference, &candidate, rigs, "synchronous", label);
         }
     }
 
-    fn compare_outputs(reference: &[Sample], candidate: &[Sample], rigs: usize, label: &str) {
+    fn compare_outputs(
+        reference: &[Sample],
+        candidate: &[Sample],
+        rigs: usize,
+        reference_label: &str,
+        label: &str,
+    ) {
         assert_eq!(reference.len(), 14);
         assert_eq!(candidate.len(), reference.len());
         let mut last: [Option<&Sample>; 2] = [None, None];
@@ -569,7 +574,7 @@ mod native_pipeline {
                     dir.push(format!("rigs-{rigs}"));
                 }
                 std::fs::create_dir_all(&dir).unwrap();
-                for (mode, sample) in [("synchronous", a), (label, b)] {
+                for (mode, sample) in [(reference_label, a), (label, b)] {
                     let prefix = format!("{tick}-{view}-{mode}");
                     std::fs::write(dir.join(format!("{prefix}.rgba")), &sample.color).unwrap();
                     std::fs::write(dir.join(format!("{prefix}.depth32")), &sample.depth).unwrap();
@@ -589,6 +594,27 @@ mod native_pipeline {
     fn threaded_submission_preserves_independent_animated_rigs_and_view_history() {
         for rigs in [32, 128, 512] {
             compare(rigs);
+        }
+    }
+
+    #[cfg(feature = "parallel_animation")]
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn parallel_animation_sampling_preserves_multiview_pixels_depth_and_pose_history() {
+        for rigs in [1, 32, 128, 512] {
+            eprintln!("ANIMATION_SAMPLING rigs={rigs}");
+            let make_world = || PipelineScene::with_rigs(rigs);
+            let serial = run(NativeFrameMode::Pipelined, make_world(), true);
+            let mut world = make_world();
+            world.scene.parallel_animation_sampling = true;
+            let parallel = run(NativeFrameMode::Pipelined, world, true);
+            compare_outputs(
+                &serial,
+                &parallel,
+                rigs,
+                "serial-animation",
+                "parallel-animation",
+            );
         }
     }
 

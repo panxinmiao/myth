@@ -117,6 +117,7 @@ sha2 = "0.10.9"
 # for unrelated workspace users through Cargo feature unification.
 libm = { version = "=0.2.16", default-features = false, features = ["unstable-public-internals"] }
 rustc-hash = "2.1.2"
+rayon = "1.12"
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 # Exact because deterministic MGS cook recipes record the encoder crate version.
 zstd = { version = "=0.13.3", default-features = false }
@@ -403,6 +404,7 @@ terrain = ["dep:myth_terrain", "myth_resources/terrain", "myth_scene/terrain", "
 rdg_inspector = ["myth_render/rdg_inspector"]
 rdg_bench_support = ["myth_render/rdg_bench_support", "myth_assets/3dgs-validation"]
 scene_bench_support = ["myth_scene/scene_bench_support"]
+parallel_animation = ["myth_render/parallel_animation"]
 egui = ["dep:myth_egui"]
 debug_view = ["myth_render/debug_view", "myth_scene/debug_view", "myth_scene_io?/debug_view"]
 gltf-meshopt = ["gltf", "myth_assets/gltf-meshopt"]

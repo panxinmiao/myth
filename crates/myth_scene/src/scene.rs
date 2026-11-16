@@ -559,6 +559,11 @@ pub struct Scene {
     pub morph_weights: SceneStorage<SparseSecondaryMap<NodeHandle, Vec<f32>>>,
     /// Animation mixer components (sparse, only character roots have animations)
     pub animation_mixers: SparseSecondaryMap<NodeHandle, AnimationMixer, FxBuildHasher>,
+    /// Sample ordinary mixers on the current Rayon pool, then apply their poses in
+    /// scene iteration order. Defaults to serial evaluation. Sequence evaluation
+    /// and behavior callbacks remain on the world thread.
+    #[cfg(all(feature = "parallel_animation", not(target_arch = "wasm32")))]
+    pub parallel_animation_sampling: bool,
     /// Authored scene schedules. Re-select after modifying the active definition.
     pub animation_sequences: std::collections::BTreeMap<String, crate::AnimationSequence>,
     pub(crate) sequence_playback: Option<crate::sequence::SequencePlayback>,
@@ -668,6 +673,8 @@ impl Scene {
             skins: SceneStorage::new(SparseSecondaryMap::new(), id),
             morph_weights: SceneStorage::new(SparseSecondaryMap::new(), id),
             animation_mixers: SparseSecondaryMap::with_hasher(FxBuildHasher),
+            #[cfg(all(feature = "parallel_animation", not(target_arch = "wasm32")))]
+            parallel_animation_sampling: false,
             animation_sequences: std::collections::BTreeMap::new(),
             sequence_playback: None,
             rest_transforms: SparseSecondaryMap::new(),
