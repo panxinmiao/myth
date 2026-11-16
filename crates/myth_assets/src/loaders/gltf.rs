@@ -1588,7 +1588,7 @@ impl GltfLoader {
             nodes: std::mem::take(&mut self.prefab_nodes),
             root_indices,
             skeletons: std::mem::take(&mut self.prefab_skeletons),
-            animations,
+            animations: animations.into_iter().map(Arc::new).collect(),
             animation_target_nodes,
         })
     }

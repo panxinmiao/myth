@@ -23,8 +23,8 @@ pub enum TargetPath {
 pub struct Rig {
     /// Bone node handles ordered by logical bone index.
     pub bones: Vec<NodeHandle>,
-    /// Hierarchical path segments for each bone, parallel to `bones`.
-    /// Used during [`ClipBinding`] construction to match track paths.
+    /// Hierarchical paths of the name-addressable prefix of `bones`.
+    /// Additional bones bound exclusively by handle have no entry here.
     pub bone_paths: Vec<Vec<String>>,
 }
 

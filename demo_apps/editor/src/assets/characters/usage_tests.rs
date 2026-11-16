@@ -63,7 +63,9 @@ fn fixture() -> (Prefab, InstanceRecord) {
             targets.push(index);
         }
     }
-    prefab.animations.push(clip.to_runtime().unwrap());
+    prefab
+        .animations
+        .push(std::sync::Arc::new(clip.to_runtime().unwrap()));
     prefab.animation_target_nodes.push(targets);
     let record = InstanceRecord {
         character_id: "mannequin_f".into(),
@@ -204,7 +206,7 @@ fn root_motion_displacement_remains_inside_actor_placement() {
         panic!()
     };
     values[1] = [0.0, 0.0, 1.3];
-    source.animations[0] = clip.to_runtime().unwrap();
+    source.animations[0] = std::sync::Arc::new(clip.to_runtime().unwrap());
     let (result, targets) = bind_clip(&source, 0, &source, &record).unwrap();
     assert_eq!(targets[0], "actor/node/0");
     assert_eq!(

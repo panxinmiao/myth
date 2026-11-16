@@ -69,8 +69,10 @@ pub struct Prefab {
     pub root_indices: Vec<usize>,
     /// Skeleton data
     pub skeletons: Vec<PrefabSkeleton>,
-    /// Animation data
-    pub animations: Vec<AnimationClip>,
+    /// Immutable animation clips shared by prefab clones and scene instances.
+    /// Wrap an owned clip with `Arc::new(clip)` when constructing this vector.
+    /// Use `Arc::make_mut` for a private edit before publication.
+    pub animations: Vec<Arc<AnimationClip>>,
     /// Source node index per animation track, parallel to `animations` and each
     /// clip's tracks. Keeps imported bindings stable through node renaming and
     /// duplicate names. Programmatic prefabs may leave this empty.
