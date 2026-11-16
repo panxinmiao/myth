@@ -74,7 +74,6 @@ web-time = { workspace = true, optional = true }
 wasm-bindgen-test = { workspace = true }
 
 [features]
-frozen_opaque = []
 default = []
 terrain = ["dep:myth_terrain", "myth_resources/terrain", "myth_scene/terrain"]
 deadlock_detection = [

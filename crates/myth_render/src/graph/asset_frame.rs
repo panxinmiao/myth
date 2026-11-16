@@ -4,9 +4,14 @@
 //! physical/CPU owner per exact key for the whole graph attempt, preventing
 //! per-draw `Arc` reference-count traffic while still closing asset ABA gaps.
 
+mod source;
+pub(crate) use source::{ExtractedAssets, RenderAssetSource};
+
 use std::{num::NonZeroU32, sync::Arc};
 
-use myth_assets::{AssetServer, AssetSnapshot, GeometryHandle};
+#[cfg(test)]
+use myth_assets::AssetServer;
+use myth_assets::{AssetSnapshot, GeometryHandle};
 use myth_resources::geometry::Geometry;
 use myth_resources::shader_defines::ShaderDefines;
 use rustc_hash::FxHashMap;
@@ -220,12 +225,13 @@ impl GeometryFrameStore {
     /// cannot cause texture producers or material work to enter the graph.
     /// The AssetStorage read lock is bounded to the storage batch width and is
     /// never held while deriving geometry state.
-    pub(crate) fn capture_visible(
+    pub(crate) fn capture_visible<'src>(
         &mut self,
-        assets: &AssetServer,
+        assets: impl Into<RenderAssetSource<'src>>,
         extracted_scene: &ExtractedScene,
         render_lists: &RenderLists,
     ) {
+        let assets = assets.into();
         assert!(
             !self.initialized,
             "geometry frame store may be captured only once per graph attempt"
@@ -260,10 +266,10 @@ impl GeometryFrameStore {
         }
 
         assets
-            .geometries
+            .geometries()
             .snapshot_batched(&self.asset_handles, &mut self.asset_snapshots);
         assets
-            .geometries
+            .geometries()
             .revalidate_batched(&self.asset_snapshots, &mut self.asset_current);
         debug_assert_eq!(self.asset_handles.len(), self.asset_snapshots.len());
         debug_assert_eq!(self.asset_snapshots.len(), self.asset_current.len());
@@ -288,13 +294,14 @@ impl GeometryFrameStore {
     /// Post-DPE AssetStorage traffic and retained record owners are O(unique
     /// live geometries), never O(visible or draw sources); all storage critical
     /// sections use the fixed-width batch API.
-    pub(crate) fn capture_live(
+    pub(crate) fn capture_live<'src>(
         &mut self,
-        assets: &AssetServer,
+        assets: impl Into<RenderAssetSource<'src>>,
         extracted_scene: &ExtractedScene,
         render_lists: &RenderLists,
         live_sources: &[FrameSourceId],
     ) {
+        let assets = assets.into();
         assert!(
             self.initialized,
             "visible geometry owners were not captured before graph topology"
@@ -339,7 +346,7 @@ impl GeometryFrameStore {
                 entry.insert(live_id);
             }
         }
-        assets.geometries.revalidate_selected_batched(
+        assets.geometries().revalidate_selected_batched(
             &self.asset_snapshots,
             &self.live_snapshot_indices,
             &mut self.live_current,
@@ -405,7 +412,7 @@ impl GeometryFrameStore {
         }
 
         // Revalidate after CPU derivation, then publish only coherent joins.
-        assets.geometries.revalidate_selected_batched(
+        assets.geometries().revalidate_selected_batched(
             &self.asset_snapshots,
             &self.live_snapshot_indices,
             &mut self.live_current,
@@ -439,14 +446,15 @@ impl GeometryFrameStore {
     /// Materialize and intern each unique DPE-live geometry exactly once.
     /// Per-instance object preparation can then borrow the retained asset and
     /// address only compact physical slots.
-    pub(crate) fn prepare_live(
+    pub(crate) fn prepare_live<'src>(
         &mut self,
-        assets: &AssetServer,
+        assets: impl Into<RenderAssetSource<'src>>,
         resource_manager: &mut ResourceManager,
         draw_plans: &mut DrawPlanStore,
     ) {
+        let assets = assets.into();
         assert!(self.live_captured, "live geometry state was not captured");
-        assets.geometries.revalidate_selected_batched(
+        assets.geometries().revalidate_selected_batched(
             &self.asset_snapshots,
             &self.live_snapshot_indices,
             &mut self.live_current,
@@ -518,7 +526,7 @@ impl GeometryFrameStore {
 
         // A writer may have replaced an owner while physical preparation ran.
         // Close that window in one bounded pass and retract stale publication.
-        assets.geometries.revalidate_selected_batched(
+        assets.geometries().revalidate_selected_batched(
             &self.asset_snapshots,
             &self.live_snapshot_indices,
             &mut self.live_current,

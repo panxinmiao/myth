@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use wgpu::ShaderStages;
 
-use myth_assets::TextureHandle;
+use myth_assets::{GeometryHandle, TextureHandle};
 use myth_resources::buffer::{BufferRef, CpuBuffer};
+use myth_resources::geometry::Geometry;
 use myth_resources::texture::TextureSource;
 use myth_resources::uniforms::WgslStruct;
 use myth_resources::uniforms::{
     DynamicModelUniforms, EnvironmentUniforms, MorphUniforms, RenderStateUniforms,
 };
-use myth_resources::{Mesh, geometry::Geometry};
 
 use crate::core::binding::Bindings;
 use crate::graph::view_pose::SkinBuffers;
@@ -169,7 +169,7 @@ impl ResourceManager {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_draw_object_exact_geometry(
         &mut self,
-        mesh: &Mesh,
+        geometry_handle: GeometryHandle,
         skeleton: Option<SkinBuffers<'_>>,
         morph: Option<&CpuBuffer<MorphUniforms>>,
         geometry: &Geometry,
@@ -184,7 +184,7 @@ impl ResourceManager {
         if has_morph_targets {
             self.ensure_buffer(morph?);
         }
-        if !self.get_geometry(mesh.geometry).is_some_and(|gpu| {
+        if !self.get_geometry(geometry_handle).is_some_and(|gpu| {
             (gpu.asset_version, gpu.asset_identity)
                 == (geometry_asset_version, geometry_asset_identity)
                 && gpu.version == geometry.structure_version()

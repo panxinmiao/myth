@@ -87,8 +87,6 @@ pub(crate) struct SceneSourceRecipe {
     material: MaterialFrameId,
     skeleton: Option<SkeletonKey>,
     model_uniform: DynamicModelUniforms,
-    #[cfg(feature = "terrain")]
-    terrain_runtime: bool,
 }
 
 /// Model-arena result produced in the same stable order as gathered recipes.
@@ -323,8 +321,6 @@ impl SceneSourcePrepareStore {
                 material: material.id(),
                 skeleton: item.skeleton,
                 model_uniform,
-                #[cfg(feature = "terrain")]
-                terrain_runtime: extracted_scene.is_terrain_source(extracted_source.index()),
             });
         }
 
@@ -363,7 +359,7 @@ impl SceneSourcePrepareStore {
     /// attempted GPU payload; author Scene state and committed history stay read-only.
     pub(crate) fn materialize(
         &mut self,
-        scene: &Scene,
+        pose_scene: Option<&Scene>,
         resource_manager: &mut ResourceManager,
         view_poses: &mut ViewPoseHistory,
         geometry_frames: GeometryFrameResolver<'_>,
@@ -380,13 +376,8 @@ impl SceneSourcePrepareStore {
         self.materialized.reserve(self.recipes.len());
 
         for recipe in &self.recipes {
-            // Gather already admitted only exact Geometry/Material frame
-            // records. Reserving a model slot is harmless if a source drifts
-            // afterward: the mutable Scene check below gates object work and
-            // the pipeline epoch gate remains the sole publication point.
-            // Sources only read this frozen payload after allocation. Sharing
-            // an exact byte-identical model slot does not merge source/pose
-            // identities or their independently prepared object BindGroups.
+            // Model inputs belong to this extracted source. Sharing a byte-identical
+            // model allocation preserves independent source and pose identities.
             let dynamic_offset = *self
                 .model_uniform_lookup
                 .entry(bytemuck::cast(recipe.model_uniform))
@@ -404,7 +395,9 @@ impl SceneSourcePrepareStore {
         }
 
         for &skeleton_key in &self.skeleton_plan {
-            if let Some(skeleton) = scene.skeleton_pool.get(skeleton_key) {
+            if let Some(skeleton) =
+                pose_scene.and_then(|scene| scene.skeleton_pool.get(skeleton_key))
+            {
                 view_poses.prepare_skin(skeleton_key, skeleton);
                 if let Some(buffers) = view_poses.skin_buffers(skeleton_key, skeleton) {
                     resource_manager.prepare_skin_buffers(buffers);
@@ -412,51 +405,48 @@ impl SceneSourcePrepareStore {
             }
         }
 
-        let skeleton_pool = &scene.skeleton_pool;
-        let meshes = &scene.meshes;
         for allocation in &self.allocations {
             let recipe = &self.recipes[allocation.recipe.index()];
             debug_assert_eq!(recipe.id, allocation.recipe);
             let Some(geometry) = geometry_frames.geometry(recipe.geometry) else {
                 continue;
             };
-            let Some(material) = material_plans.material(recipe.material) else {
-                continue;
-            };
-            let skeleton = recipe.skeleton.and_then(|key| skeleton_pool.get(key));
-            #[cfg(feature = "terrain")]
-            let terrain_mesh = recipe
-                .terrain_runtime
-                .then(|| myth_resources::Mesh::new(geometry.key.handle, material.handle()));
-            #[cfg(feature = "terrain")]
-            let mesh = terrain_mesh
-                .as_ref()
-                .or_else(|| meshes.get(recipe.node_handle));
-            #[cfg(not(feature = "terrain"))]
-            let mesh = meshes.get(recipe.node_handle);
-            let Some(mesh) = mesh else {
-                continue;
-            };
-            if (mesh.geometry, mesh.material) != (geometry.key.handle, material.handle()) {
-                continue;
-            }
-
             let has_morph_targets = geometry.asset.has_morph_targets();
-            if has_morph_targets {
-                view_poses.prepare_morph(recipe.node_handle, mesh);
-            }
-            let commits_deformation_history = (has_morph_targets
-                && !mesh.morph_target_influences().is_empty())
-                || skeleton.is_some();
-            let skin_buffers = recipe
-                .skeleton
-                .zip(skeleton)
-                .and_then(|(key, skeleton)| view_poses.skin_buffers(key, skeleton));
+            let (skin_buffers, commits_deformation_history) =
+                if has_morph_targets || recipe.skeleton.is_some() {
+                    // Pose evaluation still belongs to the borrowed Scene path. A rigid
+                    // source has no dependency here, including generated terrain.
+                    let Some(scene) = pose_scene else {
+                        continue;
+                    };
+                    let Some(mesh) = scene.mesh(recipe.node_handle) else {
+                        continue;
+                    };
+                    let Some(material) = material_plans.material(recipe.material) else {
+                        continue;
+                    };
+                    if (mesh.geometry, mesh.material) != (geometry.key.handle, material.handle()) {
+                        continue;
+                    }
+                    if has_morph_targets {
+                        view_poses.prepare_morph(recipe.node_handle, mesh);
+                    }
+                    let skeleton = recipe
+                        .skeleton
+                        .and_then(|key| scene.skeleton_pool.get(key).map(|pose| (key, pose)));
+                    (
+                        skeleton.and_then(|(key, pose)| view_poses.skin_buffers(key, pose)),
+                        skeleton.is_some()
+                            || (has_morph_targets && !mesh.morph_target_influences().is_empty()),
+                    )
+                } else {
+                    (None, false)
+                };
             let morph_buffer = has_morph_targets
                 .then(|| view_poses.morph_buffer(recipe.node_handle))
                 .flatten();
             let Some(object_bind_group_id) = resource_manager.prepare_draw_object_exact_geometry(
-                mesh,
+                geometry.key.handle,
                 skin_buffers,
                 morph_buffer,
                 &geometry.asset,
@@ -672,8 +662,6 @@ impl SceneSourcePrepareStore {
             material: MaterialFrameId::from_index(index),
             skeleton,
             model_uniform: DynamicModelUniforms::default(),
-            #[cfg(feature = "terrain")]
-            terrain_runtime: false,
         });
         self.phase = SceneSourcePreparePhase::Gathered;
         id

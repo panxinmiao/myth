@@ -5,7 +5,6 @@ use std::collections::BinaryHeap;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 
-use myth_assets::AssetServer;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -4083,11 +4082,12 @@ impl<'a> RenderGraph<'a> {
     /// repeated calls idempotent. Physical base-level uploads may safely warm
     /// the persistent cache on an aborted frame; mip completion remains owned
     /// by the graph and is published only after submission.
-    pub(crate) fn materialize_live_asset_textures(
+    pub(crate) fn materialize_live_asset_textures<'src>(
         &mut self,
-        assets: &AssetServer,
+        assets: impl Into<crate::graph::asset_frame::RenderAssetSource<'src>>,
         resource_manager: &mut ResourceManager,
     ) {
+        let assets = assets.into();
         assert!(
             self.storage.compile_phase.topology_compiled(),
             "Asset Texture materialization requires a compiled graph"
@@ -4129,9 +4129,7 @@ impl<'a> RenderGraph<'a> {
         &mut self,
         sources: GlobalStateSources<'_>,
         uploads: &mut BufferUploadContext<'_>,
-        #[cfg(feature = "rdg_bench_support")] diagnostics: Option<
-            &RdgDiagnosticsRecorder,
-        >,
+        #[cfg(feature = "rdg_bench_support")] diagnostics: Option<&RdgDiagnosticsRecorder>,
     ) -> Result<(), GlobalStateMaterializationFailure> {
         assert!(
             self.storage.compile_phase.topology_compiled(),

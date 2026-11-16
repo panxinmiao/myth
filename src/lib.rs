@@ -166,7 +166,7 @@ pub mod math {
 
 pub mod render {
     pub use myth_render::graph::{FrameComposer, RenderState};
-    pub use myth_render::renderer::Renderer;
+    pub use myth_render::renderer::{ExtractedView, Renderer};
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::GaussianLodPolicy;
     #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
@@ -548,10 +548,12 @@ pub use myth_animation::{
 };
 
 // Renderer
-pub use myth_render::Renderer;
 pub use myth_render::graph::FrameComposer;
-pub use myth_render::settings::{OpaqueDepthMode, RenderPath, RendererInitConfig, RendererSettings};
+pub use myth_render::settings::{
+    OpaqueDepthMode, RenderPath, RendererInitConfig, RendererSettings,
+};
 pub use myth_render::wgpu;
+pub use myth_render::{ExtractedView, Renderer};
 
 // Errors
 pub use myth_core::{AssetError, Error, PlatformError, RenderError, Result};

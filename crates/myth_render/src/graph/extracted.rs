@@ -41,7 +41,6 @@ use myth_scene::environment::Environment;
 use myth_scene::light::{LightKind, ShadowConfig, SpotLight};
 use myth_scene::{NodeHandle, Scene, SkeletonKey};
 use rustc_hash::FxHashMap;
-#[cfg(not(feature = "frozen_opaque"))]
 use slotmap::Key;
 
 const SPOT_TIGHT_SPHERE_COS_THRESHOLD: f32 = std::f32::consts::FRAC_1_SQRT_2; // ~ 0.70710678, corresponds to a 90-degree outer cone angle
@@ -1529,12 +1528,6 @@ impl ExtractedScene {
     }
 
     #[cfg(feature = "terrain")]
-    pub(crate) fn is_terrain_source(&self, index: usize) -> bool {
-        self.terrain_item_start
-            .is_some_and(|start| index >= start && index < self.render_items.len())
-    }
-
-    #[cfg(feature = "terrain")]
     pub(crate) fn has_terrain_items(&self) -> bool {
         self.terrain_item_start
             .is_some_and(|start| start < self.render_items.len())
@@ -1715,11 +1708,15 @@ impl ExtractedScene {
     /// this commit boundary.
     pub(crate) fn commit_prepared_draw_history(
         &self,
-        scene: &Scene,
+        pose_scene: Option<&Scene>,
         view_poses: &mut super::view_pose::ViewPoseHistory,
         render_lists: &RenderLists,
         draw_plans: &DrawPlanStore,
     ) {
+        let Some(scene) = pose_scene else {
+            debug_assert!(draw_plans.emitted_deformation_history_sources().is_empty());
+            return;
+        };
         for &frame_source in draw_plans.emitted_deformation_history_sources() {
             let Some(extracted_source) = render_lists.extracted_source(frame_source) else {
                 continue;
@@ -1873,10 +1870,7 @@ fn extract_render_item(
         geometry.bounding_box.transform(&node_world)
     };
 
-    #[cfg(not(feature = "frozen_opaque"))]
     let material_index = mesh.material.data().as_ffi() as u32;
-    #[cfg(feature = "frozen_opaque")]
-    let material_index = mesh.material_sort_index();
     let cast_shadows = mesh.cast_shadows && material_facts.casts_shadows;
 
     let mut item_shader_features = ItemShaderFeatures::empty();

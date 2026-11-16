@@ -18,9 +18,6 @@
 
 use std::{mem::size_of, num::NonZeroU32, ops::Range, sync::Arc};
 
-#[cfg(feature = "frozen_opaque")]
-pub(crate) mod frozen;
-
 use crate::core::gpu::{AssetTexturePhysicalBinding, AssetTextureStateSnapshot};
 use myth_assets::MaterialHandle;
 use myth_resources::buffer::CpuBufferStamp;
@@ -483,7 +480,11 @@ impl PlannedMaterialRecipe {
     }
 
     #[inline]
-    fn pipeline_snapshot(&self) -> &Arc<MaterialPipelineSnapshot> {
+    pub(crate) fn topology_sources(&self) -> &[TextureSource] {
+        &self.topology_sources
+    }
+
+    pub(crate) fn pipeline_snapshot(&self) -> &Arc<MaterialPipelineSnapshot> {
         self.pipeline_snapshot
             .as_ref()
             .expect("captured Material recipe lost its pipeline snapshot")
@@ -1226,7 +1227,6 @@ impl ResourceManager {
     /// into the persistent Material cache. Ready Asset Textures must already
     /// have published an exact [`TextureBinding`](super::TextureBinding); an
     /// unavailable dependency retains the legacy lagging/fallback semantics.
-    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_planned_material_candidate(
         &mut self,

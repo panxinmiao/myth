@@ -221,7 +221,7 @@ impl Drop for ViewAttempt<'_> {
     }
 }
 
-pub struct ComposerContext<'a> {
+pub struct ComposerContext<'a, S = crate::scene_input::SceneInput<'a>> {
     pub wgpu_ctx: &'a mut WgpuContext,
     pub(crate) frame_readback: &'a mut FrameReadbackQueue,
     pub resource_manager: &'a mut ResourceManager,
@@ -239,7 +239,7 @@ pub struct ComposerContext<'a> {
     pub render_lists: &'a mut RenderLists,
 
     // External scene data
-    pub scene: crate::scene_input::SceneInput<'a>,
+    pub scene: S,
     pub(crate) view_poses: &'a mut super::view_pose::ViewPoseHistory,
     pub(crate) view_instance: ViewAttempt<'a>,
     pub(crate) show_helpers: bool,
@@ -470,7 +470,7 @@ fn import_scene_lighting(
 /// Holds all context references needed to render a single frame and provides
 /// a fluent API for injecting custom RDG passes via hooks.
 ///
-pub struct FrameComposer<'a> {
+pub struct FrameComposer<'a, S = crate::scene_input::SceneInput<'a>> {
     transparent_order: Option<crate::TransparentOrderCohort>,
     #[allow(clippy::type_complexity)]
     transparent_order_provider: Option<
@@ -482,7 +482,7 @@ pub struct FrameComposer<'a> {
         >,
     >,
     opaque_replacements: Vec<crate::OpaqueDrawReplacementCohort>,
-    ctx: ComposerContext<'a>,
+    ctx: ComposerContext<'a, S>,
     frame_config: FrameConfig,
     #[allow(clippy::type_complexity)]
     gpu_local_light_hook: Option<
@@ -1087,9 +1087,10 @@ fn outline_screen_bounds(
     bounds
 }
 
-impl<'a> FrameComposer<'a> {
+#[allow(private_bounds)]
+impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
     /// Creates a new frame composer.
-    pub(crate) fn new(ctx: ComposerContext<'a>, size: (u32, u32)) -> Self {
+    pub(crate) fn new(ctx: ComposerContext<'a, S>, size: (u32, u32)) -> Self {
         let frame_config = FrameConfig {
             width: size.0,
             height: size.1,
@@ -1312,6 +1313,10 @@ impl<'a> FrameComposer<'a> {
     ///
     /// Consumes `self`; the composer cannot be reused after render.
     pub fn render(mut self) {
+        let live_scene = self.ctx.scene.live_scene();
+        let world_marker_batches =
+            live_scene.map_or(&[][..], myth_scene::Scene::world_marker_batches);
+        let helper_batches = live_scene.map_or(&[][..], myth_scene::Scene::helper_batches);
         let rdg_diagnostics = self.ctx.rdg_diagnostics;
         let view_format = self.ctx.wgpu_ctx.surface_view_format;
 
@@ -1357,7 +1362,10 @@ impl<'a> FrameComposer<'a> {
         let msaa_samples = self.ctx.wgpu_ctx.msaa_samples;
         let is_msaa = msaa_samples > 1;
 
-        let ssao_enabled = self.ctx.scene.ssao.enabled && is_high_fidelity;
+        let ssao = live_scene
+            .filter(|scene| scene.ssao.enabled && is_high_fidelity)
+            .map(|scene| &scene.ssao);
+        let ssao_enabled = ssao.is_some();
         let ssgi_enabled = is_high_fidelity
             && self
                 .ctx
@@ -1372,7 +1380,8 @@ impl<'a> FrameComposer<'a> {
                 .contains(SceneFeatures::USE_SSR);
         let needs_scene_hiz = ssgi_enabled || ssr_enabled;
 
-        let needs_feature_id = is_high_fidelity && self.ctx.scene.ssss.enabled;
+        let needs_feature_id =
+            is_high_fidelity && live_scene.is_some_and(|scene| scene.ssss.enabled);
 
         #[cfg(feature = "debug_view")]
         let (dbg_needs_normal, dbg_needs_velocity, ssr_trace_diagnostics) = {
@@ -1729,7 +1738,7 @@ impl<'a> FrameComposer<'a> {
             );
         }
         #[cfg(feature = "rdg_bench_support")]
-        if self.ctx.frame_time.frame_count % 120 == 0 {
+        if live_scene.is_some() && self.ctx.frame_time.frame_count % 120 == 0 {
             // Included in CPU-intent timing; sampled frames are explicitly tagged.
             rdg_diagnostics.record_mesh_cohorts(super::mesh_cohort_census::capture(
                 self.ctx.extracted_scene,
@@ -1740,11 +1749,13 @@ impl<'a> FrameComposer<'a> {
         // Selection is presentation-only and is collected independently of
         // CPU/GPU ownership of the main scene. Expand a root once so the whole
         // device forms one mask, including animated child meshes.
-        if self.ctx.scene.outline.enabled && !self.ctx.scene.outline.targets.is_empty() {
+        if let Some(scene) =
+            live_scene.filter(|scene| scene.outline.enabled && !scene.outline.targets.is_empty())
+        {
             let mut selected = rustc_hash::FxHashSet::default();
-            let mut pending = self.ctx.scene.outline.targets.clone();
+            let mut pending = scene.outline.targets.clone();
             while let Some(handle) = pending.pop() {
-                if let Some(node) = self.ctx.scene.node(handle)
+                if let Some(node) = scene.node(handle)
                     && selected.insert(handle)
                 {
                     pending.extend_from_slice(node.children());
@@ -1890,8 +1901,12 @@ impl<'a> FrameComposer<'a> {
                 directional_lights: &self.ctx.extracted_scene.directional_light_storage_buffer,
             },
         );
+        let frame_assets = match self.ctx.scene.extracted_assets() {
+            Some(assets) => crate::graph::asset_frame::RenderAssetSource::Extracted(assets),
+            None => crate::graph::asset_frame::RenderAssetSource::Live(self.ctx.assets),
+        };
         graph.storage.geometry_frames.capture_visible(
-            self.ctx.assets,
+            frame_assets,
             self.ctx.extracted_scene,
             self.ctx.render_lists,
         );
@@ -1900,7 +1915,7 @@ impl<'a> FrameComposer<'a> {
             .geometry_frames
             .eligibility(self.ctx.extracted_scene, self.ctx.render_lists);
         graph.storage.material_plans.capture(
-            self.ctx.assets,
+            frame_assets,
             self.ctx.extracted_scene,
             self.ctx.render_lists,
             geometry_eligibility,
@@ -2057,11 +2072,12 @@ impl<'a> FrameComposer<'a> {
             })
             .flatten();
         #[cfg(feature = "3dgs")]
-        let mut gaussian_residency_attempt =
-            Some(self.ctx.gaussian_splatting_pass.begin_residency_attempt(
+        let mut gaussian_residency_attempt = live_scene.map(|_| {
+            self.ctx.gaussian_splatting_pass.begin_residency_attempt(
                 self.ctx.resource_manager.frame_index(),
                 f64::from(self.ctx.frame_time.time),
-            ));
+            )
+        });
         #[cfg(feature = "3dgs")]
         let mut gaussian_workset_submission = GaussianWorksetSubmission::empty(
             self.ctx.resource_manager.frame_index(),
@@ -2079,7 +2095,7 @@ impl<'a> FrameComposer<'a> {
         #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
         let mut gaussian_visible_sample = None;
         #[cfg(feature = "3dgs-sog")]
-        if !is_high_fidelity {
+        if live_scene.is_some() && !is_high_fidelity {
             self.ctx
                 .gaussian_splatting_pass
                 .begin_streamed_view_demands(
@@ -2090,7 +2106,7 @@ impl<'a> FrameComposer<'a> {
                 );
         }
         #[cfg(feature = "3dgs")]
-        let gaussian_snapshot = if is_high_fidelity {
+        let gaussian_snapshot = if live_scene.is_some() && is_high_fidelity {
             let attempt = gaussian_residency_attempt
                 .as_ref()
                 .expect("Gaussian residency attempt must exist");
@@ -2181,9 +2197,10 @@ impl<'a> FrameComposer<'a> {
             // supported here run after TAA and never enter its clean history.
             let static_evidence = if !self.ctx.shader_manager.has_template_overrides()
                 && self.gpu_local_light_hook.is_none()
+                && let Some(scene) = live_scene
             {
                 super::passes::taa_stability::signature(
-                    &self.ctx.scene,
+                    scene,
                     self.ctx.assets,
                     self.ctx.extracted_scene,
                     self.ctx.renderer_settings,
@@ -2200,7 +2217,7 @@ impl<'a> FrameComposer<'a> {
                 .expect("TAA settings must exist when TAA is enabled");
             let state = self.ctx.render_state.uniforms().read();
             let reproject_sky = !matches!(
-                self.ctx.scene.background.mode,
+                self.ctx.extracted_scene.background,
                 myth_scene::background::BackgroundMode::Color(_)
                     | myth_scene::background::BackgroundMode::Texture {
                         mapping: BackgroundMapping::Planar,
@@ -2233,14 +2250,14 @@ impl<'a> FrameComposer<'a> {
             None
         };
 
-        let ssgi_snapshot = ssgi_enabled.then(|| {
+        let ssgi_snapshot = live_scene.filter(|_| ssgi_enabled).map(|scene| {
             self.ctx.ssgi_pass.extract(
                 self.ctx.history_registry,
                 self.ctx.scene.id(),
                 &self.ctx.camera,
                 self.ctx.render_state.temporal_serial(),
                 self.ctx.resource_manager.frame_index(),
-                &self.ctx.scene.ssgi.uniforms,
+                &scene.ssgi.uniforms,
                 (self.frame_config.width, self.frame_config.height),
                 taa_snapshot
                     .as_ref()
@@ -2249,7 +2266,7 @@ impl<'a> FrameComposer<'a> {
             )
         });
 
-        let ssr_snapshot = ssr_enabled.then(|| {
+        let ssr_snapshot = live_scene.filter(|_| ssr_enabled).map(|scene| {
             self.ctx
                 .ssr_pass
                 .extract(
@@ -2257,7 +2274,7 @@ impl<'a> FrameComposer<'a> {
                     self.ctx.scene.id(),
                     &self.ctx.camera,
                     self.ctx.render_state.temporal_serial(),
-                    &self.ctx.scene.ssr.uniforms,
+                    &scene.ssr.uniforms,
                     (self.frame_config.width, self.frame_config.height),
                     self.ctx.resource_manager.frame_index(),
                     self.ctx.render_state.temporal_serial() as u32,
@@ -2292,7 +2309,7 @@ impl<'a> FrameComposer<'a> {
         );
 
         // let needs_normal = ssao_enabled || needs_feature_id;
-        let needs_skybox = self.ctx.scene.background.needs_skybox_pass();
+        let needs_skybox = self.ctx.extracted_scene.background.needs_skybox_pass();
         let skybox_global_state_key =
             GlobalStateKey::new(self.ctx.render_state.id, self.ctx.extracted_scene.scene_id);
         let skybox_color_format = if is_high_fidelity {
@@ -2303,7 +2320,7 @@ impl<'a> FrameComposer<'a> {
         let texture_skybox_request = if needs_skybox
             && let myth_scene::background::BackgroundMode::Texture {
                 source, mapping, ..
-            } = &self.ctx.scene.background.mode
+            } = &self.ctx.extracted_scene.background
         {
             match *source {
                 TextureSource::Asset(handle) => Some((
@@ -2331,10 +2348,7 @@ impl<'a> FrameComposer<'a> {
             None
         };
 
-        let world_marker_atlas_requests = self
-            .ctx
-            .scene
-            .world_marker_batches()
+        let world_marker_atlas_requests = world_marker_batches
             .iter()
             .map(|batch| {
                 batch
@@ -2352,11 +2366,11 @@ impl<'a> FrameComposer<'a> {
             .graph
             .storage
             .asset_texture_plans
-            .capture_requested(self.ctx.assets);
+            .capture_requested(frame_assets);
         {
             let storage = &mut *graph_ctx.graph.storage;
             storage.material_plans.finalize_texture_snapshots(
-                self.ctx.assets,
+                frame_assets,
                 self.ctx.extracted_scene,
                 self.ctx.render_lists,
                 &storage.asset_texture_plans,
@@ -2414,7 +2428,7 @@ impl<'a> FrameComposer<'a> {
             }
             Some((
                 self.ctx.skybox_pass.extract_texture(
-                    &self.ctx.scene.background.uniforms,
+                    self.ctx.scene.sky_uniforms(),
                     mapping,
                     logical_version,
                     skybox_global_state_key,
@@ -2440,12 +2454,12 @@ impl<'a> FrameComposer<'a> {
             })
             .collect::<Vec<_>>();
         let gradient_skybox_snapshot = matches!(
-            &self.ctx.scene.background.mode,
+            &self.ctx.extracted_scene.background,
             myth_scene::background::BackgroundMode::Gradient { .. }
         )
         .then(|| {
             self.ctx.skybox_pass.extract_gradient(
-                &self.ctx.scene.background.uniforms,
+                self.ctx.scene.sky_uniforms(),
                 skybox_global_state_key,
                 skybox_color_format,
                 self.frame_config.depth_format,
@@ -2454,7 +2468,7 @@ impl<'a> FrameComposer<'a> {
         });
         let procedural_environment_snapshot =
             if let myth_scene::background::BackgroundMode::Procedural(params) =
-                &self.ctx.scene.background.mode
+                &self.ctx.extracted_scene.background
             {
                 Some(
                     self.ctx
@@ -2468,7 +2482,7 @@ impl<'a> FrameComposer<'a> {
             myth_scene::background::BackgroundMode::Procedural(params),
             Some(environment),
         ) = (
-            &self.ctx.scene.background.mode,
+            &self.ctx.extracted_scene.background,
             procedural_environment_snapshot,
         ) {
             Some(self.ctx.skybox_pass.extract_procedural(
@@ -2486,7 +2500,7 @@ impl<'a> FrameComposer<'a> {
             myth_scene::background::BackgroundMode::Procedural(params),
             Some(environment),
         ) = (
-            &self.ctx.scene.background.mode,
+            &self.ctx.extracted_scene.background,
             procedural_environment_snapshot,
         ) {
             Some(self.ctx.atmosphere_pass.extract(
@@ -2505,13 +2519,15 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.resource_manager.frame_index(),
             )
         });
-        let ssss_enabled = self.ctx.scene.ssss.enabled;
+        let ssss_enabled = live_scene.is_some_and(|scene| scene.ssss.enabled);
         let has_transmission = self.ctx.render_lists.use_transmission;
-        let bloom_enabled = self.ctx.scene.bloom.enabled && is_high_fidelity;
+        let bloom = live_scene
+            .filter(|scene| scene.bloom.enabled && is_high_fidelity)
+            .map(|scene| &scene.bloom);
         let has_active_environment = matches!(
-            self.ctx.scene.background.mode,
+            self.ctx.extracted_scene.background,
             myth_scene::background::BackgroundMode::Procedural(_)
-        ) || self.ctx.scene.environment.has_env_map();
+        ) || self.ctx.extracted_scene.envvironment.has_env_map();
         // let fxaa_enabled = self.ctx.wgpu_ctx.fxaa_enabled && is_high_fidelity;
         // let taa_enabled = self.ctx.wgpu_ctx.taa_enabled && is_high_fidelity;
 
@@ -2600,7 +2616,7 @@ impl<'a> FrameComposer<'a> {
                 .map(
                     |(environment, (base_shader_identity, ibl_shader_identity))| {
                         let (procedural_sun, procedural_moon) =
-                            match &self.ctx.scene.background.mode {
+                            match &self.ctx.extracted_scene.background {
                                 myth_scene::background::BackgroundMode::Procedural(params) => {
                                     (Some(params.sun_direction), Some(params.moon_direction))
                                 }
@@ -2691,10 +2707,7 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.camera.unjittered_projection * self.ctx.camera.view_matrix;
             let world_marker_viewport =
                 glam::UVec2::new(self.frame_config.width, self.frame_config.height);
-            let world_marker_batch_visibility = self
-                .ctx
-                .scene
-                .world_marker_batches()
+            let world_marker_batch_visibility = world_marker_batches
                 .iter()
                 .zip(world_marker_atlas_plans.iter())
                 .map(|(batch, plan)| batch.enabled && (batch.atlas.is_none() || plan.is_some()))
@@ -2702,11 +2715,11 @@ impl<'a> FrameComposer<'a> {
             let world_marker_layout = myth_scene::layout_world_markers_with_visibility(
                 &self.ctx.camera,
                 world_marker_viewport,
-                self.ctx.scene.world_marker_batches(),
+                world_marker_batches,
                 &world_marker_batch_visibility,
             );
             let helper_needs_depth = self.ctx.show_helpers
-                && self.ctx.scene.helper_batches().iter().any(|batch| {
+                && helper_batches.iter().any(|batch| {
                     batch.enabled
                         && batch.depth_mode == myth_gizmos::HelperDepthMode::Scene
                         && !batch.primitives.is_empty()
@@ -3274,10 +3287,10 @@ impl<'a> FrameComposer<'a> {
                         let scene_depth = prepass_out.scene_depth;
 
                         // 2. SSAO
-                        let ssao_output = if ssao_enabled {
+                        let ssao_output = if let Some(settings) = ssao {
                             let viewport = self.ctx.render_state.uniforms().read().viewport;
                             let snapshot = self.ctx.ssao_pass.extract(
-                                &self.ctx.scene.ssao.uniforms,
+                                &settings.uniforms,
                                 viewport,
                                 self.ctx.resource_manager.frame_index() as u32,
                                 GlobalStateKey::new(
@@ -3583,7 +3596,7 @@ impl<'a> FrameComposer<'a> {
                             c,
                             true,
                             None,
-                            self.ctx.scene.world_marker_batches(),
+                            world_marker_batches,
                             &world_marker_layout,
                             &world_marker_atlases,
                             world_marker_view_projection,
@@ -3834,8 +3847,8 @@ impl<'a> FrameComposer<'a> {
                 #[cfg_attr(not(feature = "debug_view"), allow(unused_mut))]
                 let mut current_target = graph_ctx.with_group("PostProcess", |ctx| {
                     // Bloom (internally flattened into Bloom_System subgroup)
-                    if bloom_enabled {
-                        let snapshot = self.ctx.bloom_pass.extract(&self.ctx.scene.bloom);
+                    if let Some(settings) = bloom {
+                        let snapshot = self.ctx.bloom_pass.extract(settings);
                         active_color =
                             self.ctx
                                 .bloom_pass
@@ -3843,17 +3856,18 @@ impl<'a> FrameComposer<'a> {
                     }
 
                     // ToneMapping: HDR → LDR, into a transient target.
+                    let (mode, uniforms, lut) = self.ctx.scene.tone_mapping();
                     let snapshot = self.ctx.tone_map_pass.extract(
                         self.ctx.resource_manager,
                         self.ctx.assets,
-                        self.ctx.scene.tone_mapping.mode,
+                        mode,
                         self.frame_config.surface_format,
                         GlobalStateKey::new(
                             self.ctx.render_state.id,
                             self.ctx.extracted_scene.scene_id,
                         ),
-                        &self.ctx.scene.tone_mapping.uniforms,
-                        self.ctx.scene.tone_mapping.lut_texture,
+                        uniforms,
+                        lut,
                     );
                     active_color = self
                         .ctx
@@ -3863,7 +3877,9 @@ impl<'a> FrameComposer<'a> {
                     // Selection annotations stay out of TAA history and bloom,
                     // retain stable LDR color, and can be smoothed by FXAA.
                     if let (Some(mask), Some(depth)) = (outline_mask_depth, outline_scene_depth) {
-                        let settings = &self.ctx.scene.outline;
+                        let settings = &live_scene
+                            .expect("outline draws require a live selection")
+                            .outline;
                         let snapshot = self.ctx.outline_pass.extract(
                             settings.color,
                             settings.width,
@@ -3989,7 +4005,7 @@ impl<'a> FrameComposer<'a> {
                     &mut graph_ctx,
                     false,
                     None,
-                    self.ctx.scene.world_marker_batches(),
+                    world_marker_batches,
                     &world_marker_layout,
                     &world_marker_atlases,
                     world_marker_view_projection,
@@ -4135,7 +4151,9 @@ impl<'a> FrameComposer<'a> {
                         .ctx
                         .outline_mask_pass
                         .add_outline_mask_to_graph(&mut graph_ctx, key);
-                    let settings = &self.ctx.scene.outline;
+                    let settings = &live_scene
+                        .expect("outline draws require a live selection")
+                        .outline;
                     let snapshot = self.ctx.outline_pass.extract(
                         settings.color,
                         settings.width,
@@ -4178,7 +4196,7 @@ impl<'a> FrameComposer<'a> {
                     &mut graph_ctx,
                     false,
                     Some(1.0),
-                    self.ctx.scene.world_marker_batches(),
+                    world_marker_batches,
                     &world_marker_layout,
                     &world_marker_atlases,
                     world_marker_view_projection,
@@ -4217,13 +4235,13 @@ impl<'a> FrameComposer<'a> {
                 post_scene_blackboard.surface_out = self.ctx.helper_mesh_pass.add_to_graph(
                     &mut graph_ctx,
                     &view,
-                    self.ctx.scene.helper_batches(),
+                    helper_batches,
                     post_scene_blackboard.surface_out,
                 );
                 post_scene_blackboard.surface_out = self.ctx.helper_pass.add_to_graph(
                     &mut graph_ctx,
                     &view,
-                    self.ctx.scene.helper_batches(),
+                    helper_batches,
                     post_scene_blackboard.surface_out,
                     helper_scene_depth,
                 );
@@ -4557,7 +4575,7 @@ impl<'a> FrameComposer<'a> {
                 let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::AssetTexture);
                 #[cfg(feature = "rdg_bench_support")]
                 let asset_texture_bench = crate::core::gpu::AssetTextureBenchScope::begin();
-                graph.materialize_live_asset_textures(self.ctx.assets, self.ctx.resource_manager);
+                graph.materialize_live_asset_textures(frame_assets, self.ctx.resource_manager);
                 #[cfg(feature = "rdg_bench_support")]
                 rdg_diagnostics.record_asset_texture(asset_texture_bench.finish());
             }
@@ -4637,7 +4655,7 @@ impl<'a> FrameComposer<'a> {
                 let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::MaterialPlan);
                 let storage = &mut *graph.storage;
                 storage.material_plans.prepare_live(
-                    self.ctx.assets,
+                    frame_assets,
                     &mut storage.asset_texture_plans,
                     self.ctx.resource_manager,
                     storage.scene_source_prepare.live_sources(),
@@ -4650,13 +4668,13 @@ impl<'a> FrameComposer<'a> {
                 #[cfg(feature = "rdg_bench_support")]
                 let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::Geometry);
                 graph.storage.geometry_frames.capture_live(
-                    self.ctx.assets,
+                    frame_assets,
                     self.ctx.extracted_scene,
                     self.ctx.render_lists,
                     graph.storage.scene_source_prepare.live_sources(),
                 );
                 graph.storage.geometry_frames.prepare_live(
-                    self.ctx.assets,
+                    frame_assets,
                     self.ctx.resource_manager,
                     &mut graph.storage.draw_plans,
                 );
@@ -4682,7 +4700,7 @@ impl<'a> FrameComposer<'a> {
                     #[cfg(feature = "rdg_bench_support")]
                     let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::SourceMaterialize);
                     storage.scene_source_prepare.materialize(
-                        &self.ctx.scene,
+                        self.ctx.scene.live_scene(),
                         self.ctx.resource_manager,
                         self.ctx.view_poses,
                         storage.geometry_frames.resolver(),
@@ -4903,7 +4921,8 @@ impl<'a> FrameComposer<'a> {
                     graph.storage.material_plans.resolver(),
                 );
                 let cohort = provider(crate::TransparentOrderView {
-                    scene: &self.ctx.scene,
+                    scene: live_scene
+                        .expect("transparent ordering providers require a live publication"),
                     camera: &self.ctx.camera,
                     draws: &draws,
                 });
@@ -5168,7 +5187,7 @@ impl<'a> FrameComposer<'a> {
                 *self.ctx.submitted_output = None;
             }
             self.ctx.extracted_scene.commit_prepared_draw_history(
-                &self.ctx.scene,
+                self.ctx.scene.live_scene(),
                 self.ctx.view_poses,
                 self.ctx.render_lists,
                 &graph.storage.draw_plans,

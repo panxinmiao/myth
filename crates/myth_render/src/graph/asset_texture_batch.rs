@@ -8,9 +8,10 @@
 
 use std::num::NonZeroU32;
 
+use crate::graph::asset_frame::RenderAssetSource;
 #[cfg(test)]
-use myth_assets::LoadedAssetSnapshot;
-use myth_assets::{AssetServer, AssetSnapshot, ImageHandle, TextureHandle};
+use myth_assets::{AssetServer, LoadedAssetSnapshot};
+use myth_assets::{AssetSnapshot, ImageHandle, TextureHandle};
 use myth_resources::{image::Image, texture::Texture};
 use rustc_hash::FxHashMap;
 
@@ -243,7 +244,8 @@ impl AssetTextureBatch {
     ///
     /// This is the publication barrier shared by Material and Skybox planning.
     /// It creates no WGPU object and submits no upload.
-    pub(crate) fn capture_requested(&mut self, assets: &AssetServer) {
+    pub(crate) fn capture_requested<'src>(&mut self, assets: impl Into<RenderAssetSource<'src>>) {
+        let assets = assets.into();
         self.capture_requested_with_hooks(assets, || {}, || {});
     }
 
@@ -279,12 +281,13 @@ impl AssetTextureBatch {
         self.capture_requested_with_hooks(assets, after_texture_capture, after_image_capture);
     }
 
-    fn capture_requested_with_hooks(
+    fn capture_requested_with_hooks<'src>(
         &mut self,
-        assets: &AssetServer,
+        assets: impl Into<RenderAssetSource<'src>>,
         after_texture_capture: impl FnOnce(),
         after_image_capture: impl FnOnce(),
     ) {
+        let assets = assets.into();
         assert!(
             !self.initialized,
             "asset texture batch may be captured only once per graph attempt"
@@ -299,7 +302,7 @@ impl AssetTextureBatch {
         debug_assert!(self.records.is_empty());
 
         assets
-            .textures
+            .textures()
             .snapshot_batched(&self.texture_handles, &mut self.texture_snapshots);
         after_texture_capture();
 
@@ -318,7 +321,7 @@ impl AssetTextureBatch {
         }
 
         assets
-            .images
+            .images()
             .snapshot_batched(&self.image_handles, &mut self.image_snapshots);
         after_image_capture();
 
@@ -341,18 +344,19 @@ impl AssetTextureBatch {
         self.refresh_current(assets);
     }
 
-    fn refresh_current(&mut self, assets: &AssetServer) {
-        let texture_epoch_before = assets.textures.global_version();
-        let image_epoch_before = assets.images.global_version();
-        assets.textures.revalidate_batched(
+    fn refresh_current<'src>(&mut self, assets: impl Into<RenderAssetSource<'src>>) {
+        let assets = assets.into();
+        let texture_epoch_before = assets.textures().global_version();
+        let image_epoch_before = assets.images().global_version();
+        assets.textures().revalidate_batched(
             &self.texture_snapshots,
             &mut self.texture_current_before_images,
         );
         assets
-            .images
+            .images()
             .revalidate_batched(&self.image_snapshots, &mut self.image_current);
         assets
-            .textures
+            .textures()
             .revalidate_batched(&self.texture_snapshots, &mut self.texture_current);
         debug_assert_eq!(self.records.len(), self.texture_current.len());
         for index in 0..self.records.len() {
@@ -362,8 +366,8 @@ impl AssetTextureBatch {
         // Read in reverse order so both storage epochs bracket the complete
         // cross-storage validation. A writer announces its mutation before
         // touching a slot, so equality proves no write started in the window.
-        let image_epoch_after = assets.images.global_version();
-        let texture_epoch_after = assets.textures.global_version();
+        let image_epoch_after = assets.images().global_version();
+        let texture_epoch_after = assets.textures().global_version();
         self.stable_storage_epochs = (texture_epoch_before == texture_epoch_after
             && image_epoch_before == image_epoch_after)
             .then_some(AssetTextureStorageEpochs {
@@ -549,11 +553,12 @@ impl AssetTextureBatch {
     /// invalid IDs and unavailable records fail closed. Image owners shared by
     /// multiple selected Textures are checked once in stable first-occurrence
     /// order.
-    pub(crate) fn postflight_selected(
+    pub(crate) fn postflight_selected<'src>(
         &mut self,
-        assets: &AssetServer,
+        assets: impl Into<RenderAssetSource<'src>>,
         ids: &[AssetTextureBatchId],
     ) -> &[bool] {
+        let assets = assets.into();
         self.postflight_selected_impl(
             assets,
             ids,
@@ -572,11 +577,12 @@ impl AssetTextureBatch {
     /// Texture or Image transition still fails closed. Image owners are
     /// stable-deduplicated and checked once through the same bounded
     /// T-before -> unique-I -> T-after scratch path.
-    pub(crate) fn postflight_states_selected(
+    pub(crate) fn postflight_states_selected<'src>(
         &mut self,
-        assets: &AssetServer,
+        assets: impl Into<RenderAssetSource<'src>>,
         ids: &[AssetTextureBatchId],
     ) -> &[bool] {
+        let assets = assets.into();
         self.postflight_selected_impl(
             assets,
             ids,
@@ -623,15 +629,16 @@ impl AssetTextureBatch {
         )
     }
 
-    fn postflight_selected_impl(
+    fn postflight_selected_impl<'src>(
         &mut self,
-        assets: &AssetServer,
+        assets: impl Into<RenderAssetSource<'src>>,
         ids: &[AssetTextureBatchId],
         state: SelectedPostflightState,
         allow_epoch_fast_path: bool,
         after_texture_before: impl FnOnce(),
         after_images: impl FnOnce(),
     ) -> &[bool] {
+        let assets = assets.into();
         assert!(self.initialized, "asset texture batch was not captured");
 
         self.selected_texture_indices.clear();
@@ -680,19 +687,19 @@ impl AssetTextureBatch {
             self.selected_texture_image_slots.push(image_slot);
         }
 
-        assets.textures.revalidate_selected_batched(
+        assets.textures().revalidate_selected_batched(
             &self.texture_snapshots,
             &self.selected_texture_indices,
             &mut self.selected_texture_current_before_images,
         );
         after_texture_before();
-        assets.images.revalidate_selected_batched(
+        assets.images().revalidate_selected_batched(
             &self.image_snapshots,
             &self.selected_image_indices,
             &mut self.selected_image_current,
         );
         after_images();
-        assets.textures.revalidate_selected_batched(
+        assets.textures().revalidate_selected_batched(
             &self.texture_snapshots,
             &self.selected_texture_indices,
             &mut self.selected_current,
@@ -780,7 +787,8 @@ impl AssetTextureBatch {
     }
 
     #[inline]
-    fn storage_epochs_are_current(&self, assets: &AssetServer) -> bool {
+    fn storage_epochs_are_current<'src>(&self, assets: impl Into<RenderAssetSource<'src>>) -> bool {
+        let assets = assets.into();
         let Some(expected) = self.stable_storage_epochs else {
             return false;
         };
@@ -789,8 +797,8 @@ impl AssetTextureBatch {
         // writer increments before changing storage, so a later Texture write
         // is ordered after this validation; an Image write that has already
         // started is observed by the second load and closes the fast path.
-        assets.textures.global_version() == expected.textures
-            && assets.images.global_version() == expected.images
+        assets.textures().global_version() == expected.textures
+            && assets.images().global_version() == expected.images
     }
 
     fn record_matches_validation(&self, index: usize) -> bool {

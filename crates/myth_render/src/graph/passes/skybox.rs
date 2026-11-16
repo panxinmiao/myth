@@ -30,7 +30,6 @@ use crate::pipeline::{
     ColorTargetKey, DepthStencilKey, FullscreenPipelineKey, MultisampleKey, PipelineCache,
     RenderPipelineId, ShaderCompilationOptions, ShaderManager, ShaderSource,
 };
-use myth_resources::buffer::CpuBuffer;
 use myth_resources::shader_defines::ShaderDefines;
 use myth_resources::texture::TextureSampler;
 use myth_resources::texture::TextureSource;
@@ -729,7 +728,7 @@ impl SkyboxFeature {
     #[allow(clippy::unused_self)] // Keep the uniform Feature::extract API.
     pub(crate) fn extract_texture(
         &self,
-        params: &CpuBuffer<SkyboxParamsUniforms>,
+        params: SkyboxParamsUniforms,
         mapping: BackgroundMapping,
         logical_version: u64,
         global_state_key: GlobalStateKey,
@@ -738,7 +737,7 @@ impl SkyboxFeature {
         msaa_samples: u32,
     ) -> TextureSkyboxSnapshot {
         TextureSkyboxSnapshot {
-            params: *params.read(),
+            params,
             variant: SkyboxVariant::from_mapping(mapping),
             logical_version,
             global_state_key,
@@ -753,14 +752,14 @@ impl SkyboxFeature {
     #[allow(clippy::unused_self)] // Keep the uniform Feature::extract API.
     pub(crate) fn extract_gradient(
         &self,
-        params: &CpuBuffer<SkyboxParamsUniforms>,
+        params: SkyboxParamsUniforms,
         global_state_key: GlobalStateKey,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
         msaa_samples: u32,
     ) -> GradientSkyboxSnapshot {
         GradientSkyboxSnapshot {
-            params: *params.read(),
+            params,
             global_state_key,
             color_format,
             depth_format,

@@ -40,7 +40,6 @@ getrandom = { workspace = true }
 
 [features]
 default = []
-frozen_opaque = []
 terrain = ["dep:myth_terrain"]
 deadlock_detection = ["parking_lot/deadlock_detection"]
 3dgs = ["dep:myth_gaussian"]

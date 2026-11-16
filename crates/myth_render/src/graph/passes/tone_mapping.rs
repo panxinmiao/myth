@@ -21,7 +21,6 @@ use crate::pipeline::{
 };
 use myth_assets::{AssetServer, TextureHandle};
 use myth_resources::ShaderDefines;
-use myth_resources::buffer::CpuBuffer;
 use myth_resources::texture::TextureSource;
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_resources::uniforms::WgslStruct;
@@ -108,7 +107,7 @@ impl ToneMappingFeature {
         mode: ToneMappingMode,
         output_format: wgpu::TextureFormat,
         global_state_key: GlobalStateKey,
-        uniforms: &CpuBuffer<ToneMappingUniforms>,
+        uniforms: ToneMappingUniforms,
         lut_handle: Option<TextureHandle>,
     ) -> ToneMappingSnapshot {
         let lut = lut_handle.and_then(|handle| {
@@ -126,7 +125,7 @@ impl ToneMappingFeature {
             mode,
             output_format,
             global_state_key,
-            uniforms: *uniforms.read(),
+            uniforms,
             lut,
         }
     }

@@ -80,7 +80,29 @@ pub struct AssetSnapshot<H: Key, T> {
     loaded: Option<LoadedAssetSnapshot<T>>,
 }
 
+impl<H: Key, T> Clone for AssetSnapshot<H, T> {
+    fn clone(&self) -> Self {
+        Self {
+            handle: self.handle,
+            loaded: self.loaded.as_ref().map(|entry| LoadedAssetSnapshot {
+                asset: Arc::clone(&entry.asset),
+                version: entry.version,
+                identity: entry.identity,
+            }),
+        }
+    }
+}
+
 impl<H: Key, T> AssetSnapshot<H, T> {
+    /// Represents an unavailable handle in a read-only selection of assets.
+    #[must_use]
+    pub const fn unavailable(handle: H) -> Self {
+        Self {
+            handle,
+            loaded: None,
+        }
+    }
+
     /// Returns the handle associated with this input position.
     #[inline]
     #[must_use]
@@ -429,27 +451,6 @@ impl<H: Key, T> AssetStorage<H, T> {
                 identity: Self::allocate_identity(),
             });
         }
-    }
-
-    /// Publishes an already-owned generation into a reserved or populated slot.
-    /// The receiving store assigns its own identity and advances its version.
-    #[cfg(feature = "frozen_opaque")]
-    pub fn publish_retained(&self, handle: H, asset: Arc<T>) -> Option<u32> {
-        let mut guard = self.inner.write();
-        let slot = guard.map.get_mut(handle)?;
-        let version = slot.as_loaded().map_or(1, |entry| {
-            entry
-                .version
-                .checked_add(1)
-                .expect("asset version exhausted")
-        });
-        self.begin_mutation();
-        *slot = AssetSlot::Loaded(AssetEntry {
-            asset,
-            version,
-            identity: Self::allocate_identity(),
-        });
-        Some(version)
     }
 
     /// Marks a previously-reserved handle as failed.
@@ -895,6 +896,38 @@ impl<H: Key, T> AssetStorage<H, T> {
 }
 
 impl AssetStorage<ImageHandle, Image> {
+    /// Retains the image selected by this slot at one storage version. Dynamic
+    /// pixels are copied while in-place updates are excluded by the storage
+    /// guard. Immutable images share their existing allocation.
+    #[must_use]
+    pub fn snapshot_image(&self, handle: ImageHandle) -> AssetSnapshot<ImageHandle, Image> {
+        let guard = self.inner.read();
+        let loaded = guard.get_loaded(handle).map(|entry| {
+            let image = &entry.asset;
+            let asset = if image.is_dynamic() {
+                let mut value = Image::new(
+                    image.width,
+                    image.height,
+                    image.depth,
+                    image.dimension,
+                    image.format,
+                    image.data().map(|pixels| pixels.to_vec()),
+                );
+                value.uuid = image.uuid;
+                value.mip_level_count = image.mip_level_count;
+                Arc::new(value)
+            } else {
+                Arc::clone(image)
+            };
+            LoadedAssetSnapshot {
+                asset,
+                version: entry.version,
+                identity: entry.identity,
+            }
+        });
+        AssetSnapshot { handle, loaded }
+    }
+
     /// Overwrites a dynamic image buffer in place and bumps the asset version.
     ///
     /// This is the zero-allocation update path for streaming images. The image
@@ -1391,6 +1424,28 @@ mod tests {
             .expect("other storage image missing");
         assert_eq!(other_version, 1);
         assert_ne!(other_identity, dynamic_identity);
+    }
+
+    #[test]
+    fn retained_image_keeps_the_selected_pixels_and_source_stamp() {
+        let storage = AssetStorage::<ImageHandle, Image>::new();
+        let handle = storage.add(dynamic_image(1));
+        let (owner, version, identity) = storage.get_entry_with_identity(handle).unwrap();
+        let snapshot = storage.snapshot_image(handle).into_loaded().unwrap();
+
+        storage.update_dynamic_data(handle, &[2; 16]).unwrap();
+        assert_eq!(
+            (snapshot.version(), snapshot.identity()),
+            (version, identity)
+        );
+        assert_eq!(snapshot.asset().uuid, owner.uuid);
+        assert_eq!(snapshot.asset().data().unwrap().as_ref(), &[1; 16]);
+        assert_eq!(owner.data().unwrap().as_ref(), &[2; 16]);
+
+        let static_handle = storage.add(Arc::try_unwrap(snapshot.into_asset()).unwrap());
+        let static_owner = storage.get(static_handle).unwrap();
+        let second = storage.snapshot_image(static_handle).into_loaded().unwrap();
+        assert!(Arc::ptr_eq(&static_owner, second.asset()));
     }
 
     #[test]

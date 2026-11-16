@@ -1,5 +1,9 @@
 //! Read-only scene publication retained for the lifetime of a render attempt.
 
+use crate::graph::asset_frame::ExtractedAssets;
+use myth_assets::TextureHandle;
+use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
+use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
 use myth_scene::{Scene, SceneFrame, SceneFrameId, SceneMutationBatch};
 use std::ops::Deref;
 
@@ -54,5 +58,120 @@ impl Deref for SceneInput<'_> {
             Publication::Owned(frame) => frame.scene(),
             Publication::Borrowed { scene, .. } => scene,
         }
+    }
+}
+
+/// The ordinary and detached views specialize the same render graph.
+pub(crate) trait ComposerScene {
+    fn frame_id(&self) -> SceneFrameId;
+    fn live_scene(&self) -> Option<&Scene>;
+    fn extracted_assets(&self) -> Option<&ExtractedAssets>;
+    fn sky_uniforms(&self) -> SkyboxParamsUniforms;
+    fn tone_mapping(&self) -> (ToneMappingMode, ToneMappingUniforms, Option<TextureHandle>);
+
+    fn id(&self) -> u32 {
+        self.frame_id().scene_id()
+    }
+}
+
+impl ComposerScene for SceneInput<'_> {
+    fn frame_id(&self) -> SceneFrameId {
+        SceneInput::frame_id(self)
+    }
+    fn live_scene(&self) -> Option<&Scene> {
+        Some(self)
+    }
+    fn extracted_assets(&self) -> Option<&ExtractedAssets> {
+        None
+    }
+    fn sky_uniforms(&self) -> SkyboxParamsUniforms {
+        *self.background.uniforms.read()
+    }
+    fn tone_mapping(&self) -> (ToneMappingMode, ToneMappingUniforms, Option<TextureHandle>) {
+        let settings = &self.tone_mapping;
+        (
+            settings.mode,
+            *settings.uniforms.read(),
+            settings.lut_texture,
+        )
+    }
+}
+
+/// Per-view settings read by passes outside the mesh/light extraction tables.
+pub(crate) struct ExtractedSceneSettings {
+    id: SceneFrameId,
+    sky: SkyboxParamsUniforms,
+    tone_mode: ToneMappingMode,
+    tone_uniforms: ToneMappingUniforms,
+    assets: ExtractedAssets,
+}
+
+impl ExtractedSceneSettings {
+    pub(crate) fn validate(scene: &Scene) -> Result<(), String> {
+        if !matches!(
+            scene.background.mode,
+            BackgroundMode::Color(_) | BackgroundMode::Gradient { .. }
+        ) || scene.environment.has_env_map()
+            || scene.tone_mapping.lut_texture.is_some()
+        {
+            return Err("texture/procedural backgrounds, environment maps and tone mapping LUTs require live assets".into());
+        }
+        if scene.bloom.enabled
+            || scene.ssao.enabled
+            || scene.ssgi.enabled
+            || scene.ssr.enabled
+            || scene.ssss.enabled
+        {
+            return Err("screen-space effects require live pass settings".into());
+        }
+        if (scene.outline.enabled && !scene.outline.targets.is_empty())
+            || !scene.world_marker_batches().is_empty()
+            || !scene.helper_batches().is_empty()
+        {
+            return Err(
+                "selection, world markers and helper overlays require live scene inputs".into(),
+            );
+        }
+        if !scene.skins.is_empty() || !scene.morph_weights.is_empty() {
+            return Err("skin and morph pose extraction requires live scene inputs".into());
+        }
+        #[cfg(feature = "3dgs")]
+        if !scene.gaussian_instances.is_empty() {
+            return Err("Gaussian rendering requires live streaming inputs".into());
+        }
+        #[cfg(feature = "terrain")]
+        if !scene.terrain_instances.is_empty() {
+            return Err("terrain rendering requires live streaming inputs".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture(frame: &SceneFrame<'_>, assets: ExtractedAssets) -> Self {
+        let scene = frame.scene();
+        Self {
+            id: frame.id(),
+            sky: *scene.background.uniforms.read(),
+            tone_mode: scene.tone_mapping.mode,
+            tone_uniforms: *scene.tone_mapping.uniforms.read(),
+            assets,
+        }
+    }
+}
+
+impl ComposerScene for ExtractedSceneSettings {
+    fn frame_id(&self) -> SceneFrameId {
+        self.id
+    }
+    fn live_scene(&self) -> Option<&Scene> {
+        None
+    }
+    fn extracted_assets(&self) -> Option<&ExtractedAssets> {
+        Some(&self.assets)
+    }
+    fn sky_uniforms(&self) -> SkyboxParamsUniforms {
+        self.sky
+    }
+    fn tone_mapping(&self) -> (ToneMappingMode, ToneMappingUniforms, Option<TextureHandle>) {
+        (self.tone_mode, self.tone_uniforms, None)
     }
 }

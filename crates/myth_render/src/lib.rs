@@ -11,10 +11,6 @@
 //! - **[`settings`]**: Render path configuration and quality knobs.
 
 pub mod core;
-#[cfg(feature = "frozen_opaque")]
-mod frozen_assets;
-#[cfg(feature = "frozen_opaque")]
-pub mod frozen_opaque;
 pub mod graph;
 pub mod opaque_replacement;
 pub mod pipeline;
@@ -57,7 +53,7 @@ pub use graph::passes::{
 };
 #[cfg(feature = "rdg_bench_support")]
 pub use renderer::RdgPipelineCacheSnapshot;
-pub use renderer::Renderer;
+pub use renderer::{ExtractedView, Renderer};
 #[cfg(feature = "3dgs")]
 pub use settings::GaussianLodPolicy;
 #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]

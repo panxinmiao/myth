@@ -10,6 +10,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::graph::asset_frame::RenderAssetSource;
 use myth_assets::AssetServer;
 use myth_resources::texture::TextureSampler;
 use rustc_hash::FxHashMap;
@@ -461,13 +462,14 @@ impl AssetTextureImportStore {
     /// final postflight; an exact warm-cache frame retains the single-barrier
     /// path. Built-in imports therefore clone no asset owner in this post-DPE
     /// phase.
-    pub(crate) fn materialize_live(
+    pub(crate) fn materialize_live<'src>(
         &mut self,
         resources: &[ResourceRecord],
         owner_plans: &mut AssetTextureBatch,
-        assets: &AssetServer,
+        assets: impl Into<RenderAssetSource<'src>>,
         resource_manager: &mut ResourceManager,
     ) {
+        let assets = assets.into();
         self.materialize_live_impl(
             resources,
             owner_plans,
@@ -478,15 +480,16 @@ impl AssetTextureImportStore {
         );
     }
 
-    fn materialize_live_impl(
+    fn materialize_live_impl<'src>(
         &mut self,
         resources: &[ResourceRecord],
         owner_plans: &mut AssetTextureBatch,
-        assets: &AssetServer,
+        assets: impl Into<RenderAssetSource<'src>>,
         resource_manager: &mut ResourceManager,
         after_candidates: impl FnOnce(&ResourceManager),
         after_materialize: impl FnOnce(&ResourceManager),
     ) {
+        let assets = assets.into();
         debug_assert!(self.live_imports.is_empty());
         debug_assert!(self.live_owner_plans.is_empty());
         debug_assert!(self.live_paths.is_empty());
@@ -510,8 +513,12 @@ impl AssetTextureImportStore {
             let Some(owner_plan) = entry.owner_plan else {
                 // The generic import API is retained for isolated graph tests.
                 // All built-in production imports carry an owner plan.
-                let result =
-                    resource_manager.materialize_asset_texture_for_graph(assets, entry.snapshot);
+                let result = match assets {
+                    RenderAssetSource::Live(server) => {
+                        resource_manager.materialize_asset_texture_for_graph(server, entry.snapshot)
+                    }
+                    RenderAssetSource::Extracted(_) => AssetTextureMaterialization::unavailable(),
+                };
                 #[cfg(feature = "rdg_bench_support")]
                 {
                     bench.generic_logical_imports += 1;

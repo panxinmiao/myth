@@ -1,0 +1,451 @@
+mod render_publication {
+    use super::*;
+    use crate::graph::core::RenderGraph;
+    use crate::renderer::pipeline_compilation_tests::CopyDepth;
+    use myth_assets::{GeometryHandle, ImageHandle};
+    use myth_resources::Mesh;
+    use myth_scene::{CameraSample, Node};
+    use slotmap::Key;
+
+    const SIDE: u32 = 128;
+
+    fn pixels(colors: [[u8; 4]; 2]) -> Vec<u8> {
+        (0..16).flat_map(|i| colors[(i / 4 + i % 4) % 2]).collect()
+    }
+
+    fn texture(image: ImageHandle, filter: wgpu::FilterMode) -> Texture {
+        let mut texture = Texture::new_2d(Some("PBR publication checker"), image);
+        texture.color_space = ColorSpace::Linear;
+        texture.generate_mipmaps = false;
+        texture.sampler.mag_filter = filter;
+        texture.sampler.min_filter = filter;
+        texture
+    }
+
+    struct Pair {
+        nodes: [NodeHandle; 2],
+        geometry: GeometryHandle,
+        material: MaterialHandle,
+        texture: TextureHandle,
+        image: ImageHandle,
+    }
+
+    impl Pair {
+        fn spawn(
+            scene: &mut Scene,
+            assets: &AssetServer,
+            parent: NodeHandle,
+            geometry: Geometry,
+            colors: [[u8; 4]; 2],
+        ) -> Self {
+            let image = assets.images.add(Image::new_dynamic(
+                4,
+                4,
+                1,
+                ImageDimension::D2,
+                PixelFormat::Rgba8Unorm,
+                pixels(colors),
+            ));
+            let texture = assets
+                .textures
+                .add(texture(image, wgpu::FilterMode::Nearest));
+            let geometry = assets.geometries.add(geometry);
+            let material = assets
+                .materials
+                .add(PhysicalMaterial::new(Vec4::ONE).with_map(texture));
+            let nodes = [-0.72, 0.72].map(|x| {
+                let node = scene.add_mesh_to_parent(Mesh::new(geometry, material), parent);
+                scene.edit_node(node).set_position(x, 0.0, 0.0);
+                node
+            });
+            Self {
+                nodes,
+                geometry,
+                material,
+                texture,
+                image,
+            }
+        }
+
+        fn remove(&self, scene: &mut Scene, assets: &AssetServer) {
+            // SlotMap reuses recently freed indices first.
+            for &node in self.nodes.iter().rev() {
+                scene.remove_node(node);
+            }
+            assert!(assets.geometries.remove(self.geometry).is_some());
+            assert!(assets.materials.remove(self.material).is_some());
+            assert!(assets.textures.remove(self.texture).is_some());
+            assert!(assets.images.remove(self.image).is_some());
+        }
+    }
+
+    fn assert_new_generation<K: Key>(old: K, new: K) {
+        assert_eq!(old.data().as_ffi() as u32, new.data().as_ffi() as u32);
+        assert_ne!(
+            old, new,
+            "replacement must reuse the slot with a new generation"
+        );
+    }
+
+    fn advance(
+        scene: &mut Scene,
+        assets: &AssetServer,
+        parent: NodeHandle,
+        pair: &mut Pair,
+        frame: u64,
+    ) {
+        match frame {
+            0 => assets
+                .materials
+                .get(pair.material)
+                .unwrap()
+                .as_physical()
+                .unwrap()
+                .set_color(Vec4::new(0.42, 0.67, 0.91, 1.0)),
+            1 => {
+                assets
+                    .images
+                    .update_dynamic_data(
+                        pair.image,
+                        &pixels([[30, 255, 85, 255], [172, 91, 245, 255]]),
+                    )
+                    .unwrap();
+            }
+            2 => {
+                scene.edit_node(parent).set_position(0.23, 0.27, 0.55);
+                assets
+                    .geometries
+                    .insert_ready(pair.geometry, Geometry::new_box(0.76, 1.19, 0.62));
+                assets
+                    .textures
+                    .insert_ready(pair.texture, texture(pair.image, wgpu::FilterMode::Linear));
+            }
+            3 => {
+                pair.remove(scene, assets);
+                let replacement = Pair::spawn(
+                    scene,
+                    assets,
+                    parent,
+                    Geometry::new_box(0.81, 0.67, 0.28),
+                    [[225, 90, 37, 255], [35, 110, 237, 255]],
+                );
+                for (&old, &new) in pair.nodes.iter().zip(&replacement.nodes) {
+                    assert_new_generation(old, new);
+                }
+                assert_new_generation(pair.geometry, replacement.geometry);
+                assert_new_generation(pair.material, replacement.material);
+                assert_new_generation(pair.texture, replacement.texture);
+                assert_new_generation(pair.image, replacement.image);
+                *pair = replacement;
+            }
+            4 => pair.remove(scene, assets),
+            _ => unreachable!(),
+        }
+    }
+
+    fn camera(x: f32) -> CameraSample {
+        let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
+        camera.set_viewport_size(SIDE as f32, SIDE as f32);
+        camera.set_aa_mode(AntiAliasingMode::None);
+        camera.update_view_projection(&Affine3A::from_translation(Vec3::new(x, 0.0, 5.0)));
+        camera.sample()
+    }
+
+    fn depth_buffer(renderer: &Renderer) -> wgpu::Buffer {
+        renderer
+            .device()
+            .unwrap()
+            .create_buffer(&wgpu::BufferDescriptor {
+                label: Some("PBR publication depth"),
+                size: u64::from(SIDE * SIDE * 4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+    }
+
+    fn read_depth<'a>(
+        buffer: &'a wgpu::Buffer,
+    ) -> impl FnOnce(&mut RenderGraph<'a>, GraphBlackboard) -> GraphBlackboard + 'a {
+        move |graph, output| {
+            graph.add_pass("Read_PBR_Publication_Depth", |builder| {
+                let depth = builder.read_texture(output.scene_depth.unwrap());
+                builder.mark_side_effect();
+                (CopyDepth { depth, buffer }, ())
+            });
+            output
+        }
+    }
+
+    struct Observation {
+        color: Vec<u8>,
+        depth: Vec<u8>,
+        draws: u32,
+        instances: u64,
+        matrices: [(Mat4, Mat4); 2],
+        rebuilt: u32,
+        reused: u32,
+    }
+
+    fn observe(
+        renderer: &mut Renderer,
+        depth: &wgpu::Buffer,
+        nodes: [NodeHandle; 2],
+    ) -> Observation {
+        let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
+        assert!(diagnostics.queue_submitted());
+        let submissions = diagnostics.mesh_submissions();
+        let draws = submissions.cpu_indexed_draws + submissions.cpu_nonindexed_draws;
+        assert!(draws > 0 && submissions.cpu_instances >= 2);
+        assert_eq!(submissions.gpu_indexed_indirect_draws, 0);
+        let color = renderer.readback_pixels().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        depth
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |s| tx.send(s).unwrap());
+        renderer
+            .device()
+            .unwrap()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        let bytes = depth.slice(..).get_mapped_range().to_vec();
+        depth.unmap();
+        let rw = diagnostics.render_world();
+        assert_eq!(rw.render_item_count(), 2);
+        let items = &renderer
+            .context
+            .as_ref()
+            .unwrap()
+            .render_frame
+            .extracted_scene
+            .render_items;
+        let matrices = nodes.map(|n| {
+            let item = items
+                .iter()
+                .find(|item| item.node_handle == n)
+                .expect("expected source node identity");
+            (item.world_matrix, item.prev_world_matrix)
+        });
+        Observation {
+            color,
+            depth: bytes,
+            draws,
+            instances: submissions.cpu_instances,
+            matrices,
+            rebuilt: rw.render_items_rebuilt(),
+            reused: rw.render_items_reused(),
+        }
+    }
+
+    fn diff(a: &[u8], b: &[u8]) -> usize {
+        assert_eq!(a.len(), (SIDE * SIDE * 4) as usize);
+        assert_eq!(a.len(), b.len());
+        a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
+            .filter(|(x, y)| x != y)
+            .count()
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn a_rejected_material_can_submit_through_the_same_view() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut scene = Scene::new();
+        scene.bloom.set_enabled(false);
+        scene.ssao.set_enabled(false);
+        let assets = AssetServer::new();
+        let object = scene.spawn_box(1.0, 1.0, 1.0, UnlitMaterial::new(Vec4::ONE), &assets);
+        let material = assets
+            .materials
+            .get(scene.mesh(object).unwrap().material)
+            .unwrap();
+        let eye = camera(0.0);
+        let mut view = ViewInstance::new();
+        let frame = scene.publish_frame();
+        renderer
+            .extract_view(&frame, &mut view, &eye, &assets, FrameTime::default())
+            .unwrap()
+            .render();
+        let previous = view.output().unwrap();
+        assert_eq!(previous.submission_serial, 1);
+        drop(frame);
+
+        material
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(AlphaMode::Blend);
+        let frame = scene.publish_frame();
+        let time = FrameTime {
+            frame_count: 1,
+            ..Default::default()
+        };
+        let error = renderer
+            .extract_view(&frame, &mut view, &eye, &assets, time)
+            .err()
+            .expect("transparent draws require the ordinary compositor");
+        assert!(error.to_string().contains("transparent"), "{error}");
+        assert!(!renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
+        assert_eq!(
+            view.output().unwrap().submission_serial,
+            previous.submission_serial
+        );
+        renderer
+            .begin_view(&frame, &mut view, &eye, &assets, time)
+            .unwrap()
+            .render();
+        let recovered = view.output().unwrap();
+        let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
+        assert!(diagnostics.queue_submitted());
+        assert_eq!(diagnostics.mesh_submissions().cpu_instances, 1);
+        assert_eq!(recovered.submission_serial, previous.submission_serial + 1);
+        assert_eq!(recovered.scene_frame, frame.id());
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn shared_pbr_keeps_the_extracted_generation_after_world_edits() {
+        let make_renderer =
+            || init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut reference_renderer = make_renderer();
+        let mut delayed = [make_renderer(), make_renderer()];
+        let adapter = reference_renderer
+            .wgpu_ctx()
+            .unwrap()
+            .adapter_info()
+            .unwrap();
+        assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+        eprintln!("PBR_PUBLICATION_ADAPTER {:?}", adapter.name);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.bloom.set_enabled(false);
+        scene.ssao.set_enabled(false);
+        scene.environment.set_ambient_light(Vec3::splat(0.8));
+        let parent = scene.add_node(Node::new());
+        let mut pair = Pair::spawn(
+            &mut scene,
+            &assets,
+            parent,
+            Geometry::new_box(1.0, 0.88, 0.35),
+            [[245, 72, 41, 255], [240, 176, 55, 255]],
+        );
+        let eyes = [camera(0.0), camera(0.48)];
+        let mut ref_views = [ViewInstance::new(), ViewInstance::new()];
+        let mut views = [ViewInstance::new(), ViewInstance::new()];
+        let mut prior: Option<Observation> = None;
+        for frame in 0..=4 {
+            let time = FrameTime {
+                frame_count: frame,
+                ..Default::default()
+            };
+            let nodes = pair.nodes;
+            let source = scene.publish_frame();
+            let frame_id = source.id();
+            let mut reference = Vec::new();
+            for (i, view) in ref_views.iter_mut().enumerate() {
+                let depth = depth_buffer(&reference_renderer);
+                reference_renderer
+                    .begin_view(&source, view, &eyes[i], &assets, time)
+                    .unwrap()
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                    .render();
+                reference.push(observe(&mut reference_renderer, &depth, nodes));
+            }
+            assert!(diff(&reference[0].color, &reference[1].color) > 0);
+            assert!(diff(&reference[0].depth, &reference[1].depth) > 0);
+
+            if frame == 3 {
+                let serial = views[0].submission_serial();
+                drop(
+                    delayed[0]
+                        .extract_view(&source, &mut views[0], &eyes[0], &assets, time)
+                        .unwrap(),
+                );
+                assert_eq!(
+                    views[0].submission_serial(),
+                    serial,
+                    "abandoning an extraction must keep prior view history"
+                );
+                assert!(
+                    !delayed[0]
+                        .latest_rdg_diagnostics()
+                        .unwrap()
+                        .queue_submitted()
+                );
+            }
+            let depth_buffers = delayed.each_ref().map(depth_buffer);
+            let pending: Vec<_> = delayed
+                .iter_mut()
+                .zip(&mut views)
+                .zip(&eyes)
+                .map(|((r, v), eye)| r.extract_view(&source, v, eye, &assets, time).unwrap())
+                .collect();
+            drop(source);
+            advance(&mut scene, &assets, parent, &mut pair, frame);
+
+            for (view, depth) in pending.into_iter().zip(&depth_buffers) {
+                view.add_custom_pass(HookStage::BeforeTransparent, read_depth(depth))
+                    .render();
+            }
+            for i in 0..2 {
+                let expected = &reference[i];
+                let actual = observe(&mut delayed[i], &depth_buffers[i], nodes);
+                if let Some(dir) = std::env::var_os("MYTH_PUBLICATION_TEST_ARTIFACTS") {
+                    let dir = std::path::PathBuf::from(dir);
+                    for (name, data) in [("reference", expected), ("extracted", &actual)] {
+                        let prefix = format!("{frame}-{i}-{name}");
+                        std::fs::write(dir.join(format!("{prefix}.rgba")), &data.color).unwrap();
+                        std::fs::write(dir.join(format!("{prefix}.depth32")), &data.depth).unwrap();
+                    }
+                }
+                assert_eq!(views[i].output().unwrap().scene_frame, frame_id);
+                assert_eq!(views[i].submission_serial(), frame + 1);
+                assert_eq!(
+                    diff(&expected.color, &actual.color),
+                    0,
+                    "color at {frame}/{i}"
+                );
+                assert_eq!(
+                    diff(&expected.depth, &actual.depth),
+                    0,
+                    "depth at {frame}/{i}"
+                );
+                assert_eq!(
+                    (actual.draws, actual.instances),
+                    (expected.draws, expected.instances)
+                );
+                assert_eq!(
+                    actual.matrices, expected.matrices,
+                    "submitted transforms at {frame}/{i}"
+                );
+                if frame == 1 {
+                    assert_eq!(
+                        actual.rebuilt, 0,
+                        "color-only change rebuilt the two rigid items"
+                    );
+                    assert_eq!(actual.reused, 2);
+                }
+                eprintln!(
+                    "PBR_PUBLICATION frame={frame} view={i} draws={} instances={} rebuilt={} reused={}",
+                    actual.draws, actual.instances, actual.rebuilt, actual.reused
+                );
+            }
+            let current = reference.swap_remove(0);
+            if let Some(last) = prior {
+                let color = diff(&last.color, &current.color);
+                let depth = diff(&last.depth, &current.depth);
+                assert!(color > 0, "source change at {frame} must be visible in PBR");
+                assert_eq!(
+                    depth == 0,
+                    frame <= 2,
+                    "only the two appearance-only edits preserve depth"
+                );
+                if frame == 3 {
+                    assert_eq!(current.matrices[0].1, last.matrices[0].0);
+                    assert_ne!(current.matrices[0].0, current.matrices[0].1);
+                }
+                eprintln!("PBR_PUBLICATION_CHANGE frame={frame} color={color} depth={depth}");
+            }
+            prior = Some(current);
+        }
+    }
+}

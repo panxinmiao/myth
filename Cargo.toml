@@ -358,8 +358,6 @@ name = "gaussian_lego_lighting"
 required-features = ["winit", "http", "3dgs-npz"]
 
 [features]
-# Synchronous, explicitly selected rigid opaque frame handoff.
-frozen_opaque = ["myth_render/frozen_opaque"]
 # Gate hot-path probes at the call site, including argument evaluation and probe-only state.
 # Compile the native diagnostic probes. Recording also requires MYTH_FRAME_TIMELINE.
 frame_timeline = ["myth_app/frame_timeline", "myth_core/frame_timeline", "myth_render/frame_timeline", "myth_scene/frame_timeline"]

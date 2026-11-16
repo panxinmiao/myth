@@ -2,7 +2,7 @@
 //!
 //! The main [`Renderer`] struct orchestrating GPU rendering operations.
 
-use crate::scene_input::SceneInput;
+use crate::scene_input::{ComposerScene, ExtractedSceneSettings, SceneInput};
 use crate::view::{PreparedViewCamera, ViewInstance, ViewOutput};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
@@ -522,6 +522,31 @@ pub struct FrameTime {
     pub frame_count: u64,
 }
 
+/// A render attempt whose scene and mesh asset inputs have already been extracted.
+/// It retains the ordinary renderer's per-view caches until submission or abandonment.
+#[must_use = "render or drop the extracted attempt"]
+pub struct ExtractedView<'r>(FrameComposer<'r, ExtractedSceneSettings>);
+
+impl<'r> ExtractedView<'r> {
+    /// Builds the ordinary render graph, prepares its live resources, and submits it.
+    pub fn render(self) {
+        self.0.render();
+    }
+
+    #[cfg(all(test, feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    fn add_custom_pass(
+        self,
+        stage: crate::graph::core::HookStage,
+        hook: impl FnOnce(
+            &mut crate::graph::core::RenderGraph<'r>,
+            crate::graph::core::GraphBlackboard,
+        ) -> crate::graph::core::GraphBlackboard
+        + 'r,
+    ) -> Self {
+        Self(self.0.add_custom_pass(stage, hook))
+    }
+}
+
 fn max_extracted_light_count(device: &wgpu::Device) -> usize {
     let max_storage_binding_size = device.limits().max_storage_buffer_binding_size as usize;
     let max_gpu_light_count = max_storage_binding_size / std::mem::size_of::<GpuLightStorage>();
@@ -976,6 +1001,77 @@ impl Renderer {
         self.begin_prepared_view(frame, view, camera, assets, frame_time)
     }
 
+    /// Extracts a rigid opaque view into this renderer's ordinary RenderWorld.
+    ///
+    /// The returned attempt borrows only the renderer and its view. The caller
+    /// can release the scene publication, edit the world or its assets, then
+    /// render the extracted version. Dropping the attempt abandons the view
+    /// without advancing its submitted history.
+    ///
+    /// The current scope is CPU-direct rigid meshes with opaque built-in
+    /// Physical, Phong, or Unlit materials and CPU-backed geometry. Material
+    /// textures may change after this call. The view accepts color or gradient
+    /// backgrounds. Features requiring live inputs (for example skinning,
+    /// environment maps, and screen-space effects) return an error at extraction.
+    /// Use [`Self::begin_view`] for the full compositor and scene-aware hooks.
+    pub fn extract_view<'r>(
+        &'r mut self,
+        frame: &myth_scene::SceneFrame<'_>,
+        view: &'r mut ViewInstance,
+        sample: &myth_scene::CameraSample,
+        assets: &AssetServer,
+        frame_time: FrameTime,
+    ) -> Result<ExtractedView<'r>> {
+        if self.settings.gpu_driven != GpuDrivenMode::Off {
+            return Err(myth_core::Error::General(
+                "independent view extraction requires CPU-direct submission".into(),
+            ));
+        }
+        if view
+            .camera_settings
+            .aa_mode
+            .unwrap_or(sample.aa_mode)
+            .is_taa()
+        {
+            return Err(myth_core::Error::General(
+                "independent view extraction does not support temporal antialiasing yet".into(),
+            ));
+        }
+        #[cfg(feature = "debug_view")]
+        if self
+            .debug_view_mode_override
+            .unwrap_or(sample.debug_view.mode)
+            != DebugViewMode::None
+        {
+            return Err(myth_core::Error::General(
+                "independent view extraction does not support debug views yet".into(),
+            ));
+        }
+        ExtractedSceneSettings::validate(frame.scene()).map_err(myth_core::Error::General)?;
+        view.bind_backend(self.backend_id);
+        let camera = view
+            .prepare(sample, frame.id().scene_id(), self.size.0, self.size.1)
+            .ok_or_else(|| myth_core::Error::General("view camera is unavailable".into()))?;
+        self.start_view(
+            SceneInput::borrowed(frame),
+            Some(view),
+            camera,
+            assets,
+            frame_time,
+            |_, items, namespace| {
+                let versions = crate::graph::asset_frame::ExtractedAssets::capture(
+                    assets,
+                    &items.render_items,
+                )?;
+                let settings = ExtractedSceneSettings::capture(frame, versions);
+                Ok((settings, namespace))
+            },
+        )
+        .map_err(myth_core::Error::General)?
+        .map(ExtractedView)
+        .ok_or_else(|| myth_core::Error::General("renderer or target is unavailable".into()))
+    }
+
     /// Resolve a view camera before applying a presentation-specific clip-space
     /// transform. The returned token identifies this exact preparation and
     /// target generation; it does not commit history. Re-preparing the same
@@ -1107,6 +1203,31 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
+        let Ok(attempt) = self.start_view(
+            scene,
+            view_instance,
+            camera,
+            assets,
+            frame_time,
+            |scene, _, _| Ok::<_, std::convert::Infallible>((scene, assets)),
+        );
+        attempt
+    }
+
+    #[allow(clippy::large_types_passed_by_value)]
+    fn start_view<'r, 'scene, S: ComposerScene, E>(
+        &'r mut self,
+        scene: SceneInput<'scene>,
+        view_instance: Option<&'r mut ViewInstance>,
+        camera: RenderCamera,
+        assets: &AssetServer,
+        frame_time: FrameTime,
+        finish_extract: impl FnOnce(
+            SceneInput<'scene>,
+            &crate::graph::extracted::ExtractedScene,
+            &'r AssetServer,
+        ) -> std::result::Result<(S, &'r AssetServer), E>,
+    ) -> std::result::Result<Option<FrameComposer<'r, S>>, E> {
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let view_key = view_instance.as_ref().map_or(0, |view| view.id().as_u128());
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
@@ -1117,7 +1238,7 @@ impl Renderer {
         if self.size.0 == 0 || self.size.1 == 0 {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(trace_keys, "skip", "ZeroSize");
-            return None;
+            return Ok(None);
         }
 
         #[cfg(feature = "debug_view")]
@@ -1125,7 +1246,7 @@ impl Renderer {
         let Some(state) = self.context.as_mut() else {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(trace_keys, "skip", "NoContext");
-            return None;
+            return Ok(None);
         };
         let mut camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
         #[cfg(feature = "terrain")]
@@ -1356,6 +1477,15 @@ impl Renderer {
         }
 
         // ── Phase 3: Build ComposerContext ──────────────────────────────
+        let (scene, assets) = finish_extract(
+            scene,
+            &state.render_frame.extracted_scene,
+            state
+                .render_frame
+                .asset_namespace
+                .as_ref()
+                .expect("view has an asset namespace"),
+        )?;
         frame_attempt.enter_phase(RdgFramePhase::AwaitingRender);
         let ctx = ComposerContext {
             wgpu_ctx: &mut state.wgpu_ctx,
@@ -1449,7 +1579,7 @@ impl Renderer {
         // Return FrameComposer, defer Surface acquisition to render() call
         let composer = FrameComposer::new(ctx, self.size);
         frame_attempt.hand_off();
-        Some(composer)
+        Ok(Some(composer))
     }
 
     /// Performs periodic resource cleanup.
@@ -2813,8 +2943,8 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(feature = "frozen_opaque", not(target_arch = "wasm32")))]
-    include!("frozen_opaque_gpu_tests.rs");
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    include!("renderer/render_publication_tests.rs");
     include!("terrain_tests.rs");
     include!("opaque_replacement_gpu_tests.rs");
     use super::*;
