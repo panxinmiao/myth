@@ -1047,7 +1047,7 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
 
         let dpr = effective_web_dpr(&web_window);
         if dpr < web_window.device_pixel_ratio() {
-            log::info!("馃摫 Mobile device detected. Clamping initial DPR to {dpr:.2}");
+            log::info!("📱 Mobile device detected. Clamping initial DPR to {dpr:.2}");
         }
 
         let width = (f64::from(canvas.client_width()) * dpr) as u32;

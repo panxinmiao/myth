@@ -1107,6 +1107,7 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
+        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let view_key = view_instance.as_ref().map_or(0, |view| view.id().as_u128());
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let trace_keys = self.timeline_keys(scene.frame_id(), view_key, frame_time);
@@ -1159,6 +1160,11 @@ impl Renderer {
         // Preserve per-view CPU history by moving retained caches, never
         // cloning scene tables. The common one-view path does not allocate a
         // map entry or scan objects for this switch.
+        #[cfg(any(not(feature = "frame_timeline"), target_arch = "wasm32"))]
+        let view_key = view_attempt
+            .0
+            .as_ref()
+            .map_or(0, |view| view.id().as_u128());
         if state.active_view != Some(view_key) {
             if let Some(previous) = state.active_view {
                 let mut next = state.dormant_views.remove(&view_key).unwrap_or_default();
