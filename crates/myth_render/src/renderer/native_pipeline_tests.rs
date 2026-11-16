@@ -11,7 +11,9 @@ mod native_pipeline {
     mod fixture {
         include!("native_pipeline_fixture.rs");
     }
-    use fixture::{PipelineScene, SIZE, cameras, joint_translation, views_for_tick};
+    use fixture::{
+        PipelineScene, SIZE, cameras, joint_translation, rig_root_translation, views_for_tick,
+    };
 
     const FRAMES: u64 = 8;
     const PROBE_FRAME: u64 = 2;
@@ -52,19 +54,105 @@ mod native_pipeline {
         depth: Vec<u8>,
         draws: u32,
         instances: u64,
+        poses: Vec<[Mat4; 2]>,
+    }
+
+    struct PaletteProbe {
+        keys: Vec<SkeletonKey>,
+        readers: Vec<(usize, wgpu::ComputePipeline)>,
+        publications: Vec<Vec<Mat4>>,
+    }
+
+    impl PaletteProbe {
+        fn new(device: &wgpu::Device, keys: &[SkeletonKey]) -> Self {
+            let representatives = if keys.len() == 1 {
+                vec![keys[0]]
+            } else {
+                vec![keys[0], keys[keys.len() / 2], keys[keys.len() - 1]]
+            };
+            let joints: &[usize] = if keys.len() == 1 { &[0] } else { &[0, 31] };
+            Self {
+                keys: representatives,
+                readers: joints
+                    .iter()
+                    .map(|&j| (j, palette_reader(device, j as u32)))
+                    .collect(),
+                publications: Vec::new(),
+            }
+        }
+
+        // The authority for history is the published CPU pose of the world tick
+        // actually submitted by this view, including after an abandoned attempt.
+        fn record(&mut self, scene: &Scene, all_keys: &[SkeletonKey], tick: u64) {
+            for (index, &key) in all_keys.iter().enumerate() {
+                let pose = scene.skeleton_pool[key].joint_matrices.read()[0];
+                let target = if all_keys.len() == 1 {
+                    joint_translation(tick)
+                } else {
+                    rig_root_translation(index, tick)
+                };
+                assert!(
+                    pose.w_axis.truncate().abs_diff_eq(target, 1e-5),
+                    "logic-driven root {index} at tick {tick}"
+                );
+            }
+            let mut matrices = Vec::new();
+            for &key in &self.keys {
+                let pose = scene.skeleton_pool[key].joint_matrices.read();
+                matrices.extend(self.readers.iter().map(|(j, _)| pose[*j]));
+            }
+            if self.readers.len() == 2 {
+                let relative: Vec<_> = matrices
+                    .chunks_exact(2)
+                    .map(|pair| pair[0].inverse() * pair[1])
+                    .collect();
+                for i in 0..relative.len() {
+                    assert!(
+                        relative[..i]
+                            .iter()
+                            .all(|other| !relative[i].abs_diff_eq(*other, 1e-5)),
+                        "independent animation phases must differ"
+                    );
+                }
+                if let Some(previous) = self.publications.last() {
+                    for (pose, old) in relative.iter().zip(previous.chunks_exact(2)) {
+                        assert!(
+                            !pose.abs_diff_eq(old[0].inverse() * old[1], 1e-5),
+                            "animation must move the joint relative to its own root"
+                        );
+                    }
+                }
+            }
+            self.publications.push(matrices);
+        }
+
+        fn observe(&self, renderer: &Renderer, ticks: [u64; 2]) -> Vec<[Mat4; 2]> {
+            let mut actual = Vec::new();
+            for &key in &self.keys {
+                for (j, reader) in &self.readers {
+                    let (poses, ..) = read_joint(renderer, reader, key, None);
+                    assert_eq!(
+                        poses,
+                        ticks.map(|t| self.publications[t as usize][actual.len()]),
+                        "GPU {key:?} joint {j} current/previous ticks {ticks:?}"
+                    );
+                    actual.push(poses);
+                }
+            }
+            actual
+        }
     }
 
     fn capture(
         renderer: &mut Renderer,
         depth: &wgpu::Buffer,
-        reader: &wgpu::ComputePipeline,
-        key: SkeletonKey,
+        probe: &PaletteProbe,
         ticks: [u64; 2],
         view: &ViewInstance,
         view_index: usize,
         frame: SceneFrameId,
     ) -> Sample {
-        let [tick, prior] = ticks;
+        let tick = ticks[0];
         let output = view.output().unwrap();
         assert_eq!(output.scene_frame, frame);
         let serial = view.submission_serial();
@@ -75,13 +163,8 @@ mod native_pipeline {
         let mesh = diagnostics.mesh_submissions();
         let draws = mesh.cpu_indexed_draws + mesh.cpu_nonindexed_draws;
         let instances = mesh.cpu_instances;
-        assert!(draws > 0 && instances >= 1024);
-        let (poses, ..) = read_joint(renderer, reader, key, None);
-        assert_eq!(
-            poses,
-            ticks.map(|t| Mat4::from_translation(joint_translation(t))),
-            "actual current/previous GPU palettes at {tick}/{view_index}, previous tick {prior}"
-        );
+        assert_eq!((draws, instances), (1024, 1024));
+        let poses = probe.observe(renderer, ticks);
         let color = renderer.readback_pixels().unwrap();
         let pixels = (SIZE * SIZE * 4) as usize;
         assert_eq!(color.len(), pixels);
@@ -102,10 +185,11 @@ mod native_pipeline {
             depth,
             draws,
             instances,
+            poses,
         }
     }
 
-    fn run(mode: NativeFrameMode) -> Vec<Sample> {
+    fn run(mode: NativeFrameMode, rigs: usize) -> Vec<Sample> {
         let mut renderer = Renderer::new(
             RendererInitConfig::default(),
             RendererSettings {
@@ -122,10 +206,22 @@ mod native_pipeline {
             adapter.name, adapter.backend
         );
         let tap = depth_buffer(&renderer);
-        let reader = palette_reader(renderer.device().unwrap(), 0);
-        let mut world = PipelineScene::new();
+        let mut world = if rigs == 1 {
+            PipelineScene::new()
+        } else {
+            PipelineScene::with_rigs(rigs)
+        };
         world.update(0);
-        let key = world.skeleton;
+        assert_eq!(world.skeletons.len(), rigs);
+        let animated = if rigs == 1 { 0 } else { rigs };
+        assert_eq!(world.scene.logic_instances().len(), animated);
+        assert_eq!(world.scene.animation_mixers.len(), animated);
+        let mut palettes = PaletteProbe::new(renderer.device().unwrap(), &world.skeletons);
+        eprintln!(
+            "NATIVE_ANIMATION mode={mode:?} rigs={rigs} logic={animated} mixers={animated} sampled_rigs={} joints_per_rig={}",
+            palettes.keys.len(),
+            palettes.readers.len()
+        );
         let mut views = [ViewInstance::new(), ViewInstance::new()];
         let cameras = cameras();
         let mut last = [None; 2];
@@ -158,6 +254,7 @@ mod native_pipeline {
             };
             let world = pipeline.world_mut().unwrap();
             let frame = world.scene.publish_frame();
+            palettes.record(frame.scene(), &world.skeletons, tick);
             let id = frame.id();
             if tick % 4 == 2 {
                 let before = views[1].output().unwrap();
@@ -184,8 +281,7 @@ mod native_pipeline {
                 samples.push(capture(
                     &mut renderer,
                     &tap,
-                    &reader,
-                    key,
+                    &palettes,
                     [tick, last[v].unwrap_or(tick)],
                     &views[v],
                     v,
@@ -229,8 +325,7 @@ mod native_pipeline {
             samples.push(capture(
                 &mut renderer,
                 &tap,
-                &reader,
-                key,
+                &palettes,
                 [tick, last[v].unwrap_or(tick)],
                 &views[v],
                 v,
@@ -253,16 +348,19 @@ mod native_pipeline {
             .count()
     }
 
-    #[test]
-    #[ignore = "requires a native headless Vulkan GPU"]
-    fn threaded_submission_preserves_pixels_depth_and_view_history() {
-        let reference = run(NativeFrameMode::Synchronous);
-        let candidate = run(NativeFrameMode::Pipelined);
+    fn compare(rigs: usize) {
+        eprintln!("NATIVE_RIGS rigs={rigs}");
+        let reference = run(NativeFrameMode::Synchronous, rigs);
+        let candidate = run(NativeFrameMode::Pipelined, rigs);
         assert_eq!(reference.len(), 14);
         assert_eq!(candidate.len(), reference.len());
         let mut last: [Option<&Sample>; 2] = [None, None];
         for (a, b) in reference.iter().zip(&candidate) {
             let (tick, view) = (a.tick, a.view);
+            assert_eq!(
+                a.poses, b.poses,
+                "modes must submit the same skeletal animation"
+            );
             assert_eq!(
                 (tick, view, a.publication, a.serial, a.draws, a.instances),
                 (
@@ -306,13 +404,31 @@ mod native_pipeline {
                 a.serial, a.publication, a.draws, a.instances
             );
             if let Some(dir) = std::env::var_os("MYTH_PUBLICATION_TEST_ARTIFACTS") {
-                let dir = std::path::PathBuf::from(dir);
+                let mut dir = std::path::PathBuf::from(dir);
+                if rigs > 1 {
+                    dir.push(format!("rigs-{rigs}"));
+                }
+                std::fs::create_dir_all(&dir).unwrap();
                 for (mode, sample) in [("synchronous", a), ("pipelined", b)] {
                     let prefix = format!("{tick}-{view}-{mode}");
                     std::fs::write(dir.join(format!("{prefix}.rgba")), &sample.color).unwrap();
                     std::fs::write(dir.join(format!("{prefix}.depth32")), &sample.depth).unwrap();
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn threaded_submission_preserves_pixels_depth_and_view_history() {
+        compare(1);
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn threaded_submission_preserves_independent_animated_rigs_and_view_history() {
+        for rigs in [32, 128, 512] {
+            compare(rigs);
         }
     }
 }
