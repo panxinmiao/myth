@@ -1404,9 +1404,13 @@ impl<'a> FrameComposer<'a> {
             && !needs_normal
             && !needs_velocity
             && !self.ctx.shader_manager.has_template_overrides()
-            && self.opaque_replacements.iter().all(|cohort| cohort.owns_depth())
+            && self
+                .opaque_replacements
+                .iter()
+                .all(|cohort| cohort.owns_depth())
             && !self.hooks.iter().any(|(stage, requirement, _)| {
-                *stage == HookStage::BeforeOpaque && *requirement == HookDepthRequirement::OutputGrid
+                *stage == HookStage::BeforeOpaque
+                    && *requirement == HookDepthRequirement::OutputGrid
             });
         let mut synopsis = self.ctx.extracted_scene.gpu_driven_workload_synopsis();
         let mut gpu_scene_preflight = None;
@@ -1614,7 +1618,9 @@ impl<'a> FrameComposer<'a> {
                                         .min(projection.candidate_count),
                                     indexed_primitive_count: selected_index_work,
                                     // Unknown material eligibility can only add a prepass.
-                                    main_submission_count: 1 + u32::from(is_high_fidelity && !can_use_forward_depth),
+                                    main_submission_count: 1 + u32::from(
+                                        is_high_fidelity && !can_use_forward_depth,
+                                    ),
                                     shadow_2d_view_count: u32::try_from(
                                         shadow_workload.d2_view_count,
                                     )
