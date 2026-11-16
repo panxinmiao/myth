@@ -89,7 +89,7 @@ mod skin_publication {
         assert_eq!(mesh.cpu_instances, 2);
         let state = renderer.context.as_ref().unwrap();
         let current = source.map_or_else(
-            || state.extracted_skin_poses.get(key).unwrap(),
+            || state.view_extraction_cache.skin_poses.get(key).unwrap(),
             CurrentSkin::from,
         );
         let pair = state

@@ -31,6 +31,7 @@ mod outline_tests;
 
 use crate::core::binding::GlobalBindGroupCache;
 use crate::core::gpu::Tracked;
+use crate::graph::asset_frame::{ExtractedAssets, ExtractedMaterialRecipes};
 use crate::graph::composer::ComposerContext;
 use crate::graph::core::allocator::TransientPool;
 use crate::graph::core::arena::FrameArena;
@@ -375,6 +376,14 @@ pub struct Renderer {
     context: Option<RendererState>,
 }
 
+/// Shared inputs for successive independently extracted views. Each view's
+/// submission history stays in its own RenderFrame.
+#[derive(Default)]
+struct ViewExtractionCache {
+    material_recipes: ExtractedMaterialRecipes,
+    skin_poses: ExtractedSkinPoses,
+}
+
 /// Internal renderer state
 struct RendererState {
     #[cfg(feature = "terrain")]
@@ -386,9 +395,7 @@ struct RendererState {
     shader_manager: ShaderManager,
 
     render_frame: RenderFrame,
-    // Current joint palettes can serve every view of a scene publication.
-    // Submitted previous palettes belong to RenderFrame and move with the view.
-    extracted_skin_poses: ExtractedSkinPoses,
+    view_extraction_cache: ViewExtractionCache,
     active_view: Option<u128>,
     dormant_views: rustc_hash::FxHashMap<u128, DormantViewState>,
     /// Render lists (separated from `render_frame` to avoid borrow conflicts)
@@ -800,7 +807,7 @@ impl Renderer {
             shader_manager: ShaderManager::new(),
 
             render_frame,
-            extracted_skin_poses: ExtractedSkinPoses::default(),
+            view_extraction_cache: ViewExtractionCache::default(),
             active_view: None,
             dormant_views: rustc_hash::FxHashMap::default(),
             render_lists: RenderLists::new(),
@@ -1015,6 +1022,8 @@ impl Renderer {
     ///
     /// Views of the same scene publication share its current skeletal pose.
     /// Each view keeps the previous pose of each skeleton it actually drew.
+    /// Successive extractions reuse unchanged material parameters and pipeline
+    /// state. Each extraction selects the texture and image versions it needs.
     /// The current scope is CPU-direct rigid and skinned meshes with opaque
     /// built-in Physical, Phong, or Unlit materials and CPU-backed geometry.
     /// Material textures and joint transforms may change after this call.
@@ -1066,12 +1075,14 @@ impl Renderer {
             camera,
             assets,
             frame_time,
-            |_, items, namespace, poses| {
-                let versions = crate::graph::asset_frame::ExtractedAssets::capture(
+            |_, items, namespace, cache| {
+                let versions = ExtractedAssets::capture(
                     assets,
                     &items.render_items,
+                    &mut cache.material_recipes,
                 )?;
-                let settings = ExtractedSceneSettings::capture(frame, versions, poses);
+                let settings =
+                    ExtractedSceneSettings::capture(frame, versions, &mut cache.skin_poses);
                 Ok((settings, namespace))
             },
         )
@@ -1234,7 +1245,7 @@ impl Renderer {
             SceneInput<'scene>,
             &crate::graph::extracted::ExtractedScene,
             &'r AssetServer,
-            &'r mut ExtractedSkinPoses,
+            &'r mut ViewExtractionCache,
         ) -> std::result::Result<(S, &'r AssetServer), E>,
     ) -> std::result::Result<Option<FrameComposer<'r, S>>, E> {
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
@@ -1494,7 +1505,7 @@ impl Renderer {
                 .asset_namespace
                 .as_ref()
                 .expect("view has an asset namespace"),
-            &mut state.extracted_skin_poses,
+            &mut state.view_extraction_cache,
         )?;
         frame_attempt.enter_phase(RdgFramePhase::AwaitingRender);
         let ctx = ComposerContext {

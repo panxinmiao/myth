@@ -34,21 +34,131 @@ fn stamp<H: Key, T>(snapshot: &AssetSnapshot<H, T>) -> Option<(u32, u64)> {
         .map(|entry| (entry.version(), entry.identity()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MaterialGeneration {
+    storage_version: u32,
+    // Loaded identities are process-wide, including across asset namespaces.
+    storage_identity: u64,
+    pipeline_version: u64,
+    // Uniform edits can leave the pipeline version untouched.
+    publication_revision: u64,
+}
+
+struct ExtractedMaterial {
+    generation: MaterialGeneration,
+    recipe: PlannedMaterialRecipe,
+}
+
+/// Immutable material inputs shared by successive extracted views on this renderer.
+/// Keep at most one generation of each handle in the current selection. The
+/// view borrows the cache until submission or abandonment.
+#[derive(Default)]
+pub(crate) struct ExtractedMaterialRecipes {
+    entries: FxHashMap<MaterialHandle, ExtractedMaterial>,
+    #[cfg(test)]
+    captures: usize,
+}
+
+impl ExtractedMaterialRecipes {
+    #[cfg(test)]
+    pub(crate) fn captures(&self) -> usize {
+        self.captures
+    }
+
+    fn select(&mut self, materials: &Selection<MaterialHandle, Material>) -> Result<(), String> {
+        self.entries
+            .retain(|handle, _| materials.contains_key(handle));
+        for (&handle, snapshot) in materials {
+            let loaded = snapshot
+                .loaded()
+                .ok_or("material is unavailable during extraction")?;
+            let material = loaded.asset();
+            if !matches!(
+                material.data,
+                MaterialType::Physical(_) | MaterialType::Unlit(_) | MaterialType::Phong(_)
+            ) {
+                return Err(
+                    "custom material extraction requires an explicit publication contract".into(),
+                );
+            }
+            let revision = material
+                .publication_gate()
+                .idle_revision()
+                .ok_or("material is being edited during extraction")?;
+            let generation = MaterialGeneration {
+                storage_version: loaded.version(),
+                storage_identity: loaded.identity(),
+                pipeline_version: material.data.version(),
+                publication_revision: revision,
+            };
+            if self
+                .entries
+                .get(&handle)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                continue;
+            }
+            let publication = material
+                .try_read_publication()
+                .ok_or("material is being edited during extraction")?;
+            if publication.revision() != revision {
+                return Err("material content changed during extraction".into());
+            }
+            let mut topology = Vec::new();
+            material
+                .data
+                .visit_textures(&mut |source| topology.push(*source));
+            if topology
+                .iter()
+                .any(|source| matches!(source, TextureSource::Attachment(_, _)))
+            {
+                return Err("material reads an attachment owned by another view".into());
+            }
+            drop(publication);
+            let mut recipe = PlannedMaterialRecipe::new();
+            recipe
+                .capture(
+                    material,
+                    generation.pipeline_version,
+                    &topology,
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(|err| format!("material changed during extraction: {err:?}"))?;
+            // capture takes its own read guard. A uniform-only edit between
+            // the two reads must not associate these bytes with the old key.
+            if material.publication_gate().idle_revision() != Some(generation.publication_revision)
+            {
+                return Err("material content changed during extraction".into());
+            }
+            self.entries
+                .insert(handle, ExtractedMaterial { generation, recipe });
+            #[cfg(test)]
+            {
+                self.captures += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The original storage stamps identify GPU cache entries. Immutable CPU
 /// allocations are retained, while mutable pixels and uniform data are read
 /// during extraction. No asset handles are allocated by the renderer.
-pub(crate) struct ExtractedAssets {
+pub(crate) struct ExtractedAssets<'a> {
     geometries: Selection<GeometryHandle, Geometry>,
     materials: Selection<MaterialHandle, Material>,
     textures: Selection<TextureHandle, Texture>,
     images: Selection<ImageHandle, Image>,
-    recipes: FxHashMap<MaterialHandle, PlannedMaterialRecipe>,
+    recipes: &'a ExtractedMaterialRecipes,
 }
 
-impl ExtractedAssets {
+impl<'a> ExtractedAssets<'a> {
     pub(crate) fn capture(
         source: &AssetServer,
         items: &[ExtractedRenderItem],
+        recipes: &'a mut ExtractedMaterialRecipes,
     ) -> Result<Self, String> {
         let epochs = || {
             [
@@ -83,50 +193,14 @@ impl ExtractedAssets {
             }
         }
 
-        let mut recipes = FxHashMap::default();
-        let mut material_epochs = FxHashMap::default();
-        for (&handle, snapshot) in &materials {
-            let material = snapshot
-                .loaded()
-                .ok_or("material is unavailable during extraction")?
-                .asset();
-            if !matches!(
-                material.data,
-                MaterialType::Physical(_) | MaterialType::Unlit(_) | MaterialType::Phong(_)
-            ) {
-                return Err(
-                    "custom material extraction requires an explicit publication contract".into(),
-                );
-            }
-            let guard = material
-                .try_read_publication()
-                .ok_or("material is being edited during extraction")?;
-            let revision = guard.revision();
-            let version = material.data.version();
-            let mut topology = Vec::new();
-            material
-                .data
-                .visit_textures(&mut |source| topology.push(*source));
-            if topology
-                .iter()
-                .any(|source| matches!(source, TextureSource::Attachment(_, _)))
-            {
-                return Err("material reads an attachment owned by another view".into());
-            }
-            drop(guard);
-            let mut recipe = PlannedMaterialRecipe::new();
-            recipe
-                .capture(material, version, &topology, None, None, None)
-                .map_err(|err| format!("material changed during extraction: {err:?}"))?;
-            material_epochs.insert(handle, (revision, version));
-            recipes.insert(handle, recipe);
-        }
+        recipes.select(&materials)?;
         for item in items {
             if stamp(&geometries[&item.geometry])
                 != Some((item.geometry_asset_version, item.geometry_asset_identity))
                 || stamp(&materials[&item.material])
                     != Some((item.material_asset_version, item.material_asset_identity))
-                || material_epochs[&item.material].1 != item.material_version
+                || recipes.entries[&item.material].generation.pipeline_version
+                    != item.material_version
             {
                 return Err("mesh asset changed since scene extraction".into());
             }
@@ -135,8 +209,9 @@ impl ExtractedAssets {
         let textures = select(
             &source.textures,
             recipes
+                .entries
                 .values()
-                .flat_map(|r| r.topology_sources())
+                .flat_map(|entry| entry.recipe.topology_sources())
                 .filter_map(|s| match s {
                     TextureSource::Asset(h) => Some(*h),
                     _ => None,
@@ -149,14 +224,14 @@ impl ExtractedAssets {
                 .entry(handle)
                 .or_insert_with(|| source.images.snapshot_image(handle));
         }
-        for (&handle, &(revision, _)) in &material_epochs {
-            if materials[&handle]
+        for (handle, entry) in &recipes.entries {
+            if materials[handle]
                 .loaded()
                 .unwrap()
                 .asset()
                 .publication_gate()
                 .idle_revision()
-                != Some(revision)
+                != Some(entry.generation.publication_revision)
             {
                 return Err("material content changed during extraction".into());
             }
@@ -189,7 +264,7 @@ fn still_selected<H: Key, T>(storage: &AssetStorage<H, T>, retained: &Selection<
 #[derive(Clone, Copy)]
 pub(crate) enum RenderAssetSource<'a> {
     Live(&'a AssetServer),
-    Extracted(&'a ExtractedAssets),
+    Extracted(&'a ExtractedAssets<'a>),
 }
 
 impl<'a> From<&'a AssetServer> for RenderAssetSource<'a> {
@@ -202,7 +277,11 @@ impl<'a> RenderAssetSource<'a> {
     pub(crate) fn recipe(self, handle: MaterialHandle) -> Option<&'a PlannedMaterialRecipe> {
         match self {
             Self::Live(_) => None,
-            Self::Extracted(frame) => frame.recipes.get(&handle),
+            Self::Extracted(frame) => frame
+                .recipes
+                .entries
+                .get(&handle)
+                .map(|entry| &entry.recipe),
         }
     }
     pub(crate) fn is_extracted(self) -> bool {
@@ -311,5 +390,29 @@ impl<H: Key, T> AssetRead<'_, H, T> {
                     .is_some_and(|entry| stamp(entry) == stamp(item))
             })
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use myth_resources::UnlitMaterial;
+
+    #[test]
+    fn warm_material_selection_rejects_a_busy_writer_and_recovers() {
+        let storage = AssetStorage::<MaterialHandle, Material>::new();
+        let handle = storage.add(UnlitMaterial::new(glam::Vec4::ONE));
+        let selected = select(&storage, std::iter::once(handle));
+        let material = storage.get(handle).unwrap();
+        let mut recipes = ExtractedMaterialRecipes::default();
+        recipes.select(&selected).unwrap();
+
+        let writer = material.publication_gate().write();
+        assert!(recipes.select(&selected).is_err());
+        drop(writer);
+        recipes.select(&selected).unwrap();
+        assert_eq!(recipes.captures(), 2);
+        recipes.select(&selected).unwrap();
+        assert_eq!(recipes.captures(), 2);
     }
 }

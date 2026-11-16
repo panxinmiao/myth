@@ -249,6 +249,201 @@ mod render_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
+    fn material_recipes_across_views_follow_edits_within_one_publication() {
+        use myth_resources::material::RenderableMaterialTrait;
+
+        fn setup(colors: [[u8; 4]; 2]) -> (Scene, AssetServer, Pair) {
+            let mut scene = Scene::new();
+            scene.bloom.set_enabled(false);
+            scene.ssao.set_enabled(false);
+            scene.environment.set_ambient_light(Vec3::splat(0.8));
+            let parent = scene.add_node(Node::new());
+            let assets = AssetServer::new();
+            let pair = Pair::spawn(
+                &mut scene,
+                &assets,
+                parent,
+                Geometry::new_box(1.0, 0.88, 0.35),
+                colors,
+            );
+            (scene, assets, pair)
+        }
+
+        let make = || init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut ordinary = make();
+        let mut candidate = make();
+        let adapter = candidate.wgpu_ctx().unwrap().adapter_info().unwrap();
+        assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+        eprintln!("MATERIAL_ADAPTER {:?}", adapter.name);
+        let taps = [&ordinary, &candidate].map(depth_buffer);
+        let mut ordinary_views = [ViewInstance::new(), ViewInstance::new()];
+        let mut views = [ViewInstance::new(), ViewInstance::new()];
+        // Identical cameras isolate appearance changes from the view switch.
+        let eye = camera(0.0);
+        let (mut scene, assets, pair) = setup([[252, 52, 28, 255], [222, 191, 46, 255]]);
+        let (_, other_assets, other_pair) = setup([[101, 20, 219, 255], [129, 251, 103, 255]]);
+        assert_eq!(pair.material, other_pair.material);
+        assert_eq!(pair.texture, other_pair.texture);
+        assert_eq!(pair.geometry, other_pair.geometry);
+        let other_image = assets.images.add(Image::new_dynamic(
+            4,
+            4,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            pixels([[255, 61, 208, 255], [82, 94, 232, 255]]),
+        ));
+        let other_texture = assets
+            .textures
+            .add(texture(pair.image, wgpu::FilterMode::Nearest));
+        let capture_count = |renderer: &Renderer| {
+            renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .view_extraction_cache
+                .material_recipes
+                .captures()
+        };
+        let frame = scene.publish_frame();
+        let mut previous: Option<Observation> = None;
+        let states = [
+            "cold",
+            "unchanged",
+            "uniform",
+            "pixels",
+            "descriptor",
+            "topology",
+            "new_owner",
+            "same_version_new_owner",
+            "other_namespace",
+        ];
+        for (step, state) in states.into_iter().enumerate() {
+            let view = step % 2;
+            let namespace = if state == "other_namespace" {
+                &other_assets
+            } else {
+                &assets
+            };
+            let time = FrameTime {
+                frame_count: step as u64,
+                ..Default::default()
+            };
+            ordinary
+                .begin_view(&frame, &mut ordinary_views[view], &eye, namespace, time)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&taps[0]))
+                .render();
+            let expected = observe(&mut ordinary, &taps[0], pair.nodes);
+            let before = capture_count(&candidate);
+            let pending = candidate
+                .extract_view(&frame, &mut views[view], &eye, namespace, time)
+                .unwrap();
+
+            // The pending view must still render the pre-edit value. The next
+            // view sees the edit using this very same SceneFrame and handle.
+            match state {
+                "unchanged" => {
+                    let owner = assets.materials.get(pair.material).unwrap();
+                    let version = owner.data.version();
+                    owner
+                        .as_physical()
+                        .unwrap()
+                        .set_color(Vec4::new(0.32, 0.61, 0.96, 1.0));
+                    assert_eq!(
+                        owner.data.version(),
+                        version,
+                        "uniform-only edit must keep the pipeline version"
+                    );
+                }
+                "uniform" => {
+                    assets
+                        .images
+                        .update_dynamic_data(
+                            pair.image,
+                            &pixels([[30, 255, 85, 255], [172, 91, 245, 255]]),
+                        )
+                        .unwrap();
+                }
+                "pixels" => assets.textures.insert_ready(
+                    pair.texture,
+                    texture(other_image, wgpu::FilterMode::Nearest),
+                ),
+                "descriptor" => assets
+                    .materials
+                    .get(pair.material)
+                    .unwrap()
+                    .as_physical()
+                    .unwrap()
+                    .set_map(Some(other_texture)),
+                "topology" | "new_owner" => {
+                    let same_version = state == "new_owner";
+                    let (old, old_version, old_identity) = assets
+                        .materials
+                        .get_entry_with_identity(pair.material)
+                        .unwrap();
+                    let color = if same_version {
+                        Vec4::new(0.9, 0.2, 0.45, 1.0)
+                    } else {
+                        Vec4::new(0.22, 0.8, 0.51, 1.0)
+                    };
+                    assets.materials.insert_ready(
+                        pair.material,
+                        PhysicalMaterial::new(color).with_map(pair.texture),
+                    );
+                    let (new, version, identity) = assets
+                        .materials
+                        .get_entry_with_identity(pair.material)
+                        .unwrap();
+                    assert_eq!(version, old_version);
+                    assert_ne!(identity, old_identity);
+                    if same_version {
+                        assert_eq!(old.data.version(), new.data.version());
+                        assert_eq!(
+                            old.publication_gate().idle_revision(),
+                            new.publication_gate().idle_revision()
+                        );
+                    }
+                }
+                _ => {}
+            }
+            pending
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&taps[1]))
+                .render();
+            let actual = observe(&mut candidate, &taps[1], pair.nodes);
+            let captures = capture_count(&candidate) - before;
+            assert_eq!(
+                captures,
+                usize::from(!matches!(state, "unchanged" | "pixels" | "descriptor")),
+                "{state}"
+            );
+            assert_eq!(diff(&actual.color, &expected.color), 0, "{state} color");
+            assert_eq!(diff(&actual.depth, &expected.depth), 0, "{state} depth");
+            assert_eq!((actual.draws, actual.instances), (2, 2));
+            assert_eq!(views[view].output().unwrap().scene_frame, frame.id());
+            let changed = previous.as_ref().map_or(0, |prev| {
+                assert_eq!(diff(&prev.depth, &actual.depth), 0, "{state} geometry");
+                let changed = diff(&prev.color, &actual.color);
+                assert_eq!(changed > 0, state != "unchanged", "{state} visible edit");
+                changed
+            });
+            eprintln!(
+                "MATERIAL_VIEW state={state} view={view} captures={captures} changed_pixels={changed}"
+            );
+            if let Some(dir) = std::env::var_os("MYTH_PUBLICATION_TEST_ARTIFACTS") {
+                let dir = std::path::PathBuf::from(dir);
+                for (name, out) in [("ordinary", &expected), ("candidate", &actual)] {
+                    std::fs::write(dir.join(format!("{state}-{name}.rgba")), &out.color).unwrap();
+                    std::fs::write(dir.join(format!("{state}-{name}.depth32")), &out.depth)
+                        .unwrap();
+                }
+            }
+            previous = Some(actual);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
     fn a_rejected_material_can_submit_through_the_same_view() {
         let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
         let mut scene = Scene::new();

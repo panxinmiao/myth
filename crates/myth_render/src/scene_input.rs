@@ -67,7 +67,7 @@ pub(crate) trait ComposerScene {
     fn frame_id(&self) -> SceneFrameId;
     fn live_scene(&self) -> Option<&Scene>;
     fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>>;
-    fn extracted_assets(&self) -> Option<&ExtractedAssets>;
+    fn extracted_assets(&self) -> Option<&ExtractedAssets<'_>>;
     fn sky_uniforms(&self) -> SkyboxParamsUniforms;
     fn tone_mapping(&self) -> (ToneMappingMode, ToneMappingUniforms, Option<TextureHandle>);
 
@@ -86,7 +86,7 @@ impl ComposerScene for SceneInput<'_> {
     fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
         self.skeleton_pool.get(key).map(CurrentSkin::from)
     }
-    fn extracted_assets(&self) -> Option<&ExtractedAssets> {
+    fn extracted_assets(&self) -> Option<&ExtractedAssets<'_>> {
         None
     }
     fn sky_uniforms(&self) -> SkyboxParamsUniforms {
@@ -108,7 +108,7 @@ pub(crate) struct ExtractedSceneSettings<'a> {
     sky: SkyboxParamsUniforms,
     tone_mode: ToneMappingMode,
     tone_uniforms: ToneMappingUniforms,
-    assets: ExtractedAssets,
+    assets: ExtractedAssets<'a>,
     skins: &'a ExtractedSkinPoses,
 }
 
@@ -154,7 +154,7 @@ impl<'a> ExtractedSceneSettings<'a> {
 
     pub(crate) fn capture(
         frame: &SceneFrame<'_>,
-        assets: ExtractedAssets,
+        assets: ExtractedAssets<'a>,
         skins: &'a mut ExtractedSkinPoses,
     ) -> Self {
         skins.capture(frame);
@@ -180,7 +180,7 @@ impl ComposerScene for ExtractedSceneSettings<'_> {
     fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
         self.skins.get(key)
     }
-    fn extracted_assets(&self) -> Option<&ExtractedAssets> {
+    fn extracted_assets(&self) -> Option<&ExtractedAssets<'_>> {
         Some(&self.assets)
     }
     fn sky_uniforms(&self) -> SkyboxParamsUniforms {
