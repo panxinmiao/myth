@@ -12,6 +12,8 @@
 
 pub mod core;
 pub mod graph;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native_pipeline;
 pub mod opaque_replacement;
 pub mod pipeline;
 pub mod renderer;
@@ -51,6 +53,8 @@ pub use graph::passes::{
     GaussianShadowAtlasDepthReadback, GaussianShadowAtlasReadback,
     GaussianShadowAtlasReadbackError, GaussianShadowAtlasReadbackRequestId,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_pipeline::{NativeFrameMode, NativeFramePipeline};
 #[cfg(feature = "rdg_bench_support")]
 pub use renderer::RdgPipelineCacheSnapshot;
 pub use renderer::{ExtractedView, Renderer};

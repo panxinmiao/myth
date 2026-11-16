@@ -40,7 +40,7 @@ mod skin_publication {
     // The palette buffers are vertex-readable storage without COPY_SRC.
     // Decode the moving joint from the actual GPU allocations used by prepare.
     // After submit, the CPU-side previous pose has already advanced.
-    fn palette_reader(device: &wgpu::Device) -> wgpu::ComputePipeline {
+    pub(super) fn palette_reader(device: &wgpu::Device, joint: u32) -> wgpu::ComputePipeline {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("read submitted skin palettes"),
             source: wgpu::ShaderSource::Wgsl(
@@ -48,9 +48,10 @@ mod skin_publication {
                 @group(0) @binding(0) var<storage, read> current: array<mat4x4<f32>>;
                 @group(0) @binding(1) var<storage, read> previous: array<mat4x4<f32>>;
                 @group(0) @binding(2) var<storage, read_write> result: array<mat4x4<f32>, 2>;
+                override joint_index: u32;
                 @compute @workgroup_size(1) fn main() {
-                    result[0] = current[1];
-                    result[1] = previous[1];
+                    result[0] = current[joint_index];
+                    result[1] = previous[joint_index];
                 }
             "
                 .into(),
@@ -61,32 +62,20 @@ mod skin_publication {
             layout: None,
             module: &shader,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("joint_index", f64::from(joint))],
+                ..Default::default()
+            },
             cache: None,
         })
     }
 
-    struct Output {
-        color: Vec<u8>,
-        depth: Vec<u8>,
-        current_id: u64,
-        previous_id: u64,
-        upload_version: u64,
-    }
-
-    fn observe(
-        renderer: &mut Renderer,
-        depth: &wgpu::Buffer,
+    pub(super) fn read_joint(
+        renderer: &Renderer,
         reader: &wgpu::ComputePipeline,
         key: SkeletonKey,
         source: Option<&Skeleton>,
-        translations: [f32; 2],
-    ) -> Output {
-        let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
-        assert!(diagnostics.queue_submitted());
-        let mesh = diagnostics.mesh_submissions();
-        assert_eq!(mesh.cpu_indexed_draws + mesh.cpu_nonindexed_draws, 2);
-        assert_eq!(mesh.cpu_instances, 2);
+    ) -> ([Mat4; 2], u64, u64, u64) {
         let state = renderer.context.as_ref().unwrap();
         let current = source.map_or_else(
             || state.view_extraction_cache.skin_poses.get(key).unwrap(),
@@ -136,15 +125,44 @@ mod skin_publication {
         encoder.copy_buffer_to_buffer(&result, 0, &staging, 0, 128);
         renderer.queue().unwrap().submit([encoder.finish()]);
         let decoded = read_buffer(device, &staging);
-        for (matrix, y) in decoded.chunks_exact(64).zip(translations) {
-            let actual: Mat4 = bytemuck::pod_read_unaligned(matrix);
+        let matrices = [
+            bytemuck::pod_read_unaligned(&decoded[..64]),
+            bytemuck::pod_read_unaligned(&decoded[64..]),
+        ];
+        (matrices, current_id, previous_id, upload_version)
+    }
+
+    struct Output {
+        color: Vec<u8>,
+        depth: Vec<u8>,
+        current_id: u64,
+        previous_id: u64,
+        upload_version: u64,
+    }
+
+    fn observe(
+        renderer: &mut Renderer,
+        depth: &wgpu::Buffer,
+        reader: &wgpu::ComputePipeline,
+        key: SkeletonKey,
+        source: Option<&Skeleton>,
+        translations: [f32; 2],
+    ) -> Output {
+        let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
+        assert!(diagnostics.queue_submitted());
+        let mesh = diagnostics.mesh_submissions();
+        assert_eq!(mesh.cpu_indexed_draws + mesh.cpu_nonindexed_draws, 2);
+        assert_eq!(mesh.cpu_instances, 2);
+        let (matrices, current_id, previous_id, upload_version) =
+            read_joint(renderer, reader, key, source);
+        for (actual, y) in matrices.into_iter().zip(translations) {
             assert_eq!(
                 actual,
                 Mat4::from_translation(Vec3::new(0.0, y, 0.0)),
                 "uploaded joint"
             );
         }
-        let depth = read_buffer(device, depth);
+        let depth = read_buffer(renderer.device().unwrap(), depth);
         let color = renderer.readback_pixels().unwrap();
         Output {
             color,
@@ -164,7 +182,7 @@ mod skin_publication {
         let adapter = extracted.wgpu_ctx().unwrap().adapter_info().unwrap();
         assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
         eprintln!("SKIN_GPU {:?}", adapter.name);
-        let readers = [&ordinary, &extracted].map(|r| palette_reader(r.device().unwrap()));
+        let readers = [&ordinary, &extracted].map(|r| palette_reader(r.device().unwrap(), 1));
         let taps = [&ordinary, &extracted].map(depth_buffer);
         let mut reference_views = [ViewInstance::new(), ViewInstance::new()];
         let mut views = [ViewInstance::new(), ViewInstance::new()];

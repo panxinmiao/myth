@@ -65,15 +65,13 @@ impl PassNode<'_> for CopyDepth<'_> {
                 buffer: self.buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(SIZE * 4),
-                    rows_per_image: Some(SIZE),
+                    bytes_per_row: Some(
+                        (depth.width() * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                    ),
+                    rows_per_image: Some(depth.height()),
                 },
             },
-            wgpu::Extent3d {
-                width: SIZE,
-                height: SIZE,
-                depth_or_array_layers: 1,
-            },
+            depth.size(),
         );
     }
 }

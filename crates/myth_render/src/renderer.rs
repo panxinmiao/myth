@@ -1019,6 +1019,10 @@ impl Renderer {
     /// can release the scene publication, edit the world or its assets, then
     /// render the extracted version. Dropping the attempt abandons the view
     /// without advancing its submitted history.
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        doc = "On native targets, [`crate::NativeFramePipeline`] can update the world for the next frame while this view renders."
+    )]
     ///
     /// Views of the same scene publication share its current skeletal pose.
     /// Each view keeps the previous pose of each skeleton it actually drew.
@@ -2968,6 +2972,8 @@ mod tests {
     include!("renderer/render_publication_tests.rs");
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     include!("renderer/skin_publication_tests.rs");
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    include!("renderer/native_pipeline_tests.rs");
     include!("terrain_tests.rs");
     include!("opaque_replacement_gpu_tests.rs");
     use super::*;

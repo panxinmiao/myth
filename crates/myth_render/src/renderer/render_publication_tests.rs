@@ -152,12 +152,14 @@ mod render_publication {
     }
 
     pub(super) fn depth_buffer(renderer: &Renderer) -> wgpu::Buffer {
+        let target = renderer.headless_texture().unwrap();
+        let pitch = (target.width() * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         renderer
             .device()
             .unwrap()
             .create_buffer(&wgpu::BufferDescriptor {
                 label: Some("publication depth"),
-                size: u64::from(SIDE * SIDE * 4),
+                size: u64::from(pitch) * u64::from(target.height()),
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             })

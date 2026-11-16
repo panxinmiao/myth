@@ -166,6 +166,8 @@ pub mod math {
 
 pub mod render {
     pub use myth_render::graph::{FrameComposer, RenderState};
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use myth_render::native_pipeline::{NativeFrameMode, NativeFramePipeline};
     pub use myth_render::renderer::{ExtractedView, Renderer};
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::GaussianLodPolicy;
@@ -554,6 +556,8 @@ pub use myth_render::settings::{
 };
 pub use myth_render::wgpu;
 pub use myth_render::{ExtractedView, Renderer};
+#[cfg(not(target_arch = "wasm32"))]
+pub use myth_render::{NativeFrameMode, NativeFramePipeline};
 
 // Errors
 pub use myth_core::{AssetError, Error, PlatformError, RenderError, Result};
