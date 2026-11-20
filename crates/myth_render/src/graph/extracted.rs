@@ -99,7 +99,7 @@ impl CoherentMaterialFacts {
 /// only the handles inserted by the current transaction and removes those
 /// entries in O(unique active) while retaining capacity for the next rebuild.
 #[derive(Default)]
-struct MaterialFactScratch {
+pub(crate) struct MaterialFactScratch {
     captures: FxHashMap<MaterialHandle, CoherentMaterialFacts>,
     touched: Vec<MaterialHandle>,
     last_unique_count: usize,
@@ -450,6 +450,8 @@ pub struct ExtractedScene {
     /// items are actually refreshed, so a static warm frame remains O(1).
     material_fact_scratch: MaterialFactScratch,
     submitted_world_history: SubmittedWorldHistoryMarker,
+    #[cfg(not(target_arch = "wasm32"))]
+    owned_history: OwnedWorldHistory,
     render_world_scratch_underutilized_frames: u32,
     /// Whether the current snapshot carries the extra coherent topology and
     /// resource facts needed by GPU-driven preflight. The default CpuDirect
@@ -477,6 +479,65 @@ pub struct ExtractedScene {
 
     local_light_upload_cache: Vec<GpuLightStorage>,
     directional_light_upload_cache: Vec<GpuLightStorage>,
+}
+
+/// Authoring facts owned by one publication before camera-dependent work.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct OwnedRenderScene {
+    pub(crate) items: Vec<ExtractedRenderItem>,
+    lights: Vec<ExtractedLight>,
+    background: BackgroundMode,
+    environment: Environment,
+    shader_defines: ShaderDefines,
+    origin: myth_scene::OriginToken,
+    topology_epoch: u64,
+    items_examined: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OwnedRenderScene {
+    pub(crate) fn capture(
+        frame: &myth_scene::SceneFrame<'_>,
+        assets: &AssetServer,
+        material_facts: &mut MaterialFactScratch,
+    ) -> Result<Self, String> {
+        let scene = frame.scene();
+        let mut items = Vec::with_capacity(scene.meshes.len());
+        let status = ExtractedScene::extract_render_items(
+            &mut items,
+            material_facts,
+            false,
+            scene,
+            assets,
+            &FxHashMap::default(),
+        );
+        if status.has_unstable_authority {
+            return Err("material changed during scene extraction".into());
+        }
+        if items.iter().any(|item| item.skeleton.is_some()) {
+            return Err("owned view extraction currently requires rigid meshes".into());
+        }
+        items.sort_unstable_by_key(|item| node_order(item.node_handle));
+        let mut lights = Vec::new();
+        ExtractedScene::append_active_lights(scene, &mut lights, |_| true);
+        Ok(Self {
+            items,
+            lights,
+            background: scene.background.mode.clone(),
+            environment: scene.environment.clone(),
+            shader_defines: scene.shader_defines().clone(),
+            origin: scene.origin_token(),
+            topology_epoch: frame.mutations().topology_epoch,
+            items_examined: status.items_examined,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct OwnedWorldHistory {
+    origin: Option<myth_scene::OriginToken>,
+    matrices: FxHashMap<NodeHandle, Mat4>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -621,6 +682,8 @@ impl ExtractedScene {
             origin_token: None,
             material_fact_scratch: MaterialFactScratch::default(),
             submitted_world_history: SubmittedWorldHistoryMarker::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            owned_history: OwnedWorldHistory::default(),
             render_world_scratch_underutilized_frames: 0,
             gpu_driven_facts_captured: false,
             gpu_driven_synopsis: GpuDrivenWorkloadSynopsis::default(),
@@ -678,6 +741,8 @@ impl ExtractedScene {
             origin_token: None,
             material_fact_scratch: MaterialFactScratch::default(),
             submitted_world_history: SubmittedWorldHistoryMarker::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            owned_history: OwnedWorldHistory::default(),
             render_world_scratch_underutilized_frames: 0,
             gpu_driven_facts_captured: false,
             gpu_driven_synopsis: GpuDrivenWorkloadSynopsis::default(),
@@ -810,7 +875,11 @@ impl ExtractedScene {
         // graph arena still owns immutable snapshot borrows. Materialize that
         // result only now, after the previous graph/arena has been cleared and
         // before another Scene domain can become active.
-        let submitted_history_settled = self.commit_marked_submitted_world_history();
+        let submitted_history_settled = self.commit_marked_submitted_world_history().unwrap_or(0);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.owned_history.origin.take().is_some() {
+            self.owned_history.matrices.clear();
+        }
         self.clear();
         self.gpu_driven_facts_captured = capture_gpu_driven_facts;
         #[cfg(feature = "rdg_bench_support")]
@@ -872,7 +941,6 @@ impl ExtractedScene {
                     &mut self.material_fact_scratch,
                     capture_gpu_driven_facts,
                     scene,
-                    camera,
                     assets,
                     &self.submitted_previous_scratch,
                 );
@@ -1109,7 +1177,6 @@ impl ExtractedScene {
                         &mut self.material_fact_scratch,
                         capture_gpu_driven_facts,
                         scene,
-                        camera,
                         assets,
                         &self.submitted_previous_scratch,
                     );
@@ -1180,10 +1247,7 @@ impl ExtractedScene {
 
         self.scene_variants.clear();
 
-        if self.lights.iter().any(|light| light.cast_shadows) {
-            self.scene_defines.set("HAS_SHADOWS", "1");
-            self.scene_variants.insert(SceneFeatures::HAS_SHADOWS);
-        }
+        self.add_shadow_variant();
 
         if scene.ssao.enabled {
             self.scene_defines.set("USE_SSAO", "1");
@@ -1268,8 +1332,18 @@ impl ExtractedScene {
     }
 
     fn extract_lights(&mut self, scene: &Scene, camera: &RenderCamera, max_light_count: usize) {
-        self.lights.reserve(scene.lights.len());
+        Self::append_active_lights(scene, &mut self.lights, |light| {
+            light_is_visible_for_camera(light, camera)
+        });
+        self.sort_lights(camera, max_light_count);
+    }
 
+    fn append_active_lights(
+        scene: &Scene,
+        lights: &mut Vec<ExtractedLight>,
+        mut include: impl FnMut(&ExtractedLight) -> bool,
+    ) {
+        lights.reserve(scene.lights.len());
         for (light, world_matrix) in scene.iter_active_lights() {
             let position = world_matrix.translation.to_vec3();
             let mut direction = world_matrix
@@ -1331,14 +1405,13 @@ impl ExtractedScene {
                 area_half_height,
                 shadow: light.shadow.as_ref().map(ShadowConfig::sanitized),
             };
-
-            if !light_is_visible_for_camera(&extracted_light, camera) {
-                continue;
+            if include(&extracted_light) {
+                lights.push(extracted_light);
             }
-
-            self.lights.push(extracted_light);
         }
+    }
 
+    fn sort_lights(&mut self, camera: &RenderCamera, max_light_count: usize) {
         let visible_light_count = self.lights.len();
         let camera_position = camera.position.to_array().into();
         let (local_light_count, truncated_count) =
@@ -1352,6 +1425,90 @@ impl ExtractedScene {
         }
 
         self.local_light_count = local_light_count;
+    }
+
+    fn add_shadow_variant(&mut self) {
+        if self.lights.iter().any(|light| light.cast_shadows) {
+            self.scene_defines.set("HAS_SHADOWS", "1");
+            self.scene_variants.insert(SceneFeatures::HAS_SHADOWS);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reset_owned_history(&mut self) {
+        self.submitted_world_history.take();
+        self.owned_history.origin = None;
+        self.owned_history.matrices.clear();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn install_owned_inputs(
+        &mut self,
+        mut inputs: OwnedRenderScene,
+        camera: &RenderCamera,
+        elapsed_seconds: f64,
+        max_light_count: usize,
+    ) -> RenderWorldSyncStats {
+        #[cfg(feature = "terrain")]
+        if let Some(start) = self.terrain_item_start.take() {
+            self.render_items.truncate(start);
+            self.terrain_instances.clear();
+            self.terrain_caster_bounds = None;
+        }
+        let previous_submission = self.commit_marked_submitted_world_history();
+        if previous_submission.is_some() {
+            self.owned_history.origin = self.origin_token;
+            self.owned_history.matrices.clear();
+            self.owned_history.matrices.extend(
+                self.render_items
+                    .iter()
+                    .map(|item| (item.node_handle, item.world_matrix)),
+            );
+        }
+        if self.owned_history.origin == Some(inputs.origin) {
+            for item in &mut inputs.items {
+                if let Some(previous) = self.owned_history.matrices.get(&item.node_handle) {
+                    item.prev_world_matrix = *previous;
+                }
+            }
+        }
+
+        self.clear();
+        self.render_world.activate_scene(
+            inputs.origin.scene_id,
+            &mut self.render_items,
+            elapsed_seconds,
+        );
+        // This is a full snapshot. Leave no Scene journal cursor for a later
+        // ordinary view to mistake for up-to-date source authority.
+        self.render_items = inputs.items;
+        self.render_world.commit_owned_snapshot(
+            &self.render_items,
+            inputs.origin.scene_id,
+            inputs.topology_epoch,
+            inputs.items_examined,
+        );
+        self.scene_id = inputs.origin.scene_id;
+        self.origin_token = Some(inputs.origin);
+        self.background = inputs.background;
+        self.envvironment = inputs.environment;
+        self.scene_defines = inputs.shader_defines;
+        self.lights = inputs.lights;
+        self.lights
+            .retain(|light| light_is_visible_for_camera(light, camera));
+        self.sort_lights(camera, max_light_count);
+        self.scene_variants.clear();
+        self.add_shadow_variant();
+        let mut stats = self.render_world.last_stats();
+        stats.submitted_history_settled =
+            u32::try_from(previous_submission.unwrap_or(0)).unwrap_or(u32::MAX);
+        stats.retained_bytes = stats.retained_bytes.saturating_add(
+            self.owned_history
+                .matrices
+                .capacity()
+                .saturating_mul(std::mem::size_of::<NodeHandle>() + std::mem::size_of::<Mat4>()),
+        );
+        stats
     }
 
     fn sync_directional_light_storage_buffer(&mut self) {
@@ -1486,10 +1643,8 @@ impl ExtractedScene {
         self.submitted_world_history.publish(cursor);
     }
 
-    fn commit_marked_submitted_world_history(&mut self) -> usize {
-        let Some(cursor) = self.submitted_world_history.take() else {
-            return 0;
-        };
+    fn commit_marked_submitted_world_history(&mut self) -> Option<usize> {
+        let cursor = self.submitted_world_history.take()?;
         let Some(settled) = self
             .render_world
             .commit_submitted_history(cursor, &mut self.render_items)
@@ -1499,10 +1654,10 @@ impl ExtractedScene {
             // rebuilds from Scene instead of silently advancing history past
             // work which was not part of this submission.
             self.render_world.invalidate_scene_authority();
-            return 0;
+            return None;
         };
         self.gpu_driven_synopsis = self.render_world.synopsis();
-        settled
+        Some(settled)
     }
 
     #[inline]
@@ -1649,7 +1804,6 @@ impl ExtractedScene {
         material_facts: &mut MaterialFactScratch,
         capture_gpu_driven_facts: bool,
         scene: &Scene,
-        _camera: &RenderCamera,
         assets: &AssetServer,
         submitted_previous: &FxHashMap<NodeHandle, Mat4>,
     ) -> RenderItemExtractionStatus {

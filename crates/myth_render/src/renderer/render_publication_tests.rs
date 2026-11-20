@@ -819,4 +819,256 @@ mod render_publication {
             prior = Some(current);
         }
     }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn owned_snapshot_crosses_threads_with_frozen_assets_and_submission_history() {
+        use crate::native_pipeline::NativeRenderWorker;
+        use myth_resources::material::{
+            Material, MaterialPublicationGate, MaterialSettings, MaterialTrait,
+            RenderableMaterialTrait, SharedStorageMaterialBindingSnapshot,
+        };
+        use myth_resources::shader_defines::ShaderDefines;
+        use myth_resources::{BufferRef, ResourceBuilder, SharedBuffer, WgslStructName};
+        use std::any::Any;
+        use std::sync::{Arc, OnceLock};
+
+        #[derive(Debug)]
+        struct SharedColor {
+            unlit: UnlitMaterial,
+            color: Arc<SharedBuffer>,
+        }
+
+        impl MaterialTrait for SharedColor {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        impl RenderableMaterialTrait for SharedColor {
+            fn supports_extracted_rendering(&self) -> bool {
+                true
+            }
+
+            fn shader_name(&self) -> &'static str {
+                "test/owned_view_color"
+            }
+
+            fn shader_template(&self) -> Option<&'static str> {
+                static SOURCE: OnceLock<String> = OnceLock::new();
+                Some(SOURCE.get_or_init(|| {
+                    include_str!("../pipeline/shaders/entry/main/unlit.wgsl").replace(
+                        "return pack_fragment_output(diffuse_color);",
+                        "return pack_fragment_output(diffuse_color * st_color[0]);",
+                    )
+                }))
+            }
+
+            fn publication_gate(&self) -> &MaterialPublicationGate {
+                self.unlit.publication_gate()
+            }
+
+            fn version(&self) -> u64 {
+                self.unlit.version()
+            }
+
+            fn shader_defines(&self) -> ShaderDefines {
+                self.unlit.shader_defines()
+            }
+
+            fn settings(&self) -> MaterialSettings {
+                self.unlit.settings()
+            }
+
+            fn visit_textures(&self, visit: &mut dyn FnMut(&TextureSource)) {
+                self.unlit.visit_textures(visit);
+            }
+
+            fn define_bindings<'a>(&'a self, builder: &mut ResourceBuilder<'a>) {
+                self.unlit.define_bindings(builder);
+                builder.add_shared_storage_buffer(
+                    "color",
+                    &self.color.snapshot(),
+                    true,
+                    wgpu::ShaderStages::FRAGMENT,
+                    Some(WgslStructName::Name("vec4<f32>".into())),
+                );
+            }
+
+            fn uniform_buffer(&self) -> BufferRef {
+                self.unlit.uniform_buffer()
+            }
+
+            fn with_uniform_bytes(&self, visit: &mut dyn FnMut(&[u8])) {
+                self.unlit.with_uniform_bytes(visit);
+            }
+
+            fn shared_storage_binding_snapshot(
+                &self,
+            ) -> Option<SharedStorageMaterialBindingSnapshot> {
+                Some(SharedStorageMaterialBindingSnapshot::new(
+                    self.unlit.canonical_binding_stamp()?,
+                    [self.color.snapshot()],
+                ))
+            }
+        }
+
+        enum Request {
+            Render(OwnedViewSnapshot),
+            Abandon(OwnedViewSnapshot),
+        }
+
+        let make = || init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut ordinary = make();
+        let ordinary_adapter = ordinary.wgpu_ctx().unwrap().adapter_info().unwrap();
+        assert_eq!(ordinary_adapter.backend, wgpu::Backend::Vulkan);
+        let adapter = ordinary_adapter.clone();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.bloom.set_enabled(false);
+        scene.ssao.set_enabled(false);
+        let parent = scene.add_node(Node::new());
+        let pair = Pair::spawn(
+            &mut scene,
+            &assets,
+            parent,
+            Geometry::new_box(0.9, 0.9, 0.3),
+            [[245, 72, 41, 255], [240, 176, 55, 255]],
+        );
+        let color = Arc::new(SharedBuffer::new(
+            Arc::new(vec![[0.9f32, 0.7, 0.8, 1.0]]),
+            Some("owned view color"),
+        ));
+        let base = UnlitMaterial::new(Vec4::ONE);
+        base.set_map(Some(pair.texture));
+        assets.materials.insert_ready(
+            pair.material,
+            Material::new_custom(SharedColor {
+                unlit: base,
+                color: Arc::clone(&color),
+            }),
+        );
+        let nodes = pair.nodes;
+        let worker = NativeRenderWorker::spawn(
+            move || {
+                let renderer = make();
+                assert_eq!(
+                    *renderer.wgpu_ctx().unwrap().adapter_info().unwrap(),
+                    adapter
+                );
+                let depth = depth_buffer(&renderer);
+                Ok((renderer, ViewInstance::new(), depth))
+            },
+            move |(renderer, view, depth), request| match request {
+                Request::Render(snapshot) => {
+                    let output = renderer
+                        .begin_snapshot_view(view, snapshot)?
+                        .add_custom_pass(HookStage::BeforeTransparent, read_depth(depth))
+                        .render_with_output()
+                        .expect("snapshot did not submit");
+                    Ok(Some((output, observe(renderer, depth, nodes))))
+                }
+                Request::Abandon(snapshot) => {
+                    drop(renderer.begin_snapshot_view(view, snapshot)?);
+                    Ok(None)
+                }
+            },
+        )
+        .unwrap();
+        let mut ordinary_view = ViewInstance::new();
+        let ordinary_depth = depth_buffer(&ordinary);
+        let eye = camera(0.0);
+        let mut extractor = OwnedViewExtractor::default();
+        let mut stale = None;
+        let mut prior = None;
+        let mut expected_serial = 0;
+        for tick in 0..=4 {
+            let time = FrameTime {
+                frame_count: tick,
+                ..FrameTime::default()
+            };
+            let source = scene.publish_frame();
+            let id = source.id();
+            let packet = extractor.capture(&source, &eye, &assets, time).unwrap();
+            if tick == 0 {
+                stale = Some(extractor.capture(&source, &eye, &assets, time).unwrap());
+            }
+            if tick == 3 {
+                assert!(
+                    worker
+                        .submit(Request::Abandon(packet))
+                        .unwrap()
+                        .wait()
+                        .unwrap()
+                        .is_none()
+                );
+                drop(source);
+                scene.edit_node(parent).set_position(0.52, -0.24, 0.35);
+                continue;
+            }
+            ordinary
+                .begin_view(&source, &mut ordinary_view, &eye, &assets, time)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&ordinary_depth))
+                .render();
+            let expected = observe(&mut ordinary, &ordinary_depth, nodes);
+            drop(source);
+            match tick {
+                0 => {
+                    assets
+                        .images
+                        .update_dynamic_data(
+                            pair.image,
+                            &pixels([[27, 213, 240, 255], [37, 254, 167, 255]]),
+                        )
+                        .unwrap();
+                }
+                1 => color.publish(Arc::new(vec![[1.0f32, 0.25, 0.5, 1.0]])),
+                2 => {
+                    scene.edit_node(parent).set_position(-0.31, 0.12, 0.2);
+                }
+                4 => pair.remove(&mut scene, &assets),
+                _ => unreachable!(),
+            }
+            let (output, actual) = worker
+                .submit(Request::Render(packet))
+                .unwrap()
+                .wait()
+                .unwrap()
+                .unwrap();
+            expected_serial += 1;
+            assert_eq!(output.scene_frame, id);
+            assert_eq!(output.submission_serial, expected_serial);
+            assert_eq!(
+                actual.color, expected.color,
+                "color mismatch at tick {tick}"
+            );
+            assert_eq!(
+                actual.depth, expected.depth,
+                "depth mismatch at tick {tick}"
+            );
+            assert_eq!(
+                actual.matrices, expected.matrices,
+                "pose history mismatch at tick {tick}"
+            );
+
+            if let Some(previous_color) = prior.replace(actual.color) {
+                assert!(
+                    diff(&previous_color, &expected.color) > 0,
+                    "no visible change at tick {tick}"
+                );
+            }
+        }
+        let error = worker
+            .submit(Request::Render(stale.unwrap()))
+            .unwrap()
+            .wait()
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("older than the last submission"));
+    }
 }

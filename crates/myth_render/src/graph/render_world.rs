@@ -1407,6 +1407,31 @@ pub(crate) struct PersistentRenderWorld {
 }
 
 impl PersistentRenderWorld {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn commit_owned_snapshot(
+        &mut self,
+        records: &Vec<ExtractedRenderItem>,
+        scene_id: u32,
+        topology_epoch: u64,
+        items_examined: usize,
+    ) {
+        self.active.last_stats = RenderWorldSyncStats::default();
+        self.active.invalidate_scene_authority();
+        self.active
+            .note_full_rebuild_reason(RenderWorldFullRebuildReason::SceneExplicit);
+        self.active.commit_full_rebuild(
+            records,
+            scene_id,
+            topology_epoch,
+            false,
+            0,
+            0,
+            false,
+            false,
+            items_examined,
+        );
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             active: RenderWorldDomain::new(),

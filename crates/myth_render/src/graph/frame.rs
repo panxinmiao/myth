@@ -2297,7 +2297,6 @@ impl RenderFrame {
         feature_config: RenderFrameFeatureConfig,
         published_pmrem_max_mip: Option<f32>,
     ) {
-        use crate::core::view::RenderView;
         // ── 1. Extract ─────────────────────────────────────────────────
         let render_world_stats = self.extracted_scene.extract_published(
             scene,
@@ -2335,9 +2334,50 @@ impl RenderFrame {
         } else {
             published_pmrem_max_mip.unwrap_or(desired_env_max_mip)
         };
+        self.finish_world_inputs(camera, render_lists, surface_size, env_max_mip);
+        self.last_render_world_sync_stats = render_world_stats;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_owned_inputs(
+        &mut self,
+        inputs: super::extracted::OwnedRenderScene,
+        camera: &RenderCamera,
+        frame_time: FrameTime,
+        render_lists: &mut RenderLists,
+        surface_size: (u32, u32),
+        max_extracted_lights: usize,
+        clustered_shading: crate::settings::ClusteredShadingMode,
+    ) {
+        self.last_render_world_sync_stats = self.extracted_scene.install_owned_inputs(
+            inputs,
+            camera,
+            f64::from(frame_time.time),
+            max_extracted_lights,
+        );
+        self.view_poses
+            .begin_attempt(self.extracted_scene.scene_id, camera.camera_cut != 0);
+        self.resolve_clustered_lighting(clustered_shading);
+        self.extracted_scene.scene_defines.remove("USE_SSGI");
+        self.extracted_scene.scene_defines.remove("USE_SSR");
+        self.extracted_scene
+            .scene_defines
+            .remove("USE_SCREEN_SPACE_FEATURES");
+        self.finish_world_inputs(camera, render_lists, surface_size, 0.0);
+    }
+
+    fn finish_world_inputs(
+        &mut self,
+        camera: &RenderCamera,
+        render_lists: &mut RenderLists,
+        surface_size: (u32, u32),
+        env_max_mip: f32,
+    ) {
+        use crate::core::view::RenderView;
         self.extracted_scene.prepare_gpu_scene_inputs(env_max_mip);
 
-        // ── 4. Build shadow views (pure math) ──────────────────────────
+        // Build shadow views (pure math).
         render_lists.clear();
         render_lists.active_views.push(
             RenderView::new_main_camera(
@@ -2367,8 +2407,20 @@ impl RenderFrame {
 
         // ── 6. Update light storage buffer with shadow metadata ────────
         Self::update_light_shadow_metadata(&render_lists.active_views, &mut self.extracted_scene);
+    }
 
-        self.last_render_world_sync_stats = render_world_stats;
+    fn resolve_clustered_lighting(
+        &mut self,
+        clustered_shading: crate::settings::ClusteredShadingMode,
+    ) {
+        let active_local_light_count = self.extracted_scene.local_light_count() as u32;
+        // GPU light producers are attached after extraction, so a zero CPU
+        // light count must not override an explicitly enabled cluster policy.
+        if clustered_shading.is_enabled(active_local_light_count) {
+            self.extracted_scene
+                .scene_variants
+                .insert(SceneFeatures::USE_CLUSTERED_SHADING);
+        }
     }
 
     fn resolve_scene_feature_variants(
@@ -2376,19 +2428,7 @@ impl RenderFrame {
         scene: &Scene,
         feature_config: RenderFrameFeatureConfig,
     ) {
-        let active_local_light_count = self.extracted_scene.local_light_count() as u32;
-        // GPU light producers are attached after extraction, so a zero CPU
-        // light count must not override an explicitly enabled cluster policy.
-        let clustered_lighting_enabled = feature_config
-            .clustered_shading
-            .is_enabled(active_local_light_count);
-
-        if clustered_lighting_enabled {
-            self.extracted_scene
-                .scene_variants
-                .insert(SceneFeatures::USE_CLUSTERED_SHADING);
-        }
-
+        self.resolve_clustered_lighting(feature_config.clustered_shading);
         let screen_space_supported = feature_config.render_path.supports_post_processing()
             && feature_config.msaa_samples <= 1;
 

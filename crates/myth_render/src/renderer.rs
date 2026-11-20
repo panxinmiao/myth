@@ -43,6 +43,8 @@ use crate::graph::core::{
 };
 #[cfg(feature = "rdg_bench_support")]
 use crate::graph::core::{RdgGpuFrameTimings, RdgGpuTimingRecorder};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::graph::extracted::{MaterialFactScratch, OwnedRenderScene};
 use crate::graph::frame::{RenderFrameFeatureConfig, RenderLists};
 use crate::graph::gpu_driven_policy::GpuDrivenAutoPolicy;
 use crate::graph::gpu_scene::GpuScene;
@@ -537,6 +539,90 @@ pub struct FrameTime {
     pub delta_time: f32,
     pub frame_count: u64,
 }
+
+/// Producer-side scratch for publishing rigid views before a renderer is borrowed.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct OwnedViewExtractor {
+    material_facts: MaterialFactScratch,
+    material_recipes: ExtractedMaterialRecipes,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OwnedViewExtractor {
+    /// Retains the mesh data, material recipes, texture generations and scene
+    /// settings selected by this publication. The renderer resolves the camera
+    /// for its own target and may consume the packet after the world advances.
+    /// Supports the detached view restrictions of [`Renderer::extract_view`],
+    /// limited to rigid meshes. A full snapshot can cross a native thread.
+    pub fn capture(
+        &mut self,
+        frame: &myth_scene::SceneFrame<'_>,
+        sample: &myth_scene::CameraSample,
+        assets: &AssetServer,
+        frame_time: FrameTime,
+    ) -> Result<OwnedViewSnapshot> {
+        #[cfg(feature = "rdg_bench_support")]
+        let started = web_time::Instant::now();
+        ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
+        let scene = OwnedRenderScene::capture(frame, assets, &mut self.material_facts)
+            .map_err(myth_core::Error::General)?;
+        let selected =
+            ExtractedAssets::capture(assets, &scene.items, &mut self.material_recipes, None)
+                .map_err(myth_core::Error::General)?;
+        Ok(OwnedViewSnapshot {
+            sample: *sample,
+            frame_time,
+            scene,
+            inputs: ExtractedViewInputs::capture(frame, selected),
+            namespace: assets.clone(),
+            hierarchy: frame.scene().last_transform_update_stats(),
+            mutation_journal_bytes: frame
+                .scene()
+                .render_mutation_journal_stats()
+                .estimated_retained_bytes,
+            #[cfg(feature = "rdg_bench_support")]
+            extract_elapsed_ns: started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+        })
+    }
+}
+
+/// A transferable render publication, independent of the authoring scene,
+/// renderer, GPU device, view history and render target.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use = "submit or drop the render publication"]
+pub struct OwnedViewSnapshot {
+    sample: myth_scene::CameraSample,
+    frame_time: FrameTime,
+    scene: OwnedRenderScene,
+    inputs: ExtractedViewInputs,
+    // Keep the storage domain alive and distinguish a new asset namespace
+    // from an old one with coincident handles. Draws use the captured inputs.
+    namespace: AssetServer,
+    hierarchy: myth_scene::TransformUpdateStats,
+    mutation_journal_bytes: usize,
+    #[cfg(feature = "rdg_bench_support")]
+    extract_elapsed_ns: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OwnedViewSnapshot {
+    #[must_use]
+    pub fn frame_id(&self) -> myth_scene::SceneFrameId {
+        self.inputs.frame_id()
+    }
+
+    #[must_use]
+    pub const fn frame_time(&self) -> FrameTime {
+        self.frame_time
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const _: fn() = || {
+    fn assert_transferable<T: Send + 'static>() {}
+    assert_transferable::<OwnedViewSnapshot>();
+};
 
 /// A render attempt whose scene and mesh asset inputs have already been extracted.
 /// It retains the ordinary renderer's per-view caches until submission or abandonment.
@@ -1419,6 +1505,107 @@ impl Renderer {
         .map_err(myth_core::Error::General)?
         .map(ExtractedView)
         .ok_or_else(|| myth_core::Error::General("renderer or target is unavailable".into()))
+    }
+
+    /// Prepares an owned rigid view for an initialized headless renderer.
+    ///
+    /// A view with a submitted output rejects an older publication of the
+    /// same scene on this backend. Starting a fresh view or clearing that
+    /// output (for example via `ViewInstance::restart_sequence`) resets this
+    /// frontier and its transform history. Camera projection and GPU limits
+    /// are resolved on this renderer. Dropping the attempt discards its submission.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_snapshot_view<'r>(
+        &'r mut self,
+        view: &'r mut ViewInstance,
+        packet: OwnedViewSnapshot,
+    ) -> Result<ExtractedView<'r>> {
+        let id = packet.frame_id();
+        if self.headless_texture().is_none() || self.size.0 == 0 || self.size.1 == 0 {
+            return Err(myth_core::Error::General(
+                "owned views require an initialized headless target".into(),
+            ));
+        }
+        if view.backend_matches(self.backend_id)
+            && view.output().is_some_and(|output| {
+                output.scene_frame.scene_id() == id.scene_id()
+                    && output.scene_frame.publication() > id.publication()
+            })
+        {
+            return Err(myth_core::Error::General(
+                "owned view publication is older than the last submission".into(),
+            ));
+        }
+        let camera = self.independent_camera(view, &packet.sample, id.scene_id())?;
+        let view_key = view.id().as_u128();
+        let committed_scene = view.committed_scene();
+        let reset_history = view.output().is_none();
+        let attempt = crate::graph::composer::ViewAttempt(Some(view));
+        let frame_time = packet.frame_time;
+        #[cfg(feature = "frame_timeline")]
+        let trace = self.timeline_keys(id, view_key, frame_time);
+        let state = self.context.as_mut().expect("validated headless renderer");
+        state.graph_storage.clear();
+        state.settle_view_rebinds();
+        state.activate_view(view_key);
+        state.bind_view_domain(&packet.namespace, id.scene_id(), committed_scene);
+        if reset_history {
+            state.render_frame.extracted_scene.reset_owned_history();
+        }
+        let mut camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
+        state
+            .rdg_diagnostics
+            .start_renderer_attempt(frame_time.frame_count);
+        #[cfg(feature = "frame_timeline")]
+        state.rdg_diagnostics.attach_timeline(trace);
+        #[cfg(feature = "rdg_bench_support")]
+        state
+            .rdg_gpu_timings
+            .poll(&state.wgpu_ctx.device, frame_time.frame_count);
+        state.begin_graph(GpuDrivenMode::Off, frame_time);
+        state.set_view_msaa(&camera);
+        let frame_attempt = RdgRendererAttemptGuard::new(&state.rdg_diagnostics);
+        frame_attempt.enter_phase(RdgFramePhase::Extract);
+        state.resource_manager.next_frame();
+        let size = state.wgpu_ctx.size();
+        state.render_frame.install_owned_inputs(
+            packet.scene,
+            &camera,
+            frame_time,
+            &mut state.render_lists,
+            size,
+            max_extracted_light_count(&state.wgpu_ctx.device),
+            self.settings.clustered_shading,
+        );
+        state.render_frame.render_state.update(
+            id.scene_id(),
+            &camera,
+            frame_time,
+            state.resource_manager.frame_index(),
+            size,
+        );
+        if state.render_frame.render_state.temporal_serial() == 1 {
+            camera.camera_cut = 1;
+        }
+        state
+            .rdg_diagnostics
+            .record_render_world(render_world_snapshot(
+                packet.hierarchy,
+                packet.mutation_journal_bytes,
+                state.render_frame.last_render_world_sync_stats(),
+            ));
+        #[cfg(feature = "rdg_bench_support")]
+        state
+            .rdg_diagnostics
+            .record_deferred_extract_elapsed(packet.extract_elapsed_ns);
+        frame_attempt.hand_off();
+        let Ok(composer) = self.compose_view(attempt, camera, frame_time, |_, namespace, cache| {
+            Ok::<_, std::convert::Infallible>((
+                packet.inputs.with_skins(&cache.skin_poses),
+                namespace,
+            ))
+        });
+        Ok(ExtractedView(composer))
     }
 
     /// Extract all requested CPU-direct views of one publication before
