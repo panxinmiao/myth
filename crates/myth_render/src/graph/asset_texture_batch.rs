@@ -450,7 +450,6 @@ impl AssetTextureBatch {
     }
 
     #[must_use]
-    #[cfg(test)]
     pub(crate) fn id(&self, handle: TextureHandle) -> Option<AssetTextureBatchId> {
         self.texture_lookup.get(&handle).copied()
     }

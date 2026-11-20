@@ -3419,6 +3419,39 @@ impl<'a> RenderGraph<'a> {
         Some(super::AssetTextureRead { node, snapshot })
     }
 
+    /// Imports a texture already selected by this attempt's canonical asset
+    /// batch. The sampler comes from the same retained texture generation.
+    ///
+    /// This is usable by custom hooks on extracted views without reopening the
+    /// AssetServer. Unselected or unavailable textures return `None`. A
+    /// consumer must declare a read and check the physical view in prepare.
+    pub fn import_selected_texture_asset(
+        &mut self,
+        name: &'static str,
+        handle: myth_assets::TextureHandle,
+    ) -> Option<(
+        super::AssetTextureRead,
+        myth_resources::texture::TextureSampler,
+    )> {
+        let plans = &self.storage.asset_texture_plans;
+        let owner_plan = plans.id(handle)?;
+        let snapshot = plans.state(owner_plan)?.ready?;
+        let sampler = plans.ready_owners(owner_plan, snapshot)?.0.sampler;
+        let node = if let Some(ready) = self.planned_asset_texture_ready(owner_plan) {
+            ready
+        } else {
+            let imported = self.import_planned_asset_texture(name, owner_plan, snapshot);
+            let ready = crate::graph::passes::mipmap::MipmapFeature::add_asset_texture_to_graph_raw(
+                self,
+                imported,
+                snapshot.generate_mipmaps && snapshot.mip_count > 1,
+            );
+            self.set_planned_asset_texture_ready(owner_plan, ready);
+            ready
+        };
+        Some((super::AssetTextureRead { node, snapshot }, sampler))
+    }
+
     /// Import one exact CPU-only asset snapshot as a lazy external, non-root
     /// texture. A live read of this root is the materialization demand; the
     /// post-DPE graph batch fills its frame slot before any PassNode prepare
@@ -8836,6 +8869,74 @@ mod tests {
             allocation
         );
         assert!(resource_manager.asset_texture_binding_matches_snapshot(third));
+    }
+
+    #[test]
+    fn selected_texture_import_reuses_frozen_sampler_and_mip_dependency() {
+        use myth_assets::AssetServer;
+        use myth_resources::{Image, ImageDimension, PixelFormat, Texture};
+
+        let assets = AssetServer::new();
+        let image = assets.images.add(Image::new(
+            4,
+            4,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(vec![255; 4 * 4 * 4]),
+        ));
+        let make_texture = |filter| {
+            let mut texture = Texture::new_2d(Some("selected graph asset"), image);
+            texture.generate_mipmaps = true;
+            texture.sampler.mag_filter = filter;
+            texture
+        };
+        let selected = assets.textures.add(make_texture(wgpu::FilterMode::Nearest));
+        let unselected = assets.textures.add(make_texture(wgpu::FilterMode::Linear));
+        let pending = assets.textures.reserve();
+
+        let mut storage = GraphStorage::new();
+        let arena = FrameArena::new();
+        let mut graph = begin_test_frame(&mut storage, &arena);
+        graph.storage.asset_texture_plans.request(selected);
+        graph.storage.asset_texture_plans.request(pending);
+        graph.storage.asset_texture_plans.capture_requested(&assets);
+        assets
+            .textures
+            .update(selected, make_texture(wgpu::FilterMode::Linear))
+            .unwrap();
+        assets
+            .textures
+            .insert_ready(pending, make_texture(wgpu::FilterMode::Linear));
+
+        let (first, sampler) = graph
+            .import_selected_texture_asset("First", selected)
+            .unwrap();
+        assert_eq!(sampler.mag_filter, wgpu::FilterMode::Nearest);
+        assert!(first.sampler_exact(&assets).is_none());
+        assert!(first.mip_count() > 1);
+        let (second, same_sampler) = graph
+            .import_selected_texture_asset("Second", selected)
+            .unwrap();
+        assert_eq!(first.node(), second.node());
+        assert_eq!(sampler, same_sampler);
+        assert!(
+            graph
+                .import_selected_texture_asset("Pending", pending)
+                .is_none()
+        );
+        assert!(
+            graph
+                .import_selected_texture_asset("Unselected", unselected)
+                .is_none()
+        );
+        graph.add_pass("Selected consumer", |builder| {
+            builder.read_texture(first.node());
+            builder.mark_side_effect();
+            (MockExec, ())
+        });
+        graph.compile_topology();
+        assert_eq!(graph.storage.execution_queue.len(), 2);
     }
 
     #[test]
