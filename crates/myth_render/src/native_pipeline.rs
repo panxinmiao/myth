@@ -32,7 +32,7 @@
 //! # }
 //! ```
 
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 
 use myth_core::{Error, Result};
@@ -228,19 +228,7 @@ impl<W, I> WorldWorker<W, I> {
 
     fn stop(&mut self) -> Result<()> {
         self.requests.take();
-        if let Some(thread) = self.thread.take()
-            && let Err(panic) = thread.join()
-        {
-            let reason = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("unknown panic payload");
-            return Err(Error::General(format!(
-                "world update worker panicked: {reason}"
-            )));
-        }
-        Ok(())
+        join_worker(self.thread.take(), "world update worker")
     }
 }
 
@@ -248,6 +236,144 @@ impl<W, I> Drop for WorldWorker<W, I> {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+/// A dedicated owner thread for a renderer and its view state.
+///
+/// At most one packet waits while another is being rendered. Packets run in
+/// order. The owner state is created and destroyed on the worker and need not
+/// be `Send`. Keep scene publication on the caller and send owned render data.
+pub struct NativeRenderWorker<P, R> {
+    requests: Option<SyncSender<RenderRequest<P, R>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct RenderRequest<P, R> {
+    packet: P,
+    reply: SyncSender<Result<R>>,
+}
+
+/// The result of consuming one packet. It carries whatever receipt the render
+/// callback returns. GPU completion or presentation requires a separate witness.
+#[must_use]
+pub struct NativeRenderReceipt<R>(Receiver<Result<R>>);
+
+impl<R> NativeRenderReceipt<R> {
+    /// Wait for the render callback result. Dropping a receipt leaves the
+    /// accepted packet in the queue and never blocks the render thread.
+    pub fn wait(self) -> Result<R> {
+        self.0
+            .recv()
+            .map_err(|_| Error::General("render worker stopped before replying".into()))?
+    }
+}
+
+impl<P: Send + 'static, R: Send + 'static> NativeRenderWorker<P, R> {
+    /// Start the render worker and wait until its owner state is initialized.
+    pub fn spawn<C>(
+        initialize: impl FnOnce() -> Result<C> + Send + 'static,
+        mut render: impl FnMut(&mut C, P) -> Result<R> + Send + 'static,
+    ) -> Result<Self> {
+        let (requests, pending) = mpsc::sync_channel::<RenderRequest<P, R>>(1);
+        let (ready, initialized) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("myth-render".into())
+            .spawn(move || {
+                let mut owner = match initialize() {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                drop(ready);
+                while let Ok(request) = pending.recv() {
+                    let result = render(&mut owner, request.packet);
+                    let _ = request.reply.send(result);
+                }
+            })
+            .map_err(|error| Error::General(format!("could not start render worker: {error}")))?;
+        let mut worker = Self {
+            requests: Some(requests),
+            thread: Some(thread),
+        };
+        match initialized.recv() {
+            Ok(Ok(())) => Ok(worker),
+            Ok(Err(error)) => {
+                worker.stop()?;
+                Err(error)
+            }
+            Err(_) => {
+                worker.stop()?;
+                Err(Error::General(
+                    "render worker stopped before initialization".into(),
+                ))
+            }
+        }
+    }
+
+    /// Submit in FIFO order, waiting for the one queue slot if necessary.
+    pub fn submit(&self, packet: P) -> Result<NativeRenderReceipt<R>> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.requests
+            .as_ref()
+            .expect("running render worker")
+            .send(RenderRequest { packet, reply })
+            .map_err(|_| Error::General("render worker stopped before accepting packet".into()))?;
+        Ok(NativeRenderReceipt(result))
+    }
+
+    /// Try to enqueue immediately, returning the packet if full or disconnected.
+    pub fn try_submit(
+        &self,
+        packet: P,
+    ) -> std::result::Result<NativeRenderReceipt<R>, TrySendError<P>> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.requests
+            .as_ref()
+            .expect("running render worker")
+            .try_send(RenderRequest { packet, reply })
+            .map_err(|error| match error {
+                TrySendError::Full(request) => TrySendError::Full(request.packet),
+                TrySendError::Disconnected(request) => TrySendError::Disconnected(request.packet),
+            })?;
+        Ok(NativeRenderReceipt(result))
+    }
+
+    /// Drain accepted packets, join the worker and report any worker panic.
+    pub fn finish(mut self) -> Result<()> {
+        self.stop()
+    }
+}
+
+impl<P, R> NativeRenderWorker<P, R> {
+    fn stop(&mut self) -> Result<()> {
+        self.requests.take();
+        join_worker(self.thread.take(), "render worker")
+    }
+}
+
+impl<P, R> Drop for NativeRenderWorker<P, R> {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn join_worker(thread: Option<JoinHandle<()>>, name: &str) -> Result<()> {
+    if let Some(thread) = thread
+        && let Err(panic) = thread.join()
+    {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic payload");
+        return Err(Error::General(format!("{name} panicked: {reason}")));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -306,5 +432,61 @@ mod tests {
         .unwrap();
         drop(idle);
         assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn render_worker_owns_state_and_runs_one_waiting_packet_in_order() {
+        use std::{cell::Cell, rc::Rc};
+
+        let (entered, rendering) = mpsc::channel();
+        let (release, ready) = mpsc::channel();
+        let worker = NativeRenderWorker::spawn(
+            || Ok(Rc::new(Cell::new(0))),
+            move |count, packet| {
+                if packet == 1 {
+                    entered.send(thread::current().id()).unwrap();
+                    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                count.set(count.get() + 1);
+                Ok((count.get(), packet))
+            },
+        )
+        .unwrap();
+        let first = worker.submit(1).unwrap();
+        assert_ne!(
+            rendering.recv_timeout(Duration::from_secs(5)).unwrap(),
+            thread::current().id()
+        );
+        let queued = worker.try_submit(2).unwrap();
+        assert!(matches!(worker.try_submit(3), Err(TrySendError::Full(3))));
+        release.send(()).unwrap();
+        assert_eq!(first.wait().unwrap(), (1, 1));
+        assert_eq!(queued.wait().unwrap(), (2, 2));
+        let final_receipt = worker.submit(3).unwrap();
+        worker.finish().unwrap();
+        assert_eq!(final_receipt.wait().unwrap(), (3, 3));
+    }
+
+    #[test]
+    fn render_worker_reports_init_errors_and_drains_abandoned_receipts() {
+        let failed = NativeRenderWorker::spawn(
+            || Err::<(), _>(Error::General("failed renderer setup".into())),
+            |_, (): ()| Ok(()),
+        );
+        assert!(matches!(failed, Err(err) if err.to_string().contains("failed renderer setup")));
+
+        let (rendered, packets) = mpsc::channel();
+        let worker = NativeRenderWorker::spawn(
+            || Ok(()),
+            move |_, packet| {
+                rendered.send(packet).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        drop(worker.submit(1).unwrap());
+        drop(worker.submit(2).unwrap());
+        worker.finish().unwrap();
+        assert_eq!(packets.into_iter().collect::<Vec<_>>(), [1, 2]);
     }
 }
