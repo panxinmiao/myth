@@ -574,9 +574,10 @@ pub struct Scene {
     pub morph_weights: SceneStorage<SparseSecondaryMap<NodeHandle, Vec<f32>>>,
     /// Animation mixer components (sparse, only character roots have animations)
     pub animation_mixers: SparseSecondaryMap<NodeHandle, AnimationMixer, FxBuildHasher>,
-    /// Sample ordinary mixers on the current Rayon pool, then apply their poses in
-    /// scene iteration order. Defaults to serial evaluation. Sequence evaluation
-    /// and behavior callbacks remain on the world thread.
+    /// Allow ordinary mixers to sample on the current Rayon pool when enough
+    /// pose work is available, then apply their poses in scene iteration order.
+    /// Defaults to serial evaluation. Sequence evaluation and behavior callbacks
+    /// remain on the world thread.
     #[cfg(all(feature = "parallel_animation", not(target_arch = "wasm32")))]
     pub parallel_animation_sampling: bool,
     /// Update sufficiently dense forests of disjoint dirty subtrees on the current

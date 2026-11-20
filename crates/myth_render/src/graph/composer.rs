@@ -1312,7 +1312,17 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
     /// 4. **Present** — present swap-chain (windowed only)
     ///
     /// Consumes `self`; the composer cannot be reused after render.
-    pub fn render(mut self) {
+    pub fn render(self) {
+        self.render_impl(None);
+    }
+
+    pub(crate) fn render_with_output(self) -> Option<crate::view::ViewOutput> {
+        let mut output = None;
+        self.render_impl(Some(&mut output));
+        output
+    }
+
+    fn render_impl(mut self, view_output_receipt: Option<&mut Option<crate::view::ViewOutput>>) {
         let live_scene = self.ctx.scene.live_scene();
         let world_marker_batches =
             live_scene.map_or(&[][..], myth_scene::Scene::world_marker_batches);
@@ -5182,7 +5192,11 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     self.frame_config.height,
                     kind,
                 );
-                *self.ctx.submitted_output = view.output();
+                let submitted = view.output();
+                *self.ctx.submitted_output = submitted;
+                if let Some(receipt) = view_output_receipt {
+                    *receipt = submitted;
+                }
             } else {
                 *self.ctx.submitted_output = None;
             }

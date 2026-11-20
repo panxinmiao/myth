@@ -10,16 +10,23 @@ use super::*;
 #[cfg(all(feature = "parallel_animation", not(target_arch = "wasm32")))]
 #[test]
 fn shared_rig_targets_keep_mixer_order_restoration_and_sequence_ownership() {
-    use glam::Quat;
+    use glam::{Quat, Vec3};
     use myth_animation::AnimationEvent;
 
-    for parallel in [false, true] {
+    // Exercise the configured serial fallback and a crowd-sized track workload
+    // that uses Rayon on a multi-worker pool.
+    for (parallel, extra_bones) in [(false, 2_046), (true, 0), (true, 2_046)] {
         let mut scene = Scene::new();
         scene.parallel_animation_sampling = parallel;
         let shared = scene.add_node(crate::Node::new());
-        scene
-            .rest_transforms
-            .insert(shared, crate::Transform::default());
+        let bones: Vec<_> = std::iter::once(shared)
+            .chain((0..extra_bones).map(|_| scene.add_node(crate::Node::new())))
+            .collect();
+        for &bone in &bones {
+            scene
+                .rest_transforms
+                .insert(bone, crate::Transform::default());
+        }
         scene.rest_morph_weights.insert(shared, vec![0.0]);
         let mut poses = BTreeMap::new();
         for (rotation, weight) in [
@@ -50,10 +57,21 @@ fn shared_rig_targets_keep_mixer_order_restoration_and_sequence_ownership() {
                     )),
                 ),
             ];
+            let extra_channels = (0..extra_bones).map(|_| {
+                (
+                    TargetPath::Translation,
+                    TrackData::Vector3(KeyframeTrack::new(
+                        vec![0.0, 1.0],
+                        vec![Vec3::X; 2],
+                        InterpolationMode::Step,
+                    )),
+                )
+            });
             let mut clip = AnimationClip::new(
                 "pose".into(),
                 channels
                     .into_iter()
+                    .chain(extra_channels)
                     .map(|(target, data)| Track {
                         meta: TrackMeta {
                             path: Vec::new(),
@@ -72,14 +90,15 @@ fn shared_rig_targets_keep_mixer_order_restoration_and_sequence_ownership() {
                 .enumerate()
                 .map(|(track_index, track)| TrackBinding {
                     track_index,
-                    bone_index: 0,
+                    // The rotation and morph tracks share the first bone.
+                    bone_index: track_index.saturating_sub(1),
                     target: track.meta.target,
                 })
                 .collect();
             let mut mixer = AnimationMixer::new();
             mixer.set_rig(Rig {
-                bones: vec![shared],
-                bone_paths: vec![vec![]],
+                bones: bones.clone(),
+                bone_paths: vec![vec![]; bones.len()],
             });
             mixer.add_action(action);
             mixer.play("pose");

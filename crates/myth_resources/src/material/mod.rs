@@ -708,6 +708,18 @@ pub trait RenderableMaterialTrait: MaterialTrait {
     fn supports_forward_opaque_depth(&self) -> bool {
         false
     }
+    /// Opts a custom opaque material into independent view extraction.
+    ///
+    /// Its complete material state must be captured through this trait under
+    /// the publication gate. Bindings may use the material's owned primary
+    /// uniform, asset textures, and read-only shared storage. For shared
+    /// storage, report the exact ordered tail via
+    /// [`Self::shared_storage_binding_snapshot`]. Publish correlated shared
+    /// buffers together before extracting views. The renderer validates the
+    /// binding shape and rejects mixed generations of a shared owner in a batch.
+    fn supports_extracted_rendering(&self) -> bool {
+        false
+    }
     /// The opaque shader only emits depth 0 (the reverse-Z far plane). A
     /// non-writing GreaterEqual background can be drawn amid depth producers.
     fn is_opaque_far_background(&self) -> bool {
@@ -1095,6 +1107,13 @@ impl MaterialTrait for MaterialType {
 }
 
 impl RenderableMaterialTrait for MaterialType {
+    fn supports_extracted_rendering(&self) -> bool {
+        match self {
+            Self::Custom(material) => material.supports_extracted_rendering(),
+            Self::Unlit(_) | Self::Phong(_) | Self::Physical(_) => true,
+        }
+    }
+
     fn supports_forward_opaque_depth(&self) -> bool {
         match self {
             Self::Custom(material) => material.supports_forward_opaque_depth(),

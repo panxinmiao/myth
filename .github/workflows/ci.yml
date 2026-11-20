@@ -101,6 +101,13 @@ jobs:
       - name: Run Gaussian SOG v2 conformance
         run: cargo test --locked -p myth_assets --no-default-features --features 3dgs-sog
 
+      - name: Run native parallel scene and frame worker tests
+        env:
+          RAYON_NUM_THREADS: '2'
+        run: |
+          cargo test --locked -p myth_scene --features parallel_animation,parallel_transforms --lib --test parallel_transforms
+          cargo test --locked -p myth_render --features rdg_bench_support,parallel_animation,parallel_transforms --lib native_pipeline
+
       # The Python bindings have their own workspace and are not covered by
       # checks or tests run against the root Cargo workspace.
       - name: Check Python bindings
@@ -159,7 +166,7 @@ jobs:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 
       - name: Check WASM with Meshopt Feature
-        run: cargo check --target wasm32-unknown-unknown --features gltf-meshopt
+        run: cargo check --target wasm32-unknown-unknown --features gltf-meshopt,parallel_animation,parallel_transforms
 
       - name: Check Gaussian asset loaders on WASM
         run: cargo check --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs-npz,3dgs-spz,3dgs-sog,http

@@ -31,7 +31,7 @@ mod outline_tests;
 
 use crate::core::binding::GlobalBindGroupCache;
 use crate::core::gpu::Tracked;
-use crate::graph::asset_frame::{ExtractedAssets, ExtractedMaterialRecipes};
+use crate::graph::asset_frame::{ExtractedAssetBatch, ExtractedAssets, ExtractedMaterialRecipes};
 use crate::graph::composer::ComposerContext;
 use crate::graph::core::allocator::TransientPool;
 use crate::graph::core::arena::FrameArena;
@@ -549,16 +549,27 @@ impl<'r> ExtractedView<'r> {
         self.0.render();
     }
 
-    #[cfg(all(test, feature = "rdg_bench_support", not(target_arch = "wasm32")))]
-    fn render_with_acquire_timeout(self) {
-        Self(self.0.with_forced_surface_acquisition_failure(
-            crate::graph::core::RdgSurfaceAcquireFailure::Timeout,
-        ))
-        .render();
+    /// Renders the view and returns the output published by this submission.
+    ///
+    /// Returns `None` if this attempt did not submit, even when an earlier
+    /// attempt left an image in the target. Surface outputs describe a frame
+    /// already presented by the renderer.
+    #[must_use]
+    pub fn render_with_output(self) -> Option<ViewOutput> {
+        self.0.render_with_output()
     }
 
     #[cfg(all(test, feature = "rdg_bench_support", not(target_arch = "wasm32")))]
-    fn add_custom_pass(
+    fn render_with_acquire_timeout(self) -> Option<ViewOutput> {
+        Self(self.0.with_forced_surface_acquisition_failure(
+            crate::graph::core::RdgSurfaceAcquireFailure::Timeout,
+        ))
+        .render_with_output()
+    }
+
+    /// Adds a graph pass to this extracted view. Capture any pass inputs in
+    /// the hook. The detached view provides no live authoring Scene to passes.
+    pub fn add_custom_pass(
         self,
         stage: crate::graph::core::HookStage,
         hook: impl FnOnce(
@@ -605,6 +616,28 @@ impl ExtractedViews<'_, '_> {
         let index = (self.next..self.views.len()).find(|&i| self.views[i].inputs.is_some())?;
         self.next = index + 1;
         self.take_view(index)
+    }
+
+    /// Borrows the shared headless target if it still holds this output.
+    ///
+    /// Use the receipt from [`ExtractedView::render_with_output`] and submit
+    /// any GPU copy before rendering another view in the batch.
+    #[must_use]
+    pub fn headless_output(&self, output: ViewOutput) -> Option<&wgpu::Texture> {
+        if self.renderer.is_output_current(output) {
+            self.renderer.headless_texture()
+        } else {
+            None
+        }
+    }
+
+    /// Reads the current headless output and waits for the transfer to finish.
+    /// A stale receipt or a surface output returns `Ok(None)`.
+    pub fn readback_output(&mut self, output: ViewOutput) -> Result<Option<Vec<u8>>> {
+        if self.headless_output(output).is_none() {
+            return Ok(None);
+        }
+        self.renderer.readback_pixels().map(Some)
     }
 
     /// Begin submission for the view at this extraction index. Each index is
@@ -680,11 +713,6 @@ impl ExtractedViews<'_, '_> {
             },
         );
         Some(ExtractedView(composer))
-    }
-
-    #[cfg(all(test, feature = "rdg_bench_support", not(target_arch = "wasm32")))]
-    fn observe_view(&mut self, index: usize) -> (&mut Renderer, &ViewInstance) {
-        (self.renderer, self.views[index].view.0.as_deref().unwrap())
     }
 }
 
@@ -1314,7 +1342,7 @@ impl Renderer {
     /// Successive extractions reuse unchanged material parameters and pipeline
     /// state. Each extraction selects the texture and image versions it needs.
     /// The current scope is CPU-direct rigid and skinned meshes with opaque
-    /// built-in Physical, Phong, or Unlit materials and CPU-backed geometry.
+    /// built-in or explicitly opted-in custom materials and CPU-backed geometry.
     /// Material textures and joint transforms may change after this call.
     /// The view accepts color or gradient backgrounds. Features requiring live
     /// inputs (for example morph targets, environment maps, and screen-space
@@ -1341,6 +1369,7 @@ impl Renderer {
                     assets,
                     &items.render_items,
                     &mut cache.material_recipes,
+                    None,
                 )?;
                 cache.skin_poses.capture(frame);
                 let settings =
@@ -1393,6 +1422,7 @@ impl Renderer {
             frame_time,
         };
         let renderer = &mut *batch.renderer;
+        let mut batch_assets = ExtractedAssetBatch::default();
         for (view, sample) in views {
             #[cfg(feature = "rdg_bench_support")]
             let started = web_time::Instant::now();
@@ -1436,6 +1466,7 @@ impl Renderer {
                 assets,
                 &state.render_frame.extracted_scene.render_items,
                 &mut state.view_extraction_cache.material_recipes,
+                Some(&mut batch_assets),
             )
             .map(|versions| {
                 state.view_extraction_cache.skin_poses.capture(frame);

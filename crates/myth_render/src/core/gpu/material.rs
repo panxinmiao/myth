@@ -612,6 +612,70 @@ impl PlannedMaterialRecipe {
             )
     }
 
+    pub(crate) fn matches_extracted_storage(
+        &self,
+        current: Option<&SharedStorageMaterialBindingSnapshot>,
+    ) -> bool {
+        match (self.shared_storage.as_ref(), current) {
+            (None, None) => true,
+            (Some(captured), Some(current)) => {
+                captured.primary == current.primary
+                    && captured.storage.len() == current.storage.len()
+                    && captured
+                        .storage
+                        .iter()
+                        .zip(&current.storage)
+                        .all(|(a, b)| a.same_snapshot(b))
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn extracted_primary_uniform(&self) -> Result<&BufferRef, &'static str> {
+        let Some(primary) = self.uniform_buffer.as_ref() else {
+            return Err("extracted material has no primary uniform");
+        };
+        for (index, binding) in self.bindings.iter().enumerate() {
+            match (&binding.resource, &binding.desc) {
+                (
+                    PlannedMaterialBindingResource::Buffer {
+                        buffer,
+                        offset: 0,
+                        size,
+                        data: None,
+                    },
+                    BindingDesc::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        ..
+                    },
+                ) if index == 0
+                    && buffer == primary
+                    && primary.size != 0
+                    && primary
+                        .usage
+                        .contains(wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST)
+                    && size.is_none_or(|size| size == primary.size as u64)
+                    && self.uniform_bytes.len() == primary.size => {}
+                (PlannedMaterialBindingResource::Texture(_), BindingDesc::Texture { .. })
+                    if index > 0 => {}
+                (
+                    PlannedMaterialBindingResource::SharedBuffer(_),
+                    BindingDesc::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        ..
+                    },
+                ) if index > 0 && self.shared_storage.is_some() => {}
+                _ => return Err("extracted material has an unsupported binding"),
+            }
+        }
+        if self.bindings.is_empty() {
+            return Err("extracted material has no primary uniform binding");
+        }
+        Ok(primary)
+    }
+
     fn matches_shared_shape(&self, snapshot: &SharedStorageMaterialBindingSnapshot) -> bool {
         let Some(primary) = self.uniform_buffer.as_ref() else {
             return false;

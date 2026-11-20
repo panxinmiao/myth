@@ -119,8 +119,10 @@ impl<W: Send + 'static, I: Send + 'static> NativeFramePipeline<W, I> {
         self.render_views_and_update_with(views, input, ExtractedViews::render)
     }
 
-    /// Schedules the same update while the caller drives the batch, for example
-    /// to present individual views or abandon a view whose target is unavailable.
+    /// Schedules the same update while the caller drives the batch.
+    /// Use [`ExtractedView::render_with_output`] and
+    /// [`ExtractedViews::headless_output`] to consume individual headless
+    /// outputs before the next view overwrites the target.
     pub fn render_views_and_update_with<'r, 'v, R>(
         &mut self,
         views: ExtractedViews<'r, 'v>,

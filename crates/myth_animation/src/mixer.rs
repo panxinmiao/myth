@@ -282,6 +282,19 @@ impl AnimationMixer {
         }
     }
 
+    #[cfg(all(feature = "parallel_animation", not(target_arch = "wasm32")))]
+    pub(crate) fn pose_track_count(&self, dt: f32) -> usize {
+        if !self.enabled || !self.pose_evaluation_enabled || !(dt * self.time_scale).is_finite() {
+            return 0;
+        }
+        self.active_handles
+            .iter()
+            .filter_map(|&handle| self.actions.get(handle))
+            .filter(|action| action.enabled && action.weight > 0.0)
+            .map(|action| action.clip_binding.bindings.len())
+            .sum()
+    }
+
     // Clocks, events, track cursors and blend buffers belong to this mixer.
     // An early exit must leave its last applied pose and restoration set intact.
     pub(crate) fn sample(&mut self, dt: f32, excluded: &AnimationMask) -> bool {

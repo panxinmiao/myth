@@ -76,6 +76,12 @@ impl Forest {
             return None;
         }
         job_lengths.push(last_len);
+        // Whole subtrees are indivisible. Keep at least one eighth of the
+        // work outside the largest job to help offset the serial gather.
+        let largest_job = job_lengths.iter().copied().max().unwrap_or(0);
+        if parents.len() - largest_job < parents.len().div_ceil(8) {
+            return None;
+        }
         let mut indices = SecondaryMap::with_capacity(nodes.capacity());
         for (key, index) in traversal_indices {
             indices.insert(key, index);

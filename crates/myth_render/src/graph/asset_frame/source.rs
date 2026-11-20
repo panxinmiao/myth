@@ -5,7 +5,8 @@ use myth_assets::{
     storage::AssetStorage,
 };
 use myth_resources::{
-    Geometry, Image, Material, Texture,
+    Geometry, Image, Material, SharedBufferSnapshot, Texture,
+    buffer::BufferRef,
     material::{MaterialType, RenderableMaterialTrait},
     texture::TextureSource,
 };
@@ -17,6 +18,44 @@ use super::ExtractedRenderItem;
 use crate::core::gpu::PlannedMaterialRecipe;
 
 type Selection<H, T> = FxHashMap<H, AssetSnapshot<H, T>>;
+type ExtractedImages = Selection<ImageHandle, Image>;
+
+#[derive(Default)]
+pub(crate) struct ExtractedAssetBatch {
+    images: ExtractedImages,
+    buffers: ExtractedBufferGenerations,
+}
+
+#[derive(Default)]
+struct ExtractedBufferGenerations {
+    uniforms: FxHashMap<u64, BufferRef>,
+    shared: FxHashMap<u64, SharedBufferSnapshot>,
+}
+
+impl ExtractedBufferGenerations {
+    fn retain(&mut self, recipe: &PlannedMaterialRecipe) -> Result<(), String> {
+        // A batch permits reordered submission. A shared GPU buffer must not
+        // be overwritten by an earlier submission at a different generation.
+        let uniform = recipe.extracted_primary_uniform()?;
+        let previous = self
+            .uniforms
+            .entry(uniform.id)
+            .or_insert_with(|| uniform.clone());
+        if previous != uniform {
+            return Err("conflicting material uniform generations in extracted views".into());
+        }
+        for snapshot in recipe.shared_buffers() {
+            let previous = self
+                .shared
+                .entry(snapshot.buffer().id)
+                .or_insert_with(|| snapshot.clone());
+            if !previous.same_snapshot(snapshot) {
+                return Err("conflicting shared storage generations in extracted views".into());
+            }
+        }
+        Ok(())
+    }
+}
 
 fn select<H: Key, T>(
     storage: &AssetStorage<H, T>,
@@ -76,14 +115,7 @@ impl ExtractedMaterialRecipes {
                 .loaded()
                 .ok_or("material is unavailable during extraction")?;
             let material = loaded.asset();
-            if !matches!(
-                material.data,
-                MaterialType::Physical(_) | MaterialType::Unlit(_) | MaterialType::Phong(_)
-            ) {
-                return Err(
-                    "custom material extraction requires an explicit publication contract".into(),
-                );
-            }
+            let custom = matches!(&material.data, MaterialType::Custom(_));
             let revision = material
                 .publication_gate()
                 .idle_revision()
@@ -94,11 +126,11 @@ impl ExtractedMaterialRecipes {
                 pipeline_version: material.data.version(),
                 publication_revision: revision,
             };
-            if self
+            let cached = self
                 .entries
                 .get(&handle)
-                .is_some_and(|entry| entry.generation == generation)
-            {
+                .filter(|entry| entry.generation == generation);
+            if !custom && cached.is_some() {
                 continue;
             }
             let publication = material
@@ -106,6 +138,20 @@ impl ExtractedMaterialRecipes {
                 .ok_or("material is being edited during extraction")?;
             if publication.revision() != revision {
                 return Err("material content changed during extraction".into());
+            }
+            if custom && !material.data.supports_extracted_rendering() {
+                return Err(
+                    "custom material extraction requires an explicit publication contract".into(),
+                );
+            }
+            let storage = if custom {
+                material.data.shared_storage_binding_snapshot()
+            } else {
+                None
+            };
+            if cached.is_some_and(|entry| entry.recipe.matches_extracted_storage(storage.as_ref()))
+            {
+                continue;
             }
             let mut topology = Vec::new();
             material
@@ -129,6 +175,11 @@ impl ExtractedMaterialRecipes {
                     None,
                 )
                 .map_err(|err| format!("material changed during extraction: {err:?}"))?;
+            if custom && !recipe.matches_extracted_storage(storage.as_ref()) {
+                return Err(
+                    "custom material shared storage changed or disagrees with its bindings".into(),
+                );
+            }
             // capture takes its own read guard. A uniform-only edit between
             // the two reads must not associate these bytes with the old key.
             if material.publication_gate().idle_revision() != Some(generation.publication_revision)
@@ -153,7 +204,7 @@ pub(crate) struct ExtractedAssets {
     geometries: Selection<GeometryHandle, Geometry>,
     materials: Selection<MaterialHandle, Material>,
     textures: Selection<TextureHandle, Texture>,
-    images: Selection<ImageHandle, Image>,
+    images: ExtractedImages,
     recipes: MaterialRecipes,
 }
 
@@ -162,6 +213,7 @@ impl ExtractedAssets {
         source: &AssetServer,
         items: &[ExtractedRenderItem],
         recipes: &mut ExtractedMaterialRecipes,
+        mut batch: Option<&mut ExtractedAssetBatch>,
     ) -> Result<Self, String> {
         let epochs = || {
             [
@@ -223,20 +275,29 @@ impl ExtractedAssets {
         let mut images = FxHashMap::default();
         for texture in textures.values().filter_map(|s| s.loaded()) {
             let handle = texture.asset().image;
-            images
-                .entry(handle)
-                .or_insert_with(|| source.images.snapshot_image(handle));
+            images.entry(handle).or_insert_with(|| {
+                if let Some(batch) = batch.as_deref_mut() {
+                    let snapshot = source
+                        .images
+                        .snapshot_image_reusing(handle, batch.images.get(&handle));
+                    batch.images.insert(handle, snapshot.clone());
+                    snapshot
+                } else {
+                    source.images.snapshot_image(handle)
+                }
+            });
         }
+        let mut view_buffers = ExtractedBufferGenerations::default();
+        let buffers = batch.map_or(&mut view_buffers, |batch| &mut batch.buffers);
         for (handle, entry) in recipes.entries.iter() {
-            if materials[handle]
-                .loaded()
-                .unwrap()
-                .asset()
-                .publication_gate()
-                .idle_revision()
+            let material = materials[handle].loaded().unwrap().asset();
+            if material.publication_gate().idle_revision()
                 != Some(entry.generation.publication_revision)
             {
                 return Err("material content changed during extraction".into());
+            }
+            if matches!(&material.data, MaterialType::Custom(_)) {
+                buffers.retain(&entry.recipe)?;
             }
         }
         let after = epochs();

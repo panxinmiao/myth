@@ -2496,6 +2496,7 @@ dependencies = [
  "pollster",
  "rand",
  "raw-window-handle",
+ "rayon",
  "rust-embed",
  "rustc-hash 2.1.2",
  "serde",

@@ -5,7 +5,9 @@
 //! per-draw `Arc` reference-count traffic while still closing asset ABA gaps.
 
 mod source;
-pub(crate) use source::{ExtractedAssets, ExtractedMaterialRecipes, RenderAssetSource};
+pub(crate) use source::{
+    ExtractedAssetBatch, ExtractedAssets, ExtractedMaterialRecipes, RenderAssetSource,
+};
 
 use std::{num::NonZeroU32, sync::Arc};
 

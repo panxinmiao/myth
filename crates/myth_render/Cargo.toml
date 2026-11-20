@@ -59,6 +59,9 @@ web-sys = { workspace = true, features = ["Location", "Navigator", "UrlSearchPar
 pollster = { workspace = true }
 rust-embed = { workspace = true, features = ["debug-embed"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rayon = { workspace = true }
+
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = { workspace = true }
 

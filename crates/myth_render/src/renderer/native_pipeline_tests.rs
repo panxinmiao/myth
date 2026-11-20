@@ -4,7 +4,7 @@ mod native_pipeline {
     use super::*;
     use crate::graph::core::RenderGraph;
     use crate::native_pipeline::{NativeFrameMode, NativeFramePipeline};
-    use myth_scene::{SceneFrameId, SkeletonKey};
+    use myth_scene::SkeletonKey;
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, ThreadId};
     use std::time::{Duration, Instant};
@@ -198,19 +198,16 @@ mod native_pipeline {
     impl SubmittedViews {
         fn capture(
             &mut self,
-            renderer: &mut Renderer,
+            renderer: &Renderer,
             depth: &wgpu::Buffer,
             probe: &PaletteProbe,
             tick: u64,
-            view: &ViewInstance,
             view_index: usize,
-            frame: SceneFrameId,
+            output: ViewOutput,
+            color: Vec<u8>,
         ) {
             let ticks = [tick, self.last[view_index].unwrap_or(tick)];
-            let output = view.output().unwrap();
-            assert_eq!(output.scene_frame, frame);
-            let serial = view.submission_serial();
-            assert_eq!(serial, output.submission_serial);
+            let serial = output.submission_serial;
             let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
             assert!(diagnostics.queue_submitted());
             assert_eq!(diagnostics.render_world().render_item_count(), 1024);
@@ -219,7 +216,6 @@ mod native_pipeline {
             let instances = mesh.cpu_instances;
             assert_eq!((draws, instances), (1024, 1024));
             let poses = probe.observe(renderer, ticks);
-            let color = renderer.readback_pixels().unwrap();
             let pixels = (SIZE * SIZE * 4) as usize;
             assert_eq!(color.len(), pixels);
             let pitch = (SIZE * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) as usize;
@@ -234,7 +230,7 @@ mod native_pipeline {
                 tick,
                 view: view_index,
                 serial,
-                publication: frame.publication(),
+                publication: output.scene_frame.publication(),
                 color,
                 depth,
                 draws,
@@ -243,7 +239,7 @@ mod native_pipeline {
             });
             self.last[view_index] = Some(tick);
             self.serials[view_index] += 1;
-            assert_eq!(view.submission_serial(), self.serials[view_index]);
+            assert_eq!(serial, self.serials[view_index]);
         }
     }
 
@@ -268,6 +264,13 @@ mod native_pipeline {
         let rigs = world.skeletons.len();
         #[cfg(feature = "parallel_transforms")]
         let transform_mode = world.scene.parallel_world_transforms;
+        #[cfg(feature = "parallel_transforms")]
+        let transform_pool = transform_mode.then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap()
+        });
         #[cfg(feature = "parallel_transforms")]
         let mut transform_jobs = 0;
         world.update(0);
@@ -310,25 +313,35 @@ mod native_pipeline {
             });
         }
         let mut pipeline = NativeFramePipeline::new(mode, world, move |world, tick| {
+            let update = |world: &mut PipelineScene| {
+                // Install from the world-update callback so this test is
+                // independent of the process-wide Rayon worker count.
+                #[cfg(feature = "parallel_transforms")]
+                if let Some(pool) = &transform_pool {
+                    pool.install(|| world.update(tick));
+                    return;
+                }
+                world.update(tick);
+            };
             if batch_probe && tick == 1 {
                 render_rx
                     .lock()
                     .unwrap()
                     .recv_timeout(TIMEOUT)
                     .expect("first view must enter its graph");
-                world.update(tick);
+                update(world);
                 ack.send(thread::current().id()).unwrap();
             } else if probe && tick == PROBE_FRAME + 1 {
                 started_rx
                     .recv_timeout(TIMEOUT)
                     .expect("render N must enter its graph while update N+1 is active");
                 let begin = Instant::now();
-                world.update(tick);
+                update(world);
                 done_tx
                     .send((thread::current().id(), begin, Instant::now()))
                     .unwrap();
             } else {
-                world.update(tick);
+                update(world);
             }
         })
         .unwrap();
@@ -350,6 +363,7 @@ mod native_pipeline {
             palettes.record(frame.scene(), &world.skeletons, tick);
             let id = frame.id();
             if batched {
+                let view_ids = views.each_ref().map(|view| view.id());
                 let outputs = views.each_ref().map(|v| v.output());
                 if tick == 4 {
                     // Reject view 1 after the supported view 0 has been visited.
@@ -397,6 +411,7 @@ mod native_pipeline {
                         drop(batch.take_view(1).unwrap());
                         assert!(batch.take_view(1).is_none());
                     }
+                    let mut previous_output = None;
                     for &v in views_for_tick(tick) {
                         let view = batch.take_view(v).unwrap();
                         let view = if batch_probe && tick == 0 {
@@ -407,9 +422,15 @@ mod native_pipeline {
                         } else {
                             view.add_custom_pass(HookStage::BeforeTransparent, read_depth(&tap))
                         };
-                        view.render();
-                        let (renderer, view) = batch.observe_view(v);
-                        submitted.capture(renderer, &tap, &palettes, tick, view, v, id);
+                        let output = view.render_with_output().unwrap();
+                        assert_eq!(output.scene_frame, id);
+                        assert_eq!(output.view_id, view_ids[v]);
+                        if let Some(previous) = previous_output.replace(output) {
+                            assert!(batch.headless_output(previous).is_none());
+                            assert!(batch.readback_output(previous).unwrap().is_none());
+                        }
+                        let color = batch.readback_output(output).unwrap().unwrap();
+                        submitted.capture(batch.renderer, &tap, &palettes, tick, v, output, color);
                     }
                     // At tick 6 view 0 submits, while view 1 is still pending when the batch drops.
                 };
@@ -451,12 +472,16 @@ mod native_pipeline {
             }
             let (&final_view, earlier) = views_for_tick(tick).split_last().unwrap();
             for &v in earlier {
-                renderer
+                let output = renderer
                     .extract_view(&frame, &mut views[v], &cameras[v], &world.assets, time)
                     .unwrap()
                     .add_custom_pass(HookStage::BeforeTransparent, read_depth(&tap))
-                    .render();
-                submitted.capture(&mut renderer, &tap, &palettes, tick, &views[v], v, id);
+                    .render_with_output()
+                    .unwrap();
+                assert_eq!(output.scene_frame, id);
+                assert_eq!(views[v].output(), Some(output));
+                let color = renderer.readback_pixels().unwrap();
+                submitted.capture(&renderer, &tap, &palettes, tick, v, output, color);
             }
             let v = final_view;
             let mut pending = renderer
@@ -484,12 +509,18 @@ mod native_pipeline {
             } else {
                 pending = pending.add_custom_pass(HookStage::BeforeTransparent, read_depth(&tap));
             }
-            if tick + 1 < FRAMES {
-                pipeline.render_and_update(pending, tick + 1).unwrap();
+            let output = if tick + 1 < FRAMES {
+                pipeline
+                    .render_and_update_with(pending, tick + 1, ExtractedView::render_with_output)
+                    .unwrap()
             } else {
-                pending.render();
+                pending.render_with_output()
             }
-            submitted.capture(&mut renderer, &tap, &palettes, tick, &views[v], v, id);
+            .unwrap();
+            assert_eq!(output.scene_frame, id);
+            assert_eq!(views[v].output(), Some(output));
+            let color = renderer.readback_pixels().unwrap();
+            submitted.capture(&renderer, &tap, &palettes, tick, v, output, color);
         }
         pipeline.finish().unwrap();
         #[cfg(feature = "parallel_transforms")]
@@ -497,7 +528,12 @@ mod native_pipeline {
             eprintln!(
                 "WORLD_TRANSFORM_JOBS rigs={rigs} parallel={transform_mode} jobs={transform_jobs}"
             );
-            if !transform_mode {
+            if transform_mode && rigs >= 128 {
+                assert!(
+                    transform_jobs > 0,
+                    "parallel traversal must run for {rigs} rigs"
+                );
+            } else {
                 assert_eq!(transform_jobs, 0);
             }
         }
@@ -781,7 +817,14 @@ mod native_pipeline {
                     if tick == 3 {
                         batch.take_view(1).unwrap().render();
                     } else if tick == 6 {
-                        batch.take_view(0).unwrap().render_with_acquire_timeout();
+                        assert!(
+                            batch
+                                .take_view(0)
+                                .unwrap()
+                                .render_with_acquire_timeout()
+                                .is_none()
+                        );
+                        assert!(batch.headless_output(before.unwrap()).is_some());
                     }
                 }
             }

@@ -901,10 +901,30 @@ impl AssetStorage<ImageHandle, Image> {
     /// guard. Immutable images share their existing allocation.
     #[must_use]
     pub fn snapshot_image(&self, handle: ImageHandle) -> AssetSnapshot<ImageHandle, Image> {
+        self.snapshot_image_reusing(handle, None)
+    }
+
+    /// Reuses a previously frozen image when the current slot still selects
+    /// that generation. Selection and any new pixel copy use the same read guard.
+    #[must_use]
+    pub fn snapshot_image_reusing(
+        &self,
+        handle: ImageHandle,
+        retained: Option<&AssetSnapshot<ImageHandle, Image>>,
+    ) -> AssetSnapshot<ImageHandle, Image> {
         let guard = self.inner.read();
         let loaded = guard.get_loaded(handle).map(|entry| {
             let image = &entry.asset;
-            let asset = if image.is_dynamic() {
+            let asset = if !image.is_dynamic() {
+                Arc::clone(image)
+            } else if let Some(retained) = retained.filter(|old| old.handle() == handle)
+                && let Some(old) = retained.loaded()
+                && old.version == entry.version
+                && old.identity == entry.identity
+                && !old.asset.is_dynamic()
+            {
+                Arc::clone(&old.asset)
+            } else {
                 let mut value = Image::new(
                     image.width,
                     image.height,
@@ -916,8 +936,6 @@ impl AssetStorage<ImageHandle, Image> {
                 value.uuid = image.uuid;
                 value.mip_level_count = image.mip_level_count;
                 Arc::new(value)
-            } else {
-                Arc::clone(image)
             };
             LoadedAssetSnapshot {
                 asset,
@@ -1431,9 +1449,29 @@ mod tests {
         let storage = AssetStorage::<ImageHandle, Image>::new();
         let handle = storage.add(dynamic_image(1));
         let (owner, version, identity) = storage.get_entry_with_identity(handle).unwrap();
-        let snapshot = storage.snapshot_image(handle).into_loaded().unwrap();
+        let first = storage.snapshot_image(handle);
+        let second = storage.snapshot_image_reusing(handle, Some(&first));
+        assert!(Arc::ptr_eq(
+            first.loaded().unwrap().asset(),
+            second.loaded().unwrap().asset()
+        ));
+        drop(second);
 
         storage.update_dynamic_data(handle, &[2; 16]).unwrap();
+        let updated = storage.snapshot_image_reusing(handle, Some(&first));
+        assert_eq!(
+            updated.loaded().unwrap().asset().data().unwrap().as_ref(),
+            &[2; 16]
+        );
+
+        storage.insert_ready(handle, dynamic_image(3));
+        let replaced = storage.snapshot_image_reusing(handle, Some(&first));
+        let replaced = replaced.loaded().unwrap();
+        assert_eq!(replaced.version(), version);
+        assert_ne!(replaced.identity(), identity);
+        assert_eq!(replaced.asset().data().unwrap().as_ref(), &[3; 16]);
+
+        let snapshot = first.into_loaded().unwrap();
         assert_eq!(
             (snapshot.version(), snapshot.identity()),
             (version, identity)

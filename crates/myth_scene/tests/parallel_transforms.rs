@@ -16,17 +16,21 @@ struct Forest {
 
 impl Forest {
     fn new(parallel: bool) -> Self {
+        Self::with_tree_sizes(parallel, [NODES_PER_TREE; ROOTS])
+    }
+
+    fn with_tree_sizes(parallel: bool, sizes: impl IntoIterator<Item = usize>) -> Self {
         let mut scene = Scene::new();
         scene.parallel_world_transforms = parallel;
         let mut roots = Vec::new();
         let mut tree = Vec::new();
-        for index in 0..ROOTS {
+        for (index, size) in sizes.into_iter().enumerate() {
             tree.clear();
             let root = scene.add_node(Node::new());
             roots.push(root);
             tree.push(root);
             scene.edit_node(root).set_position(index as f32, 0.0, 0.0);
-            for joint in 1..NODES_PER_TREE {
+            for joint in 1..size {
                 let child = scene.add_to_parent(Node::new(), tree[(joint - 1) / 2]);
                 scene.edit_node(child).set_position(0.0, 1.0, 0.0);
                 tree.push(child);
@@ -49,6 +53,30 @@ impl Forest {
                 .set_position(index as f32, offset, 0.0);
         }
     }
+}
+
+#[cfg(feature = "scene_bench_support")]
+#[test]
+fn recurring_dominant_subtree_uses_serial_traversal() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let sizes = [3840, 256];
+        let mut serial = Forest::with_tree_sizes(false, sizes);
+        let mut parallel = Forest::with_tree_sizes(true, sizes);
+        compare_flush(&mut serial, &mut parallel, Scene::update_matrix_world);
+
+        // The second edit repeats the same roots and can build a cached plan.
+        for offset in [1.0, 2.0, 3.0] {
+            serial.move_roots(offset);
+            parallel.move_roots(offset);
+            let stats = compare_flush(&mut serial, &mut parallel, Scene::update_matrix_world);
+            assert_eq!(stats.updated_world_matrices, 4097);
+            assert_eq!(stats.parallel_subtree_jobs, 0);
+        }
+    });
 }
 
 fn same_pose(a: &Forest, b: &Forest) {
