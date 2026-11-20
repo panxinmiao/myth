@@ -46,6 +46,21 @@ use slotmap::Key;
 const SPOT_TIGHT_SPHERE_COS_THRESHOLD: f32 = std::f32::consts::FRAC_1_SQRT_2; // ~ 0.70710678, corresponds to a 90-degree outer cone angle
 const LIGHT_SCORE_DISTANCE_FLOOR: f32 = 1.0;
 
+#[inline]
+fn refresh_membership_incrementally() -> bool {
+    #[cfg(feature = "rdg_bench_support")]
+    {
+        static FORCE_FULL_EXTRACT: LazyLock<bool> = LazyLock::new(|| {
+            std::env::var_os("MYTH_TEST_FULL_VISIBILITY_EXTRACT").is_some_and(|value| value == "1")
+        });
+        !*FORCE_FULL_EXTRACT
+    }
+    #[cfg(not(feature = "rdg_bench_support"))]
+    {
+        true
+    }
+}
+
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub(crate) struct MaterialClassification: u8 {
@@ -445,6 +460,8 @@ pub struct ExtractedScene {
     render_world_hierarchy_stack: Vec<NodeHandle>,
     render_world_ordered_changes: Vec<(NodeHandle, myth_scene::SceneMutationFlags)>,
     render_world_changed_sources: Vec<RenderWorldSourceUpdate>,
+    render_world_inserted_items: Vec<ExtractedRenderItem>,
+    render_world_removed_indices: Vec<usize>,
     submitted_previous_scratch: FxHashMap<NodeHandle, Mat4>,
     /// Unique-material transaction scratch. It is cleared only when render
     /// items are actually refreshed, so a static warm frame remains O(1).
@@ -678,6 +695,8 @@ impl ExtractedScene {
             render_world_hierarchy_stack: Vec::new(),
             render_world_ordered_changes: Vec::new(),
             render_world_changed_sources: Vec::new(),
+            render_world_inserted_items: Vec::new(),
+            render_world_removed_indices: Vec::new(),
             submitted_previous_scratch: FxHashMap::default(),
             origin_token: None,
             material_fact_scratch: MaterialFactScratch::default(),
@@ -737,6 +756,8 @@ impl ExtractedScene {
             render_world_hierarchy_stack: Vec::new(),
             render_world_ordered_changes: Vec::new(),
             render_world_changed_sources: Vec::new(),
+            render_world_inserted_items: Vec::new(),
+            render_world_removed_indices: Vec::new(),
             submitted_previous_scratch: FxHashMap::default(),
             origin_token: None,
             material_fact_scratch: MaterialFactScratch::default(),
@@ -903,6 +924,8 @@ impl ExtractedScene {
         self.render_world_hierarchy_stack.clear();
         self.render_world_ordered_changes.clear();
         self.render_world_changed_sources.clear();
+        self.render_world_inserted_items.clear();
+        self.render_world_removed_indices.clear();
         #[cfg(feature = "rdg_bench_support")]
         let detail_started = web_time::Instant::now();
         self.render_world.validate_asset_authority(
@@ -926,7 +949,7 @@ impl ExtractedScene {
         );
 
         match render_world_plan {
-            RenderWorldSyncPlan::FullRebuild(_) => {
+            RenderWorldSyncPlan::FullRebuild(reason) => {
                 self.submitted_previous_scratch.clear();
                 if self.render_world.owns_scene(scene_id) {
                     self.submitted_previous_scratch.extend(
@@ -936,14 +959,56 @@ impl ExtractedScene {
                     );
                 }
                 self.render_items.clear();
-                let extraction = Self::extract_render_items(
-                    &mut self.render_items,
-                    &mut self.material_fact_scratch,
-                    capture_gpu_driven_facts,
-                    scene,
-                    assets,
-                    &self.submitted_previous_scratch,
-                );
+                let known_node_upper_bound = self
+                    .submitted_previous_scratch
+                    .len()
+                    .saturating_add(mutation_batch.entries.len());
+                let can_limit_to_known_nodes = reason == RenderWorldFullRebuildReason::TopologyChanged
+                    && refresh_membership_incrementally()
+                    && self.render_world.has_complete_mesh_membership()
+                    // Indexed candidates need extra key lookups. Use the
+                    // direct traversal when it would visit a similar count.
+                    && known_node_upper_bound.saturating_mul(2) <= scene.meshes.len()
+                    && mutation_batch.entries.iter().any(|entry| {
+                        entry.flags.intersects(
+                            myth_scene::SceneMutationFlags::TOPOLOGY
+                                | myth_scene::SceneMutationFlags::ADDED
+                                | myth_scene::SceneMutationFlags::REMOVED,
+                        )
+                    });
+                let extraction = if can_limit_to_known_nodes {
+                    // A TopologyChanged plan has complete Scene journal coverage.
+                    // An unlisted mesh was previously hidden and must have a
+                    // journal entry to become visible. Re-extract all previous
+                    // sources as well, including the ones with no own entry:
+                    // topology can change their world transforms and skin bounds.
+                    let previous = &self.submitted_previous_scratch;
+                    let nodes = previous.keys().copied().chain(
+                        mutation_batch
+                            .entries
+                            .iter()
+                            .map(|entry| entry.node)
+                            .filter(|node| !previous.contains_key(node)),
+                    );
+                    Self::extract_render_item_candidates(
+                        &mut self.render_items,
+                        &mut self.material_fact_scratch,
+                        capture_gpu_driven_facts,
+                        scene,
+                        assets,
+                        previous,
+                        nodes.map(|node| (node, scene.meshes.get(node))),
+                    )
+                } else {
+                    Self::extract_render_items(
+                        &mut self.render_items,
+                        &mut self.material_fact_scratch,
+                        capture_gpu_driven_facts,
+                        scene,
+                        assets,
+                        &self.submitted_previous_scratch,
+                    )
+                };
                 self.render_items
                     .sort_unstable_by_key(|item| node_order(item.node_handle));
                 #[cfg(feature = "3dgs")]
@@ -1052,32 +1117,47 @@ impl ExtractedScene {
                 #[cfg(feature = "rdg_bench_support")]
                 let detail_started = web_time::Instant::now();
                 let mut structural_fallback = false;
+                let refresh_membership = refresh_membership_incrementally();
                 let geo_guard = assets.geometries.read_lock();
                 let mat_guard = assets.materials.read_lock();
-                for &(node_handle, _mutation_flags) in &self.render_world_ordered_changes {
+                for &(node_handle, _) in &self.render_world_ordered_changes {
                     let source = self.render_world.source_for_node(node_handle);
                     let node = scene.nodes.get(node_handle);
                     let mesh = scene.meshes.get(node_handle);
-                    let active = node.is_some_and(|node| node.visible)
-                        && mesh.is_some_and(|mesh| mesh.visible);
 
                     let Some(source) = source else {
                         #[cfg(feature = "rdg_bench_support")]
                         {
                             preparation.refresh_sources_missing += 1;
                         }
-                        if active {
-                            let assets_ready = mesh.is_some_and(|mesh| {
-                                geo_guard.get_loaded(mesh.geometry).is_some()
-                                    && mat_guard.get_loaded(mesh.material).is_some()
-                            });
-                            if assets_ready {
-                                // The source became eligible while absent from
-                                // the dense table (visibility/material change,
-                                // or an async publication observed in this
-                                // transaction). Rebuild to assign stable dense
-                                // identities deterministically.
-                                structural_fallback = true;
+                        if let (Some(node), Some(mesh)) = (node, mesh)
+                            && node.visible
+                            && mesh.visible
+                        {
+                            if let Some(geometry) = geo_guard.get_loaded(mesh.geometry)
+                                && let Some(material) = mat_guard.get_loaded(mesh.material)
+                            {
+                                if refresh_membership
+                                    && !structural_fallback
+                                    && let Some(material_facts) = self
+                                        .material_fact_scratch
+                                        .capture(mesh.material, material, capture_gpu_driven_facts)
+                                    && let Some(item) = extract_render_item(
+                                        scene,
+                                        node_handle,
+                                        node,
+                                        mesh,
+                                        geometry,
+                                        material,
+                                        material_facts,
+                                        capture_gpu_driven_facts,
+                                        None,
+                                    )
+                                {
+                                    self.render_world_inserted_items.push(item);
+                                } else {
+                                    structural_fallback = true;
+                                }
                             } else {
                                 // The Scene mutation can still be acknowledged:
                                 // this retained latch makes the next asset epoch
@@ -1092,7 +1172,12 @@ impl ExtractedScene {
                     {
                         preparation.refresh_sources_found += 1;
                     }
-                    let Some(previous_item) = self.render_items.get(source.index()).cloned() else {
+                    let Some(previous_item) = self
+                        .render_items
+                        .get(source.index())
+                        .filter(|item| item.node_handle == node_handle)
+                        .cloned()
+                    else {
                         structural_fallback = true;
                         continue;
                     };
@@ -1127,7 +1212,11 @@ impl ExtractedScene {
                         capture_gpu_driven_facts,
                         Some(previous_item.prev_world_matrix),
                     ) else {
-                        structural_fallback = true;
+                        if refresh_membership {
+                            self.render_world_removed_indices.push(source.index());
+                        } else {
+                            structural_fallback = true;
+                        }
                         continue;
                     };
                     let gpu_facts_valid = capture_gpu_driven_facts
@@ -1155,6 +1244,34 @@ impl ExtractedScene {
                                 gpu_facts_valid,
                             });
                     }
+                }
+                let membership_changed = !self.render_world_inserted_items.is_empty()
+                    || !self.render_world_removed_indices.is_empty();
+                if membership_changed && !structural_fallback {
+                    // An interior material publication can race the earlier
+                    // authority validation without changing its storage epoch.
+                    // A refreshed record must agree with retained users of
+                    // the same handle before their dense layouts are joined.
+                    let updated_items =
+                        self.render_world_changed_sources
+                            .iter()
+                            .filter_map(|update| {
+                                let source = self.render_world.source_for_node(update.node)?;
+                                self.render_items.get(source.index())
+                            });
+                    structural_fallback = geometry_asset_epoch
+                        != assets.geometries.global_version()
+                        || material_asset_epoch != assets.materials.global_version()
+                        || self
+                            .render_world_inserted_items
+                            .iter()
+                            .chain(updated_items)
+                            .any(|item| {
+                                !self.render_world.matches_retained_material_authority(
+                                    item,
+                                    capture_gpu_driven_facts,
+                                )
+                            });
                 }
                 self.material_fact_scratch.finish();
                 drop(geo_guard);
@@ -1202,6 +1319,50 @@ impl ExtractedScene {
                     // The conservative rebuild has already completed this
                     // branch's transaction.
                     self.gpu_driven_synopsis = self.render_world.synopsis();
+                } else if membership_changed {
+                    // UpdateTransforms proved complete journal coverage and an
+                    // unchanged topology epoch. Retain the untouched records
+                    // and submit the membership change as a new dense layout.
+                    self.render_world_removed_indices.sort_unstable();
+                    let mut removed = self.render_world_removed_indices.iter().copied().peekable();
+                    let mut index = 0;
+                    self.render_items.retain_mut(|item| {
+                        let keep = removed.next_if_eq(&index).is_none();
+                        index += 1;
+                        if keep && !capture_gpu_driven_facts {
+                            // A previously enriched or partly downgraded table
+                            // can still carry GPU-only facts on retained items.
+                            item.geometry_structure_version = 0;
+                            item.geometry_layout_version = 0;
+                            item.geometry_index_format = None;
+                            item.geometry_index_count = 0;
+                            item.geometry_has_vertex_attributes = false;
+                            item.material_gpu_scene_compatible = false;
+                        }
+                        keep
+                    });
+                    if !self.render_world_inserted_items.is_empty() {
+                        self.render_items
+                            .append(&mut self.render_world_inserted_items);
+                        self.render_items
+                            .sort_unstable_by_key(|item| node_order(item.node_handle));
+                    }
+                    #[cfg(feature = "3dgs")]
+                    self.render_world.rebuild_gaussian_instances(scene, assets);
+                    self.render_world
+                        .note_full_rebuild_reason(RenderWorldFullRebuildReason::TopologyChanged);
+                    let has_unresolved_assets = self.render_world.has_unresolved_assets();
+                    self.render_world.commit_full_rebuild(
+                        &self.render_items,
+                        scene_id,
+                        topology_epoch,
+                        capture_gpu_driven_facts,
+                        geometry_asset_epoch,
+                        material_asset_epoch,
+                        has_unresolved_assets,
+                        false,
+                        self.render_world_ordered_changes.len(),
+                    );
                 } else {
                     #[cfg(feature = "3dgs")]
                     self.render_world.update_gaussian_instances(
@@ -1765,6 +1926,8 @@ impl ExtractedScene {
         self.render_world_hierarchy_stack.shrink_to_fit();
         self.render_world_ordered_changes.shrink_to_fit();
         self.render_world_changed_sources.shrink_to_fit();
+        self.render_world_inserted_items.shrink_to_fit();
+        self.render_world_removed_indices.shrink_to_fit();
         self.submitted_previous_scratch.shrink_to_fit();
         self.material_fact_scratch.shrink_to_fit();
         self.render_world_scratch_underutilized_frames = 0;
@@ -1775,6 +1938,8 @@ impl ExtractedScene {
             || vec_underutilized(&self.render_world_hierarchy_stack)
             || vec_underutilized(&self.render_world_ordered_changes)
             || vec_underutilized(&self.render_world_changed_sources)
+            || vec_underutilized(&self.render_world_inserted_items)
+            || vec_underutilized(&self.render_world_removed_indices)
             || map_underutilized(&self.submitted_previous_scratch)
             || self.material_fact_scratch.is_underutilized();
         if !underutilized {
@@ -1807,12 +1972,35 @@ impl ExtractedScene {
         assets: &AssetServer,
         submitted_previous: &FxHashMap<NodeHandle, Mat4>,
     ) -> RenderItemExtractionStatus {
+        Self::extract_render_item_candidates(
+            render_items,
+            material_facts,
+            capture_gpu_driven_facts,
+            scene,
+            assets,
+            submitted_previous,
+            scene.meshes.iter().map(|(node, mesh)| (node, Some(mesh))),
+        )
+    }
+
+    fn extract_render_item_candidates<'scene>(
+        render_items: &mut Vec<ExtractedRenderItem>,
+        material_facts: &mut MaterialFactScratch,
+        capture_gpu_driven_facts: bool,
+        scene: &'scene Scene,
+        assets: &AssetServer,
+        submitted_previous: &FxHashMap<NodeHandle, Mat4>,
+        candidates: impl IntoIterator<Item = (NodeHandle, Option<&'scene myth_resources::mesh::Mesh>)>,
+    ) -> RenderItemExtractionStatus {
         material_facts.begin();
         let geo_guard = assets.geometries.read_lock();
         let mat_guard = assets.materials.read_lock();
         let mut status = RenderItemExtractionStatus::default();
-        for (node_handle, mesh) in &scene.meshes {
+        for (node_handle, mesh) in candidates {
             status.items_examined = status.items_examined.saturating_add(1);
+            let Some(mesh) = mesh else {
+                continue;
+            };
             let Some(node) = scene.nodes.get(node_handle) else {
                 continue;
             };
@@ -3033,6 +3221,160 @@ mod tests {
         let visible = extract(&mut extracted, &mut scene, &assets);
         assert_eq!(visible.item_count, 1);
         assert_eq!(extracted.render_items[0].node_handle, node);
+    }
+
+    #[test]
+    fn visibility_refresh_reindexes_sources_and_keeps_history_and_pending_assets() {
+        let (assets, mut scene, removed) = loaded_mesh_fixture();
+        let mesh = scene.mesh(removed).expect("mesh missing");
+        let (geometry, material) = (mesh.geometry, mesh.material);
+        let retained = scene.add_mesh(Mesh::new(geometry, material));
+        let restored = scene.add_mesh(Mesh::new(geometry, material));
+        scene.edit_node(restored).set_visible(false);
+        let pending_geometry = assets.geometries.reserve();
+        let pending = scene.add_mesh(Mesh::new(pending_geometry, material));
+        scene.edit_node(pending).set_visible(false);
+        for _ in 0..16 {
+            let hidden = scene.add_mesh(Mesh::new(geometry, material));
+            scene.edit_node(hidden).set_visible(false);
+        }
+        let mut extracted = ExtractedScene::new();
+        extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(extracted.render_items[1].node_handle, retained);
+
+        // Abandon this graph after extracting a newer, unsubmitted transform.
+        scene.edit_node(retained).set_position(3.0, 0.0, 0.0);
+        extract(&mut extracted, &mut scene, &assets);
+        let cursor = extracted.current_test_render_world_cursor();
+        assert!(extracted.acknowledge_render_world_delta(cursor));
+
+        scene.mesh_mut(removed).expect("mesh missing").visible = false;
+        scene.edit_node(restored).set_visible(true);
+        scene.edit_node(pending).set_visible(true);
+        let refreshed = extract(&mut extracted, &mut scene, &assets);
+
+        assert_eq!(refreshed.items_added, 1);
+        assert_eq!(refreshed.items_removed, 1);
+        if super::refresh_membership_incrementally() {
+            assert_eq!(refreshed.items_examined, 3);
+        }
+        assert!(extracted.render_world_delta(cursor).requires_full_rebuild);
+        let [retained_item, restored_item] = extracted.render_items.as_slice() else {
+            panic!("expected two visible render items");
+        };
+        assert_eq!(retained_item.node_handle, retained);
+        assert_eq!(retained_item.prev_world_matrix, super::Mat4::IDENTITY);
+        assert_eq!(
+            retained_item.world_matrix.w_axis.x.to_bits(),
+            3.0_f32.to_bits()
+        );
+        assert_eq!(restored_item.node_handle, restored);
+        assert_eq!(restored_item.prev_world_matrix, restored_item.world_matrix);
+        assert_eq!(
+            extracted
+                .render_world
+                .source_for_node(retained)
+                .map(|source| source.index()),
+            Some(0),
+        );
+        assert_eq!(extracted.render_world.source_for_node(removed), None);
+
+        // The membership commit must preserve the newly observed unresolved
+        // source so the later publication is visible without a Scene edit.
+        assets
+            .geometries
+            .insert_ready(pending_geometry, Geometry::new_box(1.0, 1.0, 1.0));
+        let published = extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(published.item_count, 3);
+        assert_eq!(
+            published.full_rebuild_reason,
+            RenderWorldFullRebuildReason::AssetAuthorityDrift,
+        );
+        assert_eq!(extracted.render_items[2].node_handle, pending);
+    }
+
+    #[test]
+    fn tracked_topology_rebuild_captures_previous_and_newly_visible_sources() {
+        let (assets, mut scene, removed) = loaded_mesh_fixture();
+        let mesh = scene.mesh(removed).expect("mesh missing");
+        let (geometry, material) = (mesh.geometry, mesh.material);
+        let retained = scene.add_mesh(Mesh::new(geometry, material));
+        let revealed = scene.add_mesh(Mesh::new(geometry, material));
+        scene.edit_node(revealed).set_visible(false);
+        for _ in 0..16 {
+            let hidden = scene.add_mesh(Mesh::new(geometry, material));
+            scene.edit_node(hidden).set_visible(false);
+        }
+        let mut extracted = ExtractedScene::new();
+        extract(&mut extracted, &mut scene, &assets);
+        let before = extracted.render_items[1].world_aabb;
+        let cursor = extracted.current_test_render_world_cursor();
+        assert!(extracted.acknowledge_render_world_delta(cursor));
+
+        scene.remove_node(removed);
+        let added = scene.add_mesh_to_parent(Mesh::new(geometry, material), retained);
+        scene.edit_node(revealed).set_visible(true);
+        // The retained node has no own mutation, but its asset changed.
+        assets
+            .geometries
+            .insert_ready(geometry, Geometry::new_box(2.0, 2.0, 2.0));
+        let rebuilt = extract(&mut extracted, &mut scene, &assets);
+
+        assert_eq!(
+            rebuilt.full_rebuild_reason,
+            RenderWorldFullRebuildReason::TopologyChanged
+        );
+        assert_eq!(rebuilt.items_added, 2);
+        assert_eq!(rebuilt.items_removed, 1);
+        if super::refresh_membership_incrementally() {
+            assert_eq!(rebuilt.items_examined, 4);
+        }
+        assert!(extracted.render_world_delta(cursor).requires_full_rebuild);
+        let mut expected = [retained, revealed, added];
+        expected.sort_unstable_by_key(|node| super::node_order(*node));
+        assert!(
+            extracted
+                .render_items
+                .iter()
+                .map(|item| item.node_handle)
+                .eq(expected)
+        );
+        let retained = extracted
+            .render_items
+            .iter()
+            .find(|item| item.node_handle == retained)
+            .unwrap();
+        assert!(retained.world_aabb.min.x < before.min.x);
+    }
+
+    #[test]
+    fn tracked_topology_rebuild_scans_all_meshes_after_unresolved_asset() {
+        let (assets, mut scene, retained) = loaded_mesh_fixture();
+        let mesh = scene.mesh(retained).expect("mesh missing");
+        let (geometry, material) = (mesh.geometry, mesh.material);
+        let pending_geometry = assets.geometries.reserve();
+        let pending = scene.add_mesh(Mesh::new(pending_geometry, material));
+        for _ in 0..16 {
+            let hidden = scene.add_mesh(Mesh::new(geometry, material));
+            scene.edit_node(hidden).set_visible(false);
+        }
+        let mut extracted = ExtractedScene::new();
+        assert_eq!(extract(&mut extracted, &mut scene, &assets).item_count, 1);
+
+        assets
+            .geometries
+            .insert_ready(pending_geometry, Geometry::new_box(1.0, 1.0, 1.0));
+        let added = scene.add_mesh(Mesh::new(geometry, material));
+        let rebuilt = extract(&mut extracted, &mut scene, &assets);
+
+        assert_eq!(
+            rebuilt.full_rebuild_reason,
+            RenderWorldFullRebuildReason::TopologyChanged
+        );
+        assert_eq!(rebuilt.items_examined, 19);
+        assert_eq!(rebuilt.item_count, 3);
+        assert!(extracted.render_world.source_for_node(pending).is_some());
+        assert!(extracted.render_world.source_for_node(added).is_some());
     }
 
     #[test]

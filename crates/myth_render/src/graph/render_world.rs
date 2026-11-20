@@ -132,6 +132,18 @@ struct ValidatedMaterialRevision {
     gpu_facts_valid: bool,
 }
 
+impl MaterialAuthorityStamp {
+    fn agrees_with(&self, observed: &Self) -> bool {
+        self.asset_version == observed.asset_version
+            && self.asset_identity == observed.asset_identity
+            && self.material_version == observed.material_version
+            && self.classification == observed.classification
+            && (!self.gpu_facts_valid
+                || !observed.gpu_facts_valid
+                || self.gpu_compatible == observed.gpu_compatible)
+    }
+}
+
 impl PartialEq for MaterialAuthorityStamp {
     fn eq(&self, other: &Self) -> bool {
         // Validation metadata is not material authority. Uniform-only writes
@@ -440,23 +452,7 @@ impl RenderWorldDomain {
                 self.asset_authority_drifted = true;
                 return;
             };
-            let expected_cpu = (
-                expected.asset_version,
-                expected.asset_identity,
-                expected.material_version,
-                expected.classification,
-            );
-            let actual_cpu = (
-                actual.asset_version,
-                actual.asset_identity,
-                actual.material_version,
-                actual.classification,
-            );
-            if actual_cpu != expected_cpu
-                || (capture_gpu_facts
-                    && expected.gpu_facts_valid
-                    && actual.gpu_compatible != expected.gpu_compatible)
-            {
+            if !expected.agrees_with(&actual) {
                 self.asset_authority_drifted = true;
                 return;
             }
@@ -1513,6 +1509,29 @@ impl PersistentRenderWorld {
     #[inline]
     pub(crate) fn note_unresolved_assets(&mut self) {
         self.active.has_unresolved_assets = true;
+    }
+
+    #[inline]
+    pub(crate) const fn has_unresolved_assets(&self) -> bool {
+        self.active.has_unresolved_assets
+    }
+
+    #[inline]
+    pub(crate) const fn has_complete_mesh_membership(&self) -> bool {
+        !self.active.has_unresolved_assets && !self.active.has_unstable_authority
+    }
+
+    pub(crate) fn matches_retained_material_authority(
+        &self,
+        item: &ExtractedRenderItem,
+        capture_gpu_facts: bool,
+    ) -> bool {
+        self.active
+            .material_stamps
+            .get(&item.material)
+            .is_none_or(|retained| {
+                retained.agrees_with(&material_authority_stamp(item, capture_gpu_facts))
+            })
     }
 
     #[inline]
