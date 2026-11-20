@@ -465,6 +465,14 @@ fn import_scene_lighting(
     }
 }
 
+type TransparentOrderProvider<'a> = Box<
+    dyn for<'view> FnOnce(
+            Option<&'view myth_scene::Scene>,
+            crate::ExtractedTransparentOrderView<'view>,
+        ) -> crate::TransparentOrderCohort
+        + 'a,
+>;
+
 /// Frame Composer
 ///
 /// Holds all context references needed to render a single frame and provides
@@ -472,15 +480,7 @@ fn import_scene_lighting(
 ///
 pub struct FrameComposer<'a, S = crate::scene_input::SceneInput<'a>> {
     transparent_order: Option<crate::TransparentOrderCohort>,
-    #[allow(clippy::type_complexity)]
-    transparent_order_provider: Option<
-        Box<
-            dyn for<'view> FnOnce(
-                    crate::TransparentOrderView<'view>,
-                ) -> crate::TransparentOrderCohort
-                + 'a,
-        >,
-    >,
+    transparent_order_provider: Option<TransparentOrderProvider<'a>>,
     opaque_replacements: Vec<crate::OpaqueDrawReplacementCohort>,
     ctx: ComposerContext<'a, S>,
     frame_config: FrameConfig,
@@ -1150,16 +1150,36 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
     /// target acquisition and draw preparation; encoding/submission may still
     /// fail afterward. Mutually exclusive with an eagerly supplied cohort.
     #[must_use]
-    pub fn with_transparent_order_provider<F>(mut self, provider: F) -> Self
+    pub fn with_transparent_order_provider<F>(self, provider: F) -> Self
     where
         F: for<'view> FnOnce(crate::TransparentOrderView<'view>) -> crate::TransparentOrderCohort
             + 'a,
     {
+        self.set_transparent_order_provider(Box::new(move |scene, view| {
+            provider(crate::TransparentOrderView {
+                scene: scene.expect("transparent ordering providers require a live publication"),
+                camera: view.camera,
+                draws: view.draws,
+            })
+        }))
+    }
+
+    pub(crate) fn with_extracted_transparent_order_provider<F>(self, provider: F) -> Self
+    where
+        F: for<'view> FnOnce(
+                crate::ExtractedTransparentOrderView<'view>,
+            ) -> crate::TransparentOrderCohort
+            + 'a,
+    {
+        self.set_transparent_order_provider(Box::new(move |_, view| provider(view)))
+    }
+
+    fn set_transparent_order_provider(mut self, provider: TransparentOrderProvider<'a>) -> Self {
         assert!(
             self.transparent_order.is_none() && self.transparent_order_provider.is_none(),
             "transparent ordering already configured"
         );
-        self.transparent_order_provider = Some(Box::new(provider));
+        self.transparent_order_provider = Some(provider);
         self
     }
 
@@ -4930,12 +4950,14 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     self.ctx.extracted_scene,
                     graph.storage.material_plans.resolver(),
                 );
-                let cohort = provider(crate::TransparentOrderView {
-                    scene: live_scene
-                        .expect("transparent ordering providers require a live publication"),
-                    camera: &self.ctx.camera,
-                    draws: &draws,
-                });
+                let cohort = provider(
+                    live_scene,
+                    crate::ExtractedTransparentOrderView {
+                        frame: self.ctx.scene.frame_id(),
+                        camera: &self.ctx.camera,
+                        draws: &draws,
+                    },
+                );
                 assert_eq!(
                     cohort.scene_id,
                     self.ctx.scene.id(),

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use super::ExtractedRenderItem;
 use crate::core::gpu::PlannedMaterialRecipe;
+use crate::graph::extracted::MaterialClassification;
 
 type Selection<H, T> = FxHashMap<H, AssetSnapshot<H, T>>;
 type ExtractedImages = Selection<ImageHandle, Image>;
@@ -224,11 +225,10 @@ impl ExtractedAssets {
             ]
         };
         if items.iter().any(|item| {
-            !item
-                .material_classification
-                .is_gpu_scene_prefrustum_opaque()
+            item.material_classification
+                .contains(MaterialClassification::USES_TRANSMISSION)
         }) {
-            return Err("transparent or transmissive material requires a live view".into());
+            return Err("material transmission requires a live view".into());
         }
         let before = epochs();
         let geometries = select(&source.geometries, items.iter().map(|item| item.geometry));

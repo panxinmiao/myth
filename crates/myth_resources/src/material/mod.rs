@@ -708,7 +708,8 @@ pub trait RenderableMaterialTrait: MaterialTrait {
     fn supports_forward_opaque_depth(&self) -> bool {
         false
     }
-    /// Opts a custom opaque material into independent view extraction.
+    /// Opts a custom material into independent view extraction for supported
+    /// opaque and blended draws.
     ///
     /// Its complete material state must be captured through this trait under
     /// the publication gate. Bindings may use the material's owned primary

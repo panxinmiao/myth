@@ -499,17 +499,134 @@ mod render_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
-    fn a_rejected_material_can_submit_through_the_same_view() {
+    fn extracted_transparency_matches_live_default_and_custom_order() {
+        use crate::{TransparentOrderCohort, TransparentOrderDraw, TransparentOrderEntry};
+
+        let init = || init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut ordinary = init();
+        let mut detached = init();
+        let ordinary_depth = depth_buffer(&ordinary);
+        let detached_depth = depth_buffer(&detached);
+        let device = detached.device().unwrap().clone();
+        let mut scene = Scene::new();
+        scene.bloom.set_enabled(false);
+        scene.ssao.set_enabled(false);
+        let assets = AssetServer::new();
+        let wall = scene.spawn_box(3.0, 3.0, 0.05, UnlitMaterial::new(Vec4::ONE), &assets);
+        scene.edit_node(wall).set_position(0.0, 0.0, -1.0);
+        let spawn_blended = |scene: &mut Scene, color, x, z| {
+            let material = UnlitMaterial::new(color);
+            material.set_alpha_mode(AlphaMode::Blend);
+            material.set_depth_write(false);
+            let node = scene.spawn_box(1.4, 1.4, 0.05, material, &assets);
+            scene.edit_node(node).set_position(x, 0.0, z);
+            node
+        };
+        let near = spawn_blended(&mut scene, Vec4::new(1.0, 0.0, 0.0, 0.65), 0.0, 0.3);
+        let far = spawn_blended(&mut scene, Vec4::new(0.0, 0.0, 1.0, 0.65), 0.0, -0.3);
+        spawn_blended(&mut scene, Vec4::new(0.0, 1.0, 0.0, 0.65), 100.0, 0.0);
+        let far_material = scene.mesh(far).unwrap().material;
+        let camera = camera(0.0);
+        let frame = scene.publish_frame();
+        let frame_id = frame.id();
+        let order = |scene_id, draws: &[TransparentOrderDraw]| {
+            assert_eq!(draws.len(), 2);
+            assert_eq!([draws[0].draw.node, draws[1].draw.node], [far, near]);
+            assert!(draws.iter().all(|draw| draw.alpha_mode == AlphaMode::Blend));
+            assert_eq!(draws[0].draw.material, far_material);
+            TransparentOrderCohort::new(
+                scene_id,
+                [(&draws[1], -4.7), (&draws[0], -5.3)]
+                    .map(|(draw, merge_depth)| TransparentOrderEntry {
+                        draw: draw.draw,
+                        merge_depth,
+                    })
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        let mut expected = Vec::new();
+        for custom_order in [false, true] {
+            let mut view = ViewInstance::new();
+            let composer = ordinary
+                .begin_view(&frame, &mut view, &camera, &assets, FrameTime::default())
+                .unwrap();
+            let composer = if custom_order {
+                composer.with_transparent_order_provider(|view| order(view.scene.id(), view.draws))
+            } else {
+                composer
+            };
+            composer
+                .add_custom_pass(HookStage::BeforePostProcess, read_depth(&ordinary_depth))
+                .render();
+            assert!(view.output().is_some());
+            expected.push((
+                ordinary.readback_pixels().unwrap(),
+                read_buffer(ordinary.device().unwrap(), &ordinary_depth),
+            ));
+        }
+        assert_ne!(
+            expected[0].0, expected[1].0,
+            "blending must expose the changed order"
+        );
+        assert_eq!(expected[0].1, expected[1].1);
+        assert!(
+            expected[0]
+                .1
+                .chunks_exact(4)
+                .any(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()) > 0.0)
+        );
+
+        let mut views = [ViewInstance::new(), ViewInstance::new()];
+        let mut batch = detached
+            .extract_views(
+                &frame,
+                views.iter_mut().zip([&camera, &camera]),
+                &assets,
+                FrameTime::default(),
+            )
+            .unwrap();
+        drop(frame);
+        assets
+            .materials
+            .get(far_material)
+            .unwrap()
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(AlphaMode::Opaque);
+
+        let mut ordered = false;
+        for (index, (color, depth)) in expected.iter().enumerate() {
+            let view = batch.take_view(index).unwrap();
+            let view = if index == 1 {
+                view.with_transparent_order_provider(|view| {
+                    ordered = true;
+                    assert_eq!(view.frame, frame_id);
+                    order(view.frame.scene_id(), view.draws)
+                })
+            } else {
+                view
+            };
+            let output = view
+                .add_custom_pass(HookStage::BeforePostProcess, read_depth(&detached_depth))
+                .render_with_output()
+                .unwrap();
+            assert_eq!(&batch.readback_output(output).unwrap().unwrap(), color);
+            assert_eq!(&read_buffer(&device, &detached_depth), depth);
+        }
+        assert!(ordered);
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn transmission_rejected_by_extraction_can_submit_through_the_same_view() {
         let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
         let mut scene = Scene::new();
         scene.bloom.set_enabled(false);
         scene.ssao.set_enabled(false);
         let assets = AssetServer::new();
         let object = scene.spawn_box(1.0, 1.0, 1.0, UnlitMaterial::new(Vec4::ONE), &assets);
-        let material = assets
-            .materials
-            .get(scene.mesh(object).unwrap().material)
-            .unwrap();
+        let material = scene.mesh(object).unwrap().material;
         let eye = camera(0.0);
         let mut view = ViewInstance::new();
         let frame = scene.publish_frame();
@@ -521,10 +638,13 @@ mod render_publication {
         assert_eq!(previous.submission_serial, 1);
         drop(frame);
 
-        material
-            .as_unlit()
-            .unwrap()
-            .set_alpha_mode(AlphaMode::Blend);
+        assets
+            .materials
+            .update(
+                material,
+                PhysicalMaterial::new(Vec4::ONE).with_transmission(0.5, 0.25, 2.0, Vec3::ONE),
+            )
+            .unwrap();
         let frame = scene.publish_frame();
         let time = FrameTime {
             frame_count: 1,
@@ -533,8 +653,8 @@ mod render_publication {
         let error = renderer
             .extract_view(&frame, &mut view, &eye, &assets, time)
             .err()
-            .expect("transparent draws require the ordinary compositor");
-        assert!(error.to_string().contains("transparent"), "{error}");
+            .expect("transmission requires the ordinary compositor");
+        assert!(error.to_string().contains("transmission"), "{error}");
         assert!(!renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
         assert_eq!(
             view.output().unwrap().submission_serial,

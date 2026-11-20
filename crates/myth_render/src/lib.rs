@@ -32,8 +32,8 @@ pub use opaque_replacement::{
 pub mod transparent_order;
 pub mod view;
 pub use transparent_order::{
-    TransparentDrawIdentity, TransparentOrderCohort, TransparentOrderDraw, TransparentOrderEntry,
-    TransparentOrderError, TransparentOrderView,
+    ExtractedTransparentOrderView, TransparentDrawIdentity, TransparentOrderCohort,
+    TransparentOrderDraw, TransparentOrderEntry, TransparentOrderError, TransparentOrderView,
 };
 #[cfg(feature = "3dgs")]
 pub mod visual_picker;

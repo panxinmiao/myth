@@ -2,7 +2,7 @@
 //! Entries identify mesh leaves, not shared material assets. The list is consumed
 //! only after physical source acceptance; it cannot make a hidden/dead draw live.
 use myth_resources::{AlphaMode, GeometryHandle, MaterialHandle};
-use myth_scene::{NodeHandle, Scene, camera::RenderCamera};
+use myth_scene::{NodeHandle, Scene, SceneFrameId, camera::RenderCamera};
 use rustc_hash::FxHashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +37,14 @@ pub struct TransparentOrderView<'a> {
     pub camera: &'a RenderCamera,
     /// Unique logical identities, in first accepted-command order. This is a
     /// membership/fact view, not the application's requested sorting order.
+    pub draws: &'a [TransparentOrderDraw],
+}
+
+/// Sealed transparent ordering inputs for a view detached from its scene.
+pub struct ExtractedTransparentOrderView<'a> {
+    pub frame: SceneFrameId,
+    pub camera: &'a RenderCamera,
+    /// Unique logical identities in first accepted-command order.
     pub draws: &'a [TransparentOrderDraw],
 }
 

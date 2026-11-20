@@ -544,6 +544,20 @@ pub struct FrameTime {
 pub struct ExtractedView<'r>(FrameComposer<'r, ExtractedSceneSettings<'r>>);
 
 impl<'r> ExtractedView<'r> {
+    /// Supplies a custom order using the sealed publication and accepted
+    /// transparent draws. The provider runs at most once before encoding.
+    /// It can reorder submitted draws using owned application data.
+    #[must_use]
+    pub fn with_transparent_order_provider<F>(self, provider: F) -> Self
+    where
+        F: for<'view> FnOnce(
+                crate::ExtractedTransparentOrderView<'view>,
+            ) -> crate::TransparentOrderCohort
+            + 'r,
+    {
+        Self(self.0.with_extracted_transparent_order_provider(provider))
+    }
+
     /// Builds the ordinary render graph, prepares its live resources, and submits it.
     pub fn render(self) {
         self.0.render();
@@ -579,6 +593,29 @@ impl<'r> ExtractedView<'r> {
         + 'r,
     ) -> Self {
         Self(self.0.add_custom_pass(stage, hook))
+    }
+
+    /// Adds an extracted-view graph hook with an explicit depth requirement.
+    /// The same render path and attachment restrictions as
+    /// [`FrameComposer::add_custom_pass_with_depth`] apply.
+    pub fn add_custom_pass_with_depth(
+        self,
+        stage: crate::graph::core::HookStage,
+        depth: crate::graph::core::HookDepthRequirement,
+        hook: impl FnOnce(
+            &mut crate::graph::core::RenderGraph<'r>,
+            crate::graph::core::GraphBlackboard,
+        ) -> crate::graph::core::GraphBlackboard
+        + 'r,
+    ) -> Self {
+        Self(self.0.add_custom_pass_with_depth(stage, depth, hook))
+    }
+
+    /// Registers opaque color replacement for an extracted view using the
+    /// ordinary composer's submission and depth rules.
+    #[must_use]
+    pub fn with_opaque_draw_replacement(self, cohort: crate::OpaqueDrawReplacementCohort) -> Self {
+        Self(self.0.with_opaque_draw_replacement(cohort))
     }
 }
 
@@ -1326,7 +1363,7 @@ impl Renderer {
         self.begin_prepared_view(frame, view, camera, assets, frame_time)
     }
 
-    /// Extracts an opaque view into this renderer's ordinary RenderWorld.
+    /// Extracts a view into this renderer's ordinary RenderWorld.
     ///
     /// The returned attempt borrows only the renderer and its view. The caller
     /// can release the scene publication, edit the world or its assets, then
@@ -1341,8 +1378,10 @@ impl Renderer {
     /// Each view keeps the previous pose of each skeleton it actually drew.
     /// Successive extractions reuse unchanged material parameters and pipeline
     /// state. Each extraction selects the texture and image versions it needs.
-    /// The current scope is CPU-direct rigid and skinned meshes with opaque
-    /// built-in or explicitly opted-in custom materials and CPU-backed geometry.
+    /// The current scope is CPU-direct rigid and skinned meshes with CPU-backed
+    /// geometry and built-in or explicitly opted-in custom materials.
+    /// Blended materials use the ordinary transparent order unless an extracted
+    /// ordering provider is supplied. Material transmission requires a live view.
     /// Material textures and joint transforms may change after this call.
     /// The view accepts color or gradient backgrounds. Features requiring live
     /// inputs (for example morph targets, environment maps, and screen-space
@@ -1382,7 +1421,7 @@ impl Renderer {
         .ok_or_else(|| myth_core::Error::General("renderer or target is unavailable".into()))
     }
 
-    /// Extract all requested CPU-direct opaque views of one publication before
+    /// Extract all requested CPU-direct views of one publication before
     /// building the first render graph. Input and submission order may differ.
     /// The returned batch exclusively owns access to this renderer and its
     /// view attempts until it is submitted or abandoned. The scene and asset
