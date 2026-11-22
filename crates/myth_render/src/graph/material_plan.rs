@@ -522,7 +522,7 @@ impl MaterialPlanStore {
             let Some(extracted_source) = render_lists.extracted_source(source) else {
                 continue;
             };
-            let Some(item) = extracted_scene.render_items.get(extracted_source.index()) else {
+            let Some(item) = extracted_scene.render_item(extracted_source.index()) else {
                 continue;
             };
             // This check must precede handle deduplication and later plan
@@ -561,7 +561,7 @@ impl MaterialPlanStore {
                 self.source_snapshots.remove(source.index());
                 continue;
             };
-            let Some(item) = extracted_scene.render_items.get(extracted_source.index()) else {
+            let Some(item) = extracted_scene.render_item(extracted_source.index()) else {
                 self.source_snapshots.remove(source.index());
                 continue;
             };
@@ -646,7 +646,7 @@ impl MaterialPlanStore {
             let Some(extracted_source) = render_lists.extracted_source(source) else {
                 continue;
             };
-            let Some(item) = extracted_scene.render_items.get(extracted_source.index()) else {
+            let Some(item) = extracted_scene.render_item(extracted_source.index()) else {
                 continue;
             };
             if self.selected_current.get(id.index()).copied() == Some(true)

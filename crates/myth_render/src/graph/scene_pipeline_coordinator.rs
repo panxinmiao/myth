@@ -1291,8 +1291,7 @@ fn resolve_prepared_source<'a>(
         return None;
     }
     let item = extracted_scene
-        .render_items
-        .get(source.extracted_source.index())?;
+        .render_item(source.extracted_source.index())?;
     let geometry = geometry_frames.geometry(source.geometry)?;
     let geometry_physical = geometry_frames.physical(source.geometry)?;
     let material = material_frames.material(source.material)?;

@@ -5,6 +5,14 @@ use myth_resources::{AlphaMode, GeometryHandle, MaterialHandle};
 use myth_scene::{NodeHandle, Scene, SceneFrameId, camera::RenderCamera};
 use rustc_hash::FxHashSet;
 
+/// An additional transparent draw of a published scene mesh using a distinct material.
+/// The draw shares the original mesh's geometry and pose and has no Scene node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TransparentCompanion {
+    pub source: NodeHandle,
+    pub material: MaterialHandle,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TransparentDrawIdentity {
     pub node: NodeHandle,

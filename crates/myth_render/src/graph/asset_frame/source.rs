@@ -213,6 +213,7 @@ impl ExtractedAssets {
     pub(crate) fn capture(
         source: &AssetServer,
         items: &[ExtractedRenderItem],
+        companions: &[ExtractedRenderItem],
         recipes: &mut ExtractedMaterialRecipes,
         mut batch: Option<&mut ExtractedAssetBatch>,
     ) -> Result<Self, String> {
@@ -224,15 +225,16 @@ impl ExtractedAssets {
                 source.images.global_version(),
             ]
         };
-        if items.iter().any(|item| {
+        let all_items = || items.iter().chain(companions);
+        if all_items().any(|item| {
             item.material_classification
                 .contains(MaterialClassification::USES_TRANSMISSION)
         }) {
             return Err("material transmission requires a live view".into());
         }
         let before = epochs();
-        let geometries = select(&source.geometries, items.iter().map(|item| item.geometry));
-        let materials = select(&source.materials, items.iter().map(|item| item.material));
+        let geometries = select(&source.geometries, all_items().map(|item| item.geometry));
+        let materials = select(&source.materials, all_items().map(|item| item.material));
         for geometry in geometries.values() {
             let geometry = geometry
                 .loaded()
@@ -249,7 +251,7 @@ impl ExtractedAssets {
         }
 
         recipes.select(&materials)?;
-        for item in items {
+        for item in all_items() {
             if stamp(&geometries[&item.geometry])
                 != Some((item.geometry_asset_version, item.geometry_asset_identity))
                 || stamp(&materials[&item.material])

@@ -289,6 +289,7 @@ struct RenderWorldDomain {
     material_ref_counts: FxHashMap<MaterialHandle, u32>,
     geometry_stamps: FxHashMap<GeometryHandle, GeometryAuthorityStamp>,
     material_stamps: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
+    material_refreshes: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
     has_unresolved_assets: bool,
     has_unstable_authority: bool,
     asset_authority_drifted: bool,
@@ -330,6 +331,7 @@ impl RenderWorldDomain {
             material_ref_counts: FxHashMap::default(),
             geometry_stamps: FxHashMap::default(),
             material_stamps: FxHashMap::default(),
+            material_refreshes: FxHashMap::default(),
             has_unresolved_assets: false,
             has_unstable_authority: false,
             asset_authority_drifted: false,
@@ -355,6 +357,7 @@ impl RenderWorldDomain {
         capture_gpu_facts: bool,
         #[cfg(feature = "rdg_bench_support")] preparation: &mut super::core::RdgExtractPreparation,
     ) {
+        self.material_refreshes.clear();
         if self.scene_id.is_none() || self.asset_authority_drifted || self.has_unstable_authority {
             return;
         }
@@ -453,8 +456,18 @@ impl RenderWorldDomain {
                 return;
             };
             if !expected.agrees_with(&actual) {
-                self.asset_authority_drifted = true;
-                return;
+                if expected.asset_identity != actual.asset_identity
+                    || expected.asset_version != actual.asset_version
+                    || capture_gpu_facts != self.gpu_facts_complete
+                {
+                    self.asset_authority_drifted = true;
+                    return;
+                }
+                // Keep the old authority until extraction refreshes every row
+                // that used it. Only coherent edits of the same allocation
+                // preserve the dense source membership.
+                self.material_refreshes.insert(handle, actual);
+                continue;
             }
             expected.validated = actual.validated.map(|mut validated| {
                 validated.gpu_facts_valid &= expected.gpu_facts_valid;
@@ -543,11 +556,13 @@ impl RenderWorldDomain {
             return RenderWorldSyncPlan::FullRebuild(reason);
         }
 
-        if batch.entries.iter().any(|mutation| {
-            mutation
-                .flags
-                .intersects(SceneMutationFlags::TRANSFORM | SceneMutationFlags::RENDERABLE)
-        }) {
+        if !self.material_refreshes.is_empty()
+            || batch.entries.iter().any(|mutation| {
+                mutation
+                    .flags
+                    .intersects(SceneMutationFlags::TRANSFORM | SceneMutationFlags::RENDERABLE)
+            })
+        {
             RenderWorldSyncPlan::UpdateTransforms
         } else {
             RenderWorldSyncPlan::Reuse
@@ -675,6 +690,7 @@ impl RenderWorldDomain {
             self.last_stats.full_rebuild_reason = RenderWorldFullRebuildReason::AssetAuthorityDrift;
         }
         self.asset_authority_drifted = false;
+        self.material_refreshes.clear();
         if capture_gpu_facts {
             self.rebuild_synopsis(records);
         } else {
@@ -785,6 +801,7 @@ impl RenderWorldDomain {
         self.last_stats.shadow_union_rebuilt = shadow_union_rebuilt;
         self.last_stats.shadow_casters_examined =
             u32::try_from(shadow_casters_examined).unwrap_or(u32::MAX);
+        self.material_refreshes.clear();
         self.finish_stats(records);
         self.commit_scene_cursor();
     }
@@ -1309,6 +1326,7 @@ impl RenderWorldDomain {
             .saturating_add(
                 map_retained_bytes::<MaterialHandle, MaterialAuthorityStamp>(&self.material_stamps),
             )
+            .saturating_add(map_retained_bytes(&self.material_refreshes))
             .saturating_add(set_retained_bytes(&self.history_nodes))
             .saturating_add(
                 self.shadow_caster_facts
@@ -1328,6 +1346,7 @@ impl RenderWorldDomain {
         self.material_ref_counts.shrink_to_fit();
         self.geometry_stamps.shrink_to_fit();
         self.material_stamps.shrink_to_fit();
+        self.material_refreshes.shrink_to_fit();
         #[cfg(feature = "3dgs")]
         self.gaussian_instances.shrink_to_fit();
         self.mutation_scratch.shrink_to_fit();
@@ -1521,16 +1540,25 @@ impl PersistentRenderWorld {
         !self.active.has_unresolved_assets && !self.active.has_unstable_authority
     }
 
-    pub(crate) fn matches_retained_material_authority(
+    pub(crate) fn has_material_refreshes(&self) -> bool {
+        !self.active.material_refreshes.is_empty()
+    }
+
+    pub(crate) fn should_refresh_material(&self, material: MaterialHandle) -> bool {
+        self.active.material_refreshes.contains_key(&material)
+    }
+
+    pub(crate) fn matches_material_authority(
         &self,
         item: &ExtractedRenderItem,
         capture_gpu_facts: bool,
     ) -> bool {
         self.active
-            .material_stamps
+            .material_refreshes
             .get(&item.material)
-            .is_none_or(|retained| {
-                retained.agrees_with(&material_authority_stamp(item, capture_gpu_facts))
+            .or_else(|| self.active.material_stamps.get(&item.material))
+            .is_none_or(|expected| {
+                expected.agrees_with(&material_authority_stamp(item, capture_gpu_facts))
             })
     }
 

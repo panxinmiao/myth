@@ -1109,7 +1109,7 @@ impl DrawPlanStore {
             .iter()
             .filter_map(|command| {
                 let source = lists.extracted_source(command.frame_source)?;
-                let item = extracted.render_items.get(source.index())?;
+                let item = extracted.render_item(source.index())?;
                 let material = materials.prepared_material(command.frame_source, item)?;
                 let pipeline = material.pipeline();
                 let draw = crate::TransparentDrawIdentity {
@@ -1158,7 +1158,7 @@ impl DrawPlanStore {
         {
             let matched = lists
                 .extracted_source(command.frame_source)
-                .and_then(|id| extracted.render_items.get(id.index()))
+                .and_then(|id| extracted.render_item(id.index()))
                 .and_then(|item| {
                     ranks.get(&TransparentDrawIdentity {
                         node: item.node_handle,

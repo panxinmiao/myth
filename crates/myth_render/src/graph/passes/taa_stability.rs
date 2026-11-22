@@ -152,6 +152,7 @@ pub(crate) fn signature(
     settings: &RendererSettings,
 ) -> Option<StaticSceneEvidence> {
     if extracted.scene_id != scene.id()
+        || !extracted.transparent_companions.is_empty()
         || !scene.skins.is_empty()
         || !scene.skeleton_pool.is_empty()
         || !scene.morph_weights.is_empty()
@@ -639,6 +640,29 @@ mod tests {
             )
             .expect("ordinary physical mesh with resident static CPU assets must qualify")
         }
+    }
+
+    #[test]
+    fn taa_static_evidence_excludes_frame_local_transparent_draws() {
+        let mut fixture = Fixture::new();
+        let material = Material::new_unlit(Vec4::ONE);
+        material.as_unlit().unwrap().set_alpha_mode(myth_resources::AlphaMode::Blend);
+        let material = fixture.assets.materials.add(material);
+        let before = fixture.evidence();
+        fixture.extracted.transparent_companions = fixture.extracted
+            .capture_transparent_companions(&fixture.assets, &[crate::TransparentCompanion {
+                source: fixture.mesh,
+                material,
+            }]);
+        assert_eq!(fixture.extracted.transparent_companions.len(), 1);
+        assert!(signature(
+            &fixture.scene,
+            &fixture.assets,
+            &fixture.extracted,
+            &RendererSettings::default(),
+        ).is_none());
+        fixture.extracted.transparent_companions.clear();
+        assert_eq!(fixture.evidence().signature, before.signature);
     }
 
     #[test]

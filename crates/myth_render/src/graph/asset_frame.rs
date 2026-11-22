@@ -255,7 +255,7 @@ impl GeometryFrameStore {
             let Some(extracted_source) = render_lists.extracted_source(source) else {
                 continue;
             };
-            let Some(item) = extracted_scene.render_items.get(extracted_source.index()) else {
+            let Some(item) = extracted_scene.render_item(extracted_source.index()) else {
                 continue;
             };
             if let std::collections::hash_map::Entry::Vacant(entry) =
@@ -334,7 +334,7 @@ impl GeometryFrameStore {
             let Some(extracted_source) = render_lists.extracted_source(source) else {
                 continue;
             };
-            let Some(item) = extracted_scene.render_items.get(extracted_source.index()) else {
+            let Some(item) = extracted_scene.render_item(extracted_source.index()) else {
                 continue;
             };
             let Some(snapshot_id) = self.snapshot_id_for_item(item) else {
@@ -362,7 +362,7 @@ impl GeometryFrameStore {
             let Some(extracted_source) = render_lists.extracted_source(source) else {
                 continue;
             };
-            let Some(item) = extracted_scene.render_items.get(extracted_source.index()) else {
+            let Some(item) = extracted_scene.render_item(extracted_source.index()) else {
                 continue;
             };
             let Some(snapshot_id) = self.snapshot_id_for_item(item) else {
@@ -423,7 +423,7 @@ impl GeometryFrameStore {
             let Some(extracted_source) = render_lists.extracted_source(source) else {
                 continue;
             };
-            let Some(item) = extracted_scene.render_items.get(extracted_source.index()) else {
+            let Some(item) = extracted_scene.render_item(extracted_source.index()) else {
                 continue;
             };
             let Some(snapshot_id) = self.snapshot_id_for_item(item) else {
@@ -863,7 +863,7 @@ impl GeometryEligibilityResolver<'_> {
         debug_assert!(
             self.render_lists
                 .extracted_source(source)
-                .and_then(|source| self.extracted_scene.render_items.get(source.index()))
+                .and_then(|source| self.extracted_scene.render_item(source.index()))
                 .is_some_and(|resolved| std::ptr::eq(resolved, item)),
             "geometry eligibility received an item from a different frame source"
         );

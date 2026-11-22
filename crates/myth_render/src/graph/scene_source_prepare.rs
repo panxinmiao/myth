@@ -286,8 +286,7 @@ impl SceneSourcePrepareStore {
                 .extracted_source(frame_source)
                 .expect("live frame source does not belong to these render lists");
             let item = extracted_scene
-                .render_items
-                .get(extracted_source.index())
+                .render_item(extracted_source.index())
                 .expect("live frame source exceeds the extracted item table");
             let Some(geometry) =
                 geometry_frames.geometry_id_monotonic(&mut geometry_cursor, frame_source, item)

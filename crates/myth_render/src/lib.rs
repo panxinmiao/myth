@@ -32,7 +32,7 @@ pub use opaque_replacement::{
 pub mod transparent_order;
 pub mod view;
 pub use transparent_order::{
-    ExtractedTransparentOrderView, TransparentDrawIdentity, TransparentOrderCohort,
+    ExtractedTransparentOrderView, TransparentCompanion, TransparentDrawIdentity, TransparentOrderCohort,
     TransparentOrderDraw, TransparentOrderEntry, TransparentOrderError, TransparentOrderView,
 };
 #[cfg(feature = "3dgs")]

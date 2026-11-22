@@ -562,19 +562,37 @@ impl OwnedViewExtractor {
         assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Result<OwnedViewSnapshot> {
+        self.capture_with_transparent_companions(frame, sample, assets, frame_time, &[])
+    }
+
+    /// Captures a rigid view with additional transparent mesh draws.
+    /// Their materials and textures are sealed along with the ordinary view.
+    pub fn capture_with_transparent_companions(
+        &mut self,
+        frame: &myth_scene::SceneFrame<'_>,
+        sample: &myth_scene::CameraSample,
+        assets: &AssetServer,
+        frame_time: FrameTime,
+        companions: &[crate::TransparentCompanion],
+    ) -> Result<OwnedViewSnapshot> {
         #[cfg(feature = "rdg_bench_support")]
         let started = web_time::Instant::now();
         ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
         let scene = OwnedRenderScene::capture(frame, assets, &mut self.material_facts)
             .map_err(myth_core::Error::General)?;
-        let selected =
-            ExtractedAssets::capture(assets, &scene.items, &mut self.material_recipes, None)
-                .map_err(myth_core::Error::General)?;
+        let companions = scene.capture_transparent_companions(assets, companions);
+        let selected = ExtractedAssets::capture(
+            assets,
+            &scene.items,
+            &companions,
+            &mut self.material_recipes,
+            None,
+        ).map_err(myth_core::Error::General)?;
         Ok(OwnedViewSnapshot {
             sample: *sample,
             frame_time,
             scene,
-            inputs: ExtractedViewInputs::capture(frame, selected),
+            inputs: ExtractedViewInputs::capture(frame, selected, companions),
             namespace: assets.clone(),
             hierarchy: frame.scene().last_transform_update_stats(),
             mutation_journal_bytes: frame
@@ -1481,6 +1499,21 @@ impl Renderer {
         assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Result<ExtractedView<'r>> {
+        self.extract_view_with_transparent_companions(frame, view, sample, assets, frame_time, &[])
+    }
+
+    /// Extracts a detached view with additional transparent mesh draws.
+    /// As with ordinary draws, the companion asset generations are sealed
+    /// before returning. Subsequent asset edits cannot change these draws.
+    pub fn extract_view_with_transparent_companions<'r>(
+        &'r mut self,
+        frame: &myth_scene::SceneFrame<'_>,
+        view: &'r mut ViewInstance,
+        sample: &myth_scene::CameraSample,
+        assets: &AssetServer,
+        frame_time: FrameTime,
+        companions: &[crate::TransparentCompanion],
+    ) -> Result<ExtractedView<'r>> {
         ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
         let camera = self.independent_camera(view, sample, frame.id().scene_id())?;
         self.start_view::<true, _, _>(
@@ -1490,15 +1523,17 @@ impl Renderer {
             assets,
             frame_time,
             |_, items, namespace, cache| {
+                let companions = items.capture_transparent_companions(assets, companions);
                 let versions = ExtractedAssets::capture(
                     assets,
                     &items.render_items,
+                    &companions,
                     &mut cache.material_recipes,
                     None,
                 )?;
                 cache.skin_poses.capture(frame);
-                let settings =
-                    ExtractedViewInputs::capture(frame, versions).with_skins(&cache.skin_poses);
+                let settings = ExtractedViewInputs::capture(frame, versions, companions)
+                    .with_skins(&cache.skin_poses);
                 Ok((settings, namespace))
             },
         )
@@ -1691,12 +1726,13 @@ impl Renderer {
             let inputs = ExtractedAssets::capture(
                 assets,
                 &state.render_frame.extracted_scene.render_items,
+                &[],
                 &mut state.view_extraction_cache.material_recipes,
                 Some(&mut batch_assets),
             )
             .map(|versions| {
                 state.view_extraction_cache.skin_poses.capture(frame);
-                ExtractedViewInputs::capture(frame, versions)
+                ExtractedViewInputs::capture(frame, versions, Vec::new())
             });
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(trace, "end", "ExtractView");

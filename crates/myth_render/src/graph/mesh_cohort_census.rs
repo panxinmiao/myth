@@ -28,7 +28,7 @@ pub(super) fn capture(
         let Some(source) = lists.extracted_source(intent.source) else {
             continue;
         };
-        let Some(item) = scene.render_items.get(source.index()) else {
+        let Some(item) = scene.render_item(source.index()) else {
             continue;
         };
         out.visible_items += 1;

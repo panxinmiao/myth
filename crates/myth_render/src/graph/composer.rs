@@ -481,6 +481,7 @@ type TransparentOrderProvider<'a> = Box<
 pub struct FrameComposer<'a, S = crate::scene_input::SceneInput<'a>> {
     transparent_order: Option<crate::TransparentOrderCohort>,
     transparent_order_provider: Option<TransparentOrderProvider<'a>>,
+    transparent_companions: Vec<crate::TransparentCompanion>,
     opaque_replacements: Vec<crate::OpaqueDrawReplacementCohort>,
     ctx: ComposerContext<'a, S>,
     frame_config: FrameConfig,
@@ -1107,6 +1108,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             gpu_local_light_hook: None,
             transparent_order: None,
             transparent_order_provider: None,
+            transparent_companions: Vec::new(),
             opaque_replacements: Vec::new(),
             hooks: smallvec::SmallVec::new(),
             #[cfg(test)]
@@ -1122,6 +1124,19 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         reason: RdgSurfaceAcquireFailure,
     ) -> Self {
         self.forced_surface_acquisition_failure = Some(reason);
+        self
+    }
+
+    /// Adds transparent draws of the published meshes for this view.
+    ///
+    /// Copies the request list. Stale, unavailable, hidden, duplicate and
+    /// non-blended entries never draw. Only Blend and BlendMask materials
+    /// without transmission are admitted. The ordinary draw is retained.
+    /// The ordering provider identifies the additional draw by its source
+    /// node and geometry with the companion's material handle.
+    #[must_use]
+    pub fn with_transparent_companions(mut self, companions: &[crate::TransparentCompanion]) -> Self {
+        self.transparent_companions.extend_from_slice(companions);
         self
     }
 
@@ -1343,10 +1358,6 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
     }
 
     fn render_impl(mut self, view_output_receipt: Option<&mut Option<crate::view::ViewOutput>>) {
-        let live_scene = self.ctx.scene.live_scene();
-        let world_marker_batches =
-            live_scene.map_or(&[][..], myth_scene::Scene::world_marker_batches);
-        let helper_batches = live_scene.map_or(&[][..], myth_scene::Scene::helper_batches);
         let rdg_diagnostics = self.ctx.rdg_diagnostics;
         let view_format = self.ctx.wgpu_ctx.surface_view_format;
 
@@ -1360,6 +1371,18 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             }
             return;
         }
+
+        let extracted = &mut *self.ctx.extracted_scene;
+        if let Some(companions) = self.ctx.scene.take_extracted_transparent_companions() {
+            extracted.install_captured_transparent_companions(companions);
+        } else {
+            extracted.transparent_companions =
+                extracted.capture_transparent_companions(self.ctx.assets, &self.transparent_companions);
+        }
+        let live_scene = self.ctx.scene.live_scene();
+        let world_marker_batches =
+            live_scene.map_or(&[][..], myth_scene::Scene::world_marker_batches);
+        let helper_batches = live_scene.map_or(&[][..], myth_scene::Scene::helper_batches);
 
         // ━━━ 1. Build CPU-only Logical RDG ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
         rdg_diagnostics.enter_phase(RdgFramePhase::Cull);
@@ -1767,6 +1790,11 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 complete_main_item_domain,
             );
         }
+        crate::graph::culling::collect_transparent_companion_intents(
+            self.ctx.extracted_scene,
+            self.ctx.render_lists,
+            &self.ctx.camera,
+        );
         #[cfg(feature = "rdg_bench_support")]
         if live_scene.is_some() && self.ctx.frame_time.frame_count % 120 == 0 {
             // Included in CPU-intent timing; sampled frames are explicitly tagged.

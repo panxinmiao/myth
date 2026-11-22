@@ -310,6 +310,36 @@ fn collect_draw_intents_impl<const DENSE_GPU_COMPLEMENT: bool>(
     }
 }
 
+/// Companions are always view-local CPU transparent draws. Ordinary GPU/culling
+/// ownership and the outline and shadow source domains never include them.
+pub(crate) fn collect_transparent_companion_intents(
+    scene: &ExtractedScene,
+    render_lists: &mut RenderLists,
+    camera: &RenderCamera,
+) {
+    let base_count = scene.render_items.len();
+    for (offset, item) in scene.transparent_companions.iter().enumerate() {
+        let aabb = item.world_aabb;
+        if aabb.is_finite() && !camera.frustum.intersects_aabb(&aabb) {
+            continue;
+        }
+        let extracted = ExtractedSourceId::from_index(base_count + offset);
+        let source = render_lists.intern_frame_source(extracted);
+        render_lists.transparent_writes_depth |= item
+            .material_classification
+            .contains(MaterialClassification::DEPTH_WRITE);
+        render_lists.insert_transparent(RenderIntent {
+            source,
+            geometry_handle: item.geometry,
+            material_handle: item.material,
+            material_index: item.material_index,
+            distance_sq: camera.position.distance_squared(Vec3A::from(
+                item.world_matrix.w_axis.truncate(),
+            )),
+        });
+    }
+}
+
 /// Map one active shadow view onto its independently selectable GPU family.
 /// A stale light/view join conservatively falls back to the 2D family, exactly
 /// matching Composer's existing packed-family workload classification.

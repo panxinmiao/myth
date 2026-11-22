@@ -68,6 +68,11 @@ pub(crate) trait ComposerScene {
     fn live_scene(&self) -> Option<&Scene>;
     fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>>;
     fn extracted_assets(&self) -> Option<&ExtractedAssets>;
+    fn take_extracted_transparent_companions(
+        &mut self,
+    ) -> Option<Vec<crate::graph::extracted::ExtractedRenderItem>> {
+        None
+    }
     fn sky_uniforms(&self) -> SkyboxParamsUniforms;
     fn tone_mapping(&self) -> (ToneMappingMode, ToneMappingUniforms, Option<TextureHandle>);
 
@@ -109,6 +114,7 @@ pub(crate) struct ExtractedViewInputs {
     tone_mode: ToneMappingMode,
     tone_uniforms: ToneMappingUniforms,
     assets: ExtractedAssets,
+    transparent_companions: Vec<crate::graph::extracted::ExtractedRenderItem>,
 }
 
 impl ExtractedViewInputs {
@@ -155,7 +161,11 @@ impl ExtractedViewInputs {
         Ok(())
     }
 
-    pub(crate) fn capture(frame: &SceneFrame<'_>, assets: ExtractedAssets) -> Self {
+    pub(crate) fn capture(
+        frame: &SceneFrame<'_>,
+        assets: ExtractedAssets,
+        transparent_companions: Vec<crate::graph::extracted::ExtractedRenderItem>,
+    ) -> Self {
         let scene = frame.scene();
         Self {
             id: frame.id(),
@@ -163,6 +173,7 @@ impl ExtractedViewInputs {
             tone_mode: scene.tone_mapping.mode,
             tone_uniforms: *scene.tone_mapping.uniforms.read(),
             assets,
+            transparent_companions,
         }
     }
 
@@ -192,6 +203,11 @@ impl ComposerScene for ExtractedSceneSettings<'_> {
     }
     fn extracted_assets(&self) -> Option<&ExtractedAssets> {
         Some(&self.inputs.assets)
+    }
+    fn take_extracted_transparent_companions(
+        &mut self,
+    ) -> Option<Vec<crate::graph::extracted::ExtractedRenderItem>> {
+        Some(std::mem::take(&mut self.inputs.transparent_companions))
     }
     fn sky_uniforms(&self) -> SkyboxParamsUniforms {
         self.inputs.sky

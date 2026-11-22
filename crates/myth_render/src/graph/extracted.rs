@@ -446,6 +446,9 @@ pub struct ExtractedScene {
     /// All active render items (NOT frustum-culled).
     /// Each `RenderView` in the Cull phase filters and culls from this list.
     pub render_items: Vec<ExtractedRenderItem>,
+    // Attempt-local sources use indices after the ordinary dense domain.
+    // Scene extraction, topology, backend policy and history never own them.
+    pub(crate) transparent_companions: Vec<ExtractedRenderItem>,
     #[cfg(feature = "terrain")]
     terrain_item_start: Option<usize>,
     #[cfg(feature = "terrain")]
@@ -513,6 +516,17 @@ pub(crate) struct OwnedRenderScene {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl OwnedRenderScene {
+    pub(crate) fn capture_transparent_companions(
+        &self,
+        assets: &AssetServer,
+        requests: &[crate::TransparentCompanion],
+    ) -> Vec<ExtractedRenderItem> {
+        capture_transparent_companions(assets, requests, |node| {
+            self.items.binary_search_by_key(&node_order(node), |item| node_order(item.node_handle))
+                .ok().and_then(|index| self.items.get(index))
+        })
+    }
+
     pub(crate) fn capture(
         frame: &myth_scene::SceneFrame<'_>,
         assets: &AssetServer,
@@ -684,6 +698,7 @@ impl ExtractedScene {
     pub fn new() -> Self {
         Self {
             render_items: Vec::new(),
+            transparent_companions: Vec::new(),
             #[cfg(feature = "terrain")]
             terrain_item_start: None,
             #[cfg(feature = "terrain")]
@@ -745,6 +760,7 @@ impl ExtractedScene {
     pub fn with_capacity(item_capacity: usize) -> Self {
         Self {
             render_items: Vec::with_capacity(item_capacity),
+            transparent_companions: Vec::new(),
             #[cfg(feature = "terrain")]
             terrain_item_start: None,
             #[cfg(feature = "terrain")]
@@ -805,6 +821,7 @@ impl ExtractedScene {
     pub fn clear(&mut self) {
         // `render_items` is the persistent render-world payload. Its length
         // and bytes remain untouched on a static warm frame.
+        self.transparent_companions.clear();
         self.gpu_driven_facts_captured = false;
         self.gpu_driven_synopsis = GpuDrivenWorkloadSynopsis::default();
         self.scene_defines.clear();
@@ -1033,6 +1050,17 @@ impl ExtractedScene {
                     preparation.mutation_entries = self.render_world.mutations().len() as u64;
                 }
                 self.material_fact_scratch.begin();
+                let refresh_materials = self.render_world.has_material_refreshes();
+                if refresh_materials {
+                    // Asset edits do not pass through the Scene journal.
+                    // Find every retained user before publishing new authority.
+                    for item in &self.render_items {
+                        if self.render_world.should_refresh_material(item.material) {
+                            *self.render_world_pending.entry(item.node_handle).or_default() |=
+                                myth_scene::SceneMutationFlags::RENDERABLE;
+                        }
+                    }
+                }
                 let mut has_transform_mutations = false;
                 for &mutation in self.render_world.mutations() {
                     has_transform_mutations |= mutation
@@ -1222,6 +1250,15 @@ impl ExtractedScene {
                     let gpu_facts_valid = capture_gpu_driven_facts
                         || (retained_gpu_facts_complete
                             && preserve_gpu_facts(&previous_item, &mut next_item));
+                    if refresh_materials
+                        && !self.render_world.matches_material_authority(
+                            &next_item,
+                            capture_gpu_driven_facts,
+                        )
+                    {
+                        structural_fallback = true;
+                        continue;
+                    }
 
                     let mut change_flags = RenderWorldChangeFlags::empty();
                     if previous_item.world_matrix != next_item.world_matrix
@@ -1247,14 +1284,14 @@ impl ExtractedScene {
                 }
                 let membership_changed = !self.render_world_inserted_items.is_empty()
                     || !self.render_world_removed_indices.is_empty();
-                if membership_changed && !structural_fallback {
-                    // An interior material publication can race the earlier
-                    // authority validation without changing its storage epoch.
-                    // A refreshed record must agree with retained users of
-                    // the same handle before their dense layouts are joined.
+                if (membership_changed || refresh_materials) && !structural_fallback {
+                    // A publication can race validation without changing the
+                    // storage epoch. Verify refreshed users against the same
+                    // material authority before committing any changed rows.
                     let updated_items =
                         self.render_world_changed_sources
                             .iter()
+                            .filter(|_| !refresh_materials)
                             .filter_map(|update| {
                                 let source = self.render_world.source_for_node(update.node)?;
                                 self.render_items.get(source.index())
@@ -1267,7 +1304,7 @@ impl ExtractedScene {
                             .iter()
                             .chain(updated_items)
                             .any(|item| {
-                                !self.render_world.matches_retained_material_authority(
+                                !self.render_world.matches_material_authority(
                                     item,
                                     capture_gpu_driven_facts,
                                 )
@@ -2078,6 +2115,43 @@ impl ExtractedScene {
         self.envvironment.clone_from(&scene.environment);
     }
 
+    pub(crate) fn render_item(&self, index: usize) -> Option<&ExtractedRenderItem> {
+        if let Some(offset) = index.checked_sub(self.render_items.len()) {
+            self.transparent_companions.get(offset)
+        } else {
+            self.render_items.get(index)
+        }
+    }
+
+    pub(crate) fn capture_transparent_companions(
+        &self,
+        assets: &AssetServer,
+        requests: &[crate::TransparentCompanion],
+    ) -> Vec<ExtractedRenderItem> {
+        capture_transparent_companions(assets, requests, |node| {
+            let source = self.render_world.source_for_node(node)?;
+            self.render_items.get(source.index())
+        })
+    }
+
+    pub(crate) fn install_captured_transparent_companions(
+        &mut self,
+        mut companions: Vec<ExtractedRenderItem>,
+    ) {
+        // Owned view installation resolves previous transforms for the
+        // destination view after asset sealing. Share that same history.
+        companions.retain_mut(|companion| {
+            let Some(base) = self.render_world.source_for_node(companion.node_handle)
+                .and_then(|source| self.render_items.get(source.index()))
+            else {
+                return false;
+            };
+            companion.prev_world_matrix = base.prev_world_matrix;
+            true
+        });
+        self.transparent_companions = companions;
+    }
+
     /// Get render item count
     #[inline]
     #[must_use]
@@ -2091,6 +2165,44 @@ impl ExtractedScene {
     pub fn is_empty(&self) -> bool {
         self.render_items.is_empty()
     }
+}
+
+/// Use the ordinary source's exact geometry/deformation while admitting a
+/// separate material authority for the additional draw. Unavailable or incoherent
+/// materials and stale/hidden source nodes produce no companion.
+fn capture_transparent_companions<'a>(
+    assets: &AssetServer,
+    requests: &[crate::TransparentCompanion],
+    mut source: impl FnMut(NodeHandle) -> Option<&'a ExtractedRenderItem>,
+) -> Vec<ExtractedRenderItem> {
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = rustc_hash::FxHashSet::default();
+    let materials = assets.materials.read_lock();
+    requests.iter().filter_map(|request| {
+        let source = source(request.source)?;
+        if source.material == request.material || !seen.insert(*request) {
+            return None;
+        }
+        let material = materials.get_loaded(request.material)?;
+        let facts = capture_coherent_material_facts(material, false)?;
+        if !facts.classification.contains(MaterialClassification::TRANSPARENT)
+            || facts.classification.contains(MaterialClassification::USES_TRANSMISSION)
+        {
+            return None;
+        }
+        let mut item = source.clone();
+        item.material = request.material;
+        item.material_asset_version = material.version;
+        item.material_asset_identity = material.identity;
+        item.material_version = facts.material_version;
+        item.material_gpu_scene_compatible = false;
+        item.material_index = request.material.data().as_ffi() as u32;
+        item.material_classification = facts.classification;
+        item.cast_shadows = false;
+        Some(item)
+    }).collect()
 }
 
 impl Default for ExtractedScene {
@@ -3207,6 +3319,60 @@ mod tests {
     }
 
     #[test]
+    fn companion_draws_admit_only_live_distinct_transparent_materials() {
+        use crate::TransparentCompanion;
+        use crate::graph::culling::collect_transparent_companion_intents;
+        use crate::graph::frame::RenderLists;
+        use myth_resources::material::AlphaMode;
+
+        let (assets, mut scene, node) = loaded_mesh_fixture();
+        let mesh = scene.mesh(node).expect("source mesh");
+        let (geometry, source_material) = (mesh.geometry, mesh.material);
+        let hidden = scene.add_mesh(Mesh::new(geometry, source_material));
+        scene.edit_node(hidden).set_visible(false);
+        let stale = scene.add_mesh(Mesh::new(geometry, source_material));
+        scene.remove_node(stale);
+        let transparent = Material::new_unlit(Vec4::ONE);
+        transparent.as_unlit().unwrap().set_alpha_mode(AlphaMode::Blend);
+        let blend = assets.materials.add(transparent);
+        let opaque = assets.materials.add(Material::new_unlit(Vec4::ONE));
+        let missing = assets.materials.reserve();
+
+        let mut extracted = ExtractedScene::new();
+        extract(&mut extracted, &mut scene, &assets);
+        let old = extracted.current_test_render_world_cursor();
+        let requests = [
+            TransparentCompanion { source: stale, material: blend },
+            TransparentCompanion { source: hidden, material: blend },
+            TransparentCompanion { source: node, material: missing },
+            TransparentCompanion { source: node, material: opaque },
+            TransparentCompanion { source: node, material: source_material },
+            TransparentCompanion { source: node, material: blend },
+            TransparentCompanion { source: node, material: blend },
+        ];
+        let camera = test_camera();
+        let mut lists = RenderLists::new();
+        extracted.transparent_companions =
+            extracted.capture_transparent_companions(&assets, &requests);
+        collect_transparent_companion_intents(&extracted, &mut lists, &camera);
+        let [draw] = lists.transparent.as_slice() else {
+            panic!("expected exactly one admitted companion");
+        };
+        assert_eq!(draw.material_handle, blend);
+        assert_eq!(draw.geometry_handle, geometry);
+        let companion_index = lists.extracted_source(draw.source).unwrap().index();
+        let companion = extracted.render_item(companion_index).unwrap();
+        assert_eq!(companion.node_handle, node);
+        assert_eq!(companion.world_matrix, extracted.render_items[0].world_matrix);
+
+        let warm = extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(warm.items_rebuilt, 0);
+        assert_eq!(warm.items_reused, 1);
+        assert_eq!(extracted.current_test_render_world_cursor(), old);
+        assert!(extracted.render_item(companion_index).is_none());
+    }
+
+    #[test]
     fn renderable_visibility_changes_remove_and_restore_dense_source() {
         let (assets, mut scene, node) = loaded_mesh_fixture();
         let mut extracted = ExtractedScene::new();
@@ -3375,6 +3541,47 @@ mod tests {
         assert_eq!(rebuilt.item_count, 3);
         assert!(extracted.render_world.source_for_node(pending).is_some());
         assert!(extracted.render_world.source_for_node(added).is_some());
+    }
+
+    #[test]
+    fn tracked_material_refresh_updates_all_shared_sources_and_preserves_dense_identity() {
+        use crate::graph::render_world::RenderWorldChangeFlags;
+        use myth_resources::AlphaMode;
+
+        let (assets, mut scene, first) = loaded_mesh_fixture();
+        let mesh = scene.mesh(first).expect("shared material source");
+        let (geometry, material) = (mesh.geometry, mesh.material);
+        let second = scene.add_mesh(Mesh::new(geometry, material));
+        let other = assets.materials.add(Material::new_unlit(Vec4::ONE));
+        let unrelated = scene.add_mesh(Mesh::new(geometry, other));
+        let mut extracted = ExtractedScene::new();
+        extract(&mut extracted, &mut scene, &assets);
+        let before = extracted.current_test_render_world_cursor();
+        assert!(extracted.acknowledge_render_world_delta(before));
+        let first_source = extracted.render_world.source_for_node(first);
+        let second_source = extracted.render_world.source_for_node(second);
+        let unrelated_source = extracted.render_world.source_for_node(unrelated);
+        let material = assets.materials.get(material).expect("shared material");
+        material.as_unlit().unwrap().set_alpha_mode(AlphaMode::Blend);
+
+        let refreshed = extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(refreshed.full_rebuild_reason, RenderWorldFullRebuildReason::None);
+        assert_eq!(refreshed.items_examined, 2);
+        assert_eq!(refreshed.items_updated, 2);
+        assert_eq!(extracted.render_world.source_for_node(first), first_source);
+        assert_eq!(extracted.render_world.source_for_node(second), second_source);
+        assert_eq!(extracted.render_world.source_for_node(unrelated), unrelated_source);
+        let delta = extracted.render_world_delta(before);
+        assert!(!delta.requires_full_rebuild);
+        assert_eq!(delta.changes.len(), 2);
+        assert!(delta.changes.iter().all(|change| change.flags == RenderWorldChangeFlags::FIXED_STATE));
+        for source in [first_source, second_source] {
+            assert!(extracted.render_items[source.unwrap().index()]
+                .material_classification.contains(super::MaterialClassification::TRANSPARENT));
+        }
+        let warm = extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(warm.items_reused, 3);
+        assert_eq!(warm.items_examined, 0);
     }
 
     #[test]
