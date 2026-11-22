@@ -1688,12 +1688,12 @@ impl ResourceManager {
             {
                 return None;
             }
-            // A proof can only originate inside the owned transaction above:
-            // no ResourceManager mutation or callback with manager access can
-            // intervene. Legacy/external candidates still perform the full
-            // independent physical proof here.
+            // The owned capture already compared this frozen snapshot with
+            // this proof to select the shared fast path. The manager stayed
+            // exclusively borrowed since then. External candidates still
+            // perform the independent physical proof here.
             let exact = if let Some(proof) = proof {
-                proof.matches(handle, material) && proof.cache.accepts(snapshot)
+                proof.matches(handle, material)
             } else {
                 self.shared_storage_material_cache(material, textures)?
                     .accepts(snapshot)
@@ -1728,6 +1728,11 @@ impl ResourceManager {
             .zip(&incoming.storage)
             .zip(storage_ids)
         {
+            // Most materials in this batch reference an already uploaded
+            // shared generation. Touch the exact allocation once on a hit.
+            if self.resources.touch_buffer_if_exact(*stamp, physical_id, self.frame_index) {
+                continue;
+            }
             let (_, uploaded) = self.ensure_buffer_ref(snapshot.buffer(), snapshot.bytes());
             if uploaded.resource_id != physical_id
                 || !self

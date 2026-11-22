@@ -1034,28 +1034,37 @@ impl RenderWorldDomain {
         self.geometry_ref_counts.clear();
         self.material_ref_counts.clear();
         self.geometry_stamps.clear();
-        self.material_stamps.clear();
         let mut conflicting_authority = false;
         for record in records {
             increment_ref_count(&mut self.geometry_ref_counts, record.geometry);
-            increment_ref_count(&mut self.material_ref_counts, record.material);
+            let first_material_use =
+                increment_ref_count(&mut self.material_ref_counts, record.material);
             let geometry_stamp = geometry_authority_stamp(record, self.gpu_facts_complete);
             let material_stamp = material_authority_stamp(record, self.gpu_facts_complete);
             conflicting_authority |= self
                 .geometry_stamps
                 .get(&record.geometry)
                 .is_some_and(|existing| *existing != geometry_stamp);
-            conflicting_authority |= self
-                .material_stamps
-                .get(&record.material)
-                .is_some_and(|existing| *existing != material_stamp);
             self.geometry_stamps
                 .entry(record.geometry)
                 .or_insert(geometry_stamp);
-            self.material_stamps
+            // Membership changes can rebuild the dense table without editing
+            // the materials it still references. Keep their exact validation
+            // revisions, which the next extract will recheck against the gate.
+            let retained = self
+                .material_stamps
                 .entry(record.material)
                 .or_insert(material_stamp);
+            if *retained != material_stamp {
+                if first_material_use {
+                    *retained = material_stamp;
+                } else {
+                    conflicting_authority = true;
+                }
+            }
         }
+        self.material_stamps
+            .retain(|handle, _| self.material_ref_counts.contains_key(handle));
         conflicting_authority
     }
 
@@ -1064,10 +1073,11 @@ impl RenderWorldDomain {
             record.geometry,
             geometry_authority_stamp(record, self.gpu_facts_complete),
         );
-        self.material_stamps.insert(
-            record.material,
-            material_authority_stamp(record, self.gpu_facts_complete),
-        );
+        let stamp = material_authority_stamp(record, self.gpu_facts_complete);
+        let retained = self.material_stamps.entry(record.material).or_insert(stamp);
+        if *retained != stamp {
+            *retained = stamp;
+        }
     }
 
     fn refresh_record_asset_authority(
@@ -1825,9 +1835,13 @@ impl Default for PersistentRenderWorld {
 }
 
 #[inline]
-fn increment_ref_count<H: Eq + std::hash::Hash + Copy>(counts: &mut FxHashMap<H, u32>, handle: H) {
+fn increment_ref_count<H: Eq + std::hash::Hash + Copy>(
+    counts: &mut FxHashMap<H, u32>,
+    handle: H,
+) -> bool {
     let count = counts.entry(handle).or_default();
     *count = count.saturating_add(1);
+    *count == 1
 }
 
 /// Returns true when the unique authority no longer has a resident source.
