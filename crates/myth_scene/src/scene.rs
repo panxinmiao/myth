@@ -44,9 +44,7 @@ use crate::visibility_changes::{
 };
 use crate::world_marker::WorldMarkerBatch;
 use glam::{Affine3A, Quat, Vec3};
-#[cfg(feature = "terrain")]
-use rustc_hash::FxHashMap;
-use rustc_hash::{FxBuildHasher, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use slotmap::{SecondaryMap, SlotMap, SparseSecondaryMap};
 
 static NEXT_SCENE_ID: AtomicU32 = AtomicU32::new(1);
@@ -488,18 +486,34 @@ impl TransformUpdateState {
 
 /// Pending current-pose work survives intermediate transform flushes. Raw
 /// public storage edits additionally invalidate the corresponding input stamps.
-/// This is fixed-size bookkeeping; publishing a prepared scene does not scan
-/// its nodes, skins, or morph weights again.
+/// Pose updates and frame publication share the cached binding layout.
+/// Transforms and joint palettes can change without invalidating that layout.
 #[derive(Default)]
 struct RenderPreparationState {
     skeletons_dirty: bool,
     morph_dirty: bool,
     prepared_skeleton_inputs: [SceneStorageStamp; 3],
     prepared_morph_inputs: [SceneStorageStamp; 4],
+    skin_layout: SkinBindingLayout,
     #[cfg(test)]
     skeleton_passes: u64,
     #[cfg(test)]
     morph_passes: u64,
+}
+
+#[derive(Default)]
+struct SkinBindingLayout {
+    inputs: Option<[SceneStorageStamp; 3]>,
+    palettes: Vec<(SkeletonKey, PaletteBinding)>,
+    meshes_by_root: FxHashMap<NodeHandle, Vec<NodeHandle>>,
+    has_nested_roots: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PaletteBinding {
+    node: NodeHandle,
+    mode: BindMode,
+    bind_matrix_inv: Affine3A,
 }
 
 /// The scene graph container.
@@ -881,6 +895,7 @@ impl Scene {
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         frame_timeline::mark(keys, "publication_begin", "");
         self.flush_render_state();
+        self.refresh_skin_layout();
         self.world_origin_initialized = true;
         self.published_frame_sequence = self
             .published_frame_sequence
@@ -989,6 +1004,11 @@ impl Scene {
         self.render_frontend_idle_acknowledgements = 0;
         if flags.intersects(SceneMutationFlags::ADDED | SceneMutationFlags::REMOVED) {
             self.node_visibility_journal.record(node);
+        }
+        // Raw skin storage may already contain a binding for a newly created
+        // handle. That binding becomes eligible for last-live selection now.
+        if flags.contains(SceneMutationFlags::ADDED) && self.skins.contains_key(node) {
+            self.render_preparation.skin_layout.inputs = None;
         }
         if flags.contains(SceneMutationFlags::TOPOLOGY) {
             #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
@@ -1199,7 +1219,14 @@ impl Scene {
             self.meshes.inner_mut_for(self.id).remove(node_handle);
             self.cameras.remove(node_handle);
             self.lights.remove(node_handle);
-            self.skins.inner_mut_for(self.id).remove(node_handle);
+            if self
+                .skins
+                .inner_mut_for(self.id)
+                .remove(node_handle)
+                .is_some()
+            {
+                self.render_preparation.skin_layout.inputs = None;
+            }
             self.morph_weights
                 .inner_mut_for(self.id)
                 .remove(node_handle);
@@ -2069,6 +2096,7 @@ impl Scene {
     ) {
         if let Some(node) = self.nodes.get(handle) {
             self.render_preparation.skeletons_dirty = true;
+            self.render_preparation.skin_layout.inputs = None;
             let bind_matrix_inv = node.transform.world_matrix.inverse();
             self.skins.inner_mut_for(self.id).insert(
                 handle,
@@ -2467,6 +2495,7 @@ impl Scene {
 
     pub fn add_skeleton(&mut self, skeleton: Skeleton) -> SkeletonKey {
         self.render_preparation.skeletons_dirty = true;
+        self.render_preparation.skin_layout.inputs = None;
         self.skeleton_pool.inner_mut_for(self.id).insert(skeleton)
     }
 
@@ -2722,6 +2751,70 @@ impl Scene {
         self.sync_shader_defines();
     }
 
+    fn refresh_skin_layout(&mut self) -> bool {
+        let inputs = self.skeleton_inputs();
+        let layout = &mut self.render_preparation.skin_layout;
+        if layout.inputs == Some(inputs) {
+            return false;
+        }
+
+        let mut palettes = FxHashMap::default();
+        layout.meshes_by_root.clear();
+        for (mesh, binding) in &self.skins {
+            if self.nodes.contains_key(mesh) {
+                // The last live binding in storage order determines the pose
+                // for a palette shared by several mesh parts.
+                palettes.insert(
+                    binding.skeleton,
+                    PaletteBinding {
+                        node: mesh,
+                        mode: binding.bind_mode,
+                        bind_matrix_inv: binding.bind_matrix_inv,
+                    },
+                );
+            }
+
+            // Keep all bounds dependencies, including raw bindings with an
+            // absent mesh node, as in the extraction-time scan.
+            if let Some(root) = self
+                .skeleton_pool
+                .get(binding.skeleton)
+                .and_then(Skeleton::root_bone)
+            {
+                layout.meshes_by_root.entry(root).or_default().push(mesh);
+            }
+        }
+        // If a bound mesh is also a root, propagation can depend on binding
+        // order. In that case extraction keeps the original ordered scan.
+        layout.has_nested_roots = layout
+            .meshes_by_root
+            .keys()
+            .any(|root| self.skins.contains_key(*root));
+        layout.palettes.clear();
+        layout.palettes.extend(palettes);
+        layout.inputs = Some(inputs);
+        true
+    }
+
+    /// Root-bone dependencies for retained render bounds, grouped by rig root.
+    /// If preparation is missing, stale, or order-sensitive, scan the bindings.
+    #[doc(hidden)]
+    pub fn skin_bounds_dependencies(
+        &self,
+    ) -> Option<impl Iterator<Item = (NodeHandle, &[NodeHandle])> + '_> {
+        let layout = &self.render_preparation.skin_layout;
+        if layout.has_nested_roots || layout.inputs != Some(self.skeleton_inputs()) {
+            return None;
+        }
+
+        Some(
+            layout
+                .meshes_by_root
+                .iter()
+                .map(|(&root, meshes)| (root, meshes.as_slice())),
+        )
+    }
+
     fn skeleton_inputs(&self) -> [SceneStorageStamp; 3] {
         [
             self.nodes.external_mutation_generation(),
@@ -2752,18 +2845,8 @@ impl Scene {
     ) {
         #[cfg(feature = "scene_bench_support")]
         let collect_started = profile.as_ref().map(|_| web_time::Instant::now());
-        let mut tasks = rustc_hash::FxHashMap::default();
-
-        for (node_handle, binding) in &self.skins {
-            if self.nodes.contains_key(node_handle) {
-                // Several mesh parts may share one palette. The final binding
-                // in the existing iteration order determines its final matrix.
-                tasks.insert(
-                    binding.skeleton,
-                    (node_handle, binding.bind_mode, binding.bind_matrix_inv),
-                );
-            }
-        }
+        let _rebuild_layout = self.refresh_skin_layout();
+        let palettes = &self.render_preparation.skin_layout.palettes;
 
         #[cfg(feature = "scene_bench_support")]
         let compute_started = profile.as_deref_mut().map(|sample| {
@@ -2772,18 +2855,18 @@ impl Scene {
                 .saturating_duration_since(collect_started.unwrap())
                 .as_nanos()
                 .min(u128::from(u64::MAX)) as u64;
-            sample.bindings_scanned = self.skins.len();
-            sample.unique_skeletons = tasks.len();
+            sample.bindings_scanned = if _rebuild_layout { self.skins.len() } else { 0 };
+            sample.unique_skeletons = palettes.len();
             now
         });
 
-        for (skeleton_id, (node_handle, bind_mode, bind_matrix_inv)) in tasks {
-            let Some(node) = self.nodes.get(node_handle) else {
+        for &(skeleton_id, binding) in palettes {
+            let Some(node) = self.nodes.get(binding.node) else {
                 continue;
             };
-            let root_inv = match bind_mode {
+            let root_inv = match binding.mode {
                 BindMode::Attached => node.transform.world_matrix.inverse(),
-                BindMode::Detached => bind_matrix_inv,
+                BindMode::Detached => binding.bind_matrix_inv,
             };
             if let Some(skeleton) = self
                 .skeleton_pool
@@ -3346,6 +3429,87 @@ mod tests {
                 version
             );
         }
+    }
+
+    #[test]
+    fn skeleton_update_reuses_the_last_live_palette_binding() {
+        let (mut scene, first, _, skeleton) = prepared_pose_scene();
+        let second = scene.add_node(Node::new());
+        scene.bind_skeleton(second, skeleton, BindMode::Attached);
+        for (mesh, translation) in [(first, Vec3::X), (second, Vec3::Y)] {
+            let binding = scene.skins.get_mut(mesh).unwrap();
+            binding.bind_mode = BindMode::Detached;
+            binding.bind_matrix_inv = Affine3A::from_translation(translation);
+        }
+        let last = scene.skins.iter().last().unwrap().0;
+        let (last_translation, previous_translation) = if last == first {
+            (Vec3::X, Vec3::Y)
+        } else {
+            (Vec3::Y, Vec3::X)
+        };
+        let matrix_translation = |scene: &Scene| {
+            scene.skeleton_pool[skeleton].joint_matrices.read()[0]
+                .w_axis
+                .truncate()
+        };
+
+        scene.update_skeletons();
+        assert_eq!(matrix_translation(&scene), last_translation);
+        assert!(!scene.refresh_skin_layout());
+        scene.update_skeletons();
+        assert_eq!(matrix_translation(&scene), last_translation);
+
+        // Raw node removal leaves its binding in place. It must stop winning
+        // even though the raw skin storage itself has not changed.
+        scene.nodes.remove(last);
+        scene.update_skeletons();
+        assert_eq!(matrix_translation(&scene), previous_translation);
+        assert!(!scene.refresh_skin_layout());
+    }
+
+    #[test]
+    fn publication_tracks_skin_bounds_root_changes() {
+        let (mut scene, mesh, root_a, skeleton_a) = prepared_pose_scene();
+        let root_b = scene.add_node(Node::new());
+        let root_c = scene.add_node(Node::new());
+        let skeleton_b = scene.add_skeleton(Skeleton::new(
+            "alternate root",
+            vec![root_b],
+            vec![Affine3A::IDENTITY],
+            0,
+        ));
+        let assert_root = |scene: &mut Scene, expected: NodeHandle| {
+            let frame = scene.publish_frame();
+            let mut roots = frame.scene().skin_bounds_dependencies().unwrap();
+            assert_eq!(roots.next(), Some((expected, &[mesh][..])));
+            assert_eq!(roots.next(), None);
+        };
+
+        assert_root(&mut scene, root_a);
+        scene.bind_skeleton(mesh, skeleton_b, BindMode::Attached);
+        assert!(scene.skin_bounds_dependencies().is_none());
+        assert_root(&mut scene, root_b);
+
+        scene.skeleton_pool.get_mut(skeleton_b).unwrap().bones[0] = root_c;
+        assert!(scene.skin_bounds_dependencies().is_none());
+        assert_root(&mut scene, root_c);
+
+        scene.bind_skeleton(root_c, skeleton_a, BindMode::Attached);
+        {
+            let frame = scene.publish_frame();
+            assert!(frame.scene().skin_bounds_dependencies().is_none());
+        }
+        scene.remove_nodes(&[root_c]);
+        scene.remove_nodes(&[mesh]);
+        let frame = scene.publish_frame();
+        assert!(
+            frame
+                .scene()
+                .skin_bounds_dependencies()
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

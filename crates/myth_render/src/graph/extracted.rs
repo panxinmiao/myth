@@ -1098,29 +1098,46 @@ impl ExtractedScene {
                     // A skin's culling bounds live in its root-bone space. That
                     // bone can be a sibling of the mesh, so hierarchy propagation
                     // alone cannot invalidate the mesh's retained world bounds.
-                    // Visit only skin bindings, not the entire render-item table.
                     #[cfg(feature = "rdg_bench_support")]
                     let skin_scan_started = (!scene.skins.is_empty()).then(web_time::Instant::now);
-                    for (mesh_node, binding) in &scene.skins {
-                        #[cfg(feature = "rdg_bench_support")]
-                        {
-                            preparation.skin_bindings_scanned += 1;
-                        }
-                        let root = scene
-                            .skeleton_pool
-                            .get(binding.skeleton)
-                            .and_then(myth_scene::Skeleton::root_bone);
-                        if root.is_some_and(|root| {
-                            self.render_world_pending.get(&root).is_some_and(|flags| {
+                    if let Some(dependencies) = scene.skin_bounds_dependencies() {
+                        for (root, meshes) in dependencies {
+                            if self.render_world_pending.get(&root).is_some_and(|flags| {
                                 flags.contains(myth_scene::SceneMutationFlags::TRANSFORM)
-                            })
-                        }) {
+                            }) {
+                                #[cfg(feature = "rdg_bench_support")]
+                                {
+                                    preparation.skin_bindings_scanned += meshes.len() as u64;
+                                    preparation.skin_bounds_roots_changed += meshes.len() as u64;
+                                }
+                                for &mesh in meshes {
+                                    *self.render_world_pending.entry(mesh).or_default() |=
+                                        myth_scene::SceneMutationFlags::TRANSFORM;
+                                }
+                            }
+                        }
+                    } else {
+                        for (mesh_node, binding) in &scene.skins {
                             #[cfg(feature = "rdg_bench_support")]
                             {
-                                preparation.skin_bounds_roots_changed += 1;
+                                preparation.skin_bindings_scanned += 1;
                             }
-                            *self.render_world_pending.entry(mesh_node).or_default() |=
-                                myth_scene::SceneMutationFlags::TRANSFORM;
+                            let root = scene
+                                .skeleton_pool
+                                .get(binding.skeleton)
+                                .and_then(myth_scene::Skeleton::root_bone);
+                            if root.is_some_and(|root| {
+                                self.render_world_pending.get(&root).is_some_and(|flags| {
+                                    flags.contains(myth_scene::SceneMutationFlags::TRANSFORM)
+                                })
+                            }) {
+                                #[cfg(feature = "rdg_bench_support")]
+                                {
+                                    preparation.skin_bounds_roots_changed += 1;
+                                }
+                                *self.render_world_pending.entry(mesh_node).or_default() |=
+                                    myth_scene::SceneMutationFlags::TRANSFORM;
+                            }
                         }
                     }
                     #[cfg(feature = "rdg_bench_support")]
@@ -3204,9 +3221,16 @@ mod tests {
         camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 1.7, 3.0)));
         let camera = camera.extract_render_camera();
         let extract_rig = |extracted: &mut ExtractedScene, scene: &mut Scene| {
-            scene.update_matrix_world();
-            scene.update_skeletons();
-            extracted.extract_into(scene, &camera, &assets, 0.0, 16, false)
+            let frame = scene.publish_frame();
+            extracted.extract_published(
+                frame.scene(),
+                &frame.mutations(),
+                &camera,
+                &assets,
+                0.0,
+                16,
+                false,
+            )
         };
         let assert_bounds = |actual: myth_resources::BoundingBox,
                              expected: myth_resources::BoundingBox| {
