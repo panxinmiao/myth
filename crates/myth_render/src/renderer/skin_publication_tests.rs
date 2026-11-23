@@ -175,6 +175,115 @@ mod skin_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
+    fn owned_worker_freezes_skin_palettes_and_preserves_submitted_history() {
+        use crate::native_pipeline::NativeRenderWorker;
+
+        let make = || init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut ordinary = make();
+        let ordinary_reader = palette_reader(ordinary.device().unwrap(), 1);
+        let ordinary_depth = depth_buffer(&ordinary);
+        let mut ordinary_view = ViewInstance::new();
+
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.bloom.set_enabled(false);
+        scene.ssao.set_enabled(false);
+        let (key, bone) = skin(&mut scene, &assets);
+        let worker = NativeRenderWorker::spawn(
+            move || {
+                let renderer = make();
+                let reader = palette_reader(renderer.device().unwrap(), 1);
+                let depth = depth_buffer(&renderer);
+                Ok((renderer, ViewInstance::new(), reader, depth))
+            },
+            move |(renderer, view, reader, depth),
+                  (packet, translations): (OwnedViewSnapshot, Option<[f32; 2]>)| {
+                let attempt = renderer.begin_snapshot_view(view, packet)?;
+                if let Some(translations) = translations {
+                    let output = attempt
+                        .add_custom_pass(HookStage::BeforeTransparent, read_depth(depth))
+                        .render_with_output()
+                        .expect("owned skin snapshot did not submit");
+                    let sample = observe(renderer, depth, reader, key, None, translations);
+                    Ok(Some((output, sample)))
+                } else {
+                    drop(attempt);
+                    Ok(None)
+                }
+            },
+        )
+        .unwrap();
+
+        let camera = camera(0.0);
+        let heights = [-0.55, -0.35, -0.13, 0.12, 0.34];
+        let mut extractor = OwnedViewExtractor::default();
+        let mut last_submitted = None;
+        let mut submission_serial = 0;
+        let mut stable_current_id = None;
+        for (tick, y) in heights[..4].iter().copied().enumerate() {
+            scene.edit_node(bone).set_position(0.0, y, 0.0);
+            let source = scene.publish_frame();
+            let id = source.id();
+            let time = FrameTime {
+                frame_count: tick as u64,
+                ..Default::default()
+            };
+            let packet = extractor.capture(&source, &camera, &assets, time).unwrap();
+            let translations = [y, last_submitted.unwrap_or(y)];
+            let expected = (tick != 1).then(|| {
+                ordinary
+                    .begin_view(&source, &mut ordinary_view, &camera, &assets, time)
+                    .unwrap()
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&ordinary_depth))
+                    .render();
+                observe(
+                    &mut ordinary,
+                    &ordinary_depth,
+                    &ordinary_reader,
+                    key,
+                    Some(&source.scene().skeleton_pool[key]),
+                    translations,
+                )
+            });
+            drop(source);
+            // Advance the same author palette before the worker sees the packet.
+            scene
+                .edit_node(bone)
+                .set_position(0.0, heights[tick + 1], 0.0);
+            scene.update_matrix_world();
+            scene.update_skeletons();
+            assert_eq!(
+                scene.skeleton_pool[key].joint_matrices.read()[1].w_axis.y,
+                heights[tick + 1],
+            );
+
+            let result = worker
+                .submit((packet, expected.as_ref().map(|_| translations)))
+                .unwrap()
+                .wait()
+                .unwrap();
+            if let Some(expected) = expected {
+                let (output, actual) = result.expect("submitted frame");
+                submission_serial += 1;
+                assert_eq!(output.scene_frame, id);
+                assert_eq!(output.submission_serial, submission_serial);
+                assert_eq!(diff(&actual.color, &expected.color), 0, "color {tick}");
+                assert_eq!(diff(&actual.depth, &expected.depth), 0, "depth {tick}");
+                assert_eq!(
+                    actual.current_id,
+                    *stable_current_id.get_or_insert(actual.current_id),
+                );
+                last_submitted = Some(y);
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        assert_eq!(submission_serial, 3);
+        worker.finish().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
     fn shared_skin_tracks_each_views_last_submission() {
         let make = || init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
         let mut ordinary = make();

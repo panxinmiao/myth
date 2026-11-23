@@ -191,6 +191,14 @@ impl SceneMutationCursor {
     pub const fn sequence(self) -> u64 {
         self.sequence
     }
+
+    /// Compares the skeleton pool's external mutation and ownership authority.
+    /// Typed additions leave this generation unchanged and increase pool length.
+    #[doc(hidden)]
+    pub fn same_skeleton_storage_generation(self, other: Self) -> bool {
+        self.scene_id == other.scene_id
+            && self.storage_generations.skeletons == other.storage_generations.skeletons
+    }
 }
 
 /// Immutable view of all render-relevant mutations not yet acknowledged.

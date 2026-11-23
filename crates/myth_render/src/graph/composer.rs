@@ -5256,6 +5256,10 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 self.ctx.render_lists,
                 &graph.storage.draw_plans,
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            self.ctx
+                .view_poses
+                .commit_owned_skeleton_membership(self.ctx.scene.owned_skeleton_membership());
             #[cfg(feature = "3dgs")]
             let gaussian_residency_committed = if let Some(attempt) =
                 gaussian_residency_attempt.take()

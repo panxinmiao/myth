@@ -6,6 +6,11 @@ use myth_assets::TextureHandle;
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
 use myth_scene::{Scene, SceneFrame, SceneFrameId, SceneMutationBatch, SkeletonKey};
+#[cfg(not(target_arch = "wasm32"))]
+use rustc_hash::FxHashSet;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+
 use std::ops::Deref;
 
 enum Publication<'a> {
@@ -65,6 +70,11 @@ impl Deref for SceneInput<'_> {
 /// The ordinary and detached views specialize the same render graph.
 pub(crate) trait ComposerScene {
     fn frame_id(&self) -> SceneFrameId;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn owned_skeleton_membership(&self) -> Option<&Arc<FxHashSet<SkeletonKey>>> {
+        None
+    }
     fn live_scene(&self) -> Option<&Scene>;
     fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>>;
     fn extracted_assets(&self) -> Option<&ExtractedAssets>;
@@ -115,6 +125,8 @@ pub(crate) struct ExtractedViewInputs {
     tone_uniforms: ToneMappingUniforms,
     assets: ExtractedAssets,
     transparent_companions: Vec<crate::graph::extracted::ExtractedRenderItem>,
+    #[cfg(not(target_arch = "wasm32"))]
+    owned_skeleton_membership: Option<Arc<FxHashSet<SkeletonKey>>>,
 }
 
 impl ExtractedViewInputs {
@@ -174,7 +186,18 @@ impl ExtractedViewInputs {
             tone_uniforms: *scene.tone_mapping.uniforms.read(),
             assets,
             transparent_companions,
+            #[cfg(not(target_arch = "wasm32"))]
+            owned_skeleton_membership: None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_owned_skeleton_membership(
+        mut self,
+        membership: Arc<FxHashSet<SkeletonKey>>,
+    ) -> Self {
+        self.owned_skeleton_membership = Some(membership);
+        self
     }
 
     pub(crate) fn with_skins(self, skins: &ExtractedSkinPoses) -> ExtractedSceneSettings<'_> {
@@ -192,6 +215,11 @@ pub(crate) struct ExtractedSceneSettings<'a> {
 }
 
 impl ComposerScene for ExtractedSceneSettings<'_> {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn owned_skeleton_membership(&self) -> Option<&Arc<FxHashSet<SkeletonKey>>> {
+        self.inputs.owned_skeleton_membership.as_ref()
+    }
+
     fn frame_id(&self) -> SceneFrameId {
         self.inputs.id
     }

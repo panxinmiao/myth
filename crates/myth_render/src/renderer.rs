@@ -74,6 +74,8 @@ use crate::graph::passes::{
 use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature};
 use crate::graph::render_world::RenderWorldFullRebuildReason;
 use crate::graph::view_pose::ExtractedSkinPoses;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::graph::view_pose::FrozenSkinPoses;
 use myth_assets::AssetServer;
 use myth_core::Result;
 use myth_resources::AntiAliasingMode;
@@ -540,12 +542,13 @@ pub struct FrameTime {
     pub frame_count: u64,
 }
 
-/// Producer-side scratch for publishing rigid views before a renderer is borrowed.
+/// Producer-side scratch for publishing views before a renderer is borrowed.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct OwnedViewExtractor {
     material_facts: MaterialFactScratch,
     material_recipes: ExtractedMaterialRecipes,
+    skins: FrozenSkinPoses,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -554,7 +557,7 @@ impl OwnedViewExtractor {
     /// settings selected by this publication. The renderer resolves the camera
     /// for its own target and may consume the packet after the world advances.
     /// Supports the detached view restrictions of [`Renderer::extract_view`],
-    /// limited to rigid meshes. A full snapshot can cross a native thread.
+    /// including skinned meshes. A full snapshot can cross a native thread.
     pub fn capture(
         &mut self,
         frame: &myth_scene::SceneFrame<'_>,
@@ -565,7 +568,7 @@ impl OwnedViewExtractor {
         self.capture_with_transparent_companions(frame, sample, assets, frame_time, &[])
     }
 
-    /// Captures a rigid view with additional transparent mesh draws.
+    /// Captures a view with additional transparent mesh draws.
     /// Their materials and textures are sealed along with the ordinary view.
     pub fn capture_with_transparent_companions(
         &mut self,
@@ -588,10 +591,15 @@ impl OwnedViewExtractor {
             &mut self.material_recipes,
             None,
         ).map_err(myth_core::Error::General)?;
+        let skins = self.skins.capture(
+            frame,
+            scene.items.iter().filter_map(|item| item.skeleton),
+        );
         Ok(OwnedViewSnapshot {
             sample: *sample,
             frame_time,
             scene,
+            skins,
             inputs: ExtractedViewInputs::capture(frame, selected, companions),
             namespace: assets.clone(),
             hierarchy: frame.scene().last_transform_update_stats(),
@@ -613,6 +621,7 @@ pub struct OwnedViewSnapshot {
     sample: myth_scene::CameraSample,
     frame_time: FrameTime,
     scene: OwnedRenderScene,
+    skins: FrozenSkinPoses,
     inputs: ExtractedViewInputs,
     // Keep the storage domain alive and distinguish a new asset namespace
     // from an old one with coincident handles. Draws use the captured inputs.
@@ -1542,7 +1551,7 @@ impl Renderer {
         .ok_or_else(|| myth_core::Error::General("renderer or target is unavailable".into()))
     }
 
-    /// Prepares an owned rigid view for an initialized headless renderer.
+    /// Prepares an owned view for an initialized headless renderer.
     ///
     /// A view with a submitted output rejects an older publication of the
     /// same scene on this backend. Starting a fresh view or clearing that
@@ -1602,6 +1611,10 @@ impl Renderer {
         let frame_attempt = RdgRendererAttemptGuard::new(&state.rdg_diagnostics);
         frame_attempt.enter_phase(RdgFramePhase::Extract);
         state.resource_manager.next_frame();
+        let live_skeletons = state
+            .view_extraction_cache
+            .skin_poses
+            .install_frozen(id, packet.skins);
         let size = state.wgpu_ctx.size();
         state.render_frame.install_owned_inputs(
             packet.scene,
@@ -1636,7 +1649,10 @@ impl Renderer {
         frame_attempt.hand_off();
         let Ok(composer) = self.compose_view(attempt, camera, frame_time, |_, namespace, cache| {
             Ok::<_, std::convert::Infallible>((
-                packet.inputs.with_skins(&cache.skin_poses),
+                packet
+                    .inputs
+                    .with_owned_skeleton_membership(live_skeletons)
+                    .with_skins(&cache.skin_poses),
                 namespace,
             ))
         });

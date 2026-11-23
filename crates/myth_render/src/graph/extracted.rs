@@ -545,9 +545,6 @@ impl OwnedRenderScene {
         if status.has_unstable_authority {
             return Err("material changed during scene extraction".into());
         }
-        if items.iter().any(|item| item.skeleton.is_some()) {
-            return Err("owned view extraction currently requires rigid meshes".into());
-        }
         items.sort_unstable_by_key(|item| node_order(item.node_handle));
         let mut lights = Vec::new();
         ExtractedScene::append_active_lights(scene, &mut lights, |_| true);

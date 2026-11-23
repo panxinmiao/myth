@@ -15,6 +15,13 @@ use myth_scene::skeleton::Skeleton;
 use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SkeletonKey};
 use rustc_hash::FxHashMap;
 
+#[cfg(not(target_arch = "wasm32"))]
+use myth_scene::SceneMutationCursor;
+#[cfg(not(target_arch = "wasm32"))]
+use rustc_hash::FxHashSet;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MorphIdentity {
     mesh: u128,
@@ -116,6 +123,54 @@ struct ExtractedSkin {
     last_seen: SceneFrameId,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct FrozenSkinPose {
+    stamp: CpuBufferStamp,
+    matrices: Arc<[Mat4]>,
+}
+
+/// Immutable current palettes retained by a producer and its owned snapshots.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub(crate) struct FrozenSkinPoses {
+    poses: Option<Arc<FxHashMap<SkeletonKey, FrozenSkinPose>>>,
+    membership: Option<(SceneMutationCursor, Arc<FxHashSet<SkeletonKey>>)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FrozenSkinPoses {
+    pub(crate) fn capture(
+        &mut self,
+        frame: &SceneFrame<'_>,
+        keys: impl Iterator<Item = SkeletonKey>,
+    ) -> Self {
+        let pool = &frame.scene().skeleton_pool;
+        let cursor = frame.mutation_cursor();
+        if self.membership.as_ref().is_none_or(|(previous, live)| {
+            !cursor.same_skeleton_storage_generation(*previous) || live.len() != pool.len()
+        }) {
+            self.membership = Some((cursor, Arc::new(pool.keys().collect())));
+        }
+
+        let mut poses = FxHashMap::default();
+        for key in keys {
+            let std::collections::hash_map::Entry::Vacant(entry) = poses.entry(key) else {
+                continue;
+            };
+            let skeleton = &pool[key];
+            let (stamp, matrices) = skeleton.joint_matrices.read_stamped();
+            let retained = self.poses.as_ref().and_then(|poses| poses.get(&key));
+            let matrices = retained.filter(|pose| pose.stamp == stamp).map_or_else(
+                || Arc::from(matrices.as_slice()),
+                |pose| Arc::clone(&pose.matrices),
+            );
+            entry.insert(FrozenSkinPose { stamp, matrices });
+        }
+        self.poses = (!poses.is_empty()).then(|| Arc::new(poses));
+        self.clone()
+    }
+}
+
 /// Current joint palettes shared by views of one renderer. A view borrowing
 /// these values prevents their replacement until its render attempt finishes.
 #[derive(Default)]
@@ -145,23 +200,55 @@ impl ExtractedSkinPoses {
                 continue;
             };
             let (stamp, matrices) = skeleton.joint_matrices.read_stamped();
-            self.skins
-                .entry(key)
-                .and_modify(|skin| {
-                    if skin.source_stamp != stamp {
-                        skin.buffer.write().clone_from(&matrices);
-                        skin.source_stamp = stamp;
-                    }
-                    skin.last_seen = id;
-                })
-                .or_insert_with(|| ExtractedSkin {
-                    buffer: CpuBuffer::new(matrices.clone(), stamp.usage, Some("ExtractedJoints")),
-                    source_stamp: stamp,
-                    last_seen: id,
-                });
+            self.install_palette(id, key, stamp, matrices.as_slice());
         }
         self.skins.retain(|_, skin| skin.last_seen == id);
         self.publication = Some(id);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn install_frozen(
+        &mut self,
+        id: SceneFrameId,
+        frozen: FrozenSkinPoses,
+    ) -> Arc<FxHashSet<SkeletonKey>> {
+        if let Some(poses) = frozen.poses {
+            for (&key, pose) in poses.iter() {
+                self.install_palette(id, key, pose.stamp, &pose.matrices);
+            }
+            self.skins.retain(|key, _| poses.contains_key(key));
+        } else {
+            self.skins.clear();
+        }
+        // Owned snapshots may select a subset of the bindings in this scene.
+        // A subsequent borrowed capture still needs to visit the full set.
+        self.publication = None;
+        frozen.membership.expect("captured skeleton membership").1
+    }
+
+    fn install_palette(
+        &mut self,
+        id: SceneFrameId,
+        key: SkeletonKey,
+        stamp: CpuBufferStamp,
+        matrices: &[Mat4],
+    ) {
+        self.skins
+            .entry(key)
+            .and_modify(|skin| {
+                if skin.source_stamp != stamp {
+                    let mut buffer = skin.buffer.write();
+                    buffer.clear();
+                    buffer.extend_from_slice(matrices);
+                    skin.source_stamp = stamp;
+                }
+                skin.last_seen = id;
+            })
+            .or_insert_with(|| ExtractedSkin {
+                buffer: CpuBuffer::new(matrices.to_vec(), stamp.usage, Some("ExtractedJoints")),
+                source_stamp: stamp,
+                last_seen: id,
+            });
     }
 
     pub(crate) fn get(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
@@ -230,6 +317,8 @@ pub(crate) struct ViewPoseHistory {
     reset: bool,
     morphs: FxHashMap<NodeHandle, MorphPose>,
     skins: FxHashMap<SkeletonKey, SkinPose>,
+    #[cfg(not(target_arch = "wasm32"))]
+    submitted_owned_membership: Option<Arc<FxHashSet<SkeletonKey>>>,
 }
 
 impl ViewPoseHistory {
@@ -299,6 +388,27 @@ impl ViewPoseHistory {
         }
     }
 
+    /// Release retired palettes only on a successful owned submission.
+    /// A packet abandoned during preparation leaves the submitted history intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn commit_owned_skeleton_membership(
+        &mut self,
+        membership: Option<&Arc<FxHashSet<SkeletonKey>>>,
+    ) {
+        let Some(live) = membership else {
+            self.submitted_owned_membership = None;
+            return;
+        };
+        if self
+            .submitted_owned_membership
+            .as_ref()
+            .is_none_or(|previous| !Arc::ptr_eq(previous, live))
+        {
+            self.skins.retain(|key, _| live.contains(key));
+            self.submitted_owned_membership = Some(Arc::clone(live));
+        }
+    }
+
     /// Remove deleted author objects after topology changes, without adding a
     /// whole-scene walk to each render attempt.
     pub(crate) fn retain_scene(&mut self, scene: &Scene) {
@@ -316,6 +426,40 @@ mod tests {
     use glam::{Affine3A, Vec3};
     use myth_resources::MaterialHandle;
     use slotmap::KeyData;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn owned_skin_membership_tracks_raw_same_size_changes_without_visible_draws() {
+        let mut scene = Scene::new();
+        let bone = scene.create_node();
+        let old = scene.add_skeleton(Skeleton::new(
+            "membership",
+            vec![bone],
+            vec![Affine3A::IDENTITY],
+            0,
+        ));
+        let mut extractor = FrozenSkinPoses::default();
+        let initial = extractor.capture(&scene.publish_frame(), std::iter::empty());
+        let initial = initial.membership.unwrap().1;
+        let unchanged = extractor.capture(&scene.publish_frame(), std::iter::empty());
+        assert!(Arc::ptr_eq(&initial, &unchanged.membership.unwrap().1));
+
+        let mut history = ViewPoseHistory::default();
+        history.skins.insert(old, SkinPose::new());
+        history.commit_owned_skeleton_membership(Some(&initial));
+        assert!(history.skins.contains_key(&old));
+
+        let skeleton = scene.skeleton_pool.remove(old).unwrap();
+        let replacement = scene.skeleton_pool.insert(skeleton);
+        let changed = extractor.capture(&scene.publish_frame(), std::iter::empty());
+        let changed = changed.membership.unwrap().1;
+        assert!(initial.contains(&old));
+        assert!(!changed.contains(&old));
+        assert!(changed.contains(&replacement));
+
+        history.commit_owned_skeleton_membership(Some(&changed));
+        assert!(!history.skins.contains_key(&old));
+    }
 
     fn node() -> NodeHandle {
         NodeHandle::from(KeyData::from_ffi(0x0000_0001_0000_0001))

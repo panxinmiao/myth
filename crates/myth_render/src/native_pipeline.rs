@@ -32,7 +32,8 @@
 //! # }
 //! ```
 
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 
 use myth_core::{Error, Result};
@@ -259,6 +260,15 @@ struct RenderRequest<P, R> {
 pub struct NativeRenderReceipt<R>(Receiver<Result<R>>);
 
 impl<R> NativeRenderReceipt<R> {
+    /// Consume the renderer's result if available without waiting.
+    ///
+    /// `Empty` means the packet has not replied yet. `Disconnected` means the
+    /// reply was lost or already consumed. Stop polling after consuming a result.
+    /// The inner result is the outcome reported by the render callback.
+    pub fn try_recv(&self) -> std::result::Result<Result<R>, TryRecvError> {
+        self.0.try_recv()
+    }
+
     /// Wait for the render callback result. Dropping a receipt leaves the
     /// accepted packet in the queue and never blocks the render thread.
     pub fn wait(self) -> Result<R> {
@@ -272,7 +282,21 @@ impl<P: Send + 'static, R: Send + 'static> NativeRenderWorker<P, R> {
     /// Start the render worker and wait until its owner state is initialized.
     pub fn spawn<C>(
         initialize: impl FnOnce() -> Result<C> + Send + 'static,
+        render: impl FnMut(&mut C, P) -> Result<R> + Send + 'static,
+    ) -> Result<Self> {
+        Self::spawn_notifying(initialize, render, || {})
+    }
+
+    /// Start a renderer and wake the caller after publishing each reply.
+    ///
+    /// The wake callback runs on the worker. It should return promptly, for
+    /// example by posting a user event via winit's event-loop proxy. Poll
+    /// outstanding receipts from that event. If rendering unwinds, the
+    /// worker closes all outstanding reply channels before the final wake.
+    pub fn spawn_notifying<C>(
+        initialize: impl FnOnce() -> Result<C> + Send + 'static,
         mut render: impl FnMut(&mut C, P) -> Result<R> + Send + 'static,
+        wake: impl Fn() + Send + 'static,
     ) -> Result<Self> {
         let (requests, pending) = mpsc::sync_channel::<RenderRequest<P, R>>(1);
         let (ready, initialized) = mpsc::sync_channel(1);
@@ -290,9 +314,21 @@ impl<P: Send + 'static, R: Send + 'static> NativeRenderWorker<P, R> {
                     return;
                 }
                 drop(ready);
-                while let Ok(request) = pending.recv() {
-                    let result = render(&mut owner, request.packet);
-                    let _ = request.reply.send(result);
+                while let Ok(RenderRequest { packet, reply }) = pending.recv() {
+                    let result = match panic::catch_unwind(AssertUnwindSafe(|| {
+                        render(&mut owner, packet)
+                    })) {
+                        Ok(result) => result,
+                        Err(payload) => {
+                            drop(reply);
+                            drop(pending);
+                            wake();
+                            panic::resume_unwind(payload);
+                        }
+                    };
+                    let _ = reply.send(result);
+                    drop(reply);
+                    wake();
                 }
             })
             .map_err(|error| Error::General(format!("could not start render worker: {error}")))?;
@@ -465,6 +501,79 @@ mod tests {
         let final_receipt = worker.submit(3).unwrap();
         worker.finish().unwrap();
         assert_eq!(final_receipt.wait().unwrap(), (3, 3));
+    }
+
+    #[test]
+    fn render_worker_wakes_after_each_ordered_reply() {
+        let (wake, events) = mpsc::channel();
+        let (entered, entries) = mpsc::channel();
+        let (release, gates) = mpsc::channel();
+        let worker = NativeRenderWorker::spawn_notifying(
+            || Ok(()),
+            move |_, packet| {
+                entered.send(packet).unwrap();
+                gates.recv_timeout(Duration::from_secs(5)).unwrap();
+                if packet == 1 {
+                    Ok(packet)
+                } else {
+                    Err(Error::General("second render failed".into()))
+                }
+            },
+            move || {
+                let _ = wake.send(());
+            },
+        )
+        .unwrap();
+
+        let first = worker.try_submit(1).unwrap();
+        assert_eq!(entries.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        let second = worker.try_submit(2).unwrap();
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
+
+        release.send(()).unwrap();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first.try_recv().unwrap().unwrap(), 1);
+        assert_eq!(entries.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
+
+        release.send(()).unwrap();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(second.try_recv(), Ok(Err(err)) if err.to_string().contains("second render failed"))
+        );
+        worker.finish().unwrap();
+    }
+
+    #[test]
+    fn render_worker_wakes_after_unwind_disconnects_active_and_queued_replies() {
+        let (wake, events) = mpsc::channel();
+        let (entered, rendering) = mpsc::channel();
+        let (release, ready) = mpsc::channel();
+        let worker = NativeRenderWorker::spawn_notifying(
+            || Ok(()),
+            move |_, _: u32| -> Result<()> {
+                entered.send(()).unwrap();
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                panic!("render callback panicked");
+            },
+            move || {
+                let _ = wake.send(());
+            },
+        )
+        .unwrap();
+
+        let active = worker.try_submit(1).unwrap();
+        rendering.recv_timeout(Duration::from_secs(5)).unwrap();
+        let queued = worker.try_submit(2).unwrap();
+        release.send(()).unwrap();
+
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(active.try_recv(), Err(TryRecvError::Disconnected)));
+        assert!(matches!(queued.try_recv(), Err(TryRecvError::Disconnected)));
+        assert!(
+            matches!(worker.finish(), Err(err) if err.to_string().contains("render callback panicked"))
+        );
     }
 
     #[test]
