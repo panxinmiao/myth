@@ -2,6 +2,8 @@
 //!
 //! The main [`Renderer`] struct orchestrating GPU rendering operations.
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::core::context::PreparedWindowSurface;
 use crate::scene_input::{ComposerScene, ExtractedSceneSettings, ExtractedViewInputs, SceneInput};
 use crate::view::{PreparedViewCamera, ViewInstance, ViewOutput};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -651,6 +653,35 @@ const _: fn() = || {
     assert_transferable::<OwnedViewSnapshot>();
 };
 
+/// The configured window surface identified by one renderer generation.
+///
+/// Capture this token on the renderer's owner thread and carry it alongside
+/// the snapshot request. Resizing, suspending or replacing the surface
+/// invalidates earlier tokens. Reconfiguring the attached surface at the same
+/// extent, including a present-mode change, preserves its token.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotSurfaceTarget {
+    backend: u64,
+    generation: u64,
+    size: (u32, u32),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SnapshotSurfaceTarget {
+    /// Monotonic generation within the renderer.
+    #[must_use]
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    /// Configured surface extent in pixels.
+    #[must_use]
+    pub const fn size(self) -> (u32, u32) {
+        self.size
+    }
+}
+
 /// A render attempt whose scene and mesh asset inputs have already been extracted.
 /// It retains the ordinary renderer's per-view caches until submission or abandonment.
 #[must_use = "render or drop the extracted attempt"]
@@ -1137,6 +1168,39 @@ impl Renderer {
         Ok(())
     }
 
+    /// Initialize from an unconfigured surface made by the window's event thread.
+    /// Request the adapter, device and swapchain on this renderer's thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn init_with_prepared_surface(
+        &mut self,
+        prepared: PreparedWindowSurface,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        if self.context.is_some() {
+            return Err(myth_core::Error::General(
+                "cannot initialize an already initialized renderer with a prepared surface".into(),
+            ));
+        }
+        if width == 0 || height == 0 {
+            return Err(myth_core::Error::General(
+                "a prepared window surface requires a nonzero extent".into(),
+            ));
+        }
+        let wgpu_ctx = WgpuContext::new_with_prepared_surface(
+            prepared,
+            &self.init_config,
+            &self.settings,
+            width,
+            height,
+        )
+        .await?;
+        self.size = (width, height);
+        self.assemble_state(wgpu_ctx);
+        log::info!("Renderer initialized (windowed)");
+        Ok(())
+    }
+
     /// Phase 2 (headless): Initialize GPU context without a window.
     ///
     /// Creates an offscreen render target of the specified dimensions. No
@@ -1376,12 +1440,20 @@ impl Renderer {
             .as_mut()
             .ok_or(myth_core::RenderError::NotInitialized)?;
         state.wgpu_ctx.resume_surface(window)?;
-        self.backend_id = next_backend_identity();
-        self.target_generation = self
-            .target_generation
-            .checked_add(1)
-            .expect("target generation exhausted");
-        self.submitted_output = None;
+        self.reset_surface_identity();
+        Ok(())
+    }
+
+    /// Attach a replacement from the same factory after detaching the old
+    /// window surface. This also clears the Lost flag after successful recovery.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resume_with_prepared_surface(&mut self, prepared: PreparedWindowSurface) -> Result<()> {
+        let state = self
+            .context
+            .as_mut()
+            .ok_or(myth_core::RenderError::NotInitialized)?;
+        state.wgpu_ctx.resume_with_prepared_surface(prepared)?;
+        self.reset_surface_identity();
         Ok(())
     }
 
@@ -1401,13 +1473,17 @@ impl Renderer {
             return Ok(false);
         }
         state.wgpu_ctx.resume_surface(window)?;
+        self.reset_surface_identity();
+        Ok(true)
+    }
+
+    fn reset_surface_identity(&mut self) {
         self.backend_id = next_backend_identity();
         self.target_generation = self
             .target_generation
             .checked_add(1)
             .expect("target generation exhausted");
         self.submitted_output = None;
-        Ok(true)
     }
 
     /// Begins building a new frame for rendering.
@@ -1551,29 +1627,85 @@ impl Renderer {
         .ok_or_else(|| myth_core::Error::General("renderer or target is unavailable".into()))
     }
 
+    /// Captures the current window target for an owned snapshot request.
+    ///
+    /// A zero-size, suspended surface or one reported lost during acquisition
+    /// has no token. Recover a lost surface before querying again.
+    ///
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn snapshot_surface_target(&self) -> Option<SnapshotSurfaceTarget> {
+        let gpu = &self.context.as_ref()?.wgpu_ctx;
+        let config = gpu.config.as_ref()?;
+        if gpu.surface.is_none()
+            || gpu.surface_recreation_required()
+            || self.size.0 == 0
+            || self.size.1 == 0
+            || self.size != (config.width, config.height)
+        {
+            return None;
+        }
+        Some(SnapshotSurfaceTarget {
+            backend: self.backend_id,
+            generation: self.target_generation,
+            size: self.size,
+        })
+    }
+
+    /// Prepares an owned view for the exact window target in the request.
+    ///
+    /// Requires CPU-direct submission and the same scene features as the
+    /// headless owned snapshot API. The camera uses the validated target
+    /// extent. Stale targets are rejected before preparing the view.
+    /// Rendering returns a transient receipt after the call to present a
+    /// successful frame. Acquisition or pre-submit failure produces no
+    /// receipt and leaves the submitted history intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_snapshot_surface_view<'r>(
+        &'r mut self,
+        view: &'r mut ViewInstance,
+        target: SnapshotSurfaceTarget,
+        packet: OwnedViewSnapshot,
+    ) -> Result<ExtractedView<'r>> {
+        if self.snapshot_surface_target() != Some(target) {
+            return Err(myth_core::Error::General(
+                "owned surface target is stale or unavailable".into(),
+            ));
+        }
+        self.begin_snapshot_for_target(view, packet)
+    }
+
     /// Prepares an owned view for an initialized headless renderer.
     ///
-    /// A view with a submitted output rejects an older publication of the
-    /// same scene on this backend. Starting a fresh view or clearing that
-    /// output (for example via `ViewInstance::restart_sequence`) resets this
-    /// frontier and its transform history. Camera projection and GPU limits
-    /// are resolved on this renderer. Dropping the attempt discards its submission.
+    /// Rejects an older publication than the view last submitted for the
+    /// same scene on this backend. A new view or a restart of the view
+    /// sequence resets the frontier and transform history. Camera projection
+    /// and GPU limits are resolved on this renderer. Dropping the attempt
+    /// discards its submission.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn begin_snapshot_view<'r>(
         &'r mut self,
         view: &'r mut ViewInstance,
         packet: OwnedViewSnapshot,
     ) -> Result<ExtractedView<'r>> {
-        let id = packet.frame_id();
         if self.headless_texture().is_none() || self.size.0 == 0 || self.size.1 == 0 {
             return Err(myth_core::Error::General(
                 "owned views require an initialized headless target".into(),
             ));
         }
+        self.begin_snapshot_for_target(view, packet)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_snapshot_for_target<'r>(
+        &'r mut self,
+        view: &'r mut ViewInstance,
+        packet: OwnedViewSnapshot,
+    ) -> Result<ExtractedView<'r>> {
+        let id = packet.frame_id();
         if view.backend_matches(self.backend_id)
-            && view.output().is_some_and(|output| {
-                output.scene_frame.scene_id() == id.scene_id()
-                    && output.scene_frame.publication() > id.publication()
+            && view.last_submitted_scene_frame().is_some_and(|submitted| {
+                submitted.scene_id() == id.scene_id() && submitted.publication() > id.publication()
             })
         {
             return Err(myth_core::Error::General(
@@ -1583,12 +1715,12 @@ impl Renderer {
         let camera = self.independent_camera(view, &packet.sample, id.scene_id())?;
         let view_key = view.id().as_u128();
         let committed_scene = view.committed_scene();
-        let reset_history = view.output().is_none();
+        let reset_history = view.last_submitted_scene_frame().is_none();
         let attempt = crate::graph::composer::ViewAttempt(Some(view));
         let frame_time = packet.frame_time;
         #[cfg(feature = "frame_timeline")]
         let trace = self.timeline_keys(id, view_key, frame_time);
-        let state = self.context.as_mut().expect("validated headless renderer");
+        let state = self.context.as_mut().expect("validated snapshot target");
         state.graph_storage.clear();
         state.settle_view_rebinds();
         state.activate_view(view_key);

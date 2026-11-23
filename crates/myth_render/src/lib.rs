@@ -41,6 +41,8 @@ pub mod visual_picker;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use core::context::{PreparedWindowSurface, WindowSurfaceFactory};
 pub use core::{GpuDrivenCapabilities, GpuDrivenTier};
 #[cfg(feature = "3dgs")]
 pub use graph::passes::GaussianShadowProjectionCacheStats;
@@ -59,7 +61,7 @@ pub use native_pipeline::{NativeFrameMode, NativeFramePipeline};
 pub use renderer::RdgPipelineCacheSnapshot;
 pub use renderer::{ExtractedView, ExtractedViews, Renderer};
 #[cfg(not(target_arch = "wasm32"))]
-pub use renderer::{OwnedViewExtractor, OwnedViewSnapshot};
+pub use renderer::{OwnedViewExtractor, OwnedViewSnapshot, SnapshotSurfaceTarget};
 #[cfg(feature = "3dgs")]
 pub use settings::GaussianLodPolicy;
 #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]

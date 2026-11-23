@@ -117,6 +117,9 @@ pub struct ViewInstance {
     attempt: u64,
     backend: Option<u64>,
     last_output: Option<ViewOutput>,
+    // Unlike a transient surface receipt, this frontier survives attempts
+    // that acquire no image or abandon submission.
+    last_submitted_scene_frame: Option<SceneFrameId>,
 }
 
 impl Default for ViewInstance {
@@ -138,6 +141,7 @@ impl ViewInstance {
             attempt: 0,
             backend: None,
             last_output: None,
+            last_submitted_scene_frame: None,
         }
     }
 
@@ -256,6 +260,7 @@ impl ViewInstance {
         self.pending_scene = None;
         self.camera.invalidate();
         self.last_output = None;
+        self.last_submitted_scene_frame = None;
     }
 
     /// Restarts jitter accumulation for reproducible offline images. The next
@@ -267,6 +272,7 @@ impl ViewInstance {
         self.committed_scene = None;
         self.pending_scene = None;
         self.last_output = None;
+        self.last_submitted_scene_frame = None;
     }
 
     /// Associates this view with the backend that owns its GPU histories.
@@ -303,6 +309,11 @@ impl ViewInstance {
         self.camera.committed_frames()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn last_submitted_scene_frame(&self) -> Option<SceneFrameId> {
+        self.last_submitted_scene_frame
+    }
+
     /// Last published output descriptor; it does not retain the GPU resource.
     #[must_use]
     pub const fn output(&self) -> Option<ViewOutput> {
@@ -322,6 +333,7 @@ impl ViewInstance {
         assert!(self.pending_scene.is_none() && self.submission_serial() > 0);
         assert_eq!(self.committed_scene, Some(frame.scene_id()));
         assert!(width > 0 && height > 0);
+        self.last_submitted_scene_frame = Some(frame);
         self.last_output = Some(ViewOutput {
             view_id: self.id,
             scene_frame: frame,
@@ -675,6 +687,10 @@ mod tests {
         let _ = view.prepare(&camera.sample(), scene_id, 64, 64).unwrap();
         view.abandon();
         assert!(view.output().is_none());
+        assert_eq!(view.submission_serial(), 1);
+        assert_eq!(view.last_submitted_scene_frame, Some(frame));
+        view.restart_sequence();
+        assert!(view.last_submitted_scene_frame.is_none());
         assert_eq!(view.submission_serial(), 1);
     }
 

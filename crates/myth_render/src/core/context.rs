@@ -18,6 +18,73 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use crate::settings::{RenderPath, RendererInitConfig, RendererSettings};
 use myth_core::{Error, PlatformError, Result};
 
+fn create_window_instance(backends: Option<wgpu::Backends>) -> wgpu::Instance {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    if let Some(backends) = backends {
+        descriptor.backends = backends;
+    }
+    wgpu::Instance::new(descriptor)
+}
+
+fn create_window_surface<W>(instance: &wgpu::Instance, window: W) -> Result<wgpu::Surface<'static>>
+where
+    W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+{
+    instance
+        .create_surface(window)
+        .map_err(|error| Error::Platform(PlatformError::SurfaceConfigFailed(error.to_string())))
+}
+
+/// Creates transferable wgpu surfaces while borrowing native window handles
+/// only on the thread where the window permits access.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct WindowSurfaceFactory {
+    instance: wgpu::Instance,
+    backends: Option<wgpu::Backends>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WindowSurfaceFactory {
+    #[must_use]
+    pub fn new(init_config: &RendererInitConfig) -> Self {
+        Self {
+            instance: create_window_instance(init_config.backends),
+            backends: init_config.backends,
+        }
+    }
+
+    /// Acquire the handles and create an unconfigured surface on the window's
+    /// event thread. Keep the window alive there until the renderer has
+    /// finished using the surface. After suspension, wait for the renderer
+    /// to detach its old surface before preparing another for this window.
+    pub fn prepare<W>(&self, window: W) -> Result<PreparedWindowSurface>
+    where
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+    {
+        Ok(PreparedWindowSurface {
+            surface: create_window_surface(&self.instance, window)?,
+            factory: self.clone(),
+        })
+    }
+}
+
+/// Single-use window surface with its originating wgpu instance. Native
+/// renderer initialization and reattachment consume it without reading the
+/// native window handles again.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PreparedWindowSurface {
+    surface: wgpu::Surface<'static>,
+    factory: WindowSurfaceFactory,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const _: fn() = || {
+    fn assert_send<T: Send + 'static>() {}
+    assert_send::<WindowSurfaceFactory>();
+    assert_send::<PreparedWindowSurface>();
+};
+
 #[cfg(target_arch = "wasm32")]
 fn install_web_device_diagnostics(device: &wgpu::Device) {
     device.on_uncaptured_error(Arc::new(|error| {
@@ -286,19 +353,43 @@ impl WgpuContext {
     where
         W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
     {
-        let instance_desc = match init_config.backends {
-            Some(backends) => wgpu::InstanceDescriptor {
-                backends,
-                ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
-            },
-            None => wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-        };
-        let instance = wgpu::Instance::new(instance_desc);
+        let instance = create_window_instance(init_config.backends);
+        let surface = create_window_surface(&instance, window)?;
+        Self::new_windowed(instance, surface, init_config, settings, width, height).await
+    }
 
-        let surface = instance
-            .create_surface(window)
-            .map_err(|e| Error::Platform(PlatformError::SurfaceConfigFailed(e.to_string())))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn new_with_prepared_surface(
+        prepared: PreparedWindowSurface,
+        init_config: &RendererInitConfig,
+        settings: &RendererSettings,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        if prepared.factory.backends != init_config.backends {
+            return Err(Error::Platform(PlatformError::SurfaceConfigFailed(
+                "prepared surface backend selection differs from the renderer".into(),
+            )));
+        }
+        Self::new_windowed(
+            prepared.factory.instance,
+            prepared.surface,
+            init_config,
+            settings,
+            width,
+            height,
+        )
+        .await
+    }
 
+    async fn new_windowed(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        init_config: &RendererInitConfig,
+        settings: &RendererSettings,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: init_config.power_preference,
@@ -327,7 +418,12 @@ impl WgpuContext {
             .iter()
             .copied()
             .find(wgpu::TextureFormat::is_srgb)
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| {
+                Error::Platform(PlatformError::SurfaceConfigFailed(
+                    "window surface reports no compatible formats".into(),
+                ))
+            })?;
 
         log::debug!("Selected Surface Format: {surface_format:?}");
 
@@ -666,6 +762,29 @@ impl WgpuContext {
                 "windowed GPU context no longer owns its wgpu instance".into(),
             ))
         })?;
+        let surface = create_window_surface(instance, window)?;
+        self.attach_window_surface(surface)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn resume_with_prepared_surface(
+        &mut self,
+        prepared: PreparedWindowSurface,
+    ) -> Result<()> {
+        if self.instance.as_ref() != Some(&prepared.factory.instance) {
+            return Err(Error::Platform(PlatformError::SurfaceConfigFailed(
+                "prepared surface comes from a different wgpu instance".into(),
+            )));
+        }
+        if self.surface.is_some() {
+            return Err(Error::Platform(PlatformError::SurfaceConfigFailed(
+                "detach the current surface before attaching a prepared surface".into(),
+            )));
+        }
+        self.attach_window_surface(prepared.surface)
+    }
+
+    fn attach_window_surface(&mut self, surface: wgpu::Surface<'static>) -> Result<()> {
         let adapter = self.adapter.as_ref().ok_or_else(|| {
             Error::Platform(PlatformError::SurfaceConfigFailed(
                 "windowed GPU context no longer owns its adapter".into(),
@@ -676,15 +795,24 @@ impl WgpuContext {
                 "windowed GPU context has no retained surface configuration".into(),
             ))
         })?;
-        let surface = instance.create_surface(window).map_err(|error| {
-            Error::Platform(PlatformError::SurfaceConfigFailed(error.to_string()))
-        })?;
         let capabilities = surface.get_capabilities(adapter);
         if !capabilities.formats.contains(&config.format) {
             return Err(Error::Platform(PlatformError::SurfaceConfigFailed(
                 format!(
                     "resumed surface no longer supports retained format {:?}",
                     config.format
+                ),
+            )));
+        }
+        if !matches!(
+            config.present_mode,
+            wgpu::PresentMode::AutoVsync | wgpu::PresentMode::AutoNoVsync
+        ) && !capabilities.present_modes.contains(&config.present_mode)
+        {
+            return Err(Error::Platform(PlatformError::SurfaceConfigFailed(
+                format!(
+                    "resumed surface no longer supports retained present mode {:?}",
+                    config.present_mode
                 ),
             )));
         }
