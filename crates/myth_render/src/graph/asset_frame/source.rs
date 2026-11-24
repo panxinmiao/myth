@@ -141,9 +141,10 @@ impl ExtractedMaterialRecipes {
                 return Err("material content changed during extraction".into());
             }
             if custom && !material.data.supports_extracted_rendering() {
-                return Err(
-                    "custom material extraction requires an explicit publication contract".into(),
-                );
+                return Err(format!(
+                    "custom material '{}' ({handle:?}) requires an explicit extraction publication contract",
+                    material.shader_name()
+                ));
             }
             let storage = if custom {
                 material.data.shared_storage_binding_snapshot()

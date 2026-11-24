@@ -846,6 +846,7 @@ fn gen_renderable_trait(def: &MaterialDef) -> TokenStream {
     };
     let forward_depth = def.forward_opaque_depth;
     let far_background = def.opaque_far_background;
+    let extracted_rendering = def.extracted_rendering;
     let depth_shader_template_impl = def.depth_shader_template_src.as_ref().map(|source| {
         quote! {
             fn depth_shader_template(&self) -> Option<&'static str> {
@@ -938,6 +939,7 @@ fn gen_renderable_trait(def: &MaterialDef) -> TokenStream {
             #depth_shader_template_impl
             fn supports_forward_opaque_depth(&self) -> bool { #forward_depth }
             fn is_opaque_far_background(&self) -> bool { #far_background }
+            fn supports_extracted_rendering(&self) -> bool { #extracted_rendering }
 
             fn version(&self) -> u64 {
                 self.version.load(std::sync::atomic::Ordering::Acquire)

@@ -59,6 +59,7 @@ mod parse;
 /// | `depth_shader_template_src = EXPR` | No | Full depth/shadow template sharing the material bindings and coverage |
 /// | `forward_opaque_depth` | No | Color shader matches depth shader coverage, depth, and vertex position |
 /// | `opaque_far_background` | No | Opaque background shader produces depth zero throughout |
+/// | `extracted_rendering` | No | Opt in to independent extraction for materials using their generated uniform and asset textures |
 /// | `crate_path = "path"` | No | Path to `myth_resources` (default: `myth_resources`) |
 ///
 /// # Field Attributes
