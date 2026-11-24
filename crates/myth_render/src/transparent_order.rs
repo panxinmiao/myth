@@ -1,6 +1,8 @@
 //! Per-view ordering of an application-owned transparent draw cohort.
 //! Entries identify mesh leaves, not shared material assets. The list is consumed
 //! only after physical source acceptance; it cannot make a hidden/dead draw live.
+use crate::graph::{extracted::ExtractedScene, frame::ExtractedSourceId};
+use glam::Affine3A;
 use myth_resources::{AlphaMode, GeometryHandle, MaterialHandle};
 use myth_scene::{NodeHandle, Scene, SceneFrameId, camera::RenderCamera};
 use rustc_hash::FxHashSet;
@@ -54,6 +56,27 @@ pub struct ExtractedTransparentOrderView<'a> {
     pub camera: &'a RenderCamera,
     /// Unique logical identities in first accepted-command order.
     pub draws: &'a [TransparentOrderDraw],
+    pub(crate) sources: &'a [ExtractedSourceId],
+    pub(crate) extracted: &'a ExtractedScene,
+}
+
+impl ExtractedTransparentOrderView<'_> {
+    /// The current world transform of the accepted draw at this ordinal in
+    /// `draws`, from the same publication as the final material recipe.
+    #[must_use]
+    pub fn world_transform(&self, index: usize) -> Option<Affine3A> {
+        let source = self.sources.get(index)?;
+        let item = self.extracted.render_item(source.index())?;
+        Some(Affine3A::from_mat4(item.world_matrix))
+    }
+
+    /// Whether the accepted draw at this ordinal came from a companion
+    /// request. Multiple accepted identities may refer to the same leaf.
+    #[must_use]
+    pub fn is_companion(&self, index: usize) -> Option<bool> {
+        let source = self.sources.get(index)?;
+        Some(source.index() >= self.extracted.render_item_count())
+    }
 }
 
 /// A caller-sorted subsequence for one scene and one rendering view.

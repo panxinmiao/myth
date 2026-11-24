@@ -4973,10 +4973,14 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             }
 
             if let Some(provider) = self.transparent_order_provider.take() {
+                // Only detached providers need an index into the sealed
+                // items. The live provider already has the published Scene.
+                let mut sources = Vec::new();
                 let draws = graph.storage.draw_plans.accepted_transparent_draws(
                     self.ctx.render_lists,
                     self.ctx.extracted_scene,
                     graph.storage.material_plans.resolver(),
+                    live_scene.is_none().then_some(&mut sources),
                 );
                 let cohort = provider(
                     live_scene,
@@ -4984,6 +4988,8 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                         frame: self.ctx.scene.frame_id(),
                         camera: &self.ctx.camera,
                         draws: &draws,
+                        sources: &sources,
+                        extracted: self.ctx.extracted_scene,
                     },
                 );
                 assert_eq!(
