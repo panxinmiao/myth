@@ -682,6 +682,24 @@ impl SnapshotSurfaceTarget {
     }
 }
 
+/// A window renderer configuration and its already configured swapchain.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use = "install the window renderer on its rendering thread"]
+pub struct WindowRendererSeed {
+    context: WgpuContext,
+    settings: RendererSettings,
+    init: RendererInitConfig,
+    size: (u32, u32),
+    present_mode: Option<wgpu::PresentMode>,
+    compilation: PipelineCompilationMode,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const _: fn() = || {
+    fn assert_send<T: Send + 'static>() {}
+    assert_send::<WindowRendererSeed>();
+};
+
 /// A render attempt whose scene and mesh asset inputs have already been extracted.
 /// It retains the ordinary renderer's per-view caches until submission or abandonment.
 #[must_use = "render or drop the extracted attempt"]
@@ -1239,6 +1257,69 @@ impl Renderer {
         self.assemble_state(wgpu_ctx);
         log::info!("Renderer initialized (headless {width}×{height})");
         Ok(())
+    }
+
+    /// Transfer the swapchain to a new render owner. This renderer retains
+    /// the same device and queue for GPU resources and independent offscreen
+    /// views, and may receive the window surface back after pending work drains.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lend_window_renderer(&mut self) -> Result<WindowRendererSeed> {
+        if self.snapshot_surface_target().is_none() {
+            return Err(myth_core::Error::General("no drawable window surface to lend".into()));
+        }
+        let context = self.context.as_mut().unwrap().wgpu_ctx.lend_window()?;
+        self.reset_surface_identity();
+        Ok(WindowRendererSeed {
+            context,
+            settings: self.settings.clone(),
+            init: self.init_config.clone(),
+            size: self.size,
+            present_mode: self.surface_present_mode_override,
+            compilation: self.pipeline_compilation_mode,
+        })
+    }
+
+    /// Construct the destination render caches on the thread that will own them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_window_renderer_seed(seed: WindowRendererSeed) -> Self {
+        let mut owner = Self::new(seed.init, seed.settings);
+        owner.size = seed.size;
+        owner.surface_present_mode_override = seed.present_mode;
+        owner.pipeline_compilation_mode = seed.compilation;
+        owner.assemble_state(seed.context);
+        owner
+    }
+
+    /// Lift the current swapchain after its last frame. Reattachment uses
+    /// `resume_with_prepared_surface` on the renderer with the same device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_prepared_window_surface(&mut self) -> Option<PreparedWindowSurface> {
+        let surface = self.context.as_mut()?.wgpu_ctx
+            .take_prepared_surface(self.init_config.backends)?;
+        self.reset_surface_identity();
+        Some(surface)
+    }
+
+    /// A frame acquisition has reported that the attached surface is lost.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn window_surface_needs_recovery(&self) -> bool {
+        self.context
+            .as_ref()
+            .is_some_and(|state| state.wgpu_ctx.surface_recreation_required())
+    }
+
+    /// Ask the platform owner to recreate a lost transferred surface.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request_window_surface_recovery(&self) {
+        if let Some(state) = &self.context {
+            state.wgpu_ctx.request_surface_recreation();
+        }
+    }
+
+    /// The explicit platform present mode, if one is active.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn window_present_mode_override(&self) -> Option<wgpu::PresentMode> {
+        self.surface_present_mode_override
     }
 
     /// Creates a retained offscreen rendering backend on the same GPU device.

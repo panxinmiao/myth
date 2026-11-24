@@ -576,6 +576,51 @@ impl WgpuContext {
         })
     }
 
+    /// Move presentation to another renderer on the same device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn lend_window(&mut self) -> Result<Self> {
+        let config = self.config.clone().ok_or_else(|| {
+            Error::General("window renderer has no surface configuration".into())
+        })?;
+        let surface = self.surface.take().ok_or_else(|| {
+            Error::General("window surface is unavailable".into())
+        })?;
+        Ok(Self {
+            instance: self.instance.clone(),
+            adapter: self.adapter.clone(),
+            adapter_info: self.adapter_info.clone(),
+            surface_recreation_requested: AtomicBool::new(false),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            surface: Some(surface),
+            config: Some(config),
+            headless_texture: None,
+            target_width: self.target_width,
+            target_height: self.target_height,
+            depth_format: self.depth_format,
+            surface_view_format: self.surface_view_format,
+            msaa_samples: self.msaa_samples,
+            anisotropy_clamp: self.anisotropy_clamp,
+            render_path: self.render_path,
+            pipeline_settings_version: self.pipeline_settings_version,
+            gpu_driven_capabilities: self.gpu_driven_capabilities.clone(),
+        })
+    }
+
+    /// Detach a surface for reattachment on another renderer of this device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_prepared_surface(
+        &mut self,
+        backends: Option<wgpu::Backends>,
+    ) -> Option<PreparedWindowSurface> {
+        let instance = self.instance.as_ref()?.clone();
+        let surface = self.surface.take()?;
+        Some(PreparedWindowSurface {
+            surface,
+            factory: WindowSurfaceFactory { instance, backends },
+        })
+    }
+
     /// Creates a sampled offscreen target on the same logical GPU device.
     /// Higher-level resource and temporal caches remain owned by its renderer.
     pub(crate) fn create_offscreen_view(
