@@ -631,6 +631,44 @@ impl PlannedMaterialRecipe {
         }
     }
 
+    /// Replace only the frozen generations of a previously certified storage
+    /// tail. The caller holds the same material publication revision and
+    /// exclusive recipe ownership; old detached views retain their snapshots.
+    pub(crate) fn refresh_extracted_storage(
+        &mut self,
+        current: &SharedStorageMaterialBindingSnapshot,
+    ) -> bool {
+        let Some(previous) = &self.shared_storage else {
+            return false;
+        };
+        if self.shared_fast_path
+            || previous.primary != current.primary
+            || previous.storage.len() != current.storage.len()
+            || previous.storage.iter().zip(&current.storage).any(|(old, new)| {
+                let old = old.buffer();
+                let new = new.buffer();
+                old.id != new.id || old.usage != new.usage || old.size != new.size
+            })
+        {
+            return false;
+        }
+
+        // Capture only stores a non-fast-path shared tail after proving it
+        // exactly matches the ordered bindings.
+        let bindings = self.bindings.iter_mut().filter_map(|binding| {
+            if let PlannedMaterialBindingResource::SharedBuffer(snapshot) = &mut binding.resource {
+                Some(snapshot)
+            } else {
+                None
+            }
+        });
+        for (binding, snapshot) in bindings.zip(&current.storage) {
+            *binding = snapshot.clone();
+        }
+        self.shared_storage = Some(current.clone());
+        true
+    }
+
     pub(crate) fn extracted_primary_uniform(&self) -> Result<&BufferRef, &'static str> {
         let Some(primary) = self.uniform_buffer.as_ref() else {
             return Err("extracted material has no primary uniform");

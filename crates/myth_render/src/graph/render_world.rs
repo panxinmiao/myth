@@ -271,7 +271,7 @@ struct RenderWorldDomain {
     /// per renderer/domain even though Scene retains one compatibility
     /// acknowledgement frontier.
     scene_cursor: Option<SceneMutationCursor>,
-    pending_scene_cursor: Option<SceneMutationCursor>,
+    pending_scene_cursor: Option<(SceneMutationCursor, u64)>,
     topology_epoch: u64,
     revision: u64,
     gpu_facts_complete: bool,
@@ -504,6 +504,7 @@ impl RenderWorldDomain {
         capture_gpu_facts: bool,
         geometry_asset_epoch: u64,
         material_asset_epoch: u64,
+        reconcile_tracked_topology: bool,
     ) -> RenderWorldSyncPlan {
         self.mutation_scratch.clear();
         self.mutation_scratch.extend_from_slice(batch.entries);
@@ -517,7 +518,13 @@ impl RenderWorldDomain {
             && self
                 .scene_cursor
                 .is_none_or(|cursor| !batch.covers_cursor(cursor));
-        self.pending_scene_cursor = Some(batch.cursor);
+        self.pending_scene_cursor = Some((batch.cursor, batch.topology_epoch));
+        let topology_entries = batch.entries.iter().any(|mutation| {
+            mutation.flags.intersects(
+                SceneMutationFlags::TOPOLOGY | SceneMutationFlags::ADDED | SceneMutationFlags::REMOVED,
+            )
+        });
+        let topology_changed = batch.topology_epoch != self.topology_epoch || topology_entries;
 
         let reason = if self.scene_id.is_none() {
             Some(RenderWorldFullRebuildReason::Cold)
@@ -527,15 +534,7 @@ impl RenderWorldDomain {
             Some(scene_rebuild_reason(batch.full_rebuild_reasons))
         } else if scene_coverage_lost {
             Some(RenderWorldFullRebuildReason::SceneCursorOrIdentityDrift)
-        } else if batch.topology_epoch != self.topology_epoch
-            || batch.entries.iter().any(|mutation| {
-                mutation.flags.intersects(
-                    SceneMutationFlags::TOPOLOGY
-                        | SceneMutationFlags::ADDED
-                        | SceneMutationFlags::REMOVED,
-                )
-            })
-        {
+        } else if topology_changed && !(reconcile_tracked_topology && topology_entries) {
             Some(RenderWorldFullRebuildReason::TopologyChanged)
         } else if self.asset_authority_drifted || self.has_unstable_authority {
             self.last_stats.asset_epoch_fallback = true;
@@ -556,7 +555,8 @@ impl RenderWorldDomain {
             return RenderWorldSyncPlan::FullRebuild(reason);
         }
 
-        if !self.material_refreshes.is_empty()
+        if topology_changed
+            || !self.material_refreshes.is_empty()
             || batch.entries.iter().any(|mutation| {
                 mutation
                     .flags
@@ -973,8 +973,9 @@ impl RenderWorldDomain {
 
     #[inline]
     fn commit_scene_cursor(&mut self) {
-        if let Some(cursor) = self.pending_scene_cursor.take() {
+        if let Some((cursor, topology_epoch)) = self.pending_scene_cursor.take() {
             self.scene_cursor = Some(cursor);
+            self.topology_epoch = topology_epoch;
         }
     }
 
@@ -1457,6 +1458,25 @@ impl PersistentRenderWorld {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn commit_owned_delta(
+        &mut self,
+        records: &Vec<ExtractedRenderItem>,
+        changes: &[RenderWorldSourceUpdate],
+        items_examined: usize,
+    ) {
+        self.active.last_stats = RenderWorldSyncStats {
+            items_examined: u32::try_from(items_examined).unwrap_or(u32::MAX),
+            ..Default::default()
+        };
+        if changes.is_empty() {
+            self.active.commit_reuse(records);
+        } else {
+            self.active
+                .commit_transform_updates(records, changes, items_examined, false);
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             active: RenderWorldDomain::new(),
@@ -1545,6 +1565,11 @@ impl PersistentRenderWorld {
         self.active.has_unresolved_assets
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn has_unstable_authority(&self) -> bool {
+        self.active.has_unstable_authority
+    }
+
     #[inline]
     pub(crate) const fn has_complete_mesh_membership(&self) -> bool {
         !self.active.has_unresolved_assets && !self.active.has_unstable_authority
@@ -1583,12 +1608,14 @@ impl PersistentRenderWorld {
         capture_gpu_facts: bool,
         geometry_asset_epoch: u64,
         material_asset_epoch: u64,
+        reconcile_tracked_topology: bool,
     ) -> RenderWorldSyncPlan {
         self.active.begin_sync(
             batch,
             capture_gpu_facts,
             geometry_asset_epoch,
             material_asset_epoch,
+            reconcile_tracked_topology,
         )
     }
 

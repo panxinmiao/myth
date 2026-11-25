@@ -33,6 +33,8 @@ mod outline_tests;
 
 use crate::core::binding::GlobalBindGroupCache;
 use crate::core::gpu::Tracked;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::graph::asset_frame::RetainedSceneAssets;
 use crate::graph::asset_frame::{ExtractedAssetBatch, ExtractedAssets, ExtractedMaterialRecipes};
 use crate::graph::composer::ComposerContext;
 use crate::graph::core::allocator::TransientPool;
@@ -46,7 +48,9 @@ use crate::graph::core::{
 #[cfg(feature = "rdg_bench_support")]
 use crate::graph::core::{RdgGpuFrameTimings, RdgGpuTimingRecorder};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::graph::extracted::{MaterialFactScratch, OwnedRenderScene};
+use crate::graph::extracted::{
+    ExtractedScene, MaterialFactScratch, OwnedRenderScene, OwnedRenderSceneCursor,
+};
 use crate::graph::frame::{RenderFrameFeatureConfig, RenderLists};
 use crate::graph::gpu_driven_policy::GpuDrivenAutoPolicy;
 use crate::graph::gpu_scene::GpuScene;
@@ -551,10 +555,51 @@ pub struct OwnedViewExtractor {
     material_facts: MaterialFactScratch,
     material_recipes: ExtractedMaterialRecipes,
     skins: FrozenSkinPoses,
+    retained: Option<Box<RetainedSceneExtraction>>,
+    profile_capture: bool,
+    last_profile: Option<OwnedViewCaptureProfile>,
+}
+
+/// Opt-in breakdown of an owned scene publication on the producer.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct OwnedViewCaptureProfile {
+    pub scene_rows: std::time::Duration,
+    pub companions: std::time::Duration,
+    pub asset_selection: std::time::Duration,
+    pub skin_poses: std::time::Duration,
+    pub rebuilt_rows: u32,
+    pub rebuild_reason: Option<RdgRenderWorldRebuildReason>,
+    pub refreshed_shared_materials: u32,
+    pub rebuilt_material_recipes: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct RetainedSceneExtraction {
+    scene: ExtractedScene,
+    previous: Option<OwnedRenderSceneCursor>,
+    assets: RetainedSceneAssets,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl OwnedViewExtractor {
+    /// Sample CPU timings for successful captures when diagnostics are active.
+    pub fn profile_capture(&mut self, enabled: bool) {
+        self.profile_capture = enabled;
+        self.last_profile = None;
+    }
+
+    pub fn last_capture_profile(&self) -> Option<&OwnedViewCaptureProfile> {
+        self.last_profile.as_ref()
+    }
+
+    /// Reuse authoring scene rows across a stream of views. Each packet
+    /// still carries complete recovery rows for an independent renderer or
+    /// a consumer that skipped a publication.
+    pub fn enable_scene_stream(&mut self) {
+        self.retained.get_or_insert_with(Default::default);
+    }
+
     /// Retains the mesh data, material recipes, texture generations and scene
     /// settings selected by this publication. The renderer resolves the camera
     /// for its own target and may consume the packet after the world advances.
@@ -583,20 +628,71 @@ impl OwnedViewExtractor {
         #[cfg(feature = "rdg_bench_support")]
         let started = web_time::Instant::now();
         ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
-        let scene = OwnedRenderScene::capture(frame, assets, &mut self.material_facts)
+        let capture_started = self.profile_capture.then(std::time::Instant::now);
+        let (scene, next_cursor) = if let Some(retained) = self.retained.as_mut() {
+            let previous = retained.previous.take();
+            let (scene, cursor) = OwnedRenderScene::capture_retained(
+                frame,
+                &mut retained.scene,
+                assets,
+                f64::from(frame_time.time),
+                previous,
+            )
             .map_err(myth_core::Error::General)?;
+            (scene, Some(cursor))
+        } else {
+            let scene = OwnedRenderScene::capture(frame, assets, &mut self.material_facts)
+                .map_err(myth_core::Error::General)?;
+            (scene, None)
+        };
+        let rows_done = self.profile_capture.then(std::time::Instant::now);
         let companions = scene.capture_transparent_companions(assets, companions);
-        let selected = ExtractedAssets::capture(
-            assets,
-            &scene.items,
-            &companions,
-            &mut self.material_recipes,
-            None,
-        ).map_err(myth_core::Error::General)?;
+        let companions_done = self.profile_capture.then(std::time::Instant::now);
+        let selected = if let (Some(retained), Some(cursor)) =
+            (&mut self.retained, next_cursor.as_ref())
+        {
+            ExtractedAssets::capture_retained(
+                assets,
+                &scene.items,
+                &companions,
+                &mut self.material_recipes,
+                &mut retained.assets,
+                cursor.asset_shape(),
+            )
+        } else {
+            ExtractedAssets::capture(
+                assets,
+                &scene.items,
+                &companions,
+                &mut self.material_recipes,
+                None,
+            )
+        }
+        .map_err(myth_core::Error::General)?;
+        let assets_done = self.profile_capture.then(std::time::Instant::now);
         let skins = self.skins.capture(
             frame,
             scene.items.iter().filter_map(|item| item.skeleton),
         );
+        if let (Some(start), Some(rows_done), Some(companions_done), Some(assets_done)) =
+            (capture_started, rows_done, companions_done, assets_done)
+        {
+            let stats = self.retained.as_ref().map(|retained| retained.scene.owned_capture_stats());
+            let (refreshed_shared_materials, rebuilt_material_recipes) = self.material_recipes.work();
+            self.last_profile = Some(OwnedViewCaptureProfile {
+                scene_rows: rows_done.duration_since(start),
+                companions: companions_done.duration_since(rows_done),
+                asset_selection: assets_done.duration_since(companions_done),
+                skin_poses: assets_done.elapsed(),
+                rebuilt_rows: stats.as_ref().map_or(0, |stats| stats.items_rebuilt),
+                rebuild_reason: stats.and_then(|stats| rdg_render_world_rebuild_reason(stats.full_rebuild_reason)),
+                refreshed_shared_materials,
+                rebuilt_material_recipes,
+            });
+        }
+        if let Some(retained) = self.retained.as_mut() {
+            retained.previous = next_cursor;
+        }
         Ok(OwnedViewSnapshot {
             sample: *sample,
             frame_time,

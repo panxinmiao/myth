@@ -5,6 +5,8 @@
 //! per-draw `Arc` reference-count traffic while still closing asset ABA gaps.
 
 mod source;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use source::RetainedSceneAssets;
 pub(crate) use source::{
     ExtractedAssetBatch, ExtractedAssets, ExtractedMaterialRecipes, RenderAssetSource,
 };

@@ -97,6 +97,9 @@ type MaterialRecipes = Arc<FxHashMap<MaterialHandle, Arc<ExtractedMaterial>>>;
 #[derive(Default)]
 pub(crate) struct ExtractedMaterialRecipes {
     entries: MaterialRecipes,
+    topology_revision: u64,
+    shared_refreshes: u32,
+    rebuilt_recipes: u32,
     #[cfg(test)]
     captures: usize,
 }
@@ -107,8 +110,16 @@ impl ExtractedMaterialRecipes {
         self.captures
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn work(&self) -> (u32, u32) {
+        (self.shared_refreshes, self.rebuilt_recipes)
+    }
+
     fn select(&mut self, materials: &Selection<MaterialHandle, Material>) -> Result<(), String> {
+        self.shared_refreshes = 0;
+        self.rebuilt_recipes = 0;
         if self.entries.keys().any(|h| !materials.contains_key(h)) {
+            self.topology_revision += 1;
             Arc::make_mut(&mut self.entries).retain(|h, _| materials.contains_key(h));
         }
         for (&handle, snapshot) in materials {
@@ -155,6 +166,16 @@ impl ExtractedMaterialRecipes {
             {
                 continue;
             }
+            if let Some(storage) = storage.as_ref()
+                && let Some(cached) = Arc::get_mut(&mut self.entries)
+                    .and_then(|entries| entries.get_mut(&handle))
+                    .and_then(Arc::get_mut)
+                && cached.generation == generation
+                && cached.recipe.refresh_extracted_storage(storage)
+            {
+                self.shared_refreshes += 1;
+                continue;
+            }
             let mut topology = Vec::new();
             material
                 .data
@@ -188,8 +209,14 @@ impl ExtractedMaterialRecipes {
             {
                 return Err("material content changed during extraction".into());
             }
+            if self.entries.get(&handle).is_none_or(|previous| {
+                previous.recipe.topology_sources() != recipe.topology_sources()
+            }) {
+                self.topology_revision += 1;
+            }
             Arc::make_mut(&mut self.entries)
                 .insert(handle, Arc::new(ExtractedMaterial { generation, recipe }));
+            self.rebuilt_recipes += 1;
             #[cfg(test)]
             {
                 self.captures += 1;
@@ -205,9 +232,110 @@ impl ExtractedMaterialRecipes {
 pub(crate) struct ExtractedAssets {
     geometries: Selection<GeometryHandle, Geometry>,
     materials: Selection<MaterialHandle, Material>,
-    textures: Selection<TextureHandle, Texture>,
-    images: ExtractedImages,
+    textures: Arc<Selection<TextureHandle, Texture>>,
+    images: Arc<ExtractedImages>,
     recipes: MaterialRecipes,
+}
+
+#[derive(Default)]
+struct SceneAssetRequirements {
+    geometries: FxHashMap<GeometryHandle, (u32, u64)>,
+    materials: FxHashMap<MaterialHandle, (u32, u64, u64)>,
+}
+
+impl SceneAssetRequirements {
+    fn collect<'a>(items: impl Iterator<Item = &'a ExtractedRenderItem>) -> Result<Self, String> {
+        let mut result = Self::default();
+        for item in items {
+            if item
+                .material_classification
+                .contains(MaterialClassification::USES_TRANSMISSION)
+            {
+                return Err("material transmission requires a live view".into());
+            }
+            let geometry = (item.geometry_asset_version, item.geometry_asset_identity);
+            let material = (
+                item.material_asset_version,
+                item.material_asset_identity,
+                item.material_version,
+            );
+            let seen_geometry = result.geometries.entry(item.geometry).or_insert(geometry);
+            let seen_material = result.materials.entry(item.material).or_insert(material);
+            if *seen_geometry != geometry || *seen_material != material {
+                return Err("conflicting mesh asset generations during extraction".into());
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct RetainedSceneAssets {
+    required: Option<(u64, SceneAssetRequirements)>,
+    textures: RetainedTextureSelection,
+}
+
+#[derive(Default)]
+struct RetainedTextureSelection {
+    namespace: Option<AssetServer>,
+    selected: Option<TextureSelection>,
+}
+
+struct TextureSelection {
+    topology_revision: u64,
+    epochs: [u64; 2],
+    textures: Arc<Selection<TextureHandle, Texture>>,
+    images: Arc<ExtractedImages>,
+}
+
+impl RetainedTextureSelection {
+    fn select(
+        &mut self,
+        source: &AssetServer,
+        recipes: &ExtractedMaterialRecipes,
+        epochs: [u64; 2],
+    ) -> (Arc<Selection<TextureHandle, Texture>>, Arc<ExtractedImages>) {
+        if self
+            .namespace
+            .as_ref()
+            .is_none_or(|previous| !source.same_namespace(previous))
+        {
+            self.selected = None;
+            self.namespace = Some(source.clone());
+        }
+
+        let prior = self.selected.as_ref();
+        let same_textures = prior.filter(|previous| {
+            previous.topology_revision == recipes.topology_revision
+                && previous.epochs[0] == epochs[0]
+        });
+        let textures = same_textures.map_or_else(
+            || Arc::new(select_material_textures(source, recipes)),
+            |previous| Arc::clone(&previous.textures),
+        );
+        let images = same_textures
+            .filter(|previous| previous.epochs[1] == epochs[1])
+            .map_or_else(
+                || {
+                    Arc::new(select_texture_images(&textures, |handle| {
+                        source.images.snapshot_image_reusing(
+                            handle,
+                            prior.and_then(|previous| previous.images.get(&handle)),
+                        )
+                    }))
+                },
+                |previous| Arc::clone(&previous.images),
+            );
+
+        self.selected = Some(TextureSelection {
+            topology_revision: recipes.topology_revision,
+            epochs,
+            textures: Arc::clone(&textures),
+            images: Arc::clone(&images),
+        });
+        (textures, images)
+    }
 }
 
 impl ExtractedAssets {
@@ -216,7 +344,59 @@ impl ExtractedAssets {
         items: &[ExtractedRenderItem],
         companions: &[ExtractedRenderItem],
         recipes: &mut ExtractedMaterialRecipes,
+        batch: Option<&mut ExtractedAssetBatch>,
+    ) -> Result<Self, String> {
+        let required = SceneAssetRequirements::collect(items.iter().chain(companions))?;
+        Self::capture_required(source, &[&required], recipes, batch, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn capture_retained(
+        source: &AssetServer,
+        items: &[ExtractedRenderItem],
+        companions: &[ExtractedRenderItem],
+        recipes: &mut ExtractedMaterialRecipes,
+        cached: &mut RetainedSceneAssets,
+        asset_shape: u64,
+    ) -> Result<Self, String> {
+        if cached
+            .required
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != asset_shape)
+        {
+            cached.required = Some((asset_shape, SceneAssetRequirements::collect(items.iter())?));
+        }
+        let ordinary = &cached
+            .required
+            .as_ref()
+            .expect("mesh dependencies captured")
+            .1;
+        if companions.is_empty() {
+            Self::capture_required(
+                source,
+                &[ordinary],
+                recipes,
+                None,
+                Some(&mut cached.textures),
+            )
+        } else {
+            let companions = SceneAssetRequirements::collect(companions.iter())?;
+            Self::capture_required(
+                source,
+                &[ordinary, &companions],
+                recipes,
+                None,
+                Some(&mut cached.textures),
+            )
+        }
+    }
+
+    fn capture_required(
+        source: &AssetServer,
+        required: &[&SceneAssetRequirements],
+        recipes: &mut ExtractedMaterialRecipes,
         mut batch: Option<&mut ExtractedAssetBatch>,
+        retained_textures: Option<&mut RetainedTextureSelection>,
     ) -> Result<Self, String> {
         let epochs = || {
             [
@@ -226,16 +406,19 @@ impl ExtractedAssets {
                 source.images.global_version(),
             ]
         };
-        let all_items = || items.iter().chain(companions);
-        if all_items().any(|item| {
-            item.material_classification
-                .contains(MaterialClassification::USES_TRANSMISSION)
-        }) {
-            return Err("material transmission requires a live view".into());
-        }
         let before = epochs();
-        let geometries = select(&source.geometries, all_items().map(|item| item.geometry));
-        let materials = select(&source.materials, all_items().map(|item| item.material));
+        let geometries = select(
+            &source.geometries,
+            required
+                .iter()
+                .flat_map(|set| set.geometries.keys().copied()),
+        );
+        let materials = select(
+            &source.materials,
+            required
+                .iter()
+                .flat_map(|set| set.materials.keys().copied()),
+        );
         for geometry in geometries.values() {
             let geometry = geometry
                 .loaded()
@@ -252,33 +435,26 @@ impl ExtractedAssets {
         }
 
         recipes.select(&materials)?;
-        for item in all_items() {
-            if stamp(&geometries[&item.geometry])
-                != Some((item.geometry_asset_version, item.geometry_asset_identity))
-                || stamp(&materials[&item.material])
-                    != Some((item.material_asset_version, item.material_asset_identity))
-                || recipes.entries[&item.material].generation.pipeline_version
-                    != item.material_version
-            {
-                return Err("mesh asset changed since scene extraction".into());
+        for set in required {
+            for (&handle, &expected) in &set.geometries {
+                if stamp(&geometries[&handle]) != Some(expected) {
+                    return Err("mesh geometry changed since scene extraction".into());
+                }
+            }
+            for (&handle, &(version, identity, pipeline)) in &set.materials {
+                if stamp(&materials[&handle]) != Some((version, identity))
+                    || recipes.entries[&handle].generation.pipeline_version != pipeline
+                {
+                    return Err("mesh material changed since scene extraction".into());
+                }
             }
         }
 
-        let textures = select(
-            &source.textures,
-            recipes
-                .entries
-                .values()
-                .flat_map(|entry| entry.recipe.topology_sources())
-                .filter_map(|s| match s {
-                    TextureSource::Asset(h) => Some(*h),
-                    _ => None,
-                }),
-        );
-        let mut images = FxHashMap::default();
-        for texture in textures.values().filter_map(|s| s.loaded()) {
-            let handle = texture.asset().image;
-            images.entry(handle).or_insert_with(|| {
+        let (textures, images) = if let Some(retained) = retained_textures {
+            retained.select(source, recipes, [before[2], before[3]])
+        } else {
+            let textures = select_material_textures(source, recipes);
+            let images = select_texture_images(&textures, |handle| {
                 if let Some(batch) = batch.as_deref_mut() {
                     let snapshot = source
                         .images
@@ -289,7 +465,8 @@ impl ExtractedAssets {
                     source.images.snapshot_image(handle)
                 }
             });
-        }
+            (Arc::new(textures), Arc::new(images))
+        };
         let mut view_buffers = ExtractedBufferGenerations::default();
         let buffers = batch.map_or(&mut view_buffers, |batch| &mut batch.buffers);
         for (handle, entry) in recipes.entries.iter() {
@@ -319,6 +496,35 @@ impl ExtractedAssets {
             recipes: Arc::clone(&recipes.entries),
         })
     }
+}
+
+fn select_material_textures(
+    source: &AssetServer,
+    recipes: &ExtractedMaterialRecipes,
+) -> Selection<TextureHandle, Texture> {
+    select(
+        &source.textures,
+        recipes
+            .entries
+            .values()
+            .flat_map(|entry| entry.recipe.topology_sources())
+            .filter_map(|source| match source {
+                TextureSource::Asset(handle) => Some(*handle),
+                _ => None,
+            }),
+    )
+}
+
+fn select_texture_images(
+    textures: &Selection<TextureHandle, Texture>,
+    mut snapshot: impl FnMut(ImageHandle) -> AssetSnapshot<ImageHandle, Image>,
+) -> ExtractedImages {
+    let mut images = FxHashMap::default();
+    for texture in textures.values().filter_map(|entry| entry.loaded()) {
+        let handle = texture.asset().image;
+        images.entry(handle).or_insert_with(|| snapshot(handle));
+    }
+    images
 }
 
 fn still_selected<H: Key, T>(storage: &AssetStorage<H, T>, retained: &Selection<H, T>) -> bool {
@@ -487,6 +693,75 @@ mod tests {
             recipes.entries[&handle].recipe.topology_sources(),
             &[TextureSource::Asset(new)]
         );
+    }
+
+    #[test]
+    fn texture_selection_retains_old_pixels_across_image_updates_and_rebinds() {
+        use myth_resources::image::{ImageDimension, PixelFormat};
+
+        let assets = AssetServer::new();
+        let image = assets.images.add(Image::new_dynamic(
+            1,
+            1,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            vec![1, 2, 3, 255],
+        ));
+        let alternate_image = assets.images.add(Image::new_dynamic(
+            1,
+            1,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            vec![7, 8, 9, 255],
+        ));
+        let texture = assets.textures.add(Texture::new_2d(None, image));
+        let alternate = assets.textures.add(Texture::new_2d(None, alternate_image));
+        let material = assets
+            .materials
+            .add(PhysicalMaterial::new(glam::Vec4::ONE).with_map(texture));
+        let selected = select(&assets.materials, std::iter::once(material));
+        let mut recipes = ExtractedMaterialRecipes::default();
+        let mut cache = RetainedTextureSelection::default();
+        let epochs = || {
+            [
+                assets.textures.global_version(),
+                assets.images.global_version(),
+            ]
+        };
+
+        recipes.select(&selected).unwrap();
+        let (first, first_images) = cache.select(&assets, &recipes, epochs());
+        assets
+            .images
+            .update_dynamic_data(image, &[4, 5, 6, 255])
+            .unwrap();
+        let (_, updated_images) = cache.select(&assets, &recipes, epochs());
+        assets
+            .materials
+            .get(material)
+            .unwrap()
+            .as_physical()
+            .unwrap()
+            .set_map(Some(alternate));
+        recipes.select(&selected).unwrap();
+        let (rebound, rebound_images) = cache.select(&assets, &recipes, epochs());
+
+        let bytes = |images: &ExtractedImages, handle| {
+            images[&handle]
+                .loaded()
+                .unwrap()
+                .asset()
+                .data()
+                .unwrap()
+                .to_vec()
+        };
+        assert_eq!(bytes(&first_images, image), [1, 2, 3, 255]);
+        assert_eq!(bytes(&updated_images, image), [4, 5, 6, 255]);
+        assert_eq!(bytes(&rebound_images, alternate_image), [7, 8, 9, 255]);
+        assert!(first.contains_key(&texture) && !first.contains_key(&alternate));
+        assert!(rebound.contains_key(&alternate) && !rebound.contains_key(&texture));
     }
 
     #[test]
