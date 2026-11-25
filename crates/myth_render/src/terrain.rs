@@ -10,7 +10,7 @@ use myth_assets::terrain::{
 use myth_assets::{
     AssetServer,
     terrain::{
-        PreparedTerrainCut, PreparedTerrainPatch, TerrainFocus, TerrainRuntime,
+        PreparedTerrainCut, PreparedTerrainPatch, TerrainFocus, TerrainOwnerInput, TerrainRuntime,
         TerrainRuntimeConfig, TerrainRuntimeState, TerrainRuntimeStats,
     },
 };
@@ -78,33 +78,8 @@ impl TerrainVisualHit {
         {
             return false;
         }
-        // Inspect authored transforms, not a potentially unflushed cached world
-        // matrix: a selection becomes stale immediately after a node edit.
-        let mut ancestor = Some(self.owner);
-        let mut translation = glam::DVec3::ZERO;
-        let mut count = 0;
-        while let Some(handle) = ancestor {
-            count += 1;
-            if count > 4096 {
-                return false;
-            }
-            let Some(node) = scene.node(handle) else {
-                return false;
-            };
-            let transform = &node.transform;
-            if !transform.position.is_finite()
-                || transform.scale != Vec3::ONE
-                || transform.rotation.x != 0.0
-                || transform.rotation.y != 0.0
-                || transform.rotation.z != 0.0
-                || transform.rotation.w.abs() != 1.0
-            {
-                return false;
-            }
-            translation += transform.position.as_dvec3();
-            ancestor = node.parent();
-        }
-        translation.to_array() == self.frame.translation_m
+        TerrainOwnerInput::ancestor_translation(scene, self.owner)
+            .is_some_and(|translation| translation.to_array() == self.frame.translation_m)
     }
 }
 
@@ -142,6 +117,71 @@ impl Default for TerrainRenderConfig {
             camera_focus: TerrainFocus::default(),
             extra_focuses: Vec::new(),
         }
+    }
+}
+
+/// Scene and camera facts consumed by renderer-owned terrain residency.
+pub(crate) struct TerrainViewInput {
+    pub(crate) owners: BTreeMap<(u32, NodeHandle), TerrainViewOwner>,
+    pub(crate) duplicate_instances: BTreeSet<uuid::Uuid>,
+    pub(crate) camera_position: Vec3,
+    pixel_scale: f64,
+}
+
+pub(crate) struct TerrainViewOwner {
+    pub(crate) input: TerrainOwnerInput,
+    draw_surface: bool,
+}
+
+impl TerrainViewInput {
+    pub(crate) fn capture(
+        scene: &Scene,
+        assets: &AssetServer,
+        camera: &RenderCamera,
+        height: u32,
+        config: &TerrainRenderConfig,
+    ) -> Self {
+        let mut input = Self {
+            owners: BTreeMap::new(),
+            duplicate_instances: BTreeSet::new(),
+            camera_position: camera.position.into(),
+            pixel_scale: (f64::from(camera.unjittered_projection.y_axis.y.abs())
+                * f64::from(height)
+                * 0.5)
+                .max(1.0),
+        };
+        if !config.is_enabled() || scene.terrain_instances.is_empty() {
+            return input;
+        }
+        let legacy = scene.terrain_owners_with_generated_meshes();
+        let mut identities = BTreeSet::new();
+        for (owner, instance) in scene.terrain_instances.iter() {
+            if !identities.insert(instance.instance_id) {
+                input.duplicate_instances.insert(instance.instance_id);
+            }
+            if scene.node(owner).is_some_and(|node| node.visible) {
+                let key = (scene.id(), owner);
+                if let Some(facts) = TerrainOwnerInput::capture(scene, owner, assets) {
+                    input.owners.insert(
+                        key,
+                        TerrainViewOwner {
+                            input: facts,
+                            draw_surface: !legacy.contains(&owner),
+                        },
+                    );
+                }
+            }
+        }
+        input
+    }
+}
+
+impl TerrainRenderConfig {
+    fn is_enabled(&self) -> bool {
+        self.enabled
+            && self.max_instances > 0
+            && self.max_gpu_geometry_bytes > 0
+            && self.max_upload_bytes_per_frame > 0
     }
 }
 
@@ -446,10 +486,8 @@ impl TerrainRenderRuntime {
 
     pub(crate) fn prepare(
         &mut self,
-        scene: &Scene,
+        input: &TerrainViewInput,
         assets: &AssetServer,
-        camera: &RenderCamera,
-        size: (u32, u32),
         time: f64,
         config: &TerrainRenderConfig,
         resources: &mut ResourceManager,
@@ -494,69 +532,59 @@ impl TerrainRenderRuntime {
             }
         }
         self.assets = Some(assets.clone());
-        if !config.enabled
-            || config.max_instances == 0
-            || config.max_gpu_geometry_bytes == 0
-            || config.max_upload_bytes_per_frame == 0
-        {
+        if !config.is_enabled() {
             self.retire_all(assets, resources);
             self.content.clear();
             self.linear.clear(resources);
             self.refresh_stats();
             return TerrainFrameSnapshot::default();
         }
-        let legacy: BTreeSet<_> = scene
-            .meshes
-            .iter()
-            .filter_map(|(node, _)| scene.terrain_generated_owner(node))
-            .collect();
-        let candidates: BTreeSet<_> = scene
-            .terrain_instances
-            .iter()
-            .filter_map(|(owner, _)| {
-                (scene.node(owner).is_some_and(|node| node.visible) && !legacy.contains(&owner))
-                    .then_some((scene.id(), owner))
-            })
-            .collect();
+        let surface_requested = |key: &(u32, NodeHandle)| {
+            input
+                .owners
+                .get(key)
+                .is_some_and(|owner| owner.draw_surface)
+        };
         // Preserve existing owners when the application exceeds admission limits.
         let unavailable_slots = self.retiring_runtimes.len()
             + self
                 .entries
                 .iter()
-                .filter(|(key, entry)| {
-                    !candidates.contains(key) && entry.runtime.has_pending_work()
-                })
+                .filter(|(key, entry)| !surface_requested(key) && entry.runtime.has_pending_work())
                 .count();
         let available_slots = config.max_instances.saturating_sub(unavailable_slots);
-        let mut live: BTreeSet<_> = candidates
-            .iter()
-            .filter(|key| self.entries.contains_key(key))
+        let mut live: BTreeSet<_> = self
+            .entries
+            .keys()
+            .filter(|key| surface_requested(key))
             .copied()
             .take(available_slots)
             .collect();
-        for key in &candidates {
-            if live.len() == available_slots {
+        for key in input
+            .owners
+            .iter()
+            .filter_map(|(key, owner)| owner.draw_surface.then_some(*key))
+        {
+            if live.len() < available_slots {
+                live.insert(key);
+            } else if !live.contains(&key) {
+                self.stats.last_error = Some(
+                    "terrain instance limit reached; additional instances are not admitted".into(),
+                );
                 break;
             }
-            live.insert(*key);
-        }
-        if live.len() < candidates.len() {
-            self.stats.last_error = Some(
-                "terrain instance limit reached; additional instances are not admitted".into(),
-            );
         }
         // Inactive scene domains retire rather than accumulating unbounded
         // world caches. Returning to a scene reuses immutable asset sources.
         let mut entries = std::mem::take(&mut self.entries);
         let mut frame = TerrainFrameSnapshot::default();
         let mut focus = config.camera_focus.clone();
-        focus.position_m = camera.position.to_array().map(f64::from);
-        focus.pixel_scale =
-            (f64::from(camera.unjittered_projection.y_axis.y.abs()) * f64::from(size.1) * 0.5)
-                .max(1.0);
+        focus.position_m = input.camera_position.to_array().map(f64::from);
+        focus.pixel_scale = input.pixel_scale;
         let mut focuses = vec![focus];
         focuses.extend(config.extra_focuses.iter().cloned());
         for key in live {
+            let owner = &input.owners[&key].input;
             let mut entry = entries.remove(&key).unwrap_or_else(|| {
                 let mut runtime = TerrainRuntime::new(assets, key.1, config.runtime.clone());
                 runtime.set_publication_gate(true);
@@ -567,15 +595,15 @@ impl TerrainRenderRuntime {
                 }
             });
             entry.runtime.set_config(config.runtime.clone());
-            if let Err(error) = entry.runtime.update(scene, &focuses) {
+            if let Err(error) = entry.runtime.update_published(owner, &focuses) {
                 self.stats.last_error = Some(error.to_string());
             }
             let ready = entry
                 .runtime
                 .ready_cut()
-                .filter(|cut| cut.is_current(scene, assets));
+                .filter(|cut| cut.matches_input(owner, assets));
             if entry.active.as_ref().is_some_and(|active| {
-                !source_current(&active.cut, scene, assets)
+                !active.cut.matches_source(owner, assets)
                     || active.patches.iter().any(|patch| {
                         !patch.surface.is_current() || patch.profile != config.material_profile
                     })
@@ -585,7 +613,7 @@ impl TerrainRenderRuntime {
                 }
             }
             if entry.staging.as_ref().is_some_and(|staging| {
-                !staging.cut.is_current(scene, assets)
+                !staging.cut.matches_input(owner, assets)
                     || staging.patches.iter().any(|patch| {
                         !patch.surface.is_current() || patch.profile != config.material_profile
                     })
@@ -702,7 +730,7 @@ impl TerrainRenderRuntime {
                     resources.queue.submit([]);
                 }
                 if staging.patches.len() == staging.cut.patches.len()
-                    && staging.cut.is_current(scene, assets)
+                    && staging.cut.matches_input(owner, assets)
                     && staging
                         .patches
                         .iter()
@@ -723,7 +751,7 @@ impl TerrainRenderRuntime {
                 }
             }
             if let Some(active) = entry.active.as_mut() {
-                if active.cut.is_current(scene, assets) {
+                if active.cut.matches_input(owner, assets) {
                     update_morph(
                         active,
                         resources,
@@ -760,9 +788,9 @@ impl TerrainRenderRuntime {
         }
         self.refresh_stats();
         self.content
-            .prepare(scene, assets, camera, &config.content, &mut frame);
+            .prepare(input, assets, &config.content, &mut frame);
         self.linear
-            .prepare(scene, assets, camera, &config.linear, &mut frame, resources);
+            .prepare(input, assets, &config.linear, &mut frame, resources);
         frame
     }
 
@@ -1032,17 +1060,6 @@ fn entry_material_bytes(entry: &Entry) -> u64 {
             .as_ref()
             .map_or(0, |cut| surface_cpu_bytes(&cut.patches))
 }
-fn source_current(cut: &PreparedTerrainCut, scene: &Scene, assets: &AssetServer) -> bool {
-    cut.scene_id == scene.id()
-        && scene.terrain_instance(cut.owner) == Some(&cut.instance)
-        && assets
-            .terrains
-            .get_entry_with_identity(cut.instance.asset)
-            .is_some_and(|(asset, _, identity)| {
-                identity == cut.asset_identity && Arc::ptr_eq(&asset.root, &cut.root)
-            })
-}
-
 fn prepare_patch(
     assets: &AssetServer,
     resources: &mut ResourceManager,

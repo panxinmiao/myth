@@ -635,6 +635,89 @@ mod terrain_gpu {
     }
 
     #[test]
+    fn shared_terrain_reload_during_staged_uploads_replaces_both_owners() {
+        let fixture = Fixture::with_relief(true);
+        let (assets, mut scene, first, camera) = fixture.scene();
+        let mut instance = scene.terrain_instance(first).unwrap().clone();
+        let handle = instance.asset;
+        instance.instance_id = uuid::Uuid::new_v4();
+        instance.anchor_offset_m[0] = 8.0;
+        let second = scene.add_terrain_instance("second terrain", instance);
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut config = renderer.terrain_config().clone();
+        config.camera_focus.load_radius_m = 0.0;
+        config.camera_focus.unload_radius_m = 0.0;
+        config.camera_focus.max_error_pixels = 1e9;
+        let upload_limit = 256 * 1024;
+        config.max_upload_bytes_per_frame = upload_limit;
+        renderer.set_terrain_config(config.clone()).unwrap();
+        let start = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+        let old_hit = renderer
+            .terrain_raycast(&scene, &assets, [17.0, 20.0, 19.0], [0.0, -1.0, 0.0], 100.0)
+            .unwrap()
+            .unwrap();
+        let mut expected = old_hit.asset_identity;
+        config.camera_focus.load_radius_m = 100.0;
+        config.camera_focus.unload_radius_m = 120.0;
+        config.camera_focus.max_error_pixels = 0.001;
+        renderer.set_terrain_config(config).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(40);
+        for index in start.. {
+            draw(&mut renderer, &mut scene, camera, &assets, index, 0);
+            let stats = renderer.terrain_stats();
+            assert!(stats.upload_bytes_this_frame <= upload_limit);
+            let instances = &renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .render_frame
+                .extracted_scene
+                .terrain_instances;
+            for instance in instances {
+                assert_eq!(instance.asset, handle);
+                assert_eq!(instance.asset_identity, expected);
+                assert_eq!(instance.revision_id, old_hit.revision_id);
+            }
+            if expected == old_hit.asset_identity {
+                // Both complete old cuts stay visible while a finer cut is partly uploaded.
+                assert!(instances.iter().any(|row| row.owner == first));
+                assert!(instances.iter().any(|row| row.owner == second));
+                if stats.staged_gpu_bytes > 0 && stats.staged_pages > 0 {
+                    tokio::runtime::Runtime::new()
+                        .unwrap()
+                        .block_on(
+                            assets
+                                .reload_terrain_async(handle, fixture.0.join("world.myth-terrain")),
+                        )
+                        .unwrap();
+                    expected = assets.terrains.get_entry_with_identity(handle).unwrap().2;
+                    assert_ne!(expected, old_hit.asset_identity);
+                    assert!(!old_hit.is_current(&scene, &assets));
+                }
+            } else if stats.is_settled {
+                assert!(
+                    instances
+                        .iter()
+                        .any(|row| row.owner == first && row.patch_count > 0)
+                );
+                assert!(
+                    instances
+                        .iter()
+                        .any(|row| row.owner == second && row.patch_count > 0)
+                );
+                assert_eq!(stats.staged_gpu_bytes, 0);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected source {expected}: {stats:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
     fn limited_uploads_and_rapid_focus_changes_preserve_visible_morph_continuity() {
         let fixture = Fixture::with_relief(true);
         let (assets, mut scene, _, camera) = fixture.scene();

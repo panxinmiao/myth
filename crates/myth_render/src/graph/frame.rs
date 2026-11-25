@@ -2147,8 +2147,6 @@ mod transparent_sort_override_tests {
 /// `RenderLists` is stored in `RendererState` rather than here
 /// to avoid borrow-checker limitations.
 pub struct RenderFrame {
-    #[cfg(feature = "terrain")]
-    pub(crate) terrain_frame: Option<crate::terrain::TerrainFrameSnapshot>,
     pub(crate) render_state: RenderState,
     pub(crate) extracted_scene: ExtractedScene,
     pub(crate) view_poses: super::view_pose::ViewPoseHistory,
@@ -2166,8 +2164,6 @@ impl RenderFrame {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            #[cfg(feature = "terrain")]
-            terrain_frame: None,
             render_state: RenderState::new(),
             extracted_scene: ExtractedScene::with_capacity(1024),
             view_poses: super::view_pose::ViewPoseHistory::default(),
@@ -2239,12 +2235,12 @@ impl RenderFrame {
             camera,
             assets,
             frame_time,
-            render_lists,
             surface_size,
             max_extracted_lights,
             feature_config,
             published_pmrem_max_mip,
         );
+        self.prepare_views(camera, render_lists, surface_size);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2256,7 +2252,6 @@ impl RenderFrame {
         camera: &RenderCamera,
         assets: &AssetServer,
         frame_time: FrameTime,
-        render_lists: &mut RenderLists,
         surface_size: (u32, u32),
         max_extracted_lights: usize,
         feature_config: RenderFrameFeatureConfig,
@@ -2270,8 +2265,6 @@ impl RenderFrame {
             camera,
             assets,
             frame_time,
-            render_lists,
-            surface_size,
             max_extracted_lights,
             feature_config,
             published_pmrem_max_mip,
@@ -2295,8 +2288,6 @@ impl RenderFrame {
         camera: &RenderCamera,
         assets: &AssetServer,
         frame_time: FrameTime,
-        render_lists: &mut RenderLists,
-        surface_size: (u32, u32),
         max_extracted_lights: usize,
         feature_config: RenderFrameFeatureConfig,
         published_pmrem_max_mip: Option<f32>,
@@ -2311,10 +2302,6 @@ impl RenderFrame {
             max_extracted_lights,
             feature_config.gpu_driven != GpuDrivenMode::Off,
         );
-        #[cfg(feature = "terrain")]
-        if let Some(frame) = self.terrain_frame.take() {
-            self.extracted_scene.append_terrain(frame);
-        }
         self.view_poses
             .begin_attempt(scene.id(), camera.camera_cut != 0);
         if render_world_stats.full_rebuild_reason
@@ -2338,7 +2325,7 @@ impl RenderFrame {
         } else {
             published_pmrem_max_mip.unwrap_or(desired_env_max_mip)
         };
-        self.finish_world_inputs(camera, render_lists, surface_size, env_max_mip);
+        self.extracted_scene.prepare_gpu_scene_inputs(env_max_mip);
         self.last_render_world_sync_stats = render_world_stats;
     }
 
@@ -2349,8 +2336,6 @@ impl RenderFrame {
         inputs: super::extracted::OwnedRenderScene,
         camera: &RenderCamera,
         frame_time: FrameTime,
-        render_lists: &mut RenderLists,
-        surface_size: (u32, u32),
         max_extracted_lights: usize,
         clustered_shading: crate::settings::ClusteredShadingMode,
     ) {
@@ -2368,18 +2353,17 @@ impl RenderFrame {
         self.extracted_scene
             .scene_defines
             .remove("USE_SCREEN_SPACE_FEATURES");
-        self.finish_world_inputs(camera, render_lists, surface_size, 0.0);
+        self.extracted_scene.prepare_gpu_scene_inputs(0.0);
     }
 
-    fn finish_world_inputs(
+    /// Derive shadow and main views once all renderer-produced casters are present.
+    pub(crate) fn prepare_views(
         &mut self,
         camera: &RenderCamera,
         render_lists: &mut RenderLists,
         surface_size: (u32, u32),
-        env_max_mip: f32,
     ) {
         use crate::core::view::RenderView;
-        self.extracted_scene.prepare_gpu_scene_inputs(env_max_mip);
 
         // Build shadow views (pure math).
         render_lists.clear();

@@ -2502,6 +2502,7 @@ dependencies = [
  "serde",
  "slotmap",
  "smallvec",
+ "tokio",
  "uuid",
  "wasm-bindgen-test",
  "web-sys",

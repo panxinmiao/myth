@@ -3,7 +3,7 @@
 use crate::{
     core::ResourceManager,
     graph::extracted::{ExtractedRenderItem, ItemShaderFeatures, capture_coherent_material_facts},
-    terrain::TerrainFrameSnapshot,
+    terrain::{TerrainFrameSnapshot, TerrainViewInput},
 };
 use glam::{Affine3A, DVec3, Mat4, Vec3};
 use myth_assets::{
@@ -18,7 +18,7 @@ use myth_resources::{
     BoundingBox, GeometryHandle, VertexFormat,
     geometry::{Attribute, Geometry},
 };
-use myth_scene::{Scene, TerrainInstance, camera::RenderCamera};
+use myth_scene::{TerrainInstance, WorldOrigin};
 use myth_terrain::{
     ContentRef,
     content::ContentSuppressionSnapshot,
@@ -411,9 +411,8 @@ impl TerrainLinearRenderRuntime {
     }
     pub(crate) fn prepare(
         &mut self,
-        scene: &Scene,
+        input: &TerrainViewInput,
         assets: &AssetServer,
-        camera: &RenderCamera,
         config: &TerrainLinearRenderConfig,
         frame: &mut TerrainFrameSnapshot,
         resources: &mut ResourceManager,
@@ -458,29 +457,25 @@ impl TerrainLinearRenderRuntime {
         {
             self.clear(resources);
         }
-        let mut ids = BTreeSet::new();
-        let mut duplicates = BTreeSet::new();
-        for (_, instance) in scene.terrain_instances.iter() {
-            if !ids.insert(instance.instance_id) {
-                duplicates.insert(instance.instance_id);
-            }
-        }
         let mut wanted = BTreeMap::new();
-        for (owner, instance) in scene.terrain_instances.iter() {
-            if duplicates.contains(&instance.instance_id) {
-                self.stats.last_error =
-                    Some("duplicate terrain instance identity; linear content withheld".into());
+        if !input.duplicate_instances.is_empty() {
+            self.stats.last_error =
+                Some("duplicate terrain instance identity; linear content withheld".into());
+        }
+        for (&(scene_id, owner), request) in &input.owners {
+            let facts = &request.input;
+            if input
+                .duplicate_instances
+                .contains(&facts.instance.instance_id)
+            {
                 continue;
             }
-            if !scene.node(owner).is_some_and(|n| n.visible) {
-                continue;
-            }
-            if let Some(source) = assets.terrain_source(instance.asset) {
+            if let Some(source) = facts.current_source(assets) {
                 for reference in &source.root.content_refs {
                     if reference.kind == LINEAR_CONTENT_REF_KIND {
                         wanted.insert(
-                            (scene.id(), owner, reference.id.clone()),
-                            (source.clone(), reference.clone(), instance.clone()),
+                            (scene_id, owner, reference.id.clone()),
+                            (source.clone(), reference.clone(), facts),
                         );
                     }
                 }
@@ -489,16 +484,13 @@ impl TerrainLinearRenderRuntime {
             }
         }
         for (key, mut entry) in std::mem::take(&mut self.entries) {
-            if wanted
-                .get(&key)
-                .is_some_and(|(source, reference, instance)| {
-                    Arc::ptr_eq(source, &entry.source)
-                        && reference == &entry.reference
-                        && instance.instance_id == entry.instance
-                        && entry.source_config == config.source
-                        && entry.residency_config == config.residency
-                })
-            {
+            if wanted.get(&key).is_some_and(|(source, reference, facts)| {
+                Arc::ptr_eq(source, &entry.source)
+                    && reference == &entry.reference
+                    && facts.instance.instance_id == entry.instance
+                    && entry.source_config == config.source
+                    && entry.residency_config == config.residency
+            }) {
                 self.entries.insert(key, entry);
             } else {
                 self.retire(
@@ -529,7 +521,8 @@ impl TerrainLinearRenderRuntime {
             .flat_map(|e| e.draws.values())
             .map(Vec::len)
             .sum::<usize>();
-        for (key, (source, reference, instance)) in wanted {
+        for (key, (source, reference, facts)) in wanted {
+            let instance = &facts.instance;
             if !self.entries.contains_key(&key) {
                 if self.entries.len() + self.retiring.len() >= config.max_streams {
                     self.stats.last_error = Some("linear stream admission limit".into());
@@ -585,19 +578,19 @@ impl TerrainLinearRenderRuntime {
                 self.stats.last_error = Some(error.clone());
                 self.stats.is_settled = false;
             }
-            let translation = crate::terrain_content::translation(scene, key.1);
+            let translation = facts.translation;
             let focus = translation.and_then(|translation| {
                 crate::terrain_content::focus(
-                    scene,
-                    &instance,
+                    facts.origin,
+                    instance,
                     &source.root,
                     translation,
-                    camera.position.into(),
+                    input.camera_position,
                 )
             });
             if translation.is_none()
                 || focus.is_none()
-                || scene.world_origin().cell_size_m != source.root.grid.cell_size_m
+                || facts.origin.cell_size_m != source.root.grid.cell_size_m
             {
                 if let Some(stream) = &mut entry.stream {
                     stream.clear();
@@ -746,10 +739,10 @@ impl TerrainLinearRenderRuntime {
                                 }
                                 if self.append(
                                     frame,
-                                    scene,
+                                    facts.origin,
                                     assets,
                                     key.1,
-                                    &instance,
+                                    instance,
                                     translation,
                                     &source.root,
                                     draw,
@@ -779,7 +772,7 @@ impl TerrainLinearRenderRuntime {
     fn append(
         &self,
         frame: &mut TerrainFrameSnapshot,
-        scene: &Scene,
+        origin: WorldOrigin,
         assets: &AssetServer,
         owner: NodeHandle,
         instance: &TerrainInstance,
@@ -805,13 +798,13 @@ impl TerrainLinearRenderRuntime {
         for axis in 0..2 {
             let delta = i128::from(draw.mesh.origin_base_cell[axis])
                 + i128::from(instance.anchor_tile[axis]) * i128::from(root.grid.tile_cells)
-                - i128::from(scene.world_origin().base_cells[axis]);
+                - i128::from(origin.base_cells[axis]);
             position[axis * 2] = delta as f64 * root.grid.cell_size_m[axis]
                 + instance.anchor_offset_m[axis * 2]
                 + translation[axis * 2];
         }
         position[1] = draw.mesh.origin_height_m + instance.anchor_offset_m[1] + translation.y
-            - scene.world_origin().height_m;
+            - origin.height_m;
         let precise = DVec3::from_array(position);
         let position = Vec3::from_array(position.map(|v| v as f32));
         if !position.is_finite() || (precise - position.as_dvec3()).abs().max_element() > 0.001 {

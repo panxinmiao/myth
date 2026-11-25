@@ -249,14 +249,7 @@ pub struct AssetServer {
     #[cfg(feature = "terrain")]
     pub terrains: Arc<AssetStorage<myth_resources::TerrainHandle, myth_resources::TerrainAsset>>,
     #[cfg(feature = "terrain")]
-    pub(crate) terrain_sources: Arc<
-        RwLock<
-            std::collections::HashMap<
-                myth_resources::TerrainHandle,
-                Arc<crate::terrain::TerrainSource>,
-            >,
-        >,
-    >,
+    pub(crate) terrain_sources: Arc<RwLock<crate::terrain::TerrainSources>>,
     pub geometries: Arc<AssetStorage<GeometryHandle, Geometry>>,
     pub materials: Arc<AssetStorage<MaterialHandle, Material>>,
     pub images: Arc<AssetStorage<ImageHandle, Image>>,
@@ -478,7 +471,7 @@ impl AssetServer {
             #[cfg(feature = "terrain")]
             terrains: Arc::new(AssetStorage::new()),
             #[cfg(feature = "terrain")]
-            terrain_sources: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            terrain_sources: Arc::default(),
             geometries: Arc::new(AssetStorage::new()),
             materials: Arc::new(AssetStorage::new()),
             images,

@@ -1594,6 +1594,19 @@ impl Scene {
         self.terrain_generated_owner(node).is_some()
     }
 
+    /// Owners whose generated meshes already draw their terrain surface.
+    #[cfg(feature = "terrain")]
+    #[must_use]
+    pub fn terrain_owners_with_generated_meshes(&self) -> std::collections::BTreeSet<NodeHandle> {
+        if self.terrain_generated_owners.is_empty() {
+            return std::collections::BTreeSet::new();
+        }
+        self.meshes
+            .iter()
+            .filter_map(|(node, _)| self.terrain_generated_owner(node))
+            .collect()
+    }
+
     #[cfg(feature = "terrain")]
     pub fn remove_terrain_generated_nodes(&mut self, owner: NodeHandle) {
         let roots: Vec<_> = self

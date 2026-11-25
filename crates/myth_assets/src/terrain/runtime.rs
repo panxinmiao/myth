@@ -12,7 +12,7 @@ use super::{
 use crate::{AssetReadCancellation, AssetServer};
 use myth_core::{NodeHandle, Result};
 use myth_resources::geometry::{Attribute, Geometry};
-use myth_scene::{Scene, TerrainInstance};
+use myth_scene::{Scene, TerrainInstance, WorldOrigin};
 use myth_terrain::{
     COVR, Coverage, HGHT, PageCoord, PageKey, Root, TerrainQueryFrame, TerrainWeightSource, WGHT,
     validate_weight_atlas_sources,
@@ -140,6 +140,78 @@ pub struct PreparedTerrainPatch {
     pub(crate) normals: Arc<Vec<[f32; 3]>>,
 }
 
+/// Authored placement and source generation of one terrain instance at publication.
+pub struct TerrainOwnerInput {
+    pub scene_id: u32,
+    pub owner: NodeHandle,
+    pub origin: WorldOrigin,
+    pub instance: TerrainInstance,
+    pub translation: Option<glam::DVec3>,
+    source: Option<(u64, Arc<TerrainSource>)>,
+}
+
+impl TerrainOwnerInput {
+    pub fn capture(scene: &Scene, owner: NodeHandle, assets: &AssetServer) -> Option<Self> {
+        let instance = scene.terrain_instance(owner)?;
+        let source = assets.terrain_source_with_identity(instance.asset);
+        Some(Self {
+            scene_id: scene.id(),
+            owner,
+            origin: scene.world_origin(),
+            instance: instance.clone(),
+            translation: Self::ancestor_translation(scene, owner),
+            source,
+        })
+    }
+
+    /// Authored translations are valid before the next transform propagation.
+    pub fn ancestor_translation(scene: &Scene, owner: NodeHandle) -> Option<glam::DVec3> {
+        let mut translation = glam::DVec3::ZERO;
+        let mut ancestor = Some(owner);
+        for _ in 0..scene.nodes.len() {
+            let Some(handle) = ancestor else { break };
+            let node = scene.node(handle)?;
+            let t = &node.transform;
+            if !t.position.is_finite()
+                || t.scale != glam::Vec3::ONE
+                || t.rotation.x != 0.0
+                || t.rotation.y != 0.0
+                || t.rotation.z != 0.0
+                || t.rotation.w.abs() != 1.0
+            {
+                return None;
+            }
+            translation += t.position.as_dvec3();
+            ancestor = node.parent();
+        }
+        ancestor.is_none().then_some(translation)
+    }
+
+    fn query_frame(&self) -> Option<TerrainQueryFrame> {
+        Some(TerrainQueryFrame {
+            origin_base_cells: self.origin.base_cells,
+            origin_height_m: self.origin.height_m,
+            anchor_tile: self.instance.anchor_tile,
+            anchor_offset_m: self.instance.anchor_offset_m,
+            translation_m: self.translation?.to_array(),
+        })
+    }
+
+    /// An asset can be replaced after publication while keeping its handle.
+    pub fn current_source(&self, assets: &AssetServer) -> Option<&Arc<TerrainSource>> {
+        self.validated_source(assets).map(|(_, source)| source)
+    }
+
+    fn validated_source(&self, assets: &AssetServer) -> Option<(u64, &Arc<TerrainSource>)> {
+        let (identity, source) = self.source.as_ref()?;
+        // Asset allocation identities are unique across namespaces and replacements.
+        let (_, current) = assets
+            .terrains
+            .get_version_and_identity(self.instance.asset)?;
+        (current == *identity).then_some((*identity, source))
+    }
+}
+
 #[derive(Clone)]
 pub struct PreparedTerrainCut {
     pub scene_id: u32,
@@ -166,15 +238,24 @@ pub struct PreparedTerrainCut {
 }
 impl PreparedTerrainCut {
     pub fn is_current(&self, scene: &Scene, assets: &AssetServer) -> bool {
-        self.scene_id == scene.id()
-            && scene.terrain_instance(self.owner) == Some(&self.instance)
-            && scene.world_origin().epoch == self.origin_epoch
-            && capture_frame(scene, self.owner).is_ok_and(|(_, frame)| frame == self.frame)
-            && assets
-                .terrains
-                .get_entry_with_identity(self.instance.asset)
-                .is_some_and(|(asset, _, identity)| {
-                    identity == self.asset_identity && Arc::ptr_eq(&asset.root, &self.root)
+        TerrainOwnerInput::capture(scene, self.owner, assets)
+            .is_some_and(|input| self.matches_input(&input, assets))
+    }
+
+    pub fn matches_input(&self, input: &TerrainOwnerInput, assets: &AssetServer) -> bool {
+        self.origin_epoch == input.origin.epoch
+            && input.query_frame() == Some(self.frame)
+            && self.matches_source(input, assets)
+    }
+
+    pub fn matches_source(&self, input: &TerrainOwnerInput, assets: &AssetServer) -> bool {
+        self.scene_id == input.scene_id
+            && self.owner == input.owner
+            && self.instance == input.instance
+            && input
+                .validated_source(assets)
+                .is_some_and(|(identity, source)| {
+                    identity == self.asset_identity && Arc::ptr_eq(&source.root, &self.root)
                 })
     }
     pub fn retained_bytes(&self) -> usize {
@@ -415,41 +496,57 @@ impl TerrainRuntime {
     }
 
     pub fn update(&mut self, scene: &Scene, focuses: &[TerrainFocus]) -> Result<()> {
+        let input = TerrainOwnerInput::capture(scene, self.owner, &self.assets);
+        self.update_input(scene.id(), input.as_ref(), focuses)
+    }
+
+    /// Advance preparation from one publication without reading the authoring scene.
+    pub fn update_published(
+        &mut self,
+        input: &TerrainOwnerInput,
+        focuses: &[TerrainFocus],
+    ) -> Result<()> {
+        self.update_input(input.scene_id, Some(input), focuses)
+    }
+
+    fn update_input(
+        &mut self,
+        scene_id: u32,
+        input: Option<&TerrainOwnerInput>,
+        focuses: &[TerrainFocus],
+    ) -> Result<()> {
         self.tick = self.tick.saturating_add(1);
         validate_config(&self.config, focuses)?;
-        if self.scene_id.is_some_and(|id| id != scene.id()) {
+        if self.scene_id.is_some_and(|id| id != scene_id) {
             self.clear();
             return Err(terrain_error("TerrainRuntime belongs to a different Scene"));
         }
-        self.scene_id = Some(scene.id());
-        let (instance, frame) = match capture_frame(scene, self.owner) {
-            Ok(v) => v,
-            Err(error) => {
-                self.clear();
-                return Err(error);
-            }
-        };
-        let Some((asset, _, identity)) =
-            self.assets.terrains.get_entry_with_identity(instance.asset)
-        else {
+        self.scene_id = Some(scene_id);
+        let Some(input) = input.filter(|input| input.owner == self.owner) else {
             self.clear();
-            return Err(terrain_error("terrain runtime asset unavailable"));
+            return Err(terrain_error("terrain instance unavailable"));
         };
-        let source = self
-            .assets
-            .terrain_source(instance.asset)
-            .ok_or_else(|| terrain_error("terrain runtime source unavailable"))?;
-        if !Arc::ptr_eq(&asset.root, &source.root) {
+        let Some(frame) = input.query_frame() else {
             self.clear();
-            return Err(terrain_error("terrain runtime source identity mismatch"));
-        }
-        if scene.world_origin().cell_size_m != source.root.grid.cell_size_m {
+            return Err(terrain_error(
+                "terrain supports finite translation-only ancestors",
+            ));
+        };
+        let instance = &input.instance;
+        let Some((identity, source)) = input.validated_source(&self.assets) else {
+            self.clear();
+            return Err(terrain_error(
+                "terrain runtime asset unavailable or replaced",
+            ));
+        };
+        let source = Arc::clone(source);
+        if input.origin.cell_size_m != source.root.grid.cell_size_m {
             self.clear();
             return Err(terrain_error(
                 "terrain metric differs from the Scene world-origin grid",
             ));
         }
-        let epoch = scene.world_origin().epoch;
+        let epoch = input.origin.epoch;
         if self.identity != Some(identity)
             || self
                 .instance
@@ -463,14 +560,14 @@ impl TerrainRuntime {
         }
         if self.frame != Some(frame)
             || self.origin_epoch != epoch
-            || self.instance.as_ref() != Some(&instance)
+            || self.instance.as_ref() != Some(instance)
         {
             self.cancel();
             self.requested_focuses = None;
             // The geometry is page-local. Rebase all placements together and
             // keep the same cut generation so GPU residency can be reused.
             if let Some(previous) = &self.active {
-                let rebased = rebase_cut(previous, frame, epoch, &instance)?;
+                let rebased = rebase_cut(previous, frame, epoch, instance)?;
                 self.leases.push(Arc::downgrade(&rebased));
                 self.active = Some(rebased);
             }
@@ -519,7 +616,7 @@ impl TerrainRuntime {
                 self.stats.stale_results += 1;
             } else {
                 match result {
-                    Ok(cut) if cut.is_current(scene, &self.assets) => {
+                    Ok(cut) if cut.matches_input(input, &self.assets) => {
                         let cut = Arc::new(cut);
                         self.stats.generation = cut
                             .settle_to
@@ -578,7 +675,7 @@ impl TerrainRuntime {
             && self
                 .active
                 .as_ref()
-                .is_some_and(|cut| cut.is_current(scene, &self.assets))
+                .is_some_and(|cut| cut.matches_input(input, &self.assets))
         {
             return Ok(());
         }
@@ -599,7 +696,7 @@ impl TerrainRuntime {
         let previous = self.active.clone();
         let bootstrap = previous.is_none();
         let worker_source = source;
-        let worker_instance = instance;
+        let worker_instance = instance.clone();
         let worker_focuses = if bootstrap {
             Vec::new()
         } else {
@@ -614,7 +711,6 @@ impl TerrainRuntime {
             .generation
             .checked_add(1)
             .ok_or_else(|| terrain_error("terrain generation exhausted"))?;
-        let scene_id = scene.id();
         let owner = self.owner;
         let cancellation = AssetReadCancellation::new();
         let worker_cancel = cancellation.clone();
@@ -706,44 +802,6 @@ fn focuses_changed(a: &[TerrainFocus], b: &[TerrainFocus], distance: f64) -> boo
         })
 }
 
-fn capture_frame(scene: &Scene, owner: NodeHandle) -> Result<(TerrainInstance, TerrainQueryFrame)> {
-    let instance = scene
-        .terrain_instance(owner)
-        .ok_or_else(|| terrain_error("terrain instance unavailable"))?
-        .clone();
-    let mut translation = glam::DVec3::ZERO;
-    let mut ancestor = Some(owner);
-    while let Some(handle) = ancestor {
-        let node = scene
-            .node(handle)
-            .ok_or_else(|| terrain_error("terrain ancestor unavailable"))?;
-        let t = &node.transform;
-        if t.rotation.x != 0.0
-            || t.rotation.y != 0.0
-            || t.rotation.z != 0.0
-            || t.rotation.w.abs() != 1.0
-            || t.scale != glam::Vec3::ONE
-            || !t.position.is_finite()
-        {
-            return Err(terrain_error(
-                "terrain supports finite translation-only ancestors",
-            ));
-        }
-        translation += t.position.as_dvec3();
-        ancestor = node.parent();
-    }
-    let origin = scene.world_origin();
-    Ok((
-        instance.clone(),
-        TerrainQueryFrame {
-            origin_base_cells: origin.base_cells,
-            origin_height_m: origin.height_m,
-            anchor_tile: instance.anchor_tile,
-            anchor_offset_m: instance.anchor_offset_m,
-            translation_m: translation.to_array(),
-        },
-    ))
-}
 fn placement(
     root: &Root,
     frame: TerrainQueryFrame,

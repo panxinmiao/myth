@@ -61,6 +61,7 @@ rust-embed = { workspace = true, features = ["debug-embed"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rayon = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = { workspace = true }

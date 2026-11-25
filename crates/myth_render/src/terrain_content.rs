@@ -2,7 +2,7 @@
 //! scene nodes or per-placement geometry assets are created.
 use crate::{
     graph::extracted::{ExtractedRenderItem, ItemShaderFeatures, capture_coherent_material_facts},
-    terrain::TerrainFrameSnapshot,
+    terrain::{TerrainFrameSnapshot, TerrainViewInput},
 };
 use glam::{Affine3A, DVec3, Mat4, Quat, Vec3};
 use myth_assets::{
@@ -10,12 +10,12 @@ use myth_assets::{
     terrain::{
         TerrainContentConfig, TerrainContentFocus, TerrainContentSnapshot,
         TerrainContentSourceLimits, TerrainContentSourceRequest, TerrainContentStats,
-        TerrainContentStreamer, TerrainSource,
+        TerrainContentStreamer, TerrainOwnerInput, TerrainSource,
     },
 };
 use myth_core::NodeHandle;
 use myth_resources::BoundingBox;
-use myth_scene::{Scene, TerrainInstance, camera::RenderCamera};
+use myth_scene::{Scene, TerrainInstance, WorldOrigin};
 use myth_terrain::{
     ContentRef,
     content::{CONTENT_REF_KIND, ContentKind, ContentSuppressionSnapshot},
@@ -23,7 +23,7 @@ use myth_terrain::{
 use serde::Serialize;
 use slotmap::Key as _;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Weak},
     time::Instant,
 };
@@ -107,7 +107,8 @@ impl TerrainContentVisibleObject {
             && self.visibility_epoch.upgrade().is_some()
             && scene.world_origin().epoch == self.origin_epoch
             && scene.terrain_instance(self.owner) == Some(self.instance.as_ref())
-            && translation(scene, self.owner).is_some_and(|v| v.to_array() == self.translation)
+            && TerrainOwnerInput::ancestor_translation(scene, self.owner)
+                .is_some_and(|v| v.to_array() == self.translation)
             && self
                 .content_snapshot
                 .upgrade()
@@ -232,9 +233,8 @@ impl TerrainContentRenderRuntime {
 
     pub(crate) fn prepare(
         &mut self,
-        scene: &Scene,
+        input: &TerrainViewInput,
         assets: &AssetServer,
-        camera: &RenderCamera,
         config: &TerrainContentRenderConfig,
         frame: &mut TerrainFrameSnapshot,
     ) {
@@ -257,31 +257,27 @@ impl TerrainContentRenderRuntime {
             self.clear();
         }
         let mut wanted = BTreeMap::new();
-        let mut identities = BTreeSet::new();
-        let mut duplicates = BTreeSet::new();
-        for (_, instance) in scene.terrain_instances.iter() {
-            if !identities.insert(instance.instance_id) {
-                duplicates.insert(instance.instance_id);
-            }
+        if !input.duplicate_instances.is_empty() {
+            self.stats.last_error =
+                Some("duplicate terrain instance identity; content withheld".into());
         }
-        for (owner, instance) in scene.terrain_instances.iter() {
-            if duplicates.contains(&instance.instance_id) {
-                self.stats.last_error =
-                    Some("duplicate terrain instance identity; content withheld".into());
+        for (&(scene_id, owner), request) in &input.owners {
+            let owner_input = &request.input;
+            if input
+                .duplicate_instances
+                .contains(&owner_input.instance.instance_id)
+            {
                 continue;
             }
-            if !scene.node(owner).is_some_and(|n| n.visible) {
-                continue;
-            }
-            let Some(source) = assets.terrain_source(instance.asset) else {
+            let Some(source) = owner_input.current_source(assets) else {
                 self.stats.last_error = Some("content terrain source is not ready".into());
                 continue;
             };
             for reference in &source.root.content_refs {
                 if reference.kind == CONTENT_REF_KIND {
                     wanted.insert(
-                        (scene.id(), owner, reference.id.clone()),
-                        (source.clone(), reference.clone(), instance.clone()),
+                        (scene_id, owner, reference.id.clone()),
+                        (source.clone(), reference.clone(), owner_input),
                     );
                 }
             }
@@ -289,10 +285,10 @@ impl TerrainContentRenderRuntime {
         for (key, mut entry) in std::mem::take(&mut self.entries) {
             let current = wanted
                 .get(&key)
-                .is_some_and(|(source, reference, instance)| {
+                .is_some_and(|(source, reference, owner_input)| {
                     Arc::ptr_eq(source, &entry.terrain)
                         && reference == &entry.reference
-                        && instance.instance_id == entry.instance_id
+                        && owner_input.instance.instance_id == entry.instance_id
                         && entry.source_config == config.source
                         && entry.residency_config == config.residency
                 });
@@ -305,7 +301,8 @@ impl TerrainContentRenderRuntime {
                 }
             }
         }
-        for (key, (source, reference, instance)) in &wanted {
+        for (key, (source, reference, owner_input)) in &wanted {
+            let instance = &owner_input.instance;
             if !self.entries.contains_key(key) {
                 if self.entries.len() + self.retiring.len() >= config.max_streams {
                     self.stats.last_error = Some("content stream admission limit reached".into());
@@ -360,23 +357,23 @@ impl TerrainContentRenderRuntime {
                 self.stats.is_settled = false;
                 continue;
             };
-            let Some(translation) = translation(scene, key.1) else {
+            let Some(translation) = owner_input.translation else {
                 stream.clear();
                 self.stats.last_error =
                     Some("content requires translation-only terrain ancestors".into());
                 continue;
             };
-            if scene.world_origin().cell_size_m != source.root.grid.cell_size_m {
+            if owner_input.origin.cell_size_m != source.root.grid.cell_size_m {
                 stream.clear();
                 self.stats.last_error = Some("content origin metric differs from terrain".into());
                 continue;
             }
             let Some(focus) = focus(
-                scene,
+                owner_input.origin,
                 instance,
                 &source.root,
                 translation,
-                camera.position.into(),
+                input.camera_position,
             ) else {
                 stream.clear();
                 self.stats.last_error = Some("content focus outside address range".into());
@@ -479,16 +476,16 @@ impl TerrainContentRenderRuntime {
                         let delta = i128::from(object.position_base_cell[axis])
                             + i128::from(instance.anchor_tile[axis])
                                 * i128::from(source.root.grid.tile_cells)
-                            - i128::from(scene.world_origin().base_cells[axis]);
+                            - i128::from(owner_input.origin.base_cells[axis]);
                         position[axis * 2] = delta as f64 * manifest.cell_size_m[axis]
                             + object.offset_m[axis * 2]
                             + instance.anchor_offset_m[axis * 2]
                             + translation[axis * 2];
                     }
                     position[1] = object.offset_m[1] + instance.anchor_offset_m[1] + translation.y
-                        - scene.world_origin().height_m;
+                        - owner_input.origin.height_m;
                     let precise_position = DVec3::from_array(position);
-                    if precise_position.distance(camera.position.as_dvec3())
+                    if precise_position.distance(input.camera_position.as_dvec3())
                         > prototype.load_distance_m
                     {
                         continue;
@@ -568,8 +565,8 @@ impl TerrainContentRenderRuntime {
                         position: position.to_array(),
                         world_matrix: world.to_cols_array(),
                         source_revision: snapshot.source.revision.clone(),
-                        origin_epoch: scene.world_origin().epoch,
-                        scene_id: scene.id(),
+                        origin_epoch: owner_input.origin.epoch,
+                        scene_id: owner_input.scene_id,
                         owner: key.1,
                         instance: instance_snapshot.clone(),
                         translation: translation.to_array(),
@@ -604,33 +601,8 @@ impl TerrainContentRenderRuntime {
     }
 }
 
-pub(crate) fn translation(scene: &Scene, owner: NodeHandle) -> Option<DVec3> {
-    let mut ancestor = Some(owner);
-    let mut result = DVec3::ZERO;
-    let mut depth = 0;
-    while let Some(handle) = ancestor {
-        depth += 1;
-        if depth > 4096 {
-            return None;
-        }
-        let node = scene.node(handle)?;
-        let t = &node.transform;
-        if !t.position.is_finite()
-            || t.scale != Vec3::ONE
-            || t.rotation.x != 0.0
-            || t.rotation.y != 0.0
-            || t.rotation.z != 0.0
-            || t.rotation.w.abs() != 1.0
-        {
-            return None;
-        }
-        result += t.position.as_dvec3();
-        ancestor = node.parent();
-    }
-    Some(result)
-}
 pub(crate) fn focus(
-    scene: &Scene,
+    origin: WorldOrigin,
     instance: &TerrainInstance,
     root: &myth_terrain::Root,
     translation: DVec3,
@@ -645,7 +617,7 @@ pub(crate) fn focus(
         if !cell.is_finite() || cell.abs() > myth_terrain::MAX_ADDRESS as f64 {
             return None;
         }
-        let value = i128::from(scene.world_origin().base_cells[axis])
+        let value = i128::from(origin.base_cells[axis])
             - i128::from(instance.anchor_tile[axis]) * i128::from(root.grid.tile_cells)
             + cell as i128;
         base_cells[axis] = i64::try_from(value).ok()?;

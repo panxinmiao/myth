@@ -1941,8 +1941,6 @@ impl Renderer {
             packet.scene,
             &camera,
             frame_time,
-            &mut state.render_lists,
-            size,
             max_extracted_light_count(&state.wgpu_ctx.device),
             self.settings.clustered_shading,
         );
@@ -2055,8 +2053,6 @@ impl Renderer {
                 &camera,
                 assets,
                 frame_time,
-                &mut state.render_lists,
-                state.wgpu_ctx.size(),
                 max_extracted_light_count(&state.wgpu_ctx.device),
                 config,
                 None,
@@ -2388,17 +2384,13 @@ impl Renderer {
             })
             .flatten();
         #[cfg(feature = "terrain")]
-        {
-            state.render_frame.terrain_frame = Some(state.terrain_runtime.prepare(
-                &scene,
-                assets,
-                &camera,
-                surface_size,
-                f64::from(frame_time.time),
-                &self.terrain_config,
-                &mut state.resource_manager,
-            ));
-        }
+        let terrain_input = crate::terrain::TerrainViewInput::capture(
+            &scene,
+            assets,
+            &camera,
+            surface_size.1,
+            &self.terrain_config,
+        );
         state.render_frame.extract_published(
             &mut state.resource_manager,
             &scene,
@@ -2406,12 +2398,23 @@ impl Renderer {
             &camera,
             assets,
             frame_time,
-            &mut state.render_lists,
             surface_size,
             max_extracted_lights,
             feature_config,
             published_pmrem_max_mip,
         );
+        frame_attempt.enter_phase(RdgFramePhase::Maintenance);
+        #[cfg(feature = "terrain")]
+        {
+            let terrain = state.terrain_runtime.prepare(
+                &terrain_input,
+                assets,
+                f64::from(frame_time.time),
+                &self.terrain_config,
+                &mut state.resource_manager,
+            );
+            state.render_frame.extracted_scene.append_terrain(terrain);
+        }
         // New/retired namespace or view caches have no committed frame. Keep
         // the cut asserted through failed attempts, regardless of camera age.
         if state.render_frame.render_state.temporal_serial() == 1 {
@@ -2459,6 +2462,10 @@ impl Renderer {
             .expect("extracted view has a renderer");
         let frame_attempt = RdgRendererAttemptGuard::new(&state.rdg_diagnostics);
         frame_attempt.enter_phase(RdgFramePhase::Maintenance);
+
+        state
+            .render_frame
+            .prepare_views(&camera, &mut state.render_lists, state.wgpu_ctx.size());
 
         let clustered_lighting_enabled = state
             .render_frame

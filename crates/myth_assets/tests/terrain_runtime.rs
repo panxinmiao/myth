@@ -2,7 +2,9 @@
 
 use myth_assets::{
     AssetServer,
-    terrain::{PreparedTerrainCut, TerrainFocus, TerrainRuntime, TerrainRuntimeConfig},
+    terrain::{
+        PreparedTerrainCut, TerrainFocus, TerrainOwnerInput, TerrainRuntime, TerrainRuntimeConfig,
+    },
 };
 use myth_scene::{Scene, TerrainInstance, WorldOrigin};
 use myth_terrain::cook::{
@@ -709,6 +711,75 @@ fn mandatory_hole_coverage_is_not_coarsened_to_satisfy_a_geometry_budget() {
     assert!(verified.is_current(&scene, &assets));
     assert!(!runtime.is_settled());
     assert!((rendered_area(&verified) - (256.0 * 128.0 - 1.0)).abs() < 1e-5);
+}
+
+#[test]
+fn published_owner_keeps_its_placement_and_rejects_a_reloaded_source() {
+    let fixture = Fixture::new(false, true);
+    let (assets, mut scene, owner) = fixture.setup();
+    let published = {
+        let frame = scene.publish_frame();
+        TerrainOwnerInput::capture(frame.scene(), owner, &assets).unwrap()
+    };
+    let origin = scene.world_origin();
+    scene
+        .rebase_world([origin.base_cells[0] + 64, origin.base_cells[1] - 32], 0.0)
+        .unwrap();
+
+    let mut runtime = TerrainRuntime::new(&assets, owner, TerrainRuntimeConfig::default());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let cut = loop {
+        runtime.update_published(&published, &[]).unwrap();
+        if let Some(cut) = runtime.ready_cut() {
+            break cut;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(cut.frame.origin_base_cells, origin.base_cells);
+    assert!(cut.matches_input(&published, &assets));
+    assert!(!cut.is_current(&scene, &assets));
+
+    // Rebase republishes the active geometry immediately. Subsequent updates
+    // can complete another worker cut for the new publication.
+    runtime.update(&scene, &[]).unwrap();
+    let next = runtime.ready_cut().unwrap();
+    assert_eq!(next.generation, cut.generation);
+    assert_eq!(
+        next.frame.origin_base_cells,
+        scene.world_origin().base_cells
+    );
+    assert!(Arc::ptr_eq(
+        &cut.patches[0].geometry,
+        &next.patches[0].geometry
+    ));
+
+    // Same handle, URI, and revision text; the asset allocation is new.
+    let handle = published.instance.asset;
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(assets.reload_terrain_async(handle, fixture.0.join("world.myth-terrain")))
+        .unwrap();
+    assert!(!cut.matches_input(&published, &assets));
+    assert!(runtime.update_published(&published, &[]).is_err());
+    assert!(runtime.ready_cut().is_none());
+    let reloaded = settle(&mut runtime, &scene, &[]);
+    assert_ne!(cut.asset_identity, reloaded.asset_identity);
+    assert!(reloaded.is_current(&scene, &assets));
+}
+
+#[test]
+fn source_lookup_retires_unrelated_sources_removed_from_asset_storage() {
+    let fixture = Fixture::new(false, false);
+    let (assets, scene, owner) = fixture.setup();
+    let kept = scene.terrain_instance(owner).unwrap().asset;
+    let removed = assets
+        .load_terrain(fixture.0.join("world.myth-terrain"))
+        .unwrap();
+    let orphan = Arc::downgrade(&assets.terrain_source(removed).unwrap());
+    assets.terrains.remove(removed);
+    assert!(assets.terrain_source(kept).is_some());
+    assert!(orphan.upgrade().is_none());
 }
 
 #[test]

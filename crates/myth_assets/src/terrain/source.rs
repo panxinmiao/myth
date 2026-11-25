@@ -492,6 +492,12 @@ async fn read_terrain_payload_profiled<R: AssetReader>(
     result
 }
 
+#[derive(Default)]
+pub(crate) struct TerrainSources {
+    by_handle: std::collections::HashMap<TerrainHandle, Arc<TerrainSource>>,
+    validated_version: u64,
+}
+
 impl AssetServer {
     /// Opens a new immutable metadata snapshot. Repeated URIs may represent new
     /// revisions and are intentionally not deduplicated by URI alone.
@@ -500,7 +506,10 @@ impl AssetServer {
         let handle = self.terrains.add(TerrainAsset {
             root: source.root.clone(),
         });
-        self.terrain_sources.write().insert(handle, source);
+        self.terrain_sources
+            .write()
+            .by_handle
+            .insert(handle, source);
         Ok(handle)
     }
 
@@ -530,19 +539,43 @@ impl AssetServer {
         {
             return Err(terrain_error("terrain handle was removed during reload"));
         }
-        sources.insert(handle, candidate);
+        sources.by_handle.insert(handle, candidate);
         Ok(())
     }
 
     #[must_use]
     pub fn terrain_source(&self, handle: TerrainHandle) -> Option<Arc<TerrainSource>> {
-        let mut sources = self.terrain_sources.write();
-        sources.retain(|key, source| {
-            self.terrains
-                .get(*key)
-                .is_some_and(|asset| Arc::ptr_eq(&asset.root, &source.root))
-        });
-        sources.get(&handle).cloned()
+        self.terrain_source_with_identity(handle)
+            .map(|(_, source)| source)
+    }
+
+    /// Resolve the source and allocation in the same lock order as reload.
+    pub(crate) fn terrain_source_with_identity(
+        &self,
+        handle: TerrainHandle,
+    ) -> Option<(u64, Arc<TerrainSource>)> {
+        let mut sources = self.terrain_sources.read();
+        if sources.validated_version != self.terrains.global_version() {
+            drop(sources);
+            let mut write = self.terrain_sources.write();
+            // Public TerrainAsset storage can change independently of the source table.
+            // Reap orphaned entries once per mutation, under a coherent storage read.
+            let terrains = self.terrains.read_lock();
+            let version = self.terrains.global_version();
+            if write.validated_version != version {
+                write.by_handle.retain(|key, source| {
+                    terrains
+                        .get_loaded(*key)
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.asset.root, &source.root))
+                });
+                write.validated_version = version;
+            }
+            drop(terrains);
+            sources = parking_lot::RwLockWriteGuard::downgrade(write);
+        }
+        let source = sources.by_handle.get(&handle)?;
+        let (asset, _, identity) = self.terrains.get_entry_with_identity(handle)?;
+        Arc::ptr_eq(&asset.root, &source.root).then(|| (identity, Arc::clone(source)))
     }
 
     #[must_use]
@@ -551,7 +584,7 @@ impl AssetServer {
     }
 
     pub fn remove_terrain(&self, handle: TerrainHandle) {
-        self.terrain_sources.write().remove(&handle);
+        self.terrain_sources.write().by_handle.remove(&handle);
         self.terrains.remove(handle);
     }
 }
