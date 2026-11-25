@@ -1,7 +1,9 @@
 //! Read-only scene publication retained for the lifetime of a render attempt.
 
 use crate::graph::asset_frame::ExtractedAssets;
+use crate::graph::passes::bloom::BloomSnapshot;
 use crate::graph::view_pose::{CurrentSkin, ExtractedSkinPoses};
+use crate::settings::RenderPath;
 use myth_assets::TextureHandle;
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
@@ -15,55 +17,89 @@ use std::ops::Deref;
 
 enum Publication<'a> {
     Owned(SceneFrame<'a>),
-    Borrowed {
-        scene: &'a Scene,
-        mutations: SceneMutationBatch<'a>,
-        id: SceneFrameId,
-    },
+    Borrowed(&'a SceneFrame<'a>),
+}
+
+impl Publication<'_> {
+    fn frame(&self) -> &SceneFrame<'_> {
+        match self {
+            Self::Owned(frame) => frame,
+            Self::Borrowed(frame) => frame,
+        }
+    }
 }
 
 /// Immutable scene input visible to render extensions. Scene edits, simulation
 /// and behavior execution belong before publication, never inside a view hook.
 /// The ordinary `Renderer::begin_frame` convenience API owns its publication;
 /// multi-view callers lend the same published frame to every render attempt.
-pub struct SceneInput<'a>(Publication<'a>);
+pub struct SceneInput<'a> {
+    publication: Publication<'a>,
+    settings: ScenePassSettings,
+}
 
 impl<'a> SceneInput<'a> {
-    pub(crate) fn owned(frame: SceneFrame<'a>) -> Self {
-        Self(Publication::Owned(frame))
+    fn new(publication: Publication<'a>, path: RenderPath) -> Self {
+        Self {
+            settings: ScenePassSettings::capture(publication.frame().scene(), path),
+            publication,
+        }
     }
 
-    pub(crate) fn borrowed(frame: &'a SceneFrame<'_>) -> Self {
-        Self(Publication::Borrowed {
-            scene: frame.scene(),
-            mutations: frame.mutations(),
-            id: frame.id(),
-        })
+    pub(crate) fn owned(frame: SceneFrame<'a>, path: RenderPath) -> Self {
+        Self::new(Publication::Owned(frame), path)
+    }
+
+    pub(crate) fn borrowed(frame: &'a SceneFrame<'_>, path: RenderPath) -> Self {
+        Self::new(Publication::Borrowed(frame), path)
     }
 
     #[must_use]
     pub fn frame_id(&self) -> SceneFrameId {
-        match &self.0 {
-            Publication::Owned(frame) => frame.id(),
-            Publication::Borrowed { id, .. } => *id,
-        }
+        self.publication.frame().id()
     }
 
     pub(crate) fn mutations(&self) -> SceneMutationBatch<'_> {
-        match &self.0 {
-            Publication::Owned(frame) => frame.mutations(),
-            Publication::Borrowed { mutations, .. } => *mutations,
-        }
+        self.publication.frame().mutations()
     }
 }
 
 impl Deref for SceneInput<'_> {
     type Target = Scene;
     fn deref(&self) -> &Scene {
-        match &self.0 {
-            Publication::Owned(frame) => frame.scene(),
-            Publication::Borrowed { scene, .. } => scene,
+        self.publication.frame().scene()
+    }
+}
+
+/// Scene-authored pass parameters captured before handing the view to the renderer.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScenePassSettings {
+    pub(crate) sky: SkyboxParamsUniforms,
+    pub(crate) tone_mode: ToneMappingMode,
+    pub(crate) tone_uniforms: ToneMappingUniforms,
+    pub(crate) tone_lut: Option<TextureHandle>,
+    pub(crate) bloom: Option<BloomSnapshot>,
+}
+
+impl ScenePassSettings {
+    pub(crate) fn capture(scene: &Scene, path: RenderPath) -> Self {
+        let mut settings = Self::default();
+        if matches!(
+            scene.background.mode,
+            BackgroundMode::Gradient { .. } | BackgroundMode::Texture { .. }
+        ) {
+            settings.sky = *scene.background.uniforms.read();
         }
+        if path.supports_post_processing() {
+            settings.tone_mode = scene.tone_mapping.mode;
+            settings.tone_uniforms = *scene.tone_mapping.uniforms.read();
+            settings.tone_lut = scene.tone_mapping.lut_texture;
+            settings.bloom = scene
+                .bloom
+                .enabled
+                .then(|| BloomSnapshot::from(&scene.bloom));
+        }
+        settings
     }
 }
 
@@ -83,8 +119,7 @@ pub(crate) trait ComposerScene {
     ) -> Option<Vec<crate::graph::extracted::ExtractedRenderItem>> {
         None
     }
-    fn sky_uniforms(&self) -> SkyboxParamsUniforms;
-    fn tone_mapping(&self) -> (ToneMappingMode, ToneMappingUniforms, Option<TextureHandle>);
+    fn pass_settings(&self) -> &ScenePassSettings;
 
     fn id(&self) -> u32 {
         self.frame_id().scene_id()
@@ -104,25 +139,15 @@ impl ComposerScene for SceneInput<'_> {
     fn extracted_assets(&self) -> Option<&ExtractedAssets> {
         None
     }
-    fn sky_uniforms(&self) -> SkyboxParamsUniforms {
-        *self.background.uniforms.read()
-    }
-    fn tone_mapping(&self) -> (ToneMappingMode, ToneMappingUniforms, Option<TextureHandle>) {
-        let settings = &self.tone_mapping;
-        (
-            settings.mode,
-            *settings.uniforms.read(),
-            settings.lut_texture,
-        )
+    fn pass_settings(&self) -> &ScenePassSettings {
+        &self.settings
     }
 }
 
 /// Selected assets and pass settings for one independently extracted view.
 pub(crate) struct ExtractedViewInputs {
     id: SceneFrameId,
-    sky: SkyboxParamsUniforms,
-    tone_mode: ToneMappingMode,
-    tone_uniforms: ToneMappingUniforms,
+    settings: ScenePassSettings,
     assets: ExtractedAssets,
     transparent_companions: Vec<crate::graph::extracted::ExtractedRenderItem>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -139,16 +164,12 @@ impl ExtractedViewInputs {
             scene.background.mode,
             BackgroundMode::Color(_) | BackgroundMode::Gradient { .. }
         ) || scene.environment.has_env_map()
-            || scene.tone_mapping.lut_texture.is_some()
         {
-            return Err("texture/procedural backgrounds, environment maps and tone mapping LUTs require live assets".into());
+            return Err(
+                "texture/procedural backgrounds and environment maps require live assets".into(),
+            );
         }
-        if scene.bloom.enabled
-            || scene.ssao.enabled
-            || scene.ssgi.enabled
-            || scene.ssr.enabled
-            || scene.ssss.enabled
-        {
+        if scene.ssao.enabled || scene.ssgi.enabled || scene.ssr.enabled || scene.ssss.enabled {
             return Err("screen-space effects require live pass settings".into());
         }
         if (scene.outline.enabled && !scene.outline.targets.is_empty())
@@ -173,17 +194,15 @@ impl ExtractedViewInputs {
         Ok(())
     }
 
-    pub(crate) fn capture(
-        frame: &SceneFrame<'_>,
+    pub(crate) fn new(
+        id: SceneFrameId,
+        settings: ScenePassSettings,
         assets: ExtractedAssets,
         transparent_companions: Vec<crate::graph::extracted::ExtractedRenderItem>,
     ) -> Self {
-        let scene = frame.scene();
         Self {
-            id: frame.id(),
-            sky: *scene.background.uniforms.read(),
-            tone_mode: scene.tone_mapping.mode,
-            tone_uniforms: *scene.tone_mapping.uniforms.read(),
+            id,
+            settings,
             assets,
             transparent_companions,
             #[cfg(not(target_arch = "wasm32"))]
@@ -237,10 +256,7 @@ impl ComposerScene for ExtractedSceneSettings<'_> {
     ) -> Option<Vec<crate::graph::extracted::ExtractedRenderItem>> {
         Some(std::mem::take(&mut self.inputs.transparent_companions))
     }
-    fn sky_uniforms(&self) -> SkyboxParamsUniforms {
-        self.inputs.sky
-    }
-    fn tone_mapping(&self) -> (ToneMappingMode, ToneMappingUniforms, Option<TextureHandle>) {
-        (self.inputs.tone_mode, self.inputs.tone_uniforms, None)
+    fn pass_settings(&self) -> &ScenePassSettings {
+        &self.inputs.settings
     }
 }

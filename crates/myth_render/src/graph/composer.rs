@@ -414,7 +414,10 @@ fn skybox_mapping_accepts(
 }
 
 #[inline]
-fn asset_skybox_format_supported(device: &wgpu::Device, snapshot: AssetTextureSnapshot) -> bool {
+fn filterable_asset_texture_supported(
+    device: &wgpu::Device,
+    snapshot: AssetTextureSnapshot,
+) -> bool {
     let features = snapshot
         .format
         .guaranteed_format_features(device.features());
@@ -429,16 +432,8 @@ fn asset_world_marker_atlas_supported(
     device: &wgpu::Device,
     snapshot: AssetTextureSnapshot,
 ) -> bool {
-    if snapshot.view_dimension != wgpu::TextureViewDimension::D2 {
-        return false;
-    }
-    let features = snapshot
-        .format
-        .guaranteed_format_features(device.features());
-    features
-        .flags
-        .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
-        && features.allowed_usages.contains(snapshot.usage)
+    snapshot.view_dimension == wgpu::TextureViewDimension::D2
+        && filterable_asset_texture_supported(device, snapshot)
 }
 
 #[derive(Clone, Copy)]
@@ -2417,9 +2412,14 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             })
             .collect::<Vec<_>>();
 
-        // Material, Skybox, and WorldMarker requests are now complete. Seal the one
-        // graph-attempt Texture -> Image batch before either publishes an RDG
-        // consumer edge, then resolve all Copy topology snapshots from it.
+        let tone_lut_request = self
+            .ctx
+            .scene
+            .pass_settings()
+            .tone_lut
+            .filter(|_| is_high_fidelity)
+            .map(|handle| graph_ctx.graph.storage.asset_texture_plans.request(handle));
+        // Seal one Texture -> Image selection before publishing consumer edges.
         graph_ctx
             .graph
             .storage
@@ -2448,7 +2448,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                         .asset_texture_plans
                         .state(id)?
                         .ready?;
-                    if !asset_skybox_format_supported(&self.ctx.wgpu_ctx.device, snapshot) {
+                    if !filterable_asset_texture_supported(&self.ctx.wgpu_ctx.device, snapshot) {
                         return None;
                     }
                     (
@@ -2486,7 +2486,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             }
             Some((
                 self.ctx.skybox_pass.extract_texture(
-                    self.ctx.scene.sky_uniforms(),
+                    self.ctx.scene.pass_settings().sky,
                     mapping,
                     logical_version,
                     skybox_global_state_key,
@@ -2517,7 +2517,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         )
         .then(|| {
             self.ctx.skybox_pass.extract_gradient(
-                self.ctx.scene.sky_uniforms(),
+                self.ctx.scene.pass_settings().sky,
                 skybox_global_state_key,
                 skybox_color_format,
                 self.frame_config.depth_format,
@@ -2579,9 +2579,6 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         });
         let ssss_enabled = live_scene.is_some_and(|scene| scene.ssss.enabled);
         let has_transmission = self.ctx.render_lists.use_transmission;
-        let bloom = live_scene
-            .filter(|scene| scene.bloom.enabled && is_high_fidelity)
-            .map(|scene| &scene.bloom);
         let has_active_environment = matches!(
             self.ctx.extracted_scene.background,
             myth_scene::background::BackgroundMode::Procedural(_)
@@ -3905,8 +3902,8 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 #[cfg_attr(not(feature = "debug_view"), allow(unused_mut))]
                 let mut current_target = graph_ctx.with_group("PostProcess", |ctx| {
                     // Bloom (internally flattened into Bloom_System subgroup)
-                    if let Some(settings) = bloom {
-                        let snapshot = self.ctx.bloom_pass.extract(settings);
+                    let settings = self.ctx.scene.pass_settings();
+                    if let Some(snapshot) = settings.bloom {
                         active_color =
                             self.ctx
                                 .bloom_pass
@@ -3914,19 +3911,39 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     }
 
                     // ToneMapping: HDR → LDR, into a transient target.
-                    let (mode, uniforms, lut) = self.ctx.scene.tone_mapping();
-                    let snapshot = self.ctx.tone_map_pass.extract(
-                        self.ctx.resource_manager,
-                        self.ctx.assets,
-                        mode,
-                        self.frame_config.surface_format,
-                        GlobalStateKey::new(
+                    let lut = tone_lut_request.and_then(|id| {
+                        let snapshot = ctx.graph.storage.asset_texture_plans.state(id)?.ready?;
+                        if snapshot.view_dimension != wgpu::TextureViewDimension::D3
+                            || !filterable_asset_texture_supported(
+                                &self.ctx.wgpu_ctx.device,
+                                snapshot,
+                            )
+                        {
+                            return None;
+                        }
+                        // Share another consumer's mip-ready node. Grading only samples level zero.
+                        Some(
+                            ctx.graph
+                                .planned_asset_texture_ready(id)
+                                .unwrap_or_else(|| {
+                                    ctx.graph.import_planned_asset_texture(
+                                        "ToneMap_LUT",
+                                        id,
+                                        snapshot,
+                                    )
+                                }),
+                        )
+                    });
+                    let snapshot = crate::graph::passes::tone_mapping::ToneMappingSnapshot {
+                        mode: settings.tone_mode,
+                        output_format: self.frame_config.surface_format,
+                        global_state_key: GlobalStateKey::new(
                             self.ctx.render_state.id,
                             self.ctx.extracted_scene.scene_id,
                         ),
-                        uniforms,
+                        uniforms: settings.tone_uniforms,
                         lut,
-                    );
+                    };
                     active_color = self
                         .ctx
                         .tone_map_pass

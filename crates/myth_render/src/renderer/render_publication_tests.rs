@@ -446,6 +446,213 @@ mod render_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
+    fn bloom_uses_extracted_settings_across_scene_edits_and_skipped_views() {
+        let setup = || init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut live = setup();
+        let mut extracted = setup();
+        let live_depth = depth_buffer(&live);
+        let extracted_depth = depth_buffer(&extracted);
+        let device = extracted.device().unwrap().clone();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.ssao.set_enabled(false);
+        scene.bloom.set_enabled(false);
+        scene.spawn_box(
+            1.0,
+            1.0,
+            0.6,
+            UnlitMaterial::new(Vec4::new(3.0, 1.0, 0.3, 1.0)),
+            &assets,
+        );
+        let eyes = [camera(0.0), camera(0.6)];
+        let mut reference_views = [ViewInstance::new(), ViewInstance::new()];
+        let mut views = [ViewInstance::new(), ViewInstance::new()];
+        let mut owned_view = ViewInstance::new();
+        let mut extractor = OwnedViewExtractor::default();
+        let mut previous_reference: Option<(Vec<u8>, Vec<u8>)> = None;
+
+        // Render disabled, weak, and strong Bloom. Edit both the scene's enable bit
+        // and its uniforms while the extracted frame still awaits composition.
+        for (tick, (next_enabled, next_strength)) in [(true, 0.04), (true, 0.4), (false, 0.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let time = FrameTime {
+                frame_count: tick as u64,
+                ..Default::default()
+            };
+            let frame = scene.publish_frame();
+            let id = frame.id();
+            let mut reference = Vec::new();
+            for (eye, view) in eyes.iter().zip(&mut reference_views) {
+                let composer = live.begin_view(&frame, view, eye, &assets, time).unwrap();
+                // A shared SceneFrame permits writing this CPU uniform between
+                // begin_view and render. An ordinary view must already have captured it.
+                let uniforms = &frame.scene().bloom.composite_uniforms;
+                let strength = uniforms.read().bloom_strength;
+                uniforms.write().bloom_strength = 0.0;
+                composer
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&live_depth))
+                    .render();
+                uniforms.write().bloom_strength = strength;
+                reference.push((
+                    live.readback_pixels().unwrap(),
+                    read_buffer(live.device().unwrap(), &live_depth),
+                ));
+            }
+            assert!(
+                diff(&reference[0].1, &reference[1].1) > 0,
+                "distinct cameras"
+            );
+            if let Some((color, depth)) = previous_reference.take() {
+                assert!(
+                    diff(&reference[0].0, &color) > 0,
+                    "Bloom edit must be visible"
+                );
+                assert_eq!(diff(&reference[0].1, &depth), 0, "Bloom preserves depth");
+            }
+
+            let packet = extractor.capture(&frame, &eyes[1], &assets, time).unwrap();
+            let before = views.each_ref().map(|v| v.submission_serial());
+            let mut batch = extracted
+                .extract_views(&frame, views.iter_mut().zip(&eyes), &assets, time)
+                .unwrap();
+            drop(frame);
+            scene.bloom.set_enabled(next_enabled);
+            scene.bloom.set_strength(next_strength);
+
+            let check_render = |i: usize, pixels: &[u8]| {
+                assert_eq!(
+                    diff(&reference[i].0, pixels),
+                    0,
+                    "frame {tick} view {i} color"
+                );
+                let depth = read_buffer(&device, &extracted_depth);
+                assert_eq!(
+                    diff(&reference[i].1, &depth),
+                    0,
+                    "frame {tick} view {i} depth"
+                );
+            };
+            for i in [1, 0] {
+                let view = batch.take_view(i).unwrap();
+                if tick == 1 && i == 1 {
+                    drop(view);
+                    continue;
+                }
+                let output = view
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&extracted_depth))
+                    .render_with_output()
+                    .unwrap();
+                assert_eq!(output.scene_frame, id);
+                check_render(i, &batch.readback_output(output).unwrap().unwrap());
+            }
+            drop(batch);
+            assert_eq!(views[0].submission_serial(), before[0] + 1);
+            assert_eq!(
+                views[1].submission_serial(),
+                before[1] + u64::from(tick != 1)
+            );
+            let output = extracted
+                .begin_snapshot_view(&mut owned_view, packet)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&extracted_depth))
+                .render_with_output()
+                .unwrap();
+            assert_eq!(output.scene_frame, id);
+            check_render(1, &extracted.readback_pixels().unwrap());
+            previous_reference = Some(reference.swap_remove(0));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn live_views_capture_tone_and_gradient_before_graph_construction() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.ssao.set_enabled(false);
+        scene.bloom.set_enabled(false);
+        scene
+            .background
+            .set_gradient_colors(Vec4::new(0.2, 0.6, 0.1, 1.0), Vec4::new(0.7, 0.1, 0.2, 1.0));
+        let frame = scene.publish_frame();
+        let eye = camera(0.0);
+        let time = FrameTime::default();
+        let mut first = ViewInstance::new();
+        let mut second = ViewInstance::new();
+        renderer
+            .begin_view(&frame, &mut second, &eye, &assets, time)
+            .unwrap()
+            .render();
+        let mut expected = renderer.readback_pixels().unwrap();
+        let edits: [fn(&Scene); 2] = [
+            |s| s.tone_mapping.uniforms.write().exposure = 0.2,
+            |s| s.background.uniforms.write().color_top = Vec4::new(0.1, 0.2, 4.0, 1.0),
+        ];
+        for edit in edits {
+            let pending = renderer
+                .begin_view(&frame, &mut first, &eye, &assets, time)
+                .unwrap();
+            edit(frame.scene());
+            pending.render();
+            assert_eq!(
+                diff(&renderer.readback_pixels().unwrap(), &expected),
+                0,
+                "pending view"
+            );
+            renderer
+                .begin_view(&frame, &mut second, &eye, &assets, time)
+                .unwrap()
+                .render();
+            let updated = renderer.readback_pixels().unwrap();
+            assert!(
+                diff(&expected, &updated) > 0,
+                "next view must show the edit"
+            );
+            expected = updated;
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn basic_forward_views_preserve_scene_color_with_bloom_enabled() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::BasicForward, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.ssao.set_enabled(false);
+        scene.bloom.set_strength(0.4);
+        scene.spawn_box(0.9, 1.0, 0.4, UnlitMaterial::new(Vec4::ONE), &assets);
+        let eye = camera(0.0);
+        let mut live = ViewInstance::new();
+        let mut detached = ViewInstance::new();
+        let mut baseline: Option<Vec<u8>> = None;
+        for enabled in [false, true] {
+            scene.bloom.set_enabled(enabled);
+            let frame = scene.publish_frame();
+            renderer
+                .begin_view(&frame, &mut live, &eye, &assets, FrameTime::default())
+                .unwrap()
+                .render();
+            let color = renderer.readback_pixels().unwrap();
+            assert!(
+                color.chunks_exact(4).any(|p| p != &color[..4]),
+                "mesh is visible"
+            );
+            if let Some(reference) = &baseline {
+                assert_eq!(diff(reference, &color), 0, "BasicForward skips Bloom");
+            }
+            renderer
+                .extract_view(&frame, &mut detached, &eye, &assets, FrameTime::default())
+                .unwrap()
+                .render();
+            assert_eq!(diff(&color, &renderer.readback_pixels().unwrap()), 0);
+            baseline = Some(color);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
     fn extracted_views_apply_their_own_msaa_in_submission_order() {
         let init = || init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
         let mut ordinary = init();

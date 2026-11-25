@@ -1,16 +1,12 @@
 //! Demand-driven RDG tone mapping.
 //!
-//! Composer captures only POD settings and an optional logical 3D-LUT
-//! identity. Layout/pipeline creation, LUT materialization, uniform upload, and
-//! bind-group assembly happen in `PassNode::prepare` after DPE.
+//! The pass consumes scene settings and an optional graph-owned 3D LUT.
+//! A missing or unavailable LUT selects the base pipeline during preparation.
 
 use rustc_hash::FxHashMap;
 
-use crate::core::ResourceManager;
 use crate::core::binding::PreparedBindGroupId;
-use crate::core::gpu::{
-    CommonSampler, GlobalStateKey, PreparedTextureSource, Tracked, binding_layout,
-};
+use crate::core::gpu::{CommonSampler, GlobalStateKey, Tracked, binding_layout};
 use crate::graph::composer::GraphBuilderContext;
 use crate::graph::core::{
     BufferDesc, BufferNodeId, ExecuteContext, PassNode, PrepareContext, RenderTargetOps,
@@ -19,9 +15,7 @@ use crate::graph::core::{
 use crate::pipeline::{
     ColorTargetKey, FullscreenPipelineKey, RenderPipelineId, ShaderCompilationOptions, ShaderSource,
 };
-use myth_assets::{AssetServer, TextureHandle};
 use myth_resources::ShaderDefines;
-use myth_resources::texture::TextureSource;
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_resources::uniforms::WgslStruct;
 
@@ -34,20 +28,14 @@ struct ToneMappingPipelineKey {
     shader_source_identity: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ToneMappingLutSnapshot {
-    source: TextureSource,
-    logical_version: u64,
-}
-
 /// Lightweight per-frame state captured while Composer builds the graph.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ToneMappingSnapshot {
-    mode: ToneMappingMode,
-    output_format: wgpu::TextureFormat,
-    global_state_key: GlobalStateKey,
-    uniforms: ToneMappingUniforms,
-    lut: Option<ToneMappingLutSnapshot>,
+    pub(crate) mode: ToneMappingMode,
+    pub(crate) output_format: wgpu::TextureFormat,
+    pub(crate) global_state_key: GlobalStateKey,
+    pub(crate) uniforms: ToneMappingUniforms,
+    pub(crate) lut: Option<TextureNodeId>,
 }
 
 /// View dimension of the system blue-noise texture: a temporally-layered array
@@ -94,40 +82,6 @@ impl ToneMappingFeature {
     #[cfg(test)]
     pub(crate) fn has_base_pipeline(&self) -> bool {
         self.local_cache.keys().any(|key| !key.has_lut)
-    }
-
-    /// Capture scene data and logical LUT readiness without touching WGPU.
-    #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::unused_self)] // Keep the uniform Feature::extract API.
-    pub(crate) fn extract(
-        &self,
-        resource_manager: &ResourceManager,
-        assets: &AssetServer,
-        mode: ToneMappingMode,
-        output_format: wgpu::TextureFormat,
-        global_state_key: GlobalStateKey,
-        uniforms: ToneMappingUniforms,
-        lut_handle: Option<TextureHandle>,
-    ) -> ToneMappingSnapshot {
-        let lut = lut_handle.and_then(|handle| {
-            let source = TextureSource::Asset(handle);
-            let logical = resource_manager.snapshot_texture_source(assets, source);
-            (logical.ready && logical.view_dimension == wgpu::TextureViewDimension::D3).then_some(
-                ToneMappingLutSnapshot {
-                    source,
-                    logical_version: logical.version,
-                },
-            )
-        });
-
-        ToneMappingSnapshot {
-            mode,
-            output_format,
-            global_state_key,
-            uniforms,
-            lut,
-        }
     }
 
     fn ensure_layouts(&mut self, device: &wgpu::Device, has_lut: bool) {
@@ -304,6 +258,9 @@ impl ToneMappingFeature {
         ctx.graph.add_pass("ToneMap_Pass", |builder| {
             builder.demand_global_state(snapshot.global_state_key);
             builder.read_texture(input_hdr);
+            if let Some(lut) = snapshot.lut {
+                builder.read_texture(lut);
+            }
             let params_buffer = builder.create_buffer(
                 "ToneMap_Params",
                 BufferDesc::new(
@@ -342,12 +299,10 @@ struct ToneMapPassNode<'a> {
 
 impl<'a> PassNode<'a> for ToneMapPassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
-        let lut: Option<PreparedTextureSource> = self.snapshot.lut.and_then(|lut| {
-            let prepared =
-                ctx.uploads
-                    .resolve_texture_source(ctx.assets, lut.source, lut.logical_version)?;
-            (prepared.view_dimension == wgpu::TextureViewDimension::D3).then_some(prepared)
-        });
+        let lut = self
+            .snapshot
+            .lut
+            .filter(|id| ctx.views.try_get_tracked_texture_view(*id).is_some());
         let has_lut = lut.is_some();
         self.pipeline_id = Some(
             self.feature
@@ -367,9 +322,9 @@ impl<'a> PassNode<'a> for ToneMapPassNode<'a> {
             .build_bind_group(static_layout, Some("ToneMap Static BG (G1)"))
             .bind_common_sampler(0, CommonSampler::LinearClamp)
             .bind_buffer(1, self.params_buffer);
-        let builder = if let Some(lut) = lut.as_ref() {
+        let builder = if let Some(lut) = lut {
             builder
-                .bind_texture_view_with_id(2, &lut.view, lut.view_id)
+                .bind_texture(2, lut)
                 .bind_common_sampler(3, CommonSampler::LinearClamp)
         } else {
             builder

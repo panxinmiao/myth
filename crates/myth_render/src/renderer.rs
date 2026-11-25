@@ -4,7 +4,9 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::core::context::PreparedWindowSurface;
-use crate::scene_input::{ComposerScene, ExtractedSceneSettings, ExtractedViewInputs, SceneInput};
+use crate::scene_input::{
+    ComposerScene, ExtractedSceneSettings, ExtractedViewInputs, SceneInput, ScenePassSettings,
+};
 use crate::view::{PreparedViewCamera, ViewInstance, ViewOutput};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
@@ -648,27 +650,30 @@ impl OwnedViewExtractor {
         let rows_done = self.profile_capture.then(std::time::Instant::now);
         let companions = scene.capture_transparent_companions(assets, companions);
         let companions_done = self.profile_capture.then(std::time::Instant::now);
-        let selected = if let (Some(retained), Some(cursor)) =
-            (&mut self.retained, next_cursor.as_ref())
-        {
-            ExtractedAssets::capture_retained(
-                assets,
-                &scene.items,
-                &companions,
-                &mut self.material_recipes,
-                &mut retained.assets,
-                cursor.asset_shape(),
-            )
-        } else {
-            ExtractedAssets::capture(
-                assets,
-                &scene.items,
-                &companions,
-                &mut self.material_recipes,
-                None,
-            )
-        }
-        .map_err(myth_core::Error::General)?;
+        // The receiving renderer chooses the path after this snapshot crosses threads.
+        let settings = ScenePassSettings::capture(frame.scene(), RenderPath::HighFidelity);
+        let selected =
+            if let (Some(retained), Some(cursor)) = (&mut self.retained, next_cursor.as_ref()) {
+                ExtractedAssets::capture_retained(
+                    assets,
+                    &scene.items,
+                    &companions,
+                    settings.tone_lut,
+                    &mut self.material_recipes,
+                    &mut retained.assets,
+                    cursor.asset_shape(),
+                )
+            } else {
+                ExtractedAssets::capture(
+                    assets,
+                    &scene.items,
+                    &companions,
+                    settings.tone_lut,
+                    &mut self.material_recipes,
+                    None,
+                )
+            }
+            .map_err(myth_core::Error::General)?;
         let assets_done = self.profile_capture.then(std::time::Instant::now);
         let skins = self.skins.capture(
             frame,
@@ -698,7 +703,7 @@ impl OwnedViewExtractor {
             frame_time,
             scene,
             skins,
-            inputs: ExtractedViewInputs::capture(frame, selected, companions),
+            inputs: ExtractedViewInputs::new(frame.id(), settings, selected, companions),
             namespace: assets.clone(),
             hierarchy: frame.scene().last_transform_update_stats(),
             mutation_journal_bytes: frame
@@ -1702,7 +1707,7 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        let input = SceneInput::owned(scene.publish_frame());
+        let input = SceneInput::owned(scene.publish_frame(), self.settings.path);
         self.begin_published_frame(input, None, camera, assets, frame_time)
     }
 
@@ -1748,10 +1753,11 @@ impl Renderer {
     /// geometry and built-in or explicitly opted-in custom materials.
     /// Blended materials use the ordinary transparent order unless an extracted
     /// ordering provider is supplied. Material transmission requires a live view.
-    /// Material textures and joint transforms may change after this call.
+    /// Material textures, the color-grading LUT and joint transforms may change after this call.
     /// The view accepts color or gradient backgrounds. Features requiring live
     /// inputs (for example morph targets, environment maps, and screen-space
-    /// effects) return an error at extraction.
+    /// effects that need live settings) return an error at extraction. Bloom
+    /// uses the settings captured with the view.
     /// Use [`Self::begin_view`] for the full compositor and scene-aware hooks.
     pub fn extract_view<'r>(
         &'r mut self,
@@ -1779,23 +1785,29 @@ impl Renderer {
         ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
         let camera = self.independent_camera(view, sample, frame.id().scene_id())?;
         self.start_view::<true, _, _>(
-            SceneInput::borrowed(frame),
+            SceneInput::borrowed(frame, self.settings.path),
             Some(view),
             camera,
             assets,
             frame_time,
-            |_, items, namespace, cache| {
+            |scene, items, namespace, cache| {
                 let companions = items.capture_transparent_companions(assets, companions);
                 let versions = ExtractedAssets::capture(
                     assets,
                     &items.render_items,
                     &companions,
+                    scene.pass_settings().tone_lut,
                     &mut cache.material_recipes,
                     None,
                 )?;
                 cache.skin_poses.capture(frame);
-                let settings = ExtractedViewInputs::capture(frame, versions, companions)
-                    .with_skins(&cache.skin_poses);
+                let settings = ExtractedViewInputs::new(
+                    frame.id(),
+                    *scene.pass_settings(),
+                    versions,
+                    companions,
+                )
+                .with_skins(&cache.skin_poses);
                 Ok((settings, namespace))
             },
         )
@@ -2009,6 +2021,7 @@ impl Renderer {
         };
         let renderer = &mut *batch.renderer;
         let mut batch_assets = ExtractedAssetBatch::default();
+        let settings = ScenePassSettings::capture(frame.scene(), renderer.settings.path);
         for (view, sample) in views {
             #[cfg(feature = "rdg_bench_support")]
             let started = web_time::Instant::now();
@@ -2052,12 +2065,13 @@ impl Renderer {
                 assets,
                 &state.render_frame.extracted_scene.render_items,
                 &[],
+                settings.tone_lut,
                 &mut state.view_extraction_cache.material_recipes,
                 Some(&mut batch_assets),
             )
             .map(|versions| {
                 state.view_extraction_cache.skin_poses.capture(frame);
-                ExtractedViewInputs::capture(frame, versions, Vec::new())
+                ExtractedViewInputs::new(frame.id(), settings, versions, Vec::new())
             });
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(trace, "end", "ExtractView");
@@ -2155,7 +2169,7 @@ impl Renderer {
             return None;
         };
         self.begin_published_frame(
-            SceneInput::borrowed(frame),
+            SceneInput::borrowed(frame, self.settings.path),
             Some(view),
             camera,
             assets,
@@ -2199,17 +2213,23 @@ impl Renderer {
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
         view.bind_backend(self.backend_id);
-        let input = SceneInput::owned(frame);
-        let Some(camera) = view.prepare(sample, input.id(), self.size.0, self.size.1) else {
+        let Some(camera) = view.prepare(sample, frame.id().scene_id(), self.size.0, self.size.1)
+        else {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(
-                self.timeline_keys(input.frame_id(), view.id().as_u128(), frame_time),
+                self.timeline_keys(frame.id(), view.id().as_u128(), frame_time),
                 "skip",
                 "ViewCameraUnavailable",
             );
             return None;
         };
-        self.begin_published_frame(input, Some(view), camera, assets, frame_time)
+        self.begin_published_frame(
+            SceneInput::owned(frame, self.settings.path),
+            Some(view),
+            camera,
+            assets,
+            frame_time,
+        )
     }
 
     #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
@@ -3937,6 +3957,8 @@ mod tests {
     include!("renderer/render_publication_tests.rs");
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     include!("renderer/skin_publication_tests.rs");
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    include!("renderer/tone_mapping_publication_tests.rs");
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     include!("renderer/native_pipeline_tests.rs");
     include!("terrain_tests.rs");

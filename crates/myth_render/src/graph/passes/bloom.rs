@@ -15,8 +15,8 @@
 //!   bind-group layouts, and the downsample sampler bind group. The first live
 //!   node of each micro-pass family initializes its shared state after DPE.
 //!
-//! - **`BloomSnapshot`** – lightweight copied settings captured while the
-//!   Composer constructs the graph. It contains no WGPU objects or handles.
+//! - **`BloomSnapshot`** – scene parameters copied at view extraction.
+//!   It contains no WGPU objects or handles.
 //!
 //! - **Micro-Passes** – each downsample, upsample, and composite step is
 //!   an independent [`PassNode`] with its own RDG resource declarations.
@@ -60,13 +60,24 @@ use myth_resources::uniforms::WgslStruct;
 
 const MAX_BLOOM_MIPS: usize = 16;
 
-/// Lightweight per-frame bloom data captured during graph construction.
+/// Frame-local bloom parameters, independent of the authored scene.
 #[derive(Clone, Copy)]
 pub struct BloomSnapshot {
     upsample: UpsampleUniforms,
     composite: CompositeUniforms,
     karis_average: bool,
     max_mip_levels: u32,
+}
+
+impl From<&BloomSettings> for BloomSnapshot {
+    fn from(settings: &BloomSettings) -> Self {
+        Self {
+            upsample: *settings.upsample_uniforms.read(),
+            composite: *settings.composite_uniforms.read(),
+            karis_average: settings.karis_average,
+            max_mip_levels: settings.max_mip_levels(),
+        }
+    }
 }
 
 /// Persistent bloom feature. Static resources are partitioned by micro-pass
@@ -110,12 +121,7 @@ impl BloomFeature {
     /// creation, or bind-group construction occurs here.
     #[must_use]
     pub fn extract(&self, settings: &BloomSettings) -> BloomSnapshot {
-        BloomSnapshot {
-            upsample: *settings.upsample_uniforms.read(),
-            composite: *settings.composite_uniforms.read(),
-            karis_average: settings.karis_average,
-            max_mip_levels: settings.max_mip_levels(),
-        }
+        settings.into()
     }
 
     fn ensure_downsample_resources(
