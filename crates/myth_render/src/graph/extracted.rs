@@ -2171,6 +2171,26 @@ impl ExtractedScene {
         self.render_items.extend(frame.items);
     }
 
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    pub(crate) fn append_ready_terrain<'a>(
+        &mut self,
+        frames: impl Iterator<Item = &'a crate::terrain::TerrainFrameSnapshot>,
+    ) {
+        self.terrain_item_start = Some(self.render_items.len());
+        self.terrain_instances.clear();
+        self.terrain_caster_bounds = None;
+        for frame in frames {
+            self.render_items.extend_from_slice(&frame.items);
+            self.terrain_instances.extend_from_slice(&frame.instances);
+            if let Some(bounds) = frame.caster_bounds {
+                self.terrain_caster_bounds = Some(
+                    self.terrain_caster_bounds
+                        .map_or(bounds, |old| old.union(&bounds)),
+                );
+            }
+        }
+    }
+
     #[cfg(feature = "terrain")]
     pub(crate) fn terrain_items(&self) -> &[ExtractedRenderItem] {
         self.terrain_item_start

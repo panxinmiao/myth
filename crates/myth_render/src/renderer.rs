@@ -633,7 +633,8 @@ impl OwnedViewExtractor {
         #[cfg(feature = "terrain")]
         if !frame.scene().terrain_instances.is_empty() {
             return Err(myth_core::Error::General(
-                "use Renderer::capture_resident_view for terrain".into(),
+                "extract terrain with published pages or use Renderer::capture_resident_view"
+                    .into(),
             ));
         }
         self.capture_inputs(
@@ -681,13 +682,7 @@ impl OwnedViewExtractor {
         let companions_done = self.profile_capture.then(std::time::Instant::now);
         // The receiving renderer chooses the path after this snapshot crosses threads.
         let settings = ScenePassSettings::capture(frame.scene(), RenderPath::HighFidelity);
-        let extra_draws = [
-            companions.as_slice(),
-            #[cfg(feature = "terrain")]
-            terrain
-                .as_ref()
-                .map_or(&[][..], |t| t.frame.items.as_slice()),
-        ];
+        let extra_draws = [companions.as_slice()];
         let selected =
             if let (Some(retained), Some(cursor)) = (&mut self.retained, next_cursor.as_ref()) {
                 ExtractedAssets::capture_retained(
@@ -710,6 +705,15 @@ impl OwnedViewExtractor {
                 )
             }
             .map_err(myth_core::Error::General)?;
+        // Page recipes belong to the render-side publication and can precede
+        // the current live morph phase. Keep that choice across extraction.
+        #[cfg(feature = "terrain")]
+        let selected = if let Some(view) = &terrain {
+            view.merge_assets(selected)
+                .map_err(myth_core::Error::General)?
+        } else {
+            selected
+        };
         let assets_done = self.profile_capture.then(std::time::Instant::now);
         let skins = self.skins.capture(
             frame,
@@ -2010,13 +2014,11 @@ impl Renderer {
         // Keep the residency lease in the composer through submission or cancellation.
         let inputs = packet.inputs;
         #[cfg(feature = "terrain")]
-        let mut inputs = inputs;
-        #[cfg(feature = "terrain")]
-        if let Some(terrain) = &mut inputs.terrain {
+        if let Some(terrain) = &inputs.terrain {
             state
                 .render_frame
                 .extracted_scene
-                .append_terrain(std::mem::take(&mut terrain.frame));
+                .append_ready_terrain(terrain.frames());
         }
         state.render_frame.render_state.update(
             id.scene_id(),

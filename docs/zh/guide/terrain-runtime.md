@@ -36,6 +36,25 @@ let owner = scene.add_terrain_instance("Ground", instance);
 
 正式路径使用同一几何参与颜色、深度、法线与阴影。BasicForward 和 HighFidelity 都使用该路径；GPU-driven `Auto` 会为包含地形的场景使用支持的直接绘制，`Required` 会明确拒绝不支持的组合。`terrain_streaming` 保留为 P2 适配器示例，显式关闭正式路径；新项目参考 `terrain_world`。
 
+## 在独立线程提取地形视图
+
+原生应用可在普通渲染已经建立地形驻留后，由持有 `Renderer` 的线程调用 `publish_ready_terrain()`。返回的 `ReadyTerrainPages` 包含当时可绘制的完整地形页和形变相位，可以通过通道交给拥有场景的线程。一个集合可以供多个视图使用。
+
+```rust,ignore
+// 渲染线程完成一次地形更新后，把就绪集合交给场景线程。
+let pages = renderer.publish_ready_terrain()?;
+ready_sender.send(pages)?;
+
+// 场景线程拥有 extractor、frame、camera 和 assets。
+let pages = ready_receiver.recv()?;
+let packet = extractor.capture_with_ready_terrain(&frame, &camera, &assets, time, &pages, &[])?;
+packet_sender.send(packet)?;
+```
+
+提取会按场景中可见的实例选择页，并核对资产库、地形源和放置位置。新建实例、替换源或移动原点后，需要渲染端发布与之匹配的页。渲染线程可以在提取期间继续更新 LOD。回到原渲染器后，用 `begin_snapshot_view` 提交生成的视图包。
+
+就绪集合持有其中所有页，视图包只持有该视图选中的页。应用消费完旧集合后应及时释放它。旧形变相位仍有读者且材质预算已满时，渲染器会继续绘制完整的上一相位。植被和线性附着内容仍通过普通地形流式路径绘制。
+
 ## 角色与查询
 
 `TerrainWalkSession` 使用现有 `WalkControls`，按控制器完整一帧扫掠、地面探测、台阶和恢复范围准备 LOD0 碰撞页。它与相机可见页独立；转头或卸载精细视觉页不会撤掉脚下碰撞。

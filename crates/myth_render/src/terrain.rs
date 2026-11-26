@@ -1,5 +1,11 @@
 //! Renderer-owned terrain residency. Author Scene contains only TerrainInstance.
+#[cfg(not(target_arch = "wasm32"))]
+mod publication;
 mod retirement;
+#[cfg(not(target_arch = "wasm32"))]
+pub use publication::ReadyTerrainPages;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use publication::ResidentTerrainView;
 
 use crate::{
     core::ResourceManager,
@@ -188,6 +194,63 @@ impl TerrainRenderConfig {
     }
 }
 
+/// Only these feature switches affect which authored surfaces a view can extract.
+#[derive(Clone, Copy)]
+struct SurfaceFeatures {
+    enabled: bool,
+    content: bool,
+    linear: bool,
+}
+
+impl From<&TerrainRenderConfig> for SurfaceFeatures {
+    fn from(config: &TerrainRenderConfig) -> Self {
+        Self {
+            enabled: config.is_enabled(),
+            content: config.content.enabled,
+            linear: config.linear.enabled,
+        }
+    }
+}
+
+impl SurfaceFeatures {
+    fn streams_attachments(&self, root: &myth_terrain::Root) -> bool {
+        root.content_refs.iter().any(|reference| {
+            (self.content && reference.kind == myth_terrain::content::CONTENT_REF_KIND)
+                || (self.linear
+                    && reference.kind == myth_terrain::linear_content::LINEAR_CONTENT_REF_KIND)
+        })
+    }
+
+    fn visit(
+        &self,
+        scene: &Scene,
+        assets: &AssetServer,
+        mut select: impl FnMut(&TerrainOwnerInput, u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.enabled || scene.terrain_instances.is_empty() {
+            return Ok(());
+        }
+        let legacy = scene.terrain_owners_with_generated_meshes();
+        for (owner, _) in scene.terrain_instances.iter() {
+            if !scene.node(owner).is_some_and(|node| node.visible) {
+                continue;
+            }
+            let input = TerrainOwnerInput::capture(scene, owner, assets)
+                .ok_or("terrain owner disappeared during extraction")?;
+            let (identity, source) = input
+                .current_source_with_identity(assets)
+                .ok_or("terrain source is unavailable during extraction")?;
+            if self.streams_attachments(&source.root) {
+                return Err("terrain attachments require live streaming inputs".into());
+            }
+            if !legacy.contains(&owner) {
+                select(&input, identity)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Terrain state for one render attempt. Only live terrain views carry streaming
 /// demands. Every view publishes its world origin when its draw enters the queue.
 pub(crate) struct TerrainView<'a> {
@@ -286,14 +349,6 @@ pub(crate) struct TerrainFrameSnapshot {
     pub(crate) caster_bounds: Option<BoundingBox>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct ResidentTerrainView {
-    pub(crate) backend: u64,
-    pub(crate) frame: TerrainFrameSnapshot,
-    // Retain each selected cut and any phase that can still change.
-    _owners: smallvec::SmallVec<[Arc<()>; 2]>,
-}
-
 struct DrawPatch {
     geometry: GeometryHandle,
     geometry_identity: u64,
@@ -321,6 +376,8 @@ impl From<&str> for PatchPrepareError {
     }
 }
 struct ResidentCut {
+    #[cfg(not(target_arch = "wasm32"))]
+    published: parking_lot::Mutex<publication::CachedCut>,
     lease: std::sync::OnceLock<Arc<()>>,
     phase_lease: std::sync::OnceLock<Arc<()>>,
     cut: Arc<PreparedTerrainCut>,
@@ -354,30 +411,6 @@ pub(crate) struct TerrainRenderRuntime {
 }
 
 impl TerrainRenderRuntime {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn publish_surfaces(
-        &self,
-        scene: &Scene,
-        assets: &AssetServer,
-        config: &TerrainRenderConfig,
-        backend: u64,
-    ) -> Result<Option<Box<ResidentTerrainView>>, String> {
-        let mut owners = smallvec::SmallVec::new();
-        let frame = self.read_surfaces(scene, assets, config, |active| {
-            owners.push(Arc::clone(active.lease.get_or_init(|| Arc::new(()))));
-            if active.alpha != 1.0 || active.previous_alpha != 1.0 {
-                owners.push(Arc::clone(active.phase_lease.get_or_init(|| Arc::new(()))));
-            }
-        })?;
-        Ok(frame.map(|frame| {
-            Box::new(ResidentTerrainView {
-                backend,
-                frame,
-                _owners: owners,
-            })
-        }))
-    }
-
     /// Read the currently admitted surface cuts without polling a streamer,
     /// selecting another LOD, advancing morph time or charging an upload.
     pub(crate) fn extract_surfaces(
@@ -386,50 +419,17 @@ impl TerrainRenderRuntime {
         assets: &AssetServer,
         config: &TerrainRenderConfig,
     ) -> Result<Option<TerrainFrameSnapshot>, String> {
-        self.read_surfaces(scene, assets, config, |_| {})
-    }
-
-    fn read_surfaces(
-        &self,
-        scene: &Scene,
-        assets: &AssetServer,
-        config: &TerrainRenderConfig,
-        mut selected: impl FnMut(&ResidentCut),
-    ) -> Result<Option<TerrainFrameSnapshot>, String> {
-        if scene.terrain_instances.is_empty() || !config.is_enabled() {
-            return Ok(None);
-        }
-        let legacy = scene.terrain_owners_with_generated_meshes();
         let mut frame = TerrainFrameSnapshot::default();
-        for (owner, _) in scene.terrain_instances.iter() {
-            if !scene.node(owner).is_some_and(|node| node.visible) {
-                continue;
-            }
-            let input = TerrainOwnerInput::capture(scene, owner, assets)
-                .ok_or("terrain owner disappeared during extraction")?;
-            let source = input
-                .current_source(assets)
-                .ok_or("terrain source is unavailable during extraction")?;
-            if source.root.content_refs.iter().any(|reference| {
-                (config.content.enabled
-                    && reference.kind == myth_terrain::content::CONTENT_REF_KIND)
-                    || (config.linear.enabled
-                        && reference.kind == myth_terrain::linear_content::LINEAR_CONTENT_REF_KIND)
-            }) {
-                return Err("terrain attachments require live streaming inputs".into());
-            }
-            if legacy.contains(&owner) {
-                continue;
-            }
+        SurfaceFeatures::from(config).visit(scene, assets, |input, _| {
             let active = self
                 .entries
-                .get(&(scene.id(), owner))
+                .get(&(input.scene_id, input.owner))
                 .and_then(|entry| entry.active.as_ref())
                 .filter(|active| {
                     self.assets
                         .as_ref()
                         .is_some_and(|domain| domain.same_namespace(assets))
-                        && active.cut.matches_input(&input, assets)
+                        && active.cut.matches_input(input, assets)
                         && active.patches.iter().all(|patch| {
                             patch.surface.is_current() && patch.profile == config.material_profile
                         })
@@ -438,8 +438,8 @@ impl TerrainRenderRuntime {
             if append_cut(&mut frame, active, assets).is_err() {
                 return Err("terrain cut assets changed during extraction".into());
             }
-            selected(active);
-        }
+            Ok(())
+        })?;
         Ok((!frame.instances.is_empty()).then_some(frame))
     }
 
@@ -870,6 +870,8 @@ impl TerrainRenderRuntime {
                         self.retired.retire_cut(old, assets);
                     }
                     entry.active = Some(ResidentCut {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        published: Default::default(),
                         lease: Default::default(),
                         phase_lease: Default::default(),
                         cut: staging.cut,

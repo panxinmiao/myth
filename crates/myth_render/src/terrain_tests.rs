@@ -153,6 +153,24 @@ mod terrain_gpu {
             .count()
     }
 
+    fn shared_layer_textures(
+        assets: &AssetServer,
+        material: myth_assets::MaterialHandle,
+    ) -> [myth_assets::TextureHandle; 2] {
+        let mut textures = Vec::new();
+        assets
+            .materials
+            .get(material)
+            .unwrap()
+            .visit_textures(&mut |source| {
+                if let myth_resources::texture::TextureSource::Asset(handle) = source {
+                    textures.push(*handle);
+                }
+            });
+        assert_eq!(textures.len(), 3);
+        [textures[1], textures[2]]
+    }
+
     #[cfg(feature = "rdg_bench_support")]
     mod detached_surface {
         use super::super::render_publication::{depth_buffer, diff, read_buffer, read_depth};
@@ -272,7 +290,9 @@ mod terrain_gpu {
             let mut view = ViewInstance::new();
             let mut old_image = None;
             let mut old_height = None;
+            let mut producer = OwnedViewExtractor::default();
             for generation in 0..2 {
+                let ready = renderer.publish_ready_terrain().unwrap();
                 if generation == 1 {
                     tokio::runtime::Runtime::new()
                         .unwrap()
@@ -286,6 +306,13 @@ mod terrain_gpu {
                 }
                 let frame = scene.publish_frame();
                 let eye = frame.scene().camera(camera).unwrap().sample();
+                assert!(
+                    producer
+                        .capture_with_ready_terrain(&frame, &eye, &assets, time(0), &ready, &[])
+                        .is_err(),
+                    "the handoff cannot supply a cold or replaced source"
+                );
+                drop(ready);
                 let err = renderer
                     .extract_view(&frame, &mut view, &eye, &assets, time(0))
                     .err()
@@ -606,24 +633,65 @@ mod terrain_gpu {
             let phase_bytes = renderer.terrain_stats().morphing_pages as u64
                 * std::mem::size_of::<myth_resources::material::TerrainPbrUniforms>() as u64;
             assert!(phase_bytes > 0);
-            let [old_phase, oldest] = std::array::from_fn(|_| {
+            let ready = renderer.publish_ready_terrain().unwrap();
+            let tick = phase + 12;
+            let (new_expected, advanced, [old_phase, oldest]) = std::thread::scope(|scope| {
+                let (world, receive) =
+                    std::sync::mpsc::sync_channel::<myth_scene::SceneFrame<'_>>(0);
+                let producer = &mut producer;
+                let assets = &assets;
+                let worker = scope.spawn(move || {
+                    let frame = receive.recv().unwrap();
+                    assert!(
+                        producer
+                            .capture_with_ready_terrain(
+                                &frame,
+                                &camera_sample,
+                                &AssetServer::new(),
+                                time(phase),
+                                &ready,
+                                &[]
+                            )
+                            .is_err(),
+                        "ready pages belong to their originating asset namespace"
+                    );
+                    std::array::from_fn(|_| {
+                        producer
+                            .capture_with_ready_terrain(
+                                &frame,
+                                &camera_sample,
+                                assets,
+                                time(phase),
+                                &ready,
+                                &[],
+                            )
+                            .unwrap()
+                    })
+                });
+                // Only the ready pages protect A when the renderer actually draws B.
+                let new_expected = reference.draw(&mut renderer, &earlier, tick, &[]);
+                let advanced = renderer.terrain_stats();
+                world.send(earlier).unwrap();
+                // The world now belongs to the producer. Both threads can do real
+                // work without sharing a Renderer or waiting to borrow it back.
+                let mut empty = Scene::new();
+                empty.ssao.set_enabled(false);
                 renderer
-                    .capture_resident_view(
-                        &mut producer,
-                        &earlier,
+                    .extract_view(
+                        &empty.publish_frame(),
+                        &mut ViewInstance::new(),
                         &camera_sample,
-                        &assets,
-                        time(phase),
+                        assets,
+                        time(tick),
                     )
                     .unwrap()
+                    .render_with_output()
+                    .unwrap();
+                (new_expected, advanced, worker.join().unwrap())
             });
-            drop(earlier);
-            let tick = phase + 2;
             let frame = scene.publish_frame();
             let id = frame.id();
             let eye = frame.scene().camera(camera).unwrap().sample();
-            let new_expected = reference.draw(&mut renderer, &frame, tick, &[]);
-            let advanced = renderer.terrain_stats();
             assert!(
                 diff(&old_expected.1, &new_expected.1) > 0,
                 "the two morph phases must differ on the GPU"
@@ -647,8 +715,20 @@ mod terrain_gpu {
             );
             assert_eq!(old_output.scene_frame, old_id);
             let replayed = image(&mut renderer, &reference.depth);
-            assert_eq!(diff(&old_expected.0, &replayed.0), 0, "old phase color");
-            assert_eq!(diff(&old_expected.1, &replayed.1), 0, "old phase depth");
+            let replay_delta = (
+                diff(&old_expected.0, &replayed.0),
+                diff(&old_expected.1, &replayed.1),
+            );
+            assert_eq!(
+                replay_delta,
+                (0, 0),
+                "delayed extraction must retain phase A"
+            );
+            eprintln!(
+                "ready terrain delayed capture A color_depth_delta={replay_delta:?}, live B color_depth_delta=({}, {})",
+                diff(&new_expected.0, &replayed.0),
+                diff(&new_expected.1, &replayed.1)
+            );
             assert_eq!(
                 renderer.terrain_stats().upload_bytes_this_frame,
                 advanced.upload_bytes_this_frame
@@ -675,13 +755,13 @@ mod terrain_gpu {
                 generation
             );
             assert!(peak_height(&renderer, frame.scene(), &assets) < before);
-            let available = renderer
-                .capture_resident_view_with_transparent_companions(
-                    &mut producer,
+            let available = producer
+                .capture_with_ready_terrain(
                     &frame,
                     &eye,
                     &assets,
                     time(tick),
+                    &renderer.publish_ready_terrain().unwrap(),
                     &companions,
                 )
                 .unwrap();
@@ -772,7 +852,7 @@ mod terrain_gpu {
         #[test]
         fn owned_terrain_lease_holds_the_complete_phase_under_material_pressure() {
             let fixture = Fixture::with_relief(true);
-            let (assets, mut scene, _, camera) = fixture.scene();
+            let (assets, mut scene, owner, camera) = fixture.scene();
             prepare_scene(&mut scene, camera);
             let mut renderer =
                 init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
@@ -784,15 +864,31 @@ mod terrain_gpu {
             let mut config = renderer.terrain_config().clone();
             config.max_gpu_material_bytes = before.gpu_material_bytes;
             renderer.set_terrain_config(config).unwrap();
-            let mut producer = OwnedViewExtractor::default();
-            let frame = scene.publish_frame();
-            let eye = frame.scene().camera(camera).unwrap().sample();
-            let [first, last] = std::array::from_fn(|_| {
-                renderer
-                    .capture_resident_view(&mut producer, &frame, &eye, &assets, time(tick))
+            let first = renderer.publish_ready_terrain().unwrap();
+            let last = first.clone();
+            scene.edit_node(owner).set_visible(false);
+            let hidden = scene.publish_frame();
+            let eye = hidden.scene().camera(camera).unwrap().sample();
+            let hidden_packet = std::thread::scope(|scope| {
+                let ready = &first;
+                let assets = &assets;
+                scope
+                    .spawn(move || {
+                        OwnedViewExtractor::default()
+                            .capture_with_ready_terrain(
+                                &hidden,
+                                &eye,
+                                assets,
+                                time(tick),
+                                ready,
+                                &[],
+                            )
+                            .unwrap()
+                    })
+                    .join()
                     .unwrap()
             });
-            drop(frame);
+            scene.edit_node(owner).set_visible(true);
             let captured = renderer.terrain_stats();
             assert_eq!(captured.gpu_material_bytes, before.gpu_material_bytes);
             assert_eq!(
@@ -831,6 +927,12 @@ mod terrain_gpu {
                 before.gpu_material_bytes,
                 renderer.terrain_stats().upload_bytes_this_frame
             );
+            renderer
+                .begin_snapshot_view(&mut ViewInstance::new(), hidden_packet)
+                .unwrap()
+                .render_with_output()
+                .unwrap();
+            assert_eq!(green_pixels(&renderer.readback_pixels().unwrap()), 0);
         }
 
         #[test]
@@ -991,6 +1093,114 @@ mod terrain_gpu {
                 held.retired_texture_bytes,
                 renderer.terrain_stats().retired_gpu_bytes,
                 renderer.terrain_stats().active_gpu_bytes
+            );
+        }
+
+        #[test]
+        fn ready_terrain_packets_retain_only_the_selected_owner() {
+            let fixture = Fixture::with_relief(true);
+            let (assets, mut scene, first, camera) = fixture.scene();
+            prepare_scene(&mut scene, camera);
+            let mut instance = scene.terrain_instance(first).unwrap().clone();
+            instance.instance_id = uuid::Uuid::new_v4();
+            instance.anchor_offset_m[0] = 21.0;
+            let second = scene.add_terrain_instance("second surface", instance);
+            let mut renderer =
+                init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+            let tick = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+            let all_bytes = renderer.terrain_stats().active_gpu_bytes;
+            let depth = depth_buffer(&renderer);
+            let ready = renderer.publish_ready_terrain().unwrap();
+            let mut producer = OwnedViewExtractor::default();
+            producer.enable_scene_stream();
+            let mut capture = |show_first, show_second| {
+                scene.edit_node(first).set_visible(show_first);
+                scene.edit_node(second).set_visible(show_second);
+                let frame = scene.publish_frame();
+                let eye = frame.scene().camera(camera).unwrap().sample();
+                let packet = producer
+                    .capture_with_ready_terrain(&frame, &eye, &assets, time(tick), &ready, &[])
+                    .unwrap();
+                // A borrowed view immediately reads the renderer-owned cuts. It leaves
+                // them active so the same handoff can be checked for all selections.
+                renderer
+                    .extract_view(&frame, &mut ViewInstance::new(), &eye, &assets, time(tick))
+                    .unwrap()
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                    .render_with_output()
+                    .unwrap();
+                let rows = &renderer
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .render_frame
+                    .extracted_scene
+                    .render_items;
+                let material = rows
+                    .iter()
+                    .find(|row| row.node_handle == if show_first { first } else { second })
+                    .unwrap()
+                    .material;
+                (
+                    packet,
+                    image(&mut renderer, &depth),
+                    shared_layer_textures(&assets, material),
+                )
+            };
+            let (both_packet, both_image, _) = capture(true, true);
+            let (first_packet, first_image, first_layers) = capture(true, false);
+            let (second_packet, second_image, second_layers) = capture(false, true);
+            drop(ready);
+            assert_eq!(first_layers, second_layers);
+            assert!(green_pixels(&first_image.0) > 0 && green_pixels(&second_image.0) > 0);
+            assert!(diff(&first_image.0, &second_image.0) > 0);
+            assert!(diff(&first_image.1, &second_image.1) > 0);
+            assert!(diff(&both_image.1, &first_image.1) > 0);
+            assert!(diff(&both_image.1, &second_image.1) > 0);
+            let state = renderer.context.as_ref().unwrap();
+            let second_bytes: u64 = state
+                .render_frame
+                .extracted_scene
+                .render_items
+                .iter()
+                .filter(|row| row.node_handle == second)
+                .map(|row| {
+                    let geometry = state.resource_manager.get_geometry(row.geometry).unwrap();
+                    geometry.vertex_allocation_bytes() + geometry.index_allocation_bytes()
+                })
+                .sum();
+            assert!(second_bytes > 0 && second_bytes < all_bytes);
+            let replay = |renderer: &mut Renderer, packet| {
+                renderer
+                    .begin_snapshot_view(&mut ViewInstance::new(), packet)
+                    .unwrap()
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                    .render_with_output()
+                    .unwrap();
+                image(renderer, &depth)
+            };
+            for (packet, expected) in [(both_packet, both_image), (first_packet, first_image)] {
+                let actual = replay(&mut renderer, packet);
+                assert_eq!(diff(&expected.0, &actual.0), 0);
+                assert_eq!(diff(&expected.1, &actual.1), 0);
+            }
+            scene.remove_node(first);
+            scene.remove_node(second);
+            for index in tick + 1..=tick + 5 {
+                draw(&mut renderer, &mut scene, camera, &assets, index, 0);
+                renderer.readback_pixels().unwrap();
+            }
+            assert_eq!(renderer.terrain_stats().active_pages, 0);
+            let held = renderer.terrain_stats().retired_gpu_bytes;
+            assert_eq!(
+                held, second_bytes,
+                "the second packet cannot pin the first owner's pages"
+            );
+            let actual = replay(&mut renderer, second_packet);
+            assert_eq!(diff(&second_image.0, &actual.0), 0);
+            assert_eq!(diff(&second_image.1, &actual.1), 0);
+            eprintln!(
+                "ready terrain visible owners total_bytes={all_bytes} second_bytes={second_bytes} retired_bytes={held}"
             );
         }
     }
@@ -1606,9 +1816,7 @@ mod terrain_gpu {
 
     #[test]
     fn terrain_shared_layer_gpu_generation_survives_other_owner_retirement() {
-        use myth_resources::{
-            ColorSpace, Image, ImageDimension, PixelFormat, Texture, texture::TextureSource,
-        };
+        use myth_resources::{ColorSpace, Image, ImageDimension, PixelFormat, Texture};
         let fixture = Fixture::new();
         let (assets, mut scene, owner, camera) = fixture.scene();
         let image = assets.images.add(Image::new(
@@ -1647,15 +1855,7 @@ mod terrain_gpu {
                 continue;
             }
             observed_owners.insert(item.node_handle);
-            let material = assets.materials.get(item.material).unwrap();
-            let mut textures = Vec::new();
-            material.visit_textures(&mut |source| {
-                if let TextureSource::Asset(handle) = source {
-                    textures.push(*handle);
-                }
-            });
-            assert_eq!(textures.len(), 3);
-            let layers = [textures[1], textures[2]];
+            let layers = shared_layer_textures(&assets, item.material);
             if let Some(expected) = shared {
                 assert_eq!(layers, expected);
             } else {

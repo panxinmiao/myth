@@ -168,6 +168,7 @@ pub mod render {
     pub use myth_render::graph::{FrameComposer, RenderState};
     #[cfg(not(target_arch = "wasm32"))]
     pub use myth_render::native_pipeline::{NativeFrameMode, NativeFramePipeline};
+    pub use myth_render::renderer::FrameTime;
     pub use myth_render::renderer::{ExtractedView, ExtractedViews, Renderer};
     #[cfg(feature = "3dgs")]
     pub use myth_render::settings::GaussianLodPolicy;
@@ -185,6 +186,10 @@ pub mod render {
         GaussianStreamingRepresentationKey, GaussianStreamingSourceKind,
         GaussianStreamingSourceStats, GaussianWorksetPolicy, GaussianWorksetStats,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use myth_render::{OwnedViewExtractor, OwnedViewSnapshot};
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    pub use myth_render::ReadyTerrainPages;
     #[cfg(feature = "terrain")]
     pub use myth_render::{
         ExtractedTerrainInstance, TerrainRenderConfig, TerrainRenderStats, TerrainVisualHit,

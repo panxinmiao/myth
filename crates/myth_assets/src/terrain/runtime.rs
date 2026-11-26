@@ -197,12 +197,23 @@ impl TerrainOwnerInput {
         })
     }
 
-    /// An asset can be replaced after publication while keeping its handle.
-    pub fn current_source(&self, assets: &AssetServer) -> Option<&Arc<TerrainSource>> {
-        self.validated_source(assets).map(|(_, source)| source)
+    /// Check the coordinate frame used to build resident draw rows.
+    #[must_use]
+    pub fn matches_placement(&self, origin_epoch: u64, frame: TerrainQueryFrame) -> bool {
+        self.origin.epoch == origin_epoch && self.query_frame() == Some(frame)
     }
 
-    fn validated_source(&self, assets: &AssetServer) -> Option<(u64, &Arc<TerrainSource>)> {
+    /// An asset can be replaced after publication while keeping its handle.
+    pub fn current_source(&self, assets: &AssetServer) -> Option<&Arc<TerrainSource>> {
+        self.current_source_with_identity(assets)
+            .map(|(_, source)| source)
+    }
+
+    /// Return the captured source and its storage identity while that allocation is current.
+    pub fn current_source_with_identity(
+        &self,
+        assets: &AssetServer,
+    ) -> Option<(u64, &Arc<TerrainSource>)> {
         let (identity, source) = self.source.as_ref()?;
         // Asset allocation identities are unique across namespaces and replacements.
         let (_, current) = assets
@@ -243,9 +254,7 @@ impl PreparedTerrainCut {
     }
 
     pub fn matches_input(&self, input: &TerrainOwnerInput, assets: &AssetServer) -> bool {
-        self.origin_epoch == input.origin.epoch
-            && input.query_frame() == Some(self.frame)
-            && self.matches_source(input, assets)
+        input.matches_placement(self.origin_epoch, self.frame) && self.matches_source(input, assets)
     }
 
     pub fn matches_source(&self, input: &TerrainOwnerInput, assets: &AssetServer) -> bool {
@@ -253,7 +262,7 @@ impl PreparedTerrainCut {
             && self.owner == input.owner
             && self.instance == input.instance
             && input
-                .validated_source(assets)
+                .current_source_with_identity(assets)
                 .is_some_and(|(identity, source)| {
                     identity == self.asset_identity && Arc::ptr_eq(&source.root, &self.root)
                 })
@@ -533,7 +542,7 @@ impl TerrainRuntime {
             ));
         };
         let instance = &input.instance;
-        let Some((identity, source)) = input.validated_source(&self.assets) else {
+        let Some((identity, source)) = input.current_source_with_identity(&self.assets) else {
             self.clear();
             return Err(terrain_error(
                 "terrain runtime asset unavailable or replaced",

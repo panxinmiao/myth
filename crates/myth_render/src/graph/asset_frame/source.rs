@@ -1,5 +1,8 @@
 //! Asset generations consumed by the ordinary graph after extracting a view.
 
+#[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+mod ready;
+
 use myth_assets::{
     AssetServer, AssetSnapshot, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle,
     storage::AssetStorage,

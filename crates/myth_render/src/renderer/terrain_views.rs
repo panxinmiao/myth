@@ -7,7 +7,49 @@ use myth_assets::AssetServer;
 use myth_core::Result;
 use myth_scene::Scene;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::terrain::ReadyTerrainPages;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OwnedViewExtractor {
+    /// Extract a view on the scene's thread using a set of pages published by the
+    /// render thread. Visible native terrain must match the publication's source
+    /// and placement. Meshes and transparent companions are selected for this frame.
+    /// The returned packet keeps its selected page and morph generations alive.
+    pub fn capture_with_ready_terrain(
+        &mut self,
+        frame: &myth_scene::SceneFrame<'_>,
+        sample: &myth_scene::CameraSample,
+        assets: &AssetServer,
+        frame_time: FrameTime,
+        pages: &ReadyTerrainPages,
+        companions: &[crate::TransparentCompanion],
+    ) -> Result<OwnedViewSnapshot> {
+        let terrain = pages
+            .select(frame.scene(), assets)
+            .map_err(myth_core::Error::General)?;
+        self.capture_inputs(frame, sample, assets, frame_time, companions, terrain)
+    }
+}
+
 impl Renderer {
+    /// Publish the complete surface cuts currently ready on this renderer.
+    /// Send the returned value to the extraction thread, then render independently.
+    /// The set and any views captured from it count against the terrain budgets.
+    /// Drop superseded sets so subsequent render work can reclaim their resources.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn publish_ready_terrain(&self) -> Result<ReadyTerrainPages> {
+        let state = self
+            .context
+            .as_ref()
+            .ok_or_else(|| myth_core::Error::General("terrain renderer is unavailable".into()))?;
+        Ok(state.terrain_runtime.publish_ready_terrain(
+            &self.terrain_config,
+            self.backend_id,
+            &state.resource_manager,
+        ))
+    }
+
     /// Capture a transferable view using the complete terrain surface cuts currently
     /// admitted on this renderer. The producer can edit or unload the authoring
     /// sources immediately. The packet retains the selected GPU resources on this
@@ -46,18 +88,19 @@ impl Renderer {
         frame_time: FrameTime,
         companions: &[crate::TransparentCompanion],
     ) -> Result<OwnedViewSnapshot> {
-        let state = self
-            .context
-            .as_ref()
-            .ok_or_else(|| myth_core::Error::General("terrain renderer is unavailable".into()))?;
-        let terrain = state
-            .terrain_runtime
-            .publish_surfaces(frame.scene(), assets, &self.terrain_config, self.backend_id)
-            .map_err(myth_core::Error::General)?;
-        let packet =
-            extractor.capture_inputs(frame, sample, assets, frame_time, companions, terrain)?;
-        self.validate_resident_surfaces(&packet)?;
-        Ok(packet)
+        if self.context.is_some() && frame.scene().terrain_instances.is_empty() {
+            return extractor.capture_with_transparent_companions(
+                frame, sample, assets, frame_time, companions,
+            );
+        }
+        extractor.capture_with_ready_terrain(
+            frame,
+            sample,
+            assets,
+            frame_time,
+            &self.publish_ready_terrain()?,
+            companions,
+        )
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -74,11 +117,13 @@ impl Renderer {
             .context
             .as_ref()
             .ok_or_else(|| myth_core::Error::General("terrain renderer is unavailable".into()))?;
-        packet
-            .inputs
-            .assets()
-            .require_resident_surfaces(&terrain.frame.items, &state.resource_manager)
-            .map_err(myth_core::Error::General)
+        terrain.frames().try_for_each(|frame| {
+            packet
+                .inputs
+                .assets()
+                .require_resident_surfaces(&frame.items, &state.resource_manager)
+                .map_err(myth_core::Error::General)
+        })
     }
 
     pub(super) fn extract_terrain_surfaces(
