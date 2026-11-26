@@ -1532,6 +1532,29 @@ impl GpuResourceStore {
         )
     }
 
+    /// Detached views submit serially, and a batch forbids conflicting primary
+    /// generations. Reuse the existing private allocation for an older view.
+    /// Recording its actual content version also lets the next live preparation
+    /// restore its newer bytes without rebuilding the bind group.
+    pub(super) fn restore_previous_private_uniform(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        selected: &BufferRef,
+        bytes: &[u8],
+    ) {
+        if let Some(buffer) = self
+            .buffer_index
+            .get(&selected.id)
+            .and_then(|&handle| self.gpu_buffers.get_mut(handle))
+            && buffer.logical_id == selected.id
+            && buffer.last_uploaded_version > selected.version
+        {
+            buffer.write_to_gpu(device, queue, bytes);
+            buffer.last_uploaded_version = selected.version;
+        }
+    }
+
     fn write_buffer_observed(
         &mut self,
         device: &wgpu::Device,

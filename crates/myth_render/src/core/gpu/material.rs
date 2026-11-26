@@ -1340,6 +1340,17 @@ impl ResourceManager {
         recipe: &PlannedMaterialRecipe,
         textures: &[PlannedMaterialTexture],
     ) -> PlannedMaterialCandidateId {
+        if recipe.canonical_binding_stamp.is_none()
+            && recipe.shared_storage.is_none()
+            && let Some(primary) = &recipe.uniform_buffer
+        {
+            self.resources.restore_previous_private_uniform(
+                &self.device,
+                &self.queue,
+                primary,
+                &recipe.uniform_bytes,
+            );
+        }
         self.prepare_planned_material_candidate_impl(
             batch,
             handle,

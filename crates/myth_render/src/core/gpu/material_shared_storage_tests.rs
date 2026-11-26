@@ -13,13 +13,13 @@ const ASSET_VERSION: u32 = 7;
 const ASSET_IDENTITY: u64 = 11;
 
 #[derive(Debug)]
-struct SharedTailMaterial {
+struct SharedTailMaterial<const N: usize = 2> {
     base: UnlitMaterial,
-    storage: [Arc<SharedBuffer>; 2],
+    storage: [Arc<SharedBuffer>; N],
     define_calls: Arc<AtomicUsize>,
 }
 
-impl MaterialTrait for SharedTailMaterial {
+impl<const N: usize> MaterialTrait for SharedTailMaterial<N> {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -28,7 +28,10 @@ impl MaterialTrait for SharedTailMaterial {
     }
 }
 
-impl RenderableMaterialTrait for SharedTailMaterial {
+impl<const N: usize> RenderableMaterialTrait for SharedTailMaterial<N> {
+    fn supports_extracted_rendering(&self) -> bool {
+        true
+    }
     fn shader_name(&self) -> &'static str {
         self.base.shader_name()
     }
@@ -71,6 +74,9 @@ impl RenderableMaterialTrait for SharedTailMaterial {
         self.base.with_uniform_bytes(visitor);
     }
     fn shared_storage_binding_snapshot(&self) -> Option<SharedStorageMaterialBindingSnapshot> {
+        if self.storage.is_empty() {
+            return None;
+        }
         Some(SharedStorageMaterialBindingSnapshot::new(
             self.base.canonical_binding_stamp()?,
             self.storage.iter().map(|buffer| buffer.snapshot()),
@@ -160,6 +166,59 @@ fn assert_shared_tail_uploaded(
         assert_eq!(ids[1 + index * 2], gpu.id, "ordered storage owner");
         assert_eq!(ids[2 + index * 2], cpu.size as u64, "binding length");
     }
+}
+
+#[test]
+fn detached_private_uniform_replays_previous_versions_and_restores_live_contents() {
+    use super::uniform_page_tests::draw_primary;
+    let mut resources = shared_tail_resources();
+    let handle = MaterialHandle::from(KeyData::from_ffi((1u64 << 32) | 810));
+    let mat = Material::new_custom(SharedTailMaterial {
+        base: UnlitMaterial::new(glam::Vec4::new(1., 0., 0., 1.)),
+        storage: [],
+        define_calls: Default::default(),
+    });
+    let base = &mat.as_custom::<SharedTailMaterial<0>>().unwrap().base;
+    let capture = || {
+        let mut recipe = PlannedMaterialRecipe::new();
+        recipe
+            .capture(&mat, mat.data.version(), &[], None, None, None)
+            .unwrap();
+        recipe.extracted_primary_uniform().unwrap();
+        recipe
+    };
+    let red = capture();
+    base.set_color(glam::Vec4::new(0., 1., 0., 1.));
+    let green = capture();
+    base.set_color(glam::Vec4::new(0., 0., 1., 1.));
+    let (_, group) = prepare_shared_tail(&mut resources, &mat, handle);
+    let pixel = |resources: &ResourceManager| {
+        let gpu = resources.get_material(handle).unwrap();
+        assert_eq!(gpu.bind_group_id, group);
+        draw_primary(resources, gpu)
+    };
+    assert_eq!(pixel(&resources), [0, 0, 255, 255]);
+    for (recipe, expected) in [
+        (&green, [0, 255, 0, 255]),
+        (&red, [255, 0, 0, 255]),
+        (&green, [0, 255, 0, 255]),
+    ] {
+        let mut candidates = PlannedMaterialCandidateBatch::new();
+        let candidate = resources.prepare_planned_material_candidate(
+            &mut candidates,
+            handle,
+            ASSET_VERSION,
+            ASSET_IDENTITY,
+            mat.data.version(),
+            recipe,
+            &[],
+        );
+        resources.publish_planned_material_candidates(&mut candidates, &[true]);
+        assert!(candidates.result(candidate));
+        assert_eq!(pixel(&resources), expected);
+    }
+    prepare_shared_tail(&mut resources, &mat, handle);
+    assert_eq!(pixel(&resources), [0, 0, 255, 255]);
 }
 
 #[test]
