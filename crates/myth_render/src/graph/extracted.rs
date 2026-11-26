@@ -2172,9 +2172,14 @@ impl ExtractedScene {
     }
 
     #[cfg(feature = "terrain")]
-    pub(crate) fn has_terrain_items(&self) -> bool {
+    pub(crate) fn terrain_items(&self) -> &[ExtractedRenderItem] {
         self.terrain_item_start
-            .is_some_and(|start| start < self.render_items.len())
+            .map_or(&[], |start| &self.render_items[start..])
+    }
+
+    #[cfg(feature = "terrain")]
+    pub(crate) fn has_terrain_items(&self) -> bool {
+        !self.terrain_items().is_empty()
     }
 
     #[cfg(feature = "3dgs")]

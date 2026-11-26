@@ -347,10 +347,72 @@ impl RetainedTextureSelection {
 }
 
 impl ExtractedAssets {
+    #[cfg(feature = "terrain")]
+    pub(crate) fn require_resident_surfaces(
+        &self,
+        rows: &[ExtractedRenderItem],
+        resources: &crate::core::ResourceManager,
+    ) -> Result<(), String> {
+        if rows.iter().all(|row| {
+            resources.has_immutable_geometry(
+                row.geometry,
+                row.geometry_asset_version,
+                row.geometry_asset_identity,
+            ) && self.material_is_resident(row.material, resources)
+        }) {
+            Ok(())
+        } else {
+            Err("published terrain surface bindings are no longer resident at the selected generation".into())
+        }
+    }
+
+    #[cfg(feature = "terrain")]
+    fn material_is_resident(
+        &self,
+        handle: MaterialHandle,
+        resources: &crate::core::ResourceManager,
+    ) -> bool {
+        let Some(entry) = self.recipes.get(&handle) else {
+            return false;
+        };
+        let recipe = &entry.recipe;
+        let Ok(uniform) = recipe.extracted_primary_uniform() else {
+            return false;
+        };
+        resources
+            .get_gpu_buffer_by_cpu_id(uniform.id())
+            .is_some_and(|gpu| gpu.last_uploaded_version == uniform.version)
+            && recipe.topology_sources().iter().all(|source| {
+                let TextureSource::Asset(handle) = source else {
+                    return false;
+                };
+                let Some(texture) = self.textures.get(handle).and_then(|t| t.loaded()) else {
+                    return false;
+                };
+                let Some(image) = self
+                    .images
+                    .get(&texture.asset().image)
+                    .and_then(|i| i.loaded())
+                else {
+                    return false;
+                };
+                crate::core::gpu::AssetTextureSnapshot::from_loaded(
+                    *handle,
+                    texture.asset(),
+                    texture.version(),
+                    texture.identity(),
+                    image.asset(),
+                    image.version(),
+                    image.identity(),
+                )
+                .is_some_and(|snapshot| resources.exact_asset_texture_residency(snapshot).is_some())
+            })
+    }
+
     pub(crate) fn capture(
         source: &AssetServer,
         items: &[ExtractedRenderItem],
-        companions: &[ExtractedRenderItem],
+        additional_draws: &[&[ExtractedRenderItem]],
         view_texture: Option<TextureHandle>,
         recipes: &mut ExtractedMaterialRecipes,
         batch: Option<&mut ExtractedAssetBatch>,
@@ -359,7 +421,7 @@ impl ExtractedAssets {
         Self::capture_required(
             source,
             (&required, items),
-            companions,
+            additional_draws,
             recipes,
             view_texture,
             batch,
@@ -371,7 +433,7 @@ impl ExtractedAssets {
     pub(crate) fn capture_retained(
         source: &AssetServer,
         items: &[ExtractedRenderItem],
-        companions: &[ExtractedRenderItem],
+        additional_draws: &[&[ExtractedRenderItem]],
         view_texture: Option<TextureHandle>,
         recipes: &mut ExtractedMaterialRecipes,
         cached: &mut RetainedSceneAssets,
@@ -392,7 +454,7 @@ impl ExtractedAssets {
         Self::capture_required(
             source,
             (ordinary, items),
-            companions,
+            additional_draws,
             recipes,
             view_texture,
             None,
@@ -403,14 +465,20 @@ impl ExtractedAssets {
     fn capture_required(
         source: &AssetServer,
         ordinary: (&SceneAssetRequirements, &[ExtractedRenderItem]),
-        companions: &[ExtractedRenderItem],
+        additional_draws: &[&[ExtractedRenderItem]],
         recipes: &mut ExtractedMaterialRecipes,
         view_texture: Option<TextureHandle>,
         mut batch: Option<&mut ExtractedAssetBatch>,
         retained_textures: Option<&mut RetainedTextureSelection>,
     ) -> Result<Self, String> {
-        let companion_assets = SceneAssetRequirements::collect(companions.iter())?;
-        let required = [ordinary, (&companion_assets, companions)];
+        let additional = additional_draws
+            .iter()
+            .copied()
+            .filter(|items| !items.is_empty())
+            .map(|items| Ok((SceneAssetRequirements::collect(items.iter())?, items)))
+            .collect::<Result<smallvec::SmallVec<[_; 2]>, String>>()?;
+        let required =
+            || std::iter::once(ordinary).chain(additional.iter().map(|(set, items)| (set, *items)));
         let epochs = || {
             [
                 source.geometries.global_version(),
@@ -422,15 +490,11 @@ impl ExtractedAssets {
         let before = epochs();
         let geometries = select(
             &source.geometries,
-            required
-                .iter()
-                .flat_map(|(set, _)| set.geometries.keys().copied()),
+            required().flat_map(|(set, _)| set.geometries.keys().copied()),
         );
         let materials = select(
             &source.materials,
-            required
-                .iter()
-                .flat_map(|(set, _)| set.materials.keys().copied()),
+            required().flat_map(|(set, _)| set.materials.keys().copied()),
         );
         for geometry in geometries.values() {
             let geometry = geometry
@@ -446,7 +510,7 @@ impl ExtractedAssets {
         }
 
         recipes.select(&materials)?;
-        for (set, items) in required {
+        for (set, items) in required() {
             for (&handle, &expected) in &set.geometries {
                 if stamp(&geometries[&handle]) != Some(expected) {
                     return Err("mesh geometry changed since scene extraction".into());

@@ -12,6 +12,9 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(feature = "terrain")]
+mod terrain_views;
+
 fn next_backend_identity() -> u64 {
     static NEXT_BACKEND: AtomicU32 = AtomicU32::new(1);
     u64::from(
@@ -627,6 +630,32 @@ impl OwnedViewExtractor {
         frame_time: FrameTime,
         companions: &[crate::TransparentCompanion],
     ) -> Result<OwnedViewSnapshot> {
+        #[cfg(feature = "terrain")]
+        if !frame.scene().terrain_instances.is_empty() {
+            return Err(myth_core::Error::General(
+                "use Renderer::capture_resident_view for terrain".into(),
+            ));
+        }
+        self.capture_inputs(
+            frame,
+            sample,
+            assets,
+            frame_time,
+            companions,
+            #[cfg(feature = "terrain")]
+            None,
+        )
+    }
+
+    fn capture_inputs(
+        &mut self,
+        frame: &myth_scene::SceneFrame<'_>,
+        sample: &myth_scene::CameraSample,
+        assets: &AssetServer,
+        frame_time: FrameTime,
+        companions: &[crate::TransparentCompanion],
+        #[cfg(feature = "terrain")] terrain: Option<terrain_views::ResidentTerrainView>,
+    ) -> Result<OwnedViewSnapshot> {
         #[cfg(feature = "rdg_bench_support")]
         let started = web_time::Instant::now();
         ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
@@ -652,12 +681,19 @@ impl OwnedViewExtractor {
         let companions_done = self.profile_capture.then(std::time::Instant::now);
         // The receiving renderer chooses the path after this snapshot crosses threads.
         let settings = ScenePassSettings::capture(frame.scene(), RenderPath::HighFidelity);
+        let extra_draws = [
+            companions.as_slice(),
+            #[cfg(feature = "terrain")]
+            terrain
+                .as_ref()
+                .map_or(&[][..], |t| t.frame.items.as_slice()),
+        ];
         let selected =
             if let (Some(retained), Some(cursor)) = (&mut self.retained, next_cursor.as_ref()) {
                 ExtractedAssets::capture_retained(
                     assets,
                     &scene.items,
-                    &companions,
+                    &extra_draws,
                     settings.tone_lut,
                     &mut self.material_recipes,
                     &mut retained.assets,
@@ -667,7 +703,7 @@ impl OwnedViewExtractor {
                 ExtractedAssets::capture(
                     assets,
                     &scene.items,
-                    &companions,
+                    &extra_draws,
                     settings.tone_lut,
                     &mut self.material_recipes,
                     None,
@@ -703,6 +739,8 @@ impl OwnedViewExtractor {
             frame_time,
             scene,
             skins,
+            #[cfg(feature = "terrain")]
+            terrain,
             inputs: ExtractedViewInputs::new(frame.id(), settings, selected, companions),
             namespace: assets.clone(),
             hierarchy: frame.scene().last_transform_update_stats(),
@@ -717,7 +755,8 @@ impl OwnedViewExtractor {
 }
 
 /// A transferable render publication, independent of the authoring scene,
-/// renderer, GPU device, view history and render target.
+/// view history and render target. Mesh-only publications can cross devices.
+/// A resident terrain publication requires its originating renderer and exact GPU resources.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use = "submit or drop the render publication"]
 pub struct OwnedViewSnapshot {
@@ -725,6 +764,8 @@ pub struct OwnedViewSnapshot {
     frame_time: FrameTime,
     scene: OwnedRenderScene,
     skins: FrozenSkinPoses,
+    #[cfg(feature = "terrain")]
+    terrain: Option<terrain_views::ResidentTerrainView>,
     inputs: ExtractedViewInputs,
     // Keep the storage domain alive and distinguish a new asset namespace
     // from an old one with coincident handles. Draws use the captured inputs.
@@ -1010,7 +1051,7 @@ impl ExtractedViews<'_, '_> {
             self.frame_time,
             #[cfg(feature = "terrain")]
             None,
-            |_, namespace, cache| {
+            |_, namespace, cache, _| {
                 Ok::<_, std::convert::Infallible>((inputs.with_skins(&cache.skin_poses), namespace))
             },
         );
@@ -1763,6 +1804,9 @@ impl Renderer {
     /// inputs (for example environment maps and screen-space
     /// effects that need live settings) return an error at extraction. Bloom
     /// uses the settings captured with the view.
+    /// Formal terrain surfaces use this renderer's current complete cut and morph
+    /// phase. A live render prepares a cold or changed cut. Streamed terrain
+    /// attachments require a live view.
     /// Use [`Self::begin_view`] for the full compositor and scene-aware hooks.
     pub fn extract_view<'r>(
         &'r mut self,
@@ -1788,6 +1832,8 @@ impl Renderer {
         companions: &[crate::TransparentCompanion],
     ) -> Result<ExtractedView<'r>> {
         ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
+        #[cfg(feature = "terrain")]
+        let terrain = self.extract_terrain_surfaces(frame.scene(), assets)?;
         let camera = self.independent_camera(view, sample, frame.id().scene_id())?;
         self.start_view::<true, _, _>(
             SceneInput::borrowed(frame, self.settings.path),
@@ -1795,16 +1841,20 @@ impl Renderer {
             camera,
             assets,
             frame_time,
-            |scene, items, namespace, cache| {
+            #[cfg(feature = "terrain")]
+            terrain,
+            |scene, items, namespace, cache, _resources| {
                 let companions = items.capture_transparent_companions(assets, companions);
                 let versions = ExtractedAssets::capture(
                     assets,
                     &items.render_items,
-                    &companions,
+                    &[&companions],
                     scene.pass_settings().tone_lut,
                     &mut cache.material_recipes,
                     None,
                 )?;
+                #[cfg(feature = "terrain")]
+                versions.require_resident_surfaces(items.terrain_items(), _resources)?;
                 cache.skin_poses.capture(frame);
                 let settings = ExtractedViewInputs::new(
                     frame.id(),
@@ -1896,6 +1946,8 @@ impl Renderer {
         view: &'r mut ViewInstance,
         packet: OwnedViewSnapshot,
     ) -> Result<ExtractedView<'r>> {
+        #[cfg(feature = "terrain")]
+        self.validate_resident_surfaces(&packet)?;
         let id = packet.frame_id();
         if view.backend_matches(self.backend_id)
             && view.last_submitted_scene_frame().is_some_and(|submitted| {
@@ -1953,6 +2005,13 @@ impl Renderer {
             max_extracted_light_count(&state.wgpu_ctx.device),
             self.settings.clustered_shading,
         );
+        #[cfg(feature = "terrain")]
+        if let Some(terrain) = packet.terrain {
+            state
+                .render_frame
+                .extracted_scene
+                .append_terrain(terrain.frame);
+        }
         state.render_frame.render_state.update(
             id.scene_id(),
             &camera,
@@ -1981,7 +2040,7 @@ impl Renderer {
             frame_time,
             #[cfg(feature = "terrain")]
             None,
-            |_, namespace, cache| {
+            |_, namespace, cache, _| {
                 Ok::<_, std::convert::Infallible>((
                     packet
                         .inputs
@@ -2010,6 +2069,8 @@ impl Renderer {
         frame_time: FrameTime,
     ) -> Result<ExtractedViews<'r, 'v>> {
         ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
+        #[cfg(feature = "terrain")]
+        let terrain = self.extract_terrain_surfaces(frame.scene(), assets)?;
         if self.size.0 == 0 || self.size.1 == 0 {
             return Err(myth_core::Error::General(
                 "renderer or target is unavailable".into(),
@@ -2057,7 +2118,7 @@ impl Renderer {
                 .terrain_runtime
                 .camera_for_origin(camera, frame.scene().origin_token());
             let camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
-            // Independent views have no terrain or environment-map producers.
+            // Independent views consume the already selected scene and surface resources.
             // The normal RenderWorld still resolves all meshes, lights, shadow
             // views and material generations for this camera.
             let config = RenderFrameFeatureConfig {
@@ -2077,6 +2138,13 @@ impl Renderer {
                 config,
                 None,
             );
+            #[cfg(feature = "terrain")]
+            if let Some(terrain) = &terrain {
+                state
+                    .render_frame
+                    .extracted_scene
+                    .append_terrain(terrain.clone());
+            }
             let inputs = ExtractedAssets::capture(
                 assets,
                 &state.render_frame.extracted_scene.render_items,
@@ -2085,9 +2153,19 @@ impl Renderer {
                 &mut state.view_extraction_cache.material_recipes,
                 Some(&mut batch_assets),
             )
-            .map(|versions| {
+            .and_then(|versions| {
+                #[cfg(feature = "terrain")]
+                versions.require_resident_surfaces(
+                    state.render_frame.extracted_scene.terrain_items(),
+                    &state.resource_manager,
+                )?;
                 state.view_extraction_cache.skin_poses.capture(frame);
-                ExtractedViewInputs::new(frame.id(), settings, versions, Vec::new())
+                Ok::<_, String>(ExtractedViewInputs::new(
+                    frame.id(),
+                    settings,
+                    versions,
+                    Vec::new(),
+                ))
             });
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(trace, "end", "ExtractView");
@@ -2281,7 +2359,9 @@ impl Renderer {
             camera,
             assets,
             frame_time,
-            |scene, _, _, _| Ok::<_, std::convert::Infallible>((scene, assets)),
+            #[cfg(feature = "terrain")]
+            None,
+            |scene, _, _, _, _| Ok::<_, std::convert::Infallible>((scene, assets)),
         );
         attempt
     }
@@ -2294,11 +2374,13 @@ impl Renderer {
         camera: RenderCamera,
         assets: &AssetServer,
         frame_time: FrameTime,
+        #[cfg(feature = "terrain")] terrain: Option<crate::terrain::TerrainFrameSnapshot>,
         finish_extract: impl FnOnce(
             SceneInput<'scene>,
             &crate::graph::extracted::ExtractedScene,
             &'r AssetServer,
             &'r mut ViewExtractionCache,
+            &ResourceManager,
         ) -> std::result::Result<(S, &'r AssetServer), E>,
     ) -> std::result::Result<Option<FrameComposer<'r, S>>, E> {
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
@@ -2396,13 +2478,15 @@ impl Renderer {
             })
             .flatten();
         #[cfg(feature = "terrain")]
-        let terrain_input = crate::terrain::TerrainViewInput::capture(
-            &scene,
-            assets,
-            &camera,
-            surface_size.1,
-            &self.terrain_config,
-        );
+        let terrain_input = (!INDEPENDENT).then(|| {
+            crate::terrain::TerrainViewInput::capture(
+                &scene,
+                assets,
+                &camera,
+                surface_size.1,
+                &self.terrain_config,
+            )
+        });
         state.render_frame.extract_published(
             &mut state.resource_manager,
             &scene,
@@ -2415,6 +2499,10 @@ impl Renderer {
             feature_config,
             published_pmrem_max_mip,
         );
+        #[cfg(feature = "terrain")]
+        if let Some(terrain) = terrain {
+            state.render_frame.extracted_scene.append_terrain(terrain);
+        }
         // New/retired namespace or view caches have no committed frame. Keep
         // the cut asserted through failed attempts, regardless of camera age.
         if state.render_frame.render_state.temporal_serial() == 1 {
@@ -2441,8 +2529,10 @@ impl Renderer {
             camera,
             frame_time,
             #[cfg(feature = "terrain")]
-            Some(terrain_input),
-            |items, namespace, cache| finish_extract(scene, items, namespace, cache),
+            terrain_input,
+            |items, namespace, cache, resources| {
+                finish_extract(scene, items, namespace, cache, resources)
+            },
         )
         .map(Some)
     }
@@ -2457,6 +2547,7 @@ impl Renderer {
             &crate::graph::extracted::ExtractedScene,
             &'r AssetServer,
             &'r mut ViewExtractionCache,
+            &ResourceManager,
         ) -> std::result::Result<(S, &'r AssetServer), E>,
     ) -> std::result::Result<FrameComposer<'r, S>, E> {
         let state = self
@@ -2500,6 +2591,7 @@ impl Renderer {
                 .as_ref()
                 .expect("view has an asset namespace"),
             &mut state.view_extraction_cache,
+            &state.resource_manager,
         )?;
         frame_attempt.enter_phase(RdgFramePhase::AwaitingRender);
         let ctx = ComposerContext {
@@ -3066,176 +3158,6 @@ impl Renderer {
             let mut new = self.settings.clone();
             new.clustered_shading = mode;
             self.update_settings(new);
-        }
-    }
-
-    /// Sets global terrain residency and upload budgets.
-    #[cfg(feature = "terrain")]
-    pub fn set_terrain_config(
-        &mut self,
-        config: crate::terrain::TerrainRenderConfig,
-    ) -> std::result::Result<(), &'static str> {
-        if config.max_gpu_geometry_bytes == 0
-            || config.max_upload_bytes_per_frame == 0
-            || config.max_gpu_texture_bytes == 0
-            || config.max_gpu_material_bytes == 0
-            || config.max_material_cpu_bytes == 0
-            || config.material_profile.validate().is_err()
-            || config.max_instances == 0
-            || config.max_instances > 64
-            || config.extra_focuses.len() > 31
-            || config.content.max_streams == 0
-            || config.content.max_streams > 64
-            || config.content.max_draw_instances == 0
-            || config.content.max_draw_instances > 100_000
-            || config.linear.max_streams == 0
-            || config.linear.max_streams > 64
-            || config.linear.max_meshes == 0
-            || config.linear.max_meshes > 16_384
-            || config.linear.max_gpu_bytes == 0
-            || config.linear.max_upload_bytes_per_frame == 0
-        {
-            return Err("invalid terrain renderer budget or focus count");
-        }
-        if let Some(state) = &self.context {
-            let stats = state.terrain_runtime.stats();
-            if config.max_gpu_geometry_bytes
-                < stats.active_gpu_bytes + stats.staged_gpu_bytes + stats.retired_gpu_bytes
-            {
-                return Err("new terrain GPU budget is below live allocations; unload first");
-            }
-            if config.max_gpu_texture_bytes
-                < stats.active_texture_bytes
-                    + stats.staged_texture_bytes
-                    + stats.retired_texture_bytes
-                || config.max_material_cpu_bytes < stats.material_cpu_bytes
-                || config.max_gpu_material_bytes < stats.gpu_material_bytes
-            {
-                return Err(
-                    "new terrain texture/material budget is below live allocations; unload first",
-                );
-            }
-        }
-        self.terrain_config = config;
-        Ok(())
-    }
-
-    #[cfg(feature = "terrain")]
-    #[must_use]
-    pub fn terrain_config(&self) -> &crate::terrain::TerrainRenderConfig {
-        &self.terrain_config
-    }
-
-    #[cfg(feature = "terrain")]
-    pub fn set_terrain_focuses(
-        &mut self,
-        focuses: Vec<myth_assets::terrain::TerrainFocus>,
-    ) -> std::result::Result<(), &'static str> {
-        if focuses.len() > 31 {
-            return Err("at most 31 additional terrain focuses");
-        }
-        self.terrain_config.extra_focuses = focuses;
-        Ok(())
-    }
-
-    #[cfg(feature = "terrain")]
-    pub fn terrain_raycast(
-        &self,
-        scene: &Scene,
-        assets: &AssetServer,
-        origin: [f64; 3],
-        direction: [f64; 3],
-        maximum: f64,
-    ) -> std::result::Result<
-        Option<crate::terrain::TerrainVisualHit>,
-        myth_terrain::TerrainQueryError,
-    > {
-        self.context
-            .as_ref()
-            .ok_or(myth_terrain::TerrainQueryError::Unavailable)?
-            .terrain_runtime
-            .raycast(scene, assets, origin, direction, maximum)
-    }
-
-    #[cfg(feature = "terrain")]
-    #[must_use]
-    pub fn terrain_stats(&self) -> crate::terrain::TerrainRenderStats {
-        self.context
-            .as_ref()
-            .map_or_else(Default::default, |state| state.terrain_runtime.stats())
-    }
-
-    #[cfg(feature = "terrain")]
-    pub fn terrain_content_stats(&self) -> crate::terrain_content::TerrainContentRenderStats {
-        self.context
-            .as_ref()
-            .map_or_else(Default::default, |state| {
-                state.terrain_runtime.content.stats()
-            })
-    }
-
-    #[cfg(feature = "terrain")]
-    pub fn terrain_linear_stats(&self) -> crate::terrain_linear::TerrainLinearRenderStats {
-        self.context
-            .as_ref()
-            .map_or_else(Default::default, |state| {
-                state.terrain_runtime.linear.stats()
-            })
-    }
-
-    #[cfg(feature = "terrain")]
-    pub fn terrain_content_visible_objects(
-        &self,
-    ) -> &[crate::terrain_content::TerrainContentVisibleObject] {
-        self.context
-            .as_ref()
-            .map_or(&[], |state| state.terrain_runtime.content.visible())
-    }
-
-    /// Bind the application's durable harvest/destruction snapshot. Recipe
-    /// mismatches withhold content until the application migrates or clears it.
-    #[cfg(feature = "terrain")]
-    pub fn set_terrain_content_state(
-        &mut self,
-        snapshot: myth_terrain::content::ContentSuppressionSnapshot,
-    ) -> std::result::Result<(), &'static str> {
-        let state = self.context.as_mut().ok_or("renderer is not initialized")?;
-        state.terrain_runtime.content.set_state(snapshot)
-    }
-
-    #[cfg(feature = "terrain")]
-    pub fn clear_terrain_content_state(&mut self, instance: uuid::Uuid, namespace: uuid::Uuid) {
-        if let Some(state) = &mut self.context {
-            state
-                .terrain_runtime
-                .content
-                .clear_state(instance, namespace);
-        }
-    }
-
-    #[cfg(feature = "terrain")]
-    pub fn set_terrain_linear_state(
-        &mut self,
-        snapshot: myth_terrain::content::ContentSuppressionSnapshot,
-    ) -> std::result::Result<(), &'static str> {
-        let state = self.context.as_mut().ok_or("renderer is not initialized")?;
-        state.terrain_runtime.linear.set_state(snapshot)
-    }
-
-    #[cfg(feature = "terrain")]
-    pub fn clear_terrain_linear_state(&mut self, instance: uuid::Uuid, namespace: uuid::Uuid) {
-        if let Some(state) = &mut self.context {
-            state
-                .terrain_runtime
-                .linear
-                .clear_state(instance, namespace);
-        }
-    }
-
-    #[cfg(feature = "terrain")]
-    pub fn retry_terrain(&mut self) {
-        if let Some(state) = &mut self.context {
-            state.terrain_runtime.retry();
         }
     }
 

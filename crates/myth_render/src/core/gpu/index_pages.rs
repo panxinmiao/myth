@@ -33,9 +33,8 @@ pub(super) struct IndexPageRegion {
 }
 
 impl IndexPageRegion {
-    /// The standalone fallback for an immutable index payload outside the
-    /// page pool's supported sizes, usages or budget.
-    fn dedicated(device: &wgpu::Device, indices: &IndexAttribute) -> Option<Arc<Self>> {
+    /// An immutable allocation whose aligned size can be charged directly to its owner.
+    pub(super) fn dedicated(device: &wgpu::Device, indices: &IndexAttribute) -> Option<Arc<Self>> {
         let source = indices.data.as_ref()?;
         let len = (indices.count as usize).checked_mul(indices.format.byte_size())?;
         let data = source.get(..len)?;
@@ -47,7 +46,7 @@ impl IndexPageRegion {
             indices.buffer.id(),
             data,
             wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_SRC,
-            Some("Extracted index stream"),
+            Some("Immutable index stream"),
         );
         Some(Arc::new(Self {
             #[cfg(feature = "terrain")]

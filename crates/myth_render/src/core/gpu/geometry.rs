@@ -13,15 +13,23 @@ use super::ResourceManager;
 use super::index_pages::IndexPageRegion;
 use super::vertex_pages::VertexPageRegion;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GeometryStorage {
+    /// Author-provided streams can also be addressed by their public IDs.
+    Live,
+    /// A replayable copy isolated from author-provided streams.
+    Extracted,
+    /// The owner budgets exact-size immutable allocations and publishes them to both view types.
+    Immutable,
+}
+
 /// GPU-side geometry resource
 ///
 /// Vertex Buffer IDs are used for Pipeline cache validation and do not affect `BindGroup`
 pub struct GpuGeometry {
     pub asset_version: u32,
     pub asset_identity: u64,
-    /// Extracted generations own immutable vertex, index and morph storage.
-    /// Live streams may also be addressed by author-provided buffer IDs.
-    pub(super) extracted: bool,
+    storage: GeometryStorage,
     pub layout_info: Arc<GeneratedVertexLayout>,
     pub layout_id: u64,
     /// Immutable shader interface derived for this exact layout generation.
@@ -51,6 +59,10 @@ pub struct GpuGeometry {
 }
 
 impl GpuGeometry {
+    pub(super) fn owns_morph_storage(&self) -> bool {
+        self.storage != GeometryStorage::Live
+    }
+
     pub(super) fn extracted_morph_buffers(
         &mut self,
         geometry: &Geometry,
@@ -121,11 +133,63 @@ impl ResourceManager {
         asset_identity: u64,
         extracted: bool,
     ) -> bool {
+        let storage = if extracted {
+            GeometryStorage::Extracted
+        } else {
+            GeometryStorage::Live
+        };
+        self.prepare_geometry_storage(handle, geometry, asset_version, asset_identity, storage)
+    }
+
+    /// Upload CPU-owned draw streams once under their owner's residency budget.
+    /// Both live and extracted views may bind this immutable asset generation.
+    /// The owner must publish edits as a new revision and must not rely on GPU
+    /// writes through the original vertex, index or morph buffer IDs.
+    #[cfg(any(feature = "terrain", test))]
+    pub(crate) fn prepare_immutable_geometry(
+        &mut self,
+        handle: GeometryHandle,
+        geometry: &Geometry,
+        asset_version: u32,
+        asset_identity: u64,
+    ) -> bool {
+        self.prepare_geometry_storage(
+            handle,
+            geometry,
+            asset_version,
+            asset_identity,
+            GeometryStorage::Immutable,
+        )
+    }
+
+    /// A captured view can submit this exact owner-published revision without uploading it.
+    #[cfg(any(feature = "terrain", test))]
+    pub(crate) fn has_immutable_geometry(
+        &self,
+        handle: GeometryHandle,
+        asset_version: u32,
+        asset_identity: u64,
+    ) -> bool {
+        self.resources.geometry(handle).is_some_and(|gpu| {
+            gpu.storage == GeometryStorage::Immutable
+                && gpu.asset_version == asset_version
+                && gpu.asset_identity == asset_identity
+        })
+    }
+
+    fn prepare_geometry_storage(
+        &mut self,
+        handle: GeometryHandle,
+        geometry: &Geometry,
+        asset_version: u32,
+        asset_identity: u64,
+        storage: GeometryStorage,
+    ) -> bool {
         // Fast path: check if any update is needed
         if let Some(gpu_geo) = self.resources.geometry_mut(handle)
             && gpu_geo.asset_version == asset_version
             && gpu_geo.asset_identity == asset_identity
-            && gpu_geo.extracted == extracted
+            && (gpu_geo.storage == storage || gpu_geo.storage == GeometryStorage::Immutable)
             && geometry.structure_version() == gpu_geo.version
             && geometry.data_version() == gpu_geo.last_data_version
         {
@@ -137,38 +201,46 @@ impl ResourceManager {
         let mut any_buffer_recreated = false;
         let mut new_vertex_ids = Vec::new();
         let mut vertex_pages: Vec<Arc<VertexPageRegion>> = Vec::new();
+        let owned_streams = storage != GeometryStorage::Live;
 
         for attr in geometry.attributes().values() {
             if let Some(region) = vertex_pages
                 .iter()
                 .find(|region| region.cpu_id() == attr.buffer.id())
             {
-                if extracted && !region.matches_interleaved_stream(attr) {
+                if owned_streams && !region.matches_interleaved_stream(attr) {
                     return false;
                 }
                 continue;
             }
-            if extracted || geometry.static_vertex_streams() {
+            if owned_streams || geometry.static_vertex_streams() {
                 let region = self
                     .resources
                     .geometry(handle)
                     .filter(|gpu| {
                         gpu.asset_version == asset_version
                             && gpu.asset_identity == asset_identity
-                            && gpu.extracted == extracted
+                            && gpu.storage == storage
                     })
                     .and_then(|gpu| gpu.vertex_pages.iter().find(|r| r.matches(attr)))
                     .cloned()
-                    .or_else(|| {
-                        self.vertex_pages
-                            .allocate(&self.device, &self.queue, attr, extracted)
+                    .or_else(|| match storage {
+                        GeometryStorage::Immutable => {
+                            VertexPageRegion::dedicated(&self.device, attr)
+                        }
+                        _ => self.vertex_pages.allocate(
+                            &self.device,
+                            &self.queue,
+                            attr,
+                            owned_streams,
+                        ),
                     });
                 if let Some(region) = region {
                     new_vertex_ids.push(region.physical_id());
                     vertex_pages.push(region);
                     continue;
                 }
-                if extracted {
+                if owned_streams {
                     return false;
                 }
             }
@@ -179,7 +251,10 @@ impl ResourceManager {
             }
         }
 
-        let index_page = geometry.index_attribute().and_then(|indices| {
+        let indices = geometry
+            .index_attribute()
+            .filter(|indices| indices.count > 0);
+        let index_page = indices.and_then(|indices| {
             // Vertex-only edits keep the exact index payload's lease. Owner,
             // asset, format/count or BufferRef generation changes must publish
             // a fresh immutable region rather than overwrite the old one.
@@ -188,20 +263,23 @@ impl ResourceManager {
                 .filter(|gpu| {
                     gpu.asset_version == asset_version
                         && gpu.asset_identity == asset_identity
-                        && gpu.extracted == extracted
+                        && gpu.storage == storage
                 })
                 .and_then(|gpu| gpu.index_page.as_ref())
                 .filter(|region| region.matches(indices))
                 .cloned()
-                .or_else(|| {
-                    self.index_pages
-                        .allocate(&self.device, &self.queue, indices, extracted)
+                .or_else(|| match storage {
+                    GeometryStorage::Immutable => IndexPageRegion::dedicated(&self.device, indices),
+                    _ => {
+                        self.index_pages
+                            .allocate(&self.device, &self.queue, indices, owned_streams)
+                    }
                 })
         });
         if index_page.is_none()
-            && let Some(indices) = geometry.index_attribute()
+            && let Some(indices) = indices
         {
-            if extracted {
+            if owned_streams {
                 return false;
             }
             let result = self.prepare_index(indices);
@@ -212,7 +290,7 @@ impl ResourceManager {
         let needs_rebuild = if let Some(gpu_geo) = self.resources.geometry(handle) {
             gpu_geo.asset_version != asset_version
                 || gpu_geo.asset_identity != asset_identity
-                || gpu_geo.extracted != extracted
+                || gpu_geo.storage != storage
                 || geometry.structure_version() != gpu_geo.version
                 || any_buffer_recreated
                 || gpu_geo.vertex_buffer_ids != new_vertex_ids
@@ -236,7 +314,7 @@ impl ResourceManager {
                 geometry,
                 handle,
                 (asset_version, asset_identity),
-                extracted,
+                storage,
                 index_page,
                 vertex_pages,
             );
@@ -262,7 +340,7 @@ impl ResourceManager {
         geometry: &Geometry,
         handle: GeometryHandle,
         (asset_version, asset_identity): (u32, u64),
-        extracted: bool,
+        storage: GeometryStorage,
         index_page: Option<Arc<IndexPageRegion>>,
         vertex_pages: Vec<Arc<VertexPageRegion>>,
     ) {
@@ -292,7 +370,8 @@ impl ResourceManager {
             vertex_buffer_ranges.push(0..gpu_buf.buffer.size());
         }
 
-        let index_buffer = if let Some(indices) = geometry.index_attribute() {
+        let index_buffer = if let Some(indices) = geometry.index_attribute().filter(|i| i.count > 0)
+        {
             if let Some(region) = &index_page {
                 Some((
                     region.buffer().clone(),
@@ -316,7 +395,16 @@ impl ResourceManager {
         };
 
         let mut draw_range = geometry.draw_range.clone();
-        if draw_range.end == u32::MAX && (extracted || draw_range.start == 0) {
+        // An empty indexed mesh draws nothing. A zero-size index buffer cannot
+        // be bound, and falling back to the full vertex range would draw faces.
+        if geometry
+            .index_attribute()
+            .is_some_and(|indices| indices.count == 0)
+        {
+            draw_range = 0..0;
+        } else if draw_range.end == u32::MAX
+            && (storage != GeometryStorage::Live || draw_range.start == 0)
+        {
             if let Some(attr) = geometry.attributes().get("position") {
                 draw_range = draw_range.start..std::cmp::min(attr.count, draw_range.end);
             } else if let Some(attr) = geometry.attributes().values().next() {
@@ -329,7 +417,7 @@ impl ResourceManager {
         let gpu_geo = GpuGeometry {
             asset_version,
             asset_identity,
-            extracted,
+            storage,
             layout_info: Arc::new(layout_info),
             layout_id,
             shader_defines: Arc::new(geometry.shader_defines().clone()),

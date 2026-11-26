@@ -701,9 +701,9 @@ impl TerrainLinearRenderRuntime {
                                 let handle = assets.geometries.add(geometry);
                                 let (asset, version, identity) =
                                     assets.geometries.get_entry_with_identity(handle).unwrap();
-                                if !resources.prepare_geometry_exact(
-                                    handle, &asset, version, identity, false,
-                                ) {
+                                if !resources
+                                    .prepare_immutable_geometry(handle, &asset, version, identity)
+                                {
                                     assets.geometries.remove(handle);
                                     entry.error = Some("linear geometry upload failed".into());
                                     break;

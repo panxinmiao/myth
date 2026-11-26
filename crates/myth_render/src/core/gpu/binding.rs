@@ -192,8 +192,8 @@ impl ResourceManager {
             return None;
         }
 
-        let buffers =
-            (has_morph_targets && gpu.extracted).then(|| gpu.extracted_morph_buffers(geometry));
+        let buffers = (has_morph_targets && gpu.owns_morph_storage())
+            .then(|| gpu.extracted_morph_buffers(geometry));
         Some(self.prepare_object_bindings_id(skeleton, morph, geometry, buffers.as_deref()))
     }
 

@@ -19,9 +19,8 @@ use myth_assets::{
 };
 use myth_core::NodeHandle;
 use myth_resources::{
-    BoundingBox, GeometryHandle, MaterialHandle, TerrainHandle, VertexFormat,
-    geometry::{Attribute, Geometry},
-    material::RenderableMaterialTrait,
+    BoundingBox, GeometryHandle, Material, MaterialHandle, TerrainHandle,
+    material::{RenderableMaterialTrait, TerrainMaterial},
 };
 use myth_scene::{OriginToken, Scene, SceneFrameId, camera::RenderCamera};
 use myth_terrain::{PageCoord, TerrainMaterialProfile, TerrainQueryError, TerrainQueryQuality};
@@ -276,7 +275,7 @@ pub struct TerrainActiveCutPage {
     pub z: i64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct TerrainFrameSnapshot {
     pub(crate) items: Vec<ExtractedRenderItem>,
     pub(crate) instances: Vec<ExtractedTerrainInstance>,
@@ -287,7 +286,7 @@ struct DrawPatch {
     geometry: GeometryHandle,
     material: MaterialHandle,
     bytes: u64,
-    blend: Option<(u64, usize)>,
+    morph_material: Option<Arc<Material>>,
     surface: Arc<PreparedTerrainMaterial>,
     uniform: (u64, u64),
     profile: TerrainMaterialProfile,
@@ -353,6 +352,73 @@ pub(crate) struct TerrainRenderRuntime {
 }
 
 impl TerrainRenderRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn still_admits(&self, instances: &[ExtractedTerrainInstance]) -> bool {
+        instances.iter().all(|instance| {
+            self.entries
+                .get(&(instance.scene_id, instance.owner))
+                .and_then(|entry| entry.active.as_ref())
+                .is_some_and(|active| {
+                    active.cut.generation == instance.cut_generation
+                        && active.cut.asset_identity == instance.asset_identity
+                })
+        })
+    }
+
+    /// Read the currently admitted surface cuts without polling a streamer,
+    /// selecting another LOD, advancing morph time or charging an upload.
+    pub(crate) fn extract_surfaces(
+        &self,
+        scene: &Scene,
+        assets: &AssetServer,
+        config: &TerrainRenderConfig,
+    ) -> Result<Option<TerrainFrameSnapshot>, String> {
+        if scene.terrain_instances.is_empty() || !config.is_enabled() {
+            return Ok(None);
+        }
+        let legacy = scene.terrain_owners_with_generated_meshes();
+        let mut frame = TerrainFrameSnapshot::default();
+        for (owner, _) in scene.terrain_instances.iter() {
+            if !scene.node(owner).is_some_and(|node| node.visible) {
+                continue;
+            }
+            let input = TerrainOwnerInput::capture(scene, owner, assets)
+                .ok_or("terrain owner disappeared during extraction")?;
+            let source = input
+                .current_source(assets)
+                .ok_or("terrain source is unavailable during extraction")?;
+            if source.root.content_refs.iter().any(|reference| {
+                (config.content.enabled
+                    && reference.kind == myth_terrain::content::CONTENT_REF_KIND)
+                    || (config.linear.enabled
+                        && reference.kind == myth_terrain::linear_content::LINEAR_CONTENT_REF_KIND)
+            }) {
+                return Err("terrain attachments require live streaming inputs".into());
+            }
+            if legacy.contains(&owner) {
+                continue;
+            }
+            let active = self
+                .entries
+                .get(&(scene.id(), owner))
+                .and_then(|entry| entry.active.as_ref())
+                .filter(|active| {
+                    self.assets
+                        .as_ref()
+                        .is_some_and(|domain| domain.same_namespace(assets))
+                        && active.cut.matches_input(&input, assets)
+                        && active.patches.iter().all(|patch| {
+                            patch.surface.is_current() && patch.profile == config.material_profile
+                        })
+                })
+                .ok_or("terrain surface requires a current resident cut on this renderer")?;
+            if !append_cut(&mut frame, active, assets) {
+                return Err("terrain cut assets changed during extraction".into());
+            }
+        }
+        Ok((!frame.instances.is_empty()).then_some(frame))
+    }
+
     pub(crate) fn raycast(
         &self,
         scene: &Scene,
@@ -713,13 +779,7 @@ impl TerrainRenderRuntime {
                 let uploaded_before = staging.patches.len();
                 while staging.patches.len() < staging.cut.patches.len() {
                     let patch = &staging.cut.patches[staging.patches.len()];
-                    let estimate = patch.geometry_bytes as u64
-                        + u64::from(
-                            patch
-                                .geometry
-                                .get_attribute("position")
-                                .map_or(0, |p| p.count),
-                        ) * 8;
+                    let estimate = patch.geometry_bytes as u64;
                     let occupied = self.allocated_bytes()
                         + entries.values().map(entry_bytes).sum::<u64>()
                         + entry
@@ -990,7 +1050,7 @@ impl TerrainRenderRuntime {
                     self.stats.morphing_pages += cut
                         .patches
                         .iter()
-                        .filter(|patch| patch.blend.is_some())
+                        .filter(|patch| patch.morph_material.is_some())
                         .count();
                 }
             }
@@ -1141,13 +1201,7 @@ fn prepare_patch(
     uniform_budget: u64,
     upload_budget: u64,
 ) -> Result<DrawPatch, PatchPrepareError> {
-    let estimate = patch.geometry_bytes as u64
-        + u64::from(
-            patch
-                .geometry
-                .get_attribute("position")
-                .map_or(0, |p| p.count),
-        ) * 8;
+    let estimate = patch.geometry_bytes as u64;
     // The material helper preflights source copies and generated atlases before
     // allocating. Propagate the remaining global allowances into that gate,
     // rather than checking only after the expensive temporary preparation.
@@ -1190,36 +1244,22 @@ fn prepare_patch(
         }
     }
     let material = surface.material;
-    let mut geometry = Geometry::new();
-    for (name, attribute) in patch.geometry.attributes() {
-        geometry.set_attribute(name, attribute.clone());
-    }
-    *geometry.index_attribute_mut() = patch.geometry.index_attribute().cloned();
-    geometry.topology = patch.geometry.topology;
-    geometry.draw_range = patch.geometry.draw_range.clone();
-    geometry.bounding_box = patch.geometry.bounding_box;
-    geometry.bounding_sphere = patch.geometry.bounding_sphere;
-    let blend = if geometry.get_attribute("terrain_morph_position").is_some() {
-        let count = geometry.get_attribute("position").unwrap().count as usize;
-        let attribute = Attribute::new_planar(&vec![[0.0f32; 2]; count], VertexFormat::Float32x2);
-        let id = attribute.buffer.id();
-        geometry.set_attribute("terrain_morph_blend", attribute);
-        Some((id, count))
-    } else {
-        None
-    };
-    let geometry = assets.geometries.add(geometry);
+    let morph_material = patch
+        .geometry
+        .get_attribute("terrain_morph_position")
+        .map(|_| Arc::clone(&material_asset));
+    let geometry = assets.geometries.add_shared(Arc::clone(&patch.geometry));
     let mut draw = DrawPatch {
         geometry,
         material,
         bytes: estimate,
-        blend,
+        morph_material,
         surface,
         uniform: uniform_info,
         profile: config.material_profile,
     };
     let (asset, version, identity) = assets.geometries.get_entry_with_identity(geometry).unwrap();
-    if !resources.prepare_geometry_exact(geometry, &asset, version, identity, false) {
+    if !resources.prepare_immutable_geometry(geometry, &asset, version, identity) {
         return Err(PatchPrepareError {
             message: "terrain geometry upload failed".into(),
             retire: Some(draw),
@@ -1249,6 +1289,9 @@ fn update_morph(
     budget: u64,
     uploaded: &mut u64,
 ) {
+    if active.alpha == 1.0 && active.previous_alpha == 1.0 {
+        return;
+    }
     let duration = active
         .cut
         .patches
@@ -1263,37 +1306,36 @@ fn update_morph(
     let bytes = active
         .patches
         .iter()
-        .filter_map(|patch| patch.blend)
-        .map(|(_, count)| count as u64 * 8)
+        .filter(|patch| patch.morph_material.is_some())
+        .map(|patch| patch.uniform.1)
         .sum::<u64>();
-    let alpha = if bytes <= budget {
-        desired
-    } else {
-        active.alpha
-    };
     if bytes == 0 {
         active.alpha = 1.0;
         active.previous_alpha = 1.0;
         return;
     }
-    if alpha == active.alpha && active.previous_alpha == alpha {
+    if desired == active.alpha && active.previous_alpha == desired {
         return;
     }
     if bytes > budget {
         return;
     }
-    for patch in &active.patches {
-        if let Some((id, count)) = patch.blend {
-            if let Some(buffer) = resources.get_gpu_buffer_by_cpu_id(id) {
-                let values = vec![[alpha, active.alpha]; count];
-                resources
-                    .queue
-                    .write_buffer(&buffer.buffer, 0, bytemuck::cast_slice(&values));
-            }
-        }
+    for material in active
+        .patches
+        .iter()
+        .filter_map(|patch| patch.morph_material.as_ref())
+    {
+        let terrain = material
+            .as_custom::<TerrainMaterial>()
+            .expect("generated terrain page uses TerrainMaterial");
+        terrain.set_morph_phase(desired, active.alpha);
+        let uniform = terrain.uniform_buffer();
+        terrain.with_uniform_bytes(&mut |bytes| {
+            resources.ensure_buffer_ref(&uniform, bytes);
+        });
     }
     active.previous_alpha = active.alpha;
-    active.alpha = alpha;
+    active.alpha = desired;
     *uploaded += bytes;
 }
 

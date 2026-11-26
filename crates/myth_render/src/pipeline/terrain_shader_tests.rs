@@ -11,7 +11,7 @@ use myth_resources::{
 #[test]
 fn terrain_pbr_prepass_shadow_and_morph_variants_validate() {
     for hdr in [false, true] {
-        for morph in [false, true] {
+        for (morph, vertex_blend) in [(false, false), (true, false), (true, true)] {
             for pass in ["main", "normal_velocity", "depth", "shadow"] {
                 let mut options = ShaderCompilationOptions::new();
                 for name in [
@@ -47,7 +47,11 @@ fn terrain_pbr_prepass_shadow_and_morph_variants_validate() {
                 if morph {
                     options.add_define("HAS_TERRAIN_MORPH_POSITION", "1");
                     options.add_define("HAS_TERRAIN_MORPH_NORMAL", "1");
-                    attributes.push_str("@location(3) terrain_morph_position:vec3f, @location(4) terrain_morph_normal:vec3f, @location(5) terrain_morph_blend:vec2f,");
+                    attributes.push_str("@location(3) terrain_morph_position:vec3f, @location(4) terrain_morph_normal:vec3f,");
+                }
+                if vertex_blend {
+                    options.add_define("HAS_TERRAIN_MORPH_BLEND", "1");
+                    attributes.push_str("@location(5) terrain_morph_blend:vec2f,");
                 }
                 options.inject_code(
                     "vertex_input_code",

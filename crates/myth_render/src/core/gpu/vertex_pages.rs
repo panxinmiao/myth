@@ -27,9 +27,8 @@ pub(super) struct VertexPageRegion {
 }
 
 impl VertexPageRegion {
-    /// An extracted stream which cannot share a page still owns immutable
-    /// storage. Its public buffer ID may be in use by another generation.
-    fn dedicated(device: &wgpu::Device, attr: &Attribute) -> Option<Arc<Self>> {
+    /// An immutable allocation whose size can be charged directly to its owner.
+    pub(super) fn dedicated(device: &wgpu::Device, attr: &Attribute) -> Option<Arc<Self>> {
         let data = attr.data.as_ref()?;
         if data.is_empty() || data.len() as u64 > device.limits().max_buffer_size {
             return None;
@@ -39,7 +38,7 @@ impl VertexPageRegion {
             attr.buffer.id(),
             data,
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
-            Some("Extracted vertex stream"),
+            Some("Immutable vertex stream"),
         );
         Some(Arc::new(Self {
             size: buffer.buffer.size(),

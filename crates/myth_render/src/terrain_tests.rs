@@ -15,6 +15,9 @@ mod terrain_gpu {
             Self::with_relief(false)
         }
         fn with_relief(relief: bool) -> Self {
+            Self::with_coverage(relief, myth_terrain::Coverage::Solid)
+        }
+        fn with_coverage(relief: bool, coverage: myth_terrain::Coverage) -> Self {
             let name = format!(
                 "myth-terrain-gpu-{}-{}",
                 std::process::id(),
@@ -27,7 +30,7 @@ mod terrain_gpu {
             std::fs::create_dir_all(&path).unwrap();
             let mut input = fixture_input(true);
             input.tile_origin = [-1_000_000_000, 1_000_000_000];
-            input.coverage.fill(0);
+            input.coverage.fill(coverage as u8);
             if !relief {
                 input.heights_m.fill(0.0);
             }
@@ -148,6 +151,515 @@ mod terrain_gpu {
             .chunks_exact(4)
             .filter(|p| p[1] > p[0].saturating_add(15) && p[1] > p[2].saturating_add(15))
             .count()
+    }
+
+    #[cfg(feature = "rdg_bench_support")]
+    mod detached_surface {
+        use super::super::render_publication::{depth_buffer, diff, read_buffer, read_depth};
+        use super::*;
+
+        fn prepare_scene(scene: &mut Scene, camera: NodeHandle) {
+            scene.ssao.set_enabled(false);
+            scene.bloom.set_enabled(false);
+            scene
+                .camera_mut(camera)
+                .unwrap()
+                .set_aa_mode(AntiAliasingMode::None);
+        }
+
+        fn time(tick: u64) -> FrameTime {
+            FrameTime {
+                time: tick as f32 / 60.0,
+                delta_time: 1.0 / 60.0,
+                frame_count: tick,
+            }
+        }
+
+        fn image(renderer: &mut Renderer, depth: &wgpu::Buffer) -> (Vec<u8>, Vec<u8>) {
+            (
+                renderer.readback_pixels().unwrap(),
+                read_buffer(renderer.device().unwrap(), depth),
+            )
+        }
+
+        fn peak_height(renderer: &Renderer, scene: &Scene, assets: &AssetServer) -> f64 {
+            renderer
+                .terrain_raycast(scene, assets, [17.0, 20.0, 19.0], [0.0, -1.0, 0.0], 100.0)
+                .unwrap()
+                .unwrap()
+                .position[1]
+        }
+
+        fn begin_lod_transition(
+            renderer: &mut Renderer,
+            scene: &mut Scene,
+            camera: NodeHandle,
+            assets: &AssetServer,
+        ) -> (u64, f64) {
+            let mut config = renderer.terrain_config().clone();
+            config.camera_focus.load_radius_m = 100.0;
+            config.camera_focus.unload_radius_m = 120.0;
+            config.camera_focus.max_error_pixels = 0.001;
+            config.runtime.morph_duration_s = 1.0;
+            config.max_upload_bytes_per_frame = 256 * 1024;
+            renderer.set_terrain_config(config.clone()).unwrap();
+            let start = settle(renderer, scene, camera, assets) + 1;
+            let initial = peak_height(renderer, scene, assets);
+            config.camera_focus.load_radius_m = 0.0;
+            config.camera_focus.unload_radius_m = 0.0;
+            config.camera_focus.max_error_pixels = 1e9;
+            renderer.set_terrain_config(config).unwrap();
+            scene
+                .edit_node(camera)
+                .set_position(32.0, 27.0, 90.0)
+                .look_at(Vec3::new(32.0, 0.0, 24.0));
+            (start, initial)
+        }
+
+        #[test]
+        fn detached_fully_holed_surface_submits_without_color_or_depth() {
+            let fixture = Fixture::with_coverage(false, myth_terrain::Coverage::Hole);
+            let (assets, mut scene, owner, camera) = fixture.scene();
+            prepare_scene(&mut scene, camera);
+            let mut renderer =
+                init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+            let depth = depth_buffer(&renderer);
+            let tick = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+            let frame = scene.publish_frame();
+            let eye = frame.scene().camera(camera).unwrap().sample();
+            let mut detached = ViewInstance::new();
+            renderer
+                .extract_view(&frame, &mut detached, &eye, &assets, time(tick))
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render_with_output()
+                .expect("an admitted empty surface submits");
+            let empty = image(&mut renderer, &depth);
+            assert_eq!(green_pixels(&empty.0), 0);
+            drop(frame);
+
+            scene.remove_node(owner);
+            let frame = scene.publish_frame();
+            let mut ordinary = ViewInstance::new();
+            renderer
+                .begin_view(&frame, &mut ordinary, &eye, &assets, time(tick + 1))
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render_with_output()
+                .unwrap();
+            let removed = image(&mut renderer, &depth);
+            assert_eq!(
+                diff(&empty.0, &removed.0),
+                0,
+                "a hole must leave every color pixel intact"
+            );
+            assert_eq!(
+                diff(&empty.1, &removed.1),
+                0,
+                "a hole must leave every depth pixel intact"
+            );
+        }
+
+        #[test]
+        fn detached_terrain_surface_retries_cold_and_replaced_generations() {
+            let original = Fixture::new();
+            let replacement = Fixture::with_relief(true);
+            let (assets, mut scene, owner, camera) = original.scene();
+            prepare_scene(&mut scene, camera);
+            let handle = scene.terrain_instance(owner).unwrap().asset;
+            let mut renderer =
+                init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+            let mut view = ViewInstance::new();
+            let mut old_image = None;
+            let mut old_height = None;
+            for generation in 0..2 {
+                if generation == 1 {
+                    tokio::runtime::Runtime::new()
+                        .unwrap()
+                        .block_on(
+                            assets.reload_terrain_async(
+                                handle,
+                                replacement.0.join("world.myth-terrain"),
+                            ),
+                        )
+                        .unwrap();
+                }
+                let frame = scene.publish_frame();
+                let eye = frame.scene().camera(camera).unwrap().sample();
+                let err = renderer
+                    .extract_view(&frame, &mut view, &eye, &assets, time(0))
+                    .err()
+                    .expect("selected terrain source has no matching resident cut");
+                assert!(err.to_string().contains("terrain"), "{err}");
+                assert_eq!(view.submission_serial(), generation);
+                drop(frame);
+                let tick = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+                let height = peak_height(&renderer, &scene, &assets);
+                let frame = scene.publish_frame();
+                let expected = renderer.readback_pixels().unwrap();
+                let receipt = renderer
+                    .extract_view(&frame, &mut view, &eye, &assets, time(tick))
+                    .unwrap()
+                    .render_with_output()
+                    .expect("retry draws the new ready cut");
+                assert_eq!(receipt.scene_frame, frame.id());
+                let actual = renderer.readback_pixels().unwrap();
+                assert_eq!(
+                    diff(&expected, &actual),
+                    0,
+                    "retry must draw the current generation"
+                );
+                assert!(green_pixels(&actual) > 200);
+                if let Some(previous_image) = old_image.replace(actual) {
+                    assert!(
+                        diff(&expected, &previous_image) > 0,
+                        "changed relief remained invisible"
+                    );
+                    assert!(height > old_height.unwrap() + 0.5);
+                }
+                old_height = Some(height);
+            }
+        }
+
+        #[test]
+        fn detached_terrain_surface_preserves_textured_pages_after_source_unload() {
+            use myth_resources::{ColorSpace, Image, ImageDimension, PixelFormat, Texture};
+
+            let fixture = Fixture::new();
+            let (assets, mut scene, owner, camera) = fixture.scene();
+            prepare_scene(&mut scene, camera);
+            let source = scene.terrain_instance(owner).unwrap().asset;
+            let source_image = assets.images.add(Image::new(
+                32,
+                32,
+                1,
+                ImageDimension::D2,
+                PixelFormat::Rgba8Unorm,
+                Some([48, 180, 32, 255].repeat(32 * 32)),
+            ));
+            let mut texture = Texture::new_2d(Some("detached terrain ground"), source_image);
+            texture.color_space = ColorSpace::Srgb;
+            let source_texture = assets.textures.add(texture);
+            let ground = assets
+                .materials
+                .add(PhysicalMaterial::new(Vec4::ONE).with_map(source_texture));
+            scene.edit_terrain_instance(owner, |instance| {
+                instance.material_bindings.insert("ground".into(), ground);
+            });
+            let mut renderer =
+                init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+            let depth = depth_buffer(&renderer);
+            let tick = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+            let frame = scene.publish_frame();
+            let id = frame.id();
+            let eye = frame.scene().camera(camera).unwrap().sample();
+            let mut ordinary = ViewInstance::new();
+            renderer
+                .begin_view(&frame, &mut ordinary, &eye, &assets, time(tick))
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render();
+            let expected = image(&mut renderer, &depth);
+            assert!(
+                green_pixels(&expected.0) > 200,
+                "authored texture must reach the terrain draw"
+            );
+            let mut detached = ViewInstance::new();
+            let frozen = renderer
+                .extract_view(&frame, &mut detached, &eye, &assets, time(tick))
+                .unwrap();
+            drop(frame);
+            // The producer owns the scene again while the consumer still holds this view.
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    scene.remove_node(owner);
+                    assets.remove_terrain(source);
+                    assets.materials.remove(ground);
+                    assets.textures.remove(source_texture);
+                    assets.images.remove(source_image);
+                });
+            });
+            let receipt = frozen
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render_with_output()
+                .expect("frozen textured terrain submits after unload");
+            assert_eq!(receipt.scene_frame, id);
+            let actual = image(&mut renderer, &depth);
+            assert_eq!(diff(&expected.0, &actual.0), 0, "detached terrain color");
+            assert_eq!(diff(&expected.1, &actual.1), 0, "detached terrain depth");
+            let next = scene.publish_frame();
+            renderer
+                .begin_view(&next, &mut ordinary, &eye, &assets, time(tick + 1))
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render();
+            let removed = image(&mut renderer, &depth);
+            assert_eq!(green_pixels(&removed.0), 0);
+            assert!(
+                diff(&expected.1, &removed.1) > 200,
+                "the removed surface wrote depth"
+            );
+        }
+
+        #[test]
+        fn detached_terrain_surface_batch_replays_an_inflight_lod_transition() {
+            let fixture = Fixture::with_relief(true);
+            let (assets, mut scene, owner, camera) = fixture.scene();
+            prepare_scene(&mut scene, camera);
+            let source = scene.terrain_instance(owner).unwrap().asset;
+            let mut renderer =
+                init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+            let depth = depth_buffer(&renderer);
+            let (start, initial) = begin_lod_transition(&mut renderer, &mut scene, camera, &assets);
+            let mut ordinary = ViewInstance::new();
+            let mut initial_depth = None;
+            let deadline = Instant::now() + Duration::from_secs(40);
+            for tick in start.. {
+                assert!(
+                    Instant::now() < deadline,
+                    "terrain did not enter a visible LOD transition"
+                );
+                let frame = scene.publish_frame();
+                let eye = frame.scene().camera(camera).unwrap().sample();
+                renderer
+                    .begin_view(&frame, &mut ordinary, &eye, &assets, time(tick))
+                    .unwrap()
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                    .render();
+                let current = peak_height(&renderer, frame.scene(), &assets);
+                if initial_depth.is_none() {
+                    initial_depth = Some(read_buffer(renderer.device().unwrap(), &depth));
+                }
+                if renderer.terrain_stats().morphing_pages == 0 || initial - current < 0.2 {
+                    continue;
+                }
+                let expected = image(&mut renderer, &depth);
+                assert!(
+                    diff(initial_depth.as_ref().unwrap(), &expected.1) > 0,
+                    "the stationary camera must see the partially morphed surface"
+                );
+                assert!(green_pixels(&expected.0) > 200);
+                // Check the ordinary GPU reference against the triangulated
+                // visual surface, so replaying the same wrong blend cannot pass.
+                let author = frame.scene().camera(camera).unwrap();
+                let camera_matrix = author.unjittered_view_projection_matrix();
+                let peak = camera_matrix.project_point3(Vec3::new(17.0, current as f32, 19.0));
+                let x = ((peak.x + 1.0) * 64.0).floor() as u32;
+                let y = ((1.0 - peak.y) * 64.0).floor() as u32;
+                assert!(x < 128 && y < 128);
+                let pixel = (128 * y + x) as usize * 4;
+                assert!(green_pixels(&expected.0[pixel..pixel + 4]) > 0);
+                let ray = author
+                    .screen_ray(
+                        glam::Vec2::new(x as f32 + 0.5, y as f32 + 0.5),
+                        glam::Vec2::splat(128.0),
+                    )
+                    .unwrap();
+                let hit = renderer
+                    .terrain_raycast(
+                        frame.scene(),
+                        &assets,
+                        ray.origin.as_dvec3().to_array(),
+                        ray.direction.as_dvec3().to_array(),
+                        250.0,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let sampled = f32::from_le_bytes(expected.1[pixel..pixel + 4].try_into().unwrap());
+                let projected = camera_matrix
+                    .project_point3(Vec3::from_array(hit.position.map(|v| v as f32)))
+                    .z;
+                assert!(
+                    (sampled - projected).abs() < 2e-7,
+                    "terrain depth {sampled} vs. visual ray {projected}"
+                );
+                let id = frame.id();
+                let mut views = [ViewInstance::new(), ViewInstance::new()];
+                let mut batch = renderer
+                    .extract_views(
+                        &frame,
+                        views.iter_mut().map(|view| (view, &eye)),
+                        &assets,
+                        time(tick),
+                    )
+                    .unwrap();
+                drop(frame);
+                scene.remove_node(owner);
+                assets.remove_terrain(source);
+                for index in [1, 0] {
+                    let output = batch
+                        .take_view(index)
+                        .unwrap()
+                        .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                        .render_with_output()
+                        .expect("each view replays the selected cut");
+                    assert_eq!(output.scene_frame, id);
+                    let actual = image(batch.renderer, &depth);
+                    assert_eq!(
+                        diff(&expected.0, &actual.0),
+                        0,
+                        "transition color for view {index}"
+                    );
+                    assert_eq!(
+                        diff(&expected.1, &actual.1),
+                        0,
+                        "transition depth for view {index}"
+                    );
+                }
+                break;
+            }
+        }
+
+        #[test]
+        fn detached_terrain_surface_owned_packet_requires_its_resident_pages() {
+            let fixture = Fixture::with_relief(true);
+            let (assets, mut scene, owner, camera) = fixture.scene();
+            prepare_scene(&mut scene, camera);
+            let source = scene.terrain_instance(owner).unwrap().asset;
+            let cube = scene.meshes.iter().next().unwrap().0;
+            let transparent = |color| {
+                let material = UnlitMaterial::new(color).with_alpha_mode(AlphaMode::Blend);
+                material.set_depth_write(false);
+                assets.materials.add(material)
+            };
+            scene.meshes.get_mut(cube).unwrap().material = transparent(Vec4::ZERO);
+            let companions = [crate::TransparentCompanion {
+                source: cube,
+                material: transparent(Vec4::new(0.05, 0.2, 1.0, 0.85)),
+            }];
+            let mut renderer =
+                init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+            let depth = depth_buffer(&renderer);
+            let (start, initial) = begin_lod_transition(&mut renderer, &mut scene, camera, &assets);
+            let deadline = Instant::now() + Duration::from_secs(40);
+            let phase = (start..)
+                .find(|&t| {
+                    assert!(Instant::now() < deadline, "never entered the visible morph");
+                    draw(&mut renderer, &mut scene, camera, &assets, t, 0);
+                    renderer.terrain_stats().morphing_pages > 0
+                        && initial - peak_height(&renderer, &scene, &assets) > 0.2
+                })
+                .unwrap();
+            let generation = renderer.terrain_stats().active_cuts[0].generation;
+            let before = peak_height(&renderer, &scene, &assets);
+            let mut producer = OwnedViewExtractor::default();
+            producer.enable_scene_stream();
+            let earlier = scene.publish_frame();
+            let camera_sample = earlier.scene().camera(camera).unwrap().sample();
+            let old_phase = renderer
+                .capture_resident_view(
+                    &mut producer,
+                    &earlier,
+                    &camera_sample,
+                    &assets,
+                    time(phase),
+                )
+                .unwrap();
+            drop(earlier);
+            let tick = phase + 2;
+            let mut ordinary = ViewInstance::new();
+            let frame = scene.publish_frame();
+            let id = frame.id();
+            let eye = frame.scene().camera(camera).unwrap().sample();
+            renderer
+                .begin_view(&frame, &mut ordinary, &eye, &assets, time(tick))
+                .unwrap()
+                .render();
+            let without_companion = renderer.readback_pixels().unwrap();
+            renderer
+                .begin_view(&frame, &mut ordinary, &eye, &assets, time(tick))
+                .unwrap()
+                .with_transparent_companions(&companions)
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render();
+            let expected = image(&mut renderer, &depth);
+            assert!(
+                diff(&without_companion, &expected.0) > 5,
+                "the companion must draw visible pixels"
+            );
+            assert!(green_pixels(&expected.0) > 200);
+            assert_eq!(
+                renderer.terrain_stats().active_cuts[0].generation,
+                generation
+            );
+            assert!(peak_height(&renderer, frame.scene(), &assets) < before);
+            let available = renderer
+                .capture_resident_view_with_transparent_companions(
+                    &mut producer,
+                    &frame,
+                    &eye,
+                    &assets,
+                    time(tick),
+                    &companions,
+                )
+                .unwrap();
+            drop(frame);
+            let next = scene.publish_frame();
+            assert_ne!(next.id(), id);
+            let packets = std::array::from_fn(|_| {
+                renderer
+                    .capture_resident_view(&mut producer, &next, &eye, &assets, time(tick + 1))
+                    .unwrap()
+            });
+            drop(next);
+            let (available, [different_device, retired]) = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        scene.remove_node(owner);
+                        assets.remove_terrain(source);
+                        assets.materials.remove(companions[0].material);
+                        (available, packets)
+                    })
+                    .join()
+                    .unwrap()
+            });
+            let mut replay = ViewInstance::new();
+            let output = renderer
+                .begin_snapshot_view(&mut replay, available)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render_with_output()
+                .unwrap();
+            assert_eq!(output.scene_frame, id);
+            let actual = image(&mut renderer, &depth);
+            assert_eq!(diff(&expected.0, &actual.0), 0, "owned terrain color");
+            assert_eq!(diff(&expected.1, &actual.1), 0, "owned terrain depth");
+            assert_eq!(replay.submission_serial(), 1);
+            let error = renderer
+                .begin_snapshot_view(&mut replay, old_phase)
+                .err()
+                .expect("the same cut no longer has the earlier morph uniforms");
+            assert!(error.to_string().contains("terrain"), "{error}");
+            assert_eq!(replay.output(), Some(output));
+            let mut other =
+                init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+            let mut cold = ViewInstance::new();
+            let error = other
+                .begin_snapshot_view(&mut cold, different_device)
+                .err()
+                .expect("another renderer has never admitted these pages");
+            assert!(error.to_string().contains("terrain"), "{error}");
+            assert_eq!(cold.submission_serial(), 0);
+            let next = scene.publish_frame();
+            renderer
+                .begin_view(&next, &mut ordinary, &eye, &assets, time(tick + 1))
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render();
+            assert_eq!(renderer.terrain_stats().active_pages, 0);
+            let removed = image(&mut renderer, &depth);
+            assert_eq!(green_pixels(&removed.0), 0);
+            assert!(diff(&expected.1, &removed.1) > 200);
+            let error = renderer
+                .begin_snapshot_view(&mut replay, retired)
+                .err()
+                .expect("retired pages cannot satisfy a new owned submission");
+            assert!(error.to_string().contains("terrain"), "{error}");
+            assert_eq!(replay.submission_serial(), 1);
+            assert_eq!(replay.output(), Some(output));
+            assert_eq!(replay.last_submitted_scene_frame(), Some(id));
+            assert_eq!(diff(&removed.0, &renderer.readback_pixels().unwrap()), 0);
+        }
     }
 
     #[test]
@@ -1017,7 +1529,7 @@ mod terrain_gpu {
     #[test]
     fn limited_uploads_and_rapid_focus_changes_preserve_visible_morph_continuity() {
         let fixture = Fixture::with_relief(true);
-        let (assets, mut scene, _, camera) = fixture.scene();
+        let (assets, mut scene, owner, camera) = fixture.scene();
         let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
         let mut config = renderer.terrain_config().clone();
         config.camera_focus.load_radius_m = 100.0;
@@ -1038,6 +1550,8 @@ mod terrain_gpu {
         let mut previous = initial;
         let mut min_height = initial;
         let mut morph_started = false;
+        let mut measured_upload = false;
+        let mut last_activation = renderer.terrain_stats().cut_activations;
         let mut staged_frames = 0;
         let mut changed_frames = 0;
         let deadline = Instant::now() + Duration::from_secs(40);
@@ -1077,6 +1591,43 @@ mod terrain_gpu {
             assert!(stats.upload_bytes_this_frame <= config.max_upload_bytes_per_frame);
             staged_frames += usize::from(stats.staged_pages > 0);
             let current = height(&renderer, &scene);
+            if !measured_upload
+                && stats.cut_activations == last_activation
+                && stats.staged_pages == 0
+                && stats.morphing_pages > 0
+                && current < previous - 0.001
+            {
+                let scene = &renderer
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .render_frame
+                    .extracted_scene;
+                let mut pages = Vec::new();
+                for row in scene
+                    .render_items
+                    .iter()
+                    .filter(|row| row.node_handle == owner)
+                {
+                    let geometry = assets.geometries.get(row.geometry).unwrap();
+                    if let Some(endpoint) = geometry.get_attribute("terrain_morph_position") {
+                        assert!(geometry.get_attribute("terrain_morph_blend").is_none());
+                        let material = assets.materials.get(row.material).unwrap();
+                        pages.push((
+                            endpoint.count,
+                            material.as_renderable().uniform_buffer().size(),
+                        ));
+                    }
+                }
+                assert_eq!(pages.len(), stats.morphing_pages);
+                let expected: u64 = pages.iter().map(|&(_, bytes)| bytes as u64).sum();
+                assert_eq!(stats.upload_bytes_this_frame, expected);
+                eprintln!(
+                    "terrain morph (vertices, uniform bytes)={pages:?} upload_bytes={expected}"
+                );
+                measured_upload = true;
+            }
+            last_activation = stats.cut_activations;
             assert!(
                 (current - previous).abs() < 0.12,
                 "visible vertex jumped during rapid focus changes: {previous} -> {current}; {stats:?}"
@@ -1096,6 +1647,10 @@ mod terrain_gpu {
         assert!(
             staged_frames > 0,
             "upload cap must exercise incremental staging"
+        );
+        assert!(
+            measured_upload,
+            "expected a frame uploading only page morphs"
         );
         assert!(
             min_height < initial - 0.5,

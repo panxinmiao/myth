@@ -1,5 +1,5 @@
-//! Immutable page material. Authoring stays in the Scene's PhysicalMaterial
-//! bindings; this compiled four-layer material is a generated rendering asset.
+//! Generated page material. Layer bindings stay fixed while the render owner
+//! publishes the selected LOD phase with the page's primary uniform.
 use std::any::Any;
 
 use glam::{Vec3, Vec4};
@@ -31,7 +31,7 @@ pub struct TerrainPbrUniforms {
     pub macro_strength: f32,
     pub reserved: f32,
     pub macro_uv: Vec4,
-    /// Current source count, previous source count, reserved, reserved.
+    /// Current and previous source counts, then current and previous morph phases.
     pub weight_fields: Vec4,
     pub weight_rects: UniformArray<Vec4, 32>,
     pub weight_meta: UniformArray<Vec4, 32>,
@@ -70,6 +70,14 @@ impl TerrainMaterial {
             textures,
         }
     }
+
+    /// Publishes the current and previous LOD phases together for color, depth and velocity.
+    pub fn set_morph_phase(&self, current: f32, previous: f32) {
+        let _publication = self.publication.write();
+        let mut uniforms = self.uniforms.write();
+        uniforms.weight_fields.z = current;
+        uniforms.weight_fields.w = previous;
+    }
 }
 impl MaterialTrait for TerrainMaterial {
     fn as_any(&self) -> &dyn Any {
@@ -80,6 +88,9 @@ impl MaterialTrait for TerrainMaterial {
     }
 }
 impl RenderableMaterialTrait for TerrainMaterial {
+    fn supports_extracted_rendering(&self) -> bool {
+        true
+    }
     fn publication_gate(&self) -> &MaterialPublicationGate {
         &self.publication
     }

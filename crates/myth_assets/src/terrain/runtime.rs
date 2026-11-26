@@ -5,8 +5,8 @@ use super::{
     source::index_memory_reservation,
     terrain_error,
     tessellation::{
-        MeshData, adjacent, build_meshes, mesh_geometry_bytes, mesh_index_capacity,
-        mesh_vertex_capacity, mesh_workspace_bytes,
+        MORPH_ENDPOINT_BYTES, MORPH_VERTEX_BYTES, MeshData, adjacent, build_meshes,
+        mesh_geometry_bytes, mesh_index_capacity, mesh_vertex_capacity, mesh_workspace_bytes,
     },
 };
 use crate::{AssetReadCancellation, AssetServer};
@@ -1130,7 +1130,7 @@ async fn prepare_cut(
                 "terrain_morph_normal",
                 Attribute::new_planar(&normals, wgpu::VertexFormat::Float32x3),
             );
-            bytes += mesh.positions.len() * 32;
+            bytes += mesh.positions.len() * MORPH_ENDPOINT_BYTES;
         }
         geometry_bytes = geometry_bytes
             .checked_add(bytes)
@@ -1221,13 +1221,13 @@ async fn prepare_cut(
                 .patches
                 .iter()
                 .map(|p| {
-                    p.surface_positions.len() * 64
+                    p.surface_positions.len() * MORPH_VERTEX_BYTES
                         + p.geometry
                             .index_attribute()
                             .map_or(0, |i| i.count as usize * 4)
                 })
                 .sum();
-            let common_geometry = common_vertices * 64 + common_indices * 4;
+            let common_geometry = common_vertices * MORPH_VERTEX_BYTES + common_indices * 4;
             let stage_geometry = common_geometry
                 .checked_add(final_geometry)
                 .ok_or_else(|| terrain_error("terrain transition geometry overflow"))?;
@@ -1479,7 +1479,7 @@ fn coarsening_transition(
         mesh.normals = normals;
         let mut geometry = mesh.geometry(None);
         install_morph(&mut geometry, &from_positions, &from_normals);
-        let bytes = mesh.positions.len() * 64
+        let bytes = mesh.positions.len() * MORPH_VERTEX_BYTES
             + geometry
                 .index_attribute()
                 .map_or(0, |indices| indices.count as usize * 4);
@@ -1515,7 +1515,7 @@ fn coarsening_transition(
         install_morph(&mut geometry, &positions, &normals);
         patch.geometry = Arc::new(geometry);
         patch.morph_duration_s = duration;
-        patch.geometry_bytes = patch.surface_positions.len() * 64
+        patch.geometry_bytes = patch.surface_positions.len() * MORPH_VERTEX_BYTES
             + patch
                 .geometry
                 .index_attribute()

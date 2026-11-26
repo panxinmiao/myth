@@ -7,6 +7,11 @@ use myth_resources::geometry::{Attribute, Geometry};
 use myth_terrain::{Coverage, PageCoord, Root, SurfaceSample, sample_page_height};
 use std::{collections::BTreeMap, sync::Arc};
 
+// Position, normal and UV. Morph pages add the previous position and normal.
+const VERTEX_BYTES: usize = 32;
+pub(super) const MORPH_ENDPOINT_BYTES: usize = 24;
+pub(super) const MORPH_VERTEX_BYTES: usize = VERTEX_BYTES + MORPH_ENDPOINT_BYTES;
+
 pub(crate) struct MeshData {
     pub coord: PageCoord,
     pub page: Arc<TerrainPage>,
@@ -21,7 +26,7 @@ pub(crate) struct MeshData {
 
 impl MeshData {
     pub fn bytes(&self) -> usize {
-        self.positions.len() * 32 + self.indices.len() * 4
+        self.positions.len() * VERTEX_BYTES + self.indices.len() * 4
     }
     pub fn geometry(&self, positions: Option<&[[f32; 3]]>) -> Geometry {
         let mut geometry = Geometry::new();
@@ -62,7 +67,11 @@ fn mesh_capacities(n: usize) -> Result<(usize, usize)> {
 pub(crate) fn mesh_geometry_bytes(n: usize, pages: usize, morph: bool) -> Result<usize> {
     let (vertices, indices) = mesh_capacities(n)?;
     vertices
-        .checked_mul(if morph { 64 } else { 32 })
+        .checked_mul(if morph {
+            MORPH_VERTEX_BYTES
+        } else {
+            VERTEX_BYTES
+        })
         .and_then(|bytes| bytes.checked_add(indices * 4))
         .and_then(|bytes| bytes.checked_mul(pages))
         .ok_or_else(|| terrain_error("terrain geometry reservation overflow"))

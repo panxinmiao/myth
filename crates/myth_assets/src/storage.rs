@@ -327,9 +327,14 @@ impl<H: Key, T> AssetStorage<H, T> {
 
     /// Inserts a fully-loaded resource and returns its handle.
     pub fn add(&self, asset: impl Into<T>) -> H {
+        self.add_shared(Arc::new(asset.into()))
+    }
+
+    /// Registers an already shared allocation with a new handle and storage identity.
+    pub fn add_shared(&self, asset: Arc<T>) -> H {
         let mut guard = self.inner.write();
         let slot = AssetSlot::Loaded(AssetEntry {
-            asset: Arc::new(asset.into()),
+            asset,
             version: 1,
             identity: Self::allocate_identity(),
         });

@@ -196,6 +196,85 @@ fn fs() -> @location(0) vec4<f32> {
 }
 
 #[test]
+fn immutable_draw_streams_keep_the_same_residency_across_view_types() {
+    let context = pollster::block_on(SharedTestContext::new_headless(
+        &RendererInitConfig::default(),
+        &RendererSettings::default(),
+        8,
+        8,
+        None,
+    ))
+    .expect("headless GPU context required");
+    let mut resources = ResourceManager::new(context.device.clone(), context.queue.clone(), 1);
+    let handle = GeometryHandle::from(KeyData::from_ffi((1u64 << 32) | 1));
+
+    for extra_usage in [false, true] {
+        let mut geometry = triangle(0.25, false);
+        geometry.set_indices(&[0, 2, 1]);
+        if extra_usage {
+            geometry.get_attribute_mut("position").unwrap().buffer.usage |=
+                wgpu::BufferUsages::STORAGE;
+            geometry
+                .index_attribute_mut()
+                .as_mut()
+                .unwrap()
+                .buffer
+                .usage |= wgpu::BufferUsages::STORAGE;
+        }
+        let identity = if extra_usage { 12 } else { 11 };
+        assert!(!resources.has_immutable_geometry(handle, 7, identity));
+        assert!(resources.prepare_immutable_geometry(handle, &geometry, 7, identity));
+        assert!(resources.has_immutable_geometry(handle, 7, identity));
+        assert!(!resources.has_immutable_geometry(handle, 8, identity));
+        assert!(!resources.has_immutable_geometry(handle, 7, identity + 1));
+        // Three vec3 vertices and three u16 indices (padded from six to eight bytes).
+        // The first owner pays only for its streams, even on a fresh renderer.
+        assert_eq!(resources.geometry_cache_stats(), (1, 36 + 8));
+        let original = resources.get_geometry(handle).unwrap();
+        let layout = original.layout_info.clone();
+        let vertices = freeze(&resources, 1);
+        let indices = original.index_buffer.as_ref().unwrap().3;
+        let first_index = original.index_first;
+
+        for extracted in [true, false, true] {
+            assert!(resources.prepare_geometry_exact(handle, &geometry, 7, identity, extracted));
+            assert_eq!(resources.geometry_cache_stats(), (1, 36 + 8));
+            let gpu = resources.get_geometry(handle).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&gpu.layout_info, &layout));
+            assert_eq!(gpu.vertex_buffer_ids, [vertices.physical_id]);
+            assert_eq!(gpu.vertex_buffer_ranges[0], vertices.range);
+            assert_eq!(gpu.index_buffer.as_ref().unwrap().3, indices);
+            assert_eq!(gpu.index_first, first_index);
+        }
+
+        let expected = geometry
+            .get_attribute("position")
+            .unwrap()
+            .data
+            .clone()
+            .unwrap();
+        geometry.update_attribute_region("position", 0, &[[-1.0f32, -1.0, 0.75]]);
+        assert!(resources.prepare_geometry_exact(handle, &geometry, 8, identity, false));
+        assert!(!resources.has_immutable_geometry(handle, 8, identity));
+        assert!(!resources.has_immutable_geometry(handle, 7, identity));
+        assert_ne!(freeze(&resources, 1).physical_id, vertices.physical_id);
+        assert_eq!(copied_vertex_bytes(&resources, &[&vertices]), *expected);
+    }
+
+    // A fully holed surface still publishes its vertices and an empty index list.
+    let mut empty = triangle(0.25, false);
+    empty.set_indices_u32(&[]);
+    assert!(resources.prepare_immutable_geometry(handle, &empty, 9, 13));
+    for extracted in [false, true] {
+        assert!(resources.prepare_geometry_exact(handle, &empty, 9, 13, extracted));
+        let gpu = resources.get_geometry(handle).unwrap();
+        assert!(gpu.index_buffer.is_none());
+        assert_eq!(gpu.draw_range, 0..0);
+        assert_eq!(resources.geometry_cache_stats(), (1, 36));
+    }
+}
+
+#[test]
 fn extracted_interleaved_streams_validate_one_payload_and_preserve_live_buffer_identity() {
     let context = pollster::block_on(SharedTestContext::new_headless(
         &RendererInitConfig::default(),

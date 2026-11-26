@@ -169,6 +169,11 @@ impl ExtractedViewInputs {
         }
     }
 
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    pub(crate) fn assets(&self) -> &ExtractedAssets {
+        &self.assets
+    }
+
     pub(crate) fn frame_id(&self) -> SceneFrameId {
         self.id
     }
@@ -197,10 +202,6 @@ impl ExtractedViewInputs {
         #[cfg(feature = "3dgs")]
         if !scene.gaussian_instances.is_empty() {
             return Err("Gaussian rendering requires live streaming inputs".into());
-        }
-        #[cfg(feature = "terrain")]
-        if !scene.terrain_instances.is_empty() {
-            return Err("terrain rendering requires live streaming inputs".into());
         }
         Ok(())
     }

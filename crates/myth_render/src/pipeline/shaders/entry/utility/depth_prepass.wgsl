@@ -46,12 +46,9 @@ $$ else
 fn vs_main(in: VertexInput, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 $$ endif
     var out: VertexOutput;
+    {$ include 'modules/geometry/terrain_morph_phase' $}
     $$ if USE_TERRAIN_MATERIAL and OUTPUT_NORMAL
-        $$ if HAS_TERRAIN_MORPH_POSITION
-    out.terrain_phase = in.terrain_morph_blend.x;
-        $$ else
-    out.terrain_phase = 1.0;
-        $$ endif
+    out.terrain_phase = terrain_morph_phase.x;
     $$ endif
 
     var local_position = vec3<f32>(in.position.xyz);
@@ -65,12 +62,12 @@ $$ endif
     $$ endif
 
     $$ if HAS_TERRAIN_MORPH_POSITION
-    local_position = mix(in.terrain_morph_position, in.position.xyz, in.terrain_morph_blend.x);
+    local_position = mix(in.terrain_morph_position, in.position.xyz, terrain_morph_phase.x);
         $$ if HAS_VELOCITY_TARGET
-    prev_local_position = mix(in.terrain_morph_position, in.position.xyz, in.terrain_morph_blend.y);
+    prev_local_position = mix(in.terrain_morph_position, in.position.xyz, terrain_morph_phase.y);
         $$ endif
         $$ if OUTPUT_NORMAL and HAS_NORMAL and HAS_TERRAIN_MORPH_NORMAL
-    local_normal = normalize(mix(in.terrain_morph_normal, in.normal.xyz, in.terrain_morph_blend.x));
+    local_normal = normalize(mix(in.terrain_morph_normal, in.normal.xyz, terrain_morph_phase.x));
         $$ endif
     $$ endif
 
