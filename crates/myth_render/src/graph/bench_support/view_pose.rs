@@ -5,7 +5,7 @@ use myth_resources::{GeometryHandle, MaterialHandle, Mesh};
 use myth_scene::{NodeHandle, SkeletonKey, skeleton::Skeleton};
 use slotmap::KeyData;
 
-use crate::graph::view_pose::ViewPoseHistory;
+use crate::graph::view_pose::{ExtractedMorph, ViewPoseHistory};
 
 /// One animated mesh and skeleton, with reusable last-submitted view storage.
 pub struct ViewPoseBenchHarness {
@@ -58,7 +58,8 @@ impl ViewPoseBenchHarness {
         self.mesh.set_morph_target_influence(0, position);
         self.skeleton.joint_matrices.write()[0] = Mat4::from_translation(Vec3::splat(position));
         self.view.begin_attempt(1, false);
-        self.view.prepare_morph(self.node, &self.mesh);
+        let morph = ExtractedMorph::capture(&self.mesh, 1, 1);
+        self.view.prepare_morph(self.node, &morph);
         self.view.prepare_skin(self.skin, &self.skeleton);
         let count = self.view.morph_buffer(self.node).unwrap().read().count;
         let joints = self
@@ -70,9 +71,10 @@ impl ViewPoseBenchHarness {
             .len();
         self.view.commit_source(
             self.node,
-            Some(&self.mesh),
+            Some(&morph),
             Some((self.skin, (&self.skeleton).into())),
         );
+        self.view.finish_morph_submission();
         assert!(!self.mesh.morph_uniforms.is_initialized());
         (count, joints)
     }

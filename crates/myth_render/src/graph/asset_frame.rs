@@ -474,6 +474,7 @@ impl GeometryFrameStore {
                 &record.asset,
                 record.key.asset_version,
                 record.key.asset_identity,
+                assets.is_extracted(),
             ) {
                 continue;
             }
@@ -1145,6 +1146,7 @@ mod tests {
             geometry_index_format: Some(wgpu::IndexFormat::Uint32),
             geometry_index_count: 3,
             geometry_has_morph_targets: false,
+            morph: None,
             geometry_has_vertex_attributes: true,
             geometry_has_instanced_attributes: false,
             material_asset_version: 0,

@@ -16,7 +16,7 @@ use myth_resources::uniforms::{
     DynamicModelUniforms, EnvironmentUniforms, MorphUniforms, RenderStateUniforms,
 };
 
-use crate::core::binding::Bindings;
+use crate::core::binding::define_geometry_bindings;
 use crate::graph::view_pose::SkinBuffers;
 use myth_resources::builder::{Binding, BindingDesc};
 use myth_resources::{BindingResource, ResourceBuilder, WgslStructName};
@@ -184,15 +184,17 @@ impl ResourceManager {
         if has_morph_targets {
             self.ensure_buffer(morph?);
         }
-        if !self.get_geometry(geometry_handle).is_some_and(|gpu| {
-            (gpu.asset_version, gpu.asset_identity)
-                == (geometry_asset_version, geometry_asset_identity)
-                && gpu.version == geometry.structure_version()
-        }) {
+        let gpu = self.resources.geometry_mut(geometry_handle)?;
+        if (gpu.asset_version, gpu.asset_identity)
+            != (geometry_asset_version, geometry_asset_identity)
+            || gpu.version != geometry.structure_version()
+        {
             return None;
         }
 
-        Some(self.prepare_object_bindings_id(skeleton, morph, geometry))
+        let buffers =
+            (has_morph_targets && gpu.extracted).then(|| gpu.extracted_morph_buffers(geometry));
+        Some(self.prepare_object_bindings_id(skeleton, morph, geometry, buffers.as_deref()))
     }
 
     fn prepare_object_bindings_id(
@@ -200,6 +202,7 @@ impl ResourceManager {
         skeleton: Option<SkinBuffers<'_>>,
         morph: Option<&CpuBuffer<MorphUniforms>>,
         geometry: &Geometry,
+        extracted_morph_buffers: Option<&[Option<BufferRef>; 3]>,
     ) -> u64 {
         let has_morph_targets = geometry.has_morph_targets();
         let is_rigid = skeleton.is_none() && !has_morph_targets;
@@ -238,6 +241,7 @@ impl ResourceManager {
             morph,
             geometry,
             has_morph_targets,
+            extracted_morph_buffers,
             rigid_l0_key,
         )
     }
@@ -257,6 +261,7 @@ impl ResourceManager {
         morph: Option<&CpuBuffer<MorphUniforms>>,
         geometry: &Geometry,
         has_morph_targets: bool,
+        extracted_morph_buffers: Option<&[Option<BufferRef>; 3]>,
         rigid_l0_key: Option<RigidObjectBindGroupL0Key>,
     ) -> u64 {
         let is_rigid = rigid_l0_key.is_some();
@@ -281,7 +286,7 @@ impl ResourceManager {
                 ShaderStages::VERTEX,
             );
         }
-        geometry.define_bindings(&mut builder);
+        define_geometry_bindings(geometry, &mut builder, extracted_morph_buffers);
         debug_assert!(
             !is_rigid || (builder.bindings.len() == 1 && builder.bindings[0].name == "model"),
             "rigid Object Group 2 must remain the canonical model-only interface"

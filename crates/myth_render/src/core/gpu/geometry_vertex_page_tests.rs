@@ -25,7 +25,7 @@ fn freeze(resources: &ResourceManager, slot: u32) -> FrozenVertex {
 
 fn prepare(resources: &mut ResourceManager, slot: u32, geometry: &Geometry, identity: u64) {
     let handle = GeometryHandle::from(KeyData::from_ffi((1u64 << 32) | u64::from(slot)));
-    assert!(resources.prepare_geometry_exact(handle, geometry, 7, identity));
+    assert!(resources.prepare_geometry_exact(handle, geometry, 7, identity, false));
 }
 
 fn triangle(z: f32, shared: bool) -> Geometry {
@@ -193,6 +193,35 @@ fn fs() -> @location(0) vec4<f32> {
     );
     resources.queue.submit([encoder.finish()]);
     map_bytes(resources, &readback)
+}
+
+#[test]
+fn extracted_interleaved_streams_validate_one_payload_and_preserve_live_buffer_identity() {
+    let context = pollster::block_on(SharedTestContext::new_headless(
+        &RendererInitConfig::default(),
+        &RendererSettings::default(),
+        8,
+        8,
+        None,
+    ))
+    .expect("headless GPU context required");
+    let mut resources = ResourceManager::new(context.device.clone(), context.queue.clone(), 1);
+    let mut geometry = triangle(0.0, false);
+    let mut normal = geometry.get_attribute("position").unwrap().clone();
+    let original = normal.data.as_ref().unwrap().as_ref().clone();
+    normal.data = Some(std::sync::Arc::new(original));
+    geometry.set_attribute("normal", normal);
+    let handle = GeometryHandle::from(KeyData::from_ffi((1u64 << 32) | 1));
+
+    assert!(resources.prepare_geometry_exact(handle, &geometry, 7, 11, false));
+    let public = freeze(&resources, 1);
+    assert!(resources.prepare_geometry_exact(handle, &geometry, 7, 11, true));
+    assert_ne!(freeze(&resources, 1).physical_id, public.physical_id);
+    assert!(resources.prepare_geometry_exact(handle, &geometry, 7, 11, false));
+    assert_eq!(freeze(&resources, 1).physical_id, public.physical_id);
+
+    geometry.update_attribute_region("normal", 0, &[[0.0f32, 1.0, 0.0]]);
+    assert!(!resources.prepare_geometry_exact(handle, &geometry, 8, 12, true));
 }
 
 #[test]

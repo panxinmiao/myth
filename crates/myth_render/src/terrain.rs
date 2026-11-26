@@ -1150,7 +1150,7 @@ fn prepare_patch(
         profile: config.material_profile,
     };
     let (asset, version, identity) = assets.geometries.get_entry_with_identity(geometry).unwrap();
-    if !resources.prepare_geometry_exact(geometry, &asset, version, identity) {
+    if !resources.prepare_geometry_exact(geometry, &asset, version, identity, false) {
         return Err(PatchPrepareError {
             message: "terrain geometry upload failed".into(),
             retire: Some(draw),
@@ -1276,6 +1276,7 @@ fn append_cut(
             geometry_index_format: None,
             geometry_index_count: 0,
             geometry_has_morph_targets: false,
+            morph: None,
             geometry_has_vertex_attributes: false,
             geometry_has_instanced_attributes: false,
             material_asset_version: material.version,

@@ -360,10 +360,10 @@ impl SceneSourcePrepareStore {
     pub(crate) fn materialize(
         &mut self,
         scene: &impl ComposerScene,
+        extracted_scene: &ExtractedScene,
         resource_manager: &mut ResourceManager,
         view_poses: &mut ViewPoseHistory,
         geometry_frames: GeometryFrameResolver<'_>,
-        material_plans: MaterialPlanResolver<'_>,
     ) {
         assert_eq!(
             self.phase,
@@ -410,24 +410,19 @@ impl SceneSourcePrepareStore {
                 continue;
             };
             let has_morph_targets = geometry.asset.has_morph_targets();
-            let commits_morph_history = if has_morph_targets {
-                let Some(mesh) = scene
-                    .live_scene()
-                    .and_then(|scene| scene.mesh(recipe.node_handle))
+            if has_morph_targets {
+                let Some(morph) = extracted_scene
+                    .render_item(recipe.extracted_source.index())
+                    .and_then(|item| item.morph.as_deref())
                 else {
                     continue;
                 };
-                let Some(material) = material_plans.material(recipe.material) else {
-                    continue;
-                };
-                if (mesh.geometry, mesh.material) != (geometry.key.handle, material.handle()) {
+                let key = geometry.key;
+                if !morph.matches_geometry(key.handle, key.asset_version, key.asset_identity) {
                     continue;
                 }
-                view_poses.prepare_morph(recipe.node_handle, mesh);
-                !mesh.morph_target_influences().is_empty()
-            } else {
-                false
-            };
+                view_poses.prepare_morph(recipe.node_handle, morph);
+            }
             let skin_buffers = if let Some(key) = recipe.skeleton {
                 let Some(buffers) = scene
                     .skin(key)
@@ -441,7 +436,7 @@ impl SceneSourcePrepareStore {
             } else {
                 None
             };
-            let commits_deformation_history = skin_buffers.is_some() || commits_morph_history;
+            let commits_deformation_history = skin_buffers.is_some() || has_morph_targets;
             let morph_buffer = has_morph_targets
                 .then(|| view_poses.morph_buffer(recipe.node_handle))
                 .flatten();

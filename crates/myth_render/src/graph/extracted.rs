@@ -1,20 +1,19 @@
 //! Render Extract Phase
 //!
-//! Before rendering begins, extract the minimal CPU data needed for the current
-//! frame. Physical draw preparation is a later explicit step while Composer
-//! still owns the Scene borrow.
+//! Extract CPU-side inputs for a scene publication. Physical draw preparation
+//! consumes the selected geometry and morph weights from each render item.
 //!
 //! # Design Principles
 //! - Only copy "minimal data" needed for rendering, don't copy actual Mesh/Material resources
 //! - Extract ALL active meshes without frustum culling (culling is deferred to the Cull phase)
-//! - Use Copy types to minimize overhead
+//! - Share immutable pose data across views
 //! - Carry cache IDs to avoid repeated lookups each frame
 //! - Single source of truth: one `render_items` list consumed by all `RenderView`s
 
-use std::sync::LazyLock;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use glam::{Mat4, Vec3};
 
@@ -27,6 +26,7 @@ use crate::graph::render_world::{
     RenderWorldFullRebuildReason, RenderWorldSourceUpdate, RenderWorldSyncPlan,
     RenderWorldSyncStats, node_order,
 };
+use crate::graph::view_pose::ExtractedMorph;
 use bitflags::{Flags, bitflags};
 use myth_assets::storage::AssetEntry;
 use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
@@ -283,6 +283,8 @@ pub struct ExtractedRenderItem {
     pub(crate) geometry_index_format: Option<wgpu::IndexFormat>,
     pub(crate) geometry_index_count: u32,
     pub(crate) geometry_has_morph_targets: bool,
+    /// Selected author weights for this mesh and geometry generation.
+    pub(crate) morph: Option<Arc<ExtractedMorph>>,
     pub(crate) geometry_has_vertex_attributes: bool,
     pub(crate) geometry_has_instanced_attributes: bool,
     pub(crate) material_asset_version: u32,
@@ -1393,6 +1395,7 @@ impl ExtractedScene {
                                         material_facts,
                                         capture_gpu_driven_facts,
                                         None,
+                                        None,
                                     )
                                 {
                                     self.render_world_inserted_items.push(item);
@@ -1458,6 +1461,7 @@ impl ExtractedScene {
                         material_facts,
                         capture_gpu_driven_facts,
                         Some(previous_item.prev_world_matrix),
+                        previous_item.morph.as_ref(),
                     ) else {
                         if refresh_membership {
                             self.render_world_removed_indices.push(source.index());
@@ -1480,6 +1484,14 @@ impl ExtractedScene {
                     }
 
                     let mut change_flags = RenderWorldChangeFlags::empty();
+                    let morph_changed = match (&previous_item.morph, &next_item.morph) {
+                        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    if morph_changed {
+                        change_flags.insert(RenderWorldChangeFlags::MORPH);
+                    }
                     if previous_item.world_matrix != next_item.world_matrix
                         || previous_item.world_aabb.min != next_item.world_aabb.min
                         || previous_item.world_aabb.max != next_item.world_aabb.max
@@ -2348,6 +2360,7 @@ impl ExtractedScene {
                 facts,
                 capture_gpu_driven_facts,
                 previous,
+                None,
             ) {
                 render_items.push(item);
             } else {
@@ -2375,14 +2388,11 @@ impl ExtractedScene {
             let Some(extracted_source) = render_lists.extracted_source(frame_source) else {
                 continue;
             };
-            let Some(item) = self.render_items.get(extracted_source.index()) else {
+            let Some(item) = self.render_item(extracted_source.index()) else {
                 continue;
             };
-            let mesh = scene
-                .live_scene()
-                .and_then(|scene| scene.meshes.get(item.node_handle));
             let skeleton = item.skeleton.and_then(|key| Some((key, scene.skin(key)?)));
-            view_poses.commit_source(item.node_handle, mesh, skeleton);
+            view_poses.commit_source(item.node_handle, item.morph.as_deref(), skeleton);
         }
     }
 
@@ -2557,6 +2567,7 @@ fn extract_render_item(
     material_facts: CoherentMaterialFacts,
     capture_gpu_driven_facts: bool,
     submitted_previous: Option<Mat4>,
+    previous_morph: Option<&Arc<ExtractedMorph>>,
 ) -> Option<ExtractedRenderItem> {
     if !mesh.visible || !node.visible {
         return None;
@@ -2653,6 +2664,13 @@ fn extract_render_item(
             false,
         )
     };
+    let morph = geometry_has_morph_targets.then(|| {
+        let selected = ExtractedMorph::capture(mesh, geometry.version, geometry.identity);
+        match previous_morph {
+            Some(previous) if previous.same_current(&selected) => Arc::clone(previous),
+            _ => Arc::new(selected),
+        }
+    });
     Some(ExtractedRenderItem {
         node_handle,
         world_matrix,
@@ -2667,6 +2685,7 @@ fn extract_render_item(
         geometry_index_format,
         geometry_index_count,
         geometry_has_morph_targets,
+        morph,
         geometry_has_vertex_attributes,
         geometry_has_instanced_attributes,
         material_asset_version: material.version,

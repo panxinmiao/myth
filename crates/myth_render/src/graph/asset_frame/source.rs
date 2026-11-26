@@ -241,12 +241,13 @@ pub(crate) struct ExtractedAssets {
 struct SceneAssetRequirements {
     geometries: FxHashMap<GeometryHandle, (u32, u64)>,
     materials: FxHashMap<MaterialHandle, (u32, u64, u64)>,
+    morph_rows: Vec<usize>,
 }
 
 impl SceneAssetRequirements {
     fn collect<'a>(items: impl Iterator<Item = &'a ExtractedRenderItem>) -> Result<Self, String> {
         let mut result = Self::default();
-        for item in items {
+        for (index, item) in items.enumerate() {
             if item
                 .material_classification
                 .contains(MaterialClassification::USES_TRANSMISSION)
@@ -263,6 +264,9 @@ impl SceneAssetRequirements {
             let seen_material = result.materials.entry(item.material).or_insert(material);
             if *seen_geometry != geometry || *seen_material != material {
                 return Err("conflicting mesh asset generations during extraction".into());
+            }
+            if item.geometry_has_morph_targets {
+                result.morph_rows.push(index);
             }
         }
         Ok(result)
@@ -351,8 +355,16 @@ impl ExtractedAssets {
         recipes: &mut ExtractedMaterialRecipes,
         batch: Option<&mut ExtractedAssetBatch>,
     ) -> Result<Self, String> {
-        let required = SceneAssetRequirements::collect(items.iter().chain(companions))?;
-        Self::capture_required(source, &[&required], recipes, view_texture, batch, None)
+        let required = SceneAssetRequirements::collect(items.iter())?;
+        Self::capture_required(
+            source,
+            (&required, items),
+            companions,
+            recipes,
+            view_texture,
+            batch,
+            None,
+        )
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -377,36 +389,28 @@ impl ExtractedAssets {
             .as_ref()
             .expect("mesh dependencies captured")
             .1;
-        if companions.is_empty() {
-            Self::capture_required(
-                source,
-                &[ordinary],
-                recipes,
-                view_texture,
-                None,
-                Some(&mut cached.textures),
-            )
-        } else {
-            let companions = SceneAssetRequirements::collect(companions.iter())?;
-            Self::capture_required(
-                source,
-                &[ordinary, &companions],
-                recipes,
-                view_texture,
-                None,
-                Some(&mut cached.textures),
-            )
-        }
+        Self::capture_required(
+            source,
+            (ordinary, items),
+            companions,
+            recipes,
+            view_texture,
+            None,
+            Some(&mut cached.textures),
+        )
     }
 
     fn capture_required(
         source: &AssetServer,
-        required: &[&SceneAssetRequirements],
+        ordinary: (&SceneAssetRequirements, &[ExtractedRenderItem]),
+        companions: &[ExtractedRenderItem],
         recipes: &mut ExtractedMaterialRecipes,
         view_texture: Option<TextureHandle>,
         mut batch: Option<&mut ExtractedAssetBatch>,
         retained_textures: Option<&mut RetainedTextureSelection>,
     ) -> Result<Self, String> {
+        let companion_assets = SceneAssetRequirements::collect(companions.iter())?;
+        let required = [ordinary, (&companion_assets, companions)];
         let epochs = || {
             [
                 source.geometries.global_version(),
@@ -420,34 +424,46 @@ impl ExtractedAssets {
             &source.geometries,
             required
                 .iter()
-                .flat_map(|set| set.geometries.keys().copied()),
+                .flat_map(|(set, _)| set.geometries.keys().copied()),
         );
         let materials = select(
             &source.materials,
             required
                 .iter()
-                .flat_map(|set| set.materials.keys().copied()),
+                .flat_map(|(set, _)| set.materials.keys().copied()),
         );
         for geometry in geometries.values() {
             let geometry = geometry
                 .loaded()
                 .ok_or("geometry is unavailable during extraction")?
                 .asset();
-            if geometry.has_morph_targets()
-                || geometry.attributes().values().any(|a| a.data.is_none())
-                || geometry.index_attribute().is_some_and(|a| a.data.is_none())
-            {
-                return Err(
-                    "extracted meshes require CPU-backed geometry without morph targets".into(),
-                );
+            if !cpu_backed_geometry_streams(geometry) {
+                return Err("extracted meshes require CPU-backed vertex and index data covering their draw layout".into());
+            }
+            if geometry.morph_target_count() != 0 && !cpu_backed_morph_targets(geometry) {
+                return Err("extracted morph targets require complete CPU storage data".into());
             }
         }
 
         recipes.select(&materials)?;
-        for set in required {
+        for (set, items) in required {
             for (&handle, &expected) in &set.geometries {
                 if stamp(&geometries[&handle]) != Some(expected) {
                     return Err("mesh geometry changed since scene extraction".into());
+                }
+            }
+            for &index in &set.morph_rows {
+                let item = &items[index];
+                let geometry = geometries[&item.geometry].loaded().unwrap().asset();
+                if !item.morph.as_ref().is_some_and(|pose| {
+                    pose.fits_target_layout(
+                        geometry.morph_target_count(),
+                        geometry.morph_vertex_count(),
+                    )
+                }) {
+                    return Err(
+                        "mesh morph weights do not fit the selected geometry targets".into(),
+                    );
                 }
             }
             for (&handle, &(version, identity, pipeline)) in &set.materials {
@@ -505,6 +521,108 @@ impl ExtractedAssets {
             recipes: Arc::clone(&recipes.entries),
         })
     }
+}
+
+fn cpu_backed_geometry_streams(geometry: &Geometry) -> bool {
+    let attributes = geometry.attributes();
+    let indices = geometry.index_attribute();
+    let count = if let Some(indices) = indices {
+        let required = u64::from(indices.count) * indices.format.byte_size() as u64;
+        if !indices.buffer.usage.contains(wgpu::BufferUsages::INDEX)
+            || required > indices.buffer.size as u64
+            || indices
+                .data
+                .as_ref()
+                .is_none_or(|data| required > data.len() as u64)
+        {
+            return false;
+        }
+        Some(indices.count)
+    } else {
+        attributes
+            .get("position")
+            .or_else(|| attributes.values().next())
+            .map(|attr| attr.count)
+    };
+    let range = &geometry.draw_range;
+    let end = if range.end == u32::MAX {
+        count.unwrap_or(0)
+    } else {
+        range.end
+    };
+    if range.start > end || indices.is_some_and(|indices| end > indices.count) {
+        return false;
+    }
+    let draws_vertices = indices.map_or(range.start < end, |indices| indices.count != 0);
+    attributes.values().all(|attr| {
+        let Some(data) = attr.data.as_ref() else {
+            return false;
+        };
+        let width = attr.format.size();
+        let Some(first_end) = attr.offset.checked_add(width) else {
+            return false;
+        };
+        if (draws_vertices && attr.count == 0)
+            || !attr.buffer.usage.contains(wgpu::BufferUsages::VERTEX)
+            || !attr.offset.is_multiple_of(width.min(4))
+            || !attr.stride.is_multiple_of(4)
+            || (attr.stride != 0 && first_end > attr.stride)
+        {
+            return false;
+        }
+        // Zero stride broadcasts one value. Instance streams advance only per instance.
+        if indices.is_none()
+            && attr.step_mode == wgpu::VertexStepMode::Vertex
+            && attr.stride != 0
+            && end > attr.count
+        {
+            return false;
+        }
+        // Attribute::update_data may resize the backing vector. Its actual
+        // bytes, including interleaved offsets and padding, define this upload.
+        let required = if attr.count == 0 {
+            Some(attr.offset)
+        } else {
+            u64::from(attr.count - 1)
+                .checked_mul(attr.stride)
+                .and_then(|last| last.checked_add(first_end))
+        };
+        required.is_some_and(|required| required <= data.len() as u64)
+    })
+}
+
+// Position, normal and tangent displacements use three floats per vertex per target.
+// Only Geometry's packed streams are used by the draw, including after asset removal.
+fn cpu_backed_morph_targets(geometry: &Geometry) -> bool {
+    let Some(size) = (geometry.morph_vertex_count() as usize)
+        .checked_mul(geometry.morph_target_count() as usize)
+        .and_then(|n| n.checked_mul(size_of::<[f32; 3]>()))
+    else {
+        return false;
+    };
+    size != 0
+        && geometry.morph_position_buffer.is_some()
+        && [
+            (
+                &geometry.morph_position_buffer,
+                geometry.morph_position_bytes(),
+            ),
+            (&geometry.morph_normal_buffer, geometry.morph_normal_bytes()),
+            (
+                &geometry.morph_tangent_buffer,
+                geometry.morph_tangent_bytes(),
+            ),
+        ]
+        .into_iter()
+        .all(|(buffer, bytes)| match (buffer, bytes) {
+            (Some(buffer), Some(bytes)) => {
+                buffer.usage.contains(wgpu::BufferUsages::STORAGE)
+                    && buffer.size == size
+                    && bytes.len() == size
+            }
+            (None, None) => true,
+            _ => false,
+        })
 }
 
 fn select_view_textures(
@@ -677,6 +795,150 @@ impl<H: Key, T> AssetRead<'_, H, T> {
 mod tests {
     use super::*;
     use myth_resources::{PhysicalMaterial, UnlitMaterial};
+
+    #[test]
+    fn detached_geometry_validates_padded_vertex_layout_draw_bounds_and_index_role() {
+        use myth_resources::geometry::Attribute;
+        let mut geometry = Geometry::new();
+        // Two float3 positions, offset four, stride twenty, no final padding.
+        let mut position =
+            Attribute::new_from_owned_bytes(vec![0; 36], wgpu::VertexFormat::Float32x3, 20, 2);
+        position.offset = 4;
+        geometry.set_attribute("position", position);
+        let mut constant = Attribute::new_planar(&[[0.0f32; 3]], wgpu::VertexFormat::Float32x3);
+        constant.stride = 0;
+        geometry.set_attribute("normal", constant);
+        geometry.draw_range = 1..u32::MAX;
+        assert!(cpu_backed_geometry_streams(&geometry));
+        let position = geometry.get_attribute_mut("position").unwrap();
+        Arc::make_mut(position.data.as_mut().unwrap())
+            .pop()
+            .unwrap();
+        assert!(!cpu_backed_geometry_streams(&geometry));
+        let position = geometry.get_attribute_mut("position").unwrap();
+        Arc::make_mut(position.data.as_mut().unwrap()).push(0);
+        geometry.draw_range = 0..3;
+        assert!(!cpu_backed_geometry_streams(&geometry));
+        geometry.draw_range = 0..2;
+        let position = geometry.get_attribute_mut("position").unwrap();
+        position.offset = u64::MAX;
+        assert!(!cpu_backed_geometry_streams(&geometry));
+        let position = geometry.get_attribute_mut("position").unwrap();
+        position.offset = 4;
+        position.buffer.usage = wgpu::BufferUsages::STORAGE;
+        assert!(!cpu_backed_geometry_streams(&geometry));
+        geometry.get_attribute_mut("position").unwrap().buffer.usage |= wgpu::BufferUsages::VERTEX;
+        geometry.set_indices(&[0, 1, 0]);
+        assert!(cpu_backed_geometry_streams(&geometry));
+        let indices = geometry.index_attribute_mut().as_mut().unwrap();
+        Arc::make_mut(indices.data.as_mut().unwrap()).pop().unwrap();
+        assert!(!cpu_backed_geometry_streams(&geometry));
+        let indices = geometry.index_attribute_mut().as_mut().unwrap();
+        Arc::make_mut(indices.data.as_mut().unwrap()).push(0);
+        geometry.index_attribute_mut().as_mut().unwrap().buffer.size = 5;
+        assert!(!cpu_backed_geometry_streams(&geometry));
+        let indices = geometry.index_attribute_mut().as_mut().unwrap();
+        indices.buffer.size = 6;
+        indices.buffer.usage = wgpu::BufferUsages::STORAGE;
+        assert!(!cpu_backed_geometry_streams(&geometry));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retained_morph_capture_rechecks_mesh_stride_and_accepts_partial_weights() {
+        let assets = AssetServer::new();
+        let mut scene = myth_scene::Scene::new();
+        scene.ssao.set_enabled(false);
+        let mut geometry = Geometry::new_box(1.0, 1.0, 1.0);
+        let vertices = geometry.get_attribute("position").unwrap().count;
+        geometry
+            .set_morph_storage_data(
+                2,
+                vertices,
+                Some(vec![0.0; 6 * vertices as usize]),
+                None,
+                None,
+            )
+            .unwrap();
+        let material = assets.materials.add(UnlitMaterial::new(glam::Vec4::ONE));
+        let node = scene.add_mesh(myth_resources::Mesh::new(
+            assets.geometries.add(geometry),
+            material,
+        ));
+        let camera = myth_scene::camera::Camera::new_perspective(45.0, 1.0, 0.1).sample();
+        let mut producer = crate::OwnedViewExtractor::default();
+        producer.enable_scene_stream();
+        for (weights, stride, accepted) in [
+            (0, 0, true),
+            (1, vertices, true),
+            (2, vertices + 1, false),
+            (3, vertices, false),
+            (2, vertices, true),
+        ] {
+            scene
+                .mesh_mut(node)
+                .unwrap()
+                .init_morph_targets(weights, stride);
+            let result =
+                producer.capture(&scene.publish_frame(), &camera, &assets, Default::default());
+            if accepted {
+                assert!(
+                    result.is_ok(),
+                    "rejected {weights} weights at stride {stride}"
+                );
+            } else {
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("do not fit the selected geometry targets")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extracted_morph_geometry_requires_cpu_data_for_every_bound_stream() {
+        let assets = AssetServer::new();
+        let handle = assets.geometries.reserve();
+        let select = |geometry| {
+            assets.geometries.insert_ready(handle, geometry);
+            let (_, version, identity) = assets.geometries.get_entry_with_identity(handle).unwrap();
+            let mut required = SceneAssetRequirements::default();
+            required.geometries.insert(handle, (version, identity));
+            ExtractedAssets::capture_required(
+                &assets,
+                (&required, &[]),
+                &[],
+                &mut ExtractedMaterialRecipes::default(),
+                None,
+                None,
+                None,
+            )
+        };
+        let make = || {
+            let mut geometry = Geometry::new();
+            geometry
+                .set_morph_storage_data(1, 1, Some(vec![0.25, 0.0, 0.0]), None, None)
+                .unwrap();
+            geometry
+        };
+        let mut missing = make();
+        missing.morph_normal_buffer = Some(BufferRef::new(12, wgpu::BufferUsages::STORAGE, None));
+        assert!(select(missing).is_err());
+        let mut truncated = make();
+        truncated.morph_position_buffer.as_mut().unwrap().size = 4;
+        assert!(select(truncated).is_err());
+
+        let captured = select(make()).unwrap();
+        assets.geometries.remove(handle);
+        let owned = captured.geometries[&handle].loaded().unwrap().asset();
+        assert_eq!(
+            owned.morph_position_bytes().unwrap(),
+            bytemuck::bytes_of(&[0.25_f32, 0.0, 0.0])
+        );
+    }
 
     #[test]
     fn pending_material_selection_keeps_its_texture_after_rebinding() {

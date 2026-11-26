@@ -4776,10 +4776,10 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::SourceMaterialize);
                     storage.scene_source_prepare.materialize(
                         &self.ctx.scene,
+                        self.ctx.extracted_scene,
                         self.ctx.resource_manager,
                         self.ctx.view_poses,
                         storage.geometry_frames.resolver(),
-                        storage.material_plans.resolver(),
                     );
                 }
                 #[cfg(feature = "rdg_bench_support")]
@@ -5279,6 +5279,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 self.ctx.render_lists,
                 &graph.storage.draw_plans,
             );
+            self.ctx.view_poses.finish_morph_submission();
             #[cfg(not(target_arch = "wasm32"))]
             self.ctx
                 .view_poses

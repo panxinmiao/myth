@@ -531,6 +531,7 @@ impl TerrainContentRenderRuntime {
                         geometry_index_format: geometry.index_attribute().map(|a| a.format),
                         geometry_index_count: geometry.index_attribute().map_or(0, |a| a.count),
                         geometry_has_morph_targets: false,
+                        morph: None,
                         geometry_has_vertex_attributes: !geometry.attributes().is_empty(),
                         geometry_has_instanced_attributes: false,
                         material_asset_version: material.version,

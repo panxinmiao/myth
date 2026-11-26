@@ -1,5 +1,6 @@
 use std::ops::Deref;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use smallvec::SmallVec;
 use uuid::Uuid;
@@ -165,10 +166,29 @@ fn collect_current_morph_targets(
 /// accessible on Mesh, while render-view history remains external.
 #[derive(Debug, Clone, Default)]
 struct MorphState {
+    writer: MorphWriterId,
+    weights: Arc<[f32]>,
     previous_influences: Vec<f32>,
     revision: u64,
     generation: u64,
     update_frames: u8,
+}
+
+/// Cloned meshes can independently produce the same numerical revision.
+#[derive(Debug)]
+struct MorphWriterId(Arc<u64>);
+
+impl Default for MorphWriterId {
+    fn default() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self(Arc::new(NEXT_ID.fetch_add(1, Ordering::Relaxed)))
+    }
+}
+
+impl Clone for MorphWriterId {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -189,10 +209,6 @@ pub struct Mesh {
 
     // Render Order
     pub render_order: i32,
-
-    /// Current authored weights stay inline so packing can borrow their slice
-    /// without resolving the optional metadata and legacy history state.
-    morph_target_influences: Vec<f32>,
 
     /// Present only after explicit Morph initialization, including an empty
     /// target set whose generation and vertex count still need to be retained.
@@ -224,7 +240,6 @@ impl Mesh {
             cast_shadows: true,
             receive_shadows: true,
             render_order: 0,
-            morph_target_influences: Vec::new(),
             morph: None,
             morph_uniforms: LazyMorphUniformBuffer::default(),
         }
@@ -233,7 +248,19 @@ impl Mesh {
     /// Returns the morph target influences as a slice
     #[inline]
     pub fn morph_target_influences(&self) -> &[f32] {
-        &self.morph_target_influences
+        self.morph.as_ref().map_or(&[], |morph| &*morph.weights)
+    }
+
+    /// Shares the exact authored weights with a renderer until its view is consumed.
+    #[doc(hidden)]
+    pub fn share_morph_target_influences(&self) -> Option<Arc<[f32]>> {
+        self.morph.as_ref().map(|morph| Arc::clone(&morph.weights))
+    }
+
+    /// Vertex stride used to address each target's displacement data.
+    #[doc(hidden)]
+    pub fn morph_vertex_count(&self) -> u32 {
+        self.morph_uniforms.vertex_count
     }
 
     /// Content revision for view-owned deformation history.
@@ -241,6 +268,12 @@ impl Mesh {
     #[must_use]
     pub fn morph_revision(&self) -> u64 {
         self.morph.as_ref().map_or(0, |morph| morph.revision)
+    }
+
+    /// Identity and lifetime of this mesh's weight writer across revisions.
+    #[doc(hidden)]
+    pub fn morph_weight_writer(&self) -> Option<&Arc<u64>> {
+        self.morph.as_ref().map(|morph| &morph.writer.0)
     }
 
     /// Changes when the target set is replaced, invalidating every view's history.
@@ -262,7 +295,7 @@ impl Mesh {
     /// should be called after loading geometry
     pub fn init_morph_targets(&mut self, target_count: u32, vertex_count: u32) {
         let morph = self.morph.get_or_insert_with(Box::default);
-        self.morph_target_influences = vec![0.0; target_count as usize];
+        morph.weights = std::iter::repeat_n(0.0, target_count as usize).collect();
         // Legacy immediate-render history is materialized only by its explicit
         // compatibility API. Normal rendering owns this storage per view.
         morph.previous_influences.clear();
@@ -278,9 +311,8 @@ impl Mesh {
     /// Calls this at the end of each frame to latch current morph target influences into the "previous" cache.
     pub fn latch_previous_morph_weights(&mut self) {
         if let Some(morph) = self.morph.as_mut() {
-            morph
-                .previous_influences
-                .clone_from(&self.morph_target_influences);
+            morph.previous_influences.clear();
+            morph.previous_influences.extend_from_slice(&morph.weights);
         }
     }
 
@@ -289,10 +321,8 @@ impl Mesh {
         let Some(morph) = self.morph.as_mut() else {
             return;
         };
-        if index < self.morph_target_influences.len()
-            && self.morph_target_influences[index].to_bits() != weight.to_bits()
-        {
-            self.morph_target_influences[index] = weight;
+        if index < morph.weights.len() && morph.weights[index].to_bits() != weight.to_bits() {
+            Arc::make_mut(&mut morph.weights)[index] = weight;
             morph.revision = morph.revision.wrapping_add(1);
             morph.update_frames = 2;
         }
@@ -303,9 +333,9 @@ impl Mesh {
         let Some(morph) = self.morph.as_mut() else {
             return;
         };
-        let len = weights.len().min(self.morph_target_influences.len());
-        if self.morph_target_influences[..len] != weights[..len] {
-            self.morph_target_influences[..len].copy_from_slice(&weights[..len]);
+        let len = weights.len().min(morph.weights.len());
+        if morph.weights[..len] != weights[..len] {
+            Arc::make_mut(&mut morph.weights)[..len].copy_from_slice(&weights[..len]);
             morph.revision = morph.revision.wrapping_add(1);
             // Once changed, we must update the GPU buffer for 2 consecutive frames!
             // Frame 1: Push the new current weights to GPU.
@@ -324,7 +354,7 @@ impl Mesh {
         let Some(morph) = self.morph.as_ref() else {
             return;
         };
-        if self.morph_target_influences.is_empty() || morph.update_frames == 0 {
+        if morph.weights.is_empty() || morph.update_frames == 0 {
             return;
         }
         let mut packed = self.morph_uniforms.write();
@@ -337,15 +367,28 @@ impl Mesh {
     /// it with the last successfully submitted weights of their own view.
     #[doc(hidden)]
     pub fn pack_morph_uniforms(&self, previous_weights: &[f32], packed: &mut MorphUniforms) {
-        packed.vertex_count = self.morph_uniforms.vertex_count;
+        Self::pack_morph_weights(
+            self.morph_vertex_count(),
+            self.morph_target_influences(),
+            previous_weights,
+            packed,
+        );
+    }
+
+    /// Packs one published pose against the previous weights of a particular view.
+    #[doc(hidden)]
+    pub fn pack_morph_weights(
+        vertex_count: u32,
+        current_weights: &[f32],
+        previous_weights: &[f32],
+        packed: &mut MorphUniforms,
+    ) {
+        packed.vertex_count = vertex_count;
 
         let mut active_targets = ActiveMorphTargets::new();
 
-        let active_memberships_match = collect_current_morph_targets(
-            self.morph_target_influences(),
-            previous_weights,
-            &mut active_targets,
-        );
+        let active_memberships_match =
+            collect_current_morph_targets(current_weights, previous_weights, &mut active_targets);
 
         packed.count = active_targets.len() as u32;
         packed.flags = 0;
@@ -404,13 +447,12 @@ impl Mesh {
         let Some(morph) = self.morph.as_mut() else {
             return;
         };
-        if self.morph_target_influences.is_empty() || morph.update_frames == 0 {
+        if morph.weights.is_empty() || morph.update_frames == 0 {
             return;
         }
         morph.update_frames -= 1;
-        morph
-            .previous_influences
-            .clone_from(&self.morph_target_influences);
+        morph.previous_influences.clear();
+        morph.previous_influences.extend_from_slice(&morph.weights);
     }
 
     /// Packs and immediately commits morph history.

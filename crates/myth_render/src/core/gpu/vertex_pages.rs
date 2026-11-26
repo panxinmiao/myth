@@ -1,4 +1,4 @@
-//! Immutable, explicitly static vertex uploads sharing physical GPU pages.
+//! Immutable vertex uploads for static streams and independently extracted views.
 //!
 //! Draws bind the original stream's exact slice, so every vertex and morph ID
 //! remains geometry-local. Pages only append and never resize/recycle regions.
@@ -27,6 +27,29 @@ pub(super) struct VertexPageRegion {
 }
 
 impl VertexPageRegion {
+    /// An extracted stream which cannot share a page still owns immutable
+    /// storage. Its public buffer ID may be in use by another generation.
+    fn dedicated(device: &wgpu::Device, attr: &Attribute) -> Option<Arc<Self>> {
+        let data = attr.data.as_ref()?;
+        if data.is_empty() || data.len() as u64 > device.limits().max_buffer_size {
+            return None;
+        }
+        let buffer = GpuBuffer::new(
+            device,
+            attr.buffer.id(),
+            data,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
+            Some("Extracted vertex stream"),
+        );
+        Some(Arc::new(Self {
+            size: buffer.buffer.size(),
+            page: Arc::new(VertexPage { buffer }),
+            offset: 0,
+            stamp: stamp(&attr.buffer),
+            source: Arc::downgrade(data),
+        }))
+    }
+
     pub(super) fn buffer(&self) -> &wgpu::Buffer {
         &self.page.buffer.buffer
     }
@@ -47,6 +70,19 @@ impl VertexPageRegion {
                     .as_ref()
                     .is_some_and(|data| Arc::ptr_eq(&old, data))
             })
+    }
+
+    /// Interleaved attributes resolve to a single vertex binding. Separate
+    /// CPU allocations may describe that binding when their bytes agree.
+    pub(super) fn matches_interleaved_stream(&self, attribute: &Attribute) -> bool {
+        self.stamp == stamp(&attribute.buffer)
+            && self
+                .source
+                .upgrade()
+                .zip(attribute.data.as_ref())
+                .is_some_and(|(old, data)| {
+                    Arc::ptr_eq(&old, data) || old.as_slice() == data.as_slice()
+                })
     }
 
     pub(super) fn same_allocation(&self, other: &Self) -> bool {
@@ -88,6 +124,21 @@ impl VertexPagePool {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         attribute: &Attribute,
+        extracted: bool,
+    ) -> Option<Arc<VertexPageRegion>> {
+        let region = self.share(device, queue, attribute);
+        if extracted && region.is_none() {
+            VertexPageRegion::dedicated(device, attribute)
+        } else {
+            region
+        }
+    }
+
+    fn share(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        attribute: &Attribute,
     ) -> Option<Arc<VertexPageRegion>> {
         let allowed = wgpu::BufferUsages::VERTEX
             | wgpu::BufferUsages::COPY_DST
@@ -95,8 +146,8 @@ impl VertexPagePool {
         let source = attribute.data.as_ref()?;
         let size = u64::try_from(attribute.buffer.size).ok()?;
         let page_size = PAGE_BYTES.min(device.limits().max_buffer_size) & !3;
-        // Other usages may have independent GPU writers/readers. Incomplete,
-        // oversized or unaligned payloads retain the original upload path.
+        // Live extra usages can have other GPU writers. Such streams and
+        // oversized or unaligned payloads need standalone storage.
         if size == 0
             || size > page_size
             || size % 4 != 0

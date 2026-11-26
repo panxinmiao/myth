@@ -4339,6 +4339,7 @@ mod tests {
             geometry_index_format: Some(wgpu::IndexFormat::Uint32),
             geometry_index_count: 36,
             geometry_has_morph_targets: false,
+            morph: None,
             geometry_has_vertex_attributes: true,
             geometry_has_instanced_attributes: false,
             material_asset_version: 21,

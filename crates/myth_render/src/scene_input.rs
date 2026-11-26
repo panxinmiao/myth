@@ -180,9 +180,6 @@ impl ExtractedViewInputs {
                 "selection, world markers and helper overlays require live scene inputs".into(),
             );
         }
-        if !scene.morph_weights.is_empty() {
-            return Err("morph pose extraction requires live scene inputs".into());
-        }
         #[cfg(feature = "3dgs")]
         if !scene.gaussian_instances.is_empty() {
             return Err("Gaussian rendering requires live streaming inputs".into());

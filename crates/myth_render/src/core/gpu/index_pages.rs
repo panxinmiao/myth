@@ -33,6 +33,36 @@ pub(super) struct IndexPageRegion {
 }
 
 impl IndexPageRegion {
+    /// The standalone fallback for an immutable index payload outside the
+    /// page pool's supported sizes, usages or budget.
+    fn dedicated(device: &wgpu::Device, indices: &IndexAttribute) -> Option<Arc<Self>> {
+        let source = indices.data.as_ref()?;
+        let len = (indices.count as usize).checked_mul(indices.format.byte_size())?;
+        let data = source.get(..len)?;
+        if data.is_empty() || data.len() as u64 > device.limits().max_buffer_size {
+            return None;
+        }
+        let buffer = GpuBuffer::new(
+            device,
+            indices.buffer.id(),
+            data,
+            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_SRC,
+            Some("Extracted index stream"),
+        );
+        Some(Arc::new(Self {
+            #[cfg(feature = "terrain")]
+            allocation_bytes: buffer.buffer.size(),
+            page: Arc::new(IndexPage {
+                buffer,
+                format: indices.format,
+            }),
+            first_index: 0,
+            stamp: index_stamp(indices),
+            count: indices.count,
+            source: Arc::downgrade(source),
+        }))
+    }
+
     pub(super) fn buffer(&self) -> &wgpu::Buffer {
         &self.page.buffer.buffer
     }
@@ -88,9 +118,24 @@ impl IndexPagePool {
     }
 
     /// Upload one exact CPU payload without changing its index values.
-    /// Unsupported, oversized or budget-exceeding inputs keep the existing
-    /// private-buffer path. Padding belongs to this region, not its draw count.
+    /// Live inputs outside the page budget use their author-addressed buffer.
+    /// Extracted inputs get immutable standalone storage in that case.
     pub(super) fn allocate(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        indices: &IndexAttribute,
+        extracted: bool,
+    ) -> Option<Arc<IndexPageRegion>> {
+        let region = self.share(device, queue, indices);
+        if extracted && region.is_none() {
+            IndexPageRegion::dedicated(device, indices)
+        } else {
+            region
+        }
+    }
+
+    fn share(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,

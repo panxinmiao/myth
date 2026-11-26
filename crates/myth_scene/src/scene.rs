@@ -2942,7 +2942,13 @@ impl Scene {
                         && let Some(child_mesh) =
                             self.meshes.inner_mut_for(self.id).get_mut(child_handle)
                     {
+                        let revision = child_mesh.morph_revision();
                         child_mesh.set_morph_target_influences(weights_slice);
+                        // The renderer consumes the child mesh, while animation writes its parent.
+                        if child_mesh.morph_revision() != revision {
+                            self.mutation_journal
+                                .record(child_handle, SceneMutationFlags::RENDERABLE);
+                        }
                     }
                 }
             }

@@ -99,9 +99,9 @@ fn shared_index_pages_preserve_format_addressing_and_retained_owner_contents() {
     let retained_owner = Arc::new(first);
     let mut second = triangle();
     second.set_indices(&[2, 1, 0]);
-    assert!(resources.prepare_geometry_exact(handle(1, 1), &retained_owner, 7, 11));
+    assert!(resources.prepare_geometry_exact(handle(1, 1), &retained_owner, 7, 11, false));
     let old = freeze_index(&resources, handle(1, 1));
-    assert!(resources.prepare_geometry_exact(handle(2, 1), &second, 7, 12));
+    assert!(resources.prepare_geometry_exact(handle(2, 1), &second, 7, 12, false));
     let other = freeze_index(&resources, handle(2, 1));
     assert_eq!(old.physical_id, other.physical_id);
     assert_eq!(old.format, wgpu::IndexFormat::Uint16);
@@ -113,7 +113,7 @@ fn shared_index_pages_preserve_format_addressing_and_retained_owner_contents() {
     // independent vertices. Updating those vertices must keep its index region.
     let mut shared = triangle();
     *shared.index_attribute_mut() = retained_owner.index_attribute().cloned();
-    assert!(resources.prepare_geometry_exact(handle(5, 1), &shared, 7, 15));
+    assert!(resources.prepare_geometry_exact(handle(5, 1), &shared, 7, 15, false));
     let shared_before = freeze_index(&resources, handle(5, 1));
     assert_eq!(shared_before.physical_id, old.physical_id);
     assert_eq!(shared_before.first, old.first);
@@ -124,7 +124,7 @@ fn shared_index_pages_preserve_format_addressing_and_retained_owner_contents() {
             wgpu::VertexFormat::Float32x3,
         ),
     );
-    assert!(resources.prepare_geometry_exact(handle(5, 1), &shared, 7, 15));
+    assert!(resources.prepare_geometry_exact(handle(5, 1), &shared, 7, 15, false));
     let shared_after = freeze_index(&resources, handle(5, 1));
     assert_eq!(shared_after.physical_id, shared_before.physical_id);
     assert_eq!(shared_after.first, shared_before.first);
@@ -133,8 +133,8 @@ fn shared_index_pages_preserve_format_addressing_and_retained_owner_contents() {
     large_first.set_indices_u32(&[0, 1, 2]);
     let mut large_second = triangle();
     large_second.set_indices_u32(&[2, 0, 1]);
-    assert!(resources.prepare_geometry_exact(handle(3, 1), &large_first, 7, 13));
-    assert!(resources.prepare_geometry_exact(handle(4, 1), &large_second, 7, 14));
+    assert!(resources.prepare_geometry_exact(handle(3, 1), &large_first, 7, 13, false));
+    assert!(resources.prepare_geometry_exact(handle(4, 1), &large_second, 7, 14, false));
     let large_a = freeze_index(&resources, handle(3, 1));
     let large_b = freeze_index(&resources, handle(4, 1));
     assert_eq!(large_a.physical_id, large_b.physical_id);
@@ -150,7 +150,7 @@ fn shared_index_pages_preserve_format_addressing_and_retained_owner_contents() {
         replacement.structure_version()
     );
     assert_eq!(retained_owner.data_version(), replacement.data_version());
-    assert!(resources.prepare_geometry_exact(handle(1, 1), &replacement, 7, 21));
+    assert!(resources.prepare_geometry_exact(handle(1, 1), &replacement, 7, 21, false));
     let replaced = freeze_index(&resources, handle(1, 1));
     assert_eq!(replaced.physical_id, old.physical_id);
     assert!(replaced.first >= other.first + other.count);
@@ -159,7 +159,7 @@ fn shared_index_pages_preserve_format_addressing_and_retained_owner_contents() {
     // older region held by an already prepared frame's cloned buffer owner.
     let mut next_generation = triangle();
     next_generation.set_indices(&[1, 2, 0]);
-    assert!(resources.prepare_geometry_exact(handle(1, 2), &next_generation, 7, 31));
+    assert!(resources.prepare_geometry_exact(handle(1, 2), &next_generation, 7, 31, false));
     let next = freeze_index(&resources, handle(1, 2));
     assert_eq!(next.physical_id, old.physical_id);
     assert!(next.first >= replaced.first + replaced.count);

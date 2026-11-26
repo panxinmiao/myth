@@ -697,9 +697,9 @@ impl TerrainLinearRenderRuntime {
                                 let handle = assets.geometries.add(geometry);
                                 let (asset, version, identity) =
                                     assets.geometries.get_entry_with_identity(handle).unwrap();
-                                if !resources
-                                    .prepare_geometry_exact(handle, &asset, version, identity)
-                                {
+                                if !resources.prepare_geometry_exact(
+                                    handle, &asset, version, identity, false,
+                                ) {
                                     assets.geometries.remove(handle);
                                     entry.error = Some("linear geometry upload failed".into());
                                     break;
@@ -835,6 +835,7 @@ impl TerrainLinearRenderRuntime {
             geometry_index_format: geometry.index_attribute().map(|a| a.format),
             geometry_index_count: geometry.index_attribute().map_or(0, |a| a.count),
             geometry_has_morph_targets: false,
+            morph: None,
             geometry_has_vertex_attributes: true,
             geometry_has_instanced_attributes: false,
             material_asset_version: material.version,

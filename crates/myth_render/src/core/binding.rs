@@ -18,6 +18,7 @@ use crate::graph::capacity::{
 };
 use myth_resources::Mesh;
 use myth_resources::ResourceBuilder;
+use myth_resources::buffer::BufferRef;
 use myth_resources::geometry::Geometry;
 use myth_resources::material::{Material, RenderableMaterialTrait};
 use myth_resources::uniforms::{MorphUniforms, RenderStateUniforms};
@@ -36,49 +37,41 @@ impl Bindings for Material {
 
 impl Bindings for Geometry {
     fn define_bindings<'a>(&'a self, builder: &mut ResourceBuilder<'a>) {
-        // Morph Target Storage Buffers
-        if self.has_morph_targets() {
-            // Position morph storage
-            if let (Some(buffer), Some(data)) =
-                (&self.morph_position_buffer, self.morph_position_bytes())
-            {
-                builder.add_storage_buffer(
-                    "morph_positions",
-                    buffer,
-                    Some(data),
-                    true,
-                    wgpu::ShaderStages::VERTEX,
-                    Some(myth_resources::WgslStructName::Name("f32".into())),
-                );
-            }
+        define_geometry_bindings(self, builder, None);
+    }
+}
 
-            // Normal morph storage (optional)
-            if let (Some(buffer), Some(data)) =
-                (&self.morph_normal_buffer, self.morph_normal_bytes())
-            {
-                builder.add_storage_buffer(
-                    "morph_normals",
-                    buffer,
-                    Some(data),
-                    true,
-                    wgpu::ShaderStages::VERTEX,
-                    Some(myth_resources::WgslStructName::Name("f32".into())),
-                );
-            }
-
-            // Tangent morph storage (optional)
-            if let (Some(buffer), Some(data)) =
-                (&self.morph_tangent_buffer, self.morph_tangent_bytes())
-            {
-                builder.add_storage_buffer(
-                    "morph_tangents",
-                    buffer,
-                    Some(data),
-                    true,
-                    wgpu::ShaderStages::VERTEX,
-                    Some(myth_resources::WgslStructName::Name("f32".into())),
-                );
-            }
+pub(crate) fn define_geometry_bindings<'a>(
+    geometry: &'a Geometry,
+    builder: &mut ResourceBuilder<'a>,
+    extracted_morph_buffers: Option<&[Option<BufferRef>; 3]>,
+) {
+    if !geometry.has_morph_targets() {
+        return;
+    }
+    let buffers = match extracted_morph_buffers {
+        Some(buffers) => buffers.each_ref().map(Option::as_ref),
+        None => [
+            geometry.morph_position_buffer.as_ref(),
+            geometry.morph_normal_buffer.as_ref(),
+            geometry.morph_tangent_buffer.as_ref(),
+        ],
+    };
+    let streams = [
+        ("morph_positions", geometry.morph_position_bytes()),
+        ("morph_normals", geometry.morph_normal_bytes()),
+        ("morph_tangents", geometry.morph_tangent_bytes()),
+    ];
+    for ((name, data), buffer) in streams.into_iter().zip(buffers) {
+        if let (Some(buffer), Some(data)) = (buffer, data) {
+            builder.add_storage_buffer(
+                name,
+                buffer,
+                Some(data),
+                true,
+                wgpu::ShaderStages::VERTEX,
+                Some(myth_resources::WgslStructName::Name("f32".into())),
+            );
         }
     }
 }

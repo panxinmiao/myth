@@ -606,7 +606,7 @@ impl OwnedViewExtractor {
     /// settings selected by this publication. The renderer resolves the camera
     /// for its own target and may consume the packet after the world advances.
     /// Supports the detached view restrictions of [`Renderer::extract_view`],
-    /// including skinned meshes. A full snapshot can cross a native thread.
+    /// including skinning and CPU-backed morph targets. A full snapshot can cross a native thread.
     pub fn capture(
         &mut self,
         frame: &myth_scene::SceneFrame<'_>,
@@ -1746,16 +1746,16 @@ impl Renderer {
     )]
     ///
     /// Views of the same scene publication share its current skeletal pose.
-    /// Each view keeps the previous pose of each skeleton it actually drew.
+    /// Each view keeps the last submitted pose of the skeletons and morph meshes it drew.
     /// Successive extractions reuse unchanged material parameters and pipeline
     /// state. Each extraction selects the texture and image versions it needs.
-    /// The current scope is CPU-direct rigid and skinned meshes with CPU-backed
+    /// CPU-direct meshes can use skinning and morph targets with CPU-backed
     /// geometry and built-in or explicitly opted-in custom materials.
     /// Blended materials use the ordinary transparent order unless an extracted
     /// ordering provider is supplied. Material transmission requires a live view.
     /// Material textures, the color-grading LUT and joint transforms may change after this call.
     /// The view accepts color or gradient backgrounds. Features requiring live
-    /// inputs (for example morph targets, environment maps, and screen-space
+    /// inputs (for example environment maps and screen-space
     /// effects that need live settings) return an error at extraction. Bloom
     /// uses the settings captured with the view.
     /// Use [`Self::begin_view`] for the full compositor and scene-aware hooks.
@@ -3966,6 +3966,8 @@ mod tests {
     include!("renderer/skin_publication_tests.rs");
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     include!("renderer/tone_mapping_publication_tests.rs");
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    include!("renderer/morph_publication_tests.rs");
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     include!("renderer/native_pipeline_tests.rs");
     include!("terrain_tests.rs");

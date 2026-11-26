@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::pipeline::vertex::GeneratedVertexLayout;
 use myth_assets::GeometryHandle;
+use myth_resources::buffer::BufferRef;
 use myth_resources::geometry::Geometry;
 use myth_resources::shader_defines::ShaderDefines;
 
@@ -18,6 +19,9 @@ use super::vertex_pages::VertexPageRegion;
 pub struct GpuGeometry {
     pub asset_version: u32,
     pub asset_identity: u64,
+    /// Extracted generations own immutable vertex, index and morph storage.
+    /// Live streams may also be addressed by author-provided buffer IDs.
+    pub(super) extracted: bool,
     pub layout_info: Arc<GeneratedVertexLayout>,
     pub layout_id: u64,
     /// Immutable shader interface derived for this exact layout generation.
@@ -30,6 +34,10 @@ pub struct GpuGeometry {
     /// Shared streams retain local vertex IDs by binding their own slice.
     pub vertex_buffer_ranges: Vec<Range<u64>>,
     vertex_pages: Vec<Arc<VertexPageRegion>>,
+    /// Independent views can replay earlier generations. The author may reuse
+    /// a buffer ID for a newer revision, so these immutable streams get their
+    /// own IDs for the lifetime of this selected GPU geometry.
+    extracted_morph_buffers: Option<Arc<[Option<BufferRef>; 3]>>,
     pub index_buffer: Option<(wgpu::Buffer, wgpu::IndexFormat, u32, u64)>,
     /// First index within `index_buffer`; index values retain local vertex IDs.
     /// Consumers binding the complete buffer must use this draw offset.
@@ -43,6 +51,27 @@ pub struct GpuGeometry {
 }
 
 impl GpuGeometry {
+    pub(super) fn extracted_morph_buffers(
+        &mut self,
+        geometry: &Geometry,
+    ) -> Arc<[Option<BufferRef>; 3]> {
+        let buffers = self.extracted_morph_buffers.get_or_insert_with(|| {
+            let storage = |data: &[u8]| {
+                BufferRef::from_bytes(
+                    data,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    Some("Extracted morph storage"),
+                )
+            };
+            Arc::new([
+                geometry.morph_position_bytes().map(storage),
+                geometry.morph_normal_bytes().map(storage),
+                geometry.morph_tangent_bytes().map(storage),
+            ])
+        });
+        Arc::clone(buffers)
+    }
+
     #[cfg(feature = "terrain")]
     pub(crate) fn vertex_allocation_bytes(&self) -> u64 {
         self.vertex_buffer_ranges
@@ -90,11 +119,13 @@ impl ResourceManager {
         geometry: &Geometry,
         asset_version: u32,
         asset_identity: u64,
+        extracted: bool,
     ) -> bool {
         // Fast path: check if any update is needed
         if let Some(gpu_geo) = self.resources.geometry_mut(handle)
             && gpu_geo.asset_version == asset_version
             && gpu_geo.asset_identity == asset_identity
+            && gpu_geo.extracted == extracted
             && geometry.structure_version() == gpu_geo.version
             && geometry.data_version() == gpu_geo.last_data_version
         {
@@ -105,29 +136,40 @@ impl ResourceManager {
         // Ensure all attribute buffers
         let mut any_buffer_recreated = false;
         let mut new_vertex_ids = Vec::new();
-        let mut vertex_pages = Vec::new();
+        let mut vertex_pages: Vec<Arc<VertexPageRegion>> = Vec::new();
 
         for attr in geometry.attributes().values() {
-            if vertex_pages
+            if let Some(region) = vertex_pages
                 .iter()
-                .any(|region: &Arc<VertexPageRegion>| region.cpu_id() == attr.buffer.id())
+                .find(|region| region.cpu_id() == attr.buffer.id())
             {
+                if extracted && !region.matches_interleaved_stream(attr) {
+                    return false;
+                }
                 continue;
             }
-            if geometry.static_vertex_streams() {
+            if extracted || geometry.static_vertex_streams() {
                 let region = self
                     .resources
                     .geometry(handle)
                     .filter(|gpu| {
-                        gpu.asset_version == asset_version && gpu.asset_identity == asset_identity
+                        gpu.asset_version == asset_version
+                            && gpu.asset_identity == asset_identity
+                            && gpu.extracted == extracted
                     })
                     .and_then(|gpu| gpu.vertex_pages.iter().find(|r| r.matches(attr)))
                     .cloned()
-                    .or_else(|| self.vertex_pages.allocate(&self.device, &self.queue, attr));
+                    .or_else(|| {
+                        self.vertex_pages
+                            .allocate(&self.device, &self.queue, attr, extracted)
+                    });
                 if let Some(region) = region {
                     new_vertex_ids.push(region.physical_id());
                     vertex_pages.push(region);
                     continue;
+                }
+                if extracted {
+                    return false;
                 }
             }
             let result = self.prepare_attribute(attr);
@@ -144,19 +186,24 @@ impl ResourceManager {
             self.resources
                 .geometry(handle)
                 .filter(|gpu| {
-                    gpu.asset_version == asset_version && gpu.asset_identity == asset_identity
+                    gpu.asset_version == asset_version
+                        && gpu.asset_identity == asset_identity
+                        && gpu.extracted == extracted
                 })
                 .and_then(|gpu| gpu.index_page.as_ref())
                 .filter(|region| region.matches(indices))
                 .cloned()
                 .or_else(|| {
                     self.index_pages
-                        .allocate(&self.device, &self.queue, indices)
+                        .allocate(&self.device, &self.queue, indices, extracted)
                 })
         });
         if index_page.is_none()
             && let Some(indices) = geometry.index_attribute()
         {
+            if extracted {
+                return false;
+            }
             let result = self.prepare_index(indices);
             any_buffer_recreated |= result.was_recreated;
         }
@@ -165,6 +212,7 @@ impl ResourceManager {
         let needs_rebuild = if let Some(gpu_geo) = self.resources.geometry(handle) {
             gpu_geo.asset_version != asset_version
                 || gpu_geo.asset_identity != asset_identity
+                || gpu_geo.extracted != extracted
                 || geometry.structure_version() != gpu_geo.version
                 || any_buffer_recreated
                 || gpu_geo.vertex_buffer_ids != new_vertex_ids
@@ -187,8 +235,8 @@ impl ResourceManager {
             self.create_gpu_geometry(
                 geometry,
                 handle,
-                asset_version,
-                asset_identity,
+                (asset_version, asset_identity),
+                extracted,
                 index_page,
                 vertex_pages,
             );
@@ -213,8 +261,8 @@ impl ResourceManager {
         &mut self,
         geometry: &Geometry,
         handle: GeometryHandle,
-        asset_version: u32,
-        asset_identity: u64,
+        (asset_version, asset_identity): (u32, u64),
+        extracted: bool,
         index_page: Option<Arc<IndexPageRegion>>,
         vertex_pages: Vec<Arc<VertexPageRegion>>,
     ) {
@@ -268,7 +316,7 @@ impl ResourceManager {
         };
 
         let mut draw_range = geometry.draw_range.clone();
-        if draw_range == (0..u32::MAX) {
+        if draw_range.end == u32::MAX && (extracted || draw_range.start == 0) {
             if let Some(attr) = geometry.attributes().get("position") {
                 draw_range = draw_range.start..std::cmp::min(attr.count, draw_range.end);
             } else if let Some(attr) = geometry.attributes().values().next() {
@@ -281,6 +329,7 @@ impl ResourceManager {
         let gpu_geo = GpuGeometry {
             asset_version,
             asset_identity,
+            extracted,
             layout_info: Arc::new(layout_info),
             layout_id,
             shader_defines: Arc::new(geometry.shader_defines().clone()),
@@ -288,6 +337,7 @@ impl ResourceManager {
             vertex_buffer_ids,
             vertex_buffer_ranges,
             vertex_pages,
+            extracted_morph_buffers: None,
             index_buffer,
             index_first: index_page.as_ref().map_or(0, |region| region.first_index),
             index_page,
