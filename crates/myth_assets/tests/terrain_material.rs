@@ -142,6 +142,106 @@ fn author_material_bindings_compile_color_correct_arrays_and_retire_together() {
 }
 
 #[test]
+fn retiring_pages_preserve_same_handle_replacements_in_page_and_shared_assets() {
+    let assets = AssetServer::new();
+    let (root, page) = fixture();
+    let grass = assets.materials.add(PhysicalMaterial::new(Vec4::ONE));
+    let bindings = BTreeMap::from([("grass".into(), grass), ("rock".into(), grass)]);
+    let mut cache = TerrainLayerCache::default();
+    let mut compile = || {
+        prepare_terrain_material_cached(
+            &assets,
+            &root,
+            &page,
+            &bindings,
+            TerrainMaterialProfile::default(),
+            &mut cache,
+        )
+        .unwrap()
+    };
+    let first = compile();
+    let second = compile();
+    let (page_material, textures, images) = (first.material, first.textures, first.images);
+    let second_weight = second.textures[0];
+    assert_eq!(textures[1..], second.textures[1..]);
+
+    let independent_image = assets.images.add(Image::new(
+        1,
+        1,
+        1,
+        ImageDimension::D2,
+        PixelFormat::Rgba8Unorm,
+        Some(vec![1; 4]),
+    ));
+    assert!(
+        first.is_current() && second.is_current(),
+        "unrelated image insert preserves both pages"
+    );
+    assets
+        .textures
+        .update(textures[0], Texture::new_2d(None, independent_image))
+        .unwrap();
+    assert!(!first.is_current(), "the original weight map was replaced");
+    assert!(second.is_current(), "another page has its own weight map");
+    assets
+        .images
+        .update(
+            images[1],
+            Image::new(
+                1,
+                1,
+                1,
+                ImageDimension::D2,
+                PixelFormat::Rgba8Unorm,
+                Some(vec![42; 4]),
+            ),
+        )
+        .unwrap();
+    assert!(
+        !second.is_current(),
+        "the shared generated image was replaced"
+    );
+    assets
+        .materials
+        .update(page_material, PhysicalMaterial::new(Vec4::ZERO))
+        .unwrap();
+
+    let current = compile();
+    assert_ne!(current.textures[1], textures[1]);
+    drop(current);
+    drop(first);
+    assert!(assets.images.get(images[0]).is_none());
+    assert!(assets.textures.get(textures[2]).is_some());
+    drop(second);
+    assert!(
+        assets
+            .materials
+            .get(page_material)
+            .unwrap()
+            .as_physical()
+            .is_some()
+    );
+    assert_eq!(
+        assets.textures.get(textures[0]).unwrap().image,
+        independent_image
+    );
+    assert_eq!(
+        assets
+            .images
+            .get(images[1])
+            .unwrap()
+            .data()
+            .unwrap()
+            .as_ref(),
+        &[42; 4]
+    );
+    assert!(assets.textures.get(second_weight).is_none());
+    assert!(assets.textures.get(textures[1]).is_none());
+    assert!(assets.textures.get(textures[2]).is_none());
+    assert!(assets.images.get(images[2]).is_none());
+}
+
+#[test]
 fn missing_binding_bad_color_space_and_preparation_budget_fail_explicitly() {
     let assets = AssetServer::new();
     let (root, page) = fixture();

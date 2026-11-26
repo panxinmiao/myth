@@ -327,19 +327,31 @@ impl<H: Key, T> AssetStorage<H, T> {
 
     /// Inserts a fully-loaded resource and returns its handle.
     pub fn add(&self, asset: impl Into<T>) -> H {
-        self.add_shared(Arc::new(asset.into()))
+        self.add_with_identity(asset).0
+    }
+
+    /// Inserts a loaded resource and returns the identity assigned by that same insertion.
+    pub(crate) fn add_with_identity(&self, asset: impl Into<T>) -> (H, u64) {
+        self.add_shared_with_identity(Arc::new(asset.into()))
     }
 
     /// Registers an already shared allocation with a new handle and storage identity.
     pub fn add_shared(&self, asset: Arc<T>) -> H {
+        self.add_shared_with_identity(asset).0
+    }
+
+    /// Registers a shared resource at version one and returns its original identity.
+    /// An owner can later use this identity for conditional retirement across slot edits.
+    pub fn add_shared_with_identity(&self, asset: Arc<T>) -> (H, u64) {
         let mut guard = self.inner.write();
+        let identity = Self::allocate_identity();
         let slot = AssetSlot::Loaded(AssetEntry {
             asset,
             version: 1,
-            identity: Self::allocate_identity(),
+            identity,
         });
         self.begin_mutation();
-        guard.map.insert(slot)
+        (guard.map.insert(slot), identity)
     }
 
     /// Inserts a fully-loaded resource keyed by UUID for deduplication.
@@ -525,8 +537,25 @@ impl<H: Key, T> AssetStorage<H, T> {
 
     /// Removes the slot (any state) and returns the previous value.
     pub fn remove(&self, handle: H) -> Option<AssetSlot<T>> {
+        self.remove_matching(handle, |_| true)
+    }
+
+    /// Remove only the allocation that was registered by the retiring owner.
+    /// A same-handle replacement between registration and cleanup survives.
+    pub fn remove_if_identity(&self, handle: H, identity: u64) -> Option<AssetSlot<T>> {
+        self.remove_matching(
+            handle,
+            |slot| matches!(slot, AssetSlot::Loaded(entry) if entry.identity == identity),
+        )
+    }
+
+    fn remove_matching(
+        &self,
+        handle: H,
+        matches: impl FnOnce(&AssetSlot<T>) -> bool,
+    ) -> Option<AssetSlot<T>> {
         let mut guard = self.inner.write();
-        if !guard.map.contains_key(handle) {
+        if !matches(guard.map.get(handle)?) {
             return None;
         }
         self.begin_mutation();
@@ -1109,7 +1138,16 @@ mod tests {
         assert_eq!(current, [false]);
 
         storage.snapshot_batched(&[handle], &mut snapshots);
-        drop(storage.remove(handle).expect("asset slot missing"));
+        assert!(
+            storage
+                .remove_if_identity(handle, replacement_identity)
+                .is_none()
+        );
+        assert!(
+            storage
+                .remove_if_identity(handle, repopulated_identity)
+                .is_some()
+        );
         let reused = storage.add(4_u32);
         assert_ne!(reused, handle, "SlotMap generation must change on reuse");
         storage.revalidate_batched(&snapshots, &mut current);

@@ -19,7 +19,10 @@ use myth_terrain::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// Renderer-owned lookup table. Weak entries cannot keep abandoned allocations
@@ -47,9 +50,32 @@ impl TerrainLayerCache {
     }
 }
 
+#[derive(Clone, Copy)]
+struct GeneratedMap {
+    texture: TextureHandle,
+    texture_identity: u64,
+    image: ImageHandle,
+    image_identity: u64,
+}
+
+impl GeneratedMap {
+    fn is_registered(self, assets: &AssetServer) -> bool {
+        assets.textures.get_version_and_identity(self.texture) == Some((1, self.texture_identity))
+            && assets.images.get_version_and_identity(self.image) == Some((1, self.image_identity))
+    }
+
+    fn unregister(self, assets: &AssetServer) {
+        assets
+            .textures
+            .remove_if_identity(self.texture, self.texture_identity);
+        assets
+            .images
+            .remove_if_identity(self.image, self.image_identity);
+    }
+}
+
 struct PreparedTerrainLayers {
-    textures: [TextureHandle; 2],
-    images: [ImageHandle; 2],
+    maps: [GeneratedMap; 2],
     texture_bytes: u64,
     cpu_bytes: u64,
     palette: Vec<u32>,
@@ -58,11 +84,8 @@ struct PreparedTerrainLayers {
 }
 impl Drop for PreparedTerrainLayers {
     fn drop(&mut self) {
-        for handle in self.textures {
-            self.assets.textures.remove(handle);
-        }
-        for handle in self.images {
-            self.assets.images.remove(handle);
+        for map in self.maps {
+            map.unregister(&self.assets);
         }
     }
 }
@@ -78,6 +101,10 @@ pub struct PreparedTerrainMaterial {
     pub upload_bytes: u64,
     /// Additional GPU texture storage admitted by this preparation.
     pub allocated_texture_bytes: u64,
+    material_registration: (MaterialHandle, u64),
+    weight_map: GeneratedMap,
+    checked_textures: AtomicU64,
+    checked_images: AtomicU64,
     assets: AssetServer,
     layers: Arc<PreparedTerrainLayers>,
 }
@@ -100,11 +127,43 @@ enum Dependency {
     Image(ImageHandle, (u32, u64)),
 }
 impl PreparedTerrainMaterial {
+    /// Storage identity of the page material created for this publication.
+    #[must_use]
+    pub fn material_identity(&self) -> u64 {
+        self.material_registration.1
+    }
+
+    /// Original identities in the same order as the public texture and image handles.
+    #[must_use]
+    pub fn texture_identities(&self) -> [u64; 3] {
+        let [albedo, normal] = self.layers.maps;
+        [
+            self.weight_map.texture_identity,
+            albedo.texture_identity,
+            normal.texture_identity,
+        ]
+    }
+
+    #[must_use]
+    pub fn image_identities(&self) -> [u64; 3] {
+        let [albedo, normal] = self.layers.maps;
+        [
+            self.weight_map.image_identity,
+            albedo.image_identity,
+            normal.image_identity,
+        ]
+    }
+
     /// Captured material/texture allocations and their content must still match.
     /// A false value requires a newly compiled page material before publication.
     #[must_use]
     pub fn is_current(&self) -> bool {
-        self.layers
+        self.maps_registered_in(&self.assets.textures, &self.checked_textures, |map| {
+            (map.texture, map.texture_identity)
+        }) && self.maps_registered_in(&self.assets.images, &self.checked_images, |map| {
+            (map.image, map.image_identity)
+        }) && self
+            .layers
             .dependencies
             .iter()
             .all(|dependency| match dependency {
@@ -134,6 +193,32 @@ impl PreparedTerrainMaterial {
     pub fn shared_cpu_bytes(&self) -> u64 {
         self.layers.cpu_bytes
     }
+    fn maps_registered_in<H: slotmap::Key, T>(
+        &self,
+        storage: &crate::AssetStorage<H, T>,
+        checked_epoch: &AtomicU64,
+        registration: impl Fn(GeneratedMap) -> (H, u64),
+    ) -> bool {
+        if checked_epoch.load(Ordering::Relaxed) == storage.global_version() {
+            return true;
+        }
+        let slots = storage.read_lock();
+        // Writers advance the epoch while holding the write lock. Only publish
+        // the epoch read under the same guard as all three exact slot checks.
+        let epoch = storage.global_version();
+        for map in [self.weight_map, self.layers.maps[0], self.layers.maps[1]] {
+            let (handle, identity) = registration(map);
+            if !slots
+                .get_loaded(handle)
+                .is_some_and(|entry| entry.version == 1 && entry.identity == identity)
+            {
+                return false;
+            }
+        }
+        checked_epoch.store(epoch, Ordering::Relaxed);
+        true
+    }
+
     /// The renderer checks this only while consuming a fence-completed owner.
     /// Cache lookups hold weak references and cannot prolong the allocation.
     #[must_use]
@@ -143,9 +228,9 @@ impl PreparedTerrainMaterial {
 }
 impl Drop for PreparedTerrainMaterial {
     fn drop(&mut self) {
-        self.assets.materials.remove(self.material);
-        self.assets.textures.remove(self.textures[0]);
-        self.assets.images.remove(self.images[0]);
+        let (material, identity) = self.material_registration;
+        self.assets.materials.remove_if_identity(material, identity);
+        self.weight_map.unregister(&self.assets);
     }
 }
 
@@ -416,6 +501,7 @@ fn prepare_material(
                 && Arc::ptr_eq(&layers.assets.materials, &assets.materials)
                 && Arc::ptr_eq(&layers.assets.textures, &assets.textures)
                 && Arc::ptr_eq(&layers.assets.images, &assets.images)
+                && layers.maps.iter().all(|map| map.is_registered(assets))
         });
     if cached.is_none() && cache.entries.len() >= 64 {
         return Err(terrain_error(
@@ -485,7 +571,7 @@ fn prepare_material(
                 ]);
             }
         }
-        let (albedo_image, albedo_texture) = add_texture(
+        let albedo_map = add_texture(
             assets,
             width,
             height,
@@ -495,7 +581,7 @@ fn prepare_material(
             true,
             true,
         );
-        let (normal_image, normal_texture) = add_texture(
+        let normal_map = add_texture(
             assets,
             width,
             height,
@@ -506,8 +592,7 @@ fn prepare_material(
             true,
         );
         let layers = Arc::new(PreparedTerrainLayers {
-            textures: [albedo_texture, normal_texture],
-            images: [albedo_image, normal_image],
+            maps: [albedo_map, normal_map],
             texture_bytes: shared_texture_bytes,
             cpu_bytes: array_bytes as u64 * 2,
             palette: weights.palette.clone(),
@@ -552,7 +637,7 @@ fn prepare_material(
         uniforms.layer_uv[index] = layer.uv;
         uniforms.layer_params[index] = layer.params;
     }
-    let (weight_image, weight_texture) = add_texture(
+    let weight_map = add_texture(
         assets,
         weights.side,
         weights.side,
@@ -562,22 +647,26 @@ fn prepare_material(
         true,
         false,
     );
-    let [albedo_texture, normal_texture] = layers.textures;
-    let [albedo_image, normal_image] = layers.images;
-    let material = assets
-        .materials
-        .add(Material::new_custom(TerrainMaterial::new(
-            uniforms,
-            TerrainMaterialTextures {
-                weights: weight_texture,
-                albedo_layers: albedo_texture,
-                normal_pbr_layers: normal_texture,
-            },
-        )));
+    let [albedo, normal] = layers.maps;
+    let (material, material_identity) =
+        assets
+            .materials
+            .add_with_identity(Material::new_custom(TerrainMaterial::new(
+                uniforms,
+                TerrainMaterialTextures {
+                    weights: weight_map.texture,
+                    albedo_layers: albedo.texture,
+                    normal_pbr_layers: normal.texture,
+                },
+            )));
     let prepared = PreparedTerrainMaterial {
         material,
-        textures: [weight_texture, albedo_texture, normal_texture],
-        images: [weight_image, albedo_image, normal_image],
+        textures: [weight_map.texture, albedo.texture, normal.texture],
+        images: [weight_map.image, albedo.image, normal.image],
+        material_registration: (material, material_identity),
+        checked_textures: AtomicU64::new(0),
+        checked_images: AtomicU64::new(0),
+        weight_map,
         texture_bytes,
         cpu_bytes,
         upload_bytes,
@@ -652,8 +741,8 @@ fn add_texture(
     space: ColorSpace,
     array: bool,
     mips: bool,
-) -> (ImageHandle, TextureHandle) {
-    let image = assets.images.add(Image::new(
+) -> GeneratedMap {
+    let (image, image_identity) = assets.images.add_with_identity(Image::new(
         width,
         height,
         layers,
@@ -677,6 +766,11 @@ fn add_texture(
     } else {
         TextureSampler::LINEAR_CLAMP
     };
-    let texture = assets.textures.add(texture);
-    (image, texture)
+    let (texture, texture_identity) = assets.textures.add_with_identity(texture);
+    GeneratedMap {
+        texture,
+        texture_identity,
+        image,
+        image_identity,
+    }
 }
