@@ -143,6 +143,303 @@ mod terrain_gpu {
         unreachable!()
     }
 
+    fn green_pixels(pixels: &[u8]) -> usize {
+        pixels
+            .chunks_exact(4)
+            .filter(|p| p[1] > p[0].saturating_add(15) && p[1] > p[2].saturating_add(15))
+            .count()
+    }
+
+    #[test]
+    fn terrain_publication_abandon_preserves_resident_cut_and_visible_output() {
+        let fixture = Fixture::new();
+        let (assets, mut scene, owner, camera) = fixture.scene();
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let index = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+        draw(&mut renderer, &mut scene, camera, &assets, index, 1);
+        let before = renderer.readback_pixels().unwrap();
+        assert!(green_pixels(&before) > 200);
+        let original = renderer.terrain_stats();
+        let geometry: Vec<_> = renderer
+            .context
+            .as_ref()
+            .unwrap()
+            .render_frame
+            .extracted_scene
+            .render_items
+            .iter()
+            .filter(|item| item.node_handle == owner)
+            .map(|item| item.geometry)
+            .collect();
+        assert!(!geometry.is_empty());
+        scene.remove_node(owner);
+        let frame = scene.publish_frame();
+        let sample = frame.scene().camera(camera).unwrap().sample();
+        let mut view = ViewInstance::new();
+        let time = FrameTime {
+            frame_count: index + 1,
+            ..Default::default()
+        };
+        drop(
+            renderer
+                .begin_view(&frame, &mut view, &sample, &assets, time)
+                .unwrap(),
+        );
+        let cancelled = renderer.terrain_stats();
+        assert_eq!(
+            cancelled.active_pages, original.active_pages,
+            "abandoned view retired a submitted terrain cut"
+        );
+        assert_eq!(cancelled.active_gpu_bytes, original.active_gpu_bytes);
+        assert_eq!(
+            cancelled.active_cuts[0].generation,
+            original.active_cuts[0].generation
+        );
+        assert!(
+            geometry
+                .iter()
+                .all(|handle| assets.geometries.get(*handle).is_some())
+        );
+        assert_eq!(renderer.readback_pixels().unwrap(), before);
+        renderer
+            .begin_view(&frame, &mut view, &sample, &assets, time)
+            .unwrap()
+            .render_with_output()
+            .expect("consumed view submits");
+        assert_eq!(renderer.terrain_stats().active_pages, 0);
+        assert!(
+            geometry
+                .iter()
+                .all(|handle| assets.geometries.get(*handle).is_none())
+        );
+        assert_eq!(green_pixels(&renderer.readback_pixels().unwrap()), 0);
+    }
+
+    #[test]
+    fn terrain_publication_revalidates_the_selected_source_before_drawing() {
+        let original = Fixture::new();
+        let replacement = Fixture::with_relief(true);
+        let (assets, mut scene, owner, camera) = original.scene();
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let index = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+        let handle = scene.terrain_instance(owner).unwrap().asset;
+        let ray = |renderer: &Renderer, scene: &Scene| {
+            renderer
+                .terrain_raycast(scene, &assets, [17.0, 20.0, 19.0], [0.0, -1.0, 0.0], 100.0)
+                .unwrap()
+                .unwrap()
+        };
+        let old = ray(&renderer, &scene);
+        assert!(green_pixels(&renderer.readback_pixels().unwrap()) > 200);
+        let frame = scene.publish_frame();
+        let sample = frame.scene().camera(camera).unwrap().sample();
+        let mut view = ViewInstance::new();
+        let pending = renderer
+            .begin_view(
+                &frame,
+                &mut view,
+                &sample,
+                &assets,
+                FrameTime {
+                    frame_count: index,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(assets.reload_terrain_async(handle, replacement.0.join("world.myth-terrain")))
+            .unwrap();
+        let new_identity = assets.terrains.get_entry_with_identity(handle).unwrap().2;
+        assert_ne!(old.asset_identity, new_identity);
+        pending
+            .render_with_output()
+            .expect("unrelated draws must still submit");
+        let pixels = renderer.readback_pixels().unwrap();
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .filter(|p| p[0] > p[1].saturating_add(15))
+                .count()
+                > 5,
+            "ordinary cube must remain visible while terrain selection is stale"
+        );
+        assert_eq!(
+            green_pixels(&pixels),
+            0,
+            "stale publication still drew the terrain"
+        );
+        assert!(
+            renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .render_frame
+                .extracted_scene
+                .terrain_instances
+                .is_empty()
+        );
+        drop(frame);
+        settle(&mut renderer, &mut scene, camera, &assets);
+        let new = ray(&renderer, &scene);
+        assert_eq!(new.asset_identity, new_identity);
+        assert!(
+            new.position[1] > old.position[1] + 0.5,
+            "replacement relief must reach the visual cut"
+        );
+        assert!(green_pixels(&renderer.readback_pixels().unwrap()) > 200);
+    }
+
+    #[test]
+    fn terrain_publication_abandoned_origin_cut_is_retried() {
+        let fixture = Fixture::new();
+        let (assets, mut scene, _, camera) = fixture.scene();
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let index = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+        let original = renderer.terrain_stats();
+        let origin = scene.world_origin();
+        scene
+            .rebase_world([origin.base_cells[0] + 16, origin.base_cells[1] - 8], 2.0)
+            .unwrap();
+        scene.update_matrix_world();
+        let mut snapshot = scene.camera_mut(camera).unwrap().extract_render_camera();
+        snapshot.camera_cut = 0;
+        let time = FrameTime {
+            frame_count: index,
+            ..Default::default()
+        };
+        drop(
+            renderer
+                .begin_frame(&mut scene, snapshot, &assets, time)
+                .unwrap(),
+        );
+        let abandoned = renderer.terrain_stats();
+        assert_eq!(
+            abandoned.origin_resets, original.origin_resets,
+            "abandoned origin was marked submitted"
+        );
+        assert_eq!(abandoned.origin_epoch, original.origin_epoch);
+        let output = renderer
+            .begin_frame(&mut scene, snapshot, &assets, time)
+            .unwrap()
+            .with_forced_surface_acquisition_failure(RdgSurfaceAcquireFailure::Timeout)
+            .render_with_output();
+        assert!(output.is_none());
+        let failed = renderer.terrain_stats();
+        assert_eq!(failed.origin_resets, original.origin_resets);
+        assert_eq!(failed.origin_epoch, original.origin_epoch);
+        draw(&mut renderer, &mut scene, camera, &assets, index + 1, 0);
+        let submitted = renderer.terrain_stats();
+        assert_eq!(submitted.origin_epoch, scene.world_origin().epoch);
+        assert_eq!(submitted.origin_resets, original.origin_resets + 1);
+        let uniforms = renderer
+            .context
+            .as_ref()
+            .unwrap()
+            .render_frame
+            .render_state
+            .uniforms()
+            .read();
+        assert_eq!(
+            uniforms.prev_view_projection, uniforms.view_projection,
+            "first submitted view after rebase must cut its velocity history"
+        );
+    }
+
+    #[test]
+    fn terrain_publication_two_views_share_the_physical_upload_budget() {
+        let fixture = Fixture::with_relief(true);
+        let (assets, mut scene, _, camera) = fixture.scene();
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut config = renderer.terrain_config().clone();
+        config.camera_focus.load_radius_m = 0.0;
+        config.camera_focus.unload_radius_m = 0.0;
+        config.camera_focus.max_error_pixels = 1e9;
+        let limit = 256 * 1024;
+        config.max_upload_bytes_per_frame = limit;
+        renderer.set_terrain_config(config.clone()).unwrap();
+        scene
+            .edit_node(camera)
+            .set_position(32.0, 27.0, 90.0)
+            .look_at(Vec3::new(32.0, 0.0, 24.0));
+        let start = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+        let coarse_pages = renderer.terrain_stats().active_pages;
+        scene
+            .edit_node(camera)
+            .set_position(32.0, 27.0, 62.0)
+            .look_at(Vec3::new(32.0, 0.0, 24.0));
+        config.camera_focus.load_radius_m = 100.0;
+        config.camera_focus.unload_radius_m = 120.0;
+        config.camera_focus.max_error_pixels = 0.001;
+        renderer.set_terrain_config(config).unwrap();
+        let mut views = [ViewInstance::new(), ViewInstance::new()];
+        let mut observed_staging = false;
+        let mut undercounted_uploads = false;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let resident_payload = |stats: &crate::terrain::TerrainRenderStats| {
+            // Texture source bytes exclude mip levels generated on-device.
+            stats.active_gpu_bytes
+                + stats.staged_gpu_bytes
+                + stats.retired_gpu_bytes
+                + stats.material_cpu_bytes
+                + stats.gpu_material_bytes
+        };
+        // A slow producer may keep one scene publication across several host ticks.
+        let frame = scene.publish_frame();
+        let sample = frame.scene().camera(camera).unwrap().sample();
+        for index in start.. {
+            let before = resident_payload(&renderer.terrain_stats());
+            let time = FrameTime {
+                time: index as f32 / 60.0,
+                delta_time: 1.0 / 60.0,
+                frame_count: index,
+            };
+            let mut first_charge = 0;
+            for (i, view) in views.iter_mut().enumerate() {
+                renderer
+                    .begin_view(&frame, view, &sample, &assets, time)
+                    .unwrap()
+                    .render_with_output()
+                    .expect("terrain view submitted");
+                let stats = renderer.terrain_stats();
+                assert!(
+                    stats.active_pages >= coarse_pages,
+                    "complete coarse terrain disappeared while finer pages were staging"
+                );
+                assert!(stats.upload_bytes_this_frame <= limit);
+                observed_staging |= stats.staged_gpu_bytes > 0;
+                let growth = resident_payload(&stats).saturating_sub(before);
+                assert!(
+                    growth <= limit,
+                    "two views grew resident terrain payload by {growth} bytes in one tick under a {limit}-byte upload cap"
+                );
+                undercounted_uploads |= stats.upload_bytes_this_frame < growth;
+                if i == 0 {
+                    first_charge = stats.upload_bytes_this_frame;
+                } else {
+                    undercounted_uploads |= stats.upload_bytes_this_frame < first_charge;
+                }
+            }
+            let stats = renderer.terrain_stats();
+            if stats.is_settled && stats.active_pages > coarse_pages {
+                assert!(
+                    observed_staging,
+                    "fixture must exercise a partial GPU terrain upload"
+                );
+                assert!(
+                    !undercounted_uploads,
+                    "per-tick accounting omitted a view's uploads"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "multi-view terrain did not refine: {stats:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn formal_terrain_gpu_paths_rebase_and_retire_without_author_meshes() {
         let fixture = Fixture::new();
@@ -985,6 +1282,10 @@ mod terrain_gpu {
         let fixture = Fixture::new();
         let source =
             myth_terrain::cook::read_dataset(&fixture.0.join("source.myth-terrain")).unwrap();
+        // Split the bridge and river into several independently uploadable regions.
+        let mut samples = myth_terrain::cook::export_samples(&source).unwrap();
+        samples.region_lod = 0;
+        let source = import_samples(&samples).unwrap();
         let base = [
             source.root.base_tile_bounds.min_x * i64::from(source.root.grid.tile_cells),
             source.root.base_tile_bounds.min_z * i64::from(source.root.grid.tile_cells),
@@ -1024,6 +1325,8 @@ mod terrain_gpu {
             ],
         };
         let mut bake = bake_linear_content(&source, &description).unwrap();
+        let region_count = bake.pages.len();
+        assert!(region_count > 1);
         let path = publish_linear_content(&bake, &fixture.0.join("linear")).unwrap();
         publish(
             &mut bake.terrain,
@@ -1109,6 +1412,61 @@ mod terrain_gpu {
             unreachable!()
         };
         let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        // Wait until all CPU pages are available so both cameras request exactly the
+        // same physical work. Raising the limit admits one region-sized upload budget.
+        let mut config = renderer.terrain_config().clone();
+        config.linear.max_upload_bytes_per_frame = 1;
+        renderer.set_terrain_config(config.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut tick = 0;
+        loop {
+            draw(&mut renderer, &mut scene, camera, &assets, tick, 0);
+            tick += 1;
+            let stats = renderer.terrain_linear_stats();
+            assert_eq!(stats.active_gpu_bytes, 0);
+            if stats
+                .residency
+                .iter()
+                .any(|stream| stream.resident_pages == region_count)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "linear inputs did not load: {stats:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The clipped bridge and river regions each fit this allowance by themselves.
+        let region_budget = 1_500;
+        config.linear.max_upload_bytes_per_frame = region_budget;
+        renderer.set_terrain_config(config).unwrap();
+        {
+            let frame = scene.publish_frame();
+            let sample = frame.scene().camera(camera).unwrap().sample();
+            let time = FrameTime {
+                frame_count: tick,
+                ..Default::default()
+            };
+            let mut views = [ViewInstance::new(), ViewInstance::new()];
+            let mut physical_bytes = None;
+            for view in &mut views {
+                renderer
+                    .begin_view(&frame, view, &sample, &assets, time)
+                    .unwrap()
+                    .render_with_output()
+                    .expect("linear terrain view submitted");
+                let stats = renderer.terrain_linear_stats();
+                assert!(stats.active_meshes > 0 && stats.active_meshes < region_count);
+                assert!(stats.active_gpu_bytes <= region_budget);
+                assert_eq!(stats.upload_bytes_this_frame, stats.active_gpu_bytes);
+                assert_eq!(
+                    *physical_bytes.get_or_insert(stats.active_gpu_bytes),
+                    stats.active_gpu_bytes,
+                    "the second camera took another linear upload allowance"
+                );
+            }
+        }
         settle_linear(&mut renderer, &mut scene);
         let owned: Vec<_> = renderer
             .context

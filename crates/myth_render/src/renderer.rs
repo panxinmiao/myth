@@ -1008,6 +1008,8 @@ impl ExtractedViews<'_, '_> {
             crate::graph::composer::ViewAttempt(Some(view)),
             camera,
             self.frame_time,
+            #[cfg(feature = "terrain")]
+            None,
             |_, namespace, cache| {
                 Ok::<_, std::convert::Infallible>((inputs.with_skins(&cache.skin_poses), namespace))
             },
@@ -1713,6 +1715,9 @@ impl Renderer {
 
     /// Render a persistent view from a publication shared with other views.
     /// No scene update, animation step, or author-camera mutation occurs here.
+    /// Terrain owners and their source generations are selected here. Calling
+    /// the composer's render method advances terrain streaming and checks that
+    /// the selected sources still exist. Dropping the composer skips this work.
     pub fn begin_view<'a>(
         &'a mut self,
         frame: &'a myth_scene::SceneFrame<'_>,
@@ -1917,6 +1922,10 @@ impl Renderer {
         if reset_history {
             state.render_frame.extracted_scene.reset_owned_history();
         }
+        #[cfg(feature = "terrain")]
+        let camera = state
+            .terrain_runtime
+            .camera_for_origin(camera, packet.inputs.origin_token());
         let mut camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
         state
             .rdg_diagnostics
@@ -1966,15 +1975,22 @@ impl Renderer {
             .rdg_diagnostics
             .record_deferred_extract_elapsed(packet.extract_elapsed_ns);
         frame_attempt.hand_off();
-        let Ok(composer) = self.compose_view(attempt, camera, frame_time, |_, namespace, cache| {
-            Ok::<_, std::convert::Infallible>((
-                packet
-                    .inputs
-                    .with_owned_skeleton_membership(live_skeletons)
-                    .with_skins(&cache.skin_poses),
-                namespace,
-            ))
-        });
+        let Ok(composer) = self.compose_view(
+            attempt,
+            camera,
+            frame_time,
+            #[cfg(feature = "terrain")]
+            None,
+            |_, namespace, cache| {
+                Ok::<_, std::convert::Infallible>((
+                    packet
+                        .inputs
+                        .with_owned_skeleton_membership(live_skeletons)
+                        .with_skins(&cache.skin_poses),
+                    namespace,
+                ))
+            },
+        );
         Ok(ExtractedView(composer))
     }
 
@@ -2036,6 +2052,10 @@ impl Renderer {
             state.bind_view_domain(assets, frame.id().scene_id(), committed_scene);
             #[cfg(feature = "debug_view")]
             let camera = camera_with_debug_view_override(camera, renderer.debug_view_mode_override);
+            #[cfg(feature = "terrain")]
+            let camera = state
+                .terrain_runtime
+                .camera_for_origin(camera, frame.scene().origin_token());
             let camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
             // Independent views have no terrain or environment-map producers.
             // The normal RenderWorld still resolves all meshes, lights, shadow
@@ -2301,17 +2321,11 @@ impl Renderer {
             myth_core::frame_timeline::mark(trace_keys, "skip", "NoContext");
             return Ok(None);
         };
-        let mut camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
         #[cfg(feature = "terrain")]
-        if state
+        let camera = state
             .terrain_runtime
-            .origin_changed(&scene, camera.camera_id)
-        {
-            // Every view's temporal systems consume the same origin cut. The
-            // Camera also retains its explicit cut for independently rendered
-            // views; this protects a caller-supplied RenderCamera snapshot.
-            camera.camera_cut = 1;
-        }
+            .camera_for_origin(camera, scene.origin_token());
+        let mut camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
         #[cfg(feature = "rdg_bench_support")]
         state
             .rdg_gpu_timings
@@ -2329,8 +2343,6 @@ impl Renderer {
         // Invalidate every arena node before GPU Scene maintenance can clear
         // or shrink slices borrowed by the previous graph's pass payloads.
         state.graph_storage.clear();
-        #[cfg(feature = "terrain")]
-        state.resource_manager.retire_removed_geometries(assets);
         // Preserve per-view CPU history by moving retained caches, never
         // cloning scene tables. The common one-view path does not allocate a
         // map entry or scan objects for this switch.
@@ -2403,18 +2415,6 @@ impl Renderer {
             feature_config,
             published_pmrem_max_mip,
         );
-        frame_attempt.enter_phase(RdgFramePhase::Maintenance);
-        #[cfg(feature = "terrain")]
-        {
-            let terrain = state.terrain_runtime.prepare(
-                &terrain_input,
-                assets,
-                f64::from(frame_time.time),
-                &self.terrain_config,
-                &mut state.resource_manager,
-            );
-            state.render_frame.extracted_scene.append_terrain(terrain);
-        }
         // New/retired namespace or view caches have no committed frame. Keep
         // the cut asserted through failed attempts, regardless of camera age.
         if state.render_frame.render_state.temporal_serial() == 1 {
@@ -2440,6 +2440,8 @@ impl Renderer {
             view_attempt,
             camera,
             frame_time,
+            #[cfg(feature = "terrain")]
+            Some(terrain_input),
             |items, namespace, cache| finish_extract(scene, items, namespace, cache),
         )
         .map(Some)
@@ -2450,6 +2452,7 @@ impl Renderer {
         view_attempt: crate::graph::composer::ViewAttempt<'r>,
         camera: RenderCamera,
         frame_time: FrameTime,
+        #[cfg(feature = "terrain")] terrain_input: Option<crate::terrain::TerrainViewInput>,
         inputs: impl FnOnce(
             &crate::graph::extracted::ExtractedScene,
             &'r AssetServer,
@@ -2462,10 +2465,6 @@ impl Renderer {
             .expect("extracted view has a renderer");
         let frame_attempt = RdgRendererAttemptGuard::new(&state.rdg_diagnostics);
         frame_attempt.enter_phase(RdgFramePhase::Maintenance);
-
-        state
-            .render_frame
-            .prepare_views(&camera, &mut state.render_lists, state.wgpu_ctx.size());
 
         let clustered_lighting_enabled = state
             .render_frame
@@ -2507,6 +2506,14 @@ impl Renderer {
             wgpu_ctx: &mut state.wgpu_ctx,
             frame_readback: &mut state.frame_readback,
             resource_manager: &mut state.resource_manager,
+            #[cfg(feature = "terrain")]
+            terrain: crate::terrain::TerrainView {
+                demand: terrain_input,
+                publication: scene.frame_id(),
+                origin_epoch: scene.pass_settings().origin_epoch,
+                config: &self.terrain_config,
+                runtime: &mut state.terrain_runtime,
+            },
             pipeline_cache: &mut state.pipeline_cache,
             shader_manager: &mut state.shader_manager,
 

@@ -147,6 +147,7 @@ pub struct TerrainLinearRenderConfig {
     pub max_streams: usize,
     pub max_meshes: usize,
     pub max_gpu_bytes: u64,
+    /// Linear mesh uploads shared by views of the same publication and render tick.
     pub max_upload_bytes_per_frame: u64,
     pub source: TerrainLinearSourceLimits,
     pub residency: TerrainLinearConfig,
@@ -271,6 +272,19 @@ impl Drop for TerrainLinearRenderRuntime {
     }
 }
 impl TerrainLinearRenderRuntime {
+    pub(super) fn begin_upload_frame(&mut self) {
+        self.stats.upload_bytes_this_frame = 0;
+    }
+
+    fn reset_stats(&mut self) {
+        self.stats = TerrainLinearRenderStats {
+            is_settled: true,
+            high_water_gpu_bytes: self.stats.high_water_gpu_bytes,
+            upload_bytes_this_frame: self.stats.upload_bytes_this_frame,
+            ..Default::default()
+        };
+    }
+
     pub(crate) fn set_state(
         &mut self,
         state: ContentSuppressionSnapshot,
@@ -326,12 +340,7 @@ impl TerrainLinearRenderRuntime {
             }
         }
         self.retiring.retain_mut(Entry::drain);
-        let high = self.stats.high_water_gpu_bytes;
-        self.stats = TerrainLinearRenderStats {
-            is_settled: true,
-            high_water_gpu_bytes: high,
-            ..Default::default()
-        };
+        self.reset_stats();
         self.collect();
         self.refresh();
     }
@@ -420,12 +429,7 @@ impl TerrainLinearRenderRuntime {
         self.frame += 1;
         self.collect();
         self.retiring.retain_mut(Entry::drain);
-        let high = self.stats.high_water_gpu_bytes;
-        self.stats = TerrainLinearRenderStats {
-            is_settled: true,
-            high_water_gpu_bytes: high,
-            ..Default::default()
-        };
+        self.reset_stats();
         if self
             .assets
             .as_ref()

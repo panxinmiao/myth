@@ -2240,7 +2240,7 @@ impl RenderFrame {
             feature_config,
             published_pmrem_max_mip,
         );
-        self.prepare_views(camera, render_lists, surface_size);
+        Self::prepare_views(&mut self.extracted_scene, camera, render_lists, surface_size);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2358,7 +2358,7 @@ impl RenderFrame {
 
     /// Derive shadow and main views once all renderer-produced casters are present.
     pub(crate) fn prepare_views(
-        &mut self,
+        scene: &mut ExtractedScene,
         camera: &RenderCamera,
         render_lists: &mut RenderLists,
         surface_size: (u32, u32),
@@ -2382,11 +2382,7 @@ impl RenderFrame {
             }),
         );
 
-        Self::append_shadow_views(
-            &self.extracted_scene,
-            camera,
-            &mut render_lists.active_views,
-        );
+        Self::append_shadow_views(scene, camera, &mut render_lists.active_views);
 
         // ── 5. Shadow map allocation is deferred to RDG ─────────────────
         // The physical shadow texture is now a transient RDG resource,
@@ -2394,7 +2390,7 @@ impl RenderFrame {
         // No `ensure_shadow_maps()` call is needed here.
 
         // ── 6. Update light storage buffer with shadow metadata ────────
-        Self::update_light_shadow_metadata(&render_lists.active_views, &mut self.extracted_scene);
+        Self::update_light_shadow_metadata(&render_lists.active_views, scene);
     }
 
     fn resolve_clustered_lighting(

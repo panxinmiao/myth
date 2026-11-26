@@ -74,6 +74,8 @@ impl Deref for SceneInput<'_> {
 /// Scene-authored pass parameters captured before handing the view to the renderer.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ScenePassSettings {
+    #[cfg(feature = "terrain")]
+    pub(crate) origin_epoch: u64,
     pub(crate) sky: SkyboxParamsUniforms,
     pub(crate) tone_mode: ToneMappingMode,
     pub(crate) tone_uniforms: ToneMappingUniforms,
@@ -83,7 +85,11 @@ pub(crate) struct ScenePassSettings {
 
 impl ScenePassSettings {
     pub(crate) fn capture(scene: &Scene, path: RenderPath) -> Self {
-        let mut settings = Self::default();
+        let mut settings = Self {
+            #[cfg(feature = "terrain")]
+            origin_epoch: scene.world_origin().epoch,
+            ..Self::default()
+        };
         if matches!(
             scene.background.mode,
             BackgroundMode::Gradient { .. } | BackgroundMode::Texture { .. }
@@ -155,6 +161,14 @@ pub(crate) struct ExtractedViewInputs {
 }
 
 impl ExtractedViewInputs {
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    pub(crate) fn origin_token(&self) -> myth_scene::OriginToken {
+        myth_scene::OriginToken {
+            scene_id: self.id.scene_id(),
+            epoch: self.settings.origin_epoch,
+        }
+    }
+
     pub(crate) fn frame_id(&self) -> SceneFrameId {
         self.id
     }

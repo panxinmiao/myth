@@ -92,7 +92,7 @@ use crate::graph::core::{
     TextureNodeId, TransientPool, ViewResolver,
 };
 use crate::graph::extracted::SceneFeatures;
-use crate::graph::frame::{RenderKey, RenderLists, ShadowLightInstance};
+use crate::graph::frame::{RenderFrame, RenderKey, RenderLists, ShadowLightInstance};
 use crate::graph::gpu_driven_policy::{
     GpuDrivenAutoDecision, GpuDrivenAutoDecisionReason, GpuDrivenAutoPolicy, GpuDrivenCoarseGate,
     GpuDrivenExactWorkload, GpuDrivenFamilyMask, GpuDrivenPolicyDomainKey,
@@ -225,6 +225,8 @@ pub struct ComposerContext<'a, S = crate::scene_input::SceneInput<'a>> {
     pub wgpu_ctx: &'a mut WgpuContext,
     pub(crate) frame_readback: &'a mut FrameReadbackQueue,
     pub resource_manager: &'a mut ResourceManager,
+    #[cfg(feature = "terrain")]
+    pub(crate) terrain: crate::terrain::TerrainView<'a>,
     pub pipeline_cache: &'a mut PipelineCache,
     pub shader_manager: &'a mut ShaderManager,
 
@@ -1333,6 +1335,10 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
     ///
     /// # Architecture
     ///
+    /// Renderer-owned terrain streaming runs before logical compilation so
+    /// the main and shadow views use the resident casters for this attempt.
+    /// Stream uploads can remain resident if surface acquisition later fails.
+    ///
     /// 1. **Build Logical RDG** — collect CPU draw intents, register resources,
     ///    wire passes, and run DPE/topological compilation
     /// 2. **Acquire Render Target** — wait for the swap-chain only after the
@@ -1367,6 +1373,22 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             return;
         }
 
+        // A composer can be abandoned without consuming its published terrain
+        // demand. Build the shadow views only after all resident casters are known.
+        rdg_diagnostics.enter_phase(RdgFramePhase::Maintenance);
+        #[cfg(feature = "terrain")]
+        self.ctx.terrain.prepare(
+            self.ctx.assets,
+            self.ctx.frame_time,
+            self.ctx.resource_manager,
+            self.ctx.extracted_scene,
+        );
+        RenderFrame::prepare_views(
+            self.ctx.extracted_scene,
+            &self.ctx.camera,
+            self.ctx.render_lists,
+            self.ctx.wgpu_ctx.size(),
+        );
         let extracted = &mut *self.ctx.extracted_scene;
         if let Some(companions) = self.ctx.scene.take_extracted_transparent_companions() {
             extracted.install_captured_transparent_companions(companions);
@@ -5251,6 +5273,11 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             // its records.
             self.ctx.extracted_scene.mark_world_history_submitted();
             self.ctx.render_state.mark_submitted();
+            #[cfg(feature = "terrain")]
+            self.ctx.terrain.commit_origin(
+                self.ctx.camera.camera_id,
+                self.ctx.resource_manager.frame_index(),
+            );
             if let Some(view) = self.ctx.view_instance.as_mut() {
                 view.commit();
                 let kind = if self.ctx.wgpu_ctx.is_headless() {

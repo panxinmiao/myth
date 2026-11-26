@@ -1,7 +1,10 @@
 //! Renderer-owned terrain residency. Author Scene contains only TerrainInstance.
 use crate::{
     core::ResourceManager,
-    graph::extracted::{ExtractedRenderItem, ItemShaderFeatures, capture_coherent_material_facts},
+    graph::extracted::{
+        ExtractedRenderItem, ExtractedScene, ItemShaderFeatures, capture_coherent_material_facts,
+    },
+    renderer::FrameTime,
 };
 use glam::{Affine3A, Mat4, Vec3};
 use myth_assets::terrain::{
@@ -20,7 +23,7 @@ use myth_resources::{
     geometry::{Attribute, Geometry},
     material::RenderableMaterialTrait,
 };
-use myth_scene::{Scene, camera::RenderCamera};
+use myth_scene::{OriginToken, Scene, SceneFrameId, camera::RenderCamera};
 use myth_terrain::{PageCoord, TerrainMaterialProfile, TerrainQueryError, TerrainQueryQuality};
 use serde::Serialize;
 use slotmap::Key;
@@ -91,6 +94,8 @@ pub struct TerrainRenderConfig {
     pub runtime: TerrainRuntimeConfig,
     /// Geometry allocations, including staging and retired submissions.
     pub max_gpu_geometry_bytes: u64,
+    /// Surface upload bytes shared by views of the same scene publication in
+    /// one render tick. A new publication or tick starts a fresh allowance.
     pub max_upload_bytes_per_frame: u64,
     pub max_gpu_texture_bytes: u64,
     pub max_gpu_material_bytes: u64,
@@ -185,6 +190,42 @@ impl TerrainRenderConfig {
     }
 }
 
+/// Terrain state for one render attempt. Only live terrain views carry streaming
+/// demands. Every view publishes its world origin when its draw enters the queue.
+pub(crate) struct TerrainView<'a> {
+    pub(crate) demand: Option<TerrainViewInput>,
+    pub(crate) publication: SceneFrameId,
+    pub(crate) origin_epoch: u64,
+    pub(crate) config: &'a TerrainRenderConfig,
+    pub(crate) runtime: &'a mut TerrainRenderRuntime,
+}
+
+impl TerrainView<'_> {
+    pub(crate) fn prepare(
+        &mut self,
+        assets: &AssetServer,
+        time: FrameTime,
+        resources: &mut ResourceManager,
+        scene: &mut ExtractedScene,
+    ) {
+        if let Some(input) = &self.demand {
+            resources.retire_removed_geometries(assets);
+            let terrain = self
+                .runtime
+                .prepare(self.publication, input, assets, time, self.config, resources);
+            scene.append_terrain(terrain);
+        }
+    }
+
+    pub(crate) fn commit_origin(&mut self, camera: u128, renderer_frame: u64) {
+        let origin = OriginToken {
+            scene_id: self.publication.scene_id(),
+            epoch: self.origin_epoch,
+        };
+        self.runtime.commit_origin(camera, origin, renderer_frame);
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct TerrainRenderStats {
     pub instances: usize,
@@ -203,6 +244,7 @@ pub struct TerrainRenderStats {
     /// Coordinates of the exact published cuts, captured only when stats are requested.
     pub active_cuts: Vec<TerrainActiveCutStats>,
     pub morphing_pages: usize,
+    /// Surface uploads charged to the current publication and render tick.
     pub upload_bytes_this_frame: u64,
     pub high_water_gpu_bytes: u64,
     pub cut_activations: u64,
@@ -304,7 +346,9 @@ pub(crate) struct TerrainRenderRuntime {
     retired: Vec<Retired>,
     layer_cache: TerrainLayerCache,
     stats: TerrainRenderStats,
-    view_origins: BTreeMap<u128, (u32, u64, u64)>,
+    view_origins: BTreeMap<u128, (OriginToken, u64)>,
+    last_origin_collection: u64,
+    upload_frame: Option<(SceneFrameId, u64)>,
     frame: u64,
 }
 
@@ -468,31 +512,55 @@ impl TerrainRenderRuntime {
             entry.runtime.retry();
         }
     }
-    pub(crate) fn origin_changed(&mut self, scene: &Scene, view: u128) -> bool {
-        let next = (scene.id(), scene.world_origin().epoch);
-        let changed = self
+    pub(crate) fn camera_for_origin(
+        &self,
+        mut camera: RenderCamera,
+        origin: OriginToken,
+    ) -> RenderCamera {
+        if self
             .view_origins
-            .get(&view)
-            .is_some_and(|previous| (previous.0, previous.1) != next);
-        self.view_origins
-            .retain(|_, previous| self.frame.saturating_sub(previous.2) < 600);
-        self.view_origins.insert(view, (next.0, next.1, self.frame));
-        self.stats.origin_epoch = next.1;
-        if changed {
+            .get(&camera.camera_id)
+            .is_some_and(|(previous, _)| *previous != origin)
+        {
+            camera.camera_cut = 1;
+        }
+        camera
+    }
+
+    /// Commit only the origin of a view whose draw reached the queue.
+    pub(crate) fn commit_origin(&mut self, view: u128, origin: OriginToken, renderer_frame: u64) {
+        let previous = self.view_origins.insert(view, (origin, renderer_frame));
+        if previous.is_some_and(|(previous, _)| previous != origin) {
             self.stats.origin_resets += 1;
         }
-        changed
+        // Owned and batched views also advance the renderer frame, including
+        // when terrain residency has no work. Amortize expiry across views.
+        if renderer_frame.saturating_sub(self.last_origin_collection) >= 64 {
+            self.view_origins
+                .retain(|_, (_, last)| renderer_frame.saturating_sub(*last) < 600);
+            self.last_origin_collection = renderer_frame;
+        }
+        self.stats.origin_epoch = origin.epoch;
     }
 
     pub(crate) fn prepare(
         &mut self,
+        publication: SceneFrameId,
         input: &TerrainViewInput,
         assets: &AssetServer,
-        time: f64,
+        frame_time: FrameTime,
         config: &TerrainRenderConfig,
         resources: &mut ResourceManager,
     ) -> TerrainFrameSnapshot {
-        self.stats.upload_bytes_this_frame = 0;
+        // Residency tracks the current scene domain. Multiple cameras/retries
+        // share this allowance until the input publication or render tick changes.
+        let upload_frame = (publication, frame_time.frame_count);
+        if self.upload_frame != Some(upload_frame) {
+            self.stats.upload_bytes_this_frame = 0;
+            self.linear.begin_upload_frame();
+            self.upload_frame = Some(upload_frame);
+        }
+        let time = f64::from(frame_time.time);
         self.stats.last_error = None;
         self.frame += 1;
         self.retiring_runtimes
@@ -642,6 +710,7 @@ impl TerrainRenderRuntime {
                 }
             }
             if let Some(staging) = entry.staging.as_mut() {
+                let uploaded_before = staging.patches.len();
                 while staging.patches.len() < staging.cut.patches.len() {
                     let patch = &staging.cut.patches[staging.patches.len()];
                     let estimate = patch.geometry_bytes as u64
@@ -726,7 +795,7 @@ impl TerrainRenderRuntime {
                 }
                 // Flush uploads before activation. The same queue orders these
                 // copies before every depth, color and shadow command.
-                if !staging.patches.is_empty() {
+                if staging.patches.len() > uploaded_before {
                     resources.queue.submit([]);
                 }
                 if staging.patches.len() == staging.cut.patches.len()
@@ -1317,4 +1386,37 @@ fn append_cut(
     destination.items.extend(frame.items);
     destination.instances.extend(frame.instances);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submitted_origins_expire_even_if_views_do_not_run_terrain_residency() {
+        let mut terrain = TerrainRenderRuntime::default();
+        let origin = OriginToken {
+            scene_id: 7,
+            epoch: 3,
+        };
+        for view in 0_u64..1000 {
+            terrain.commit_origin(u128::from(view), origin, 2 * view + 1);
+        }
+        let rebased = OriginToken { epoch: 4, ..origin };
+        let mut camera =
+            myth_scene::camera::Camera::new_perspective(45.0, 1.0, 0.1).extract_render_camera();
+        camera.camera_cut = 0;
+        assert_eq!(
+            terrain
+                .camera_for_origin(camera.with_view_identity(0), rebased)
+                .camera_cut,
+            0
+        );
+        assert_eq!(
+            terrain
+                .camera_for_origin(camera.with_view_identity(999), rebased)
+                .camera_cut,
+            1
+        );
+    }
 }

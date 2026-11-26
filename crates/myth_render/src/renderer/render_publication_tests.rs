@@ -9,6 +9,65 @@ mod render_publication {
 
     const SIDE: u32 = 128;
 
+    #[cfg(feature = "terrain")]
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn detached_origin_retries_rebase_for_batch_and_owned_views() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut camera_cuts = Vec::new();
+        for owned in [false, true] {
+            let mut scene = Scene::new();
+            scene.ssao.set_enabled(false);
+            let mut author = Camera::new_perspective(45.0, 1.0, 0.1);
+            author.set_aa_mode(AntiAliasingMode::None);
+            let mut view = ViewInstance::new();
+            let mut producer = OwnedViewExtractor::default();
+            for (step, x) in [0.0, 0.1, 0.25, 0.25, 0.4].into_iter().enumerate() {
+                if step == 2 {
+                    scene.rebase_world([1, 0], 0.0).unwrap();
+                }
+                author.update_view_projection(&Affine3A::from_translation(Vec3::new(x, 0.0, 5.0)));
+                let sample = author.sample();
+                let frame = scene.publish_frame();
+                let time = FrameTime {
+                    frame_count: step as u64,
+                    ..Default::default()
+                };
+                let submit = |attempt: ExtractedView<'_>| {
+                    if step == 2 {
+                        attempt.render_with_acquire_timeout()
+                    } else {
+                        attempt.render_with_output()
+                    }
+                };
+                let receipt = if owned {
+                    let packet = producer.capture(&frame, &sample, &assets, time).unwrap();
+                    submit(renderer.begin_snapshot_view(&mut view, packet).unwrap())
+                } else {
+                    let mut batch = renderer
+                        .extract_views(&frame, [(&mut view, &sample)], &assets, time)
+                        .unwrap();
+                    submit(batch.next_view().unwrap())
+                };
+                assert_eq!(receipt.is_some(), step != 2);
+                let uniforms = renderer
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .render_frame
+                    .render_state
+                    .uniforms()
+                    .read();
+                let cut = uniforms.prev_view_projection == uniforms.view_projection;
+                camera_cuts.push(cut);
+            }
+        }
+        // Both public paths preserve ordinary camera motion and reset through
+        // the failed attempt and the first successful submission after rebase.
+        assert_eq!(camera_cuts, [true, false, true, true, false].repeat(2));
+    }
+
     fn pixels(colors: [[u8; 4]; 2]) -> Vec<u8> {
         (0..16).flat_map(|i| colors[(i / 4 + i % 4) % 2]).collect()
     }
