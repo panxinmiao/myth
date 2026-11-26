@@ -4,13 +4,15 @@ use std::any::Any;
 
 use glam::{Vec3, Vec4};
 use myth_macros::gpu_struct;
+use parking_lot::RwLock;
 
 use super::{MaterialPublicationGate, MaterialSettings, MaterialTrait, RenderableMaterialTrait};
 use crate::{
     BufferRef, ResourceBuilder, ShaderDefines, TextureHandle,
-    buffer::{CpuBuffer, GpuData},
+    buffer::GpuData,
+    builder::WgslStructName,
     texture::TextureSource,
-    uniforms::UniformArray,
+    uniforms::{UniformArray, WgslStruct},
 };
 
 #[gpu_struct(crate_path = "crate")]
@@ -52,9 +54,25 @@ pub struct TerrainMaterialTextures {
 }
 
 #[derive(Debug)]
+struct PageUniform {
+    data: TerrainPbrUniforms,
+    binding: BufferRef,
+}
+
+impl PageUniform {
+    fn binding(data: &TerrainPbrUniforms) -> BufferRef {
+        BufferRef::new(
+            data.byte_size(),
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            Some("terrain material"),
+        )
+    }
+}
+
+#[derive(Debug)]
 pub struct TerrainMaterial {
     publication: MaterialPublicationGate,
-    uniforms: CpuBuffer<TerrainPbrUniforms>,
+    uniforms: RwLock<PageUniform>,
     textures: TerrainMaterialTextures,
 }
 impl TerrainMaterial {
@@ -62,21 +80,35 @@ impl TerrainMaterial {
     pub fn new(uniforms: TerrainPbrUniforms, textures: TerrainMaterialTextures) -> Self {
         Self {
             publication: MaterialPublicationGate::new(),
-            uniforms: CpuBuffer::new(
-                uniforms,
-                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                Some("terrain material"),
-            ),
+            uniforms: RwLock::new(PageUniform {
+                binding: PageUniform::binding(&uniforms),
+                data: uniforms,
+            }),
             textures,
         }
     }
 
     /// Publishes the current and previous LOD phases together for color, depth and velocity.
     pub fn set_morph_phase(&self, current: f32, previous: f32) {
+        self.publish_morph_phase(current, previous, false);
+    }
+
+    /// Starts a new logical uniform when a previously published phase still has readers.
+    /// The renderer owns GPU allocation, budgeting and retirement for both IDs.
+    pub fn fork_morph_phase(&self, current: f32, previous: f32) {
+        self.publish_morph_phase(current, previous, true);
+    }
+
+    fn publish_morph_phase(&self, current: f32, previous: f32, fork: bool) {
         let _publication = self.publication.write();
         let mut uniforms = self.uniforms.write();
-        uniforms.weight_fields.z = current;
-        uniforms.weight_fields.w = previous;
+        uniforms.data.weight_fields.z = current;
+        uniforms.data.weight_fields.w = previous;
+        if fork {
+            uniforms.binding = PageUniform::binding(&uniforms.data);
+        } else {
+            uniforms.binding.version = uniforms.binding.version.wrapping_add(1);
+        }
     }
 }
 impl MaterialTrait for TerrainMaterial {
@@ -120,10 +152,16 @@ impl RenderableMaterialTrait for TerrainMaterial {
         }
     }
     fn define_bindings<'a>(&'a self, builder: &mut ResourceBuilder<'a>) {
-        builder.add_uniform(
+        builder.add_uniform_buffer(
             "material",
-            &self.uniforms,
+            &self.uniform_buffer(),
+            None,
             wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            false,
+            None,
+            Some(WgslStructName::Generator(
+                TerrainPbrUniforms::wgsl_struct_def,
+            )),
         );
         for (name, handle, dimension) in [
             (
@@ -152,9 +190,9 @@ impl RenderableMaterialTrait for TerrainMaterial {
         }
     }
     fn uniform_buffer(&self) -> BufferRef {
-        self.uniforms.handle()
+        self.uniforms.read().binding.clone()
     }
     fn with_uniform_bytes(&self, visitor: &mut dyn FnMut(&[u8])) {
-        visitor(self.uniforms.read().as_bytes());
+        visitor(self.uniforms.read().data.as_bytes());
     }
 }

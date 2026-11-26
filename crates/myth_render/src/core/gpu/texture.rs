@@ -731,22 +731,6 @@ pub(crate) fn materialize_asset_texture_snapshot(
 }
 
 impl ResourceManager {
-    /// Retires a generated surface after its submission completion fence.
-    #[cfg(feature = "terrain")]
-    pub(crate) fn retire_terrain_surface(
-        &mut self,
-        material: myth_assets::MaterialHandle,
-        textures: &[TextureHandle],
-    ) {
-        self.resources.retire_terrain_material(material);
-        for &texture in textures {
-            self.resources.remove_texture_image(texture);
-        }
-    }
-    #[cfg(feature = "terrain")]
-    pub(crate) fn retire_terrain_buffer(&mut self, id: u64) {
-        self.resources.retire_terrain_buffer(id);
-    }
     /// Observe an exact resident Asset Texture before the graph coordinator's
     /// selected T -> I -> T postflight.
     #[must_use]
@@ -837,6 +821,20 @@ impl ResourceManager {
         );
 
         materialized
+    }
+
+    /// Prepare the selected generation for immediate use and schedule its mip work.
+    #[cfg(feature = "terrain")]
+    pub(crate) fn prepare_exact_asset_texture(
+        &mut self,
+        assets: &AssetServer,
+        snapshot: AssetTextureSnapshot,
+    ) -> bool {
+        let materialized = self.materialize_asset_texture_for_graph(assets, snapshot);
+        if let Some(request) = materialized.mipmap_request {
+            self.resources.queue_mipmap_request(request);
+        }
+        materialized.texture.is_some()
     }
 
     /// Whether the persistent binding currently installed for an Asset

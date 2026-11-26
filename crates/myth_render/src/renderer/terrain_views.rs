@@ -7,18 +7,14 @@ use myth_assets::AssetServer;
 use myth_core::Result;
 use myth_scene::Scene;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) struct ResidentTerrainView {
-    backend: u64,
-    pub(super) frame: crate::terrain::TerrainFrameSnapshot,
-}
-
 impl Renderer {
     /// Capture a transferable view using the complete terrain surface cuts currently
     /// admitted on this renderer. The producer can edit or unload the authoring
-    /// sources immediately. Submission checks the original device, cuts, textures
-    /// and morph uniforms before preparing the view. Retired or superseded inputs
-    /// return an error so replay cannot allocate outside the streaming budget.
+    /// sources immediately. The packet retains the selected GPU resources on this
+    /// renderer and asset namespace, including their morph phase, until the view
+    /// submits or is dropped. Live terrain accounts for them under its normal
+    /// budgets. If a slot is rebound to another physical resource (for example
+    /// by rendering from a different asset namespace), submission rejects the packet.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn capture_resident_view(
         &self,
@@ -50,12 +46,14 @@ impl Renderer {
         frame_time: FrameTime,
         companions: &[crate::TransparentCompanion],
     ) -> Result<OwnedViewSnapshot> {
-        let terrain = self
-            .extract_terrain_surfaces(frame.scene(), assets)?
-            .map(|frame| ResidentTerrainView {
-                backend: self.backend_id,
-                frame,
-            });
+        let state = self
+            .context
+            .as_ref()
+            .ok_or_else(|| myth_core::Error::General("terrain renderer is unavailable".into()))?;
+        let terrain = state
+            .terrain_runtime
+            .publish_surfaces(frame.scene(), assets, &self.terrain_config, self.backend_id)
+            .map_err(myth_core::Error::General)?;
         let packet =
             extractor.capture_inputs(frame, sample, assets, frame_time, companions, terrain)?;
         self.validate_resident_surfaces(&packet)?;
@@ -64,7 +62,7 @@ impl Renderer {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn validate_resident_surfaces(&self, packet: &OwnedViewSnapshot) -> Result<()> {
-        let Some(terrain) = &packet.terrain else {
+        let Some(terrain) = &packet.inputs.terrain else {
             return Ok(());
         };
         if terrain.backend != self.backend_id {
@@ -76,11 +74,6 @@ impl Renderer {
             .context
             .as_ref()
             .ok_or_else(|| myth_core::Error::General("terrain renderer is unavailable".into()))?;
-        if !state.terrain_runtime.still_admits(&terrain.frame.instances) {
-            return Err(myth_core::Error::General(
-                "the published terrain cut was retired or replaced".into(),
-            ));
-        }
         packet
             .inputs
             .assets()

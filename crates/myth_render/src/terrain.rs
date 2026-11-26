@@ -1,4 +1,6 @@
 //! Renderer-owned terrain residency. Author Scene contains only TerrainInstance.
+mod retirement;
+
 use crate::{
     core::ResourceManager,
     graph::extracted::{
@@ -19,7 +21,7 @@ use myth_assets::{
 };
 use myth_core::NodeHandle;
 use myth_resources::{
-    BoundingBox, GeometryHandle, Material, MaterialHandle, TerrainHandle,
+    BoundingBox, GeometryHandle, Material, TerrainHandle,
     material::{RenderableMaterialTrait, TerrainMaterial},
 };
 use myth_scene::{OriginToken, Scene, SceneFrameId, camera::RenderCamera};
@@ -28,10 +30,7 @@ use serde::Serialize;
 use slotmap::Key;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 
 /// CPU instance facts captured for the exact terrain cut drawn by this frame.
@@ -207,6 +206,10 @@ impl TerrainView<'_> {
         resources: &mut ResourceManager,
         scene: &mut ExtractedScene,
     ) {
+        let released = self.runtime.retired.collect_completed(resources);
+        if released && self.demand.is_none() {
+            self.runtime.refresh_stats();
+        }
         if let Some(input) = &self.demand {
             resources.retire_removed_geometries(assets);
             let terrain = self
@@ -214,6 +217,7 @@ impl TerrainView<'_> {
                 .prepare(self.publication, input, assets, time, self.config, resources);
             scene.append_terrain(terrain);
         }
+        self.runtime.retired.fence_ready(resources);
     }
 
     pub(crate) fn commit_origin(&mut self, camera: u128, renderer_frame: u64) {
@@ -282,9 +286,17 @@ pub(crate) struct TerrainFrameSnapshot {
     pub(crate) caster_bounds: Option<BoundingBox>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ResidentTerrainView {
+    pub(crate) backend: u64,
+    pub(crate) frame: TerrainFrameSnapshot,
+    // Retain each selected cut and any phase that can still change.
+    _owners: smallvec::SmallVec<[Arc<()>; 2]>,
+}
+
 struct DrawPatch {
     geometry: GeometryHandle,
-    material: MaterialHandle,
+    geometry_identity: u64,
     bytes: u64,
     morph_material: Option<Arc<Material>>,
     surface: Arc<PreparedTerrainMaterial>,
@@ -309,6 +321,8 @@ impl From<&str> for PatchPrepareError {
     }
 }
 struct ResidentCut {
+    lease: std::sync::OnceLock<Arc<()>>,
+    phase_lease: std::sync::OnceLock<Arc<()>>,
     cut: Arc<PreparedTerrainCut>,
     patches: Vec<DrawPatch>,
     started: f64,
@@ -324,17 +338,6 @@ struct Entry {
     active: Option<ResidentCut>,
     staging: Option<StagingCut>,
 }
-struct Retired {
-    bytes: u64,
-    complete: Arc<AtomicBool>,
-    // Queue work and the cache may hold additional references. Keeping these
-    // owners until callback completion makes the retirement ledger explicit.
-    _buffers: Vec<wgpu::Buffer>,
-    surfaces: Vec<Arc<PreparedTerrainMaterial>>,
-    uniforms: Vec<(u64, u64)>,
-    frame: u64,
-}
-
 #[derive(Default)]
 pub(crate) struct TerrainRenderRuntime {
     pub(crate) content: crate::terrain_content::TerrainContentRenderRuntime,
@@ -342,27 +345,37 @@ pub(crate) struct TerrainRenderRuntime {
     assets: Option<AssetServer>,
     entries: BTreeMap<(u32, NodeHandle), Entry>,
     retiring_runtimes: Vec<TerrainRuntime>,
-    retired: Vec<Retired>,
+    retired: retirement::TerrainRetirement,
     layer_cache: TerrainLayerCache,
     stats: TerrainRenderStats,
     view_origins: BTreeMap<u128, (OriginToken, u64)>,
     last_origin_collection: u64,
     upload_frame: Option<(SceneFrameId, u64)>,
-    frame: u64,
 }
 
 impl TerrainRenderRuntime {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn still_admits(&self, instances: &[ExtractedTerrainInstance]) -> bool {
-        instances.iter().all(|instance| {
-            self.entries
-                .get(&(instance.scene_id, instance.owner))
-                .and_then(|entry| entry.active.as_ref())
-                .is_some_and(|active| {
-                    active.cut.generation == instance.cut_generation
-                        && active.cut.asset_identity == instance.asset_identity
-                })
-        })
+    pub(crate) fn publish_surfaces(
+        &self,
+        scene: &Scene,
+        assets: &AssetServer,
+        config: &TerrainRenderConfig,
+        backend: u64,
+    ) -> Result<Option<Box<ResidentTerrainView>>, String> {
+        let mut owners = smallvec::SmallVec::new();
+        let frame = self.read_surfaces(scene, assets, config, |active| {
+            owners.push(Arc::clone(active.lease.get_or_init(|| Arc::new(()))));
+            if active.alpha != 1.0 || active.previous_alpha != 1.0 {
+                owners.push(Arc::clone(active.phase_lease.get_or_init(|| Arc::new(()))));
+            }
+        })?;
+        Ok(frame.map(|frame| {
+            Box::new(ResidentTerrainView {
+                backend,
+                frame,
+                _owners: owners,
+            })
+        }))
     }
 
     /// Read the currently admitted surface cuts without polling a streamer,
@@ -372,6 +385,16 @@ impl TerrainRenderRuntime {
         scene: &Scene,
         assets: &AssetServer,
         config: &TerrainRenderConfig,
+    ) -> Result<Option<TerrainFrameSnapshot>, String> {
+        self.read_surfaces(scene, assets, config, |_| {})
+    }
+
+    fn read_surfaces(
+        &self,
+        scene: &Scene,
+        assets: &AssetServer,
+        config: &TerrainRenderConfig,
+        mut selected: impl FnMut(&ResidentCut),
     ) -> Result<Option<TerrainFrameSnapshot>, String> {
         if scene.terrain_instances.is_empty() || !config.is_enabled() {
             return Ok(None);
@@ -412,9 +435,10 @@ impl TerrainRenderRuntime {
                         })
                 })
                 .ok_or("terrain surface requires a current resident cut on this renderer")?;
-            if !append_cut(&mut frame, active, assets) {
+            if append_cut(&mut frame, active, assets).is_err() {
                 return Err("terrain cut assets changed during extraction".into());
             }
+            selected(active);
         }
         Ok((!frame.instances.is_empty()).then_some(frame))
     }
@@ -628,46 +652,22 @@ impl TerrainRenderRuntime {
         }
         let time = f64::from(frame_time.time);
         self.stats.last_error = None;
-        self.frame += 1;
         self.retiring_runtimes
             .retain_mut(|runtime| !runtime.poll_cancelled());
-        self.retired.retain_mut(|retired| {
-            if retired.complete.load(Ordering::Acquire) && self.frame > retired.frame + 1 {
-                // Consume owners in sequence: another active/staging/retired
-                // page may still use the same immutable GPU layer arrays.
-                // The final fence-completed owner retires those arrays once.
-                for surface in retired.surfaces.drain(..) {
-                    let textures = if Arc::strong_count(&surface) == 1
-                        && surface.owns_last_layer_reference()
-                    {
-                        &surface.textures[..]
-                    } else {
-                        &surface.textures[..1]
-                    };
-                    resources.retire_terrain_surface(surface.material, textures);
-                }
-                for &(id, _) in &retired.uniforms {
-                    resources.retire_terrain_buffer(id);
-                }
-                false
-            } else {
-                true
-            }
-        });
         if self
             .assets
             .as_ref()
             .is_some_and(|old| !old.same_namespace(assets))
         {
             if let Some(old) = self.assets.clone() {
-                self.retire_all(&old, resources);
+                self.retire_all(&old);
                 self.content.clear();
                 self.linear.clear(resources);
             }
         }
         self.assets = Some(assets.clone());
         if !config.is_enabled() {
-            self.retire_all(assets, resources);
+            self.retire_all(assets);
             self.content.clear();
             self.linear.clear(resources);
             self.refresh_stats();
@@ -743,7 +743,7 @@ impl TerrainRenderRuntime {
                     })
             }) {
                 if let Some(active) = entry.active.take() {
-                    self.retire_patches(active.patches, assets, resources);
+                    self.retired.retire_cut(active, assets);
                 }
             }
             if entry.staging.as_ref().is_some_and(|staging| {
@@ -756,7 +756,7 @@ impl TerrainRenderRuntime {
                         .is_none_or(|ready| ready.generation != staging.cut.generation)
             }) {
                 if let Some(staging) = entry.staging.take() {
-                    self.retire_patches(staging.patches, assets, resources);
+                    self.retired.retire_staging(staging.patches, assets);
                     self.stats.stale_cuts_rejected += 1;
                 }
             }
@@ -847,7 +847,7 @@ impl TerrainRenderRuntime {
                             if let Some(draw) = error.retire {
                                 self.stats.upload_bytes_this_frame +=
                                     draw.bytes + draw.surface.upload_bytes + draw.uniform.1;
-                                self.retire_patches(vec![draw], assets, resources);
+                                self.retired.retire_staging(vec![draw], assets);
                             }
                             break;
                         }
@@ -867,9 +867,11 @@ impl TerrainRenderRuntime {
                 {
                     let staging = entry.staging.take().unwrap();
                     if let Some(old) = entry.active.take() {
-                        self.retire_patches(old.patches, assets, resources);
+                        self.retired.retire_cut(old, assets);
                     }
                     entry.active = Some(ResidentCut {
+                        lease: Default::default(),
+                        phase_lease: Default::default(),
                         cut: staging.cut,
                         patches: staging.patches,
                         started: time,
@@ -881,23 +883,26 @@ impl TerrainRenderRuntime {
             }
             if let Some(active) = entry.active.as_mut() {
                 if active.cut.matches_input(owner, assets) {
-                    update_morph(
-                        active,
-                        resources,
-                        time,
-                        config
-                            .max_upload_bytes_per_frame
-                            .saturating_sub(self.stats.upload_bytes_this_frame),
-                        &mut self.stats.upload_bytes_this_frame,
-                    );
-                    if !append_cut(&mut frame, active, assets) {
+                    self.update_morph(active, resources, time, config, || {
+                        entries.values().map(entry_uniform_bytes).sum::<u64>()
+                            + entry
+                                .staging
+                                .as_ref()
+                                .map_or(0, |staging| uniform_bytes(&staging.patches))
+                    });
+                    if let Err(failure) = append_cut(&mut frame, active, assets) {
                         self.stats.last_error =
                             Some("terrain cut assets changed before extraction".into());
-                    }
-                    if active.alpha >= 1.0 && active.cut.settle_to.is_some() {
-                        entry.runtime.complete_transition(active.cut.generation);
+                        if matches!(failure, CutExtractError::StalePage) {
+                            let stale = entry.active.take().expect("selected resident cut");
+                            self.retired.retire_cut(stale, assets);
+                        }
                     } else if active.alpha >= 1.0 {
-                        entry.runtime.acknowledge_cut(active.cut.generation);
+                        if active.cut.settle_to.is_some() {
+                            entry.runtime.complete_transition(active.cut.generation);
+                        } else {
+                            entry.runtime.acknowledge_cut(active.cut.generation);
+                        }
                     }
                 }
             }
@@ -905,10 +910,10 @@ impl TerrainRenderRuntime {
         }
         for (_, mut retired) in entries {
             if let Some(active) = retired.active.take() {
-                self.retire_patches(active.patches, assets, resources);
+                self.retired.retire_cut(active, assets);
             }
             if let Some(staging) = retired.staging.take() {
-                self.retire_patches(staging.patches, assets, resources);
+                self.retired.retire_staging(staging.patches, assets);
             }
             retired.runtime.cancel_updates();
             if retired.runtime.has_pending_work() {
@@ -923,22 +928,107 @@ impl TerrainRenderRuntime {
         frame
     }
 
+    fn update_morph(
+        &mut self,
+        active: &mut ResidentCut,
+        resources: &mut ResourceManager,
+        time: f64,
+        config: &TerrainRenderConfig,
+        remaining_entry_uniforms: impl FnOnce() -> u64,
+    ) {
+        if active.alpha == 1.0 && active.previous_alpha == 1.0 {
+            return;
+        }
+        let duration = active
+            .cut
+            .patches
+            .iter()
+            .map(|patch| patch.morph_duration_s)
+            .fold(0.0f32, f32::max);
+        let desired = if duration <= 0.0 {
+            1.0
+        } else {
+            (((time - active.started) / f64::from(duration)).clamp(0.0, 1.0) as f32)
+                .max(active.alpha)
+        };
+        let bytes = active
+            .patches
+            .iter()
+            .filter(|patch| patch.morph_material.is_some())
+            .map(|patch| patch.uniform.1)
+            .sum::<u64>();
+        if bytes == 0 {
+            active.alpha = 1.0;
+            active.previous_alpha = 1.0;
+            return;
+        }
+        if desired == active.alpha && active.previous_alpha == desired {
+            return;
+        }
+        if bytes
+            > config
+                .max_upload_bytes_per_frame
+                .saturating_sub(self.stats.upload_bytes_this_frame)
+        {
+            return;
+        }
+        // Frozen recipes address their old GPU uniform by logical ID. Only a
+        // published phase with outstanding readers needs a second allocation.
+        let fork = active
+            .phase_lease
+            .get()
+            .is_some_and(|lease| Arc::strong_count(lease) > 1);
+        if fork {
+            let allocated = self.uniform_allocations()
+                + remaining_entry_uniforms()
+                + uniform_bytes(&active.patches);
+            if bytes > config.max_gpu_material_bytes.saturating_sub(allocated) {
+                return;
+            }
+        }
+
+        let mut retired = Vec::new();
+        for patch in &mut active.patches {
+            let Some(material) = &patch.morph_material else {
+                continue;
+            };
+            let terrain = material
+                .as_custom::<TerrainMaterial>()
+                .expect("generated terrain page uses TerrainMaterial");
+            if fork {
+                retired.push((patch.surface.material, patch.uniform));
+                terrain.fork_morph_phase(desired, active.alpha);
+            } else {
+                terrain.set_morph_phase(desired, active.alpha);
+            }
+            let uniform = terrain.uniform_buffer();
+            terrain.with_uniform_bytes(&mut |bytes| {
+                resources.ensure_buffer_ref(&uniform, bytes);
+            });
+            if fork {
+                patch.uniform = (uniform.id(), uniform.size() as u64);
+                resources.retain_terrain_uniform(uniform.id());
+            }
+        }
+        if fork {
+            self.retired
+                .retire_uniforms(retired, active.phase_lease.take());
+        }
+        active.previous_alpha = active.alpha;
+        active.alpha = desired;
+        self.stats.upload_bytes_this_frame += bytes;
+    }
+
     fn allocated_bytes(&self) -> u64 {
-        self.entries.values().map(entry_bytes).sum::<u64>()
-            + self
-                .retired
-                .iter()
-                .map(|retired| retired.bytes)
-                .sum::<u64>()
+        self.entries.values().map(entry_bytes).sum::<u64>() + self.retired.geometry_bytes()
     }
     fn texture_allocations(&self) -> u64 {
         self.layer_cache.texture_bytes()
             + self.entries.values().map(entry_texture_bytes).sum::<u64>()
             + self
                 .retired
-                .iter()
-                .flat_map(|retired| &retired.surfaces)
-                .map(|surface| surface.texture_bytes)
+                .pages()
+                .map(|patch| patch.surface.texture_bytes)
                 .sum::<u64>()
     }
     fn material_allocations(&self) -> u64 {
@@ -946,71 +1036,20 @@ impl TerrainRenderRuntime {
             + self.entries.values().map(entry_material_bytes).sum::<u64>()
             + self
                 .retired
-                .iter()
-                .flat_map(|retired| &retired.surfaces)
-                .map(|surface| surface.cpu_bytes)
+                .pages()
+                .map(|patch| patch.surface.cpu_bytes)
                 .sum::<u64>()
     }
     fn uniform_allocations(&self) -> u64 {
-        self.entries.values().map(entry_uniform_bytes).sum::<u64>()
-            + self
-                .retired
-                .iter()
-                .flat_map(|retired| &retired.uniforms)
-                .map(|uniform| uniform.1)
-                .sum::<u64>()
+        self.entries.values().map(entry_uniform_bytes).sum::<u64>() + self.retired.uniform_bytes()
     }
-    fn retire_patches(
-        &mut self,
-        patches: Vec<DrawPatch>,
-        assets: &AssetServer,
-        resources: &mut ResourceManager,
-    ) {
-        if patches.is_empty() {
-            return;
-        }
-        let bytes = patch_bytes(&patches);
-        let mut buffers = Vec::new();
-        let mut surfaces = Vec::new();
-        let mut uniforms = Vec::new();
-        for patch in patches {
-            if let Some(gpu) = resources.get_geometry(patch.geometry) {
-                buffers.extend(gpu.vertex_buffers.iter().cloned());
-                if let Some((buffer, _, _, _)) = &gpu.index_buffer {
-                    buffers.push(buffer.clone());
-                }
-            }
-            assets.geometries.remove(patch.geometry);
-            if let Some(buffer) = resources.get_gpu_buffer_by_cpu_id(patch.uniform.0) {
-                buffers.push(buffer.buffer.clone());
-            }
-            uniforms.push(patch.uniform);
-            surfaces.push(patch.surface);
-        }
-        let complete = Arc::new(AtomicBool::new(false));
-        let callback = complete.clone();
-        // Include any queued upload writes from an abandoned staging cut in
-        // this fence, not just the previous draw submission.
-        resources.queue.submit([]);
-        resources
-            .queue
-            .on_submitted_work_done(move || callback.store(true, Ordering::Release));
-        self.retired.push(Retired {
-            bytes,
-            complete,
-            _buffers: buffers,
-            surfaces,
-            uniforms,
-            frame: self.frame,
-        });
-    }
-    fn retire_all(&mut self, assets: &AssetServer, resources: &mut ResourceManager) {
+    fn retire_all(&mut self, assets: &AssetServer) {
         for (_, mut entry) in std::mem::take(&mut self.entries) {
             if let Some(cut) = entry.active.take() {
-                self.retire_patches(cut.patches, assets, resources);
+                self.retired.retire_cut(cut, assets);
             }
             if let Some(cut) = entry.staging.take() {
-                self.retire_patches(cut.patches, assets, resources);
+                self.retired.retire_staging(cut.patches, assets);
             }
             entry.runtime.cancel_updates();
             if entry.runtime.has_pending_work() {
@@ -1066,13 +1105,12 @@ impl TerrainRenderRuntime {
                 && entry.active.is_some();
             self.stats.runtime.push(runtime);
         }
-        self.stats.retired_gpu_bytes = self.retired.iter().map(|retired| retired.bytes).sum();
+        self.stats.retired_gpu_bytes = self.retired.geometry_bytes();
         self.stats.retired_texture_bytes = self
             .retired
-            .iter()
-            .flat_map(|retired| &retired.surfaces)
-            .map(|surface| surface.texture_bytes)
-            .sum();
+            .pages()
+            .map(|patch| patch.surface.texture_bytes)
+            .sum::<u64>();
         // Shared arrays have one allocation even while several cuts reference
         // them. Attribute each to active, otherwise staging, otherwise retired
         // ownership, preserving an additive and exact retirement ledger.
@@ -1095,11 +1133,10 @@ impl TerrainRenderRuntime {
                 }
             }
         }
-        for retired in &self.retired {
-            for surface in &retired.surfaces {
-                if shared.insert(surface.shared_allocation_id()) {
-                    self.stats.retired_texture_bytes += surface.shared_texture_bytes();
-                }
+        for patch in self.retired.pages() {
+            let surface = &patch.surface;
+            if shared.insert(surface.shared_allocation_id()) {
+                self.stats.retired_texture_bytes += surface.shared_texture_bytes();
             }
         }
         self.stats.material_cpu_bytes = self.material_allocations();
@@ -1127,7 +1164,9 @@ impl Drop for TerrainRenderRuntime {
                     .flat_map(|cut| &cut.patches)
                     .chain(entry.staging.iter().flat_map(|cut| &cut.patches))
                 {
-                    assets.geometries.remove(patch.geometry);
+                    assets
+                        .geometries
+                        .remove_if_identity(patch.geometry, patch.geometry_identity);
                 }
             }
         }
@@ -1215,10 +1254,11 @@ fn prepare_patch(
         prepare_terrain_cut_material_cached(assets, cut, patch, profile, layer_cache)
             .map_err(|error| error.to_string())?,
     );
-    let material_asset = assets
+    let (material_asset, _, _) = assets
         .materials
-        .get(surface.material)
-        .ok_or("terrain material disappeared")?;
+        .get_entry_with_identity(surface.material)
+        .filter(|(_, _, identity)| *identity == surface.material_identity())
+        .ok_or("terrain generated material changed")?;
     let uniform = material_asset.data.uniform_buffer();
     let uniform_info = (uniform.id(), uniform.size() as u64);
     if surface.allocated_texture_bytes > texture_budget
@@ -1229,37 +1269,50 @@ fn prepare_patch(
         return Err("terrain surface/upload budget holds the previous complete cut".into());
     }
     let limits = resources.device.limits();
-    for image in surface.images {
-        let image = assets
-            .images
-            .get(image)
-            .ok_or("terrain generated image disappeared")?;
-        if image.width > limits.max_texture_dimension_2d
-            || image.height > limits.max_texture_dimension_2d
-            || image.depth > limits.max_texture_array_layers
+    let [Some(weights), Some(albedo), Some(normal)] = surface
+        .textures
+        .map(|handle| crate::core::gpu::snapshot_asset_texture(assets, handle))
+    else {
+        return Err("terrain generated texture unavailable".into());
+    };
+    let textures = [weights, albedo, normal];
+    for ((texture, expected_texture), expected_image) in textures
+        .iter()
+        .zip(surface.texture_identities())
+        .zip(surface.image_identities())
+    {
+        if texture.texture_identity != expected_texture || texture.image_identity != expected_image
+        {
+            return Err("terrain generated texture or image changed".into());
+        }
+        if texture.extent.width > limits.max_texture_dimension_2d
+            || texture.extent.height > limits.max_texture_dimension_2d
+            || texture.extent.depth_or_array_layers > limits.max_texture_array_layers
         {
             return Err(
                 "terrain material exceeds this device's texture dimensions or layer limit".into(),
             );
         }
     }
-    let material = surface.material;
     let morph_material = patch
         .geometry
         .get_attribute("terrain_morph_position")
         .map(|_| Arc::clone(&material_asset));
-    let geometry = assets.geometries.add_shared(Arc::clone(&patch.geometry));
+    let (geometry, identity) = assets
+        .geometries
+        .add_shared_with_identity(Arc::clone(&patch.geometry));
+    resources.retain_terrain_page(identity, &surface);
+    resources.retain_terrain_uniform(uniform_info.0);
     let mut draw = DrawPatch {
         geometry,
-        material,
+        geometry_identity: identity,
         bytes: estimate,
         morph_material,
         surface,
         uniform: uniform_info,
         profile: config.material_profile,
     };
-    let (asset, version, identity) = assets.geometries.get_entry_with_identity(geometry).unwrap();
-    if !resources.prepare_immutable_geometry(geometry, &asset, version, identity) {
+    if !resources.prepare_immutable_geometry(geometry, &patch.geometry, 1, identity) {
         return Err(PatchPrepareError {
             message: "terrain geometry upload failed".into(),
             retire: Some(draw),
@@ -1267,9 +1320,8 @@ fn prepare_patch(
     }
     let gpu = resources.get_geometry(geometry).unwrap();
     draw.bytes = gpu.vertex_allocation_bytes() + gpu.index_allocation_bytes();
-    for texture in draw.surface.textures {
-        resources.prepare_texture(assets, texture);
-        if resources.get_texture_image(texture).is_none() {
+    for texture in textures {
+        if !resources.prepare_exact_asset_texture(assets, texture) {
             return Err(PatchPrepareError {
                 message: "terrain texture upload unavailable".into(),
                 retire: Some(draw),
@@ -1282,85 +1334,35 @@ fn prepare_patch(
     Ok(draw)
 }
 
-fn update_morph(
-    active: &mut ResidentCut,
-    resources: &mut ResourceManager,
-    time: f64,
-    budget: u64,
-    uploaded: &mut u64,
-) {
-    if active.alpha == 1.0 && active.previous_alpha == 1.0 {
-        return;
-    }
-    let duration = active
-        .cut
-        .patches
-        .iter()
-        .map(|patch| patch.morph_duration_s)
-        .fold(0.0f32, f32::max);
-    let desired = if duration <= 0.0 {
-        1.0
-    } else {
-        (((time - active.started) / f64::from(duration)).clamp(0.0, 1.0) as f32).max(active.alpha)
-    };
-    let bytes = active
-        .patches
-        .iter()
-        .filter(|patch| patch.morph_material.is_some())
-        .map(|patch| patch.uniform.1)
-        .sum::<u64>();
-    if bytes == 0 {
-        active.alpha = 1.0;
-        active.previous_alpha = 1.0;
-        return;
-    }
-    if desired == active.alpha && active.previous_alpha == desired {
-        return;
-    }
-    if bytes > budget {
-        return;
-    }
-    for material in active
-        .patches
-        .iter()
-        .filter_map(|patch| patch.morph_material.as_ref())
-    {
-        let terrain = material
-            .as_custom::<TerrainMaterial>()
-            .expect("generated terrain page uses TerrainMaterial");
-        terrain.set_morph_phase(desired, active.alpha);
-        let uniform = terrain.uniform_buffer();
-        terrain.with_uniform_bytes(&mut |bytes| {
-            resources.ensure_buffer_ref(&uniform, bytes);
-        });
-    }
-    active.previous_alpha = active.alpha;
-    active.alpha = desired;
-    *uploaded += bytes;
+enum CutExtractError {
+    StalePage,
+    Unavailable,
 }
 
 fn append_cut(
     destination: &mut TerrainFrameSnapshot,
     active: &ResidentCut,
     assets: &AssetServer,
-) -> bool {
+) -> Result<(), CutExtractError> {
     let mut frame = TerrainFrameSnapshot::default();
     let cut = &active.cut;
     let geometries = assets.geometries.read_lock();
     let materials = assets.materials.read_lock();
     for (patch, draw) in cut.patches.iter().zip(&active.patches) {
-        let Some(geometry) = geometries.get_loaded(draw.geometry) else {
-            return false;
-        };
-        let Some(material) = materials.get_loaded(draw.material) else {
-            return false;
-        };
+        let geometry = geometries
+            .get_loaded(draw.geometry)
+            .filter(|entry| entry.identity == draw.geometry_identity)
+            .ok_or(CutExtractError::StalePage)?;
+        let material = materials
+            .get_loaded(draw.surface.material)
+            .filter(|entry| entry.identity == draw.surface.material_identity())
+            .ok_or(CutExtractError::StalePage)?;
         let Some(facts) = capture_coherent_material_facts(material, false) else {
-            return false;
+            return Err(CutExtractError::Unavailable);
         };
         let translation = Vec3::from_array(patch.offset_m.map(|value| value as f32));
         if !translation.is_finite() {
-            return false;
+            return Err(CutExtractError::Unavailable);
         }
         let world = Mat4::from_translation(translation);
         let bounds = geometry
@@ -1378,7 +1380,7 @@ fn append_cut(
             world_matrix: world,
             prev_world_matrix: world,
             geometry: draw.geometry,
-            material: draw.material,
+            material: draw.surface.material,
             geometry_asset_version: geometry.version,
             geometry_asset_identity: geometry.identity,
             geometry_structure_version: 0,
@@ -1394,7 +1396,7 @@ fn append_cut(
             material_asset_identity: material.identity,
             material_version: facts.material_version,
             material_gpu_scene_compatible: false,
-            material_index: draw.material.data().as_ffi() as u32,
+            material_index: draw.surface.material.data().as_ffi() as u32,
             material_classification: facts.classification,
             skeleton: None,
             item_variant_flags: 0,
@@ -1427,7 +1429,7 @@ fn append_cut(
     }
     destination.items.extend(frame.items);
     destination.instances.extend(frame.instances);
-    true
+    Ok(())
 }
 
 #[cfg(test)]

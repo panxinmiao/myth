@@ -1,5 +1,8 @@
 //! GPU-side asset arenas and reverse indices.
 
+#[cfg(feature = "terrain")]
+mod terrain;
+
 #[cfg(feature = "rdg_bench_support")]
 use crate::graph::core::RdgGlobalBufferUploadSnapshot;
 use std::{mem::size_of, num::NonZeroU32};
@@ -282,6 +285,10 @@ pub(crate) struct GpuResourceStore {
     gpu_geometries: SecondaryMap<GeometryHandle, GpuGeometry>,
     #[cfg(feature = "terrain")]
     geometry_retirement_stamp: Option<GeometryRetirementStamp>,
+    #[cfg(feature = "terrain")]
+    retained_asset_ids: FxHashSet<u64>,
+    #[cfg(feature = "terrain")]
+    retained_buffer_ids: FxHashSet<u64>,
     /// Slotmap-compatible generation ordering with pointer-sized sparse slots.
     /// `GpuMaterial` owners are boxed during cold candidate construction so a
     /// high Material handle never allocates an array of large owner values.
@@ -325,6 +332,10 @@ impl GpuResourceStore {
             gpu_geometries: SecondaryMap::new(),
             #[cfg(feature = "terrain")]
             geometry_retirement_stamp: None,
+            #[cfg(feature = "terrain")]
+            retained_asset_ids: FxHashSet::default(),
+            #[cfg(feature = "terrain")]
+            retained_buffer_ids: FxHashSet::default(),
             gpu_materials: SparseSecondaryMap::with_hasher(FxBuildHasher),
             physical_images: slotmap::SlotMap::with_key(),
             physical_image_index: FxHashMap::default(),
@@ -447,7 +458,9 @@ impl GpuResourceStore {
         }
         let mut retired = FxHashSet::default();
         self.gpu_geometries.retain(|handle, geometry| {
-            if assets.geometries.get_version_and_identity(handle).is_some() {
+            if assets.geometries.get_version_and_identity(handle).is_some()
+                || self.retained_asset_ids.contains(&geometry.asset_identity)
+            {
                 return true;
             }
             retired.extend(geometry.vertex_buffer_ids.iter().copied());
@@ -509,17 +522,6 @@ impl GpuResourceStore {
             .get_mut(handle)
             .and_then(Option::as_deref_mut)
     }
-    #[cfg(feature = "terrain")]
-    pub(super) fn retire_terrain_material(&mut self, handle: MaterialHandle) {
-        self.gpu_materials.remove(handle);
-    }
-    #[cfg(feature = "terrain")]
-    pub(super) fn retire_terrain_buffer(&mut self, id: u64) {
-        if let Some(handle) = self.buffer_index.remove(&id) {
-            self.gpu_buffers.remove(handle);
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn insert_material(&mut self, handle: MaterialHandle, material: GpuMaterial) {
         assert!(
@@ -1434,20 +1436,34 @@ impl GpuResourceStore {
     }
 
     pub(super) fn prune(&mut self, cutoff: u64) {
-        self.gpu_geometries
-            .retain(|_, v| v.last_used_frame >= cutoff);
+        self.gpu_geometries.retain(|_, v| {
+            let keep = v.last_used_frame >= cutoff;
+            #[cfg(feature = "terrain")]
+            let keep = keep || self.retained_asset_ids.contains(&v.asset_identity);
+            keep
+        });
         self.gpu_materials.retain(|_, material| {
             material
                 .as_deref()
                 .is_some_and(|material| material.last_used_frame >= cutoff)
         });
-        self.gpu_buffers.retain(|_, v| v.last_used_frame >= cutoff);
+        self.gpu_buffers.retain(|_, v| {
+            let keep = v.last_used_frame >= cutoff;
+            #[cfg(feature = "terrain")]
+            let keep = keep || self.retained_buffer_ids.contains(&v.logical_id);
+            keep
+        });
         self.buffer_index
             .retain(|_, h| self.gpu_buffers.contains_key(*h));
         let stale_textures: Vec<_> = self
             .texture_image_leases
             .iter()
-            .filter_map(|(handle, lease)| (lease.last_used_frame < cutoff).then_some(handle))
+            .filter_map(|(handle, lease)| {
+                let stale = lease.last_used_frame < cutoff;
+                #[cfg(feature = "terrain")]
+                let stale = stale && !self.retained_asset_ids.contains(&lease.texture_identity);
+                stale.then_some(handle)
+            })
             .collect();
         for handle in stale_textures {
             self.remove_texture_image(handle);

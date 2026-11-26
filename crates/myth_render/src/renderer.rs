@@ -654,7 +654,7 @@ impl OwnedViewExtractor {
         assets: &AssetServer,
         frame_time: FrameTime,
         companions: &[crate::TransparentCompanion],
-        #[cfg(feature = "terrain")] terrain: Option<terrain_views::ResidentTerrainView>,
+        #[cfg(feature = "terrain")] terrain: Option<Box<crate::terrain::ResidentTerrainView>>,
     ) -> Result<OwnedViewSnapshot> {
         #[cfg(feature = "rdg_bench_support")]
         let started = web_time::Instant::now();
@@ -739,9 +739,12 @@ impl OwnedViewExtractor {
             frame_time,
             scene,
             skins,
-            #[cfg(feature = "terrain")]
-            terrain,
-            inputs: ExtractedViewInputs::new(frame.id(), settings, selected, companions),
+            inputs: {
+                let inputs = ExtractedViewInputs::new(frame.id(), settings, selected, companions);
+                #[cfg(feature = "terrain")]
+                let inputs = inputs.with_resident_terrain(terrain);
+                inputs
+            },
             namespace: assets.clone(),
             hierarchy: frame.scene().last_transform_update_stats(),
             mutation_journal_bytes: frame
@@ -756,7 +759,8 @@ impl OwnedViewExtractor {
 
 /// A transferable render publication, independent of the authoring scene,
 /// view history and render target. Mesh-only publications can cross devices.
-/// A resident terrain publication requires its originating renderer and exact GPU resources.
+/// A terrain publication retains the selected surface generations in the originating
+/// renderer's asset namespace until submission or cancellation.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use = "submit or drop the render publication"]
 pub struct OwnedViewSnapshot {
@@ -764,8 +768,6 @@ pub struct OwnedViewSnapshot {
     frame_time: FrameTime,
     scene: OwnedRenderScene,
     skins: FrozenSkinPoses,
-    #[cfg(feature = "terrain")]
-    terrain: Option<terrain_views::ResidentTerrainView>,
     inputs: ExtractedViewInputs,
     // Keep the storage domain alive and distinguish a new asset namespace
     // from an old one with coincident handles. Draws use the captured inputs.
@@ -2005,12 +2007,16 @@ impl Renderer {
             max_extracted_light_count(&state.wgpu_ctx.device),
             self.settings.clustered_shading,
         );
+        // Keep the residency lease in the composer through submission or cancellation.
+        let inputs = packet.inputs;
         #[cfg(feature = "terrain")]
-        if let Some(terrain) = packet.terrain {
+        let mut inputs = inputs;
+        #[cfg(feature = "terrain")]
+        if let Some(terrain) = &mut inputs.terrain {
             state
                 .render_frame
                 .extracted_scene
-                .append_terrain(terrain.frame);
+                .append_terrain(std::mem::take(&mut terrain.frame));
         }
         state.render_frame.render_state.update(
             id.scene_id(),
@@ -2042,8 +2048,7 @@ impl Renderer {
             None,
             |_, namespace, cache, _| {
                 Ok::<_, std::convert::Infallible>((
-                    packet
-                        .inputs
+                    inputs
                         .with_owned_skeleton_membership(live_skeletons)
                         .with_skins(&cache.skin_poses),
                     namespace,

@@ -510,8 +510,69 @@ mod terrain_gpu {
             }
         }
 
+        fn visible_morph_tick(
+            renderer: &mut Renderer,
+            scene: &mut Scene,
+            camera: NodeHandle,
+            assets: &AssetServer,
+            start: u64,
+            initial: f64,
+        ) -> u64 {
+            let deadline = Instant::now() + Duration::from_secs(40);
+            for t in start.. {
+                assert!(Instant::now() < deadline, "never entered the visible morph");
+                draw(renderer, scene, camera, assets, t, 0);
+                let stats = renderer.terrain_stats();
+                if stats.morphing_pages > 0
+                    && stats.retired_gpu_bytes == 0
+                    && initial - peak_height(renderer, scene, assets) > 0.2
+                {
+                    return t;
+                }
+            }
+            unreachable!()
+        }
+
+        struct ReferenceView<'a> {
+            view: ViewInstance,
+            sample: myth_scene::CameraSample,
+            assets: &'a AssetServer,
+            depth: wgpu::Buffer,
+        }
+        impl<'a> ReferenceView<'a> {
+            fn new(
+                renderer: &Renderer,
+                sample: myth_scene::CameraSample,
+                assets: &'a AssetServer,
+            ) -> Self {
+                Self {
+                    view: ViewInstance::new(),
+                    sample,
+                    assets,
+                    depth: depth_buffer(renderer),
+                }
+            }
+
+            fn draw(
+                &mut self,
+                renderer: &mut Renderer,
+                frame: &myth_scene::SceneFrame<'_>,
+                tick: u64,
+                companions: &[crate::TransparentCompanion],
+            ) -> (Vec<u8>, Vec<u8>) {
+                renderer
+                    .begin_view(frame, &mut self.view, &self.sample, self.assets, time(tick))
+                    .unwrap()
+                    .with_transparent_companions(companions)
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&self.depth))
+                    .render_with_output()
+                    .expect("ordinary reference draw must submit");
+                image(renderer, &self.depth)
+            }
+        }
+
         #[test]
-        fn detached_terrain_surface_owned_packet_requires_its_resident_pages() {
+        fn owned_terrain_lease_replays_old_phases_and_retired_pages() {
             let fixture = Fixture::with_relief(true);
             let (assets, mut scene, owner, camera) = fixture.scene();
             prepare_scene(&mut scene, camera);
@@ -529,52 +590,83 @@ mod terrain_gpu {
             }];
             let mut renderer =
                 init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
-            let depth = depth_buffer(&renderer);
             let (start, initial) = begin_lod_transition(&mut renderer, &mut scene, camera, &assets);
-            let deadline = Instant::now() + Duration::from_secs(40);
-            let phase = (start..)
-                .find(|&t| {
-                    assert!(Instant::now() < deadline, "never entered the visible morph");
-                    draw(&mut renderer, &mut scene, camera, &assets, t, 0);
-                    renderer.terrain_stats().morphing_pages > 0
-                        && initial - peak_height(&renderer, &scene, &assets) > 0.2
-                })
-                .unwrap();
+            let phase =
+                visible_morph_tick(&mut renderer, &mut scene, camera, &assets, start, initial);
             let generation = renderer.terrain_stats().active_cuts[0].generation;
             let before = peak_height(&renderer, &scene, &assets);
             let mut producer = OwnedViewExtractor::default();
             producer.enable_scene_stream();
             let earlier = scene.publish_frame();
             let camera_sample = earlier.scene().camera(camera).unwrap().sample();
-            let old_phase = renderer
-                .capture_resident_view(
-                    &mut producer,
-                    &earlier,
-                    &camera_sample,
-                    &assets,
-                    time(phase),
-                )
-                .unwrap();
+            let mut reference = ReferenceView::new(&renderer, camera_sample, &assets);
+            let old_id = earlier.id();
+            let old_expected = reference.draw(&mut renderer, &earlier, phase, &[]);
+            let old_material_bytes = renderer.terrain_stats().gpu_material_bytes;
+            let phase_bytes = renderer.terrain_stats().morphing_pages as u64
+                * std::mem::size_of::<myth_resources::material::TerrainPbrUniforms>() as u64;
+            assert!(phase_bytes > 0);
+            let [old_phase, oldest] = std::array::from_fn(|_| {
+                renderer
+                    .capture_resident_view(
+                        &mut producer,
+                        &earlier,
+                        &camera_sample,
+                        &assets,
+                        time(phase),
+                    )
+                    .unwrap()
+            });
             drop(earlier);
             let tick = phase + 2;
-            let mut ordinary = ViewInstance::new();
             let frame = scene.publish_frame();
             let id = frame.id();
             let eye = frame.scene().camera(camera).unwrap().sample();
-            renderer
-                .begin_view(&frame, &mut ordinary, &eye, &assets, time(tick))
-                .unwrap()
-                .render();
-            let without_companion = renderer.readback_pixels().unwrap();
-            renderer
-                .begin_view(&frame, &mut ordinary, &eye, &assets, time(tick))
-                .unwrap()
-                .with_transparent_companions(&companions)
-                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
-                .render();
-            let expected = image(&mut renderer, &depth);
+            let new_expected = reference.draw(&mut renderer, &frame, tick, &[]);
+            let advanced = renderer.terrain_stats();
             assert!(
-                diff(&without_companion, &expected.0) > 5,
+                diff(&old_expected.1, &new_expected.1) > 0,
+                "the two morph phases must differ on the GPU"
+            );
+
+            // Use a distinct view to avoid an ordinary view's monotonic submission frontier.
+            let old_output = renderer
+                .begin_snapshot_view(&mut ViewInstance::new(), old_phase)
+                .expect("a later phase of the same cut must preserve the selected old uniforms")
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&reference.depth))
+                .render_with_output()
+                .unwrap();
+            assert_eq!(
+                advanced.gpu_material_bytes,
+                old_material_bytes + phase_bytes
+            );
+            assert_eq!(advanced.upload_bytes_this_frame, phase_bytes);
+            eprintln!(
+                "terrain lease morph active_material_bytes={old_material_bytes} cow_bytes={phase_bytes} held_material_bytes={} uploaded_bytes={}",
+                advanced.gpu_material_bytes, advanced.upload_bytes_this_frame
+            );
+            assert_eq!(old_output.scene_frame, old_id);
+            let replayed = image(&mut renderer, &reference.depth);
+            assert_eq!(diff(&old_expected.0, &replayed.0), 0, "old phase color");
+            assert_eq!(diff(&old_expected.1, &replayed.1), 0, "old phase depth");
+            assert_eq!(
+                renderer.terrain_stats().upload_bytes_this_frame,
+                advanced.upload_bytes_this_frame
+            );
+            let restored = reference.draw(&mut renderer, &frame, tick, &[]);
+            assert_eq!(
+                diff(&new_expected.0, &restored.0),
+                0,
+                "new phase color after old replay"
+            );
+            assert_eq!(
+                diff(&new_expected.1, &restored.1),
+                0,
+                "new phase depth after old replay"
+            );
+            let expected = reference.draw(&mut renderer, &frame, tick, &companions);
+            assert!(
+                diff(&new_expected.0, &expected.0) > 5,
                 "the companion must draw visible pixels"
             );
             assert!(green_pixels(&expected.0) > 200);
@@ -596,41 +688,32 @@ mod terrain_gpu {
             drop(frame);
             let next = scene.publish_frame();
             assert_ne!(next.id(), id);
-            let packets = std::array::from_fn(|_| {
-                renderer
-                    .capture_resident_view(&mut producer, &next, &eye, &assets, time(tick + 1))
-                    .unwrap()
-            });
+            let newest = reference.draw(&mut renderer, &next, tick + 4, &[]);
+            assert!(diff(&new_expected.1, &newest.1) > 0);
+            assert_eq!(
+                renderer.terrain_stats().active_cuts[0].generation,
+                generation
+            );
+            assert_eq!(
+                renderer.terrain_stats().gpu_material_bytes,
+                old_material_bytes + 2 * phase_bytes,
+                "two older submitted phases are still owned by packets"
+            );
+            let different_device = renderer
+                .capture_resident_view(&mut producer, &next, &eye, &assets, time(tick + 1))
+                .unwrap();
             drop(next);
-            let (available, [different_device, retired]) = std::thread::scope(|scope| {
+            let (available, different_device) = std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
                         scene.remove_node(owner);
                         assets.remove_terrain(source);
                         assets.materials.remove(companions[0].material);
-                        (available, packets)
+                        (available, different_device)
                     })
                     .join()
                     .unwrap()
             });
-            let mut replay = ViewInstance::new();
-            let output = renderer
-                .begin_snapshot_view(&mut replay, available)
-                .unwrap()
-                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
-                .render_with_output()
-                .unwrap();
-            assert_eq!(output.scene_frame, id);
-            let actual = image(&mut renderer, &depth);
-            assert_eq!(diff(&expected.0, &actual.0), 0, "owned terrain color");
-            assert_eq!(diff(&expected.1, &actual.1), 0, "owned terrain depth");
-            assert_eq!(replay.submission_serial(), 1);
-            let error = renderer
-                .begin_snapshot_view(&mut replay, old_phase)
-                .err()
-                .expect("the same cut no longer has the earlier morph uniforms");
-            assert!(error.to_string().contains("terrain"), "{error}");
-            assert_eq!(replay.output(), Some(output));
             let mut other =
                 init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
             let mut cold = ViewInstance::new();
@@ -641,24 +724,274 @@ mod terrain_gpu {
             assert!(error.to_string().contains("terrain"), "{error}");
             assert_eq!(cold.submission_serial(), 0);
             let next = scene.publish_frame();
-            renderer
-                .begin_view(&next, &mut ordinary, &eye, &assets, time(tick + 1))
-                .unwrap()
-                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
-                .render();
+            let removed = reference.draw(&mut renderer, &next, tick + 1, &[]);
             assert_eq!(renderer.terrain_stats().active_pages, 0);
-            let removed = image(&mut renderer, &depth);
             assert_eq!(green_pixels(&removed.0), 0);
             assert!(diff(&expected.1, &removed.1) > 200);
-            let error = renderer
-                .begin_snapshot_view(&mut replay, retired)
-                .err()
-                .expect("retired pages cannot satisfy a new owned submission");
-            assert!(error.to_string().contains("terrain"), "{error}");
+            assert!(renderer.terrain_stats().retired_gpu_bytes > 0);
+            let mut replay = ViewInstance::new();
+            let output = renderer
+                .begin_snapshot_view(&mut replay, available)
+                .expect("retired surface and deleted companion material should replay")
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&reference.depth))
+                .render_with_output()
+                .unwrap();
+            assert_eq!(output.scene_frame, id);
+            let actual = image(&mut renderer, &reference.depth);
+            assert_eq!(
+                diff(&expected.0, &actual.0),
+                0,
+                "owned retired terrain color"
+            );
+            assert_eq!(
+                diff(&expected.1, &actual.1),
+                0,
+                "owned retired terrain depth"
+            );
+            renderer
+                .begin_snapshot_view(&mut ViewInstance::new(), oldest)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&reference.depth))
+                .render_with_output()
+                .unwrap();
+            let oldest = image(&mut renderer, &reference.depth);
+            assert_eq!(
+                diff(&old_expected.0, &oldest.0),
+                0,
+                "first retired phase color after second"
+            );
+            assert_eq!(
+                diff(&old_expected.1, &oldest.1),
+                0,
+                "first retired phase depth after second"
+            );
             assert_eq!(replay.submission_serial(), 1);
-            assert_eq!(replay.output(), Some(output));
-            assert_eq!(replay.last_submitted_scene_frame(), Some(id));
-            assert_eq!(diff(&removed.0, &renderer.readback_pixels().unwrap()), 0);
+            assert_eq!(renderer.terrain_stats().active_pages, 0);
+        }
+
+        #[test]
+        fn owned_terrain_lease_holds_the_complete_phase_under_material_pressure() {
+            let fixture = Fixture::with_relief(true);
+            let (assets, mut scene, _, camera) = fixture.scene();
+            prepare_scene(&mut scene, camera);
+            let mut renderer =
+                init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+            let (start, initial) = begin_lod_transition(&mut renderer, &mut scene, camera, &assets);
+            let tick =
+                visible_morph_tick(&mut renderer, &mut scene, camera, &assets, start, initial);
+            let before = renderer.terrain_stats();
+            let baseline_height = peak_height(&renderer, &scene, &assets);
+            let mut config = renderer.terrain_config().clone();
+            config.max_gpu_material_bytes = before.gpu_material_bytes;
+            renderer.set_terrain_config(config).unwrap();
+            let mut producer = OwnedViewExtractor::default();
+            let frame = scene.publish_frame();
+            let eye = frame.scene().camera(camera).unwrap().sample();
+            let [first, last] = std::array::from_fn(|_| {
+                renderer
+                    .capture_resident_view(&mut producer, &frame, &eye, &assets, time(tick))
+                    .unwrap()
+            });
+            drop(frame);
+            let captured = renderer.terrain_stats();
+            assert_eq!(captured.gpu_material_bytes, before.gpu_material_bytes);
+            assert_eq!(
+                captured.upload_bytes_this_frame,
+                before.upload_bytes_this_frame
+            );
+            let mut reference = ReferenceView::new(&renderer, eye, &assets);
+            let frame = scene.publish_frame();
+            let held = reference.draw(&mut renderer, &frame, tick + 2, &[]);
+            assert_eq!(
+                peak_height(&renderer, frame.scene(), &assets),
+                baseline_height,
+                "a pinned phase cannot advance beyond the material budget"
+            );
+            let held_upload_bytes = renderer.terrain_stats().upload_bytes_this_frame;
+            assert_eq!(held_upload_bytes, 0);
+            assert_eq!(
+                renderer.terrain_stats().gpu_material_bytes,
+                before.gpu_material_bytes
+            );
+            drop(first);
+            let still_held = reference.draw(&mut renderer, &frame, tick + 4, &[]);
+            assert_eq!(diff(&held.1, &still_held.1), 0);
+            assert_eq!(renderer.terrain_stats().upload_bytes_this_frame, 0);
+            drop(last);
+            let resumed = reference.draw(&mut renderer, &frame, tick + 6, &[]);
+            assert!(peak_height(&renderer, frame.scene(), &assets) < baseline_height);
+            assert!(diff(&held.1, &resumed.1) > 0);
+            assert_eq!(
+                renderer.terrain_stats().gpu_material_bytes,
+                before.gpu_material_bytes
+            );
+            assert!(renderer.terrain_stats().upload_bytes_this_frame > 0);
+            eprintln!(
+                "terrain lease material budget={} held_upload_bytes={held_upload_bytes} resumed_upload_bytes={}",
+                before.gpu_material_bytes,
+                renderer.terrain_stats().upload_bytes_this_frame
+            );
+        }
+
+        #[test]
+        fn owned_terrain_lease_reserves_retired_pages_until_final_submission() {
+            let fixture = Fixture::new();
+            let (assets, mut scene, owner, camera) = fixture.scene();
+            prepare_scene(&mut scene, camera);
+            let instance = scene.terrain_instance(owner).unwrap().clone();
+            let mut renderer =
+                init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+            let mut index = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+            let frame = scene.publish_frame();
+            let eye = frame.scene().camera(camera).unwrap().sample();
+            let mut reference = ReferenceView::new(&renderer, eye, &assets);
+            for _ in 0..3 {
+                reference.draw(&mut renderer, &frame, index, &[]);
+                index += 1;
+            }
+            let expected = reference.draw(&mut renderer, &frame, index, &[]);
+            let selected = renderer.terrain_stats();
+            assert!(green_pixels(&expected.0) > 200 && selected.active_gpu_bytes > 0);
+            assert_eq!(selected.retired_gpu_bytes + selected.staged_gpu_bytes, 0);
+            let mut config = renderer.terrain_config().clone();
+            config.max_gpu_geometry_bytes = selected.active_gpu_bytes;
+            renderer.set_terrain_config(config).unwrap();
+            let mut producer = OwnedViewExtractor::default();
+            let [discard, abandon, submit] = std::array::from_fn(|_| {
+                renderer
+                    .capture_resident_view(&mut producer, &frame, &eye, &assets, time(index))
+                    .unwrap()
+            });
+            drop(frame);
+            scene.remove_node(owner);
+            // Outlast the fence and the ordinary retirement delay before asking for new pages.
+            for _ in 0..4 {
+                draw(&mut renderer, &mut scene, camera, &assets, index, 0);
+                renderer
+                    .device()
+                    .unwrap()
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+                index += 1;
+            }
+            let held = renderer.terrain_stats();
+            assert_eq!(held.active_pages, 0);
+            assert_eq!(
+                held.retired_gpu_bytes, selected.active_gpu_bytes,
+                "in-flight geometry left the budget"
+            );
+            assert_eq!(held.retired_texture_bytes, selected.active_texture_bytes);
+            assert_eq!(held.gpu_material_bytes, selected.gpu_material_bytes);
+            assert_eq!(green_pixels(&renderer.readback_pixels().unwrap()), 0);
+            let state = renderer.context.as_mut().unwrap();
+            let now = state.resource_manager.frame_index();
+            let prune_at = (now + 6_600).next_multiple_of(600);
+            for _ in now..prune_at {
+                state.resource_manager.next_frame();
+            }
+            state.render_frame.maybe_prune(&mut state.resource_manager);
+            scene.add_terrain_instance("next surface", instance);
+            let deadline = Instant::now() + Duration::from_secs(35);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "replacement did not reach admission: {:?}",
+                    renderer.terrain_stats()
+                );
+                draw(&mut renderer, &mut scene, camera, &assets, index, 0);
+                index += 1;
+                let stats = renderer.terrain_stats();
+                assert_eq!(
+                    stats.active_gpu_bytes + stats.staged_gpu_bytes,
+                    0,
+                    "the retired cut owns the entire budget"
+                );
+                if stats.staged_pages > 0
+                    && stats
+                        .last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("budget"))
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(discard);
+            let mut replay = ViewInstance::new();
+            drop(renderer.begin_snapshot_view(&mut replay, abandon).unwrap());
+            assert_eq!(replay.submission_serial(), 0);
+            assert_eq!(
+                renderer.terrain_stats().retired_gpu_bytes,
+                selected.active_gpu_bytes
+            );
+            renderer
+                .begin_snapshot_view(&mut replay, submit)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&reference.depth))
+                .render_with_output()
+                .unwrap();
+            let actual = image(&mut renderer, &reference.depth);
+            assert_eq!(diff(&expected.0, &actual.0), 0);
+            assert_eq!(diff(&expected.1, &actual.1), 0);
+            // Mesh-only submissions still pump retirement after the last terrain draw.
+            let mut empty = Scene::new();
+            empty.ssao.set_enabled(false);
+            let empty_frame = empty.publish_frame();
+            let mut maintenance = ViewInstance::new();
+            for _ in 0..6 {
+                renderer
+                    .extract_view(&empty_frame, &mut maintenance, &eye, &assets, time(index))
+                    .unwrap()
+                    .render_with_output()
+                    .unwrap();
+                renderer
+                    .device()
+                    .unwrap()
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+                index += 1;
+            }
+            let released = renderer.terrain_stats();
+            assert_eq!(
+                released.retired_gpu_bytes, 0,
+                "detached-only geometry retirement"
+            );
+            assert_eq!(
+                released.retired_texture_bytes, 0,
+                "detached-only texture retirement"
+            );
+            assert_eq!(
+                released.gpu_material_bytes, 0,
+                "detached-only uniform retirement"
+            );
+            let deadline = Instant::now() + Duration::from_secs(35);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "last lease failed to drain: {:?}",
+                    renderer.terrain_stats()
+                );
+                draw(&mut renderer, &mut scene, camera, &assets, index, 0);
+                index += 1;
+                let stats = renderer.terrain_stats();
+                assert!(
+                    stats.active_gpu_bytes + stats.staged_gpu_bytes + stats.retired_gpu_bytes
+                        <= selected.active_gpu_bytes
+                );
+                if stats.retired_gpu_bytes == 0 && stats.active_pages > 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(green_pixels(&renderer.readback_pixels().unwrap()) > 200);
+            eprintln!(
+                "terrain lease geometry budget={} held_retired_bytes={} held_texture_bytes={} released_retired_bytes={} replacement_active_bytes={}",
+                selected.active_gpu_bytes,
+                held.retired_gpu_bytes,
+                held.retired_texture_bytes,
+                renderer.terrain_stats().retired_gpu_bytes,
+                renderer.terrain_stats().active_gpu_bytes
+            );
         }
     }
 
@@ -1143,6 +1476,131 @@ mod terrain_gpu {
                     .get_geometry(*handle)
                     .is_none()
             }));
+        }
+    }
+
+    #[test]
+    fn terrain_rebuilds_pages_after_generated_asset_replacement() {
+        use myth_resources::{
+            Geometry, Image, ImageDimension, PixelFormat, Texture, texture::TextureSource,
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Replacement {
+            SharedImage,
+            WeightTexture,
+            Geometry,
+            Material,
+        }
+
+        let fixture = Fixture::new();
+        let (assets, mut scene, owner, camera) = fixture.scene();
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut index = settle(&mut renderer, &mut scene, camera, &assets) + 1;
+        let visible_page = |renderer: &Renderer| {
+            renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .render_frame
+                .extracted_scene
+                .render_items
+                .iter()
+                .find(|item| item.node_handle == owner)
+                .map(|item| (item.geometry, item.material))
+        };
+        for replacement in [
+            Replacement::SharedImage,
+            Replacement::WeightTexture,
+            Replacement::Geometry,
+            Replacement::Material,
+        ] {
+            let (geometry, material) = visible_page(&renderer).expect("original resident page");
+            let mut textures = Vec::new();
+            assets
+                .materials
+                .get(material)
+                .unwrap()
+                .visit_textures(&mut |source| {
+                    if let TextureSource::Asset(handle) = source {
+                        textures.push(*handle);
+                    }
+                });
+            let weight = textures[0];
+            let image = assets.textures.get(textures[1]).unwrap().image;
+            let new_image = || {
+                Image::new(
+                    1,
+                    1,
+                    1,
+                    ImageDimension::D2,
+                    PixelFormat::Rgba8Unorm,
+                    Some(vec![42; 4]),
+                )
+            };
+            match replacement {
+                Replacement::SharedImage => {
+                    assets.images.update(image, new_image()).unwrap();
+                }
+                Replacement::WeightTexture => {
+                    let independent = assets.images.add(new_image());
+                    assets
+                        .textures
+                        .update(weight, Texture::new_2d(None, independent))
+                        .unwrap();
+                }
+                Replacement::Geometry => {
+                    assets
+                        .geometries
+                        .update(geometry, Geometry::default())
+                        .unwrap();
+                }
+                Replacement::Material => {
+                    assets
+                        .materials
+                        .update(material, PhysicalMaterial::new(Vec4::ZERO))
+                        .unwrap();
+                }
+            }
+            draw(&mut renderer, &mut scene, camera, &assets, index, 0);
+            index += 1;
+            assert_ne!(
+                visible_page(&renderer),
+                Some((geometry, material)),
+                "{replacement:?} left a stale row in the cut"
+            );
+            for _ in 0..30 {
+                draw(&mut renderer, &mut scene, camera, &assets, index, 0);
+                index += 1;
+                renderer.readback_pixels().unwrap();
+                if visible_page(&renderer).is_some()
+                    && renderer.terrain_stats().retired_gpu_bytes == 0
+                {
+                    break;
+                }
+            }
+            let new_page = visible_page(&renderer).expect("rebuilt page after retirement");
+            assert_ne!(new_page, (geometry, material));
+            assert_eq!(renderer.terrain_stats().retired_gpu_bytes, 0);
+            assert_eq!(
+                assets.geometries.get(geometry).is_some(),
+                replacement == Replacement::Geometry
+            );
+            assert_eq!(
+                assets.materials.get(material).is_some(),
+                replacement == Replacement::Material
+            );
+            assert_eq!(
+                assets.textures.get(weight).is_some(),
+                replacement == Replacement::WeightTexture
+            );
+            if replacement == Replacement::SharedImage {
+                assert_eq!(
+                    assets.images.get(image).unwrap().data().unwrap().as_ref(),
+                    &[42; 4]
+                );
+            }
+            assert!(green_pixels(&renderer.readback_pixels().unwrap()) > 200);
         }
     }
 

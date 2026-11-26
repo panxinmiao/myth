@@ -156,6 +156,8 @@ pub(crate) struct ExtractedViewInputs {
     settings: ScenePassSettings,
     assets: ExtractedAssets,
     transparent_companions: Vec<crate::graph::extracted::ExtractedRenderItem>,
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    pub(crate) terrain: Option<Box<crate::terrain::ResidentTerrainView>>,
     #[cfg(not(target_arch = "wasm32"))]
     owned_skeleton_membership: Option<Arc<FxHashSet<SkeletonKey>>>,
 }
@@ -217,9 +219,20 @@ impl ExtractedViewInputs {
             settings,
             assets,
             transparent_companions,
+            #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+            terrain: None,
             #[cfg(not(target_arch = "wasm32"))]
             owned_skeleton_membership: None,
         }
+    }
+
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    pub(crate) fn with_resident_terrain(
+        mut self,
+        terrain: Option<Box<crate::terrain::ResidentTerrainView>>,
+    ) -> Self {
+        self.terrain = terrain;
+        self
     }
 
     #[cfg(not(target_arch = "wasm32"))]
