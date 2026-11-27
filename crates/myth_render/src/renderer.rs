@@ -766,9 +766,9 @@ impl OwnedViewExtractor {
 }
 
 /// A transferable render publication, independent of the authoring scene,
-/// view history and render target. Mesh-only publications can cross devices.
-/// A terrain publication retains the selected surface generations in the originating
-/// renderer's asset namespace until submission or cancellation.
+/// view history and render target. CPU-backed assets can cross devices.
+/// A snapshot selecting resident terrain retains pages from its originating
+/// renderer until submission or cancellation.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use = "submit or drop the render publication"]
 pub struct OwnedViewSnapshot {
@@ -1059,8 +1059,6 @@ impl ExtractedViews<'_, '_> {
             crate::graph::composer::ViewAttempt(Some(view)),
             camera,
             self.frame_time,
-            #[cfg(feature = "terrain")]
-            None,
             |_, namespace, _, _| {
                 Ok::<_, std::convert::Infallible>((inputs, namespace))
             },
@@ -1822,7 +1820,8 @@ impl Renderer {
     /// The receiving renderer supplies the sampling phase and temporal histories.
     /// Formal terrain surfaces use this renderer's current complete cut and morph
     /// phase. Streamed attachments use resident geometry and content cells.
-    /// A live view prepares cold terrain surfaces and attachments.
+    /// Cold terrain can be prepared by a live view or by sending the active
+    /// cameras' terrain demand to the native renderer for maintenance.
     /// Use [`Self::begin_view`] for the full compositor and scene-aware hooks.
     pub fn extract_view<'r>(
         &'r mut self,
@@ -1857,7 +1856,7 @@ impl Renderer {
         let terrain = terrain
             .select(frame.scene(), assets, camera.position.into())
             .map_err(myth_core::Error::General)?;
-        self.start_view::<true, _, _>(
+        self.start_view(
             SceneInput::borrowed(frame, assets, self.settings.path),
             Some(view),
             camera,
@@ -2066,8 +2065,6 @@ impl Renderer {
             attempt,
             camera,
             frame_time,
-            #[cfg(feature = "terrain")]
-            None,
             |_, namespace, _, _| {
                 Ok::<_, std::convert::Infallible>((
                     inputs.with_owned_skeleton_membership(live_skeletons),
@@ -2350,7 +2347,7 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        let Ok(attempt) = self.start_view::<false, _, _>(
+        let Ok(attempt) = self.start_view(
             scene,
             view_instance,
             camera,
@@ -2367,7 +2364,7 @@ impl Renderer {
     }
 
     #[allow(clippy::large_types_passed_by_value)]
-    fn start_view<'r, 'scene, const INDEPENDENT: bool, S: ComposerScene, E>(
+    fn start_view<'r, 'scene, S: ComposerScene, E>(
         &'r mut self,
         scene: SceneInput<'scene>,
         view_instance: Option<&'r mut ViewInstance>,
@@ -2454,14 +2451,6 @@ impl Renderer {
             msaa_samples: state.wgpu_ctx.msaa_samples,
         };
         state.view_extraction_cache.skin_poses.capture(scene.frame());
-        #[cfg(feature = "terrain")]
-        let terrain_input = (!INDEPENDENT).then(|| {
-            if self.terrain_config.enabled {
-                crate::terrain::TerrainOwners::capture(&scene, assets)
-            } else {
-                crate::terrain::TerrainOwners::default()
-            }
-        });
         state.render_frame.extract_published(
             &mut state.resource_manager,
             &scene,
@@ -2502,8 +2491,6 @@ impl Renderer {
             view_attempt,
             camera,
             frame_time,
-            #[cfg(feature = "terrain")]
-            terrain_input,
             |items, namespace, cache, resources| {
                 finish_extract(scene, items, namespace, cache, resources)
             },
@@ -2516,7 +2503,6 @@ impl Renderer {
         view_attempt: crate::graph::composer::ViewAttempt<'r>,
         camera: RenderCamera,
         frame_time: FrameTime,
-        #[cfg(feature = "terrain")] terrain_input: Option<crate::terrain::TerrainOwners>,
         inputs: impl FnOnce(
             &crate::graph::extracted::ExtractedScene,
             &'r AssetServer,
@@ -2597,7 +2583,7 @@ impl Renderer {
             resource_manager: &mut state.resource_manager,
             #[cfg(feature = "terrain")]
             terrain: crate::terrain::TerrainView {
-                demand: terrain_input,
+                demand: scene.capture_terrain_owners(assets, &self.terrain_config),
                 publication: scene.frame_id(),
                 origin_epoch: state.render_frame.pass_settings.origin_epoch,
                 config: &self.terrain_config,

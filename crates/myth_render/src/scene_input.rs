@@ -266,6 +266,14 @@ fn asset_handle(source: TextureSource) -> Option<TextureHandle> {
 /// The ordinary and detached views specialize the same render graph.
 pub(crate) trait ComposerScene {
     fn frame_id(&self) -> SceneFrameId;
+    #[cfg(feature = "terrain")]
+    fn capture_terrain_owners(
+        &self,
+        _assets: &AssetServer,
+        _config: &crate::terrain::TerrainRenderConfig,
+    ) -> Option<crate::terrain::TerrainOwners> {
+        None
+    }
     fn frame_assets<'a>(&'a self, assets: &'a AssetServer) -> RenderAssetSource<'a> {
         self.extracted_assets().map_or_else(|| assets.into(), RenderAssetSource::Extracted)
     }
@@ -288,6 +296,18 @@ pub(crate) trait ComposerScene {
 }
 
 impl ComposerScene for SceneInput<'_> {
+    #[cfg(feature = "terrain")]
+    fn capture_terrain_owners(
+        &self,
+        assets: &AssetServer,
+        config: &crate::terrain::TerrainRenderConfig,
+    ) -> Option<crate::terrain::TerrainOwners> {
+        Some(if config.enabled {
+            crate::terrain::TerrainOwners::capture(self, assets)
+        } else {
+            crate::terrain::TerrainOwners::default()
+        })
+    }
     fn frame_assets<'a>(&'a self, assets: &'a AssetServer) -> RenderAssetSource<'a> {
         RenderAssetSource::Live(assets, self.environment_textures.as_ref())
     }
