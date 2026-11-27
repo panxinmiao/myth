@@ -1325,7 +1325,7 @@ mod render_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
-    fn transmission_rejected_by_extraction_can_submit_through_the_same_view() {
+    fn published_transmission_uses_the_captured_material_and_receiving_view_color() {
         let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
         let mut scene = Scene::new();
         scene.bloom.set_enabled(false);
@@ -1342,6 +1342,7 @@ mod render_publication {
             .render();
         let previous = view.output().unwrap();
         assert_eq!(previous.submission_serial, 1);
+        let opaque = renderer.readback_pixels().unwrap();
         drop(frame);
 
         assets
@@ -1356,12 +1357,7 @@ mod render_publication {
             frame_count: 1,
             ..Default::default()
         };
-        let error = renderer
-            .extract_view(&frame, &mut view, &eye, &assets, time)
-            .err()
-            .expect("transmission requires the ordinary compositor");
-        assert!(error.to_string().contains("transmission"), "{error}");
-        assert!(!renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
+        drop(renderer.extract_view(&frame, &mut view, &eye, &assets, time).unwrap());
         assert_eq!(
             view.output().unwrap().submission_serial,
             previous.submission_serial
@@ -1376,6 +1372,17 @@ mod render_publication {
         assert_eq!(diagnostics.mesh_submissions().cpu_instances, 1);
         assert_eq!(recovered.submission_serial, previous.submission_serial + 1);
         assert_eq!(recovered.scene_frame, frame.id());
+        let glass = renderer.readback_pixels().unwrap();
+        assert_ne!(glass, opaque);
+        let mut producer = OwnedViewExtractor::default();
+        let packet = producer.capture(&frame, &eye, &assets, time).unwrap();
+        let pending = renderer.extract_view(&frame, &mut view, &eye, &assets, time).unwrap();
+        drop(frame);
+        assets.materials.update(material, UnlitMaterial::new(Vec4::ONE)).unwrap();
+        pending.render_with_output().unwrap();
+        assert_eq!(diff(&glass, &renderer.readback_pixels().unwrap()), 0);
+        renderer.begin_snapshot_view(&mut view, packet).unwrap().render_with_output().unwrap();
+        assert_eq!(diff(&glass, &renderer.readback_pixels().unwrap()), 0);
     }
 
     #[test]

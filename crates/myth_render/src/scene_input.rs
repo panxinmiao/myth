@@ -10,6 +10,7 @@ use myth_resources::buffer::{CpuBuffer, CpuBufferStamp, GpuData};
 use myth_resources::ssao::SsaoUniforms;
 use myth_resources::ssgi::{SsgiQuality, SsgiUniforms};
 use myth_resources::ssr::{SsrQuality, SsrUniforms};
+use myth_resources::texture::TextureSource;
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
 use myth_scene::world_marker::WorldMarkerBatch;
@@ -147,8 +148,15 @@ impl<U: GpuData + Copy, Q> CapturedUniforms<U, Q> {
 }
 
 impl ScenePassSettings {
-    pub(crate) fn view_textures(&self) -> impl Iterator<Item = TextureHandle> + '_ {
-        self.tone_lut.into_iter().chain(
+    pub(crate) fn view_textures(
+        &self,
+        background: &BackgroundMode,
+    ) -> impl Iterator<Item = TextureHandle> + '_ {
+        let sky = match *background {
+            BackgroundMode::Texture { source: TextureSource::Asset(handle), .. } => Some(handle),
+            _ => None,
+        };
+        self.tone_lut.into_iter().chain(sky).chain(
             self.markers.iter().flat_map(|batches| batches.iter())
                 .filter(|batch| batch.enabled)
                 .filter_map(|batch| batch.atlas),
@@ -283,10 +291,11 @@ impl ExtractedViewInputs {
         if !matches!(
             scene.background.mode,
             BackgroundMode::Color(_) | BackgroundMode::Gradient { .. }
+                | BackgroundMode::Texture { source: TextureSource::Asset(_), .. }
         ) || scene.environment.has_env_map()
         {
             return Err(
-                "texture/procedural backgrounds and environment maps require live assets".into(),
+                "attachment/procedural backgrounds and environment maps require live inputs".into(),
             );
         }
         #[cfg(feature = "3dgs")]

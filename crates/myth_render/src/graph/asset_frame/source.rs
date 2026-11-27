@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use super::ExtractedRenderItem;
 use crate::core::gpu::PlannedMaterialRecipe;
-use crate::graph::extracted::MaterialClassification;
 
 type Selection<H, T> = FxHashMap<H, AssetSnapshot<H, T>>;
 type ExtractedImages = Selection<ImageHandle, Image>;
@@ -251,12 +250,6 @@ impl SceneAssetRequirements {
     fn collect<'a>(items: impl Iterator<Item = &'a ExtractedRenderItem>) -> Result<Self, String> {
         let mut result = Self::default();
         for (index, item) in items.enumerate() {
-            if item
-                .material_classification
-                .contains(MaterialClassification::USES_TRANSMISSION)
-            {
-                return Err("material transmission requires a live view".into());
-            }
             let geometry = (item.geometry_asset_version, item.geometry_asset_identity);
             let material = (
                 item.material_asset_version,

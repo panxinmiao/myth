@@ -695,7 +695,7 @@ impl OwnedViewExtractor {
                     assets,
                     items,
                     &extra_draws,
-                    settings.view_textures(),
+                    settings.view_textures(&frame.scene().background.mode),
                     &mut self.material_recipes,
                     cache,
                     cursor.asset_shape(),
@@ -705,7 +705,7 @@ impl OwnedViewExtractor {
                     assets,
                     items,
                     &extra_draws,
-                    settings.view_textures(),
+                    settings.view_textures(&frame.scene().background.mode),
                     &mut self.material_recipes,
                     None,
                 )
@@ -1810,9 +1810,9 @@ impl Renderer {
     /// CPU-direct meshes can use skinning and morph targets with CPU-backed
     /// geometry and built-in or explicitly opted-in custom materials.
     /// Blended materials use the ordinary transparent order unless an extracted
-    /// ordering provider is supplied. Material transmission requires a live view.
+    /// ordering provider is supplied. Transmission draws sample the receiving view's color.
     /// Material textures, the color-grading LUT and joint transforms may change after this call.
-    /// The view accepts color or gradient backgrounds. Environment maps require
+    /// The view accepts color, gradient and asset-texture backgrounds. Environment maps require
     /// live inputs. Bloom, SSAO, SSSS, SSGI and SSR use captured parameters.
     /// The receiving renderer supplies the sampling phase and temporal histories.
     /// Formal terrain surfaces use this renderer's current complete cut and morph
@@ -1860,7 +1860,7 @@ impl Renderer {
                     assets,
                     &items.render_items,
                     &[&companions],
-                    scene.settings.view_textures(),
+                    scene.settings.view_textures(&scene.background.mode),
                     &mut cache.material_recipes,
                     None,
                 )?;
@@ -2161,7 +2161,7 @@ impl Renderer {
                 assets,
                 &state.render_frame.extracted_scene.render_items,
                 &[],
-                settings.view_textures(),
+                settings.view_textures(&frame.scene().background.mode),
                 &mut state.view_extraction_cache.material_recipes,
                 Some(&mut batch_assets),
             )

@@ -1,5 +1,66 @@
 #[test]
 #[ignore = "requires a native headless Vulkan GPU"]
+fn published_skybox_samples_the_selected_image_generation() {
+    use myth_scene::background::{BackgroundMapping, BackgroundMode};
+    let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+    let mut view = ViewInstance::new();
+    let eye = render_publication::camera(0.0);
+    let time = FrameTime::default();
+    let assets = AssetServer::new();
+    let image = assets.images.add(Image::solid_color([250, 10, 25, 255]));
+    let texture = assets.textures.add(Texture::new_2d(None, image));
+    let mut scene = Scene::new();
+    scene.bloom.set_enabled(false);
+    scene.background.set_mode(BackgroundMode::Texture {
+        source: texture.into(),
+        rotation: 0.5,
+        intensity: 0.8,
+        mapping: BackgroundMapping::Equirectangular,
+    });
+    let frame = scene.publish_frame();
+    renderer
+        .begin_view(&frame, &mut view, &eye, &assets, time)
+        .unwrap()
+        .render();
+    let expected = renderer.readback_pixels().unwrap();
+    let mut producer = OwnedViewExtractor::default();
+    let packet = producer.capture(&frame, &eye, &assets, time).unwrap();
+    let pending = renderer
+        .extract_view(&frame, &mut view, &eye, &assets, time)
+        .unwrap();
+    assets
+        .images
+        .insert_ready(image, Image::solid_color([5, 210, 240, 255]));
+    pending.render_with_output().unwrap();
+    assert_eq!(
+        render_publication::diff(&expected, &renderer.readback_pixels().unwrap()),
+        0
+    );
+    renderer
+        .begin_view(&frame, &mut view, &eye, &assets, time)
+        .unwrap()
+        .render();
+    let edited = renderer.readback_pixels().unwrap();
+    let changed = expected
+        .chunks_exact(4)
+        .zip(edited.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    eprintln!("updated panorama: {changed} changed pixels");
+    assert!(changed > 0);
+    renderer
+        .begin_snapshot_view(&mut view, packet)
+        .unwrap()
+        .render_with_output()
+        .unwrap();
+    assert_eq!(
+        render_publication::diff(&expected, &renderer.readback_pixels().unwrap()),
+        0
+    );
+}
+
+#[test]
+#[ignore = "requires a native headless Vulkan GPU"]
 fn published_annotations_keep_subtrees_helper_geometry_and_atlas_pixels() {
     let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
     let mut view = ViewInstance::new();
