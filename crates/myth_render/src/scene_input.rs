@@ -8,6 +8,7 @@ use crate::settings::RenderPath;
 use myth_assets::{AssetServer, TextureHandle};
 use myth_resources::buffer::CpuBufferStamp;
 use myth_resources::ssao::SsaoUniforms;
+use myth_resources::ssgi::{SsgiQuality, SsgiUniforms};
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
 use myth_scene::{Scene, SceneFrame, SceneFrameId, SceneMutationBatch, SkeletonKey};
@@ -89,11 +90,18 @@ pub(crate) struct ScenePassSettings {
     pub(crate) bloom: Option<BloomSnapshot>,
     pub(crate) ssao: Option<Arc<CapturedSsao>>,
     pub(crate) ssss: Option<Arc<CapturedSssProfiles>>,
+    pub(crate) ssgi: Option<Arc<CapturedSsgi>>,
 }
 
 pub(crate) struct CapturedSsao {
     pub(crate) uniforms: SsaoUniforms,
     pub(crate) stamp: CpuBufferStamp,
+}
+
+pub(crate) struct CapturedSsgi {
+    pub(crate) uniforms: SsgiUniforms,
+    pub(crate) stamp: CpuBufferStamp,
+    pub(crate) quality: SsgiQuality,
 }
 
 impl ScenePassSettings {
@@ -127,8 +135,30 @@ impl ScenePassSettings {
             settings.ssss = scene.ssss.enabled.then(|| {
                 Arc::new(CapturedSssProfiles::capture(&assets.sss_registry))
             });
+            settings.ssgi = scene.ssgi.enabled.then(|| {
+                let (stamp, uniforms) = scene.ssgi.uniforms.read_stamped();
+                Arc::new(CapturedSsgi {
+                    uniforms: *uniforms,
+                    stamp,
+                    quality: scene.ssgi.quality(),
+                })
+            });
         }
         settings
+    }
+
+    /// A native packet can be captured before its receiving device and camera are known.
+    pub(crate) fn for_view(mut self, path: RenderPath, msaa_samples: u32) -> Self {
+        if !path.supports_post_processing() {
+            self.bloom = None;
+            self.ssao = None;
+            self.ssss = None;
+            self.ssgi = None;
+            self.tone_lut = None;
+        } else if msaa_samples > 1 {
+            self.ssgi = None;
+        }
+        self
     }
 }
 
@@ -213,8 +243,8 @@ impl ExtractedViewInputs {
                 "texture/procedural backgrounds and environment maps require live assets".into(),
             );
         }
-        if scene.ssgi.enabled || scene.ssr.enabled {
-            return Err("screen-space effects require live pass settings".into());
+        if scene.ssr.enabled {
+            return Err("screen-space reflections require live pass settings".into());
         }
         if (scene.outline.enabled && !scene.outline.targets.is_empty())
             || !scene.world_marker_batches().is_empty()

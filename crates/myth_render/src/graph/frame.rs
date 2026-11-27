@@ -2242,11 +2242,14 @@ impl RenderFrame {
             feature_config,
             published_pmrem_max_mip,
         );
-        let post_processing = feature_config.render_path.supports_post_processing();
-        self.extracted_scene.set_post_process_variants(
-            post_processing && frame.scene().ssao.enabled,
-            post_processing && frame.scene().ssss.enabled,
-        );
+        self.pass_settings = crate::scene_input::ScenePassSettings::capture(
+            frame.scene(),
+            assets,
+            feature_config.render_path,
+        )
+        .for_view(feature_config.render_path, feature_config.msaa_samples);
+        self.extracted_scene
+            .set_post_process_variants(&self.pass_settings);
         Self::prepare_views(&mut self.extracted_scene, camera, render_lists, surface_size);
     }
 
@@ -2355,7 +2358,6 @@ impl RenderFrame {
         self.view_poses
             .begin_attempt(self.extracted_scene.scene_id, camera.camera_cut != 0);
         self.resolve_clustered_lighting(clustered_shading);
-        self.extracted_scene.scene_defines.remove("USE_SSGI");
         self.extracted_scene.scene_defines.remove("USE_SSR");
         self.extracted_scene.prepare_gpu_scene_inputs(0.0);
     }
@@ -2419,13 +2421,6 @@ impl RenderFrame {
         self.resolve_clustered_lighting(feature_config.clustered_shading);
         let screen_space_supported = feature_config.render_path.supports_post_processing()
             && feature_config.msaa_samples <= 1;
-
-        if !(screen_space_supported && scene.ssgi.enabled) {
-            self.extracted_scene
-                .scene_variants
-                .remove(SceneFeatures::USE_SSGI);
-            self.extracted_scene.scene_defines.remove("USE_SSGI");
-        }
 
         let ssr_enabled = screen_space_supported && scene.ssr.enabled;
         if !ssr_enabled {

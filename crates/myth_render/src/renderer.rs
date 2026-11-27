@@ -1812,10 +1812,10 @@ impl Renderer {
     /// Blended materials use the ordinary transparent order unless an extracted
     /// ordering provider is supplied. Material transmission requires a live view.
     /// Material textures, the color-grading LUT and joint transforms may change after this call.
-    /// The view accepts color or gradient backgrounds. Features requiring live
-    /// inputs (for example environment maps and screen-space
-    /// effects such as SSGI and SSR) return an error at extraction. Bloom,
-    /// SSAO and SSSS use the settings and scattering profiles captured with the view.
+    /// The view accepts color or gradient backgrounds. Environment maps and
+    /// screen-space reflections require live inputs. Bloom, SSAO, SSSS and
+    /// SSGI use the parameters captured with the view. The receiving renderer
+    /// supplies SSGI's sampling phase and history.
     /// Formal terrain surfaces use this renderer's current complete cut and morph
     /// phase. A live render prepares a cold or changed cut. Streamed terrain
     /// attachments require a live view.
@@ -2606,7 +2606,13 @@ impl Renderer {
             &mut state.view_extraction_cache,
             &state.resource_manager,
         )?;
-        state.render_frame.pass_settings = scene.take_pass_settings();
+        state.render_frame.pass_settings = scene
+            .take_pass_settings()
+            .for_view(state.wgpu_ctx.render_path, state.wgpu_ctx.msaa_samples);
+        state
+            .render_frame
+            .extracted_scene
+            .set_post_process_variants(&state.render_frame.pass_settings);
         frame_attempt.enter_phase(RdgFramePhase::AwaitingRender);
         let ctx = ComposerContext {
             wgpu_ctx: &mut state.wgpu_ctx,

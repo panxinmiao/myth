@@ -1735,11 +1735,6 @@ impl ExtractedScene {
         self.scene_variants.clear();
         self.add_shadow_variant();
 
-        if scene.ssgi.enabled {
-            self.scene_defines.set("USE_SSGI", "1");
-            self.scene_variants.insert(SceneFeatures::USE_SSGI);
-        }
-
         if scene.ssr.enabled {
             self.scene_defines.set("USE_SSR", "1");
             self.scene_variants.insert(SceneFeatures::USE_SSR);
@@ -1763,22 +1758,29 @@ impl ExtractedScene {
         }
     }
 
-    pub(crate) fn set_post_process_variants(&mut self, ssao_enabled: bool, ssss_enabled: bool) {
-        self.scene_variants
-            .set(SceneFeatures::USE_SSAO, ssao_enabled);
-        self.scene_variants
-            .set(SceneFeatures::USE_SSS, ssss_enabled);
-        let split_specular = self.scene_variants.intersects(SceneFeatures::USE_SCREEN_SPACE_FEATURES);
-        for (name, enabled) in [
-            ("USE_SSAO", ssao_enabled),
-            ("USE_SSS", ssss_enabled),
-            ("USE_SCREEN_SPACE_FEATURES", split_specular),
+    pub(crate) fn set_post_process_variants(
+        &mut self,
+        settings: &crate::scene_input::ScenePassSettings,
+    ) {
+        for (feature, name, enabled) in [
+            (SceneFeatures::USE_SSAO, "USE_SSAO", settings.ssao.is_some()),
+            (SceneFeatures::USE_SSS, "USE_SSS", settings.ssss.is_some()),
+            (SceneFeatures::USE_SSGI, "USE_SSGI", settings.ssgi.is_some()),
         ] {
+            self.scene_variants.set(feature, enabled);
             if enabled {
                 self.scene_defines.set(name, "1");
             } else {
                 self.scene_defines.remove(name);
             }
+        }
+        if self
+            .scene_variants
+            .intersects(SceneFeatures::USE_SCREEN_SPACE_FEATURES)
+        {
+            self.scene_defines.set("USE_SCREEN_SPACE_FEATURES", "1");
+        } else {
+            self.scene_defines.remove("USE_SCREEN_SPACE_FEATURES");
         }
     }
 

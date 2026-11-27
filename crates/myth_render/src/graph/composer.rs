@@ -1433,29 +1433,12 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         let msaa_samples = self.ctx.wgpu_ctx.msaa_samples;
         let is_msaa = msaa_samples > 1;
 
-        let ssao = self
-            .ctx
-            .pass_settings
-            .ssao
-            .as_deref()
-            .filter(|_| is_high_fidelity);
+        let ssao = self.ctx.pass_settings.ssao.as_deref();
         let ssao_enabled = ssao.is_some();
-        let ssss = self
-            .ctx
-            .pass_settings
-            .ssss
-            .as_deref()
-            .filter(|_| is_high_fidelity);
+        let ssss = self.ctx.pass_settings.ssss.as_deref();
         let ssss_enabled = ssss.is_some();
-        self.ctx
-            .extracted_scene
-            .set_post_process_variants(ssao_enabled, ssss_enabled);
-        let ssgi_enabled = is_high_fidelity
-            && self
-                .ctx
-                .extracted_scene
-                .scene_variants
-                .contains(SceneFeatures::USE_SSGI);
+        let ssgi = self.ctx.pass_settings.ssgi.as_deref();
+        let ssgi_enabled = ssgi.is_some();
         let ssr_enabled = is_high_fidelity
             && self
                 .ctx
@@ -2293,6 +2276,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     self.ctx.extracted_scene,
                     self.ctx.renderer_settings,
                     ssao.map(|settings| settings.stamp),
+                    ssgi.map(|settings| (settings.quality, settings.stamp)),
                 )
                 .map(std::sync::Arc::new)
             } else {
@@ -2339,14 +2323,14 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             None
         };
 
-        let ssgi_snapshot = live_scene.filter(|_| ssgi_enabled).map(|scene| {
-            self.ctx.ssgi_pass.extract(
+        let ssgi_snapshot = ssgi.map(|settings| {
+            self.ctx.ssgi_pass.extract_published(
                 self.ctx.history_registry,
                 self.ctx.scene.id(),
                 &self.ctx.camera,
                 self.ctx.render_state.temporal_serial(),
                 self.ctx.resource_manager.frame_index(),
-                &scene.ssgi.uniforms,
+                settings.uniforms,
                 (self.frame_config.width, self.frame_config.height),
                 taa_snapshot
                     .as_ref()
@@ -2451,7 +2435,6 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             .ctx
             .pass_settings
             .tone_lut
-            .filter(|_| is_high_fidelity)
             .map(|handle| graph_ctx.graph.storage.asset_texture_plans.request(handle));
         // Seal one Texture -> Image selection before publishing consumer edges.
         graph_ctx
@@ -3535,12 +3518,10 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                             }
                         }
 
-                        if ssgi_enabled {
+                        if let Some(snapshot) = ssgi_snapshot {
                             let ssgi_out = self.ctx.ssgi_pass.add_to_graph(
                                 c,
-                                ssgi_snapshot
-                                    .expect("SSGI snapshot missing")
-                                    .with_followup_resolve(ssr_enabled || taa_enabled),
+                                snapshot.with_followup_resolve(ssr_enabled || taa_enabled),
                                 active_color,
                                 scene_depth,
                                 scene_hiz.expect("SSGI requires Hi-Z pyramid"),

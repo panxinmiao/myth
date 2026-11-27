@@ -170,8 +170,35 @@ impl SsgiFeature {
         taa_history: Option<HistoryTextureRef>,
         global_state_key: GlobalStateKey,
     ) -> SsgiSnapshot {
+        let uniforms = *source_uniforms.read();
+        self.extract_published(
+            histories,
+            scene_id,
+            camera,
+            temporal_serial,
+            renderer_frame,
+            uniforms,
+            size,
+            taa_history,
+            global_state_key,
+        )
+    }
+
+    /// Plan histories against this receiving view and fill in its sampling grid.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extract_published(
+        &mut self,
+        histories: &mut HistoryRegistry,
+        scene_id: u32,
+        camera: &RenderCamera,
+        temporal_serial: u64,
+        renderer_frame: u64,
+        mut uniforms: SsgiUniforms,
+        size: (u32, u32),
+        taa_history: Option<HistoryTextureRef>,
+        global_state_key: GlobalStateKey,
+    ) -> SsgiSnapshot {
         let key = TemporalDomainKey::new(scene_id, camera.camera_id);
-        let mut uniforms = *source_uniforms.read();
         let checkerboard_enabled = uniforms.frame_params.z != 0;
         if self.histories.get(&key).is_some_and(|domain| {
             renderer_frame.saturating_sub(domain.last_planned_frame) > TEMPORAL_DOMAIN_TTL_FRAMES
@@ -1496,23 +1523,34 @@ mod tests {
         );
 
         commit_histories(&mut histories, &first);
-        let second = extract(
-            &mut feature,
+        settings.set_intensity(before.ray_params.x + 1.0);
+        let edited = *settings.uniforms.read();
+        let mut camera = camera;
+        camera.near = 0.5;
+        let second = feature.extract_published(
             &mut histories,
-            &settings,
+            1,
             &camera,
             2,
+            12,
+            before,
             (1920, 1080),
+            None,
+            GlobalStateKey::new(1, 1),
         );
         assert!(second.indirect_history.valid);
         assert!(second.source_history.valid);
+        assert_eq!(second.uniforms.ray_params, before.ray_params);
+        assert_ne!(second.uniforms.ray_params, edited.ray_params);
+        assert_eq!(second.uniforms.temporal_params.z, camera.near);
+        assert_eq!(second.uniforms.frame_params.x, 2);
         assert_eq!(
             second.uniforms.frame_params.w,
             CUSTOM_RUNTIME_BIT | HISTORY_VALID_MASK,
         );
         assert_eq!(
             bytemuck::bytes_of(&*settings.uniforms.read()),
-            bytemuck::bytes_of(&before),
+            bytemuck::bytes_of(&edited),
         );
     }
 

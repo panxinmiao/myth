@@ -21,6 +21,7 @@ use myth_resources::buffer::CpuBufferStamp;
 use myth_resources::material::{
     AlphaMode, CanonicalMaterialBindingStamp, MaterialType, PhysicalFeatures,
 };
+use myth_resources::ssgi::SsgiQuality;
 use myth_resources::texture::TextureSource;
 use myth_resources::{
     GeometryHandle, ImageHandle, MaterialHandle, RenderableMaterialTrait, TextureHandle,
@@ -152,6 +153,7 @@ pub(crate) fn signature(
     extracted: &ExtractedScene,
     settings: &RendererSettings,
     ssao_stamp: Option<CpuBufferStamp>,
+    ssgi: Option<(SsgiQuality, CpuBufferStamp)>,
 ) -> Option<StaticSceneEvidence> {
     if extracted.scene_id != scene.id()
         || !extracted.transparent_companions.is_empty()
@@ -370,6 +372,7 @@ pub(crate) fn signature(
         hash_light(light, &mut hash)?;
     }
     ssao_stamp.hash(&mut hash);
+    ssgi.hash(&mut hash);
     hash_scene_settings(scene, &mut hash);
 
     let mut textures: Vec<_> = textures.into_iter().collect();
@@ -533,9 +536,6 @@ fn hash_scene_settings(scene: &Scene, hash: &mut FxHasher) {
     scene.ssr.enabled.hash(hash);
     scene.ssr.quality().hash(hash);
     scene.ssr.uniforms.stamp().hash(hash);
-    scene.ssgi.enabled.hash(hash);
-    scene.ssgi.quality().hash(hash);
-    scene.ssgi.uniforms.stamp().hash(hash);
     scene.tone_mapping.uniforms.stamp().hash(hash);
     scene.bloom.enabled.hash(hash);
     scene.bloom.karis_average.hash(hash);
@@ -564,13 +564,15 @@ fn hash_debug(value: &impl Debug, hash: &mut FxHasher) {
 mod tests {
     use super::{CpuBufferStamp, StaticSceneEvidence, signature};
     use crate::graph::extracted::ExtractedScene;
-    use crate::settings::RendererSettings;
+    use crate::scene_input::ScenePassSettings;
+    use crate::settings::{RenderPath, RendererSettings};
     use glam::{Affine3A, Vec3, Vec4};
     use myth_assets::AssetServer;
     use myth_resources::geometry::{Attribute, Geometry};
     use myth_resources::image::{ColorSpace, Image};
     use myth_resources::material::{Material, PhysicalMaterial, UnlitMaterial};
     use myth_resources::mesh::Mesh;
+    use myth_resources::ssgi::SsgiQuality;
     use myth_resources::texture::Texture;
     use myth_resources::{GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
     use myth_scene::camera::Camera;
@@ -638,7 +640,12 @@ mod tests {
                 &self.extracted,
                 &RendererSettings::default(),
                 ssao_stamp,
+                None,
             )
+        }
+
+        fn capture_settings(&self) -> ScenePassSettings {
+            ScenePassSettings::capture(&self.scene, &self.assets, RenderPath::HighFidelity)
         }
 
         fn evidence(&self) -> StaticSceneEvidence {
@@ -668,11 +675,45 @@ mod tests {
         fixture.scene.ssss.set_enabled(true);
         assert_eq!(fixture.evidence().signature, original);
 
-        fixture
-            .extracted
-            .set_post_process_variants(false, fixture.scene.ssss.enabled);
+        let published = fixture.capture_settings();
+        fixture.extracted.set_post_process_variants(&published);
         fixture.scene.ssss.set_enabled(false);
         assert!(fixture.signature(None).is_none());
+    }
+
+    #[test]
+    fn taa_static_evidence_uses_the_published_ssgi_quality_and_revision() {
+        let mut fixture = Fixture::new();
+        let evidence = |fixture: &Fixture, published: &ScenePassSettings| {
+            signature(
+                &fixture.scene,
+                &fixture.assets,
+                &fixture.extracted,
+                &RendererSettings::default(),
+                None,
+                published.ssgi.as_ref().map(|s| (s.quality, s.stamp)),
+            )
+            .unwrap()
+            .signature
+        };
+        let off = fixture.capture_settings();
+        let disabled = evidence(&fixture, &off);
+        fixture.scene.ssgi.set_enabled(true);
+        let high = fixture.capture_settings();
+        let first = evidence(&fixture, &high);
+        assert_ne!(first, disabled);
+
+        // Selecting Custom alone changes the quality label without writing the uniform buffer.
+        fixture.scene.ssgi.set_quality(SsgiQuality::Custom);
+        let custom = fixture.capture_settings();
+        let second = evidence(&fixture, &custom);
+        assert_ne!(second, first);
+        fixture.scene.ssgi.set_intensity(3.0);
+        assert_ne!(evidence(&fixture, &fixture.capture_settings()), second);
+
+        assert_eq!(evidence(&fixture, &off), disabled);
+        assert_eq!(evidence(&fixture, &high), first);
+        assert_eq!(evidence(&fixture, &custom), second);
     }
 
     #[test]
@@ -816,6 +857,7 @@ mod tests {
             &fixture.assets,
             &fixture.extracted,
             &settings,
+            None,
             None,
         )
         .expect("supported settings keep the CPU subset eligible");

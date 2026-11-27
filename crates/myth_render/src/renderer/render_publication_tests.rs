@@ -9,6 +9,8 @@ mod render_publication {
 
     const SIDE: u32 = 128;
 
+    include!("ssgi_publication_tests.rs");
+
     #[cfg(feature = "terrain")]
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
@@ -1094,6 +1096,7 @@ mod render_publication {
         // The packet is captured before its receiving render path is known.
         scene.ssao.set_enabled(true);
         scene.ssss.set_enabled(true);
+        scene.ssgi.set_enabled(true);
         let frame = scene.publish_frame();
         let mut extractor = OwnedViewExtractor::default();
         let packet = extractor
@@ -1120,6 +1123,7 @@ mod render_publication {
         assert!(!graph_contains_pass(state, "SSAO_Raw"));
         assert!(!graph_contains_pass(state, "SSSS_Blur_H"));
         assert!(!graph_contains_pass(state, "SSSS_Blur_V"));
+        assert!(!graph_contains_pass(state, "SSGI_Raw"));
         assert!(
             !state
                 .render_frame
@@ -1128,11 +1132,12 @@ mod render_publication {
                 .intersects(
                     crate::graph::extracted::SceneFeatures::USE_SSAO
                         | crate::graph::extracted::SceneFeatures::USE_SSS
+                        | crate::graph::extracted::SceneFeatures::USE_SSGI
                 )
         );
 
         drop(frame);
-        scene.ssgi.set_enabled(true);
+        scene.ssr.set_enabled(true);
         let unsupported = scene.publish_frame();
         assert!(
             extractor
