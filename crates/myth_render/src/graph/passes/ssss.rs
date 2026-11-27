@@ -34,8 +34,8 @@
 //!
 //! # GPU Resources
 //!
-//! - **Profiles StorageBuffer**: 256 x `SssProfileData` (12 KB).
-//!   Uploaded from `AssetServer.sss_registry`.
+//! - **Profiles StorageBuffer**: 256 x `SssProfileData` (4 KiB).
+//!   Uploaded from the view's captured profiles when the submitted revision changes.
 //! - **temp_blur TransientTexture**: `Rgba16Float`, same size as scene colour.
 
 use crate::core::binding::PreparedBindGroupId;
@@ -63,6 +63,33 @@ pub struct SsssSnapshot<'a> {
     registry_owner: &'a Arc<RwLock<SssRegistry>>,
     registry_version: u64,
     profiles: &'a [SssProfileData; 256],
+}
+
+/// Profiles frozen together with the view. The owner identifies the source of
+/// the revision in the GPU upload cache and is never read during rendering.
+pub(crate) struct CapturedSssProfiles {
+    owner: Arc<RwLock<SssRegistry>>,
+    version: u64,
+    profiles: [SssProfileData; 256],
+}
+
+impl CapturedSssProfiles {
+    pub(crate) fn capture(owner: &Arc<RwLock<SssRegistry>>) -> Self {
+        let registry = owner.read();
+        Self {
+            owner: Arc::clone(owner),
+            version: registry.version,
+            profiles: registry.buffer_data,
+        }
+    }
+
+    pub(crate) fn as_snapshot(&self) -> SsssSnapshot<'_> {
+        SsssSnapshot {
+            registry_owner: &self.owner,
+            registry_version: self.version,
+            profiles: &self.profiles,
+        }
+    }
 }
 
 /// Long-lived SSSS feature. CPU extraction remains lightweight; persistent GPU

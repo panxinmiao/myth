@@ -2149,6 +2149,7 @@ mod transparent_sort_override_tests {
 pub struct RenderFrame {
     pub(crate) render_state: RenderState,
     pub(crate) extracted_scene: ExtractedScene,
+    pub(crate) pass_settings: crate::scene_input::ScenePassSettings,
     pub(crate) view_poses: super::view_pose::ViewPoseHistory,
     pub(crate) asset_namespace: Option<AssetServer>,
     last_render_world_sync_stats: RenderWorldSyncStats,
@@ -2166,6 +2167,7 @@ impl RenderFrame {
         Self {
             render_state: RenderState::new(),
             extracted_scene: ExtractedScene::with_capacity(1024),
+            pass_settings: Default::default(),
             view_poses: super::view_pose::ViewPoseHistory::default(),
             asset_namespace: None,
             last_render_world_sync_stats: RenderWorldSyncStats::default(),
@@ -2240,8 +2242,10 @@ impl RenderFrame {
             feature_config,
             published_pmrem_max_mip,
         );
-        self.extracted_scene.set_ssao_enabled(
-            feature_config.render_path.supports_post_processing() && frame.scene().ssao.enabled,
+        let post_processing = feature_config.render_path.supports_post_processing();
+        self.extracted_scene.set_post_process_variants(
+            post_processing && frame.scene().ssao.enabled,
+            post_processing && frame.scene().ssss.enabled,
         );
         Self::prepare_views(&mut self.extracted_scene, camera, render_lists, surface_size);
     }
@@ -2353,9 +2357,6 @@ impl RenderFrame {
         self.resolve_clustered_lighting(clustered_shading);
         self.extracted_scene.scene_defines.remove("USE_SSGI");
         self.extracted_scene.scene_defines.remove("USE_SSR");
-        self.extracted_scene
-            .scene_defines
-            .remove("USE_SCREEN_SPACE_FEATURES");
         self.extracted_scene.prepare_gpu_scene_inputs(0.0);
     }
 
@@ -2432,16 +2433,6 @@ impl RenderFrame {
                 .scene_variants
                 .remove(SceneFeatures::USE_SSR);
             self.extracted_scene.scene_defines.remove("USE_SSR");
-        }
-
-        if scene.ssss.enabled || ssr_enabled {
-            self.extracted_scene
-                .scene_defines
-                .set("USE_SCREEN_SPACE_FEATURES", "1");
-        } else {
-            self.extracted_scene
-                .scene_defines
-                .remove("USE_SCREEN_SPACE_FEATURES");
         }
     }
 

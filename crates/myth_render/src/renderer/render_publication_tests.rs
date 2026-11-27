@@ -503,12 +503,34 @@ mod render_publication {
         }
     }
 
-    #[test]
-    #[ignore = "requires a native headless Vulkan GPU"]
-    fn ssao_publications_match_live_pbr_color_and_depth_at_the_receiving_extent() {
+    type ColorAndDepth = (Vec<u8>, Vec<u8>);
+
+    fn changed_pixels(a: &[u8], b: &[u8]) -> usize {
+        assert_eq!(a.len(), b.len());
+        a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count()
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EffectPreset {
+        Off,
+        A,
+        B,
+    }
+
+    fn check_screen_effect_publication(
+        mut scene: Scene,
+        assets: &AssetServer,
+        label: &str,
+        wide_target_aa: AntiAliasingMode,
+        enable: impl Fn(&mut Scene, bool),
+        set_parameters: impl Fn(&Scene, EffectPreset),
+        check_colors: impl Fn(u32, &[u8], &[u8], &[u8]),
+    ) {
         use std::hash::{DefaultHasher, Hash, Hasher};
 
-        type Image = (Vec<u8>, Vec<u8>);
         struct Target {
             renderer: Renderer,
             view: ViewInstance,
@@ -527,25 +549,204 @@ mod render_publication {
                 }
             }
 
-            fn read(&mut self) -> Image {
+            fn read(&mut self) -> ColorAndDepth {
+                let expected_msaa = self
+                    .view
+                    .camera_settings
+                    .aa_mode
+                    .unwrap_or(AntiAliasingMode::None)
+                    .msaa_sample_count();
+                assert_eq!(
+                    self.renderer
+                        .context
+                        .as_ref()
+                        .unwrap()
+                        .wgpu_ctx
+                        .msaa_samples,
+                    expected_msaa
+                );
                 (
                     self.renderer.readback_pixels().unwrap(),
                     read_buffer(self.renderer.device().unwrap(), &self.depth),
                 )
             }
         }
-        fn changed_pixels(a: &[u8], b: &[u8]) -> usize {
-            assert_eq!(a.len(), b.len());
-            a.chunks_exact(4)
-                .zip(b.chunks_exact(4))
-                .filter(|(a, b)| a != b)
-                .count()
-        }
-        fn configure(scene: &mut Scene, strength: Option<f32>) {
-            scene.ssao.set_enabled(strength.is_some());
-            scene.ssao.set_intensity(strength.unwrap_or(0.0));
+        let configure = |scene: &mut Scene, preset| {
+            enable(scene, preset != EffectPreset::Off);
+            set_parameters(scene, preset);
+        };
+        let eye = camera(0.0);
+        let sizes = [(128, 128), (192, 96)];
+        let new_targets = || {
+            let mut targets = sizes.map(Target::new);
+            targets[1].view.camera_settings.aa_mode = Some(wide_target_aa);
+            targets
+        };
+        let presets = [EffectPreset::Off, EffectPreset::A, EffectPreset::B];
+        // Every receiver executes the same sequence, so the blue-noise frame index
+        // agrees. Using one camera sample deliberately leaves its authored size unchanged.
+        let time = FrameTime {
+            frame_count: 87,
+            ..Default::default()
+        };
+        let reference = {
+            let mut targets = new_targets();
+            presets.map(|preset| {
+                configure(&mut scene, preset);
+                let frame = scene.publish_frame();
+                targets.each_mut().map(|target| {
+                    target
+                        .renderer
+                        .begin_view(&frame, &mut target.view, &eye, assets, time)
+                        .unwrap()
+                        .add_custom_pass(HookStage::BeforePostProcess, read_depth(&target.depth))
+                        .render_with_output()
+                        .unwrap();
+                    target.read()
+                })
+            })
+        };
+        for (i, (width, height)) in sizes.into_iter().enumerate() {
+            let (disabled, weak, strong) = (&reference[0][i], &reference[1][i], &reference[2][i]);
+            assert_eq!(disabled.0.len(), (width * height * 4) as usize);
+            check_colors(width, &disabled.0, &weak.0, &strong.0);
+            let changed = changed_pixels(&weak.0, &strong.0);
+            assert!(
+                changed > 0,
+                "{label} must change final PBR color at {width}x{height}"
+            );
+            assert_eq!(
+                changed_pixels(&weak.1, &strong.1),
+                0,
+                "{label} preserves depth"
+            );
+            assert_eq!(changed_pixels(&disabled.1, &strong.1), 0);
+            assert!(strong.1.chunks_exact(4).any(|pixel| pixel != [0; 4]));
+            let mut signature = DefaultHasher::new();
+            [disabled, weak, strong].hash(&mut signature);
+            eprintln!(
+                "{label} {width}x{height} changed {changed} PBR pixels, color/depth hash {:016x}",
+                signature.finish()
+            );
         }
 
+        let mut extractor = OwnedViewExtractor::default();
+        extractor.enable_scene_stream();
+        #[derive(Debug, Clone, Copy)]
+        enum Path {
+            Detached,
+            Batch,
+            Owned,
+            Ordinary,
+        }
+        for path in [Path::Detached, Path::Batch, Path::Owned, Path::Ordinary] {
+            let mut targets = new_targets();
+            for (preset, expected) in presets.into_iter().zip(&reference) {
+                configure(&mut scene, preset);
+                let other = if preset == EffectPreset::B {
+                    EffectPreset::Off
+                } else {
+                    EffectPreset::B
+                };
+                let frame = scene.publish_frame();
+                match path {
+                    Path::Detached => {
+                        let pending = targets.each_mut().map(|target| {
+                            target
+                                .renderer
+                                .extract_view(&frame, &mut target.view, &eye, assets, time)
+                                .unwrap()
+                                .add_custom_pass(
+                                    HookStage::BeforePostProcess,
+                                    read_depth(&target.depth),
+                                )
+                        });
+                        drop(frame);
+                        configure(&mut scene, other);
+                        for attempt in pending {
+                            attempt.render_with_output().unwrap();
+                        }
+                    }
+                    Path::Batch => {
+                        let pending = targets.each_mut().map(|target| {
+                            (
+                                target
+                                    .renderer
+                                    .extract_views(&frame, [(&mut target.view, &eye)], assets, time)
+                                    .unwrap(),
+                                &target.depth,
+                            )
+                        });
+                        drop(frame);
+                        configure(&mut scene, other);
+                        for (mut batch, depth) in pending {
+                            batch
+                                .next_view()
+                                .unwrap()
+                                .add_custom_pass(HookStage::BeforePostProcess, read_depth(depth))
+                                .render_with_output()
+                                .unwrap();
+                        }
+                    }
+                    Path::Owned => {
+                        // Packets are single-use. Seal both from this exact publication before choosing a target.
+                        let packets =
+                            sizes.map(|_| extractor.capture(&frame, &eye, assets, time).unwrap());
+                        drop(frame);
+                        configure(&mut scene, other);
+                        for (target, packet) in targets.iter_mut().zip(packets) {
+                            target
+                                .renderer
+                                .begin_snapshot_view(&mut target.view, packet)
+                                .unwrap()
+                                .add_custom_pass(
+                                    HookStage::BeforePostProcess,
+                                    read_depth(&target.depth),
+                                )
+                                .render_with_output()
+                                .unwrap();
+                        }
+                    }
+                    Path::Ordinary => {
+                        for target in &mut targets {
+                            let pending = target
+                                .renderer
+                                .begin_view(&frame, &mut target.view, &eye, assets, time)
+                                .unwrap();
+                            set_parameters(frame.scene(), other);
+                            pending
+                                .add_custom_pass(
+                                    HookStage::BeforePostProcess,
+                                    read_depth(&target.depth),
+                                )
+                                .render_with_output()
+                                .unwrap();
+                            set_parameters(frame.scene(), preset);
+                        }
+                    }
+                }
+                for ((target, (width, height)), expected) in
+                    targets.iter_mut().zip(sizes).zip(expected)
+                {
+                    let (color, depth) = target.read();
+                    assert_eq!(
+                        changed_pixels(&expected.0, &color),
+                        0,
+                        "{path:?} {preset:?} {width}x{height} color"
+                    );
+                    assert_eq!(
+                        changed_pixels(&expected.1, &depth),
+                        0,
+                        "{path:?} {preset:?} {width}x{height} depth"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn ssao_publications_match_live_pbr_color_and_depth_at_the_receiving_extent() {
         let assets = AssetServer::new();
         let mut scene = Scene::new();
         assert!(!scene.ssao.enabled);
@@ -565,178 +766,109 @@ mod render_publication {
             let node = scene.add_mesh(Mesh::new(geometry, material));
             scene.edit_node(node).set_position(0.0, 0.0, z);
         }
-        let eye = camera(0.0);
-        let sizes = [(128, 128), (192, 96)];
-        let strengths = [None, Some(0.0), Some(5.0)];
-        // Every receiver executes the same sequence, so the blue-noise frame index
-        // agrees. Using one camera sample deliberately leaves its authored size unchanged.
-        let time = FrameTime {
-            frame_count: 87,
-            ..Default::default()
+        check_screen_effect_publication(
+            scene,
+            &assets,
+            "SSAO",
+            AntiAliasingMode::None,
+            |scene, enabled| scene.ssao.set_enabled(enabled),
+            |scene, preset| {
+                scene.ssao.uniforms.write().intensity =
+                    if preset == EffectPreset::B { 5.0 } else { 0.0 }
+            },
+            |_, off, zero, _| assert_eq!(changed_pixels(off, zero), 0, "zero-strength SSAO"),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn ssss_publications_freeze_the_profile_and_only_scatter_the_selected_material() {
+        use myth_resources::ssss::SssProfile;
+
+        let assets = AssetServer::new();
+        let profile_a = SssProfile::new(Vec3::new(0.01, 0.1, 1.0), 0.005);
+        let profile_b = SssProfile::new(Vec3::new(1.0, 0.2, 0.01), 0.1);
+        let id = assets.sss_registry.write().add(&profile_a).unwrap();
+        let image = assets.images.add(Image::new_dynamic(
+            4,
+            4,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            pixels([[240, 140, 15, 255], [30, 60, 235, 255]]),
+        ));
+        let texture = assets
+            .textures
+            .add(texture(image, wgpu::FilterMode::Nearest));
+        let material = || {
+            PhysicalMaterial::new(Vec4::ONE)
+                .with_map(texture)
+                .with_roughness(0.45)
         };
-        let reference = {
-            let mut targets = sizes.map(Target::new);
-            strengths.map(|strength| {
-                configure(&mut scene, strength);
-                let frame = scene.publish_frame();
-                targets.each_mut().map(|target| {
-                    target
-                        .renderer
-                        .begin_view(&frame, &mut target.view, &eye, &assets, time)
-                        .unwrap()
-                        .add_custom_pass(HookStage::BeforeTransparent, read_depth(&target.depth))
-                        .render_with_output()
-                        .unwrap();
-                    target.read()
-                })
-            })
-        };
-        for (i, (width, height)) in sizes.into_iter().enumerate() {
-            let (disabled, weak, strong) = (&reference[0][i], &reference[1][i], &reference[2][i]);
-            assert_eq!(disabled.0.len(), (width * height * 4) as usize);
-            assert_eq!(
-                changed_pixels(&disabled.0, &weak.0),
-                0,
-                "zero-strength SSAO"
-            );
-            let changed = changed_pixels(&weak.0, &strong.0);
-            assert!(
-                changed > 0,
-                "SSAO must change final PBR color at {width}x{height}"
-            );
-            assert_eq!(
-                changed_pixels(&weak.1, &strong.1),
-                0,
-                "SSAO preserves depth"
-            );
-            assert!(strong.1.chunks_exact(4).any(|pixel| pixel != [0; 4]));
-            let mut signature = DefaultHasher::new();
-            [disabled, weak, strong].hash(&mut signature);
-            eprintln!(
-                "SSAO {width}x{height} changed {changed} PBR pixels, color/depth hash {:016x}",
-                signature.finish()
-            );
+        let geometry = assets.geometries.add(Geometry::new_box(1.0, 1.35, 0.1));
+        let mut scene = Scene::new();
+        assert!(!scene.ssss.enabled);
+        scene.bloom.set_enabled(false);
+        scene.environment.set_ambient_light(Vec3::splat(0.55));
+        let light = scene.add_light(Light::new_directional(Vec3::ONE, 0.7));
+        scene
+            .edit_node(light)
+            .set_position(-2.0, 1.0, 5.0)
+            .look_at(Vec3::ZERO);
+        for (x, material) in [(-0.6, material().with_sss_id(id)), (0.6, material())] {
+            let mesh = scene.add_mesh(Mesh::new(geometry, assets.materials.add(material)));
+            scene.edit_node(mesh).set_position(x, 0.0, 2.0);
         }
 
-        let mut extractor = OwnedViewExtractor::default();
-        extractor.enable_scene_stream();
-        #[derive(Debug, Clone, Copy)]
-        enum Path {
-            Detached,
-            Batch,
-            Owned,
-            Ordinary,
-        }
-        for path in [Path::Detached, Path::Batch, Path::Owned, Path::Ordinary] {
-            let mut targets = sizes.map(Target::new);
-            for (strength, expected) in strengths.into_iter().zip(&reference) {
-                configure(&mut scene, strength);
-                let other = if strength == Some(5.0) {
-                    None
+        check_screen_effect_publication(
+            scene,
+            &assets,
+            "SSSS",
+            AntiAliasingMode::MSAA(4),
+            |scene, enabled| scene.ssss.set_enabled(enabled),
+            |_, preset| {
+                let profile = if preset == EffectPreset::B {
+                    &profile_b
                 } else {
-                    Some(5.0)
+                    &profile_a
                 };
-                let frame = scene.publish_frame();
-                match path {
-                    Path::Detached => {
-                        let pending = targets.each_mut().map(|target| {
-                            target
-                                .renderer
-                                .extract_view(&frame, &mut target.view, &eye, &assets, time)
-                                .unwrap()
-                                .add_custom_pass(
-                                    HookStage::BeforeTransparent,
-                                    read_depth(&target.depth),
-                                )
-                        });
-                        drop(frame);
-                        configure(&mut scene, other);
-                        for attempt in pending {
-                            attempt.render_with_output().unwrap();
-                        }
-                    }
-                    Path::Batch => {
-                        let pending = targets.each_mut().map(|target| {
-                            (
-                                target
-                                    .renderer
-                                    .extract_views(
-                                        &frame,
-                                        [(&mut target.view, &eye)],
-                                        &assets,
-                                        time,
-                                    )
-                                    .unwrap(),
-                                &target.depth,
-                            )
-                        });
-                        drop(frame);
-                        configure(&mut scene, other);
-                        for (mut batch, depth) in pending {
-                            batch
-                                .next_view()
-                                .unwrap()
-                                .add_custom_pass(HookStage::BeforeTransparent, read_depth(depth))
-                                .render_with_output()
-                                .unwrap();
-                        }
-                    }
-                    Path::Owned => {
-                        // Packets are single-use. Seal both from this exact publication before choosing a target.
-                        let packets =
-                            sizes.map(|_| extractor.capture(&frame, &eye, &assets, time).unwrap());
-                        drop(frame);
-                        configure(&mut scene, other);
-                        for (target, packet) in targets.iter_mut().zip(packets) {
-                            target
-                                .renderer
-                                .begin_snapshot_view(&mut target.view, packet)
-                                .unwrap()
-                                .add_custom_pass(
-                                    HookStage::BeforeTransparent,
-                                    read_depth(&target.depth),
-                                )
-                                .render_with_output()
-                                .unwrap();
-                        }
-                    }
-                    Path::Ordinary => {
-                        let uniforms = &frame.scene().ssao.uniforms;
-                        for target in &mut targets {
-                            let pending = target
-                                .renderer
-                                .begin_view(&frame, &mut target.view, &eye, &assets, time)
-                                .unwrap();
-                            let original = uniforms.read().intensity;
-                            uniforms.write().intensity = other.unwrap_or(0.0);
-                            pending
-                                .add_custom_pass(
-                                    HookStage::BeforeTransparent,
-                                    read_depth(&target.depth),
-                                )
-                                .render_with_output()
-                                .unwrap();
-                            uniforms.write().intensity = original;
-                        }
-                    }
-                }
-                for ((target, (width, height)), expected) in
-                    targets.iter_mut().zip(sizes).zip(expected)
+                assets.sss_registry.write().update(id, profile);
+            },
+            |width, off, a, b| {
+                let stride = width as usize * 4;
+                let middle = stride / 2;
+                let mut changed_a = 0;
+                let mut changed_b = 0;
+                let mut untreated = 0;
+                let background = &off[..4];
+                for ((off, a), b) in off
+                    .chunks_exact(stride)
+                    .zip(a.chunks_exact(stride))
+                    .zip(b.chunks_exact(stride))
                 {
-                    let (color, depth) = target.read();
+                    changed_a += changed_pixels(&off[..middle], &a[..middle]);
+                    changed_b += changed_pixels(&a[..middle], &b[..middle]);
+                    untreated += off[middle..]
+                        .chunks_exact(4)
+                        .filter(|p| *p != background)
+                        .count();
                     assert_eq!(
-                        changed_pixels(&expected.0, &color),
-                        0,
-                        "{path:?} {strength:?} {width}x{height} color"
+                        &off[middle..],
+                        &a[middle..],
+                        "profile A changed unmarked material"
                     );
                     assert_eq!(
-                        changed_pixels(&expected.1, &depth),
-                        0,
-                        "{path:?} {strength:?} {width}x{height} depth"
+                        &off[middle..],
+                        &b[middle..],
+                        "profile B changed unmarked material"
                     );
                 }
-            }
-        }
+                assert!(changed_a > 0 && changed_b > 0 && untreated > 0);
+                eprintln!(
+                    "SSSS width={width} off-to-A={changed_a} A-to-B={changed_b} unmarked-visible={untreated}"
+                );
+            },
+        );
     }
 
     #[test]
@@ -918,6 +1050,20 @@ mod render_publication {
         scene.ssao.set_enabled(false);
         scene.bloom.set_strength(0.4);
         scene.spawn_box(0.9, 1.0, 0.4, UnlitMaterial::new(Vec4::ONE), &assets);
+        scene.environment.set_ambient_light(Vec3::splat(0.8));
+        let id = assets
+            .sss_registry
+            .write()
+            .add(&myth_resources::ssss::SssProfile::new(Vec3::ONE, 0.08))
+            .unwrap();
+        let marked = scene.spawn_box(
+            0.6,
+            0.8,
+            0.4,
+            PhysicalMaterial::new(Vec4::ONE).with_sss_id(id),
+            &assets,
+        );
+        scene.edit_node(marked).set_position(-1.0, 0.0, 0.0);
         let eye = camera(0.0);
         let mut live = ViewInstance::new();
         let mut detached = ViewInstance::new();
@@ -947,6 +1093,7 @@ mod render_publication {
 
         // The packet is captured before its receiving render path is known.
         scene.ssao.set_enabled(true);
+        scene.ssss.set_enabled(true);
         let frame = scene.publish_frame();
         let mut extractor = OwnedViewExtractor::default();
         let packet = extractor
@@ -971,12 +1118,17 @@ mod render_publication {
         assert_eq!(diff(&ordinary, &renderer.readback_pixels().unwrap()), 0);
         let state = renderer.context.as_ref().unwrap();
         assert!(!graph_contains_pass(state, "SSAO_Raw"));
+        assert!(!graph_contains_pass(state, "SSSS_Blur_H"));
+        assert!(!graph_contains_pass(state, "SSSS_Blur_V"));
         assert!(
             !state
                 .render_frame
                 .extracted_scene
                 .scene_variants
-                .contains(crate::graph::extracted::SceneFeatures::USE_SSAO)
+                .intersects(
+                    crate::graph::extracted::SceneFeatures::USE_SSAO
+                        | crate::graph::extracted::SceneFeatures::USE_SSS
+                )
         );
 
         drop(frame);

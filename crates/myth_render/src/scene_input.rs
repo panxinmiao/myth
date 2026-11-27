@@ -2,9 +2,10 @@
 
 use crate::graph::asset_frame::ExtractedAssets;
 use crate::graph::passes::bloom::BloomSnapshot;
+use crate::graph::passes::ssss::CapturedSssProfiles;
 use crate::graph::view_pose::{CurrentSkin, ExtractedSkinPoses};
 use crate::settings::RenderPath;
-use myth_assets::TextureHandle;
+use myth_assets::{AssetServer, TextureHandle};
 use myth_resources::buffer::CpuBufferStamp;
 use myth_resources::ssao::SsaoUniforms;
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
@@ -40,19 +41,23 @@ pub struct SceneInput<'a> {
 }
 
 impl<'a> SceneInput<'a> {
-    fn new(publication: Publication<'a>, path: RenderPath) -> Self {
+    fn new(publication: Publication<'a>, assets: &AssetServer, path: RenderPath) -> Self {
         Self {
-            settings: ScenePassSettings::capture(publication.frame().scene(), path),
+            settings: ScenePassSettings::capture(publication.frame().scene(), assets, path),
             publication,
         }
     }
 
-    pub(crate) fn owned(frame: SceneFrame<'a>, path: RenderPath) -> Self {
-        Self::new(Publication::Owned(frame), path)
+    pub(crate) fn owned(frame: SceneFrame<'a>, assets: &AssetServer, path: RenderPath) -> Self {
+        Self::new(Publication::Owned(frame), assets, path)
     }
 
-    pub(crate) fn borrowed(frame: &'a SceneFrame<'_>, path: RenderPath) -> Self {
-        Self::new(Publication::Borrowed(frame), path)
+    pub(crate) fn borrowed(
+        frame: &'a SceneFrame<'_>,
+        assets: &AssetServer,
+        path: RenderPath,
+    ) -> Self {
+        Self::new(Publication::Borrowed(frame), assets, path)
     }
 
     #[must_use]
@@ -83,6 +88,7 @@ pub(crate) struct ScenePassSettings {
     pub(crate) tone_lut: Option<TextureHandle>,
     pub(crate) bloom: Option<BloomSnapshot>,
     pub(crate) ssao: Option<Arc<CapturedSsao>>,
+    pub(crate) ssss: Option<Arc<CapturedSssProfiles>>,
 }
 
 pub(crate) struct CapturedSsao {
@@ -91,7 +97,7 @@ pub(crate) struct CapturedSsao {
 }
 
 impl ScenePassSettings {
-    pub(crate) fn capture(scene: &Scene, path: RenderPath) -> Self {
+    pub(crate) fn capture(scene: &Scene, assets: &AssetServer, path: RenderPath) -> Self {
         let mut settings = Self {
             #[cfg(feature = "terrain")]
             origin_epoch: scene.world_origin().epoch,
@@ -118,6 +124,9 @@ impl ScenePassSettings {
                     stamp,
                 })
             });
+            settings.ssss = scene.ssss.enabled.then(|| {
+                Arc::new(CapturedSssProfiles::capture(&assets.sss_registry))
+            });
         }
         settings
     }
@@ -139,7 +148,7 @@ pub(crate) trait ComposerScene {
     ) -> Option<Vec<crate::graph::extracted::ExtractedRenderItem>> {
         None
     }
-    fn pass_settings(&self) -> &ScenePassSettings;
+    fn take_pass_settings(&mut self) -> ScenePassSettings;
 
     fn id(&self) -> u32 {
         self.frame_id().scene_id()
@@ -159,8 +168,8 @@ impl ComposerScene for SceneInput<'_> {
     fn extracted_assets(&self) -> Option<&ExtractedAssets> {
         None
     }
-    fn pass_settings(&self) -> &ScenePassSettings {
-        &self.settings
+    fn take_pass_settings(&mut self) -> ScenePassSettings {
+        std::mem::take(&mut self.settings)
     }
 }
 
@@ -204,7 +213,7 @@ impl ExtractedViewInputs {
                 "texture/procedural backgrounds and environment maps require live assets".into(),
             );
         }
-        if scene.ssgi.enabled || scene.ssr.enabled || scene.ssss.enabled {
+        if scene.ssgi.enabled || scene.ssr.enabled {
             return Err("screen-space effects require live pass settings".into());
         }
         if (scene.outline.enabled && !scene.outline.targets.is_empty())
@@ -295,7 +304,7 @@ impl ComposerScene for ExtractedSceneSettings<'_> {
     ) -> Option<Vec<crate::graph::extracted::ExtractedRenderItem>> {
         Some(std::mem::take(&mut self.inputs.transparent_companions))
     }
-    fn pass_settings(&self) -> &ScenePassSettings {
-        &self.inputs.settings
+    fn take_pass_settings(&mut self) -> ScenePassSettings {
+        std::mem::take(&mut self.inputs.settings)
     }
 }

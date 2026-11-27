@@ -242,6 +242,7 @@ pub struct ComposerContext<'a, S = crate::scene_input::SceneInput<'a>> {
 
     // External scene data
     pub scene: S,
+    pub(crate) pass_settings: &'a crate::scene_input::ScenePassSettings,
     pub(crate) view_poses: &'a mut super::view_pose::ViewPoseHistory,
     pub(crate) view_instance: ViewAttempt<'a>,
     pub(crate) show_helpers: bool,
@@ -1434,13 +1435,21 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
 
         let ssao = self
             .ctx
-            .scene
-            .pass_settings()
+            .pass_settings
             .ssao
             .as_deref()
             .filter(|_| is_high_fidelity);
         let ssao_enabled = ssao.is_some();
-        self.ctx.extracted_scene.set_ssao_enabled(ssao_enabled);
+        let ssss = self
+            .ctx
+            .pass_settings
+            .ssss
+            .as_deref()
+            .filter(|_| is_high_fidelity);
+        let ssss_enabled = ssss.is_some();
+        self.ctx
+            .extracted_scene
+            .set_post_process_variants(ssao_enabled, ssss_enabled);
         let ssgi_enabled = is_high_fidelity
             && self
                 .ctx
@@ -1455,8 +1464,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 .contains(SceneFeatures::USE_SSR);
         let needs_scene_hiz = ssgi_enabled || ssr_enabled;
 
-        let needs_feature_id =
-            is_high_fidelity && live_scene.is_some_and(|scene| scene.ssss.enabled);
+        let needs_feature_id = ssss_enabled;
 
         #[cfg(feature = "debug_view")]
         let (dbg_needs_normal, dbg_needs_velocity, ssr_trace_diagnostics) = {
@@ -2389,7 +2397,6 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             self.ctx.extracted_scene.local_light_count() as u32,
         );
 
-        // let needs_normal = ssao_enabled || needs_feature_id;
         let needs_skybox = self.ctx.extracted_scene.background.needs_skybox_pass();
         let skybox_global_state_key =
             GlobalStateKey::new(self.ctx.render_state.id, self.ctx.extracted_scene.scene_id);
@@ -2442,8 +2449,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
 
         let tone_lut_request = self
             .ctx
-            .scene
-            .pass_settings()
+            .pass_settings
             .tone_lut
             .filter(|_| is_high_fidelity)
             .map(|handle| graph_ctx.graph.storage.asset_texture_plans.request(handle));
@@ -2514,7 +2520,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             }
             Some((
                 self.ctx.skybox_pass.extract_texture(
-                    self.ctx.scene.pass_settings().sky,
+                    self.ctx.pass_settings.sky,
                     mapping,
                     logical_version,
                     skybox_global_state_key,
@@ -2545,7 +2551,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         )
         .then(|| {
             self.ctx.skybox_pass.extract_gradient(
-                self.ctx.scene.pass_settings().sky,
+                self.ctx.pass_settings.sky,
                 skybox_global_state_key,
                 skybox_color_format,
                 self.frame_config.depth_format,
@@ -2605,7 +2611,6 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 self.ctx.resource_manager.frame_index(),
             )
         });
-        let ssss_enabled = live_scene.is_some_and(|scene| scene.ssss.enabled);
         let has_transmission = self.ctx.render_lists.use_transmission;
         let has_active_environment = matches!(
             self.ctx.extracted_scene.background,
@@ -3469,12 +3474,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                             needs_scene_hiz.then(|| self.ctx.hiz_pass.add_to_graph(c, scene_depth));
 
                         // 4. SSSS
-                        if ssss_enabled {
-                            let ssss_snapshot = self
-                                .ctx
-                                .ssss_pass
-                                .extract(self.ctx.frame_arena, &self.ctx.assets.sss_registry);
-
+                        if let Some(profiles) = ssss {
                             if is_msaa {
                                 let hdr_desc = TextureDesc::new_2d(
                                     c.frame_config.width,
@@ -3490,7 +3490,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
 
                             active_color = self.ctx.ssss_pass.add_to_graph(
                                 c,
-                                ssss_snapshot,
+                                profiles.as_snapshot(),
                                 active_color,
                                 scene_depth,
                                 prepass_out.scene_normals.unwrap(),
@@ -3930,7 +3930,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 #[cfg_attr(not(feature = "debug_view"), allow(unused_mut))]
                 let mut current_target = graph_ctx.with_group("PostProcess", |ctx| {
                     // Bloom (internally flattened into Bloom_System subgroup)
-                    let settings = self.ctx.scene.pass_settings();
+                    let settings = self.ctx.pass_settings;
                     if let Some(snapshot) = settings.bloom {
                         active_color =
                             self.ctx

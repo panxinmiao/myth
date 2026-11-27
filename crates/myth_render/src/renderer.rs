@@ -687,7 +687,7 @@ impl OwnedViewExtractor {
         let companions = OwnedRenderScene::capture_transparent_companions(items, assets, companions);
         let companions_done = self.profile_capture.then(std::time::Instant::now);
         // The receiving renderer chooses the path after this snapshot crosses threads.
-        let settings = ScenePassSettings::capture(frame.scene(), RenderPath::HighFidelity);
+        let settings = ScenePassSettings::capture(frame.scene(), assets, RenderPath::HighFidelity);
         let extra_draws = [companions.as_slice()];
         let selected =
             if let Some((cache, cursor)) = retained_assets.zip(next_cursor) {
@@ -1762,7 +1762,7 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        let input = SceneInput::owned(scene.publish_frame(), self.settings.path);
+        let input = SceneInput::owned(scene.publish_frame(), assets, self.settings.path);
         self.begin_published_frame(input, None, camera, assets, frame_time)
     }
 
@@ -1814,8 +1814,8 @@ impl Renderer {
     /// Material textures, the color-grading LUT and joint transforms may change after this call.
     /// The view accepts color or gradient backgrounds. Features requiring live
     /// inputs (for example environment maps and screen-space
-    /// effects such as SSGI and SSR) return an error at extraction. Bloom
-    /// and SSAO use the settings captured with the view.
+    /// effects such as SSGI and SSR) return an error at extraction. Bloom,
+    /// SSAO and SSSS use the settings and scattering profiles captured with the view.
     /// Formal terrain surfaces use this renderer's current complete cut and morph
     /// phase. A live render prepares a cold or changed cut. Streamed terrain
     /// attachments require a live view.
@@ -1848,7 +1848,7 @@ impl Renderer {
         let terrain = self.extract_terrain_surfaces(frame.scene(), assets)?;
         let camera = self.independent_camera(view, sample, frame.id().scene_id())?;
         self.start_view::<true, _, _>(
-            SceneInput::borrowed(frame, self.settings.path),
+            SceneInput::borrowed(frame, assets, self.settings.path),
             Some(view),
             camera,
             assets,
@@ -1861,7 +1861,7 @@ impl Renderer {
                     assets,
                     &items.render_items,
                     &[&companions],
-                    scene.pass_settings().tone_lut,
+                    scene.settings.tone_lut,
                     &mut cache.material_recipes,
                     None,
                 )?;
@@ -2109,7 +2109,7 @@ impl Renderer {
         };
         let renderer = &mut *batch.renderer;
         let mut batch_assets = ExtractedAssetBatch::default();
-        let settings = ScenePassSettings::capture(frame.scene(), renderer.settings.path);
+        let settings = ScenePassSettings::capture(frame.scene(), assets, renderer.settings.path);
         for (view, sample) in views {
             #[cfg(feature = "rdg_bench_support")]
             let started = web_time::Instant::now();
@@ -2276,7 +2276,7 @@ impl Renderer {
             return None;
         };
         self.begin_published_frame(
-            SceneInput::borrowed(frame, self.settings.path),
+            SceneInput::borrowed(frame, assets, self.settings.path),
             Some(view),
             camera,
             assets,
@@ -2331,7 +2331,7 @@ impl Renderer {
             return None;
         };
         self.begin_published_frame(
-            SceneInput::owned(frame, self.settings.path),
+            SceneInput::owned(frame, assets, self.settings.path),
             Some(view),
             camera,
             assets,
@@ -2596,7 +2596,7 @@ impl Renderer {
                 .maintain(&mut state.history_registry, environment_cache_frame);
         }
 
-        let (scene, assets) = inputs(
+        let (mut scene, assets) = inputs(
             &state.render_frame.extracted_scene,
             state
                 .render_frame
@@ -2606,6 +2606,7 @@ impl Renderer {
             &mut state.view_extraction_cache,
             &state.resource_manager,
         )?;
+        state.render_frame.pass_settings = scene.take_pass_settings();
         frame_attempt.enter_phase(RdgFramePhase::AwaitingRender);
         let ctx = ComposerContext {
             wgpu_ctx: &mut state.wgpu_ctx,
@@ -2615,7 +2616,7 @@ impl Renderer {
             terrain: crate::terrain::TerrainView {
                 demand: terrain_input,
                 publication: scene.frame_id(),
-                origin_epoch: scene.pass_settings().origin_epoch,
+                origin_epoch: state.render_frame.pass_settings.origin_epoch,
                 config: &self.terrain_config,
                 runtime: &mut state.terrain_runtime,
             },
@@ -2623,6 +2624,7 @@ impl Renderer {
             shader_manager: &mut state.shader_manager,
 
             extracted_scene: &mut state.render_frame.extracted_scene,
+            pass_settings: &state.render_frame.pass_settings,
             render_state: &state.render_frame.render_state,
             view_poses: &mut state.render_frame.view_poses,
             show_helpers: view_attempt

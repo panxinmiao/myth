@@ -31,7 +31,7 @@ use myth_scene::light::LightKind;
 use rustc_hash::{FxHashSet, FxHasher};
 use slotmap::Key;
 
-use crate::graph::extracted::{ExtractedLight, ExtractedScene, ItemShaderFeatures};
+use crate::graph::extracted::{ExtractedLight, ExtractedScene, ItemShaderFeatures, SceneFeatures};
 use crate::settings::RendererSettings;
 
 #[derive(Clone, Copy, Debug)]
@@ -161,7 +161,7 @@ pub(crate) fn signature(
         || !scene.animation_mixers.is_empty()
         || !scene.world_marker_batches().is_empty()
         || !scene.helper_batches().is_empty()
-        || scene.ssss.enabled
+        || extracted.scene_variants.contains(SceneFeatures::USE_SSS)
     {
         return None;
     }
@@ -536,7 +536,6 @@ fn hash_scene_settings(scene: &Scene, hash: &mut FxHasher) {
     scene.ssgi.enabled.hash(hash);
     scene.ssgi.quality().hash(hash);
     scene.ssgi.uniforms.stamp().hash(hash);
-    scene.ssss.enabled.hash(hash);
     scene.tone_mapping.uniforms.stamp().hash(hash);
     scene.bloom.enabled.hash(hash);
     scene.bloom.karis_average.hash(hash);
@@ -659,6 +658,21 @@ mod tests {
         assert_eq!(fixture.signature(Some(a)).unwrap().signature, first);
         assert_ne!(fixture.signature(Some(b)).unwrap().signature, first);
         assert_ne!(fixture.signature(None).unwrap().signature, first);
+    }
+
+    #[test]
+    fn taa_static_evidence_excludes_the_published_subsurface_pass() {
+        let mut fixture = Fixture::new();
+        let original = fixture.evidence().signature;
+
+        fixture.scene.ssss.set_enabled(true);
+        assert_eq!(fixture.evidence().signature, original);
+
+        fixture
+            .extracted
+            .set_post_process_variants(false, fixture.scene.ssss.enabled);
+        fixture.scene.ssss.set_enabled(false);
+        assert!(fixture.signature(None).is_none());
     }
 
     #[test]
