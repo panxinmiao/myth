@@ -53,9 +53,7 @@ use crate::graph::core::{
 #[cfg(feature = "rdg_bench_support")]
 use crate::graph::core::{RdgGpuFrameTimings, RdgGpuTimingRecorder};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::graph::extracted::{
-    ExtractedScene, MaterialFactScratch, OwnedRenderScene, OwnedRenderSceneCursor,
-};
+use crate::graph::extracted::{ExtractedScene, OwnedRenderScene, OwnedRenderSceneCursor};
 use crate::graph::frame::{RenderFrameFeatureConfig, RenderLists};
 use crate::graph::gpu_driven_policy::GpuDrivenAutoPolicy;
 use crate::graph::gpu_scene::GpuScene;
@@ -558,7 +556,6 @@ pub struct FrameTime {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct OwnedViewExtractor {
-    material_facts: MaterialFactScratch,
     material_recipes: ExtractedMaterialRecipes,
     skins: FrozenSkinPoses,
     retained: Option<Box<RetainedSceneExtraction>>,
@@ -580,9 +577,8 @@ pub struct OwnedViewCaptureProfile {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
 struct RetainedSceneExtraction {
-    namespace: Option<AssetServer>,
+    namespace: AssetServer,
     scene: ExtractedScene,
     previous: Option<OwnedRenderSceneCursor>,
     assets: RetainedSceneAssets,
@@ -600,11 +596,9 @@ impl OwnedViewExtractor {
         self.last_profile.as_ref()
     }
 
-    /// Share unchanged source rows between publications. Each packet can still
-    /// recover the complete scene for a new renderer or after a skipped frame.
-    pub fn enable_scene_stream(&mut self) {
-        self.retained.get_or_insert_with(Default::default);
-    }
+    /// Kept for source compatibility. All extractors now share unchanged rows
+    /// and include complete recovery data for a new renderer or a skipped frame.
+    pub fn enable_scene_stream(&mut self) {}
 
     /// Retains the mesh data, material recipes, texture generations and scene
     /// settings selected by this publication. The renderer resolves the camera
@@ -662,41 +656,34 @@ impl OwnedViewExtractor {
         let started = web_time::Instant::now();
         ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
         let capture_started = self.profile_capture.then(std::time::Instant::now);
-        let (scene, next_cursor) = if let Some(retained) = self.retained.as_mut() {
-            if retained
-                .namespace
-                .as_ref()
-                .is_none_or(|old| !old.same_namespace(assets))
-            {
-                **retained = RetainedSceneExtraction {
-                    namespace: Some(assets.clone()),
-                    ..Default::default()
-                };
-            }
-            let previous = retained.previous.take();
-            let (scene, cursor) = OwnedRenderScene::capture_retained(
-                frame,
-                &mut retained.scene,
-                assets,
-                f64::from(frame_time.time),
-                previous,
-            )
-            .map_err(myth_core::Error::General)?;
-            (scene, Some(cursor))
-        } else {
-            let scene = OwnedRenderScene::capture(frame, assets, &mut self.material_facts)
-                .map_err(myth_core::Error::General)?;
-            (scene, None)
-        };
+        if self
+            .retained
+            .as_ref()
+            .is_some_and(|old| !old.namespace.same_namespace(assets))
+        {
+            self.retained = None;
+        }
+        let retained = self.retained.get_or_insert_with(|| {
+            Box::new(RetainedSceneExtraction {
+                namespace: assets.clone(),
+                scene: ExtractedScene::new(),
+                previous: None,
+                assets: RetainedSceneAssets::default(),
+            })
+        });
+        let (scene, cursor) = OwnedRenderScene::capture_retained(
+            frame,
+            &mut retained.scene,
+            assets,
+            f64::from(frame_time.time),
+            retained.previous.take(),
+        )
+        .map_err(myth_core::Error::General)?;
         let rows_done = self.profile_capture.then(std::time::Instant::now);
-        let (items, retained_assets) = match self.retained.as_deref_mut() {
-            Some(retained) => (
-                retained.scene.render_items.as_slice(),
-                Some(&mut retained.assets),
-            ),
-            None => (scene.direct_items().expect("direct scene capture"), None),
-        };
-        let companions = OwnedRenderScene::capture_transparent_companions(items, assets, companions);
+        let mut companions = retained.scene.capture_transparent_companions(assets, companions);
+        for item in &mut companions {
+            item.prev_world_matrix = item.world_matrix;
+        }
         let companions_done = self.profile_capture.then(std::time::Instant::now);
         // The receiving renderer chooses the path after this snapshot crosses threads.
         let settings = ScenePassSettings::capture(frame.scene(), assets, RenderPath::HighFidelity);
@@ -707,28 +694,16 @@ impl OwnedViewExtractor {
                 .as_ref()
                 .map_or(&[][..], |view| view.attachment_frame().items.as_slice()),
         ];
-        let selected =
-            if let Some((cache, cursor)) = retained_assets.zip(next_cursor) {
-                ExtractedAssets::capture_retained(
-                    assets,
-                    items,
-                    &extra_draws,
-                    settings.view_textures(frame.scene()),
-                    &mut self.material_recipes,
-                    cache,
-                    cursor.asset_shape(),
-                )
-            } else {
-                ExtractedAssets::capture(
-                    assets,
-                    items,
-                    &extra_draws,
-                    settings.view_textures(frame.scene()),
-                    &mut self.material_recipes,
-                    None,
-                )
-            }
-            .map_err(myth_core::Error::General)?;
+        let selected = ExtractedAssets::capture_retained(
+            assets,
+            &retained.scene.render_items,
+            &extra_draws,
+            settings.view_textures(frame.scene()),
+            &mut self.material_recipes,
+            &mut retained.assets,
+            cursor.asset_shape(),
+        )
+        .map_err(myth_core::Error::General)?;
         // Page recipes belong to the render-side publication and can precede
         // the current live morph phase. Keep that choice across extraction.
         #[cfg(feature = "terrain")]
@@ -741,27 +716,29 @@ impl OwnedViewExtractor {
         let assets_done = self.profile_capture.then(std::time::Instant::now);
         let skins = self.skins.capture(
             frame,
-            items.iter().filter_map(|item| item.skeleton),
+            frame
+                .scene()
+                .skins
+                .keys()
+                .filter_map(|node| retained.scene.row_for_node(node)?.skeleton),
         );
         if let (Some(start), Some(rows_done), Some(companions_done), Some(assets_done)) =
             (capture_started, rows_done, companions_done, assets_done)
         {
-            let stats = self.retained.as_ref().map(|retained| retained.scene.owned_capture_stats());
+            let stats = retained.scene.owned_capture_stats();
             let (refreshed_shared_materials, rebuilt_material_recipes) = self.material_recipes.work();
             self.last_profile = Some(OwnedViewCaptureProfile {
                 scene_rows: rows_done.duration_since(start),
                 companions: companions_done.duration_since(rows_done),
                 asset_selection: assets_done.duration_since(companions_done),
                 skin_poses: assets_done.elapsed(),
-                rebuilt_rows: stats.as_ref().map_or(0, |stats| stats.items_rebuilt),
-                rebuild_reason: stats.and_then(|stats| rdg_render_world_rebuild_reason(stats.full_rebuild_reason)),
+                rebuilt_rows: stats.items_rebuilt,
+                rebuild_reason: rdg_render_world_rebuild_reason(stats.full_rebuild_reason),
                 refreshed_shared_materials,
                 rebuilt_material_recipes,
             });
         }
-        if let Some(retained) = self.retained.as_mut() {
-            retained.previous = next_cursor;
-        }
+        retained.previous = Some(cursor);
         Ok(OwnedViewSnapshot {
             sample: *sample,
             frame_time,

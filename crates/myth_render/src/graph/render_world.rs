@@ -2028,19 +2028,6 @@ fn fill_gaussian_instances(
     rows.sort_unstable_by_key(|instance| node_order(instance.node_handle));
 }
 
-#[cfg(all(feature = "3dgs", not(target_arch = "wasm32")))]
-pub(crate) fn capture_gaussian_instances(
-    scene: &Scene,
-    assets: &AssetServer,
-) -> Arc<Vec<ExtractedGaussianInstance>> {
-    if scene.gaussian_instances.is_empty() {
-        return empty_gaussian_instances();
-    }
-    let mut rows = Vec::new();
-    fill_gaussian_instances(&mut rows, scene, &assets.gaussian_assets.read_lock());
-    Arc::new(rows)
-}
-
 #[cfg(feature = "3dgs")]
 fn gaussian_instance(
     scene: &Scene,

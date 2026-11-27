@@ -13,7 +13,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod owned_rows;
 #[cfg(not(target_arch = "wasm32"))]
-use owned_rows::{OwnedRows, RecoveryRows};
+use owned_rows::RecoveryRows;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -527,7 +527,7 @@ pub struct ExtractedScene {
 pub(crate) struct OwnedRenderScene {
     #[cfg(feature = "3dgs")]
     gaussian_instances: Arc<Vec<ExtractedGaussianInstance>>,
-    items: OwnedRows,
+    items: OwnedRenderScenePublication,
     lights: Vec<ExtractedLight>,
     background: BackgroundMode,
     environment: Environment,
@@ -577,56 +577,6 @@ static NEXT_OWNED_RENDER_SCENE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl OwnedRenderScene {
-    pub(crate) fn direct_items(&self) -> Option<&[ExtractedRenderItem]> {
-        match &self.items {
-            OwnedRows::Direct(rows) => Some(rows),
-            OwnedRows::Retained(_) => None,
-        }
-    }
-
-    pub(crate) fn capture_transparent_companions(
-        rows: &[ExtractedRenderItem],
-        assets: &AssetServer,
-        requests: &[crate::TransparentCompanion],
-    ) -> Vec<ExtractedRenderItem> {
-        let mut companions = capture_transparent_companions(assets, requests, |node| {
-            rows.binary_search_by_key(&node_order(node), |item| node_order(item.node_handle))
-                .ok().and_then(|index| rows.get(index))
-        });
-        for item in &mut companions {
-            item.prev_world_matrix = item.world_matrix;
-        }
-        companions
-    }
-
-    pub(crate) fn capture(
-        frame: &myth_scene::SceneFrame<'_>,
-        assets: &AssetServer,
-        material_facts: &mut MaterialFactScratch,
-    ) -> Result<Self, String> {
-        let scene = frame.scene();
-        let mut items = Vec::with_capacity(scene.meshes.len());
-        let status = ExtractedScene::extract_render_items(
-            &mut items,
-            material_facts,
-            false,
-            scene,
-            assets,
-            &FxHashMap::default(),
-        );
-        if status.has_unstable_authority {
-            return Err("material changed during scene extraction".into());
-        }
-        items.sort_unstable_by_key(|item| node_order(item.node_handle));
-        Ok(Self::from_items(
-            frame,
-            OwnedRows::Direct(items),
-            #[cfg(feature = "3dgs")]
-            super::render_world::capture_gaussian_instances(scene, assets),
-            status.items_examined,
-        ))
-    }
-
     /// Retain the rendered source table against the author journal. The
     /// packet still owns complete recovery rows so that a skipped packet or
     /// a fresh renderer can install it independently of prior attempts.
@@ -696,7 +646,7 @@ impl OwnedRenderScene {
         };
         let packet = Self::from_items(
             frame,
-            OwnedRows::Retained(publication),
+            publication,
             #[cfg(feature = "3dgs")]
             Arc::clone(retained.render_world.gaussian_instances()),
             stats.items_examined as usize,
@@ -706,7 +656,7 @@ impl OwnedRenderScene {
 
     fn from_items(
         frame: &myth_scene::SceneFrame<'_>,
-        items: OwnedRows,
+        items: OwnedRenderScenePublication,
         #[cfg(feature = "3dgs")] gaussian_instances: Arc<Vec<ExtractedGaussianInstance>>,
         items_examined: usize,
     ) -> Self {
@@ -1940,10 +1890,9 @@ impl ExtractedScene {
             self.owned_history.origin = self.origin_token;
             self.owned_history.dense = self.origin_token.is_some();
         }
-        let publication = inputs.items.publication();
-        let cursor = publication.map(|publication| publication.cursor);
-        let delta = publication
-            .and_then(|publication| Some((publication.delta.as_ref()?, &publication.rows)))
+        let publication = &inputs.items;
+        let delta = publication.delta.as_ref()
+            .map(|delta| (delta, &publication.rows))
             .filter(|(delta, rows)| {
                 (gpu_assets.is_none() || self.gpu_driven_facts_captured)
                     && self.owned_history.installed == Some(delta.base)
@@ -2009,7 +1958,7 @@ impl ExtractedScene {
             );
         } else {
             // Materialize independent recovery rows only on a cold or missed baseline.
-            inputs.items.install_into(&mut self.render_items);
+            publication.rows.install_into(&mut self.render_items);
             if let Some(assets) = gpu_assets {
                 for item in &mut self.render_items {
                     assets.set_row_gpu_facts(item);
@@ -2032,7 +1981,7 @@ impl ExtractedScene {
                 gpu_assets.is_some(),
             );
         }
-        self.owned_history.installed = cursor;
+        self.owned_history.installed = Some(publication.cursor);
         self.gpu_driven_facts_captured = gpu_assets.is_some();
         self.gpu_driven_synopsis = self.render_world.synopsis();
         self.scene_id = inputs.origin.scene_id;
@@ -2499,10 +2448,12 @@ impl ExtractedScene {
         assets: &AssetServer,
         requests: &[crate::TransparentCompanion],
     ) -> Vec<ExtractedRenderItem> {
-        capture_transparent_companions(assets, requests, |node| {
-            let source = self.render_world.source_for_node(node)?;
-            self.render_items.get(source.index())
-        })
+        capture_transparent_companions(assets, requests, |node| self.row_for_node(node))
+    }
+
+    pub(crate) fn row_for_node(&self, node: NodeHandle) -> Option<&ExtractedRenderItem> {
+        let source = self.render_world.source_for_node(node)?;
+        self.render_items.get(source.index())
     }
 
     pub(crate) fn install_captured_transparent_companions(
@@ -3198,8 +3149,8 @@ mod tests {
             packet
         };
         let shared_rows = |a: &super::OwnedRenderScene, b: &super::OwnedRenderScene| {
-            let a = &a.items.publication().unwrap().rows;
-            let b = &b.items.publication().unwrap().rows;
+            let a = &a.items.rows;
+            let b = &b.items.rows;
             a.shared_row_count(b)
         };
         let oldest = capture(&mut scene);
@@ -3312,7 +3263,6 @@ mod tests {
         let mut producer = ExtractedScene::new();
         let mut delta_consumer = ExtractedScene::new();
         let mut full_consumer = ExtractedScene::new();
-        let mut material_facts = super::MaterialFactScratch::default();
         let mut previous = None;
         let mut install = |scene: &mut Scene| {
             let frame = scene.publish_frame();
@@ -3325,8 +3275,9 @@ mod tests {
             )
             .unwrap();
             previous = Some(cursor);
-            let full =
-                super::OwnedRenderScene::capture(&frame, &assets, &mut material_facts).unwrap();
+            let (full, _) = super::OwnedRenderScene::capture_retained(
+                &frame, &mut ExtractedScene::new(), &assets, 0.0, None,
+            ).unwrap();
             let stats = delta_consumer.install_owned_inputs(retained, &camera, 0.0, 16, None);
             full_consumer.install_owned_inputs(full, &camera, 0.0, 16, None);
 

@@ -1,4 +1,25 @@
 #[test]
+fn default_owned_extractor_shares_unchanged_rows_without_an_opt_in() {
+    let assets = AssetServer::new();
+    let mut scene = Scene::new();
+    let node = scene.spawn_box(1.0, 1.0, 1.0, UnlitMaterial::new(Vec4::ONE), &assets);
+    let mut producer = OwnedViewExtractor::default();
+    producer.profile_capture(true);
+    let sample = camera(0.0);
+    let mut packets = Vec::new();
+    for step in 0..3 {
+        if step == 2 {
+            scene.edit_node(node).set_position(0.4, 0.0, 0.0);
+        }
+        let frame = scene.publish_frame();
+        packets.push(producer.capture(&frame, &sample, &assets, FrameTime::default()).unwrap());
+        let work = producer.last_capture_profile().unwrap();
+        assert_eq!(work.rebuilt_rows, u32::from(step == 0));
+        assert_eq!(work.rebuild_reason.is_some(), step == 0);
+    }
+}
+
+#[test]
 #[ignore = "requires a native GPU with indirect draws"]
 fn published_meshes_use_the_receivers_indirect_submission() {
     let assets = AssetServer::new();

@@ -1,7 +1,7 @@
 //! Immutable recovery rows for the native render worker. A publication can be
 //! installed without intermediate packets or a particular consumer.
 
-use super::{ExtractedRenderItem, OwnedRenderScenePublication, RenderWorldChangedSource};
+use super::{ExtractedRenderItem, RenderWorldChangedSource};
 use std::sync::Arc;
 
 // Fixed-size pages keep dense RenderWorld indices and bound the cost of
@@ -60,6 +60,14 @@ impl RecoveryRows {
         self.0.get(index / PAGE_ROWS)?.get(index % PAGE_ROWS)
     }
 
+    pub(super) fn install_into(&self, destination: &mut Vec<ExtractedRenderItem>) {
+        destination.clear();
+        destination.reserve(self.len());
+        for page in self.0.iter() {
+            destination.extend_from_slice(page);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn shared_row_count(&self, other: &Self) -> usize {
         self.0
@@ -80,32 +88,4 @@ fn freeze_page(rows: &[ExtractedRenderItem]) -> Page {
             item
         })
         .collect()
-}
-
-pub(super) enum OwnedRows {
-    Direct(Vec<ExtractedRenderItem>),
-    Retained(OwnedRenderScenePublication),
-}
-
-impl OwnedRows {
-    pub(super) fn publication(&self) -> Option<&OwnedRenderScenePublication> {
-        match self {
-            Self::Direct(_) => None,
-            Self::Retained(publication) => Some(publication),
-        }
-    }
-
-    pub(super) fn install_into(self, destination: &mut Vec<ExtractedRenderItem>) {
-        match self {
-            Self::Direct(rows) => *destination = rows,
-            Self::Retained(publication) => {
-                let rows = publication.rows;
-                destination.clear();
-                destination.reserve(rows.len());
-                for page in rows.0.iter() {
-                    destination.extend_from_slice(page);
-                }
-            }
-        }
-    }
 }
