@@ -10173,7 +10173,6 @@ mod tests {
             vec![Affine3A::IDENTITY],
             0,
         );
-        let skin_buffer_id = skeleton.joint_matrices.id();
         let skeleton_key = scene.add_skeleton(skeleton);
         scene.bind_skeleton(skinned_node, skeleton_key, BindMode::Attached);
         assert!(
@@ -10224,6 +10223,13 @@ mod tests {
             .view_poses
             .morph_buffer(morph_node)
             .expect("view morph history missing")
+            .id();
+        let skin_buffer_id = state
+            .view_extraction_cache
+            .skin_poses
+            .get(skeleton_key)
+            .expect("published joint palette missing")
+            .buffer
             .id();
         for buffer_id in [morph_buffer_id, skin_buffer_id] {
             assert!(
