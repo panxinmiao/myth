@@ -3914,6 +3914,21 @@ impl<'a> RenderGraph<'a> {
         &mut self,
         registry: &mut HistoryRegistry,
     ) -> bool {
+        self.finalize_cache_attempts(registry, true)
+    }
+
+    /// Acquiring the frame target failed before graph resources were materialized.
+    /// Even passes that survived DPE leave their previous cache textures intact.
+    pub(crate) fn abandon_unmaterialized_cache_attempts(&mut self, registry: &mut HistoryRegistry) {
+        debug_assert!(self.storage.persistent_cache_finalization.is_none());
+        self.finalize_cache_attempts(registry, false);
+    }
+
+    fn finalize_cache_attempts(
+        &mut self,
+        registry: &mut HistoryRegistry,
+        will_execute: bool,
+    ) -> bool {
         assert!(
             self.storage.compile_phase.topology_compiled(),
             "persistent Texture materialization requires a compiled graph"
@@ -3929,7 +3944,8 @@ impl<'a> RenderGraph<'a> {
             .map(|(&id, import)| {
                 (
                     id,
-                    self.storage.resources[import.node.index() as usize].first_use != usize::MAX,
+                    will_execute
+                        && self.storage.resources[import.node.index() as usize].first_use != usize::MAX,
                 )
             })
             .collect();

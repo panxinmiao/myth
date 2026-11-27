@@ -277,14 +277,14 @@ pub(crate) struct RetainedSceneAssets {
 }
 
 #[derive(Default)]
-struct RetainedTextureSelection {
+pub(crate) struct RetainedTextureSelection {
     namespace: Option<AssetServer>,
     selected: Option<TextureSelection>,
 }
 
 struct TextureSelection {
     topology_revision: u64,
-    view_textures: smallvec::SmallVec<[TextureHandle; 1]>,
+    view_textures: smallvec::SmallVec<[TextureHandle; 2]>,
     epochs: [u64; 2],
     textures: Arc<Selection<TextureHandle, Texture>>,
     images: Arc<ExtractedImages>,
@@ -294,7 +294,7 @@ impl RetainedTextureSelection {
     fn select(
         &mut self,
         source: &AssetServer,
-        recipes: &ExtractedMaterialRecipes,
+        recipes: Option<&ExtractedMaterialRecipes>,
         view_textures: impl IntoIterator<Item = TextureHandle>,
         epochs: [u64; 2],
     ) -> (Arc<Selection<TextureHandle, Texture>>, Arc<ExtractedImages>) {
@@ -307,10 +307,12 @@ impl RetainedTextureSelection {
             self.namespace = Some(source.clone());
         }
 
-        let view_textures: smallvec::SmallVec<[_; 1]> = view_textures.into_iter().collect();
+
+        let view_textures: smallvec::SmallVec<[_; 2]> = view_textures.into_iter().collect();
+        let topology_revision = recipes.map_or(0, |recipes| recipes.topology_revision);
         let prior = self.selected.as_ref();
         let same_textures = prior.filter(|previous| {
-            previous.topology_revision == recipes.topology_revision
+            previous.topology_revision == topology_revision
                 && previous.view_textures == view_textures
                 && previous.epochs[0] == epochs[0]
         });
@@ -333,7 +335,7 @@ impl RetainedTextureSelection {
             );
 
         self.selected = Some(TextureSelection {
-            topology_revision: recipes.topology_revision,
+            topology_revision,
             view_textures,
             epochs,
             textures: Arc::clone(&textures),
@@ -552,9 +554,9 @@ impl ExtractedAssets {
         }
 
         let (textures, images) = if let Some(retained) = retained_textures {
-            retained.select(source, recipes, view_textures, [before[2], before[3]])
+            retained.select(source, Some(recipes), view_textures, [before[2], before[3]])
         } else {
-            let textures = select_view_textures(source, recipes, view_textures);
+            let textures = select_view_textures(source, Some(recipes), view_textures);
             let images = select_texture_images(&textures, |handle| {
                 if let Some(batch) = batch.as_deref_mut() {
                     let snapshot = source
@@ -703,14 +705,13 @@ fn cpu_backed_morph_targets(geometry: &Geometry) -> bool {
 
 fn select_view_textures(
     source: &AssetServer,
-    recipes: &ExtractedMaterialRecipes,
+    recipes: Option<&ExtractedMaterialRecipes>,
     view_textures: impl IntoIterator<Item = TextureHandle>,
 ) -> Selection<TextureHandle, Texture> {
     select(
         &source.textures,
-        recipes
-            .entries
-            .values()
+        recipes.into_iter()
+            .flat_map(|recipes| recipes.entries.values())
             .flat_map(|entry| entry.recipe.topology_sources())
             .filter_map(|source| match source {
                 TextureSource::Asset(handle) => Some(*handle),
@@ -739,22 +740,58 @@ fn still_selected<H: Key, T>(storage: &AssetStorage<H, T>, retained: &Selection<
         .all(|(handle, entry)| stamp(entry) == stamp(&retained[handle]))
 }
 
+/// The ordinary composer borrows live mesh assets but freezes the environment's
+/// sampled images before returning to the caller. The same handles must select
+/// the same generations if they are also used by a material in this graph.
+pub(crate) struct ViewTextureSelection {
+    textures: Arc<Selection<TextureHandle, Texture>>,
+    images: Arc<ExtractedImages>,
+}
+
+impl ViewTextureSelection {
+    pub(crate) fn capture(
+        source: &AssetServer,
+        handles: impl Iterator<Item = TextureHandle>,
+        cache: &mut RetainedTextureSelection,
+    ) -> Option<Self> {
+        let mut handles = handles.peekable();
+        if handles.peek().is_none() {
+            cache.selected = None;
+            cache.namespace = None;
+            return None;
+        }
+        let before = [
+            source.textures.global_version(),
+            source.images.global_version(),
+        ];
+        let (mut textures, images) = cache.select(source, None, handles, before);
+        if source.textures.global_version() != before[0] {
+            for (handle, snapshot) in Arc::make_mut(&mut textures) {
+                if source.textures.get_version_and_identity(*handle) != stamp(snapshot) {
+                    *snapshot = AssetSnapshot::unavailable(*handle);
+                }
+            }
+        }
+        Some(Self { textures, images })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum RenderAssetSource<'a> {
-    Live(&'a AssetServer),
+    Live(&'a AssetServer, Option<&'a ViewTextureSelection>),
     Extracted(&'a ExtractedAssets),
 }
 
 impl<'a> From<&'a AssetServer> for RenderAssetSource<'a> {
     fn from(server: &'a AssetServer) -> Self {
-        Self::Live(server)
+        Self::Live(server, None)
     }
 }
 
 impl<'a> RenderAssetSource<'a> {
     pub(crate) fn material_revision_matches(self, handle: MaterialHandle, revision: u64) -> bool {
         match self {
-            Self::Live(_) => true,
+            Self::Live(..) => true,
             Self::Extracted(frame) => frame
                 .recipes
                 .get(&handle)
@@ -764,7 +801,7 @@ impl<'a> RenderAssetSource<'a> {
 
     pub(crate) fn recipe(self, handle: MaterialHandle) -> Option<&'a PlannedMaterialRecipe> {
         match self {
-            Self::Live(_) => None,
+            Self::Live(..) => None,
             Self::Extracted(frame) => frame.recipes.get(&handle).map(|entry| &entry.recipe),
         }
     }
@@ -773,25 +810,29 @@ impl<'a> RenderAssetSource<'a> {
     }
     pub(crate) fn geometries(self) -> AssetRead<'a, GeometryHandle, Geometry> {
         match self {
-            Self::Live(s) => AssetRead::Live(&s.geometries),
+            Self::Live(s, _) => AssetRead::Live(&s.geometries),
             Self::Extracted(s) => AssetRead::Selection(&s.geometries),
         }
     }
     pub(crate) fn materials(self) -> AssetRead<'a, MaterialHandle, Material> {
         match self {
-            Self::Live(s) => AssetRead::Live(&s.materials),
+            Self::Live(s, _) => AssetRead::Live(&s.materials),
             Self::Extracted(s) => AssetRead::Selection(&s.materials),
         }
     }
     pub(crate) fn textures(self) -> AssetRead<'a, TextureHandle, Texture> {
         match self {
-            Self::Live(s) => AssetRead::Live(&s.textures),
+            Self::Live(s, Some(selected)) => {
+                AssetRead::WithSelection(&s.textures, &selected.textures)
+            }
+            Self::Live(s, None) => AssetRead::Live(&s.textures),
             Self::Extracted(s) => AssetRead::Selection(&s.textures),
         }
     }
     pub(crate) fn images(self) -> AssetRead<'a, ImageHandle, Image> {
         match self {
-            Self::Live(s) => AssetRead::Live(&s.images),
+            Self::Live(s, Some(selected)) => AssetRead::WithSelection(&s.images, &selected.images),
+            Self::Live(s, None) => AssetRead::Live(&s.images),
             Self::Extracted(s) => AssetRead::Selection(&s.images),
         }
     }
@@ -799,14 +840,26 @@ impl<'a> RenderAssetSource<'a> {
 
 pub(crate) enum AssetRead<'a, H: Key, T> {
     Live(&'a AssetStorage<H, T>),
+    WithSelection(&'a AssetStorage<H, T>, &'a Selection<H, T>),
     Selection(&'a Selection<H, T>),
 }
 
 impl<H: Key, T> AssetRead<'_, H, T> {
+    pub(crate) fn is_selected(&self, handle: H) -> bool {
+        match self {
+            Self::Live(_) => false,
+            Self::Selection(_) => true,
+            Self::WithSelection(_, selection) => selection.contains_key(&handle),
+        }
+    }
+
     pub(crate) fn get_entry_with_identity(&self, handle: H) -> Option<(Arc<T>, u32, u64)> {
         match self {
             Self::Live(storage) => storage.get_entry_with_identity(handle),
-            Self::Selection(selected) => {
+            Self::WithSelection(storage, selected) if !selected.contains_key(&handle) => {
+                storage.get_entry_with_identity(handle)
+            }
+            Self::WithSelection(_, selected) | Self::Selection(selected) => {
                 let entry = selected.get(&handle)?.loaded()?;
                 Some((Arc::clone(entry.asset()), entry.version(), entry.identity()))
             }
@@ -816,6 +869,14 @@ impl<H: Key, T> AssetRead<'_, H, T> {
     pub(crate) fn snapshot_batched(&self, handles: &[H], out: &mut Vec<AssetSnapshot<H, T>>) {
         match self {
             Self::Live(s) => s.snapshot_batched(handles, out),
+            Self::WithSelection(s, selected) => {
+                s.snapshot_batched(handles, out);
+                for entry in out {
+                    if let Some(frozen) = selected.get(&entry.handle()) {
+                        *entry = frozen.clone();
+                    }
+                }
+            }
             Self::Selection(s) => {
                 out.clear();
                 out.extend(handles.iter().map(|h| {
@@ -828,13 +889,21 @@ impl<H: Key, T> AssetRead<'_, H, T> {
     }
     pub(crate) fn global_version(&self) -> u64 {
         match self {
-            Self::Live(s) => s.global_version(),
+            Self::Live(s) | Self::WithSelection(s, _) => s.global_version(),
             Self::Selection(_) => 0,
         }
     }
     pub(crate) fn revalidate_batched(&self, items: &[AssetSnapshot<H, T>], out: &mut Vec<bool>) {
         match self {
             Self::Live(s) => s.revalidate_batched(items, out),
+            Self::WithSelection(s, selected) => {
+                s.revalidate_batched(items, out);
+                for (item, valid) in items.iter().zip(out) {
+                    if let Some(frozen) = selected.get(&item.handle()) {
+                        *valid = stamp(frozen) == stamp(item);
+                    }
+                }
+            }
             Self::Selection(s) => {
                 out.clear();
                 out.extend(items.iter().map(|item| {
@@ -852,6 +921,9 @@ impl<H: Key, T> AssetRead<'_, H, T> {
     ) {
         match self {
             Self::Live(storage) => storage.revalidate_selected_batched(items, indices, out),
+            Self::WithSelection(..) => {
+                self.revalidate_selected_batched_at_publish(items, indices, out, |_, _, _| {});
+            }
             Self::Selection(selection) => Self::validate_selection(selection, items, indices, out),
         }
     }
@@ -864,6 +936,27 @@ impl<H: Key, T> AssetRead<'_, H, T> {
     ) {
         match self {
             Self::Live(s) => s.revalidate_selected_batched_at_publish(items, indices, out, publish),
+            Self::WithSelection(s, selected) => {
+                let overlay = |indices: &[usize], mask: &mut [bool]| {
+                    for (&index, valid) in indices.iter().zip(mask) {
+                        if let Some(item) = items.get(index)
+                            && let Some(frozen) = selected.get(&item.handle())
+                        {
+                            *valid = stamp(frozen) == stamp(item);
+                        }
+                    }
+                };
+                s.revalidate_selected_batched_at_publish(
+                    items, indices, out, |offset, chunk, live| {
+                        let mut mask = [false; myth_assets::ASSET_READ_BATCH_WIDTH];
+                        let mask = &mut mask[..live.len()];
+                        mask.copy_from_slice(live);
+                        overlay(chunk, mask);
+                        publish(offset, chunk, mask);
+                    },
+                );
+                overlay(indices, out);
+            }
             Self::Selection(s) => {
                 Self::validate_selection(s, items, indices, out);
                 publish(0, indices, out);
@@ -1101,12 +1194,12 @@ mod tests {
         };
 
         recipes.select(&selected).unwrap();
-        let (first, first_images) = cache.select(&assets, &recipes, None, epochs());
+        let (first, first_images) = cache.select(&assets, Some(&recipes), None, epochs());
         assets
             .images
             .update_dynamic_data(image, &[4, 5, 6, 255])
             .unwrap();
-        let (_, updated_images) = cache.select(&assets, &recipes, None, epochs());
+        let (_, updated_images) = cache.select(&assets, Some(&recipes), None, epochs());
         assets
             .materials
             .get(material)
@@ -1115,7 +1208,7 @@ mod tests {
             .unwrap()
             .set_map(Some(alternate));
         recipes.select(&selected).unwrap();
-        let (rebound, rebound_images) = cache.select(&assets, &recipes, None, epochs());
+        let (rebound, rebound_images) = cache.select(&assets, Some(&recipes), None, epochs());
 
         let bytes = |images: &ExtractedImages, handle| {
             images[&handle]
@@ -1162,11 +1255,11 @@ mod tests {
         ];
         let recipes = ExtractedMaterialRecipes::default();
         let mut cache = RetainedTextureSelection::default();
-        let (a, _) = cache.select(&assets, &recipes, Some(first), epochs);
-        let (reused, _) = cache.select(&assets, &recipes, Some(first), epochs);
+        let (a, _) = cache.select(&assets, Some(&recipes), Some(first), epochs);
+        let (reused, _) = cache.select(&assets, Some(&recipes), Some(first), epochs);
         assert!(Arc::ptr_eq(&a, &reused));
-        let (b, _) = cache.select(&assets, &recipes, Some(second), epochs);
-        let (cleared, _) = cache.select(&assets, &recipes, None, epochs);
+        let (b, _) = cache.select(&assets, Some(&recipes), Some(second), epochs);
+        let (cleared, _) = cache.select(&assets, Some(&recipes), None, epochs);
         assert!(a.contains_key(&first) && !a.contains_key(&second));
         assert!(b.contains_key(&second) && !b.contains_key(&first));
         assert!(cleared.is_empty());

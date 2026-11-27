@@ -313,6 +313,7 @@ pub struct PrepareContext<'a> {
     /// CPU asset storage used by live nodes that defer GPU materialization of
     /// an already-resolved logical asset until after DPE.
     pub assets: &'a AssetServer,
+    pub(crate) frame_assets: crate::graph::asset_frame::RenderAssetSource<'a>,
     /// Narrow persistent upload/source-resolution capability. This does not
     /// expose the monolithic ResourceManager to pass preparation.
     pub uploads: BufferUploadContext<'a>,

@@ -1407,10 +1407,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         }
         #[cfg(feature = "3dgs")]
         let live_scene = self.ctx.scene.live_scene();
-        let frame_assets = match self.ctx.scene.extracted_assets() {
-            Some(assets) => crate::graph::asset_frame::RenderAssetSource::Extracted(assets),
-            None => crate::graph::asset_frame::RenderAssetSource::Live(self.ctx.assets),
-        };
+        let frame_assets = self.ctx.scene.frame_assets(self.ctx.assets);
         let world_marker_batches = self.ctx.pass_settings.markers.as_deref()
             .map_or(&[][..], Vec::as_slice);
         let helper_batches = self.ctx.pass_settings.helpers.as_deref()
@@ -2539,7 +2536,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 Some(
                     self.ctx
                         .resource_manager
-                        .snapshot_procedural_environment(self.ctx.assets, params),
+                        .snapshot_procedural_environment(frame_assets, params),
                 )
             } else {
                 None
@@ -2618,7 +2615,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                                 let logical = self
                                     .ctx
                                     .resource_manager
-                                    .snapshot_texture_source(self.ctx.assets, source);
+                                    .snapshot_texture_source(frame_assets, source);
                                 let dimension_matches = match environment.source_type {
                                     CubeSourceType::Equirectangular => {
                                         logical.view_dimension == wgpu::TextureViewDimension::D2
@@ -4393,6 +4390,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             #[cfg(test)]
             if let Some(reason) = self.forced_surface_acquisition_failure {
                 rdg_diagnostics.mark_surface_acquisition_failed(reason);
+                graph.abandon_unmaterialized_cache_attempts(self.ctx.history_registry);
                 return;
             }
 
@@ -4446,6 +4444,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                                 }
                             }
                         }
+                        graph.abandon_unmaterialized_cache_attempts(self.ctx.history_registry);
                         return;
                     }
                 };
@@ -4466,6 +4465,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                             "Acquired swap-chain target no longer matches the compiled RDG descriptor"
                         );
                     }
+                    graph.abandon_unmaterialized_cache_attempts(self.ctx.history_registry);
                     return;
                 }
 
@@ -4493,6 +4493,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     rdg_diagnostics.mark_resource_materialization_failed(
                         RdgResourceMaterializationFailure::RenderTargetDescriptorDrift,
                     );
+                    graph.abandon_unmaterialized_cache_attempts(self.ctx.history_registry);
                     return;
                 }
                 rdg_diagnostics.mark_target_acquired(RdgRenderTargetKind::Headless, false);
@@ -4853,6 +4854,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     pipeline_cache: self.ctx.pipeline_cache,
                     shader_manager: self.ctx.shader_manager,
                     assets: self.ctx.assets,
+                    frame_assets,
                     uploads: crate::core::gpu::BufferUploadContext::new(
                         &self.ctx.wgpu_ctx.device,
                         &self.ctx.wgpu_ctx.queue,

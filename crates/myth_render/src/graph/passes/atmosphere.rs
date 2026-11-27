@@ -1088,7 +1088,7 @@ impl<'a> PassNode<'a> for AtmosphereSkyToCubeNode<'a> {
         let starbox = self.snapshot.starbox.map(|source| {
             let prepared = ctx
                 .uploads
-                .resolve_texture_source(ctx.assets, source.source, source.logical_version)
+                .resolve_texture_source(ctx.frame_assets, source.source, source.logical_version)
                 .expect("ready atmosphere starbox must keep its snapshot version through prepare");
             assert_eq!(
                 AtmosphereStarboxKind::from_view_dimension(prepared.view_dimension),
@@ -1104,7 +1104,7 @@ impl<'a> PassNode<'a> for AtmosphereSkyToCubeNode<'a> {
         let moon = self.snapshot.moon_texture.map(|source| {
             let prepared = ctx
                 .uploads
-                .resolve_texture_source(ctx.assets, source.source, source.logical_version)
+                .resolve_texture_source(ctx.frame_assets, source.source, source.logical_version)
                 .expect(
                     "ready atmosphere moon texture must keep its snapshot version through prepare",
                 );

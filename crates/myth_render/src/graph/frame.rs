@@ -2240,6 +2240,11 @@ impl RenderFrame {
             surface_size,
             max_extracted_lights,
             feature_config,
+        );
+        Self::prepare_environment(
+            &mut self.extracted_scene,
+            resource_manager,
+            assets.into(),
             published_pmrem_max_mip,
         );
         self.pass_settings = crate::scene_input::ScenePassSettings::capture(
@@ -2265,11 +2270,9 @@ impl RenderFrame {
         surface_size: (u32, u32),
         max_extracted_lights: usize,
         feature_config: RenderFrameFeatureConfig,
-        published_pmrem_max_mip: Option<f32>,
     ) {
         resource_manager.next_frame();
         self.extract_world_inputs(
-            resource_manager,
             scene,
             mutations,
             camera,
@@ -2277,7 +2280,6 @@ impl RenderFrame {
             frame_time,
             max_extracted_lights,
             feature_config,
-            published_pmrem_max_mip,
         );
         // ── 7. Global CPU snapshot ─────────────────────────────────────
         self.render_state.update(
@@ -2292,7 +2294,6 @@ impl RenderFrame {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn extract_world_inputs(
         &mut self,
-        resource_manager: &mut ResourceManager,
         scene: &Scene,
         mutations: &myth_scene::SceneMutationBatch<'_>,
         camera: &RenderCamera,
@@ -2300,7 +2301,6 @@ impl RenderFrame {
         frame_time: FrameTime,
         max_extracted_lights: usize,
         feature_config: RenderFrameFeatureConfig,
-        published_pmrem_max_mip: Option<f32>,
     ) {
         // ── 1. Extract ─────────────────────────────────────────────────
         let render_world_stats = self.extracted_scene.extract_published(
@@ -2323,20 +2323,27 @@ impl RenderFrame {
         // ── 2. Resolve frame-dependent shader variants ────────────────
         self.resolve_clustered_lighting(feature_config.clustered_shading);
 
-        // ── 3. Resolve GPU environment ─────────────────────────────────
-        let desired_env_max_mip = resource_manager.resolve_gpu_environment(
-            scene.id(),
+        self.last_render_world_sync_stats = render_world_stats;
+    }
+
+    pub(crate) fn prepare_environment(
+        scene: &mut ExtractedScene,
+        resource_manager: &mut ResourceManager,
+        assets: crate::graph::asset_frame::RenderAssetSource<'_>,
+        published_pmrem_max_mip: Option<f32>,
+    ) {
+        let desired_env_max_mip = resource_manager.resolve_selected_gpu_environment(
+            scene.scene_id,
             assets,
-            &scene.environment,
-            &scene.background.mode,
+            &scene.envvironment,
+            &scene.background,
         );
-        let env_max_mip = if resource_manager.scene_environment_source_ready(scene.id()) {
+        let env_max_mip = if resource_manager.scene_environment_source_ready(scene.scene_id) {
             desired_env_max_mip
         } else {
             published_pmrem_max_mip.unwrap_or(desired_env_max_mip)
         };
-        self.extracted_scene.prepare_gpu_scene_inputs(env_max_mip);
-        self.last_render_world_sync_stats = render_world_stats;
+        scene.prepare_gpu_scene_inputs(env_max_mip);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2360,7 +2367,6 @@ impl RenderFrame {
         self.view_poses
             .begin_attempt(self.extracted_scene.scene_id, camera.camera_cut != 0);
         self.resolve_clustered_lighting(clustered_shading);
-        self.extracted_scene.prepare_gpu_scene_inputs(0.0);
     }
 
     /// Derive shadow and main views once all renderer-produced casters are present.

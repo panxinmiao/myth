@@ -397,6 +397,7 @@ pub struct Renderer {
 struct ViewExtractionCache {
     material_recipes: ExtractedMaterialRecipes,
     skin_poses: ExtractedSkinPoses,
+    environment_textures: crate::graph::asset_frame::RetainedTextureSelection,
 }
 
 /// Internal renderer state
@@ -701,7 +702,7 @@ impl OwnedViewExtractor {
                     assets,
                     items,
                     &extra_draws,
-                    settings.view_textures(&frame.scene().background.mode),
+                    settings.view_textures(frame.scene()),
                     &mut self.material_recipes,
                     cache,
                     cursor.asset_shape(),
@@ -711,7 +712,7 @@ impl OwnedViewExtractor {
                     assets,
                     items,
                     &extra_draws,
-                    settings.view_textures(&frame.scene().background.mode),
+                    settings.view_textures(frame.scene()),
                     &mut self.material_recipes,
                     None,
                 )
@@ -1819,8 +1820,9 @@ impl Renderer {
     /// Blended materials use the ordinary transparent order unless an extracted
     /// ordering provider is supplied. Transmission draws sample the receiving view's color.
     /// Material textures, the color-grading LUT and joint transforms may change after this call.
-    /// The view accepts color, gradient and asset-texture backgrounds. Environment maps require
-    /// live inputs. Bloom, SSAO, SSSS, SSGI and SSR use captured parameters.
+    /// The view freezes asset-backed environment maps and procedural sky textures.
+    /// Attachment-backed sky and IBL inputs belong to the originating renderer's live view.
+    /// Bloom, SSAO, SSSS, SSGI and SSR use captured parameters.
     /// The receiving renderer supplies the sampling phase and temporal histories.
     /// Formal terrain surfaces use this renderer's current complete cut and morph
     /// phase. Streamed attachments use resident geometry and content cells.
@@ -1873,7 +1875,7 @@ impl Renderer {
                     assets,
                     &items.render_items,
                     &[&companions],
-                    scene.settings.view_textures(&scene.background.mode),
+                    scene.settings.view_textures(&scene),
                     &mut cache.material_recipes,
                     None,
                 )?;
@@ -2159,7 +2161,6 @@ impl Renderer {
                 msaa_samples: camera.aa_mode.msaa_sample_count(),
             };
             state.render_frame.extract_world_inputs(
-                &mut state.resource_manager,
                 frame.scene(),
                 &frame.mutations(),
                 &camera,
@@ -2167,7 +2168,6 @@ impl Renderer {
                 frame_time,
                 max_extracted_light_count(&state.wgpu_ctx.device),
                 config,
-                None,
             );
             #[cfg(feature = "terrain")]
             if let Some(terrain) = terrain
@@ -2181,7 +2181,7 @@ impl Renderer {
                 assets,
                 &state.render_frame.extracted_scene.render_items,
                 &[],
-                settings.view_textures(&frame.scene().background.mode),
+                settings.view_textures(frame.scene()),
                 &mut state.view_extraction_cache.material_recipes,
                 Some(&mut batch_assets),
             )
@@ -2374,7 +2374,7 @@ impl Renderer {
     #[allow(clippy::large_types_passed_by_value)]
     fn start_view<'r, 'scene, const INDEPENDENT: bool, S: ComposerScene, E>(
         &'r mut self,
-        scene: SceneInput<'scene>,
+        mut scene: SceneInput<'scene>,
         view_instance: Option<&'r mut ViewInstance>,
         camera: RenderCamera,
         assets: &AssetServer,
@@ -2467,21 +2467,12 @@ impl Renderer {
             render_path: state.wgpu_ctx.render_path,
             msaa_samples: state.wgpu_ctx.msaa_samples,
         };
-        let has_active_environment =
-            matches!(&scene.background.mode, BackgroundMode::Procedural(_))
-                || scene.environment.has_env_map();
-        let published_pmrem_max_mip = has_active_environment
-            .then(|| {
-                state
-                    .environment_cache
-                    .published_pmrem_mip_level_count_for_assets(
-                        scene.id(),
-                        assets,
-                        &state.history_registry,
-                    )
-                    .map(|mip_count| mip_count.saturating_sub(1) as f32)
-            })
-            .flatten();
+        if !INDEPENDENT {
+            scene.freeze_environment_textures(
+                assets,
+                &mut state.view_extraction_cache.environment_textures,
+            );
+        }
         #[cfg(feature = "terrain")]
         let terrain_input = (!INDEPENDENT).then(|| {
             crate::terrain::TerrainViewInput::capture(
@@ -2502,7 +2493,6 @@ impl Renderer {
             surface_size,
             max_extracted_lights,
             feature_config,
-            published_pmrem_max_mip,
         );
         #[cfg(feature = "terrain")]
         if let Some(terrain) = terrain {
@@ -2601,6 +2591,22 @@ impl Renderer {
         state.render_frame.pass_settings = scene
             .take_pass_settings()
             .for_view(state.wgpu_ctx.render_path, state.wgpu_ctx.msaa_samples);
+        let world = &state.render_frame.extracted_scene;
+        let published_mip = if world.envvironment.has_env_map()
+            || matches!(world.background, BackgroundMode::Procedural(_))
+        {
+            state.environment_cache
+                .published_pmrem_mip_level_count_for_assets(scene.id(), assets, &state.history_registry)
+                .map(|count| count.saturating_sub(1) as f32)
+        } else {
+            None
+        };
+        RenderFrame::prepare_environment(
+            &mut state.render_frame.extracted_scene,
+            &mut state.resource_manager,
+            scene.frame_assets(assets),
+            published_mip,
+        );
         state
             .render_frame
             .extracted_scene

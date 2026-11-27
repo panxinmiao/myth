@@ -1,6 +1,8 @@
 //! Read-only scene publication retained for the lifetime of a render attempt.
 
-use crate::graph::asset_frame::ExtractedAssets;
+use crate::graph::asset_frame::{
+    ExtractedAssets, RenderAssetSource, RetainedTextureSelection, ViewTextureSelection,
+};
 use crate::graph::passes::bloom::BloomSnapshot;
 use crate::graph::passes::ssss::CapturedSssProfiles;
 use crate::graph::view_pose::{CurrentSkin, ExtractedSkinPoses};
@@ -41,11 +43,13 @@ impl Publication<'_> {
 pub struct SceneInput<'a> {
     publication: Publication<'a>,
     pub(crate) settings: ScenePassSettings,
+    environment_textures: Option<ViewTextureSelection>,
 }
 
 impl<'a> SceneInput<'a> {
     fn new(publication: Publication<'a>, assets: &AssetServer, path: RenderPath) -> Self {
         Self {
+            environment_textures: None,
             settings: ScenePassSettings::capture(publication.frame().scene(), assets, path),
             publication,
         }
@@ -70,6 +74,18 @@ impl<'a> SceneInput<'a> {
 
     pub(crate) fn mutations(&self) -> SceneMutationBatch<'_> {
         self.publication.frame().mutations()
+    }
+
+    pub(crate) fn freeze_environment_textures(
+        &mut self,
+        assets: &AssetServer,
+        cache: &mut RetainedTextureSelection,
+    ) {
+        self.environment_textures = ViewTextureSelection::capture(
+            assets,
+            environment_sources(self).into_iter().flatten().filter_map(asset_handle),
+            cache,
+        );
     }
 }
 
@@ -151,13 +167,15 @@ impl<U: GpuData + Copy, Q> CapturedUniforms<U, Q> {
 impl ScenePassSettings {
     pub(crate) fn view_textures(
         &self,
-        background: &BackgroundMode,
+        scene: &Scene,
     ) -> impl Iterator<Item = TextureHandle> + '_ {
-        let sky = match *background {
+        let sky = match scene.background.mode {
             BackgroundMode::Texture { source: TextureSource::Asset(handle), .. } => Some(handle),
             _ => None,
         };
         self.tone_lut.into_iter().chain(sky).chain(
+            environment_sources(scene).into_iter().flatten().filter_map(asset_handle)
+        ).chain(
             self.markers.iter().flat_map(|batches| batches.iter())
                 .filter(|batch| batch.enabled)
                 .filter_map(|batch| batch.atlas),
@@ -219,9 +237,26 @@ impl ScenePassSettings {
     }
 }
 
+fn environment_sources(scene: &Scene) -> [Option<TextureSource>; 2] {
+    match &scene.background.mode {
+        BackgroundMode::Procedural(sky) => [sky.moon_albedo_texture, sky.starbox_texture],
+        _ => [scene.environment.source_env_map().copied(), None],
+    }
+}
+
+fn asset_handle(source: TextureSource) -> Option<TextureHandle> {
+    match source {
+        TextureSource::Asset(handle) => Some(handle),
+        TextureSource::Attachment(..) => None,
+    }
+}
+
 /// The ordinary and detached views specialize the same render graph.
 pub(crate) trait ComposerScene {
     fn frame_id(&self) -> SceneFrameId;
+    fn frame_assets<'a>(&'a self, assets: &'a AssetServer) -> RenderAssetSource<'a> {
+        self.extracted_assets().map_or_else(|| assets.into(), RenderAssetSource::Extracted)
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn owned_skeleton_membership(&self) -> Option<&Arc<FxHashSet<SkeletonKey>>> {
@@ -243,6 +278,9 @@ pub(crate) trait ComposerScene {
 }
 
 impl ComposerScene for SceneInput<'_> {
+    fn frame_assets<'a>(&'a self, assets: &'a AssetServer) -> RenderAssetSource<'a> {
+        RenderAssetSource::Live(assets, self.environment_textures.as_ref())
+    }
     fn frame_id(&self) -> SceneFrameId {
         SceneInput::frame_id(self)
     }
@@ -291,14 +329,15 @@ impl ExtractedViewInputs {
     }
 
     pub(crate) fn validate(scene: &Scene) -> Result<(), String> {
-        if !matches!(
-            scene.background.mode,
-            BackgroundMode::Color(_) | BackgroundMode::Gradient { .. }
-                | BackgroundMode::Texture { source: TextureSource::Asset(_), .. }
-        ) || scene.environment.has_env_map()
+        if matches!(scene.background.mode, BackgroundMode::Texture {
+            source: TextureSource::Attachment(..), ..
+        }) || environment_sources(scene).into_iter().flatten().any(|source| {
+            matches!(source, TextureSource::Attachment(..))
+        })
         {
             return Err(
-                "attachment/procedural backgrounds and environment maps require live inputs".into(),
+                "attachment-backed sky and environment textures require the owning renderer's live view"
+                    .into(),
             );
         }
         #[cfg(feature = "3dgs")]

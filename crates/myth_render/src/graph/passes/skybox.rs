@@ -888,7 +888,7 @@ impl SkyboxFeature {
                 }
                 let Some(prepared) =
                     ctx.uploads
-                        .resolve_texture_source(ctx.assets, source, logical_version)
+                        .resolve_texture_source(ctx.frame_assets, source, logical_version)
                 else {
                     log::debug!(
                         "Skipping texture Skybox draw because attachment version {logical_version} did not resolve"
@@ -1020,7 +1020,7 @@ impl SkyboxFeature {
         let starbox = snapshot.starbox.map(|starbox| {
             let prepared = ctx
                 .uploads
-                .resolve_texture_source(ctx.assets, starbox.source, starbox.logical_version)
+                .resolve_texture_source(ctx.frame_assets, starbox.source, starbox.logical_version)
                 .expect("procedural starbox must keep its snapshot version through prepare");
             assert_eq!(
                 ProceduralStarboxKind::from_view_dimension(prepared.view_dimension),
@@ -1036,7 +1036,7 @@ impl SkyboxFeature {
         let moon_texture = snapshot.moon_texture.map(|source| {
             let prepared = ctx
                 .uploads
-                .resolve_texture_source(ctx.assets, source.source, source.logical_version)
+                .resolve_texture_source(ctx.frame_assets, source.source, source.logical_version)
                 .expect("procedural moon texture must keep its snapshot version through prepare");
             assert_eq!(
                 prepared.view_dimension,

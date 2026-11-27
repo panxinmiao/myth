@@ -335,7 +335,7 @@ impl<'a> PassNode<'a> for EquirectToCubePassNode<'a> {
         } = ctx
             .uploads
             .resolve_texture_source(
-                ctx.assets,
+                ctx.frame_assets,
                 self.snapshot.source,
                 self.snapshot.source_version,
             )

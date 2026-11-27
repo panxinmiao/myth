@@ -11,6 +11,7 @@ mod render_publication {
 
     include!("temporal_publication_tests.rs");
     include!("taa_publication_tests.rs");
+    include!("environment_publication_tests.rs");
 
     include!("mesh_backend_publication_tests.rs");
 

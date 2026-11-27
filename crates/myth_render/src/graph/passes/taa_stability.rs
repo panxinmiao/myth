@@ -402,11 +402,10 @@ pub(crate) fn signature(
         // Only the original immutable image owner qualifies for stationary sampling.
         if image.is_dynamic()
             || image.data()?.is_empty()
-            || (source.is_extracted()
-                && assets
-                    .images
-                    .get(texture.image)
-                    .is_none_or(|original| !std::sync::Arc::ptr_eq(&image, &original)))
+            || (source.images().is_selected(texture.image) && assets
+                .images
+                .get(texture.image)
+                .is_none_or(|original| !std::sync::Arc::ptr_eq(&image, &original)))
         {
             return None;
         }

@@ -8,6 +8,7 @@ use myth_resources::image::Image;
 use myth_resources::texture::{Texture, TextureSource};
 use myth_scene::background::{BackgroundMode, ProceduralSkyParams};
 use myth_scene::environment::Environment;
+use crate::graph::asset_frame::RenderAssetSource;
 
 use super::ResourceManager;
 
@@ -255,18 +256,19 @@ fn procedural_source_version(
 impl ResourceManager {
     /// Resolves the logical identity and readiness of a texture without
     /// uploading it or otherwise interacting with the GPU.
-    pub(crate) fn snapshot_texture_source(
+    pub(crate) fn snapshot_texture_source<'a>(
         &self,
-        assets: &AssetServer,
+        assets: impl Into<RenderAssetSource<'a>>,
         source: TextureSource,
     ) -> LogicalTextureSourceSnapshot {
+        let assets = assets.into();
         let mut hasher = rustc_hash::FxHasher::default();
         source.hash(&mut hasher);
 
         match source {
             TextureSource::Asset(handle) => {
                 let Some((texture, texture_version, texture_identity)) =
-                    assets.textures.get_entry_with_identity(handle)
+                    assets.textures().get_entry_with_identity(handle)
                 else {
                     0u8.hash(&mut hasher);
                     return LogicalTextureSourceSnapshot {
@@ -277,7 +279,7 @@ impl ResourceManager {
                 };
 
                 let Some((image, image_version, image_identity)) =
-                    assets.images.get_entry_with_identity(texture.image)
+                    assets.images().get_entry_with_identity(texture.image)
                 else {
                     1u8.hash(&mut hasher);
                     texture.uuid.hash(&mut hasher);
@@ -321,7 +323,7 @@ impl ResourceManager {
     /// graph consumers, without touching WGPU.
     pub(crate) fn snapshot_procedural_environment(
         &self,
-        assets: &AssetServer,
+        assets: RenderAssetSource<'_>,
         params: &ProceduralSkyParams,
     ) -> ProceduralEnvironmentSnapshot {
         let moon_texture = params
@@ -372,6 +374,16 @@ impl ResourceManager {
         &mut self,
         scene_id: u32,
         assets: &AssetServer,
+        environment: &Environment,
+        background: &BackgroundMode,
+    ) -> f32 {
+        self.resolve_selected_gpu_environment(scene_id, assets.into(), environment, background)
+    }
+
+    pub(crate) fn resolve_selected_gpu_environment(
+        &mut self,
+        scene_id: u32,
+        assets: RenderAssetSource<'_>,
         environment: &Environment,
         background: &BackgroundMode,
     ) -> f32 {
