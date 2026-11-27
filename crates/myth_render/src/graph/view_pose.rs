@@ -1,6 +1,6 @@
 //! Last-submitted deformation poses, owned by one render view.
 //!
-//! Current poses are borrowed from the scene or its extracted publication. Preparation only
+//! Current poses come from the published palette. Preparation only
 //! packs the attempted frame; successful submission commits exactly the sources
 //! that emitted live commands. An abandoned frame cannot advance previous data.
 //! Rigid views allocate no pose entries. Vectors and buffers are retained, so
@@ -11,7 +11,7 @@ use glam::Mat4;
 use myth_resources::buffer::{CpuBuffer, CpuBufferStamp};
 use myth_resources::uniforms::MorphUniforms;
 use myth_resources::{GeometryHandle, MaterialHandle, Mesh};
-#[cfg(test)]
+#[cfg(any(test, feature = "rdg_bench_support"))]
 use myth_scene::skeleton::Skeleton;
 use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SkeletonKey};
 use rustc_hash::FxHashMap;
@@ -176,7 +176,7 @@ pub(crate) struct CurrentSkin<'a> {
     source_stamp: CpuBufferStamp,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "rdg_bench_support"))]
 impl<'a> From<&'a Skeleton> for CurrentSkin<'a> {
     fn from(skeleton: &'a Skeleton) -> Self {
         Self {

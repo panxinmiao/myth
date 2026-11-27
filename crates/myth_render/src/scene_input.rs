@@ -15,7 +15,9 @@ use myth_resources::texture::TextureSource;
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
 use myth_scene::world_marker::WorldMarkerBatch;
-use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SceneMutationBatch, SkeletonKey};
+use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SceneMutationBatch};
+#[cfg(not(target_arch = "wasm32"))]
+use myth_scene::SkeletonKey;
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
 
