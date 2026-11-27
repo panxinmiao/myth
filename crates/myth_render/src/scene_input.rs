@@ -281,7 +281,7 @@ impl ExtractedViewInputs {
         }
     }
 
-    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn assets(&self) -> &ExtractedAssets {
         &self.assets
     }

@@ -344,6 +344,21 @@ impl RetainedTextureSelection {
 }
 
 impl ExtractedAssets {
+    /// Resolve indirect submission facts from the generations retained by the packet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_row_gpu_facts(&self, item: &mut ExtractedRenderItem) {
+        let geometry = self.geometries[&item.geometry]
+            .loaded()
+            .expect("selected mesh geometry");
+        let material = self.materials[&item.material]
+            .loaded()
+            .expect("selected mesh material");
+        item.set_gpu_facts(
+            geometry.asset(),
+            !matches!(&material.asset().data, MaterialType::Custom(_)),
+        );
+    }
+
     #[cfg(feature = "terrain")]
     pub(crate) fn require_resident_surfaces(
         &self,

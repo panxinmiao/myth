@@ -1441,6 +1441,7 @@ impl PersistentRenderWorld {
         scene_id: u32,
         topology_epoch: u64,
         items_examined: usize,
+        gpu_facts: bool,
     ) {
         self.active.last_stats = RenderWorldSyncStats::default();
         self.active.invalidate_scene_authority();
@@ -1450,7 +1451,7 @@ impl PersistentRenderWorld {
             records,
             scene_id,
             topology_epoch,
-            false,
+            gpu_facts,
             0,
             0,
             false,
@@ -1465,6 +1466,7 @@ impl PersistentRenderWorld {
         records: &Vec<ExtractedRenderItem>,
         changes: &[RenderWorldSourceUpdate],
         items_examined: usize,
+        gpu_facts: bool,
     ) {
         self.active.last_stats = RenderWorldSyncStats {
             items_examined: u32::try_from(items_examined).unwrap_or(u32::MAX),
@@ -1474,7 +1476,7 @@ impl PersistentRenderWorld {
             self.active.commit_reuse(records);
         } else {
             self.active
-                .commit_transform_updates(records, changes, items_examined, false);
+                .commit_transform_updates(records, changes, items_examined, gpu_facts);
         }
     }
 

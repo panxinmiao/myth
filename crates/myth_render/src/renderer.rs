@@ -1047,7 +1047,7 @@ impl ExtractedViews<'_, '_> {
                 .rdg_gpu_timings
                 .poll(&state.wgpu_ctx.device, self.frame_time.frame_count);
         }
-        state.begin_graph(GpuDrivenMode::Off, self.frame_time);
+        state.begin_graph(self.renderer.settings.gpu_driven, self.frame_time);
         state.set_view_msaa(&pending.camera);
         // Upload allocators, GPU cache ages and temporal liveness advance in
         // actual submission order, including when the caller reorders views.
@@ -1852,7 +1852,7 @@ impl Renderer {
         ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
         #[cfg(feature = "terrain")]
         let terrain = self.extract_terrain_surfaces(frame.scene(), assets)?;
-        let camera = self.independent_camera(view, sample, frame.id().scene_id())?;
+        let camera = self.resolve_view_camera(view, sample, frame.id().scene_id())?;
         #[cfg(feature = "terrain")]
         let surface_rows = terrain.surface_rows();
         #[cfg(feature = "terrain")]
@@ -1925,7 +1925,7 @@ impl Renderer {
 
     /// Prepares an owned view for the exact window target in the request.
     ///
-    /// Requires CPU-direct submission and the same scene features as the
+    /// Uses the same scene features and submission policy as the
     /// headless owned snapshot API. The camera uses the validated target
     /// extent. Stale targets are rejected before preparing the view.
     /// Rendering returns a transient receipt after the call to present a
@@ -1985,7 +1985,9 @@ impl Renderer {
                 "owned view publication is older than the last submission".into(),
             ));
         }
-        let camera = self.independent_camera(view, &packet.sample, id.scene_id())?;
+        let camera = self.resolve_view_camera(view, &packet.sample, id.scene_id())?;
+        #[cfg(feature = "debug_view")]
+        let camera = camera_with_debug_view_override(camera, self.debug_view_mode_override);
         let view_key = view.id().as_u128();
         let committed_scene = view.committed_scene();
         let reset_history = view.last_submitted_scene_frame().is_none();
@@ -2015,7 +2017,7 @@ impl Renderer {
         state
             .rdg_gpu_timings
             .poll(&state.wgpu_ctx.device, frame_time.frame_count);
-        state.begin_graph(GpuDrivenMode::Off, frame_time);
+        state.begin_graph(self.settings.gpu_driven, frame_time);
         state.set_view_msaa(&camera);
         let frame_attempt = RdgRendererAttemptGuard::new(&state.rdg_diagnostics);
         frame_attempt.enter_phase(RdgFramePhase::Extract);
@@ -2031,6 +2033,7 @@ impl Renderer {
             frame_time,
             max_extracted_light_count(&state.wgpu_ctx.device),
             self.settings.clustered_shading,
+            (self.settings.gpu_driven != GpuDrivenMode::Off).then_some(packet.inputs.assets()),
         );
         // Keep the residency lease in the composer through submission or cancellation.
         let inputs = packet.inputs;
@@ -2081,7 +2084,7 @@ impl Renderer {
         Ok(ExtractedView(composer))
     }
 
-    /// Extract all requested CPU-direct views of one publication before
+    /// Extract all requested views of one publication before
     /// building the first render graph. Input and submission order may differ.
     /// The returned batch exclusively owns access to this renderer and its
     /// view attempts until it is submitted or abandoned. The scene and asset
@@ -2128,7 +2131,7 @@ impl Renderer {
         for (view, sample) in views {
             #[cfg(feature = "rdg_bench_support")]
             let started = web_time::Instant::now();
-            let camera = renderer.independent_camera(view, sample, frame.id().scene_id())?;
+            let camera = renderer.resolve_view_camera(view, sample, frame.id().scene_id())?;
             let key = view.id().as_u128();
             let committed_scene = view.committed_scene();
             let attempt = crate::graph::composer::ViewAttempt(Some(view));
@@ -2151,7 +2154,7 @@ impl Renderer {
             // views and material generations for this camera.
             let config = RenderFrameFeatureConfig {
                 clustered_shading: renderer.settings.clustered_shading,
-                gpu_driven: GpuDrivenMode::Off,
+                gpu_driven: renderer.settings.gpu_driven,
                 render_path: state.wgpu_ctx.render_path,
                 msaa_samples: camera.aa_mode.msaa_sample_count(),
             };
@@ -2209,27 +2212,12 @@ impl Renderer {
         Ok(batch)
     }
 
-    fn independent_camera(
+    fn resolve_view_camera(
         &self,
         view: &mut ViewInstance,
         sample: &myth_scene::CameraSample,
         scene_id: u32,
     ) -> Result<RenderCamera> {
-        if self.settings.gpu_driven != GpuDrivenMode::Off {
-            return Err(myth_core::Error::General(
-                "independent view extraction requires CPU-direct submission".into(),
-            ));
-        }
-        #[cfg(feature = "debug_view")]
-        if self
-            .debug_view_mode_override
-            .unwrap_or(sample.debug_view.mode)
-            != DebugViewMode::None
-        {
-            return Err(myth_core::Error::General(
-                "independent view extraction does not support debug views yet".into(),
-            ));
-        }
         view.bind_backend(self.backend_id);
         view.prepare(sample, scene_id, self.size.0, self.size.1)
             .ok_or_else(|| myth_core::Error::General("view camera is unavailable".into()))
@@ -2325,9 +2313,7 @@ impl Renderer {
         assets: &'a AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        view.bind_backend(self.backend_id);
-        let Some(camera) = view.prepare(sample, frame.id().scene_id(), self.size.0, self.size.1)
-        else {
+        let Ok(camera) = self.resolve_view_camera(view, sample, frame.id().scene_id()) else {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(
                 self.timeline_keys(frame.id(), view.id().as_u128(), frame_time),

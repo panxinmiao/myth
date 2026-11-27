@@ -2348,12 +2348,14 @@ impl RenderFrame {
         frame_time: FrameTime,
         max_extracted_lights: usize,
         clustered_shading: crate::settings::ClusteredShadingMode,
+        gpu_assets: Option<&super::asset_frame::ExtractedAssets>,
     ) {
         self.last_render_world_sync_stats = self.extracted_scene.install_owned_inputs(
             inputs,
             camera,
             f64::from(frame_time.time),
             max_extracted_lights,
+            gpu_assets,
         );
         self.view_poses
             .begin_attempt(self.extracted_scene.scene_id, camera.camera_cut != 0);

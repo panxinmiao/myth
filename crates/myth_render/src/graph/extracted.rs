@@ -319,6 +319,16 @@ pub struct ExtractedRenderItem {
 }
 
 impl ExtractedRenderItem {
+    pub(crate) fn set_gpu_facts(&mut self, geometry: &Geometry, compatible_material: bool) {
+        let indices = geometry.index_attribute();
+        self.geometry_structure_version = geometry.structure_version();
+        self.geometry_layout_version = geometry.layout_version();
+        self.geometry_index_format = indices.map(|attr| attr.format);
+        self.geometry_index_count = indices.map_or(0, |attr| attr.count);
+        self.geometry_has_vertex_attributes = !geometry.attributes().is_empty();
+        self.material_gpu_scene_compatible = compatible_material;
+    }
+
     #[inline]
     #[must_use]
     pub fn item_shader_defines(&self) -> &'static ShaderDefines {
@@ -1693,7 +1703,7 @@ impl ExtractedScene {
         }
         self.maybe_trim_render_world_scratch();
         if let Some((camera, _)) = view {
-            self.extract_live_view_variants(scene, camera);
+            self.apply_view_variants(camera);
         }
 
         let mut stats = self.render_world.last_stats();
@@ -1731,11 +1741,11 @@ impl ExtractedScene {
         stats
     }
 
-    fn extract_live_view_variants(&mut self, scene: &Scene, _camera: &RenderCamera) {
+    fn apply_view_variants(&mut self, _camera: &RenderCamera) {
         self.scene_variants.clear();
         self.add_shadow_variant();
 
-        if matches!(scene.background.mode, BackgroundMode::Procedural(_)) {
+        if matches!(self.background, BackgroundMode::Procedural(_)) {
             self.scene_defines.set("USE_ATMOSPHERE_TRANSMITTANCE", "1");
         }
 
@@ -1909,6 +1919,7 @@ impl ExtractedScene {
         camera: &RenderCamera,
         elapsed_seconds: f64,
         max_light_count: usize,
+        gpu_assets: Option<&crate::graph::asset_frame::ExtractedAssets>,
     ) -> RenderWorldSyncStats {
         #[cfg(feature = "terrain")]
         if let Some(start) = self.terrain_item_start.take() {
@@ -1926,7 +1937,8 @@ impl ExtractedScene {
         let delta = publication
             .and_then(|publication| Some((publication.delta.as_ref()?, &publication.rows)))
             .filter(|(delta, rows)| {
-                self.owned_history.installed == Some(delta.base)
+                (gpu_assets.is_none() || self.gpu_driven_facts_captured)
+                    && self.owned_history.installed == Some(delta.base)
                     && self.origin_token == Some(inputs.origin)
                     && self.render_world.owns_scene(inputs.origin.scene_id)
                     && self.render_items.len() == rows.len()
@@ -1958,6 +1970,9 @@ impl ExtractedScene {
                 let index = change.source.index();
                 let current = &mut self.render_items[index];
                 let mut next = rows.get(index).expect("validated dense source").clone();
+                if let Some(assets) = gpu_assets {
+                    assets.set_row_gpu_facts(&mut next);
+                }
                 if matching_history {
                     if self.owned_history.dense {
                         next.prev_world_matrix = current.prev_world_matrix;
@@ -1971,7 +1986,7 @@ impl ExtractedScene {
                         flags: change.flags,
                         previous_geometry: current.geometry,
                         previous_material: current.material,
-                        gpu_facts_valid: false,
+                        gpu_facts_valid: gpu_assets.is_some(),
                     });
                 *current = next;
             }
@@ -1979,10 +1994,16 @@ impl ExtractedScene {
                 &self.render_items,
                 &self.render_world_changed_sources,
                 inputs.items_examined,
+                gpu_assets.is_some(),
             );
         } else {
             // Materialize independent recovery rows only on a cold or missed baseline.
             inputs.items.install_into(&mut self.render_items);
+            if let Some(assets) = gpu_assets {
+                for item in &mut self.render_items {
+                    assets.set_row_gpu_facts(item);
+                }
+            }
             if matching_history {
                 for item in &mut self.render_items {
                     if let Some(previous) = self.owned_history.matrices.get(&item.node_handle) {
@@ -1997,9 +2018,12 @@ impl ExtractedScene {
                 inputs.origin.scene_id,
                 inputs.topology_epoch,
                 inputs.items_examined,
+                gpu_assets.is_some(),
             );
         }
         self.owned_history.installed = cursor;
+        self.gpu_driven_facts_captured = gpu_assets.is_some();
+        self.gpu_driven_synopsis = self.render_world.synopsis();
         self.scene_id = inputs.origin.scene_id;
         self.origin_token = Some(inputs.origin);
         self.background = inputs.background;
@@ -2009,8 +2033,7 @@ impl ExtractedScene {
         self.lights
             .retain(|light| light_is_visible_for_camera(light, camera));
         self.sort_lights(camera, max_light_count);
-        self.scene_variants.clear();
-        self.add_shadow_variant();
+        self.apply_view_variants(camera);
         let mut stats = self.render_world.last_stats();
         stats.submitted_history_settled =
             u32::try_from(previous_submission.unwrap_or(0)).unwrap_or(u32::MAX);
@@ -2668,50 +2691,7 @@ fn extract_render_item(
         item_shader_features.insert(ItemShaderFeatures::RECEIVE_SHADOWS);
     }
 
-    let (
-        geometry_structure_version,
-        geometry_layout_version,
-        geometry_topology,
-        geometry_index_format,
-        geometry_index_count,
-        geometry_has_morph_targets,
-        geometry_has_vertex_attributes,
-        geometry_has_instanced_attributes,
-        material_gpu_scene_compatible,
-    ) = if capture_gpu_driven_facts {
-        let index_attribute = geometry.index_attribute();
-        (
-            geometry.structure_version(),
-            geometry.layout_version(),
-            geometry.topology,
-            index_attribute.map(|indices| indices.format),
-            index_attribute.map_or(0, |indices| indices.count),
-            geometry.has_morph_targets(),
-            !geometry.attributes().is_empty(),
-            geometry
-                .attributes()
-                .values()
-                .any(|attribute| attribute.step_mode == wgpu::VertexStepMode::Instance),
-            material_facts.gpu_scene_compatible,
-        )
-    } else {
-        // Deformation facts also bound selection outlines on the Direct path.
-        // The remaining GPU-only structural facts keep their zero-work default.
-        (
-            0,
-            0,
-            geometry.topology,
-            None,
-            0,
-            geometry.has_morph_targets(),
-            false,
-            geometry
-                .attributes()
-                .values()
-                .any(|attribute| attribute.step_mode == wgpu::VertexStepMode::Instance),
-            false,
-        )
-    };
+    let geometry_has_morph_targets = geometry.has_morph_targets();
     let morph = geometry_has_morph_targets.then(|| {
         let selected = ExtractedMorph::capture(mesh, geometry.version, geometry.identity);
         match previous_morph {
@@ -2719,7 +2699,7 @@ fn extract_render_item(
             _ => Arc::new(selected),
         }
     });
-    Some(ExtractedRenderItem {
+    let mut item = ExtractedRenderItem {
         node_handle,
         world_matrix,
         prev_world_matrix,
@@ -2727,19 +2707,22 @@ fn extract_render_item(
         material: mesh.material,
         geometry_asset_version: geometry.version,
         geometry_asset_identity: geometry.identity,
-        geometry_structure_version,
-        geometry_layout_version,
-        geometry_topology,
-        geometry_index_format,
-        geometry_index_count,
+        geometry_structure_version: 0,
+        geometry_layout_version: 0,
+        geometry_topology: geometry.topology,
+        geometry_index_format: None,
+        geometry_index_count: 0,
         geometry_has_morph_targets,
         morph,
-        geometry_has_vertex_attributes,
-        geometry_has_instanced_attributes,
+        geometry_has_vertex_attributes: false,
+        geometry_has_instanced_attributes: geometry
+            .attributes()
+            .values()
+            .any(|attr| attr.step_mode == wgpu::VertexStepMode::Instance),
         material_asset_version: material.version,
         material_asset_identity: material.identity,
         material_version: material_facts.material_version,
-        material_gpu_scene_compatible,
+        material_gpu_scene_compatible: false,
         material_index,
         material_classification,
         skeleton: skeleton_key,
@@ -2748,7 +2731,11 @@ fn extract_render_item(
         cast_shadows,
         receive_shadows: mesh.receive_shadows,
         world_aabb,
-    })
+    };
+    if capture_gpu_driven_facts {
+        item.set_gpu_facts(geometry, material_facts.gpu_scene_compatible);
+    }
+    Some(item)
 }
 
 /// Preserve an already enriched GPU profile while the public mode is Off.
@@ -3143,12 +3130,12 @@ mod tests {
         };
 
         let (first, first_cursor) = capture(&mut producer, &mut scene, None);
-        consumer.install_owned_inputs(first, &camera, 0.0, 16);
+        consumer.install_owned_inputs(first, &camera, 0.0, 16, None);
         consumer.mark_world_history_submitted();
 
         scene.edit_node(node).set_position(2.0, 0.0, 0.0);
         let (abandoned, abandoned_cursor) = capture(&mut producer, &mut scene, Some(first_cursor));
-        let sparse = consumer.install_owned_inputs(abandoned, &camera, 0.0, 16);
+        let sparse = consumer.install_owned_inputs(abandoned, &camera, 0.0, 16, None);
         assert_eq!(sparse.items_rebuilt, 0);
         assert_eq!(sparse.items_updated, 1);
         assert_eq!(first_cursor.asset_shape(), abandoned_cursor.asset_shape());
@@ -3160,20 +3147,20 @@ mod tests {
 
         scene.edit_node(node).set_position(6.0, 0.0, 0.0);
         let (recovered, recovered_cursor) = capture(&mut producer, &mut scene, Some(dropped_cursor));
-        let recovery = consumer.install_owned_inputs(recovered, &camera, 0.0, 16);
+        let recovery = consumer.install_owned_inputs(recovered, &camera, 0.0, 16, None);
         assert_eq!(recovery.items_rebuilt, 1);
         assert_pose(&consumer, 6.0, 0.0);
 
         scene.edit_node(node).set_position(8.0, 0.0, 0.0);
         let (resumed, resumed_cursor) = capture(&mut producer, &mut scene, Some(recovered_cursor));
-        let sparse = consumer.install_owned_inputs(resumed, &camera, 0.0, 16);
+        let sparse = consumer.install_owned_inputs(resumed, &camera, 0.0, 16, None);
         assert_eq!(sparse.items_rebuilt, 0);
         assert_pose(&consumer, 8.0, 0.0);
         consumer.mark_world_history_submitted();
 
         scene.edit_node(node).set_position(10.0, 0.0, 0.0);
         let (next, _) = capture(&mut producer, &mut scene, Some(resumed_cursor));
-        consumer.install_owned_inputs(next, &camera, 0.0, 16);
+        consumer.install_owned_inputs(next, &camera, 0.0, 16, None);
         assert_pose(&consumer, 10.0, 8.0);
     }
 
@@ -3229,7 +3216,7 @@ mod tests {
             (oldest, [0.0; 4]),
         ] {
             let mut cold = ExtractedScene::new();
-            cold.install_owned_inputs(packet, &camera, 0.0, 16);
+            cold.install_owned_inputs(packet, &camera, 0.0, 16, None);
             assert_eq!(cold.render_items.len(), nodes.len());
             for (i, x) in [0, 1, 64, 128].into_iter().zip(expected) {
                 let item = &cold.render_items[i];
@@ -3262,7 +3249,7 @@ mod tests {
         let mut consumer = ExtractedScene::new();
         let camera = test_camera();
         let (first, first_cursor) = capture(&mut producer, &mut scene, None);
-        consumer.install_owned_inputs(first, &camera, 0.0, 16);
+        consumer.install_owned_inputs(first, &camera, 0.0, 16, None);
 
         scene.attach(branch, new_parent);
         scene.add_node(myth_scene::Node::new());
@@ -3270,7 +3257,7 @@ mod tests {
         let source = producer.owned_capture_stats();
         assert_eq!(source.full_rebuild_reason, RenderWorldFullRebuildReason::None);
         assert!(source.items_examined < source.item_count);
-        let installed = consumer.install_owned_inputs(reparented, &camera, 0.0, 16);
+        let installed = consumer.install_owned_inputs(reparented, &camera, 0.0, 16, None);
         assert_eq!(installed.items_updated, 1);
         let moved = consumer
             .render_items
@@ -3286,7 +3273,7 @@ mod tests {
         assert_eq!(source.items_added, 1);
         assert_eq!(source.items_removed, 1);
         assert!(source.items_examined < source.item_count);
-        consumer.install_owned_inputs(changed, &camera, 0.0, 16);
+        consumer.install_owned_inputs(changed, &camera, 0.0, 16, None);
         assert_eq!(consumer.render_items.len(), 33);
         assert!(consumer.render_world.source_for_node(leaf).is_none());
         assert!(consumer.render_world.source_for_node(replacement).is_some());
@@ -3329,8 +3316,8 @@ mod tests {
             previous = Some(cursor);
             let full =
                 super::OwnedRenderScene::capture(&frame, &assets, &mut material_facts).unwrap();
-            let stats = delta_consumer.install_owned_inputs(retained, &camera, 0.0, 16);
-            full_consumer.install_owned_inputs(full, &camera, 0.0, 16);
+            let stats = delta_consumer.install_owned_inputs(retained, &camera, 0.0, 16, None);
+            full_consumer.install_owned_inputs(full, &camera, 0.0, 16, None);
 
             let actual = delta_consumer.render_items[0].world_aabb;
             let expected = full_consumer.render_items[0].world_aabb;

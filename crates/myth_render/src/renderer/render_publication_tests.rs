@@ -12,6 +12,8 @@ mod render_publication {
     include!("temporal_publication_tests.rs");
     include!("taa_publication_tests.rs");
 
+    include!("mesh_backend_publication_tests.rs");
+
     #[cfg(feature = "terrain")]
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
