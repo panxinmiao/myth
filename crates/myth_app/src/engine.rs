@@ -611,15 +611,12 @@ impl Engine {
     /// and frame rendering into a single call. It avoids the split-borrow issues
     /// that arise when accessing the renderer and scene manager separately.
     ///
-    /// Returns `true` if a frame was successfully rendered, `false` if rendering
-    /// was skipped (no active scene, no active camera, etc.).
+    /// Returns `true` when the renderer submits the default view. Skipping the
+    /// view or abandoning the attempt before submission returns `false`.
     pub fn render_active_scene(&mut self) -> bool {
-        if let Some(composer) = self.compose_frame() {
-            composer.render();
-            true
-        } else {
-            false
-        }
+        self.compose_frame()
+            .and_then(FrameComposer::render_with_output)
+            .is_some()
     }
 }
 
@@ -632,6 +629,42 @@ impl Default for Engine {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a native GPU"]
+    fn default_render_reports_only_successful_submissions() {
+        use myth_assets::SceneExt;
+        use myth_render::GpuDrivenMode;
+        use myth_resources::geometry::{Attribute, Geometry, VertexFormat};
+
+        let mut engine = Engine::default();
+        assert!(!engine.render_active_scene());
+        pollster::block_on(engine.init_headless(64, 64, None)).unwrap();
+        engine.renderer.set_gpu_driven_mode(GpuDrivenMode::Off);
+        let scene = engine.scene_manager.create_active();
+        let camera = scene.add_camera(myth_scene::Camera::new_perspective(50.0, 1.0, 0.1));
+        scene.edit_node(camera).set_position(0.0, 0.0, 4.0);
+        scene.active_camera = Some(camera);
+        let mut geometry = Geometry::new_box(1.0, 1.0, 1.0);
+        let count = geometry.get_attribute("position").unwrap().count;
+        geometry.add_morph_attribute(
+            "position",
+            Attribute::new_planar(&vec![glam::Vec3::ZERO; count as usize], VertexFormat::Float32x3),
+        );
+        geometry.build_morph_storage_buffers();
+        let node = scene.spawn(geometry, myth_resources::UnlitMaterial::new(glam::Vec4::ONE), &engine.assets);
+        scene.meshes.get_mut(node).unwrap().init_morph_targets(1, count);
+        assert!(engine.render_active_scene());
+        let submitted = engine.default_view.output().unwrap();
+        // Required indirect draws cannot accept a morph target.
+        engine.renderer.set_gpu_driven_mode(GpuDrivenMode::Required);
+        assert!(!engine.render_active_scene());
+        assert_eq!(engine.default_view.output(), Some(submitted));
+        engine.renderer.set_gpu_driven_mode(GpuDrivenMode::Off);
+        assert!(engine.render_active_scene());
+        assert_eq!(engine.default_view.submission_serial(), submitted.submission_serial + 1);
+    }
 
     #[test]
     fn output_resize_and_unsubmitted_composition_do_not_edit_author_camera() {

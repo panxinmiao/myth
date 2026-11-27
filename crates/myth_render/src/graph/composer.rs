@@ -1361,7 +1361,10 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         self.render_impl(None);
     }
 
-    pub(crate) fn render_with_output(self) -> Option<crate::view::ViewOutput> {
+    /// Renders and returns the receipt for this attempt's submitted view.
+    /// A composer with no associated view instance has no view receipt.
+    #[must_use]
+    pub fn render_with_output(self) -> Option<crate::view::ViewOutput> {
         let mut output = None;
         self.render_impl(Some(&mut output));
         output
