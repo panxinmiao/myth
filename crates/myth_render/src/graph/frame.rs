@@ -2321,7 +2321,7 @@ impl RenderFrame {
         }
 
         // ── 2. Resolve frame-dependent shader variants ────────────────
-        self.resolve_scene_feature_variants(scene, feature_config);
+        self.resolve_clustered_lighting(feature_config.clustered_shading);
 
         // ── 3. Resolve GPU environment ─────────────────────────────────
         let desired_env_max_mip = resource_manager.resolve_gpu_environment(
@@ -2358,7 +2358,6 @@ impl RenderFrame {
         self.view_poses
             .begin_attempt(self.extracted_scene.scene_id, camera.camera_cut != 0);
         self.resolve_clustered_lighting(clustered_shading);
-        self.extracted_scene.scene_defines.remove("USE_SSR");
         self.extracted_scene.prepare_gpu_scene_inputs(0.0);
     }
 
@@ -2410,24 +2409,6 @@ impl RenderFrame {
             self.extracted_scene
                 .scene_variants
                 .insert(SceneFeatures::USE_CLUSTERED_SHADING);
-        }
-    }
-
-    fn resolve_scene_feature_variants(
-        &mut self,
-        scene: &Scene,
-        feature_config: RenderFrameFeatureConfig,
-    ) {
-        self.resolve_clustered_lighting(feature_config.clustered_shading);
-        let screen_space_supported = feature_config.render_path.supports_post_processing()
-            && feature_config.msaa_samples <= 1;
-
-        let ssr_enabled = screen_space_supported && scene.ssr.enabled;
-        if !ssr_enabled {
-            self.extracted_scene
-                .scene_variants
-                .remove(SceneFeatures::USE_SSR);
-            self.extracted_scene.scene_defines.remove("USE_SSR");
         }
     }
 

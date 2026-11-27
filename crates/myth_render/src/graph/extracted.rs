@@ -1735,11 +1735,6 @@ impl ExtractedScene {
         self.scene_variants.clear();
         self.add_shadow_variant();
 
-        if scene.ssr.enabled {
-            self.scene_defines.set("USE_SSR", "1");
-            self.scene_variants.insert(SceneFeatures::USE_SSR);
-        }
-
         if matches!(scene.background.mode, BackgroundMode::Procedural(_)) {
             self.scene_defines.set("USE_ATMOSPHERE_TRANSMITTANCE", "1");
         }
@@ -1766,6 +1761,7 @@ impl ExtractedScene {
             (SceneFeatures::USE_SSAO, "USE_SSAO", settings.ssao.is_some()),
             (SceneFeatures::USE_SSS, "USE_SSS", settings.ssss.is_some()),
             (SceneFeatures::USE_SSGI, "USE_SSGI", settings.ssgi.is_some()),
+            (SceneFeatures::USE_SSR, "USE_SSR", settings.ssr.is_some()),
         ] {
             self.scene_variants.set(feature, enabled);
             if enabled {

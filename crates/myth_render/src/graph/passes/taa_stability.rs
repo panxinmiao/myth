@@ -17,11 +17,9 @@ use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 
 use myth_assets::AssetServer;
-use myth_resources::buffer::CpuBufferStamp;
 use myth_resources::material::{
     AlphaMode, CanonicalMaterialBindingStamp, MaterialType, PhysicalFeatures,
 };
-use myth_resources::ssgi::SsgiQuality;
 use myth_resources::texture::TextureSource;
 use myth_resources::{
     GeometryHandle, ImageHandle, MaterialHandle, RenderableMaterialTrait, TextureHandle,
@@ -33,6 +31,7 @@ use rustc_hash::{FxHashSet, FxHasher};
 use slotmap::Key;
 
 use crate::graph::extracted::{ExtractedLight, ExtractedScene, ItemShaderFeatures, SceneFeatures};
+use crate::scene_input::ScenePassSettings;
 use crate::settings::RendererSettings;
 
 #[derive(Clone, Copy, Debug)]
@@ -152,8 +151,7 @@ pub(crate) fn signature(
     assets: &AssetServer,
     extracted: &ExtractedScene,
     settings: &RendererSettings,
-    ssao_stamp: Option<CpuBufferStamp>,
-    ssgi: Option<(SsgiQuality, CpuBufferStamp)>,
+    pass_settings: &ScenePassSettings,
 ) -> Option<StaticSceneEvidence> {
     if extracted.scene_id != scene.id()
         || !extracted.transparent_companions.is_empty()
@@ -371,8 +369,11 @@ pub(crate) fn signature(
     for light in &extracted.lights {
         hash_light(light, &mut hash)?;
     }
-    ssao_stamp.hash(&mut hash);
-    ssgi.hash(&mut hash);
+    pass_settings.ssao.as_ref().map(|s| s.stamp).hash(&mut hash);
+    pass_settings.ssgi.as_ref()
+        .map(|s| (s.quality, s.stamp)).hash(&mut hash);
+    pass_settings.ssr.as_ref()
+        .map(|s| (s.quality, s.stamp)).hash(&mut hash);
     hash_scene_settings(scene, &mut hash);
 
     let mut textures: Vec<_> = textures.into_iter().collect();
@@ -533,9 +534,6 @@ fn hash_light(light: &ExtractedLight, hash: &mut FxHasher) -> Option<()> {
 }
 
 fn hash_scene_settings(scene: &Scene, hash: &mut FxHasher) {
-    scene.ssr.enabled.hash(hash);
-    scene.ssr.quality().hash(hash);
-    scene.ssr.uniforms.stamp().hash(hash);
     scene.tone_mapping.uniforms.stamp().hash(hash);
     scene.bloom.enabled.hash(hash);
     scene.bloom.karis_average.hash(hash);
@@ -562,7 +560,7 @@ fn hash_debug(value: &impl Debug, hash: &mut FxHasher) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CpuBufferStamp, StaticSceneEvidence, signature};
+    use super::{StaticSceneEvidence, signature};
     use crate::graph::extracted::ExtractedScene;
     use crate::scene_input::ScenePassSettings;
     use crate::settings::{RenderPath, RendererSettings};
@@ -633,14 +631,13 @@ mod tests {
             );
         }
 
-        fn signature(&self, ssao_stamp: Option<CpuBufferStamp>) -> Option<StaticSceneEvidence> {
+        fn signature(&self, published: Option<&ScenePassSettings>) -> Option<StaticSceneEvidence> {
             signature(
                 &self.scene,
                 &self.assets,
                 &self.extracted,
                 &RendererSettings::default(),
-                ssao_stamp,
-                None,
+                published.unwrap_or(&ScenePassSettings::default()),
             )
         }
 
@@ -658,12 +655,12 @@ mod tests {
     fn taa_static_evidence_uses_the_published_ssao_revision() {
         let mut fixture = Fixture::new();
         fixture.scene.ssao.set_enabled(true);
-        let a = fixture.scene.ssao.uniforms.stamp();
-        let first = fixture.signature(Some(a)).unwrap().signature;
+        let a = fixture.capture_settings();
+        let first = fixture.signature(Some(&a)).unwrap().signature;
         fixture.scene.ssao.set_radius(3.0);
-        let b = fixture.scene.ssao.uniforms.stamp();
-        assert_eq!(fixture.signature(Some(a)).unwrap().signature, first);
-        assert_ne!(fixture.signature(Some(b)).unwrap().signature, first);
+        let b = fixture.capture_settings();
+        assert_eq!(fixture.signature(Some(&a)).unwrap().signature, first);
+        assert_ne!(fixture.signature(Some(&b)).unwrap().signature, first);
         assert_ne!(fixture.signature(None).unwrap().signature, first);
     }
 
@@ -690,8 +687,7 @@ mod tests {
                 &fixture.assets,
                 &fixture.extracted,
                 &RendererSettings::default(),
-                None,
-                published.ssgi.as_ref().map(|s| (s.quality, s.stamp)),
+                published,
             )
             .unwrap()
             .signature
@@ -857,8 +853,7 @@ mod tests {
             &fixture.assets,
             &fixture.extracted,
             &settings,
-            None,
-            None,
+            &ScenePassSettings::default(),
         )
         .expect("supported settings keep the CPU subset eligible");
         assert_ne!(before.signature, changed.signature);

@@ -9,7 +9,7 @@ mod render_publication {
 
     const SIDE: u32 = 128;
 
-    include!("ssgi_publication_tests.rs");
+    include!("temporal_publication_tests.rs");
 
     #[cfg(feature = "terrain")]
     #[test]
@@ -1097,6 +1097,7 @@ mod render_publication {
         scene.ssao.set_enabled(true);
         scene.ssss.set_enabled(true);
         scene.ssgi.set_enabled(true);
+        scene.ssr.set_enabled(true);
         let frame = scene.publish_frame();
         let mut extractor = OwnedViewExtractor::default();
         let packet = extractor
@@ -1114,6 +1115,16 @@ mod render_publication {
             "SSAO_Raw"
         ));
         renderer
+            .extract_view(&frame, &mut detached, &eye, &assets, FrameTime::default())
+            .unwrap()
+            .render_with_output()
+            .unwrap();
+        assert_eq!(diff(&ordinary, &renderer.readback_pixels().unwrap()), 0);
+        assert!(!graph_contains_pass(
+            renderer.context.as_ref().unwrap(),
+            "SSR_Merge"
+        ));
+        renderer
             .begin_snapshot_view(&mut detached, packet)
             .unwrap()
             .render_with_output()
@@ -1124,6 +1135,7 @@ mod render_publication {
         assert!(!graph_contains_pass(state, "SSSS_Blur_H"));
         assert!(!graph_contains_pass(state, "SSSS_Blur_V"));
         assert!(!graph_contains_pass(state, "SSGI_Raw"));
+        assert!(!graph_contains_pass(state, "SSR_Merge"));
         assert!(
             !state
                 .render_frame
@@ -1133,27 +1145,8 @@ mod render_publication {
                     crate::graph::extracted::SceneFeatures::USE_SSAO
                         | crate::graph::extracted::SceneFeatures::USE_SSS
                         | crate::graph::extracted::SceneFeatures::USE_SSGI
+                        | crate::graph::extracted::SceneFeatures::USE_SSR
                 )
-        );
-
-        drop(frame);
-        scene.ssr.set_enabled(true);
-        let unsupported = scene.publish_frame();
-        assert!(
-            extractor
-                .capture(&unsupported, &eye, &assets, FrameTime::default())
-                .is_err()
-        );
-        assert!(
-            renderer
-                .extract_view(
-                    &unsupported,
-                    &mut detached,
-                    &eye,
-                    &assets,
-                    FrameTime::default()
-                )
-                .is_err()
         );
     }
 

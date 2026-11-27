@@ -91,7 +91,6 @@ use crate::graph::core::{
     SceneBufferMaterializationFailure, SceneBufferSources, SceneDrawPrepareContext, TextureDesc,
     TextureNodeId, TransientPool, ViewResolver,
 };
-use crate::graph::extracted::SceneFeatures;
 use crate::graph::frame::{RenderFrame, RenderKey, RenderLists, ShadowLightInstance};
 use crate::graph::gpu_driven_policy::{
     GpuDrivenAutoDecision, GpuDrivenAutoDecisionReason, GpuDrivenAutoPolicy, GpuDrivenCoarseGate,
@@ -1439,12 +1438,8 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         let ssss_enabled = ssss.is_some();
         let ssgi = self.ctx.pass_settings.ssgi.as_deref();
         let ssgi_enabled = ssgi.is_some();
-        let ssr_enabled = is_high_fidelity
-            && self
-                .ctx
-                .extracted_scene
-                .scene_variants
-                .contains(SceneFeatures::USE_SSR);
+        let ssr = self.ctx.pass_settings.ssr.as_deref();
+        let ssr_enabled = ssr.is_some();
         let needs_scene_hiz = ssgi_enabled || ssr_enabled;
 
         let needs_feature_id = ssss_enabled;
@@ -2275,8 +2270,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     self.ctx.assets,
                     self.ctx.extracted_scene,
                     self.ctx.renderer_settings,
-                    ssao.map(|settings| settings.stamp),
-                    ssgi.map(|settings| (settings.quality, settings.stamp)),
+                    self.ctx.pass_settings,
                 )
                 .map(std::sync::Arc::new)
             } else {
@@ -2339,18 +2333,17 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             )
         });
 
-        let ssr_snapshot = live_scene.filter(|_| ssr_enabled).map(|scene| {
+        let ssr_snapshot = ssr.map(|settings| {
             self.ctx
                 .ssr_pass
-                .extract(
+                .extract_published(
                     self.ctx.history_registry,
                     self.ctx.scene.id(),
                     &self.ctx.camera,
                     self.ctx.render_state.temporal_serial(),
-                    &scene.ssr.uniforms,
+                    settings.uniforms,
                     (self.frame_config.width, self.frame_config.height),
                     self.ctx.resource_manager.frame_index(),
-                    self.ctx.render_state.temporal_serial() as u32,
                     ssr_trace_diagnostics,
                     GlobalStateKey::new(
                         self.ctx.render_state.id,
@@ -3546,10 +3539,10 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                             active_color = ssgi_out.merged_color;
                         }
 
-                        if ssr_enabled {
+                        if let Some(snapshot) = ssr_snapshot {
                             let ssr_out = self.ctx.ssr_pass.add_to_graph(
                                 c,
-                                ssr_snapshot.expect("SSR snapshot missing"),
+                                snapshot,
                                 active_color,
                                 scene_depth,
                                 scene_hiz.expect("SSR requires Hi-Z pyramid"),

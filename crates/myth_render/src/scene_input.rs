@@ -6,9 +6,10 @@ use crate::graph::passes::ssss::CapturedSssProfiles;
 use crate::graph::view_pose::{CurrentSkin, ExtractedSkinPoses};
 use crate::settings::RenderPath;
 use myth_assets::{AssetServer, TextureHandle};
-use myth_resources::buffer::CpuBufferStamp;
+use myth_resources::buffer::{CpuBuffer, CpuBufferStamp, GpuData};
 use myth_resources::ssao::SsaoUniforms;
 use myth_resources::ssgi::{SsgiQuality, SsgiUniforms};
+use myth_resources::ssr::{SsrQuality, SsrUniforms};
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
 use myth_scene::{Scene, SceneFrame, SceneFrameId, SceneMutationBatch, SkeletonKey};
@@ -88,20 +89,27 @@ pub(crate) struct ScenePassSettings {
     pub(crate) tone_uniforms: ToneMappingUniforms,
     pub(crate) tone_lut: Option<TextureHandle>,
     pub(crate) bloom: Option<BloomSnapshot>,
-    pub(crate) ssao: Option<Arc<CapturedSsao>>,
+    pub(crate) ssao: Option<Arc<CapturedUniforms<SsaoUniforms>>>,
     pub(crate) ssss: Option<Arc<CapturedSssProfiles>>,
-    pub(crate) ssgi: Option<Arc<CapturedSsgi>>,
+    pub(crate) ssgi: Option<Arc<CapturedUniforms<SsgiUniforms, SsgiQuality>>>,
+    pub(crate) ssr: Option<Arc<CapturedUniforms<SsrUniforms, SsrQuality>>>,
 }
 
-pub(crate) struct CapturedSsao {
-    pub(crate) uniforms: SsaoUniforms,
+pub(crate) struct CapturedUniforms<U, Q = ()> {
+    pub(crate) uniforms: U,
     pub(crate) stamp: CpuBufferStamp,
+    pub(crate) quality: Q,
 }
 
-pub(crate) struct CapturedSsgi {
-    pub(crate) uniforms: SsgiUniforms,
-    pub(crate) stamp: CpuBufferStamp,
-    pub(crate) quality: SsgiQuality,
+impl<U: GpuData + Copy, Q> CapturedUniforms<U, Q> {
+    fn capture(buffer: &CpuBuffer<U>, quality: Q) -> Arc<Self> {
+        let (stamp, uniforms) = buffer.read_stamped();
+        Arc::new(Self {
+            uniforms: *uniforms,
+            stamp,
+            quality,
+        })
+    }
 }
 
 impl ScenePassSettings {
@@ -125,38 +133,31 @@ impl ScenePassSettings {
                 .bloom
                 .enabled
                 .then(|| BloomSnapshot::from(&scene.bloom));
-            settings.ssao = scene.ssao.enabled.then(|| {
-                let (stamp, uniforms) = scene.ssao.uniforms.read_stamped();
-                Arc::new(CapturedSsao {
-                    uniforms: *uniforms,
-                    stamp,
-                })
-            });
+            settings.ssao = scene.ssao.enabled
+                .then(|| CapturedUniforms::capture(&scene.ssao.uniforms, ()));
             settings.ssss = scene.ssss.enabled.then(|| {
                 Arc::new(CapturedSssProfiles::capture(&assets.sss_registry))
             });
-            settings.ssgi = scene.ssgi.enabled.then(|| {
-                let (stamp, uniforms) = scene.ssgi.uniforms.read_stamped();
-                Arc::new(CapturedSsgi {
-                    uniforms: *uniforms,
-                    stamp,
-                    quality: scene.ssgi.quality(),
-                })
-            });
+            settings.ssgi = scene.ssgi.enabled
+                .then(|| CapturedUniforms::capture(&scene.ssgi.uniforms, scene.ssgi.quality()));
+            settings.ssr = scene.ssr.enabled
+                .then(|| CapturedUniforms::capture(&scene.ssr.uniforms, scene.ssr.quality()));
         }
         settings
     }
 
     /// A native packet can be captured before its receiving device and camera are known.
     pub(crate) fn for_view(mut self, path: RenderPath, msaa_samples: u32) -> Self {
-        if !path.supports_post_processing() {
+        let post_processing = path.supports_post_processing();
+        if !post_processing {
             self.bloom = None;
             self.ssao = None;
             self.ssss = None;
-            self.ssgi = None;
             self.tone_lut = None;
-        } else if msaa_samples > 1 {
+        }
+        if !post_processing || msaa_samples > 1 {
             self.ssgi = None;
+            self.ssr = None;
         }
         self
     }
@@ -242,9 +243,6 @@ impl ExtractedViewInputs {
             return Err(
                 "texture/procedural backgrounds and environment maps require live assets".into(),
             );
-        }
-        if scene.ssr.enabled {
-            return Err("screen-space reflections require live pass settings".into());
         }
         if (scene.outline.enabled && !scene.outline.targets.is_empty())
             || !scene.world_marker_batches().is_empty()

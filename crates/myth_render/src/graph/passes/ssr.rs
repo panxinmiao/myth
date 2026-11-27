@@ -166,6 +166,33 @@ impl SsrFeature {
         trace_diagnostics: bool,
         global_state_key: GlobalStateKey,
     ) -> SsrSnapshot {
+        let uniforms = *source_uniforms.read();
+        self.extract_published(
+            histories,
+            scene_id,
+            camera,
+            temporal_serial,
+            uniforms,
+            size,
+            renderer_frame,
+            trace_diagnostics,
+            global_state_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extract_published(
+        &mut self,
+        histories: &mut HistoryRegistry,
+        scene_id: u32,
+        camera: &RenderCamera,
+        temporal_serial: u64,
+        mut uniforms: SsrUniforms,
+        size: (u32, u32),
+        renderer_frame: u64,
+        trace_diagnostics: bool,
+        global_state_key: GlobalStateKey,
+    ) -> SsrSnapshot {
         let history_key = TemporalDomainKey::new(scene_id, camera.camera_id);
         if self.histories.get(&history_key).is_some_and(|domain| {
             renderer_frame.saturating_sub(domain.last_planned_frame) > TEMPORAL_DOMAIN_TTL_FRAMES
@@ -196,7 +223,6 @@ impl SsrFeature {
                 (id, false)
             };
 
-        let mut uniforms = *source_uniforms.read();
         let trace_resolution = ssr_trace_resolution(size.0, size.1, uniforms.denoise_params.y != 0);
         uniforms.full_resolution = glam::Vec4::new(
             size.0 as f32,

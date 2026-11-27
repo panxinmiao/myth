@@ -1812,10 +1812,9 @@ impl Renderer {
     /// Blended materials use the ordinary transparent order unless an extracted
     /// ordering provider is supplied. Material transmission requires a live view.
     /// Material textures, the color-grading LUT and joint transforms may change after this call.
-    /// The view accepts color or gradient backgrounds. Environment maps and
-    /// screen-space reflections require live inputs. Bloom, SSAO, SSSS and
-    /// SSGI use the parameters captured with the view. The receiving renderer
-    /// supplies SSGI's sampling phase and history.
+    /// The view accepts color or gradient backgrounds. Environment maps require
+    /// live inputs. Bloom, SSAO, SSSS, SSGI and SSR use captured parameters.
+    /// The receiving renderer supplies the sampling phase and temporal histories.
     /// Formal terrain surfaces use this renderer's current complete cut and morph
     /// phase. A live render prepares a cold or changed cut. Streamed terrain
     /// attachments require a live view.
