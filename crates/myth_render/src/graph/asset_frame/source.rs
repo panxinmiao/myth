@@ -743,12 +743,68 @@ fn still_selected<H: Key, T>(storage: &AssetStorage<H, T>, retained: &Selection<
 /// The ordinary composer borrows live mesh assets but freezes the environment's
 /// sampled images before returning to the caller. The same handles must select
 /// the same generations if they are also used by a material in this graph.
+#[derive(Default)]
 pub(crate) struct ViewTextureSelection {
-    textures: Arc<Selection<TextureHandle, Texture>>,
-    images: Arc<ExtractedImages>,
+    textures: ViewAssets<TextureHandle, Texture>,
+    images: ViewAssets<ImageHandle, Image>,
+}
+
+/// Extra sources can be registered on a composer without copying the base
+/// selection shared by other views. The first capture owns each handle.
+pub(crate) struct ViewAssets<H: Key, T> {
+    base: Arc<Selection<H, T>>,
+    additional: Option<Box<Selection<H, T>>>,
+}
+
+impl<H: Key, T> Default for ViewAssets<H, T> {
+    fn default() -> Self {
+        Self::from(Arc::default())
+    }
+}
+
+impl<H: Key, T> From<Arc<Selection<H, T>>> for ViewAssets<H, T> {
+    fn from(base: Arc<Selection<H, T>>) -> Self {
+        Self { base, additional: None }
+    }
+}
+
+impl<H: Key, T> ViewAssets<H, T> {
+    fn get(&self, handle: &H) -> Option<&AssetSnapshot<H, T>> {
+        self.base.get(handle).or_else(|| self.additional.as_ref()?.get(handle))
+    }
+
+    fn contains_key(&self, handle: &H) -> bool {
+        self.get(handle).is_some()
+    }
+
+    fn insert(&mut self, handle: H, snapshot: AssetSnapshot<H, T>) {
+        self.additional.get_or_insert_with(Box::default).insert(handle, snapshot);
+    }
 }
 
 impl ViewTextureSelection {
+    pub(crate) fn extend(&mut self, source: &AssetServer, handles: &[TextureHandle]) {
+        let before = source.textures.global_version();
+        let textures = select(
+            &source.textures,
+            handles.iter().copied().filter(|h| !self.textures.contains_key(h)),
+        );
+        for (handle, mut descriptor) in textures {
+            if let Some(texture) = descriptor.loaded() {
+                let image = texture.asset().image;
+                if !self.images.contains_key(&image) {
+                    self.images.insert(image, source.images.snapshot_image(image));
+                }
+            }
+            if source.textures.global_version() != before
+                && source.textures.get_version_and_identity(handle) != stamp(&descriptor)
+            {
+                descriptor = AssetSnapshot::unavailable(handle);
+            }
+            self.textures.insert(handle, descriptor);
+        }
+    }
+
     pub(crate) fn capture(
         source: &AssetServer,
         handles: impl Iterator<Item = TextureHandle>,
@@ -772,7 +828,7 @@ impl ViewTextureSelection {
                 }
             }
         }
-        Some(Self { textures, images })
+        Some(Self { textures: textures.into(), images: images.into() })
     }
 }
 
@@ -840,7 +896,7 @@ impl<'a> RenderAssetSource<'a> {
 
 pub(crate) enum AssetRead<'a, H: Key, T> {
     Live(&'a AssetStorage<H, T>),
-    WithSelection(&'a AssetStorage<H, T>, &'a Selection<H, T>),
+    WithSelection(&'a AssetStorage<H, T>, &'a ViewAssets<H, T>),
     Selection(&'a Selection<H, T>),
 }
 
@@ -854,16 +910,16 @@ impl<H: Key, T> AssetRead<'_, H, T> {
     }
 
     pub(crate) fn get_entry_with_identity(&self, handle: H) -> Option<(Arc<T>, u32, u64)> {
-        match self {
-            Self::Live(storage) => storage.get_entry_with_identity(handle),
-            Self::WithSelection(storage, selected) if !selected.contains_key(&handle) => {
-                storage.get_entry_with_identity(handle)
-            }
-            Self::WithSelection(_, selected) | Self::Selection(selected) => {
-                let entry = selected.get(&handle)?.loaded()?;
-                Some((Arc::clone(entry.asset()), entry.version(), entry.identity()))
-            }
-        }
+        let selected = match self {
+            Self::Live(storage) => return storage.get_entry_with_identity(handle),
+            Self::WithSelection(storage, sources) => match sources.get(&handle) {
+                Some(selected) => selected,
+                None => return storage.get_entry_with_identity(handle),
+            },
+            Self::Selection(sources) => sources.get(&handle)?,
+        };
+        let entry = selected.loaded()?;
+        Some((Arc::clone(entry.asset()), entry.version(), entry.identity()))
     }
 
     pub(crate) fn snapshot_batched(&self, handles: &[H], out: &mut Vec<AssetSnapshot<H, T>>) {

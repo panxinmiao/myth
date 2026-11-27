@@ -81,6 +81,14 @@ impl<'a> SceneInput<'a> {
         self.publication.frame().mutations()
     }
 
+    pub(crate) fn freeze_additional_textures(&mut self, assets: &AssetServer, handles: &[TextureHandle]) {
+        if !handles.is_empty() {
+            self.environment_textures
+                .get_or_insert_with(ViewTextureSelection::default)
+                .extend(assets, handles);
+        }
+    }
+
     pub(crate) fn freeze_environment_textures(
         &mut self,
         assets: &AssetServer,
