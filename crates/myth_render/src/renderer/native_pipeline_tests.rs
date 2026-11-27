@@ -368,7 +368,7 @@ mod native_pipeline {
                 if tick == 4 {
                     // Reject view 1 after the supported view 0 has been visited.
                     let mut invalid = cameras[1];
-                    invalid.aa_mode = myth_resources::AntiAliasingMode::TAA(Default::default());
+                    invalid.near = f32::NAN;
                     let [a, b] = &mut views;
                     assert!(
                         renderer
@@ -713,7 +713,7 @@ mod native_pipeline {
         let reader = palette_reader(renderer.device().unwrap(), 0);
         let [camera, second_camera] = cameras();
         let mut invalid = second_camera;
-        invalid.aa_mode = myth_resources::AntiAliasingMode::TAA(Default::default());
+        invalid.near = f32::NAN;
         let mut primary = ViewInstance::new();
         let mut secondary = ViewInstance::new();
         let mut a = PipelineScene::new();

@@ -83,6 +83,7 @@ impl Deref for SceneInput<'_> {
 /// Scene-authored pass parameters captured before handing the view to the renderer.
 #[derive(Clone, Default)]
 pub(crate) struct ScenePassSettings {
+    pub(crate) taa_static_candidate: bool,
     #[cfg(feature = "terrain")]
     pub(crate) origin_epoch: u64,
     pub(crate) sky: SkyboxParamsUniforms,
@@ -179,6 +180,8 @@ impl ScenePassSettings {
             settings.sky = *scene.background.uniforms.read();
         }
         if path.supports_post_processing() {
+            settings.taa_static_candidate =
+                crate::graph::passes::taa_stability::static_candidate(scene);
             settings.tone_mode = scene.tone_mapping.mode;
             settings.tone_uniforms = *scene.tone_mapping.uniforms.read();
             settings.tone_lut = scene.tone_mapping.lut_texture;

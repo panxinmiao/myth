@@ -2252,11 +2252,10 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             // supported here run after TAA and never enter its clean history.
             let static_evidence = if !self.ctx.shader_manager.has_template_overrides()
                 && self.gpu_local_light_hook.is_none()
-                && let Some(scene) = live_scene
             {
                 super::passes::taa_stability::signature(
-                    scene,
                     self.ctx.assets,
+                    frame_assets,
                     self.ctx.extracted_scene,
                     self.ctx.renderer_settings,
                     self.ctx.pass_settings,

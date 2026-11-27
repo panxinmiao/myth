@@ -10,6 +10,7 @@ mod render_publication {
     const SIDE: u32 = 128;
 
     include!("temporal_publication_tests.rs");
+    include!("taa_publication_tests.rs");
 
     #[cfg(feature = "terrain")]
     #[test]
@@ -1069,6 +1070,8 @@ mod render_publication {
         let eye = camera(0.0);
         let mut live = ViewInstance::new();
         let mut detached = ViewInstance::new();
+        // BasicForward presents unjittered color even when the receiving view requests TAA.
+        detached.camera_settings.aa_mode = Some(AntiAliasingMode::TAA(Default::default()));
         let mut baseline: Option<Vec<u8>> = None;
         for enabled in [false, true] {
             scene.bloom.set_enabled(enabled);
@@ -1132,6 +1135,7 @@ mod render_publication {
         assert_eq!(diff(&ordinary, &renderer.readback_pixels().unwrap()), 0);
         let state = renderer.context.as_ref().unwrap();
         assert!(!graph_contains_pass(state, "SSAO_Raw"));
+        assert!(!graph_contains_pass(state, "TAA_Resolve"));
         assert!(!graph_contains_pass(state, "SSSS_Blur_H"));
         assert!(!graph_contains_pass(state, "SSSS_Blur_V"));
         assert!(!graph_contains_pass(state, "SSGI_Raw"));

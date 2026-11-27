@@ -30,6 +30,7 @@ use myth_scene::light::LightKind;
 use rustc_hash::{FxHashSet, FxHasher};
 use slotmap::Key;
 
+use crate::graph::asset_frame::RenderAssetSource;
 use crate::graph::extracted::{ExtractedLight, ExtractedScene, ItemShaderFeatures, SceneFeatures};
 use crate::scene_input::ScenePassSettings;
 use crate::settings::RendererSettings;
@@ -140,37 +141,44 @@ impl StaticSceneEvidence {
     }
 }
 
-/// Returns a non-cryptographic fingerprint of the supported CPU input subset.
-///
-/// This intentionally scans unique materials, geometry attributes and lights;
-/// existing Scene/RenderWorld/storage cursors alone omit light components and
-/// interior material uniform changes. Immutable byte owners are identified by
-/// their loaded storage identity/version rather than rehashing mesh/image MBs.
-pub(crate) fn signature(
-    scene: &Scene,
-    assets: &AssetServer,
-    extracted: &ExtractedScene,
-    settings: &RendererSettings,
-    pass_settings: &ScenePassSettings,
-) -> Option<StaticSceneEvidence> {
-    if extracted.scene_id != scene.id()
-        || !extracted.transparent_companions.is_empty()
+/// The publisher can reject unsupported author features without scanning draw rows,
+/// lights or asset contents. Only a receiving TAA view examines those inputs.
+pub(crate) fn static_candidate(scene: &Scene) -> bool {
+    let mutations = scene.render_mutations();
+    if mutations.requires_full_rebuild
+        || mutations.untracked_storage_mutation
         || !scene.skins.is_empty()
         || !scene.skeleton_pool.is_empty()
         || !scene.morph_weights.is_empty()
         || !scene.animation_mixers.is_empty()
         || !scene.world_marker_batches().is_empty()
         || !scene.helper_batches().is_empty()
-        || extracted.scene_variants.contains(SceneFeatures::USE_SSS)
     {
-        return None;
+        return false;
     }
     #[cfg(feature = "3dgs")]
     if !scene.gaussian_instances.is_empty() {
-        return None;
+        return false;
     }
     #[cfg(feature = "terrain")]
     if !scene.terrain_instances.is_empty() {
+        return false;
+    }
+    true
+}
+
+/// Fingerprints the effective renderer settings and frozen input generations of a TAA view.
+pub(crate) fn signature(
+    assets: &AssetServer,
+    source: RenderAssetSource<'_>,
+    extracted: &ExtractedScene,
+    settings: &RendererSettings,
+    passes: &ScenePassSettings,
+) -> Option<StaticSceneEvidence> {
+    if !passes.taa_static_candidate
+        || !extracted.transparent_companions.is_empty()
+        || extracted.scene_variants.contains(SceneFeatures::USE_SSS)
+    {
         return None;
     }
 
@@ -186,14 +194,14 @@ pub(crate) fn signature(
     let mut hash = FxHasher::default();
     epochs.hash(&mut hash);
     hash_debug(settings, &mut hash);
-    scene.id().hash(&mut hash);
-    scene.shader_defines().compute_hash().hash(&mut hash);
+    bytemuck::bytes_of(&passes.sky).hash(&mut hash);
+    passes.tone_mode.hash(&mut hash);
+    bytemuck::bytes_of(&passes.tone_uniforms).hash(&mut hash);
+    passes.tone_lut.hash(&mut hash);
+    passes.bloom.hash(&mut hash);
+    extracted.scene_id.hash(&mut hash);
     extracted.scene_defines.compute_hash().hash(&mut hash);
     extracted.scene_variants.bits().hash(&mut hash);
-    let mutations = scene.render_mutations();
-    if mutations.requires_full_rebuild || mutations.untracked_storage_mutation {
-        return None;
-    }
 
     let mut geometries = FxHashSet::default();
     let mut materials = FxHashSet::default();
@@ -229,7 +237,7 @@ pub(crate) fn signature(
     let mut geometries: Vec<_> = geometries.into_iter().collect();
     geometries.sort_unstable_by_key(|handle| handle.data().as_ffi());
     for handle in geometries {
-        let (geometry, version, identity) = assets.geometries.get_entry_with_identity(handle)?;
+        let (geometry, version, identity) = source.geometries().get_entry_with_identity(handle)?;
         if geometry.topology != wgpu::PrimitiveTopology::TriangleList
             || geometry.has_morph_targets()
             || !geometry.morph_attributes.is_empty()
@@ -303,10 +311,15 @@ pub(crate) fn signature(
         | PhysicalFeatures::ANISOTROPY
         | PhysicalFeatures::SSR;
     for handle in materials {
-        let (material, version, identity) = assets.materials.get_entry_with_identity(handle)?;
+        let (material, version, identity) = source.materials().get_entry_with_identity(handle)?;
         let mut sources = Vec::new();
         let stamp = {
-            let _publication = material.try_read_publication()?;
+            let publication = material.try_read_publication()?;
+            // The selected Material owner can still receive interior edits. Only its
+            // captured revision describes the recipe that this view will actually draw.
+            if !source.material_revision_matches(handle, publication.revision()) {
+                return None;
+            }
             let MaterialType::Physical(physical) = &material.data else {
                 return None;
             };
@@ -361,29 +374,40 @@ pub(crate) fn signature(
         material_rechecks.push((material, stamp));
     }
 
-    hash_environment_and_background(scene, extracted, &mut textures, &mut hash)?;
-    // Light components deliberately bypass SceneMutationCursor. Include all
-    // authored lights plus the derived, filtered payload actually extracted.
-    hash_debug(&scene.lights, &mut hash);
+    hash_environment_and_background(extracted, &mut textures, &mut hash)?;
     extracted.lights.len().hash(&mut hash);
     for light in &extracted.lights {
         hash_light(light, &mut hash)?;
     }
-    pass_settings.ssao.as_ref().map(|s| s.stamp).hash(&mut hash);
-    pass_settings.ssgi.as_ref()
-        .map(|s| (s.quality, s.stamp)).hash(&mut hash);
-    pass_settings.ssr.as_ref()
-        .map(|s| (s.quality, s.stamp)).hash(&mut hash);
-    hash_scene_settings(scene, &mut hash);
+    passes.ssao.as_ref().map(|ssao| ssao.stamp).hash(&mut hash);
+    passes
+        .ssgi
+        .as_ref()
+        .map(|ssgi| (ssgi.quality, ssgi.stamp))
+        .hash(&mut hash);
+    passes
+        .ssr
+        .as_ref()
+        .map(|ssr| (ssr.quality, ssr.stamp))
+        .hash(&mut hash);
 
     let mut textures: Vec<_> = textures.into_iter().collect();
     textures.sort_unstable_by_key(|handle| handle.data().as_ffi());
     let mut recorded_images = FxHashSet::default();
     for handle in textures {
-        let (texture, version, identity) = assets.textures.get_entry_with_identity(handle)?;
+        let (texture, version, identity) = source.textures().get_entry_with_identity(handle)?;
         let (image, image_version, image_identity) =
-            assets.images.get_entry_with_identity(texture.image)?;
-        if image.is_dynamic() || image.data()?.is_empty() {
+            source.images().get_entry_with_identity(texture.image)?;
+        // Publication freezes dynamic pixels into a different immutable allocation.
+        // Only the original immutable image owner qualifies for stationary sampling.
+        if image.is_dynamic()
+            || image.data()?.is_empty()
+            || (source.is_extracted()
+                && assets
+                    .images
+                    .get(texture.image)
+                    .is_none_or(|original| !std::sync::Arc::ptr_eq(&image, &original)))
+        {
             return None;
         }
         evidence.textures.push(AssetEntryEvidence {
@@ -457,40 +481,36 @@ fn require_asset_texture(
 }
 
 fn hash_environment_and_background(
-    scene: &Scene,
     extracted: &ExtractedScene,
     textures: &mut FxHashSet<TextureHandle>,
     hash: &mut FxHasher,
 ) -> Option<()> {
-    for environment in [&scene.environment, &extracted.envvironment] {
-        hash_floats(&[environment.intensity, environment.rotation], hash)?;
-        hash_floats(&environment.ambient.to_array(), hash)?;
-        hash_debug(environment, hash);
-        if let Some(source) = environment.source_env_map() {
+    let environment = &extracted.envvironment;
+    hash_floats(&[environment.intensity, environment.rotation], hash)?;
+    hash_floats(&environment.ambient.to_array(), hash)?;
+    hash_debug(environment, hash);
+    if let Some(source) = environment.source_env_map() {
+        require_asset_texture(*source, textures)?;
+    }
+    let background = &extracted.background;
+    match background {
+        BackgroundMode::Procedural(_) => return None,
+        BackgroundMode::Texture {
+            source,
+            rotation,
+            intensity,
+            ..
+        } => {
+            hash_floats(&[*rotation, *intensity], hash)?;
             require_asset_texture(*source, textures)?;
         }
-    }
-    for background in [&scene.background.mode, &extracted.background] {
-        match background {
-            BackgroundMode::Procedural(_) => return None,
-            BackgroundMode::Texture {
-                source,
-                rotation,
-                intensity,
-                ..
-            } => {
-                hash_floats(&[*rotation, *intensity], hash)?;
-                require_asset_texture(*source, textures)?;
-            }
-            BackgroundMode::Color(color) => hash_floats(&color.to_array(), hash)?,
-            BackgroundMode::Gradient { top, bottom } => {
-                hash_floats(&top.to_array(), hash)?;
-                hash_floats(&bottom.to_array(), hash)?;
-            }
+        BackgroundMode::Color(color) => hash_floats(&color.to_array(), hash)?,
+        BackgroundMode::Gradient { top, bottom } => {
+            hash_floats(&top.to_array(), hash)?;
+            hash_floats(&bottom.to_array(), hash)?;
         }
-        hash_debug(background, hash);
     }
-    scene.background.uniforms.stamp().hash(hash);
+    hash_debug(background, hash);
     Some(())
 }
 
@@ -533,15 +553,6 @@ fn hash_light(light: &ExtractedLight, hash: &mut FxHasher) -> Option<()> {
     Some(())
 }
 
-fn hash_scene_settings(scene: &Scene, hash: &mut FxHasher) {
-    scene.tone_mapping.uniforms.stamp().hash(hash);
-    scene.bloom.enabled.hash(hash);
-    scene.bloom.karis_average.hash(hash);
-    scene.bloom.max_mip_levels().hash(hash);
-    scene.bloom.upsample_uniforms.stamp().hash(hash);
-    scene.bloom.composite_uniforms.stamp().hash(hash);
-}
-
 fn hash_floats(values: &[f32], hash: &mut FxHasher) -> Option<()> {
     if values.iter().any(|value| !value.is_finite()) {
         return None;
@@ -561,6 +572,7 @@ fn hash_debug(value: &impl Debug, hash: &mut FxHasher) {
 #[cfg(test)]
 mod tests {
     use super::{StaticSceneEvidence, signature};
+    use crate::graph::asset_frame::{ExtractedAssets, RenderAssetSource};
     use crate::graph::extracted::ExtractedScene;
     use crate::scene_input::ScenePassSettings;
     use crate::settings::{RenderPath, RendererSettings};
@@ -631,13 +643,13 @@ mod tests {
             );
         }
 
-        fn signature(&self, published: Option<&ScenePassSettings>) -> Option<StaticSceneEvidence> {
+        fn published_evidence(&self, published: &ScenePassSettings) -> Option<StaticSceneEvidence> {
             signature(
-                &self.scene,
                 &self.assets,
+                (&self.assets).into(),
                 &self.extracted,
                 &RendererSettings::default(),
-                published.unwrap_or(&ScenePassSettings::default()),
+                published,
             )
         }
 
@@ -646,7 +658,7 @@ mod tests {
         }
 
         fn evidence(&self) -> StaticSceneEvidence {
-            self.signature(None)
+            self.published_evidence(&self.capture_settings())
                 .expect("ordinary physical mesh with resident static CPU assets must qualify")
         }
     }
@@ -654,14 +666,14 @@ mod tests {
     #[test]
     fn taa_static_evidence_uses_the_published_ssao_revision() {
         let mut fixture = Fixture::new();
+        let off = fixture.capture_settings();
         fixture.scene.ssao.set_enabled(true);
         let a = fixture.capture_settings();
-        let first = fixture.signature(Some(&a)).unwrap().signature;
+        let first = fixture.published_evidence(&a).unwrap().signature;
         fixture.scene.ssao.set_radius(3.0);
-        let b = fixture.capture_settings();
-        assert_eq!(fixture.signature(Some(&a)).unwrap().signature, first);
-        assert_ne!(fixture.signature(Some(&b)).unwrap().signature, first);
-        assert_ne!(fixture.signature(None).unwrap().signature, first);
+        assert_eq!(fixture.published_evidence(&a).unwrap().signature, first);
+        assert_ne!(fixture.evidence().signature, first);
+        assert_ne!(fixture.published_evidence(&off).unwrap().signature, first);
     }
 
     #[test]
@@ -675,7 +687,7 @@ mod tests {
         let published = fixture.capture_settings();
         fixture.extracted.set_post_process_variants(&published);
         fixture.scene.ssss.set_enabled(false);
-        assert!(fixture.signature(None).is_none());
+        assert!(fixture.published_evidence(&published).is_none());
     }
 
     #[test]
@@ -683,8 +695,8 @@ mod tests {
         let mut fixture = Fixture::new();
         let evidence = |fixture: &Fixture, published: &ScenePassSettings| {
             signature(
-                &fixture.scene,
                 &fixture.assets,
+                (&fixture.assets).into(),
                 &fixture.extracted,
                 &RendererSettings::default(),
                 published,
@@ -716,16 +728,26 @@ mod tests {
     fn taa_static_evidence_excludes_frame_local_transparent_draws() {
         let mut fixture = Fixture::new();
         let material = Material::new_unlit(Vec4::ONE);
-        material.as_unlit().unwrap().set_alpha_mode(myth_resources::AlphaMode::Blend);
+        material
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(myth_resources::AlphaMode::Blend);
         let material = fixture.assets.materials.add(material);
         let before = fixture.evidence();
-        fixture.extracted.transparent_companions = fixture.extracted
-            .capture_transparent_companions(&fixture.assets, &[crate::TransparentCompanion {
-                source: fixture.mesh,
-                material,
-            }]);
+        fixture.extracted.transparent_companions =
+            fixture.extracted.capture_transparent_companions(
+                &fixture.assets,
+                &[crate::TransparentCompanion {
+                    source: fixture.mesh,
+                    material,
+                }],
+            );
         assert_eq!(fixture.extracted.transparent_companions.len(), 1);
-        assert!(fixture.signature(None).is_none());
+        assert!(
+            fixture
+                .published_evidence(&fixture.capture_settings())
+                .is_none()
+        );
         fixture.extracted.transparent_companions.clear();
         assert_eq!(fixture.evidence().signature, before.signature);
     }
@@ -748,7 +770,54 @@ mod tests {
         assert!(after.assets_still_match(&fixture.assets));
         let _writer = material.publication_gate().write();
         assert!(!after.assets_still_match(&fixture.assets));
-        assert!(fixture.signature(None).is_none());
+        assert!(
+            fixture
+                .published_evidence(&fixture.capture_settings())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn selected_material_edits_and_frozen_video_cannot_certify_static_coverage() {
+        let mut fixture = Fixture::new();
+        let published = fixture.capture_settings();
+        let select = |fixture: &Fixture| {
+            ExtractedAssets::capture(
+                &fixture.assets,
+                &fixture.extracted.render_items,
+                &[],
+                None,
+                &mut Default::default(),
+                None,
+            )
+            .unwrap()
+        };
+        let evidence = |fixture: &Fixture, selected: &ExtractedAssets| {
+            signature(
+                &fixture.assets,
+                RenderAssetSource::Extracted(selected),
+                &fixture.extracted,
+                &RendererSettings::default(),
+                &published,
+            )
+        };
+        let selected = select(&fixture);
+        assert_eq!(
+            evidence(&fixture, &selected).unwrap().signature,
+            fixture.evidence().signature
+        );
+        let material = fixture.assets.materials.get(fixture.material).unwrap();
+        material.as_physical().unwrap().set_emissive_intensity(2.0);
+        assert!(evidence(&fixture, &selected).is_none());
+        assert!(evidence(&fixture, &select(&fixture)).is_some());
+
+        let video = fixture
+            .assets
+            .create_dynamic_texture("video", 1, 1, vec![255; 4], ColorSpace::Srgb, false)
+            .unwrap();
+        material.as_physical().unwrap().set_map(Some(video));
+        fixture.refresh();
+        assert!(evidence(&fixture, &select(&fixture)).is_none());
     }
 
     #[test]
@@ -816,7 +885,11 @@ mod tests {
             .as_physical()
             .unwrap()
             .set_map(Some(dynamic));
-        assert!(fixture.signature(None).is_none());
+        assert!(
+            fixture
+                .published_evidence(&fixture.capture_settings())
+                .is_none()
+        );
 
         fixture
             .assets
@@ -827,7 +900,11 @@ mod tests {
             )
             .unwrap();
         fixture.refresh();
-        assert!(fixture.signature(None).is_none());
+        assert!(
+            fixture
+                .published_evidence(&fixture.capture_settings())
+                .is_none()
+        );
 
         fixture
             .assets
@@ -837,7 +914,11 @@ mod tests {
         fixture.refresh();
         assert!(fixture.evidence().assets_still_match(&fixture.assets));
         fixture.scene.set_morph_weights(fixture.mesh, vec![1.0]);
-        assert!(fixture.signature(None).is_none());
+        assert!(
+            fixture
+                .published_evidence(&fixture.capture_settings())
+                .is_none()
+        );
     }
 
     #[test]
@@ -849,11 +930,11 @@ mod tests {
             ..RendererSettings::default()
         };
         let changed = signature(
-            &fixture.scene,
             &fixture.assets,
+            (&fixture.assets).into(),
             &fixture.extracted,
             &settings,
-            &ScenePassSettings::default(),
+            &fixture.capture_settings(),
         )
         .expect("supported settings keep the CPU subset eligible");
         assert_ne!(before.signature, changed.signature);
@@ -868,6 +949,10 @@ mod tests {
             .update(fixture.geometry, geometry)
             .unwrap();
         fixture.refresh();
-        assert!(fixture.signature(None).is_none());
+        assert!(
+            fixture
+                .published_evidence(&fixture.capture_settings())
+                .is_none()
+        );
     }
 }

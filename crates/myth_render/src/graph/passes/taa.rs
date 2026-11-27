@@ -111,6 +111,12 @@ struct TaaPipelineResources {
 struct TaaHistoryDomain {
     set_id: HistorySetId,
     last_planned_frame: u64,
+    // The registry swaps these same banks only when both TAA outputs are submitted.
+    accumulation: [TaaAccumulation; 2],
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct TaaAccumulation {
     last_temporal_serial: u64,
     last_view_projection: glam::Mat4,
     last_actual_motion_serial: u64,
@@ -205,12 +211,7 @@ impl TaaFeature {
                 TaaHistoryDomain {
                     set_id: id,
                     last_planned_frame: renderer_frame,
-                    last_temporal_serial: temporal_serial,
-                    last_view_projection: view_projection,
-                    last_actual_motion_serial: 0,
-                    motion_recovery: false,
-                    last_scene_signature: None,
-                    static_frames: 0,
+                    accumulation: [TaaAccumulation::default(); 2],
                 },
             );
             id
@@ -243,10 +244,21 @@ impl TaaFeature {
             camera_cut,
         );
         let reject_history = camera_cut || !history.valid;
-        let domain = self
+        let banks = &mut self
             .histories
             .get_mut(&key)
-            .expect("planned TAA history domain must exist");
+            .expect("planned TAA history domain must exist")
+            .accumulation;
+        let write_bank = usize::from(history.commit.write_bank);
+        let mut domain = if reject_history {
+            TaaAccumulation {
+                last_temporal_serial: temporal_serial,
+                last_view_projection: view_projection,
+                ..Default::default()
+            }
+        } else {
+            banks[1 - write_bank]
+        };
         let new_serial = domain.last_temporal_serial != temporal_serial;
         let unchanged = scene_signature.is_some()
             && scene_signature == domain.last_scene_signature
@@ -266,17 +278,7 @@ impl TaaFeature {
             };
         }
         domain.last_scene_signature = scene_signature;
-        if reject_history {
-            // An invalid bank cannot carry a useful movement-recovery signal.
-            // Repeated plans in one serial must not turn camera edits into an
-            // extra temporal step, even when graph construction is retried.
-            domain.last_actual_motion_serial = 0;
-            domain.motion_recovery = false;
-            if domain.last_temporal_serial != temporal_serial {
-                domain.last_temporal_serial = temporal_serial;
-                domain.last_view_projection = view_projection;
-            }
-        } else if domain.last_temporal_serial != temporal_serial {
+        if new_serial {
             if temporal_serial < domain.last_temporal_serial {
                 domain.last_actual_motion_serial = 0;
                 domain.motion_recovery = false;
@@ -291,6 +293,7 @@ impl TaaFeature {
             domain.last_temporal_serial = temporal_serial;
             domain.last_view_projection = view_projection;
         }
+        banks[write_bank] = domain;
 
         let mut params = [0.0; 40];
         // Eight ordinary frames clear motion history before progressive
@@ -670,6 +673,15 @@ mod tests {
         }
         let retry = run(&mut feature, &mut registry, &camera, 40, Some(11));
         assert_eq!(retry.params[1], last_weight);
+        // A failed attempt at the next serial cannot reset the committed camera
+        // or scene evidence used by a retry of this same temporal sample.
+        let mut abandoned_camera = camera.clone();
+        abandoned_camera.view_matrix = glam::Mat4::from_translation(glam::Vec3::X);
+        let abandoned = run(&mut feature, &mut registry, &abandoned_camera, 41, Some(99));
+        assert_eq!(abandoned.params[3] as u32 & 8, 0);
+        let retried = run(&mut feature, &mut registry, &camera, 41, Some(11));
+        assert_ne!(retried.params[3] as u32 & 8, 0);
+        assert!(retried.params[1] >= last_weight);
         let changed = run(&mut feature, &mut registry, &camera, 41, Some(12));
         assert_eq!(changed.params[3] as u32 & 8, 0);
         commit(&mut registry, &changed);

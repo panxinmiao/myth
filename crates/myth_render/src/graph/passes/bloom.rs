@@ -37,6 +37,7 @@
 //! ```
 
 use std::mem::size_of;
+use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
 use crate::HDR_TEXTURE_FORMAT;
@@ -67,6 +68,15 @@ pub struct BloomSnapshot {
     composite: CompositeUniforms,
     karis_average: bool,
     max_mip_levels: u32,
+}
+
+impl Hash for BloomSnapshot {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        bytemuck::bytes_of(&self.upsample).hash(state);
+        bytemuck::bytes_of(&self.composite).hash(state);
+        self.karis_average.hash(state);
+        self.max_mip_levels.hash(state);
+    }
 }
 
 impl From<&BloomSettings> for BloomSnapshot {

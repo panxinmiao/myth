@@ -1805,6 +1805,7 @@ impl Renderer {
     ///
     /// Views of the same scene publication share its current skeletal pose.
     /// Each view keeps the last submitted pose of the skeletons and morph meshes it drew.
+    /// High-fidelity TAA resolves with this view's jitter and last submitted color and depth.
     /// Successive extractions reuse unchanged material parameters and pipeline
     /// state. Each extraction selects the texture and image versions it needs.
     /// CPU-direct meshes can use skinning and morph targets with CPU-backed
@@ -2201,16 +2202,6 @@ impl Renderer {
         if self.settings.gpu_driven != GpuDrivenMode::Off {
             return Err(myth_core::Error::General(
                 "independent view extraction requires CPU-direct submission".into(),
-            ));
-        }
-        if view
-            .camera_settings
-            .aa_mode
-            .unwrap_or(sample.aa_mode)
-            .is_taa()
-        {
-            return Err(myth_core::Error::General(
-                "independent view extraction does not support temporal antialiasing yet".into(),
             ));
         }
         #[cfg(feature = "debug_view")]

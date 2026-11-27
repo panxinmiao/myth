@@ -737,6 +737,16 @@ impl<'a> From<&'a AssetServer> for RenderAssetSource<'a> {
 }
 
 impl<'a> RenderAssetSource<'a> {
+    pub(crate) fn material_revision_matches(self, handle: MaterialHandle, revision: u64) -> bool {
+        match self {
+            Self::Live(_) => true,
+            Self::Extracted(frame) => frame
+                .recipes
+                .get(&handle)
+                .is_some_and(|entry| entry.generation.publication_revision == revision),
+        }
+    }
+
     pub(crate) fn recipe(self, handle: MaterialHandle) -> Option<&'a PlannedMaterialRecipe> {
         match self {
             Self::Live(_) => None,
@@ -778,6 +788,16 @@ pub(crate) enum AssetRead<'a, H: Key, T> {
 }
 
 impl<H: Key, T> AssetRead<'_, H, T> {
+    pub(crate) fn get_entry_with_identity(&self, handle: H) -> Option<(Arc<T>, u32, u64)> {
+        match self {
+            Self::Live(storage) => storage.get_entry_with_identity(handle),
+            Self::Selection(selected) => {
+                let entry = selected.get(&handle)?.loaded()?;
+                Some((Arc::clone(entry.asset()), entry.version(), entry.identity()))
+            }
+        }
+    }
+
     pub(crate) fn snapshot_batched(&self, handles: &[H], out: &mut Vec<AssetSnapshot<H, T>>) {
         match self {
             Self::Live(s) => s.snapshot_batched(handles, out),
