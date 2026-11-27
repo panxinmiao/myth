@@ -2430,16 +2430,7 @@ impl Renderer {
             .map_or(0, |view| view.id().as_u128());
         state.settle_view_rebinds();
         state.activate_view(view_key);
-        // The live composer keeps its existing per-(scene, camera) temporal cache.
-        // An independently extracted attempt can be abandoned after its scene has advanced.
-        let committed_scene = if INDEPENDENT {
-            view_attempt
-                .0
-                .as_deref()
-                .and_then(ViewInstance::committed_scene)
-        } else {
-            None
-        };
+        let committed_scene = view_attempt.0.as_deref().and_then(ViewInstance::committed_scene);
         state.bind_view_domain(assets, scene.id(), committed_scene);
         state.begin_graph(self.settings.gpu_driven, frame_time);
         state.set_view_msaa(&camera);

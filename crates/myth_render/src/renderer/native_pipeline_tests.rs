@@ -771,10 +771,20 @@ mod native_pipeline {
             (4, "dropped namespace rebind"),
             (5, "dropped single-view scene rebind"),
             (6, "batch target acquisition failure"),
+            (7, "abandoned ordinary scene rebind"),
+            (8, "abandoned ordinary namespace rebind"),
         ] {
             let before = primary.output();
             b.update(20 + tick);
-            if tick == 4 {
+            if tick >= 7 {
+                let (scene, assets) = if tick == 7 {
+                    (&mut b.scene, &a.assets)
+                } else {
+                    (&mut a.scene, &b.assets)
+                };
+                let frame = scene.publish_frame();
+                drop(renderer.begin_view(&frame, &mut primary, &camera, assets, FrameTime::default()).unwrap());
+            } else if tick == 4 {
                 let frame = a.scene.publish_frame();
                 drop(
                     renderer
