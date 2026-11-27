@@ -462,13 +462,13 @@ fn import_scene_lighting(
     }
 }
 
-type TransparentOrderProvider<'a> = Box<
-    dyn for<'view> FnOnce(
-            Option<&'view myth_scene::Scene>,
-            crate::ExtractedTransparentOrderView<'view>,
-        ) -> crate::TransparentOrderCohort
-        + 'a,
->;
+struct TransparentOrderProvider<'a, S> {
+    index_sources: bool,
+    order: Box<
+        dyn for<'v> FnOnce(&S, crate::ExtractedTransparentOrderView<'v>) -> crate::TransparentOrderCohort
+            + 'a,
+    >,
+}
 
 /// Frame Composer
 ///
@@ -477,7 +477,7 @@ type TransparentOrderProvider<'a> = Box<
 ///
 pub struct FrameComposer<'a, S = crate::scene_input::SceneInput<'a>> {
     transparent_order: Option<crate::TransparentOrderCohort>,
-    transparent_order_provider: Option<TransparentOrderProvider<'a>>,
+    transparent_order_provider: Option<TransparentOrderProvider<'a, S>>,
     transparent_companions: Vec<crate::TransparentCompanion>,
     opaque_replacements: Vec<crate::OpaqueDrawReplacementCohort>,
     ctx: ComposerContext<'a, S>,
@@ -1164,29 +1164,38 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
     #[must_use]
     pub fn with_transparent_order_provider<F>(self, provider: F) -> Self
     where
+        S: std::ops::Deref<Target = myth_scene::Scene>,
         F: for<'view> FnOnce(crate::TransparentOrderView<'view>) -> crate::TransparentOrderCohort
             + 'a,
     {
-        self.set_transparent_order_provider(Box::new(move |scene, view| {
-            provider(crate::TransparentOrderView {
-                scene: scene.expect("transparent ordering providers require a live publication"),
-                camera: view.camera,
-                draws: view.draws,
-            })
-        }))
+        self.set_transparent_order_provider(TransparentOrderProvider {
+            index_sources: false,
+            order: Box::new(move |scene, view| {
+                provider(crate::TransparentOrderView {
+                    scene,
+                    camera: view.camera,
+                    draws: view.draws,
+                })
+            }),
+        })
     }
 
-    pub(crate) fn with_extracted_transparent_order_provider<F>(self, provider: F) -> Self
+    /// Orders the accepted transparent draws using only the selected frame and view.
+    #[must_use]
+    pub fn with_extracted_transparent_order_provider<F>(self, provider: F) -> Self
     where
         F: for<'view> FnOnce(
                 crate::ExtractedTransparentOrderView<'view>,
             ) -> crate::TransparentOrderCohort
             + 'a,
     {
-        self.set_transparent_order_provider(Box::new(move |_, view| provider(view)))
+        self.set_transparent_order_provider(TransparentOrderProvider {
+            index_sources: true,
+            order: Box::new(move |_, view| provider(view)),
+        })
     }
 
-    fn set_transparent_order_provider(mut self, provider: TransparentOrderProvider<'a>) -> Self {
+    fn set_transparent_order_provider(mut self, provider: TransparentOrderProvider<'a, S>) -> Self {
         assert!(
             self.transparent_order.is_none() && self.transparent_order_provider.is_none(),
             "transparent ordering already configured"
@@ -1396,7 +1405,12 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             extracted.transparent_companions =
                 extracted.capture_transparent_companions(self.ctx.assets, &self.transparent_companions);
         }
+        #[cfg(feature = "3dgs")]
         let live_scene = self.ctx.scene.live_scene();
+        let frame_assets = match self.ctx.scene.extracted_assets() {
+            Some(assets) => crate::graph::asset_frame::RenderAssetSource::Extracted(assets),
+            None => crate::graph::asset_frame::RenderAssetSource::Live(self.ctx.assets),
+        };
         let world_marker_batches = self.ctx.pass_settings.markers.as_deref()
             .map_or(&[][..], Vec::as_slice);
         let helper_batches = self.ctx.pass_settings.helpers.as_deref()
@@ -1805,12 +1819,12 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             &self.ctx.camera,
         );
         #[cfg(feature = "rdg_bench_support")]
-        if live_scene.is_some() && self.ctx.frame_time.frame_count % 120 == 0 {
+        if self.ctx.frame_time.frame_count % 120 == 0 {
             // Included in CPU-intent timing; sampled frames are explicitly tagged.
             rdg_diagnostics.record_mesh_cohorts(super::mesh_cohort_census::capture(
                 self.ctx.extracted_scene,
                 self.ctx.render_lists,
-                self.ctx.assets,
+                frame_assets,
             ));
         }
         // The published selection includes descendants; visibility and drawn
@@ -1956,10 +1970,6 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 directional_lights: &self.ctx.extracted_scene.directional_light_storage_buffer,
             },
         );
-        let frame_assets = match self.ctx.scene.extracted_assets() {
-            Some(assets) => crate::graph::asset_frame::RenderAssetSource::Extracted(assets),
-            None => crate::graph::asset_frame::RenderAssetSource::Live(self.ctx.assets),
-        };
         graph.storage.geometry_frames.capture_visible(
             frame_assets,
             self.ctx.extracted_scene,
@@ -4976,17 +4986,15 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             }
 
             if let Some(provider) = self.transparent_order_provider.take() {
-                // Only detached providers need an index into the sealed
-                // items. The live provider already has the published Scene.
                 let mut sources = Vec::new();
                 let draws = graph.storage.draw_plans.accepted_transparent_draws(
                     self.ctx.render_lists,
                     self.ctx.extracted_scene,
                     graph.storage.material_plans.resolver(),
-                    live_scene.is_none().then_some(&mut sources),
+                    provider.index_sources.then_some(&mut sources),
                 );
-                let cohort = provider(
-                    live_scene,
+                let cohort = (provider.order)(
+                    &self.ctx.scene,
                     crate::ExtractedTransparentOrderView {
                         frame: self.ctx.scene.frame_id(),
                         camera: &self.ctx.camera,

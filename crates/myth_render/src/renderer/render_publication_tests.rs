@@ -1282,6 +1282,20 @@ mod render_publication {
             "blending must expose the changed order"
         );
         assert_eq!(expected[0].1, expected[1].1);
+        let mut shared_order_view = ViewInstance::new();
+        ordinary.begin_view(&frame, &mut shared_order_view, &camera, &assets, FrameTime::default())
+            .unwrap()
+            .with_extracted_transparent_order_provider(|view| {
+                assert_eq!(view.frame, frame_id);
+                assert_eq!(view.world_transform(0).unwrap().translation.z, -0.3);
+                assert_eq!(view.is_companion(0), Some(false));
+                order(view.frame.scene_id(), view.draws)
+            })
+            .render();
+        assert_eq!(ordinary.readback_pixels().unwrap(), expected[1].0);
+        let census = ordinary.latest_rdg_diagnostics().unwrap().mesh_cohorts();
+        assert_eq!(census.transparent_items, 2);
+        assert_eq!(census.rigid_opaque_items, 1);
         assert!(
             expected[0]
                 .1
@@ -1327,6 +1341,8 @@ mod render_publication {
             assert_eq!(&read_buffer(&device, &detached_depth), depth);
         }
         assert!(ordered);
+        drop(batch);
+        assert_eq!(detached.latest_rdg_diagnostics().unwrap().mesh_cohorts(), census);
     }
 
     #[test]

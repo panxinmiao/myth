@@ -1,18 +1,21 @@
 //! Sparse profiling-only census. No production extraction/draw loop work.
+use super::asset_frame::RenderAssetSource;
 use super::{
     core::RdgMeshCohortSnapshot,
     extracted::{ExtractedScene, ItemShaderFeatures, MaterialClassification},
     frame::RenderLists,
 };
-use myth_assets::AssetServer;
-use myth_resources::{RenderableMaterialTrait, material::MaterialType};
+use myth_resources::{
+    RenderableMaterialTrait,
+    material::{MaterialSettings, MaterialType},
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::{Hash, Hasher};
 
 pub(super) fn capture(
     scene: &ExtractedScene,
     lists: &RenderLists,
-    assets: &AssetServer,
+    assets: RenderAssetSource<'_>,
 ) -> RdgMeshCohortSnapshot {
     let mut out = RdgMeshCohortSnapshot {
         sampled: true,
@@ -43,29 +46,30 @@ pub(super) fn capture(
             item.material_asset_version,
         ));
         let facts = material_facts.entry(item.material).or_insert_with(|| {
-            let material = assets.materials.get(item.material)?;
-            let _publication = material.try_read_publication()?;
-            if material.data.version() != item.material_version {
+            let (material, version, identity) =
+                assets.materials().get_entry_with_identity(item.material)?;
+            if version != item.material_asset_version || identity != item.material_asset_identity {
                 return None;
             }
-            let mut hash = rustc_hash::FxHasher::default();
-            material.data.shader_name().hash(&mut hash);
-            material
-                .data
-                .shader_defines()
-                .compute_hash()
-                .hash(&mut hash);
-            let settings = material.settings();
-            (settings.alpha_mode as u8).hash(&mut hash);
-            settings.blend_state.hash(&mut hash);
-            settings.alpha_to_coverage.hash(&mut hash);
-            settings.depth_test.hash(&mut hash);
-            settings.depth_write.hash(&mut hash);
-            (settings.side as u8).hash(&mut hash);
-            Some((
-                matches!(&material.data, MaterialType::Custom(_)),
-                hash.finish(),
-            ))
+            let policy = if let Some(recipe) = assets.recipe(item.material) {
+                let pipeline = recipe.pipeline_snapshot();
+                shader_policy(
+                    pipeline.shader_name(),
+                    pipeline.shader_defines().compute_hash(),
+                    pipeline.settings(),
+                )
+            } else {
+                let _publication = material.try_read_publication()?;
+                if material.data.version() != item.material_version {
+                    return None;
+                }
+                shader_policy(
+                    material.data.shader_name(),
+                    material.data.shader_defines().compute_hash(),
+                    material.settings(),
+                )
+            };
+            Some((matches!(&material.data, MaterialType::Custom(_)), policy))
         });
         let Some((custom, shader_policy)) = *facts else {
             out.unavailable_materials += 1;
@@ -94,7 +98,7 @@ pub(super) fn capture(
         );
         let geometry_facts = geometry_facts.entry(owner).or_insert_with(|| {
             let (geometry, version, identity) =
-                assets.geometries.get_entry_with_identity(item.geometry)?;
+                assets.geometries().get_entry_with_identity(item.geometry)?;
             if identity != item.geometry_asset_identity || version != item.geometry_asset_version {
                 return None;
             }
@@ -160,4 +164,17 @@ pub(super) fn capture(
         *slot = size;
     }
     out
+}
+
+fn shader_policy(name: &str, defines: u64, settings: MaterialSettings) -> u64 {
+    let mut hash = rustc_hash::FxHasher::default();
+    name.hash(&mut hash);
+    defines.hash(&mut hash);
+    (settings.alpha_mode as u8).hash(&mut hash);
+    settings.blend_state.hash(&mut hash);
+    settings.alpha_to_coverage.hash(&mut hash);
+    settings.depth_test.hash(&mut hash);
+    settings.depth_write.hash(&mut hash);
+    (settings.side as u8).hash(&mut hash);
+    hash.finish()
 }
