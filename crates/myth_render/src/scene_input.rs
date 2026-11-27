@@ -96,10 +96,12 @@ impl Deref for SceneInput<'_> {
     }
 }
 
-/// Scene-authored pass parameters captured before handing the view to the renderer.
+/// Scene-authored pass inputs captured before handing the view to the renderer.
 #[derive(Clone, Default)]
 pub(crate) struct ScenePassSettings {
     pub(crate) taa_static_candidate: bool,
+    #[cfg(feature = "3dgs")]
+    pub(crate) gaussian_pages: crate::graph::core::gaussian::GaussianSourcePages,
     #[cfg(feature = "terrain")]
     pub(crate) origin_epoch: u64,
     pub(crate) sky: SkyboxParamsUniforms,
@@ -200,6 +202,11 @@ impl ScenePassSettings {
         if path.supports_post_processing() {
             settings.taa_static_candidate =
                 crate::graph::passes::taa_stability::static_candidate(scene);
+            #[cfg(feature = "3dgs")]
+            {
+                settings.gaussian_pages =
+                    crate::graph::core::gaussian::GaussianSourcePages::capture(scene, assets);
+            }
             settings.tone_mode = scene.tone_mapping.mode;
             settings.tone_uniforms = *scene.tone_mapping.uniforms.read();
             settings.tone_lut = scene.tone_mapping.lut_texture;
@@ -262,7 +269,6 @@ pub(crate) trait ComposerScene {
     fn owned_skeleton_membership(&self) -> Option<&Arc<FxHashSet<SkeletonKey>>> {
         None
     }
-    fn live_scene(&self) -> Option<&Scene>;
     fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>>;
     fn extracted_assets(&self) -> Option<&ExtractedAssets>;
     fn take_extracted_transparent_companions(
@@ -283,9 +289,6 @@ impl ComposerScene for SceneInput<'_> {
     }
     fn frame_id(&self) -> SceneFrameId {
         SceneInput::frame_id(self)
-    }
-    fn live_scene(&self) -> Option<&Scene> {
-        Some(self)
     }
     fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
         self.skeleton_pool.get(key).map(CurrentSkin::from)
@@ -339,10 +342,6 @@ impl ExtractedViewInputs {
                 "attachment-backed sky and environment textures require the owning renderer's live view"
                     .into(),
             );
-        }
-        #[cfg(feature = "3dgs")]
-        if !scene.gaussian_instances.is_empty() {
-            return Err("Gaussian rendering requires live streaming inputs".into());
         }
         Ok(())
     }
@@ -405,9 +404,6 @@ impl ComposerScene for ExtractedSceneSettings<'_> {
 
     fn frame_id(&self) -> SceneFrameId {
         self.inputs.id
-    }
-    fn live_scene(&self) -> Option<&Scene> {
-        None
     }
     fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
         self.skins.get(key)

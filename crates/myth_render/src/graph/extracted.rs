@@ -337,14 +337,13 @@ impl ExtractedRenderItem {
 }
 
 /// Scene-owned Gaussian instance facts retained by the persistent render
-/// world. Asset contents and versions are deliberately resolved later by the
-/// Gaussian runtime so a static frame does not reopen either Scene storage or
-/// the asset dictionary.
+/// world. The allocation and its stamp come from one asset storage read.
 #[cfg(feature = "3dgs")]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ExtractedGaussianInstance {
     pub(crate) node_handle: NodeHandle,
     pub(crate) asset_handle: GaussianAssetHandle,
+    pub(crate) asset: Option<Arc<myth_resources::gaussian_splat::GaussianAsset>>,
     pub(crate) asset_version: u32,
     pub(crate) asset_identity: u64,
     pub(crate) presentation: myth_scene::GaussianPresentation,
@@ -526,6 +525,8 @@ pub struct ExtractedScene {
 /// Authoring facts owned by one publication before camera-dependent work.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct OwnedRenderScene {
+    #[cfg(feature = "3dgs")]
+    gaussian_instances: Arc<Vec<ExtractedGaussianInstance>>,
     items: OwnedRows,
     lights: Vec<ExtractedLight>,
     background: BackgroundMode,
@@ -620,6 +621,8 @@ impl OwnedRenderScene {
         Ok(Self::from_items(
             frame,
             OwnedRows::Direct(items),
+            #[cfg(feature = "3dgs")]
+            super::render_world::capture_gaussian_instances(scene, assets),
             status.items_examined,
         ))
     }
@@ -694,6 +697,8 @@ impl OwnedRenderScene {
         let packet = Self::from_items(
             frame,
             OwnedRows::Retained(publication),
+            #[cfg(feature = "3dgs")]
+            Arc::clone(retained.render_world.gaussian_instances()),
             stats.items_examined as usize,
         );
         Ok((packet, cursor))
@@ -702,12 +707,15 @@ impl OwnedRenderScene {
     fn from_items(
         frame: &myth_scene::SceneFrame<'_>,
         items: OwnedRows,
+        #[cfg(feature = "3dgs")] gaussian_instances: Arc<Vec<ExtractedGaussianInstance>>,
         items_examined: usize,
     ) -> Self {
         let scene = frame.scene();
         let mut lights = Vec::new();
         ExtractedScene::append_active_lights(scene, &mut lights, |_| true);
         Self {
+            #[cfg(feature = "3dgs")]
+            gaussian_instances,
             items,
             lights,
             background: scene.background.mode.clone(),
@@ -1963,6 +1971,9 @@ impl ExtractedScene {
             &mut self.render_items,
             elapsed_seconds,
         );
+        #[cfg(feature = "3dgs")]
+        self.render_world
+            .install_gaussian_instances(inputs.gaussian_instances);
         let matching_history = self.owned_history.origin == Some(inputs.origin);
         if let Some((delta, rows)) = delta {
             self.render_world_changed_sources.clear();

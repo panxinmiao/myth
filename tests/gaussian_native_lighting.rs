@@ -2227,6 +2227,193 @@ fn off_main_mgs_cold_target_commits_before_active_directional_shadow_casts() {
 
 #[cfg(feature = "3dgs-sog")]
 #[test]
+fn ssog_publication_keeps_ready_chunks_after_replacing_the_source() {
+    use myth::render::{FrameTime, OwnedViewExtractor};
+    use myth::renderer::ViewInstance;
+    let _gpu_guard = GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = CheckedInStreamedSogFixture::new();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut reference = new_headless_engine();
+    let assets = reference.assets.clone();
+    let handle = runtime
+        .block_on(assets.load_gaussian_sog_async(fixture.manifest_path()))
+        .unwrap();
+    let boot = assets.streamed_sog_snapshot(handle).unwrap();
+    let fine = boot.manifest().leaves()[0].lod(0).unwrap().id();
+    assert!(boot.ready_range(fine).is_none());
+    let mut scene = Scene::new();
+    let cloud = scene.add_gaussian_asset("published SOG", handle);
+    scene
+        .edit_node(cloud)
+        .set_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
+    assert!(scene.set_gaussian_lod_constraint(cloud, GaussianLodConstraint::Adaptive));
+    let mut camera = Camera::new_perspective(44.0, 1.0, 0.1);
+    camera.set_aa_mode(AntiAliasingMode::None);
+    camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 4.5)));
+    let eye = camera.sample();
+    let frame = scene.publish_frame();
+    let time = FrameTime::default();
+    let mut producer = OwnedViewExtractor::default();
+    producer.enable_scene_stream();
+    let cold = producer.capture(&frame, &eye, &assets, time).unwrap();
+    let mut view = ViewInstance::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        reference
+            .renderer
+            .begin_view(&frame, &mut view, &eye, &assets, time)
+            .unwrap()
+            .render();
+        assets.process_loading_events();
+        if assets
+            .streamed_sog_snapshot(handle)
+            .unwrap()
+            .ready_range(fine)
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fine SOG chunk was never requested"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(producer.capture(&frame, &eye, &assets, time).unwrap());
+        reference
+            .renderer
+            .begin_view(&frame, &mut view, &eye, &assets, time)
+            .unwrap()
+            .render();
+    }
+    let expected = reference.readback_pixels().unwrap();
+    assert!(expected.chunks_exact(4).any(|p| p != &expected[..4]));
+    assets
+        .gaussian_assets
+        .update(handle, planar_gaussian_asset())
+        .unwrap();
+    assets.process_loading_events();
+    let mut receiving = new_headless_engine();
+    let mut view = ViewInstance::new();
+    receiving
+        .renderer
+        .begin_snapshot_view(&mut view, cold)
+        .unwrap()
+        .render_with_output()
+        .unwrap();
+    let region = |engine: &Engine| {
+        engine
+            .renderer
+            .gaussian_streaming_presentation_stats()
+            .unwrap()
+            .regions()
+            .iter()
+            .find(|region| region.authored_representation_count() > 1)
+            .copied()
+            .unwrap()
+    };
+    assert!(!region(&receiving).desired_cpu_ready());
+    for packet in held {
+        receiving
+            .renderer
+            .begin_snapshot_view(&mut view, packet)
+            .unwrap()
+            .render_with_output()
+            .unwrap();
+    }
+    let final_region = region(&receiving);
+    assert!(
+        final_region.desired_cpu_ready() && final_region.draw_submitted(),
+        "{final_region:?}"
+    );
+    assert_eq!(receiving.readback_pixels().unwrap(), expected);
+    eprintln!(
+        "SOG published coarse and fine packets replayed after source replacement; submitted {} splats",
+        final_region.submitted_selected_splats()
+    );
+}
+
+#[test]
+fn published_gaussian_layers_sort_back_to_front_for_each_camera() {
+    use myth::render::{FrameTime, OwnedViewExtractor};
+    use myth::renderer::ViewInstance;
+    let _gpu_guard = GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut engine = new_headless_engine();
+    let assets = engine.assets.clone();
+    let mut scene = Scene::new();
+    for (color, z) in [
+        (Vec3::new(1.0, 0.01, 0.01), 0.45),
+        (Vec3::new(0.01, 0.01, 1.0), -0.45),
+    ] {
+        let asset =
+            planar_gaussian_asset_with_appearance(color, GaussianColorSpace::LinRec709Display);
+        let node = scene.add_gaussian_asset("layer", assets.gaussian_assets.add(asset));
+        scene.edit_node(node).set_position(0.0, 0.0, z);
+    }
+    let eyes = [
+        (4.5, Quat::IDENTITY),
+        (-4.5, Quat::from_rotation_y(std::f32::consts::PI)),
+    ]
+    .map(|(z, rot)| {
+        let mut camera = Camera::new_perspective(44.0, 1.0, 0.1);
+        camera.set_aa_mode(AntiAliasingMode::None);
+        camera.update_view_projection(&Affine3A::from_rotation_translation(
+            rot,
+            Vec3::new(0.0, 0.0, z),
+        ));
+        camera.sample()
+    });
+    let frame = scene.publish_frame();
+    let time = FrameTime::default();
+    let mut producer = OwnedViewExtractor::default();
+    producer.enable_scene_stream();
+    let packets = eyes
+        .each_ref()
+        .map(|eye| producer.capture(&frame, eye, &assets, time).unwrap());
+    let mut views = [ViewInstance::new(), ViewInstance::new()];
+    let refs = std::array::from_fn::<_, 2, _>(|i| {
+        engine
+            .renderer
+            .begin_view(&frame, &mut views[i], &eyes[i], &assets, time)
+            .unwrap()
+            .render();
+        engine.readback_pixels().unwrap()
+    });
+    drop(frame);
+    let center = ((HEIGHT / 2 * WIDTH + WIDTH / 2) * 4) as usize;
+    let colors = refs
+        .each_ref()
+        .map(|pixels| [pixels[center], pixels[center + 1], pixels[center + 2]]);
+    assert!(
+        colors[0][0] > colors[0][2] && colors[1][0] < colors[1][2],
+        "{colors:?}"
+    );
+    for (i, packet) in packets.into_iter().enumerate().rev() {
+        engine
+            .renderer
+            .begin_snapshot_view(&mut views[i], packet)
+            .unwrap()
+            .render_with_output()
+            .unwrap();
+        assert_eq!(
+            delta_stats(&engine.readback_pixels().unwrap(), &refs[i]).changed_pixels,
+            0
+        );
+    }
+    eprintln!("Opposite Gaussian sort directions, center RGB {colors:?}");
+}
+
+#[cfg(feature = "3dgs-sog")]
+#[test]
 fn off_main_ssog_cold_target_commits_before_active_directional_shadow_casts() {
     let _gpu_guard = GPU_TEST_LOCK
         .lock()

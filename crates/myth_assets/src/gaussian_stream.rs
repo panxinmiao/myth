@@ -1410,6 +1410,7 @@ impl GaussianStreamManager {
     pub(crate) fn submit_view_chunk_demands(
         &self,
         handle: GaussianAssetHandle,
+        expected_identity: Option<u64>,
         producer: GaussianStreamDemandProducer,
         scene_id: u32,
         epoch: u64,
@@ -1427,7 +1428,14 @@ impl GaussianStreamManager {
         let Some(source) = state.sources.get_mut(&handle) else {
             return false;
         };
-        if source.manifest.is_none() {
+        if source.manifest.is_none()
+            || expected_identity.is_some_and(|expected| {
+                source
+                    .metadata
+                    .as_ref()
+                    .is_none_or(|asset| asset.source_identity() != expected)
+            })
+        {
             return false;
         }
         promote_producer_demands(source);
@@ -3291,6 +3299,7 @@ mod tests {
         assert!(manager.begin_view_demands(fast, 1, 1000));
         assert!(manager.submit_view_chunk_demands(
             first,
+            None,
             fast,
             1,
             1000,
@@ -3299,6 +3308,7 @@ mod tests {
         assert!(manager.begin_view_demands(sibling, 1, 1));
         assert!(manager.submit_view_chunk_demands(
             second,
+            None,
             sibling,
             1,
             1,
@@ -3308,6 +3318,7 @@ mod tests {
         assert!(manager.begin_view_demands(slow, 1, 0));
         assert!(manager.submit_view_chunk_demands(
             first,
+            None,
             slow,
             1,
             0,
@@ -3358,10 +3369,11 @@ mod tests {
         let producer = GaussianStreamDemandProducer::new();
         assert!(manager.begin_view_demands(producer, 1, 7));
         let demands = view_chunk(fine, 4, 0.5);
-        assert!(manager.submit_view_chunk_demands(handle, producer, 1, 7, demands));
+        assert!(manager.submit_view_chunk_demands(handle, None, producer, 1, 7, demands));
         assert!(manager.begin_view_demands(producer, 1, 7));
         assert!(manager.submit_view_chunk_demands(
             handle,
+            None,
             producer,
             1,
             7,
@@ -3385,6 +3397,7 @@ mod tests {
             assert!(manager.begin_view_demands(producer, 1, 10));
             assert!(manager.submit_view_chunk_demands(
                 handle,
+                None,
                 producer,
                 1,
                 10,
@@ -3392,7 +3405,14 @@ mod tests {
             ));
         }
         assert!(manager.begin_view_demands(a, 2, 11));
-        assert!(!manager.submit_view_chunk_demands(handle, a, 1, 11, view_chunk(fine, 50, 1.0)));
+        assert!(!manager.submit_view_chunk_demands(
+            handle,
+            None,
+            a,
+            1,
+            11,
+            view_chunk(fine, 50, 1.0)
+        ));
         assert!(!manager.begin_view_demands(a, 1, 10));
         assert_eq!(
             manager.state.lock().sources[&handle].chunks[&ChunkKey::Data(fine)].references,
@@ -3402,11 +3422,25 @@ mod tests {
         assert_eq!(manager.state.lock().sources[&handle].demanded_chunks, 1);
         assert!(manager.begin_view_demands(b, 1, 11));
         assert_eq!(manager.state.lock().sources[&handle].demanded_chunks, 0);
-        assert!(manager.submit_view_chunk_demands(handle, b, 1, 11, view_chunk(fine, 1, 1.0)));
+        assert!(manager.submit_view_chunk_demands(
+            handle,
+            None,
+            b,
+            1,
+            11,
+            view_chunk(fine, 1, 1.0)
+        ));
         let loading = manager.update();
         assert_eq!(loading.jobs.len(), 1);
         manager.cancel_view_demands(b);
-        assert!(!manager.submit_view_chunk_demands(handle, b, 1, 11, view_chunk(fine, 1, 1.0)));
+        assert!(!manager.submit_view_chunk_demands(
+            handle,
+            None,
+            b,
+            1,
+            11,
+            view_chunk(fine, 1, 1.0)
+        ));
         for _ in 0..=UNUSED_COOLDOWN_UPDATES {
             manager.update();
         }
@@ -3425,6 +3459,7 @@ mod tests {
             assert!(manager.begin_view_demands(producer, 1, epoch));
             assert!(manager.submit_view_chunk_demands(
                 handle,
+                None,
                 producer,
                 1,
                 epoch,
@@ -3460,6 +3495,7 @@ mod tests {
         assert!(manager.begin_view_demands(producer, 1, 0));
         assert!(manager.submit_view_chunk_demands(
             handle,
+            None,
             producer,
             1,
             0,

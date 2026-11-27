@@ -21,6 +21,8 @@ use myth_scene::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::Key;
+#[cfg(feature = "3dgs")]
+use std::sync::Arc;
 
 #[cfg(feature = "3dgs")]
 use super::extracted::ExtractedGaussianInstance;
@@ -281,7 +283,7 @@ struct RenderWorldDomain {
     #[cfg(feature = "3dgs")]
     gaussian_asset_epoch: u64,
     #[cfg(feature = "3dgs")]
-    gaussian_instances: Vec<ExtractedGaussianInstance>,
+    gaussian_instances: Arc<Vec<ExtractedGaussianInstance>>,
     #[cfg(feature = "3dgs")]
     gaussian_shadow_union_dirty: bool,
     node_to_source: FxHashMap<NodeHandle, ExtractedSourceId>,
@@ -323,7 +325,7 @@ impl RenderWorldDomain {
             #[cfg(feature = "3dgs")]
             gaussian_asset_epoch: 0,
             #[cfg(feature = "3dgs")]
-            gaussian_instances: Vec::new(),
+            gaussian_instances: empty_gaussian_instances(),
             #[cfg(feature = "3dgs")]
             gaussian_shadow_union_dirty: false,
             node_to_source: FxHashMap::default(),
@@ -480,7 +482,7 @@ impl RenderWorldDomain {
         #[cfg(feature = "3dgs")]
         if gaussian_epoch != self.gaussian_asset_epoch {
             let gaussian_guard = assets.gaussian_assets.read_lock();
-            for instance in &self.gaussian_instances {
+            for instance in self.gaussian_instances.iter() {
                 let current = gaussian_guard.get_loaded(instance.asset_handle);
                 let current_stamp = current.map_or((0, 0), |entry| (entry.version, entry.identity));
                 if current_stamp != (instance.asset_version, instance.asset_identity) {
@@ -587,27 +589,20 @@ impl RenderWorldDomain {
 
     #[cfg(feature = "3dgs")]
     fn rebuild_gaussian_instances(&mut self, scene: &Scene, assets: &AssetServer) {
+        if scene.gaussian_instances.is_empty() {
+            if !self.gaussian_instances.is_empty() {
+                self.gaussian_instances = empty_gaussian_instances();
+            }
+            self.gaussian_asset_epoch = assets.gaussian_assets.global_version();
+            return;
+        }
         let gaussian_guard = assets.gaussian_assets.read_lock();
         let gaussian_asset_epoch = assets.gaussian_assets.global_version();
-        self.gaussian_instances.clear();
-        self.gaussian_instances
-            .reserve(scene.gaussian_instances.len());
-        self.gaussian_instances
-            .extend(
-                scene
-                    .gaussian_instances
-                    .iter()
-                    .filter_map(|(node_handle, &instance)| {
-                        gaussian_instance(
-                            scene,
-                            node_handle,
-                            instance,
-                            gaussian_guard.get_loaded(instance.asset),
-                        )
-                    }),
-            );
-        self.gaussian_instances
-            .sort_unstable_by_key(|instance| node_order(instance.node_handle));
+        fill_gaussian_instances(
+            Arc::make_mut(&mut self.gaussian_instances),
+            scene,
+            &gaussian_guard,
+        );
         self.gaussian_asset_epoch = gaussian_asset_epoch;
     }
 
@@ -618,6 +613,9 @@ impl RenderWorldDomain {
         assets: &AssetServer,
         changed_nodes: &[(NodeHandle, SceneMutationFlags)],
     ) {
+        if scene.gaussian_instances.is_empty() && self.gaussian_instances.is_empty() {
+            return;
+        }
         let gaussian_guard = assets.gaussian_assets.read_lock();
         let gaussian_asset_epoch = assets.gaussian_assets.global_version();
         for &(node_handle, flags) in changed_nodes {
@@ -650,11 +648,15 @@ impl RenderWorldDomain {
             self.gaussian_shadow_union_dirty |=
                 !shadow_bounds_eq(old_shadow_bounds, new_shadow_bounds);
             match (index, next) {
-                (Ok(index), Some(next)) => self.gaussian_instances[index] = next,
-                (Ok(index), None) => {
-                    self.gaussian_instances.remove(index);
+                (Ok(index), Some(next)) => {
+                    Arc::make_mut(&mut self.gaussian_instances)[index] = next
                 }
-                (Err(index), Some(next)) => self.gaussian_instances.insert(index, next),
+                (Ok(index), None) => {
+                    Arc::make_mut(&mut self.gaussian_instances).remove(index);
+                }
+                (Err(index), Some(next)) => {
+                    Arc::make_mut(&mut self.gaussian_instances).insert(index, next)
+                }
                 (Err(_), None) => {}
             }
         }
@@ -1130,8 +1132,8 @@ impl RenderWorldDomain {
         }
         #[cfg(feature = "3dgs")]
         for index in 0..self.gaussian_instances.len() {
-            let instance = self.gaussian_instances[index];
-            if let Some(bounds) = conservative_gaussian_shadow_bounds(&instance) {
+            let instance = &self.gaussian_instances[index];
+            if let Some(bounds) = conservative_gaussian_shadow_bounds(instance) {
                 self.expand_shadow_union(instance.node_handle, bounds);
             }
         }
@@ -1360,7 +1362,9 @@ impl RenderWorldDomain {
         self.material_stamps.shrink_to_fit();
         self.material_refreshes.shrink_to_fit();
         #[cfg(feature = "3dgs")]
-        self.gaussian_instances.shrink_to_fit();
+        if let Some(rows) = Arc::get_mut(&mut self.gaussian_instances) {
+            rows.shrink_to_fit();
+        }
         self.mutation_scratch.shrink_to_fit();
         // Journal contents and revisions remain unchanged: shrinking backing
         // storage is safe, clearing it here would silently lose an abandoned
@@ -1473,6 +1477,10 @@ impl PersistentRenderWorld {
             ..Default::default()
         };
         if changes.is_empty() {
+            #[cfg(feature = "3dgs")]
+            if self.active.gaussian_shadow_union_dirty {
+                self.active.rebuild_shadow_union(records);
+            }
             self.active.commit_reuse(records);
         } else {
             self.active
@@ -1639,12 +1647,24 @@ impl PersistentRenderWorld {
 
     #[cfg(feature = "3dgs")]
     #[inline]
-    pub(crate) fn gaussian_instances(&self) -> &[ExtractedGaussianInstance] {
+    pub(crate) fn gaussian_instances(&self) -> &Arc<Vec<ExtractedGaussianInstance>> {
         &self.active.gaussian_instances
     }
 
+    #[cfg(all(feature = "3dgs", not(target_arch = "wasm32")))]
+    pub(crate) fn install_gaussian_instances(&mut self, rows: Arc<Vec<ExtractedGaussianInstance>>) {
+        if !Arc::ptr_eq(&self.active.gaussian_instances, &rows) {
+            self.active.gaussian_shadow_union_dirty |= self
+                .active
+                .gaussian_instances
+                .iter()
+                .chain(rows.iter())
+                .any(|row| conservative_gaussian_shadow_bounds(row).is_some());
+            self.active.gaussian_instances = rows;
+        }
+    }
+
     #[cfg(feature = "3dgs")]
-    #[inline]
     pub(crate) fn rebuild_gaussian_instances(&mut self, scene: &Scene, assets: &AssetServer) {
         self.active.rebuild_gaussian_instances(scene, assets);
     }
@@ -1983,6 +2003,45 @@ pub(crate) fn node_order(node: NodeHandle) -> u64 {
 }
 
 #[cfg(feature = "3dgs")]
+fn empty_gaussian_instances() -> Arc<Vec<ExtractedGaussianInstance>> {
+    static EMPTY: std::sync::LazyLock<Arc<Vec<ExtractedGaussianInstance>>> =
+        std::sync::LazyLock::new(Arc::default);
+    Arc::clone(&EMPTY)
+}
+
+#[cfg(feature = "3dgs")]
+fn fill_gaussian_instances(
+    rows: &mut Vec<ExtractedGaussianInstance>,
+    scene: &Scene,
+    assets: &myth_assets::storage::StorageInner<myth_resources::GaussianAssetHandle, GaussianAsset>,
+) {
+    rows.clear();
+    rows.reserve(scene.gaussian_instances.len());
+    rows.extend(
+        scene
+            .gaussian_instances
+            .iter()
+            .filter_map(|(node, &instance)| {
+                gaussian_instance(scene, node, instance, assets.get_loaded(instance.asset))
+            }),
+    );
+    rows.sort_unstable_by_key(|instance| node_order(instance.node_handle));
+}
+
+#[cfg(all(feature = "3dgs", not(target_arch = "wasm32")))]
+pub(crate) fn capture_gaussian_instances(
+    scene: &Scene,
+    assets: &AssetServer,
+) -> Arc<Vec<ExtractedGaussianInstance>> {
+    if scene.gaussian_instances.is_empty() {
+        return empty_gaussian_instances();
+    }
+    let mut rows = Vec::new();
+    fill_gaussian_instances(&mut rows, scene, &assets.gaussian_assets.read_lock());
+    Arc::new(rows)
+}
+
+#[cfg(feature = "3dgs")]
 fn gaussian_instance(
     scene: &Scene,
     node_handle: NodeHandle,
@@ -2009,6 +2068,7 @@ fn gaussian_instance(
     Some(ExtractedGaussianInstance {
         node_handle,
         asset_handle: instance.asset,
+        asset: asset.map(|entry| Arc::clone(&entry.asset)),
         asset_version,
         asset_identity,
         presentation: instance.presentation,

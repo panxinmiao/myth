@@ -582,6 +582,7 @@ pub struct OwnedViewCaptureProfile {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct RetainedSceneExtraction {
+    namespace: Option<AssetServer>,
     scene: ExtractedScene,
     previous: Option<OwnedRenderSceneCursor>,
     assets: RetainedSceneAssets,
@@ -662,6 +663,16 @@ impl OwnedViewExtractor {
         ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
         let capture_started = self.profile_capture.then(std::time::Instant::now);
         let (scene, next_cursor) = if let Some(retained) = self.retained.as_mut() {
+            if retained
+                .namespace
+                .as_ref()
+                .is_none_or(|old| !old.same_namespace(assets))
+            {
+                **retained = RetainedSceneExtraction {
+                    namespace: Some(assets.clone()),
+                    ..Default::default()
+                };
+            }
             let previous = retained.previous.take();
             let (scene, cursor) = OwnedRenderScene::capture_retained(
                 frame,
@@ -1813,6 +1824,8 @@ impl Renderer {
     /// Views of the same scene publication share its current skeletal pose.
     /// Each view keeps the last submitted pose of the skeletons and morph meshes it drew.
     /// High-fidelity TAA resolves with this view's jitter and last submitted color and depth.
+    /// Gaussian instances retain their transforms, source generations and decoded
+    /// pages. The receiving view selects its LOD, GPU budget and sort order.
     /// Successive extractions reuse unchanged material parameters and pipeline
     /// state. Each extraction selects the texture and image versions it needs.
     /// CPU-direct meshes can use skinning and morph targets with CPU-backed
@@ -3908,6 +3921,12 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        feature = "3dgs",
+        feature = "rdg_bench_support",
+        not(target_arch = "wasm32")
+    ))]
+    include!("renderer/gaussian_publication_tests.rs");
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     include!("renderer/render_publication_tests.rs");
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
@@ -7566,9 +7585,18 @@ mod tests {
         let attempt = state
             .gaussian_splatting_pass
             .begin_residency_attempt(0, 0.0);
+        #[cfg(feature = "3dgs-sog")]
+        let mut demands = state.gaussian_splatting_pass.streamed_view_demands(
+            state.render_frame.extracted_scene.scene_id,
+            camera.camera_id,
+            0,
+        );
         let extract = state.gaussian_splatting_pass.extract(
             &state.render_frame.extracted_scene,
             &assets,
+            &Default::default(),
+            #[cfg(feature = "3dgs-sog")]
+            &mut demands,
             &camera,
             glam::UVec2::new(
                 state.wgpu_ctx.target_width.max(1),

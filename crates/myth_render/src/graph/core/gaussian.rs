@@ -7,10 +7,12 @@
 
 use std::sync::Arc;
 
+use myth_assets::AssetServer;
 use myth_assets::mgs::MythGaussianStreamSnapshot;
 use myth_gaussian::stream::GaussianStreamPageId;
 use myth_resources::GaussianAssetHandle;
 use myth_resources::gaussian_splat::{GaussianAsset, GaussianPage};
+use rustc_hash::FxHashMap;
 
 #[cfg(feature = "3dgs-sog")]
 use myth_assets::StreamedSogSnapshot;
@@ -34,6 +36,59 @@ impl GaussianFrameBatchId {
     }
 }
 
+/// CPU pages visible when the scene is published. Every view of a batch shares
+/// the same ready set; GPU residency and selection belong to the receiving view.
+#[derive(Clone, Default)]
+pub(crate) struct GaussianSourcePages(Option<Arc<FxHashMap<GaussianAssetHandle, SourcePages>>>);
+
+enum SourcePages {
+    Mgs(MythGaussianStreamSnapshot),
+    #[cfg(feature = "3dgs-sog")]
+    Sog(StreamedSogSnapshot),
+}
+
+impl GaussianSourcePages {
+    pub(crate) fn has_mgs(&self) -> bool {
+        self.0.as_ref().is_some_and(|sources| {
+            sources
+                .values()
+                .any(|source| matches!(source, SourcePages::Mgs(_)))
+        })
+    }
+
+    pub(crate) fn capture(scene: &myth_scene::Scene, assets: &AssetServer) -> Self {
+        let mut streams = Vec::new();
+        if !scene.gaussian_instances.is_empty() {
+            let rows = assets.gaussian_assets.read_lock();
+            for (_, instance) in scene.gaussian_instances.iter() {
+                if let Some(entry) = rows.get_loaded(instance.asset)
+                    && entry.is_streaming_metadata()
+                {
+                    streams.push((instance.asset, entry.source_identity()));
+                }
+            }
+        }
+        streams.sort_unstable();
+        streams.dedup();
+        let mut snapshots = FxHashMap::default();
+        for (handle, identity) in streams {
+            if let Some(source) = assets.myth_gaussian_stream_snapshot(handle)
+                && source.source_identity() == identity
+            {
+                snapshots.insert(handle, SourcePages::Mgs(source));
+                continue;
+            }
+            #[cfg(feature = "3dgs-sog")]
+            if let Some(source) = assets.streamed_sog_snapshot(handle)
+                && source.source_identity() == identity
+            {
+                snapshots.insert(handle, SourcePages::Sog(source));
+            }
+        }
+        Self((!snapshots.is_empty()).then(|| Arc::new(snapshots)))
+    }
+}
+
 pub(crate) struct GaussianFrameAsset {
     pub(crate) handle: GaussianAssetHandle,
     pub(crate) version: u32,
@@ -51,6 +106,37 @@ pub(crate) struct GaussianFrameAsset {
 }
 
 impl GaussianFrameAsset {
+    pub(crate) fn from_instance(
+        instance: &crate::graph::extracted::ExtractedGaussianInstance,
+        pages: &GaussianSourcePages,
+    ) -> Option<Self> {
+        let asset = instance.asset.as_ref()?;
+        let mut frame = Self {
+            handle: instance.asset_handle,
+            version: instance.asset_version,
+            identity: instance.asset_identity,
+            asset: Arc::clone(asset),
+            batched: false,
+            fully_resident: false,
+            mgs: None,
+            #[cfg(feature = "3dgs-sog")]
+            stream: None,
+        };
+        if asset.is_streaming_metadata() {
+            match pages.0.as_ref()?.get(&instance.asset_handle)? {
+                SourcePages::Mgs(source) if source.source_identity() == asset.source_identity() => {
+                    frame.mgs = Some(source.clone());
+                }
+                #[cfg(feature = "3dgs-sog")]
+                SourcePages::Sog(source) if source.source_identity() == asset.source_identity() => {
+                    frame.stream = Some(source.clone());
+                }
+                _ => return None,
+            }
+        }
+        Some(frame)
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn has_streamed_pages(&self) -> bool {

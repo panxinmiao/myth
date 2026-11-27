@@ -1405,8 +1405,6 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             extracted.transparent_companions =
                 extracted.capture_transparent_companions(self.ctx.assets, &self.transparent_companions);
         }
-        #[cfg(feature = "3dgs")]
-        let live_scene = self.ctx.scene.live_scene();
         let frame_assets = self.ctx.scene.frame_assets(self.ctx.assets);
         let world_marker_batches = self.ctx.pass_settings.markers.as_deref()
             .map_or(&[][..], Vec::as_slice);
@@ -2134,12 +2132,10 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             })
             .flatten();
         #[cfg(feature = "3dgs")]
-        let mut gaussian_residency_attempt = live_scene.map(|_| {
-            self.ctx.gaussian_splatting_pass.begin_residency_attempt(
-                self.ctx.resource_manager.frame_index(),
-                f64::from(self.ctx.frame_time.time),
-            )
-        });
+        let gaussian_residency_attempt = self.ctx.gaussian_splatting_pass.begin_residency_attempt(
+            self.ctx.resource_manager.frame_index(),
+            f64::from(self.ctx.frame_time.time),
+        );
         #[cfg(feature = "3dgs")]
         let mut gaussian_workset_submission = GaussianWorksetSubmission::empty(
             self.ctx.resource_manager.frame_index(),
@@ -2157,24 +2153,26 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
         let mut gaussian_visible_sample = None;
         #[cfg(feature = "3dgs-sog")]
-        if live_scene.is_some() && !is_high_fidelity {
-            self.ctx
-                .gaussian_splatting_pass
-                .begin_streamed_view_demands(
-                    self.ctx.assets,
-                    self.ctx.extracted_scene.scene_id,
-                    self.ctx.camera.camera_id,
-                    self.ctx.resource_manager.frame_index(),
-                );
-        }
+        let mut gaussian_view_demands = self.ctx.gaussian_splatting_pass.streamed_view_demands(
+            self.ctx.extracted_scene.scene_id,
+            self.ctx.camera.camera_id,
+            self.ctx.resource_manager.frame_index(),
+        );
         #[cfg(feature = "3dgs")]
-        let gaussian_snapshot = if live_scene.is_some() && is_high_fidelity {
-            let attempt = gaussian_residency_attempt
-                .as_ref()
-                .expect("Gaussian residency attempt must exist");
+        let gaussian_mgs_view = self.ctx.gaussian_splatting_pass.begin_mgs_view_attempt(
+            self.ctx.extracted_scene.scene_id,
+            self.ctx.camera.camera_id,
+            self.ctx.pass_settings.gaussian_pages.has_mgs(),
+        );
+        #[cfg(feature = "3dgs")]
+        let gaussian_snapshot = if is_high_fidelity {
+            let attempt = &gaussian_residency_attempt;
             let extract = self.ctx.gaussian_splatting_pass.extract(
                 self.ctx.extracted_scene,
                 self.ctx.assets,
+                &self.ctx.pass_settings.gaussian_pages,
+                #[cfg(feature = "3dgs-sog")]
+                &mut gaussian_view_demands,
                 &self.ctx.camera,
                 glam::UVec2::new(self.frame_config.width, self.frame_config.height),
                 &self.ctx.wgpu_ctx.device,
@@ -5286,10 +5284,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 .view_poses
                 .commit_owned_skeleton_membership(self.ctx.scene.owned_skeleton_membership());
             #[cfg(feature = "3dgs")]
-            let gaussian_residency_committed = if let Some(attempt) =
-                gaussian_residency_attempt.take()
-            {
-                match attempt.commit_submitted() {
+            let gaussian_residency_committed = match gaussian_residency_attempt.commit_submitted() {
                     Ok(_) => true,
                     Err(reason) => {
                         log::error!(
@@ -5300,12 +5295,14 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                         );
                         false
                     }
-                }
-            } else {
-                false
             };
             #[cfg(feature = "3dgs")]
             if gaussian_residency_committed {
+                #[cfg(feature = "3dgs-sog")]
+                gaussian_view_demands.commit(self.ctx.assets);
+                if let Some(view) = gaussian_mgs_view {
+                    view.commit(self.ctx.resource_manager.frame_index(), is_high_fidelity);
+                }
                 let mgs_target_tokens = gaussian_mgs_target_commits
                     .iter()
                     .map(MgsTargetCommit::token)

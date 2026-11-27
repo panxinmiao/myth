@@ -2449,6 +2449,7 @@ impl MgsSource {
         self: &Arc<Self>,
         manager: Weak<MythGaussianStreamManager>,
         handle: GaussianAssetHandle,
+        expected_identity: Option<u64>,
         representation: GaussianRepresentationId,
     ) -> Result<(MythGaussianStreamRepresentationDemand, bool)> {
         let runtime = self
@@ -2470,6 +2471,11 @@ impl MgsSource {
             let source_identity = state
                 .published_source_identity
                 .ok_or_else(|| invalid_mgs("MGS source has not been published"))?;
+            if expected_identity.is_some_and(|expected| expected != source_identity) {
+                return Err(invalid_mgs(
+                    "the published Gaussian stream source was replaced",
+                ));
+            }
             let pending_prev = state.pending_tail;
             let demand_id = state.live_demands.insert(LiveMgsRepresentationDemand {
                 representation,
@@ -3974,6 +3980,7 @@ impl MythGaussianStreamManager {
     pub(crate) fn request_representation(
         self: &Arc<Self>,
         handle: GaussianAssetHandle,
+        expected_identity: Option<u64>,
         representation: GaussianRepresentationId,
     ) -> Result<(
         MythGaussianStreamRepresentationDemand,
@@ -3983,8 +3990,12 @@ impl MythGaussianStreamManager {
         let source = sources.get(&handle).cloned().ok_or_else(|| {
             invalid_mgs("Gaussian handle is not backed by a Myth Gaussian Stream")
         })?;
-        let (demand, start_worker) =
-            source.register_demand(Arc::downgrade(self), handle, representation)?;
+        let (demand, start_worker) = source.register_demand(
+            Arc::downgrade(self),
+            handle,
+            expected_identity,
+            representation,
+        )?;
         drop(sources);
         Ok((demand, start_worker.then_some(source)))
     }
@@ -5037,10 +5048,10 @@ mod tests {
                 .await
                 .unwrap();
             let (first_demand, first_worker) = manager
-                .request_representation(first_handle, GaussianRepresentationId::new(1))
+                .request_representation(first_handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             let (second_demand, second_worker) = manager
-                .request_representation(second_handle, GaussianRepresentationId::new(1))
+                .request_representation(second_handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             let mut first_job = Box::pin(
                 manager.run_queued_demands(first_worker.expect("first source needs a worker")),
@@ -6726,7 +6737,7 @@ mod tests {
             assert!(Arc::ptr_eq(&first.pages, &same_revision.pages));
 
             let (demand, worker_source) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             let worker_source = worker_source.expect("first demand must start the source worker");
             let queued_snapshot = manager.snapshot(handle).unwrap();
@@ -6791,10 +6802,10 @@ mod tests {
             manager.insert(handle, Arc::clone(&source));
 
             let (first, worker_source) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             let (second, second_worker) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             assert!(worker_source.is_some());
             assert!(second_worker.is_none());
@@ -6849,11 +6860,11 @@ mod tests {
             manager.insert(handle, Arc::clone(&source));
 
             let (first, worker_source) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             let first_clone = first.clone();
             let (second, second_worker) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             assert!(second_worker.is_none());
             manager.run_queued_demands(worker_source.unwrap()).await;
@@ -6901,7 +6912,7 @@ mod tests {
             manager.insert(handle, source);
 
             let (demand, worker_source) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             let token = demand.token();
             assert!(!manager.validate_demand(token));
@@ -6931,7 +6942,7 @@ mod tests {
             manager.insert(handle, Arc::clone(&source));
 
             let (demand, worker_source) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             let token = demand.token();
             drop(demand);
@@ -6976,12 +6987,12 @@ mod tests {
             manager.insert(handle, source);
 
             let (first, worker_source) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             let stale = first.token();
             drop(first);
             let (replacement, second_worker) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             let replacement_token = replacement.token();
 
@@ -7020,13 +7031,13 @@ mod tests {
             manager.insert(handle, Arc::clone(&source));
 
             let (first, worker_source) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             let (middle, middle_worker) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             let (last, last_worker) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             assert!(middle_worker.is_none());
             assert!(last_worker.is_none());
@@ -7136,13 +7147,13 @@ mod tests {
                 .unwrap();
             manager.insert(handle, Arc::clone(&old_source));
             let (old_demand, old_worker) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             manager.run_queued_demands(old_worker.unwrap()).await;
             let old_token = old_demand.token();
             assert!(manager.validate_demand(old_token));
             let (old_pending, abandoned_worker) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             assert!(old_source.state.lock().pending_head.is_some());
             assert_eq!(old_source.state.lock().queued_demands, 1);
@@ -7171,9 +7182,18 @@ mod tests {
             assert!(old_source.state.lock().pending_head.is_none());
 
             let (new_demand, new_worker) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             assert_ne!(old_demand.source_identity(), new_demand.source_identity());
+            assert!(
+                manager
+                    .request_representation(
+                        handle,
+                        Some(old_demand.source_identity()),
+                        GaussianRepresentationId::new(1)
+                    )
+                    .is_err()
+            );
             assert_ne!(old_token, new_demand.token());
             manager.run_queued_demands(new_worker.unwrap()).await;
             assert!(manager.validate_demand(new_demand.token()));
@@ -7203,7 +7223,7 @@ mod tests {
 
             fs::write(root.join("adaptive.geometry.bin"), vec![0_u8; 24]).unwrap();
             let (demand, worker_source) = manager
-                .request_representation(handle, GaussianRepresentationId::new(1))
+                .request_representation(handle, None, GaussianRepresentationId::new(1))
                 .unwrap();
             manager.run_queued_demands(worker_source.unwrap()).await;
             assert_eq!(demand.state(), MythGaussianStreamDemandState::Failed);

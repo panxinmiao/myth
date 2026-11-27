@@ -1006,9 +1006,33 @@ impl AssetServer {
         handle: GaussianAssetHandle,
         representation: GaussianRepresentationId,
     ) -> Result<MythGaussianStreamRepresentationDemand> {
-        let (demand, worker_source) = self
-            .myth_gaussian_streams
-            .request_representation(handle, representation)?;
+        self.request_mgs_representation(handle, None, representation)
+    }
+
+    /// Requests pages only if this handle still denotes the published source.
+    #[cfg(feature = "3dgs")]
+    pub fn request_myth_gaussian_stream_source_representation(
+        &self,
+        handle: GaussianAssetHandle,
+        source_identity: u64,
+        representation: GaussianRepresentationId,
+    ) -> Result<MythGaussianStreamRepresentationDemand> {
+        self.prune_myth_gaussian_streams();
+        self.request_mgs_representation(handle, Some(source_identity), representation)
+    }
+
+    #[cfg(feature = "3dgs")]
+    fn request_mgs_representation(
+        &self,
+        handle: GaussianAssetHandle,
+        source_identity: Option<u64>,
+        representation: GaussianRepresentationId,
+    ) -> Result<MythGaussianStreamRepresentationDemand> {
+        let (demand, worker_source) = self.myth_gaussian_streams.request_representation(
+            handle,
+            source_identity,
+            representation,
+        )?;
         if let Some(source) = worker_source {
             let streams = Arc::clone(&self.myth_gaussian_streams);
             spawn_asset_task(async move {
@@ -1047,6 +1071,7 @@ impl AssetServer {
         &self,
         token: MythGaussianStreamDemandToken,
     ) -> bool {
+        self.prune_myth_gaussian_streams();
         self.myth_gaussian_streams.validate_demand(token)
     }
 
@@ -1061,6 +1086,9 @@ impl AssetServer {
         &self,
         tokens: &[MythGaussianStreamDemandToken],
     ) -> Vec<bool> {
+        if !tokens.is_empty() {
+            self.prune_myth_gaussian_streams();
+        }
         self.myth_gaussian_streams.validate_demands(tokens)
     }
 
@@ -1336,7 +1364,30 @@ impl AssetServer {
         demands: Vec<StreamedSogChunkDemand>,
     ) -> bool {
         self.gaussian_streams
-            .submit_view_chunk_demands(handle, producer, scene_id, epoch, demands)
+            .submit_view_chunk_demands(handle, None, producer, scene_id, epoch, demands)
+    }
+
+    /// Submits a rendered view's chunk demand only to the captured source generation.
+    #[cfg(feature = "3dgs-sog")]
+    #[must_use]
+    pub fn submit_streamed_sog_source_view_chunk_demands(
+        &self,
+        handle: GaussianAssetHandle,
+        source_identity: u64,
+        producer: StreamedSogDemandProducer,
+        scene_id: u32,
+        epoch: u64,
+        demands: Vec<StreamedSogChunkDemand>,
+    ) -> bool {
+        self.prune_gaussian_streams();
+        self.gaussian_streams.submit_view_chunk_demands(
+            handle,
+            Some(source_identity),
+            producer,
+            scene_id,
+            epoch,
+            demands,
+        )
     }
 
     /// Releases only this producer's demand protection. Other views' shared
