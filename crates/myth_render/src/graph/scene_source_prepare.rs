@@ -26,7 +26,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::{Key, KeyData};
 
 use crate::core::ResourceManager;
-use crate::scene_input::ComposerScene;
 use myth_resources::uniforms::{DynamicModelUniforms, Mat3Uniform};
 use myth_scene::{NodeHandle, SkeletonKey};
 
@@ -42,7 +41,7 @@ use super::frame::{
     PreparedDrawStore, RenderLists,
 };
 use super::material_plan::{MaterialFrameId, MaterialPlanResolver};
-use super::view_pose::ViewPoseHistory;
+use super::view_pose::{ExtractedSkinPoses, ViewPoseHistory};
 
 const SCENE_SOURCE_RECIPE_BASELINE: usize = 512;
 const SCENE_SOURCE_SKELETON_BASELINE: usize = 32;
@@ -359,7 +358,7 @@ impl SceneSourcePrepareStore {
     /// attempted GPU payload; author Scene state and committed history stay read-only.
     pub(crate) fn materialize(
         &mut self,
-        scene: &impl ComposerScene,
+        skin_poses: &ExtractedSkinPoses,
         extracted_scene: &ExtractedScene,
         resource_manager: &mut ResourceManager,
         view_poses: &mut ViewPoseHistory,
@@ -395,7 +394,7 @@ impl SceneSourcePrepareStore {
         }
 
         for &skeleton_key in &self.skeleton_plan {
-            if let Some(current) = scene.skin(skeleton_key) {
+            if let Some(current) = skin_poses.get(skeleton_key) {
                 view_poses.prepare_skin(skeleton_key, current);
                 if let Some(buffers) = view_poses.skin_buffers(skeleton_key, current) {
                     resource_manager.prepare_skin_buffers(buffers);
@@ -424,8 +423,8 @@ impl SceneSourcePrepareStore {
                 view_poses.prepare_morph(recipe.node_handle, morph);
             }
             let skin_buffers = if let Some(key) = recipe.skeleton {
-                let Some(buffers) = scene
-                    .skin(key)
+                let Some(buffers) = skin_poses
+                    .get(key)
                     .and_then(|pose| view_poses.skin_buffers(key, pose))
                 else {
                     // This recipe's pipeline requires joint bindings. Extract

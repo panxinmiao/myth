@@ -2410,7 +2410,7 @@ impl ExtractedScene {
     /// this commit boundary.
     pub(crate) fn commit_prepared_draw_history(
         &self,
-        scene: &impl crate::scene_input::ComposerScene,
+        skin_poses: &super::view_pose::ExtractedSkinPoses,
         view_poses: &mut super::view_pose::ViewPoseHistory,
         render_lists: &RenderLists,
         draw_plans: &DrawPlanStore,
@@ -2422,7 +2422,7 @@ impl ExtractedScene {
             let Some(item) = self.render_item(extracted_source.index()) else {
                 continue;
             };
-            let skeleton = item.skeleton.and_then(|key| Some((key, scene.skin(key)?)));
+            let skeleton = item.skeleton.and_then(|key| Some((key, skin_poses.get(key)?)));
             view_poses.commit_source(item.node_handle, item.morph.as_deref(), skeleton);
         }
     }

@@ -175,7 +175,7 @@ mod native_pipeline {
             let mut actual = Vec::new();
             for &key in &self.keys {
                 for (j, reader) in &self.readers {
-                    let (poses, ..) = read_joint(renderer, reader, key, None);
+                    let (poses, ..) = read_joint(renderer, reader, key);
                     assert_eq!(
                         poses,
                         ticks.map(|t| self.publications[t as usize][actual.len()]),
@@ -750,7 +750,7 @@ mod native_pipeline {
                 .iter()
                 .find(|item| item.node_handle == mesh)
                 .unwrap();
-            let uploaded = read_joint(renderer, &reader, world.skeletons[0], None).0;
+            let uploaded = read_joint(renderer, &reader, world.skeletons[0]).0;
             let (previous_model, previous_joint) = last.unwrap_or((model, joint));
             assert_eq!(item.world_matrix, model);
             assert_eq!(uploaded[0], joint);

@@ -11,6 +11,7 @@ use glam::Mat4;
 use myth_resources::buffer::{CpuBuffer, CpuBufferStamp};
 use myth_resources::uniforms::MorphUniforms;
 use myth_resources::{GeometryHandle, MaterialHandle, Mesh};
+#[cfg(test)]
 use myth_scene::skeleton::Skeleton;
 use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SkeletonKey};
 use rustc_hash::FxHashMap;
@@ -172,14 +173,15 @@ impl MorphPose {
 #[derive(Clone, Copy)]
 pub(crate) struct CurrentSkin<'a> {
     pub(crate) buffer: &'a CpuBuffer<Vec<Mat4>>,
-    source_stamp: Option<CpuBufferStamp>,
+    source_stamp: CpuBufferStamp,
 }
 
+#[cfg(test)]
 impl<'a> From<&'a Skeleton> for CurrentSkin<'a> {
     fn from(skeleton: &'a Skeleton) -> Self {
         Self {
             buffer: &skeleton.joint_matrices,
-            source_stamp: None,
+            source_stamp: skeleton.joint_matrices.stamp(),
         }
     }
 }
@@ -322,7 +324,7 @@ impl ExtractedSkinPoses {
         let skin = self.skins.get(&key)?;
         Some(CurrentSkin {
             buffer: &skin.buffer,
-            source_stamp: Some(skin.source_stamp),
+            source_stamp: skin.source_stamp,
         })
     }
 }
@@ -345,9 +347,7 @@ impl SkinPose {
     }
 
     fn prepare(&mut self, current: CurrentSkin<'_>, reset: bool) {
-        let stamp = current
-            .source_stamp
-            .unwrap_or_else(|| current.buffer.stamp());
+        let stamp = current.source_stamp;
         self.reset = reset
             || self
                 .previous_stamp
@@ -361,10 +361,9 @@ impl SkinPose {
         if self.prepared_stamp == self.previous_stamp {
             return;
         }
-        let (buffer_stamp, matrices) = current.buffer.read_stamped();
-        let stamp = current.source_stamp.unwrap_or(buffer_stamp);
+        let stamp = current.source_stamp;
         if self.prepared_stamp == Some(stamp) {
-            self.previous.write().clone_from(&matrices);
+            self.previous.write().clone_from(&current.buffer.read());
             self.previous_stamp = Some(stamp);
         }
     }

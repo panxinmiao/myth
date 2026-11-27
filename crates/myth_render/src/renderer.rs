@@ -5,7 +5,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use crate::core::context::PreparedWindowSurface;
 use crate::scene_input::{
-    ComposerScene, ExtractedSceneSettings, ExtractedViewInputs, SceneInput, ScenePassSettings,
+    ComposerScene, ExtractedViewInputs, SceneInput, ScenePassSettings,
 };
 use crate::view::{PreparedViewCamera, ViewInstance, ViewOutput};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -852,7 +852,7 @@ const _: fn() = || {
 /// A render attempt whose scene and mesh asset inputs have already been extracted.
 /// It retains the ordinary renderer's per-view caches until submission or abandonment.
 #[must_use = "render or drop the extracted attempt"]
-pub struct ExtractedView<'r>(FrameComposer<'r, ExtractedSceneSettings<'r>>);
+pub struct ExtractedView<'r>(FrameComposer<'r, ExtractedViewInputs>);
 
 impl<'r> ExtractedView<'r> {
     /// Supplies a custom order using the sealed publication and accepted
@@ -1058,8 +1058,8 @@ impl ExtractedViews<'_, '_> {
             self.frame_time,
             #[cfg(feature = "terrain")]
             None,
-            |_, namespace, cache, _| {
-                Ok::<_, std::convert::Infallible>((inputs.with_skins(&cache.skin_poses), namespace))
+            |_, namespace, _, _| {
+                Ok::<_, std::convert::Infallible>((inputs, namespace))
             },
         );
         Some(ExtractedView(composer))
@@ -1763,6 +1763,7 @@ impl Renderer {
 
     /// Render a persistent view from a publication shared with other views.
     /// No scene update, animation step, or author-camera mutation occurs here.
+    /// Bound meshes use the joint palettes captured for this scene publication.
     /// Terrain owners and their source generations are selected here. Calling
     /// the composer's render method advances terrain streaming and checks that
     /// the selected sources still exist. Dropping the composer skips this work.
@@ -1874,14 +1875,12 @@ impl Renderer {
                     &items.terrain_items()[..surface_rows],
                     _resources,
                 )?;
-                cache.skin_poses.capture(frame);
                 let settings = ExtractedViewInputs::new(
                     frame.id(),
                     scene.settings,
                     versions,
                     companions,
-                )
-                .with_skins(&cache.skin_poses);
+                );
                 Ok((settings, namespace))
             },
         )
@@ -2064,11 +2063,9 @@ impl Renderer {
             frame_time,
             #[cfg(feature = "terrain")]
             None,
-            |_, namespace, cache, _| {
+            |_, namespace, _, _| {
                 Ok::<_, std::convert::Infallible>((
-                    inputs
-                        .with_owned_skeleton_membership(live_skeletons)
-                        .with_skins(&cache.skin_poses),
+                    inputs.with_owned_skeleton_membership(live_skeletons),
                     namespace,
                 ))
             },
@@ -2374,7 +2371,7 @@ impl Renderer {
             SceneInput<'scene>,
             &crate::graph::extracted::ExtractedScene,
             &'r AssetServer,
-            &'r mut ViewExtractionCache,
+            &mut ViewExtractionCache,
             &ResourceManager,
         ) -> std::result::Result<(S, &'r AssetServer), E>,
     ) -> std::result::Result<Option<FrameComposer<'r, S>>, E> {
@@ -2448,6 +2445,7 @@ impl Renderer {
             render_path: state.wgpu_ctx.render_path,
             msaa_samples: state.wgpu_ctx.msaa_samples,
         };
+        state.view_extraction_cache.skin_poses.capture(scene.frame());
         if !INDEPENDENT {
             scene.freeze_environment_textures(
                 assets,
@@ -2522,7 +2520,7 @@ impl Renderer {
         inputs: impl FnOnce(
             &crate::graph::extracted::ExtractedScene,
             &'r AssetServer,
-            &'r mut ViewExtractionCache,
+            &mut ViewExtractionCache,
             &ResourceManager,
         ) -> std::result::Result<(S, &'r AssetServer), E>,
     ) -> std::result::Result<FrameComposer<'r, S>, E> {
@@ -2611,6 +2609,7 @@ impl Renderer {
             extracted_scene: &mut state.render_frame.extracted_scene,
             pass_settings: &state.render_frame.pass_settings,
             render_state: &state.render_frame.render_state,
+            skin_poses: &state.view_extraction_cache.skin_poses,
             view_poses: &mut state.render_frame.view_poses,
             show_helpers: view_attempt
                 .0

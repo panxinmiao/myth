@@ -242,6 +242,7 @@ pub struct ComposerContext<'a, S = crate::scene_input::SceneInput<'a>> {
     // External scene data
     pub scene: S,
     pub(crate) pass_settings: &'a crate::scene_input::ScenePassSettings,
+    pub(crate) skin_poses: &'a super::view_pose::ExtractedSkinPoses,
     pub(crate) view_poses: &'a mut super::view_pose::ViewPoseHistory,
     pub(crate) view_instance: ViewAttempt<'a>,
     pub(crate) show_helpers: bool,
@@ -4773,7 +4774,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     #[cfg(feature = "rdg_bench_support")]
                     let _timing = rdg_diagnostics.detail_timer(RdgDetailPhase::SourceMaterialize);
                     storage.scene_source_prepare.materialize(
-                        &self.ctx.scene,
+                        self.ctx.skin_poses,
                         self.ctx.extracted_scene,
                         self.ctx.resource_manager,
                         self.ctx.view_poses,
@@ -5276,7 +5277,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 *self.ctx.submitted_output = None;
             }
             self.ctx.extracted_scene.commit_prepared_draw_history(
-                &self.ctx.scene,
+                self.ctx.skin_poses,
                 self.ctx.view_poses,
                 self.ctx.render_lists,
                 &graph.storage.draw_plans,

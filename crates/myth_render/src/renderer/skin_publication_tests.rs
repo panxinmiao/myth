@@ -1,7 +1,6 @@
 mod skin_publication {
     use super::render_publication::{camera, depth_buffer, diff, read_buffer, read_depth};
     use super::*;
-    use crate::graph::view_pose::CurrentSkin;
     use myth_resources::Mesh;
     use myth_scene::SkeletonKey;
 
@@ -74,13 +73,9 @@ mod skin_publication {
         renderer: &Renderer,
         reader: &wgpu::ComputePipeline,
         key: SkeletonKey,
-        source: Option<&Skeleton>,
     ) -> ([Mat4; 2], u64, u64, u64) {
         let state = renderer.context.as_ref().unwrap();
-        let current = source.map_or_else(
-            || state.view_extraction_cache.skin_poses.get(key).unwrap(),
-            CurrentSkin::from,
-        );
+        let current = state.view_extraction_cache.skin_poses.get(key).unwrap();
         let pair = state
             .render_frame
             .view_poses
@@ -145,7 +140,6 @@ mod skin_publication {
         depth: &wgpu::Buffer,
         reader: &wgpu::ComputePipeline,
         key: SkeletonKey,
-        source: Option<&Skeleton>,
         translations: [f32; 2],
     ) -> Output {
         let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
@@ -154,7 +148,7 @@ mod skin_publication {
         assert_eq!(mesh.cpu_indexed_draws + mesh.cpu_nonindexed_draws, 2);
         assert_eq!(mesh.cpu_instances, 2);
         let (matrices, current_id, previous_id, upload_version) =
-            read_joint(renderer, reader, key, source);
+            read_joint(renderer, reader, key);
         for (actual, y) in matrices.into_iter().zip(translations) {
             assert_eq!(
                 actual,
@@ -204,7 +198,7 @@ mod skin_publication {
                         .add_custom_pass(HookStage::BeforeTransparent, read_depth(depth))
                         .render_with_output()
                         .expect("owned skin snapshot did not submit");
-                    let sample = observe(renderer, depth, reader, key, None, translations);
+                    let sample = observe(renderer, depth, reader, key, translations);
                     Ok(Some((output, sample)))
                 } else {
                     drop(attempt);
@@ -241,7 +235,6 @@ mod skin_publication {
                     &ordinary_depth,
                     &ordinary_reader,
                     key,
-                    Some(&source.scene().skeleton_pool[key]),
                     translations,
                 )
             });
@@ -339,7 +332,6 @@ mod skin_publication {
                     &taps[0],
                     &readers[0],
                     key,
-                    Some(&publication.scene().skeleton_pool[key]),
                     [heights[tick], heights[last[v].unwrap_or(tick)]],
                 ));
             }
@@ -375,7 +367,6 @@ mod skin_publication {
                     &taps[1],
                     &readers[1],
                     key,
-                    None,
                     pose_pair(v),
                 ));
             }
@@ -383,9 +374,12 @@ mod skin_publication {
             if tick == 2 {
                 // One borrowed submission between extracted submissions exercises the
                 // source identity and history across both public entry points.
-                extracted
+                let pending = extracted
                     .begin_view(&publication, &mut views[v], &cameras[v], &assets, time)
-                    .unwrap()
+                    .unwrap();
+                publication.scene().skeleton_pool[key].joint_matrices.write()[1] =
+                    Mat4::from_translation(Vec3::new(3.0, 3.0, 0.0));
+                pending
                     .add_custom_pass(HookStage::BeforeTransparent, read_depth(&taps[1]))
                     .render();
                 candidates.push(observe(
@@ -393,7 +387,6 @@ mod skin_publication {
                     &taps[1],
                     &readers[1],
                     key,
-                    Some(&publication.scene().skeleton_pool[key]),
                     pose_pair(v),
                 ));
                 drop(publication);
@@ -422,7 +415,6 @@ mod skin_publication {
                     &taps[1],
                     &readers[1],
                     key,
-                    None,
                     pose_pair(v),
                 ));
             }

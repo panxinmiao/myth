@@ -5,7 +5,6 @@ use crate::graph::asset_frame::{
 };
 use crate::graph::passes::bloom::BloomSnapshot;
 use crate::graph::passes::ssss::CapturedSssProfiles;
-use crate::graph::view_pose::{CurrentSkin, ExtractedSkinPoses};
 use crate::settings::RenderPath;
 use myth_assets::{AssetServer, TextureHandle};
 use myth_resources::buffer::{CpuBuffer, CpuBufferStamp, GpuData};
@@ -70,6 +69,10 @@ impl<'a> SceneInput<'a> {
     #[must_use]
     pub fn frame_id(&self) -> SceneFrameId {
         self.publication.frame().id()
+    }
+
+    pub(crate) fn frame(&self) -> &SceneFrame<'_> {
+        self.publication.frame()
     }
 
     pub(crate) fn mutations(&self) -> SceneMutationBatch<'_> {
@@ -269,7 +272,6 @@ pub(crate) trait ComposerScene {
     fn owned_skeleton_membership(&self) -> Option<&Arc<FxHashSet<SkeletonKey>>> {
         None
     }
-    fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>>;
     fn extracted_assets(&self) -> Option<&ExtractedAssets>;
     fn take_extracted_transparent_companions(
         &mut self,
@@ -289,9 +291,6 @@ impl ComposerScene for SceneInput<'_> {
     }
     fn frame_id(&self) -> SceneFrameId {
         SceneInput::frame_id(self)
-    }
-    fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
-        self.skeleton_pool.get(key).map(CurrentSkin::from)
     }
     fn extracted_assets(&self) -> Option<&ExtractedAssets> {
         None
@@ -382,41 +381,26 @@ impl ExtractedViewInputs {
         self
     }
 
-    pub(crate) fn with_skins(self, skins: &ExtractedSkinPoses) -> ExtractedSceneSettings<'_> {
-        ExtractedSceneSettings {
-            inputs: self,
-            skins,
-        }
-    }
 }
 
-/// All views in a publication use the same extracted current skin poses.
-pub(crate) struct ExtractedSceneSettings<'a> {
-    inputs: ExtractedViewInputs,
-    skins: &'a ExtractedSkinPoses,
-}
-
-impl ComposerScene for ExtractedSceneSettings<'_> {
+impl ComposerScene for ExtractedViewInputs {
     #[cfg(not(target_arch = "wasm32"))]
     fn owned_skeleton_membership(&self) -> Option<&Arc<FxHashSet<SkeletonKey>>> {
-        self.inputs.owned_skeleton_membership.as_ref()
+        self.owned_skeleton_membership.as_ref()
     }
 
     fn frame_id(&self) -> SceneFrameId {
-        self.inputs.id
-    }
-    fn skin(&self, key: SkeletonKey) -> Option<CurrentSkin<'_>> {
-        self.skins.get(key)
+        self.id
     }
     fn extracted_assets(&self) -> Option<&ExtractedAssets> {
-        Some(&self.inputs.assets)
+        Some(&self.assets)
     }
     fn take_extracted_transparent_companions(
         &mut self,
     ) -> Option<Vec<crate::graph::extracted::ExtractedRenderItem>> {
-        Some(std::mem::take(&mut self.inputs.transparent_companions))
+        Some(std::mem::take(&mut self.transparent_companions))
     }
     fn take_pass_settings(&mut self) -> ScenePassSettings {
-        std::mem::take(&mut self.inputs.settings)
+        std::mem::take(&mut self.settings)
     }
 }
