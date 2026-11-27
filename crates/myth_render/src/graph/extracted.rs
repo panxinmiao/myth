@@ -98,6 +98,7 @@ impl MaterialClassification {
 /// once per object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CoherentMaterialFacts {
+    pub(crate) publication_revision: u64,
     pub(crate) material_version: u64,
     pub(crate) classification: MaterialClassification,
     pub(crate) casts_shadows: bool,
@@ -107,6 +108,7 @@ pub(crate) struct CoherentMaterialFacts {
 
 impl CoherentMaterialFacts {
     const UNAVAILABLE: Self = Self {
+        publication_revision: 0,
         material_version: 0,
         classification: MaterialClassification::empty(),
         casts_shadows: false,
@@ -125,14 +127,9 @@ impl CoherentMaterialFacts {
 pub(crate) struct MaterialFactScratch {
     captures: FxHashMap<MaterialHandle, CoherentMaterialFacts>,
     touched: Vec<MaterialHandle>,
-    last_unique_count: usize,
 }
 
 impl MaterialFactScratch {
-    fn begin(&mut self) {
-        self.finish();
-    }
-
     fn capture(
         &mut self,
         handle: MaterialHandle,
@@ -156,8 +153,8 @@ impl MaterialFactScratch {
         }
     }
 
-    fn finish(&mut self) {
-        self.last_unique_count = self.touched.len();
+    // The facts remain available to graph construction until the next extraction.
+    fn begin(&mut self) {
         let Self {
             captures, touched, ..
         } = self;
@@ -176,16 +173,6 @@ impl MaterialFactScratch {
         debug_assert!(captures.is_empty());
     }
 
-    fn note_idle(&mut self) {
-        // A caller may recover from a panic that interrupted the prior
-        // transaction. Reuse is still a safe boundary to discard its
-        // attempt-local join without trusting debug-only cleanup.
-        if !self.captures.is_empty() || !self.touched.is_empty() {
-            self.finish();
-        }
-        self.last_unique_count = 0;
-    }
-
     fn retained_bytes(&self) -> usize {
         self.captures.capacity().saturating_mul(
             std::mem::size_of::<MaterialHandle>() + std::mem::size_of::<CoherentMaterialFacts>(),
@@ -197,13 +184,12 @@ impl MaterialFactScratch {
 
     fn is_underutilized(&self) -> bool {
         (self.captures.capacity() > 1024
-            && self.last_unique_count.saturating_mul(4) < self.captures.capacity())
+            && self.touched.len().saturating_mul(4) < self.captures.capacity())
             || (self.touched.capacity() > 1024
-                && self.last_unique_count.saturating_mul(4) < self.touched.capacity())
+                && self.touched.len().saturating_mul(4) < self.touched.capacity())
     }
 
     fn shrink_to_fit(&mut self) {
-        self.finish();
         self.captures.shrink_to_fit();
         self.touched.shrink_to_fit();
     }
@@ -1526,7 +1512,6 @@ impl ExtractedScene {
                                 )
                             });
                 }
-                self.material_fact_scratch.finish();
                 drop(geo_guard);
                 drop(mat_guard);
                 #[cfg(feature = "rdg_bench_support")]
@@ -1632,7 +1617,7 @@ impl ExtractedScene {
                 }
             }
             RenderWorldSyncPlan::Reuse => {
-                self.material_fact_scratch.note_idle();
+                self.material_fact_scratch.begin();
                 self.render_world.commit_reuse(&self.render_items);
             }
         }
@@ -1667,7 +1652,7 @@ impl ExtractedScene {
         let mut stats = self.render_world.last_stats();
         #[cfg(feature = "rdg_bench_support")]
         {
-            preparation.unique_material_facts = self.material_fact_scratch.last_unique_count as u64;
+            preparation.unique_material_facts = self.material_fact_scratch.touched.len() as u64;
             stats.preparation = preparation;
         }
         stats.submitted_history_settled =
@@ -2401,7 +2386,6 @@ impl ExtractedScene {
                 status.has_unstable_authority = true;
             }
         }
-        material_facts.finish();
         status
     }
 
@@ -2433,6 +2417,17 @@ impl ExtractedScene {
         self.scene_defines.clone_from(scene.shader_defines());
         self.scene_id = scene.id();
         self.envvironment.clone_from(&scene.environment);
+    }
+
+    /// Refreshed draws use the revision read with their render facts. Unchanged
+    /// draws use the unique material authority revalidated by this extraction.
+    pub(crate) fn material_publication_revision(&self, handle: MaterialHandle) -> Option<u64> {
+        self.material_fact_scratch
+            .captures
+            .get(&handle)
+            .filter(|facts| facts.available)
+            .map(|facts| facts.publication_revision)
+            .or_else(|| self.render_world.material_publication_revision(handle))
     }
 
     pub(crate) fn render_item(&self, index: usize) -> Option<&ExtractedRenderItem> {
@@ -2538,15 +2533,6 @@ pub(crate) fn capture_coherent_material_facts(
     material: &AssetEntry<Material>,
     capture_gpu_driven_facts: bool,
 ) -> Option<CoherentMaterialFacts> {
-    capture_coherent_material_facts_with_revision(material, capture_gpu_driven_facts)
-        .map(|(facts, _)| facts)
-}
-
-#[inline]
-pub(crate) fn capture_coherent_material_facts_with_revision(
-    material: &AssetEntry<Material>,
-    capture_gpu_driven_facts: bool,
-) -> Option<(CoherentMaterialFacts, u64)> {
     // Never wait for a gameplay/editor writer from the render front end. A
     // busy material is retried through RenderWorld's unstable-authority latch.
     let publication = material.try_read_publication()?;
@@ -2578,15 +2564,15 @@ pub(crate) fn capture_coherent_material_facts_with_revision(
                     == wgpu::ColorWrites::ALL,
         );
     }
-    let facts = CoherentMaterialFacts {
+    Some(CoherentMaterialFacts {
+        publication_revision: publication.revision(),
         material_version: material.data.version(),
         classification,
         casts_shadows: settings.alpha_mode != AlphaMode::Blend,
         gpu_scene_compatible: capture_gpu_driven_facts
             && !matches!(&material.data, MaterialType::Custom(_)),
         available: true,
-    };
-    Some((facts, publication.revision()))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2963,7 +2949,6 @@ mod tests {
                 .capture(handle, author_materials.get_loaded(handle).unwrap(), false)
                 .expect("a published material must be captured");
         }
-        scratch.finish();
 
         let author_handle = handles[0];
         let author_material = author_materials.get_loaded(author_handle).unwrap();
@@ -2975,7 +2960,6 @@ mod tests {
             scratch.touched.len().saturating_mul(2) < scratch.captures.capacity(),
             "the warmed fixture must exercise sparse cleanup"
         );
-        scratch.finish();
 
         author_material
             .as_unlit()
@@ -2992,8 +2976,7 @@ mod tests {
         );
         assert!(!changed_expected.casts_shadows);
 
-        // Reuse after idle must observe the settings published since finish.
-        scratch.note_idle();
+        // The next extraction must observe newly published settings.
         scratch.begin();
         let changed = scratch
             .capture(author_handle, author_material, false)
@@ -3002,7 +2985,6 @@ mod tests {
             changed, changed_expected,
             "a new extraction must see committed settings"
         );
-        scratch.finish();
 
         // Another storage may legally reuse the slot; its material has a
         // different draw facts from both prior states (BlendMask casts
@@ -3037,7 +3019,6 @@ mod tests {
             actual, preview_expected,
             "scene switching must not combine a new asset identity with stale material facts"
         );
-        scratch.finish();
     }
 
     #[test]

@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "3dgs")]
 use super::extracted::ExtractedGaussianInstance;
-use super::extracted::{ExtractedRenderItem, capture_coherent_material_facts_with_revision};
+use super::extracted::{ExtractedRenderItem, capture_coherent_material_facts};
 use super::frame::ExtractedSourceId;
 use super::gpu_driven_policy::{GpuDrivenWorkloadSynopsis, mix64};
 
@@ -1586,6 +1586,14 @@ impl PersistentRenderWorld {
         !self.active.has_unresolved_assets && !self.active.has_unstable_authority
     }
 
+    pub(crate) fn material_publication_revision(&self, handle: MaterialHandle) -> Option<u64> {
+        self.active
+            .material_stamps
+            .get(&handle)?
+            .validated
+            .map(|stamp| stamp.revision)
+    }
+
     pub(crate) fn has_material_refreshes(&self) -> bool {
         !self.active.material_refreshes.is_empty()
     }
@@ -1945,8 +1953,7 @@ fn capture_material_authority_stamp(
     current: &AssetEntry<Material>,
     capture_gpu_facts: bool,
 ) -> Option<MaterialAuthorityStamp> {
-    let (facts, revision) =
-        capture_coherent_material_facts_with_revision(current, capture_gpu_facts)?;
+    let facts = capture_coherent_material_facts(current, capture_gpu_facts)?;
     Some(MaterialAuthorityStamp {
         asset_version: current.version,
         asset_identity: current.identity,
@@ -1955,7 +1962,7 @@ fn capture_material_authority_stamp(
         gpu_compatible: facts.gpu_scene_compatible,
         gpu_facts_valid: capture_gpu_facts,
         validated: Some(ValidatedMaterialRevision {
-            revision,
+            revision: facts.publication_revision,
             gpu_facts_valid: capture_gpu_facts,
         }),
     })

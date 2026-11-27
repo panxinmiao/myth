@@ -139,6 +139,7 @@ impl MaterialFrameInterfaceId {
 }
 
 struct MaterialFrameRecord {
+    live_revision: Option<u64>,
     key: MaterialPlanKey,
     /// Filled only for a DPE-live material. Warm generations borrow their
     /// immutable representative from the exact persistent `GpuMaterial`.
@@ -572,7 +573,7 @@ impl MaterialPlanStore {
             if self.snapshot_plans[snapshot_id.index()].is_none()
                 && !self.failed_snapshots[snapshot_id.index()]
                 && self
-                    .capture_snapshot_plan(assets, asset_textures, snapshot_id, item)
+                    .capture_snapshot_plan(assets, asset_textures, snapshot_id, item, extracted_scene)
                     .is_err()
             {
                 self.failed_snapshots[snapshot_id.index()] = true;
@@ -713,6 +714,7 @@ impl MaterialPlanStore {
         asset_textures: &mut AssetTextureBatch,
         snapshot_id: MaterialAssetSnapshotId,
         item: &ExtractedRenderItem,
+        extracted_scene: &ExtractedScene,
     ) -> Result<(), crate::core::gpu::PlannedMaterialRecipeCaptureError> {
         let Some(loaded) = self.asset_snapshots[snapshot_id.index()].loaded() else {
             return Err(crate::core::gpu::PlannedMaterialRecipeCaptureError::EpochDrift);
@@ -720,14 +722,19 @@ impl MaterialPlanStore {
         let material = loaded.asset();
         let key = MaterialPlanKey::from_item(item);
         let texture_plan_start = self.texture_sources.len();
-        if let Some(recipe) = assets.recipe(item.material) {
+        let live_revision = if let Some(recipe) = assets.recipe(item.material) {
             self.texture_sources
                 .extend_from_slice(recipe.topology_sources());
+            None
         } else {
-            let Some(_publication) = material.try_read_publication() else {
+            let Some(publication) = material.try_read_publication() else {
                 return Err(crate::core::gpu::PlannedMaterialRecipeCaptureError::PublicationBusy);
             };
-            if material.data.version() != key.material_version {
+            if material.data.version() != key.material_version
+                || extracted_scene
+                    .material_publication_revision(item.material)
+                    .is_some_and(|revision| revision != publication.revision())
+            {
                 return Err(crate::core::gpu::PlannedMaterialRecipeCaptureError::EpochDrift);
             }
             material
@@ -737,7 +744,8 @@ impl MaterialPlanStore {
                 self.texture_sources.truncate(texture_plan_start);
                 return Err(crate::core::gpu::PlannedMaterialRecipeCaptureError::EpochDrift);
             }
-        }
+            Some(publication.revision())
+        };
 
         debug_assert_eq!(self.texture_plan_ids.len(), texture_plan_start);
         for &source in &self.texture_sources[texture_plan_start..] {
@@ -749,6 +757,7 @@ impl MaterialPlanStore {
         }
         let texture_plan_range = texture_plan_start..self.texture_plan_ids.len();
         let record = MaterialFrameRecord {
+            live_revision,
             key,
             pipeline: None,
             texture_plan_range,
@@ -1260,6 +1269,7 @@ impl MaterialPlanStore {
                                     material_publication_is_current(
                                         loaded.asset(),
                                         plans[id.index()].key.material_version,
+                                        plans[id.index()].live_revision,
                                         candidates.canonical_binding_stamp(candidate),
                                         candidates.shared_storage_stamp(candidate),
                                     )
@@ -1806,8 +1816,10 @@ impl<'a> PreparedMaterialFrame<'a> {
 
     #[inline]
     pub(crate) fn pipeline_state_is_current(self) -> bool {
-        self.material
-            .is_none_or(|material| material.data.version() == self.record.key.material_version)
+        self.material.is_none_or(|material| {
+            material.data.version() == self.record.key.material_version
+                && material.publication_gate().idle_revision() == self.record.live_revision
+        })
     }
 }
 
@@ -1847,13 +1859,15 @@ fn material_plan_is_current(
 fn material_publication_is_current(
     material: &Material,
     expected_version: u64,
+    expected_revision: Option<u64>,
     expected_canonical_stamp: Option<myth_resources::material::CanonicalMaterialBindingStamp>,
     expected_shared_stamp: Option<&SharedStorageMaterialStamp>,
 ) -> bool {
-    let Some(_publication) = material.try_read_publication() else {
+    let Some(publication) = material.try_read_publication() else {
         return false;
     };
-    material.data.version() == expected_version
+    expected_revision.is_none_or(|revision| revision == publication.revision())
+        && material.data.version() == expected_version
         && expected_canonical_stamp
             .is_none_or(|expected| material.data.canonical_binding_stamp() == Some(expected))
         && expected_shared_stamp.is_none_or(|expected| {
@@ -1890,10 +1904,13 @@ fn material_record_content_matches_batch(
     texture_plan_ids: &[Option<AssetTextureBatchId>],
     asset_textures: &AssetTextureBatch,
 ) -> bool {
-    let Some(_publication) = material.try_read_publication() else {
+    let Some(publication) = material.try_read_publication() else {
         return false;
     };
-    if material.data.version() != record.key.material_version
+    if record
+        .live_revision
+        .is_some_and(|revision| revision != publication.revision())
+        || material.data.version() != record.key.material_version
         || texture_sources.len() != texture_plan_ids.len()
     {
         return false;
@@ -2184,6 +2201,7 @@ mod tests {
         let pipeline = Arc::new(MaterialPipelineSnapshot::capture(&material));
         let texture_plan_range = 0..textures.len();
         let record = MaterialFrameRecord {
+            live_revision: None,
             key: MaterialPlanKey {
                 handle,
                 asset_version,
@@ -2206,11 +2224,11 @@ mod tests {
 
         let writer = material.publication_gate().write();
         assert!(!material_publication_is_current(
-            &material, version, stamp, None
+            &material, version, None, stamp, None
         ));
         drop(writer);
         assert!(material_publication_is_current(
-            &material, version, stamp, None
+            &material, version, None, stamp, None
         ));
 
         material
@@ -2218,7 +2236,7 @@ mod tests {
             .expect("expected Unlit material")
             .set_alpha_mode(AlphaMode::Blend);
         assert!(!material_publication_is_current(
-            &material, version, stamp, None
+            &material, version, None, stamp, None
         ));
     }
 

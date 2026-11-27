@@ -1764,6 +1764,8 @@ impl Renderer {
     /// Render a persistent view from a publication shared with other views.
     /// No scene update, animation step, or author-camera mutation occurs here.
     /// Bound meshes use the joint palettes captured for this scene publication.
+    /// If an authored mesh material changes during composition, this view skips
+    /// its draw. The next view extraction observes the new material.
     /// Terrain owners and their source generations are selected here. Calling
     /// the composer's render method advances terrain streaming and checks that
     /// the selected sources still exist. Dropping the composer skips this work.
@@ -2353,7 +2355,10 @@ impl Renderer {
             frame_time,
             #[cfg(feature = "terrain")]
             None,
-            |scene, _, _, _, _| Ok::<_, std::convert::Infallible>((scene, assets)),
+            |mut scene, _, _, cache, _| {
+                scene.freeze_environment_textures(assets, &mut cache.environment_textures);
+                Ok::<_, std::convert::Infallible>((scene, assets))
+            },
         );
         attempt
     }
@@ -2361,7 +2366,7 @@ impl Renderer {
     #[allow(clippy::large_types_passed_by_value)]
     fn start_view<'r, 'scene, const INDEPENDENT: bool, S: ComposerScene, E>(
         &'r mut self,
-        mut scene: SceneInput<'scene>,
+        scene: SceneInput<'scene>,
         view_instance: Option<&'r mut ViewInstance>,
         camera: RenderCamera,
         assets: &AssetServer,
@@ -2446,12 +2451,6 @@ impl Renderer {
             msaa_samples: state.wgpu_ctx.msaa_samples,
         };
         state.view_extraction_cache.skin_poses.capture(scene.frame());
-        if !INDEPENDENT {
-            scene.freeze_environment_textures(
-                assets,
-                &mut state.view_extraction_cache.environment_textures,
-            );
-        }
         #[cfg(feature = "terrain")]
         let terrain_input = (!INDEPENDENT).then(|| {
             if self.terrain_config.enabled {

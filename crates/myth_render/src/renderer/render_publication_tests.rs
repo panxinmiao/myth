@@ -15,6 +15,59 @@ mod render_publication {
 
     include!("mesh_backend_publication_tests.rs");
 
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
+    fn ordinary_material_uniform_edits_after_begin_skip_only_that_draw() {
+        use myth_resources::material::RenderableMaterialTrait;
+
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.ssao.set_enabled(false);
+        scene.bloom.set_enabled(false);
+        scene.environment.set_ambient_light(Vec3::ONE);
+        let stable = scene.spawn_box(0.8, 0.8, 0.3, PhysicalMaterial::new(Vec4::ONE), &assets);
+        scene.edit_node(stable).set_position(-0.7, 0.0, 0.0);
+        let red = Vec4::new(0.9, 0.03, 0.02, 1.0);
+        let green = Vec4::new(0.04, 0.9, 0.1, 1.0);
+        let changing = scene.spawn_box(0.8, 0.8, 0.3, PhysicalMaterial::new(red), &assets);
+        scene.edit_node(changing).set_position(0.7, 0.0, 0.0);
+        let owner = assets.materials.get(scene.meshes[changing].material).unwrap();
+        let mut view = ViewInstance::new();
+        let eye = camera(0.0);
+        let mut render = |scene: &mut Scene, tick: u64, edit: Option<Vec4>| {
+            let frame = scene.publish_frame();
+            let time = FrameTime { frame_count: tick, ..Default::default() };
+            let attempt = renderer.begin_view(&frame, &mut view, &eye, &assets, time).unwrap();
+            if let Some(color) = edit {
+                let version = owner.data.version();
+                owner.as_physical().unwrap().set_color(color);
+                assert_eq!(owner.data.version(), version, "the edit must only change uniforms");
+            }
+            attempt.render();
+            let counts = renderer.latest_rdg_diagnostics().unwrap().mesh_submissions();
+            let draws = counts.cpu_indexed_draws + counts.cpu_nonindexed_draws;
+            (renderer.readback_pixels().unwrap(), draws)
+        };
+
+        let (cold_drift, cold_count) = render(&mut scene, 0, Some(green));
+        let (green_frame, green_count) = render(&mut scene, 1, None);
+        let (warm_drift, warm_count) = render(&mut scene, 2, Some(red));
+        let (red_frame, red_count) = render(&mut scene, 3, None);
+        scene.edit_node(changing).set_visible(false);
+        let (stable_only, stable_count) = render(&mut scene, 4, None);
+        let cold_difference = diff(&cold_drift, &stable_only);
+        let warm_difference = diff(&warm_drift, &stable_only);
+        let color_difference = diff(&red_frame, &green_frame);
+        let cold_new_color = diff(&cold_drift, &green_frame);
+        let warm_new_color = diff(&warm_drift, &red_frame);
+        eprintln!("UNIFORM_PUBLICATION cold_diff={cold_difference} warm_diff={warm_difference} colors_diff={color_difference} cold_new_color_diff={cold_new_color} warm_new_color_diff={warm_new_color} draws={cold_count}/{green_count}/{warm_count}/{red_count}/{stable_count}");
+        assert!(color_difference > 64);
+        assert_eq!((cold_difference, warm_difference), (0, 0));
+        assert!(cold_new_color > 64 && warm_new_color > 64);
+        assert_eq!([cold_count, green_count, warm_count, red_count, stable_count], [1, 2, 1, 2, 1]);
+    }
+
     #[cfg(feature = "terrain")]
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
