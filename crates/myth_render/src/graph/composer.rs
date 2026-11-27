@@ -1432,10 +1432,15 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         let msaa_samples = self.ctx.wgpu_ctx.msaa_samples;
         let is_msaa = msaa_samples > 1;
 
-        let ssao = live_scene
-            .filter(|scene| scene.ssao.enabled && is_high_fidelity)
-            .map(|scene| &scene.ssao);
+        let ssao = self
+            .ctx
+            .scene
+            .pass_settings()
+            .ssao
+            .as_deref()
+            .filter(|_| is_high_fidelity);
         let ssao_enabled = ssao.is_some();
+        self.ctx.extracted_scene.set_ssao_enabled(ssao_enabled);
         let ssgi_enabled = is_high_fidelity
             && self
                 .ctx
@@ -2279,6 +2284,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     self.ctx.assets,
                     self.ctx.extracted_scene,
                     self.ctx.renderer_settings,
+                    ssao.map(|settings| settings.stamp),
                 )
                 .map(std::sync::Arc::new)
             } else {
@@ -3366,8 +3372,8 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                         // 2. SSAO
                         let ssao_output = if let Some(settings) = ssao {
                             let viewport = self.ctx.render_state.uniforms().read().viewport;
-                            let snapshot = self.ctx.ssao_pass.extract(
-                                &settings.uniforms,
+                            let snapshot = super::passes::ssao::SsaoSnapshot::for_view(
+                                settings.uniforms,
                                 viewport,
                                 self.ctx.resource_manager.frame_index() as u32,
                                 GlobalStateKey::new(

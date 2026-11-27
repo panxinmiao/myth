@@ -11,10 +11,9 @@
 //!
 //! This struct is defined here (rather than in the render pass) so that
 //! `SsaoSettings` can own the `CpuBuffer<SsaoUniforms>`. User-facing setters
-//! write directly into the buffer via `CpuBuffer::write()`, which automatically
-//! tracks the data version. The render pass only calls `ensure_buffer_id()` and
-//! never writes to the buffers itself; GPU sync happens only when the version
-//! has actually changed.
+//! write into the buffer via `CpuBuffer::write()`, which tracks its version.
+//! View extraction captures the selected kernel and parameters together.
+//! The renderer adds the target's noise scale and frame index before upload.
 //!
 //! # Algorithm
 //!
@@ -59,8 +58,7 @@ pub struct SsaoUniforms {
 /// This struct holds all parameters for the screen-space ambient occlusion pass.
 /// Dynamic GPU uniform data lives in a `CpuBuffer<SsaoUniforms>` field; the
 /// internal version is automatically bumped when setter methods modify values
-/// via `CpuBuffer::write()`. The render pass calls `ensure_buffer_id()` which
-/// only performs a GPU upload when the version has changed.
+/// via `CpuBuffer::write()`. Views retain the settings selected at extraction.
 ///
 /// # Usage
 ///
@@ -206,9 +204,8 @@ impl SsaoSettings {
 
     /// Updates the pixel-space scale used to recover absolute blue-noise coordinates.
     ///
-    /// Called by the render pass during extract/prepare using the current SSAO
-    /// render-target size. The shader converts fullscreen UVs back into pixel
-    /// coordinates before indexing the system blue-noise texture.
+    /// The built-in pass derives this field from its own render target. The shader
+    /// uses it to convert fullscreen UVs to pixel coordinates for blue-noise lookup.
     pub fn update_noise_scale(&mut self, width: u32, height: u32) {
         let scale = glam::Vec2::new(width as f32, height as f32);
         let current = self.uniforms.read().noise_scale;

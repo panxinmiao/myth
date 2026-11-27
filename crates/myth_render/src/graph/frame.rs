@@ -2240,6 +2240,9 @@ impl RenderFrame {
             feature_config,
             published_pmrem_max_mip,
         );
+        self.extracted_scene.set_ssao_enabled(
+            feature_config.render_path.supports_post_processing() && frame.scene().ssao.enabled,
+        );
         Self::prepare_views(&mut self.extracted_scene, camera, render_lists, surface_size);
     }
 

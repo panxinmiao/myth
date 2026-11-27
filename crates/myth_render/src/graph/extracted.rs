@@ -1735,11 +1735,6 @@ impl ExtractedScene {
         self.scene_variants.clear();
         self.add_shadow_variant();
 
-        if scene.ssao.enabled {
-            self.scene_defines.set("USE_SSAO", "1");
-            self.scene_variants.insert(SceneFeatures::USE_SSAO);
-        }
-
         if scene.ssgi.enabled {
             self.scene_defines.set("USE_SSGI", "1");
             self.scene_variants.insert(SceneFeatures::USE_SSGI);
@@ -1772,6 +1767,15 @@ impl ExtractedScene {
                 DebugViewMode::Metalness => self.scene_defines.set("DEBUG_VIEW_METALNESS", "1"),
                 _ => {}
             }
+        }
+    }
+
+    pub(crate) fn set_ssao_enabled(&mut self, enabled: bool) {
+        self.scene_variants.set(SceneFeatures::USE_SSAO, enabled);
+        if enabled {
+            self.scene_defines.set("USE_SSAO", "1");
+        } else {
+            self.scene_defines.remove("USE_SSAO");
         }
     }
 

@@ -17,6 +17,7 @@ use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 
 use myth_assets::AssetServer;
+use myth_resources::buffer::CpuBufferStamp;
 use myth_resources::material::{
     AlphaMode, CanonicalMaterialBindingStamp, MaterialType, PhysicalFeatures,
 };
@@ -150,6 +151,7 @@ pub(crate) fn signature(
     assets: &AssetServer,
     extracted: &ExtractedScene,
     settings: &RendererSettings,
+    ssao_stamp: Option<CpuBufferStamp>,
 ) -> Option<StaticSceneEvidence> {
     if extracted.scene_id != scene.id()
         || !extracted.transparent_companions.is_empty()
@@ -367,6 +369,7 @@ pub(crate) fn signature(
     for light in &extracted.lights {
         hash_light(light, &mut hash)?;
     }
+    ssao_stamp.hash(&mut hash);
     hash_scene_settings(scene, &mut hash);
 
     let mut textures: Vec<_> = textures.into_iter().collect();
@@ -527,8 +530,6 @@ fn hash_light(light: &ExtractedLight, hash: &mut FxHasher) -> Option<()> {
 }
 
 fn hash_scene_settings(scene: &Scene, hash: &mut FxHasher) {
-    scene.ssao.enabled.hash(hash);
-    scene.ssao.uniforms.stamp().hash(hash);
     scene.ssr.enabled.hash(hash);
     scene.ssr.quality().hash(hash);
     scene.ssr.uniforms.stamp().hash(hash);
@@ -562,7 +563,7 @@ fn hash_debug(value: &impl Debug, hash: &mut FxHasher) {
 
 #[cfg(test)]
 mod tests {
-    use super::{StaticSceneEvidence, signature};
+    use super::{CpuBufferStamp, StaticSceneEvidence, signature};
     use crate::graph::extracted::ExtractedScene;
     use crate::settings::RendererSettings;
     use glam::{Affine3A, Vec3, Vec4};
@@ -631,15 +632,33 @@ mod tests {
             );
         }
 
-        fn evidence(&self) -> StaticSceneEvidence {
+        fn signature(&self, ssao_stamp: Option<CpuBufferStamp>) -> Option<StaticSceneEvidence> {
             signature(
                 &self.scene,
                 &self.assets,
                 &self.extracted,
                 &RendererSettings::default(),
+                ssao_stamp,
             )
-            .expect("ordinary physical mesh with resident static CPU assets must qualify")
         }
+
+        fn evidence(&self) -> StaticSceneEvidence {
+            self.signature(None)
+                .expect("ordinary physical mesh with resident static CPU assets must qualify")
+        }
+    }
+
+    #[test]
+    fn taa_static_evidence_uses_the_published_ssao_revision() {
+        let mut fixture = Fixture::new();
+        fixture.scene.ssao.set_enabled(true);
+        let a = fixture.scene.ssao.uniforms.stamp();
+        let first = fixture.signature(Some(a)).unwrap().signature;
+        fixture.scene.ssao.set_radius(3.0);
+        let b = fixture.scene.ssao.uniforms.stamp();
+        assert_eq!(fixture.signature(Some(a)).unwrap().signature, first);
+        assert_ne!(fixture.signature(Some(b)).unwrap().signature, first);
+        assert_ne!(fixture.signature(None).unwrap().signature, first);
     }
 
     #[test]
@@ -655,12 +674,7 @@ mod tests {
                 material,
             }]);
         assert_eq!(fixture.extracted.transparent_companions.len(), 1);
-        assert!(signature(
-            &fixture.scene,
-            &fixture.assets,
-            &fixture.extracted,
-            &RendererSettings::default(),
-        ).is_none());
+        assert!(fixture.signature(None).is_none());
         fixture.extracted.transparent_companions.clear();
         assert_eq!(fixture.evidence().signature, before.signature);
     }
@@ -683,15 +697,7 @@ mod tests {
         assert!(after.assets_still_match(&fixture.assets));
         let _writer = material.publication_gate().write();
         assert!(!after.assets_still_match(&fixture.assets));
-        assert!(
-            signature(
-                &fixture.scene,
-                &fixture.assets,
-                &fixture.extracted,
-                &RendererSettings::default()
-            )
-            .is_none()
-        );
+        assert!(fixture.signature(None).is_none());
     }
 
     #[test]
@@ -759,15 +765,7 @@ mod tests {
             .as_physical()
             .unwrap()
             .set_map(Some(dynamic));
-        assert!(
-            signature(
-                &fixture.scene,
-                &fixture.assets,
-                &fixture.extracted,
-                &RendererSettings::default()
-            )
-            .is_none()
-        );
+        assert!(fixture.signature(None).is_none());
 
         fixture
             .assets
@@ -778,15 +776,7 @@ mod tests {
             )
             .unwrap();
         fixture.refresh();
-        assert!(
-            signature(
-                &fixture.scene,
-                &fixture.assets,
-                &fixture.extracted,
-                &RendererSettings::default()
-            )
-            .is_none()
-        );
+        assert!(fixture.signature(None).is_none());
 
         fixture
             .assets
@@ -796,15 +786,7 @@ mod tests {
         fixture.refresh();
         assert!(fixture.evidence().assets_still_match(&fixture.assets));
         fixture.scene.set_morph_weights(fixture.mesh, vec![1.0]);
-        assert!(
-            signature(
-                &fixture.scene,
-                &fixture.assets,
-                &fixture.extracted,
-                &RendererSettings::default()
-            )
-            .is_none()
-        );
+        assert!(fixture.signature(None).is_none());
     }
 
     #[test]
@@ -820,6 +802,7 @@ mod tests {
             &fixture.assets,
             &fixture.extracted,
             &settings,
+            None,
         )
         .expect("supported settings keep the CPU subset eligible");
         assert_ne!(before.signature, changed.signature);
@@ -834,14 +817,6 @@ mod tests {
             .update(fixture.geometry, geometry)
             .unwrap();
         fixture.refresh();
-        assert!(
-            signature(
-                &fixture.scene,
-                &fixture.assets,
-                &fixture.extracted,
-                &RendererSettings::default()
-            )
-            .is_none()
-        );
+        assert!(fixture.signature(None).is_none());
     }
 }

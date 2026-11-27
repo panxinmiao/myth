@@ -41,6 +41,23 @@ pub struct SsaoSnapshot {
     global_state_key: GlobalStateKey,
 }
 
+impl SsaoSnapshot {
+    pub(crate) fn for_view(
+        mut uniforms: SsaoUniforms,
+        viewport: glam::Vec2,
+        frame_index: u32,
+        global_state_key: GlobalStateKey,
+    ) -> Self {
+        uniforms.noise_scale =
+            glam::Vec2::new((viewport.x * 0.5).max(1.0), (viewport.y * 0.5).max(1.0));
+        uniforms.frame_index = frame_index;
+        Self {
+            uniforms,
+            global_state_key,
+        }
+    }
+}
+
 /// Long-lived SSAO feature. Raw and blur state are physically partitioned so
 /// both graph nodes can independently borrow their own persistent resources.
 #[derive(Default)]
@@ -78,15 +95,12 @@ impl SsaoFeature {
         frame_index: u32,
         global_state_key: GlobalStateKey,
     ) -> SsaoSnapshot {
-        let mut uniforms = *ssao_uniforms.read();
-        uniforms.noise_scale =
-            glam::Vec2::new((viewport.x * 0.5).max(1.0), (viewport.y * 0.5).max(1.0));
-        uniforms.frame_index = frame_index;
-
-        SsaoSnapshot {
-            uniforms,
+        SsaoSnapshot::for_view(
+            *ssao_uniforms.read(),
+            viewport,
+            frame_index,
             global_state_key,
-        }
+        )
     }
 
     /// Emit the raw SSAO and cross-bilateral blur nodes.

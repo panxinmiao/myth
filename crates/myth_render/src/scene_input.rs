@@ -5,12 +5,13 @@ use crate::graph::passes::bloom::BloomSnapshot;
 use crate::graph::view_pose::{CurrentSkin, ExtractedSkinPoses};
 use crate::settings::RenderPath;
 use myth_assets::TextureHandle;
+use myth_resources::buffer::CpuBufferStamp;
+use myth_resources::ssao::SsaoUniforms;
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
 use myth_scene::{Scene, SceneFrame, SceneFrameId, SceneMutationBatch, SkeletonKey};
 #[cfg(not(target_arch = "wasm32"))]
 use rustc_hash::FxHashSet;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
 use std::ops::Deref;
@@ -35,7 +36,7 @@ impl Publication<'_> {
 /// multi-view callers lend the same published frame to every render attempt.
 pub struct SceneInput<'a> {
     publication: Publication<'a>,
-    settings: ScenePassSettings,
+    pub(crate) settings: ScenePassSettings,
 }
 
 impl<'a> SceneInput<'a> {
@@ -72,7 +73,7 @@ impl Deref for SceneInput<'_> {
 }
 
 /// Scene-authored pass parameters captured before handing the view to the renderer.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ScenePassSettings {
     #[cfg(feature = "terrain")]
     pub(crate) origin_epoch: u64,
@@ -81,6 +82,12 @@ pub(crate) struct ScenePassSettings {
     pub(crate) tone_uniforms: ToneMappingUniforms,
     pub(crate) tone_lut: Option<TextureHandle>,
     pub(crate) bloom: Option<BloomSnapshot>,
+    pub(crate) ssao: Option<Arc<CapturedSsao>>,
+}
+
+pub(crate) struct CapturedSsao {
+    pub(crate) uniforms: SsaoUniforms,
+    pub(crate) stamp: CpuBufferStamp,
 }
 
 impl ScenePassSettings {
@@ -104,6 +111,13 @@ impl ScenePassSettings {
                 .bloom
                 .enabled
                 .then(|| BloomSnapshot::from(&scene.bloom));
+            settings.ssao = scene.ssao.enabled.then(|| {
+                let (stamp, uniforms) = scene.ssao.uniforms.read_stamped();
+                Arc::new(CapturedSsao {
+                    uniforms: *uniforms,
+                    stamp,
+                })
+            });
         }
         settings
     }
@@ -190,7 +204,7 @@ impl ExtractedViewInputs {
                 "texture/procedural backgrounds and environment maps require live assets".into(),
             );
         }
-        if scene.ssao.enabled || scene.ssgi.enabled || scene.ssr.enabled || scene.ssss.enabled {
+        if scene.ssgi.enabled || scene.ssr.enabled || scene.ssss.enabled {
             return Err("screen-space effects require live pass settings".into());
         }
         if (scene.outline.enabled && !scene.outline.targets.is_empty())

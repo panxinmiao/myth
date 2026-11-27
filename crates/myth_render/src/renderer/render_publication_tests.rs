@@ -505,6 +505,242 @@ mod render_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
+    fn ssao_publications_match_live_pbr_color_and_depth_at_the_receiving_extent() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        type Image = (Vec<u8>, Vec<u8>);
+        struct Target {
+            renderer: Renderer,
+            view: ViewInstance,
+            depth: wgpu::Buffer,
+        }
+        impl Target {
+            fn new((width, height): (u32, u32)) -> Self {
+                let mut renderer =
+                    init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+                renderer.resize(width, height);
+                let depth = depth_buffer(&renderer);
+                Self {
+                    renderer,
+                    depth,
+                    view: ViewInstance::new(),
+                }
+            }
+
+            fn read(&mut self) -> Image {
+                (
+                    self.renderer.readback_pixels().unwrap(),
+                    read_buffer(self.renderer.device().unwrap(), &self.depth),
+                )
+            }
+        }
+        fn changed_pixels(a: &[u8], b: &[u8]) -> usize {
+            assert_eq!(a.len(), b.len());
+            a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count()
+        }
+        fn configure(scene: &mut Scene, strength: Option<f32>) {
+            scene.ssao.set_enabled(strength.is_some());
+            scene.ssao.set_intensity(strength.unwrap_or(0.0));
+        }
+
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        assert!(!scene.ssao.enabled);
+        scene.bloom.set_enabled(false);
+        scene.environment.set_ambient_light(Vec3::splat(0.8));
+        scene.ssao.set_radius(1.2);
+        scene.ssao.set_bias(0.01);
+        let material = assets.materials.add(PhysicalMaterial::new(Vec4::ONE));
+        // The raised block occludes ambient light at its contact with the wall.
+        for (extent, z) in [
+            (Vec3::new(4.0, 3.0, 0.2), -0.1),
+            (Vec3::new(1.0, 1.2, 0.6), 0.3),
+        ] {
+            let geometry = assets
+                .geometries
+                .add(Geometry::new_box(extent.x, extent.y, extent.z));
+            let node = scene.add_mesh(Mesh::new(geometry, material));
+            scene.edit_node(node).set_position(0.0, 0.0, z);
+        }
+        let eye = camera(0.0);
+        let sizes = [(128, 128), (192, 96)];
+        let strengths = [None, Some(0.0), Some(5.0)];
+        // Every receiver executes the same sequence, so the blue-noise frame index
+        // agrees. Using one camera sample deliberately leaves its authored size unchanged.
+        let time = FrameTime {
+            frame_count: 87,
+            ..Default::default()
+        };
+        let reference = {
+            let mut targets = sizes.map(Target::new);
+            strengths.map(|strength| {
+                configure(&mut scene, strength);
+                let frame = scene.publish_frame();
+                targets.each_mut().map(|target| {
+                    target
+                        .renderer
+                        .begin_view(&frame, &mut target.view, &eye, &assets, time)
+                        .unwrap()
+                        .add_custom_pass(HookStage::BeforeTransparent, read_depth(&target.depth))
+                        .render_with_output()
+                        .unwrap();
+                    target.read()
+                })
+            })
+        };
+        for (i, (width, height)) in sizes.into_iter().enumerate() {
+            let (disabled, weak, strong) = (&reference[0][i], &reference[1][i], &reference[2][i]);
+            assert_eq!(disabled.0.len(), (width * height * 4) as usize);
+            assert_eq!(
+                changed_pixels(&disabled.0, &weak.0),
+                0,
+                "zero-strength SSAO"
+            );
+            let changed = changed_pixels(&weak.0, &strong.0);
+            assert!(
+                changed > 0,
+                "SSAO must change final PBR color at {width}x{height}"
+            );
+            assert_eq!(
+                changed_pixels(&weak.1, &strong.1),
+                0,
+                "SSAO preserves depth"
+            );
+            assert!(strong.1.chunks_exact(4).any(|pixel| pixel != [0; 4]));
+            let mut signature = DefaultHasher::new();
+            [disabled, weak, strong].hash(&mut signature);
+            eprintln!(
+                "SSAO {width}x{height} changed {changed} PBR pixels, color/depth hash {:016x}",
+                signature.finish()
+            );
+        }
+
+        let mut extractor = OwnedViewExtractor::default();
+        extractor.enable_scene_stream();
+        #[derive(Debug, Clone, Copy)]
+        enum Path {
+            Detached,
+            Batch,
+            Owned,
+            Ordinary,
+        }
+        for path in [Path::Detached, Path::Batch, Path::Owned, Path::Ordinary] {
+            let mut targets = sizes.map(Target::new);
+            for (strength, expected) in strengths.into_iter().zip(&reference) {
+                configure(&mut scene, strength);
+                let other = if strength == Some(5.0) {
+                    None
+                } else {
+                    Some(5.0)
+                };
+                let frame = scene.publish_frame();
+                match path {
+                    Path::Detached => {
+                        let pending = targets.each_mut().map(|target| {
+                            target
+                                .renderer
+                                .extract_view(&frame, &mut target.view, &eye, &assets, time)
+                                .unwrap()
+                                .add_custom_pass(
+                                    HookStage::BeforeTransparent,
+                                    read_depth(&target.depth),
+                                )
+                        });
+                        drop(frame);
+                        configure(&mut scene, other);
+                        for attempt in pending {
+                            attempt.render_with_output().unwrap();
+                        }
+                    }
+                    Path::Batch => {
+                        let pending = targets.each_mut().map(|target| {
+                            (
+                                target
+                                    .renderer
+                                    .extract_views(
+                                        &frame,
+                                        [(&mut target.view, &eye)],
+                                        &assets,
+                                        time,
+                                    )
+                                    .unwrap(),
+                                &target.depth,
+                            )
+                        });
+                        drop(frame);
+                        configure(&mut scene, other);
+                        for (mut batch, depth) in pending {
+                            batch
+                                .next_view()
+                                .unwrap()
+                                .add_custom_pass(HookStage::BeforeTransparent, read_depth(depth))
+                                .render_with_output()
+                                .unwrap();
+                        }
+                    }
+                    Path::Owned => {
+                        // Packets are single-use. Seal both from this exact publication before choosing a target.
+                        let packets =
+                            sizes.map(|_| extractor.capture(&frame, &eye, &assets, time).unwrap());
+                        drop(frame);
+                        configure(&mut scene, other);
+                        for (target, packet) in targets.iter_mut().zip(packets) {
+                            target
+                                .renderer
+                                .begin_snapshot_view(&mut target.view, packet)
+                                .unwrap()
+                                .add_custom_pass(
+                                    HookStage::BeforeTransparent,
+                                    read_depth(&target.depth),
+                                )
+                                .render_with_output()
+                                .unwrap();
+                        }
+                    }
+                    Path::Ordinary => {
+                        let uniforms = &frame.scene().ssao.uniforms;
+                        for target in &mut targets {
+                            let pending = target
+                                .renderer
+                                .begin_view(&frame, &mut target.view, &eye, &assets, time)
+                                .unwrap();
+                            let original = uniforms.read().intensity;
+                            uniforms.write().intensity = other.unwrap_or(0.0);
+                            pending
+                                .add_custom_pass(
+                                    HookStage::BeforeTransparent,
+                                    read_depth(&target.depth),
+                                )
+                                .render_with_output()
+                                .unwrap();
+                            uniforms.write().intensity = original;
+                        }
+                    }
+                }
+                for ((target, (width, height)), expected) in
+                    targets.iter_mut().zip(sizes).zip(expected)
+                {
+                    let (color, depth) = target.read();
+                    assert_eq!(
+                        changed_pixels(&expected.0, &color),
+                        0,
+                        "{path:?} {strength:?} {width}x{height} color"
+                    );
+                    assert_eq!(
+                        changed_pixels(&expected.1, &depth),
+                        0,
+                        "{path:?} {strength:?} {width}x{height} depth"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
     fn bloom_uses_extracted_settings_across_scene_edits_and_skipped_views() {
         let setup = || init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
         let mut live = setup();
@@ -708,6 +944,60 @@ mod render_publication {
             assert_eq!(diff(&color, &renderer.readback_pixels().unwrap()), 0);
             baseline = Some(color);
         }
+
+        // The packet is captured before its receiving render path is known.
+        scene.ssao.set_enabled(true);
+        let frame = scene.publish_frame();
+        let mut extractor = OwnedViewExtractor::default();
+        let packet = extractor
+            .capture(&frame, &eye, &assets, FrameTime::default())
+            .unwrap();
+        renderer
+            .begin_view(&frame, &mut live, &eye, &assets, FrameTime::default())
+            .unwrap()
+            .render_with_output()
+            .unwrap();
+        let ordinary = renderer.readback_pixels().unwrap();
+        assert_eq!(diff(&ordinary, &baseline.unwrap()), 0);
+        assert!(!graph_contains_pass(
+            renderer.context.as_ref().unwrap(),
+            "SSAO_Raw"
+        ));
+        renderer
+            .begin_snapshot_view(&mut detached, packet)
+            .unwrap()
+            .render_with_output()
+            .unwrap();
+        assert_eq!(diff(&ordinary, &renderer.readback_pixels().unwrap()), 0);
+        let state = renderer.context.as_ref().unwrap();
+        assert!(!graph_contains_pass(state, "SSAO_Raw"));
+        assert!(
+            !state
+                .render_frame
+                .extracted_scene
+                .scene_variants
+                .contains(crate::graph::extracted::SceneFeatures::USE_SSAO)
+        );
+
+        drop(frame);
+        scene.ssgi.set_enabled(true);
+        let unsupported = scene.publish_frame();
+        assert!(
+            extractor
+                .capture(&unsupported, &eye, &assets, FrameTime::default())
+                .is_err()
+        );
+        assert!(
+            renderer
+                .extract_view(
+                    &unsupported,
+                    &mut detached,
+                    &eye,
+                    &assets,
+                    FrameTime::default()
+                )
+                .is_err()
+        );
     }
 
     #[test]

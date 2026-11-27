@@ -1814,8 +1814,8 @@ impl Renderer {
     /// Material textures, the color-grading LUT and joint transforms may change after this call.
     /// The view accepts color or gradient backgrounds. Features requiring live
     /// inputs (for example environment maps and screen-space
-    /// effects that need live settings) return an error at extraction. Bloom
-    /// uses the settings captured with the view.
+    /// effects such as SSGI and SSR) return an error at extraction. Bloom
+    /// and SSAO use the settings captured with the view.
     /// Formal terrain surfaces use this renderer's current complete cut and morph
     /// phase. A live render prepares a cold or changed cut. Streamed terrain
     /// attachments require a live view.
@@ -1870,7 +1870,7 @@ impl Renderer {
                 cache.skin_poses.capture(frame);
                 let settings = ExtractedViewInputs::new(
                     frame.id(),
-                    *scene.pass_settings(),
+                    scene.settings,
                     versions,
                     companions,
                 )
@@ -2175,7 +2175,7 @@ impl Renderer {
                 state.view_extraction_cache.skin_poses.capture(frame);
                 Ok::<_, String>(ExtractedViewInputs::new(
                     frame.id(),
-                    settings,
+                    settings.clone(),
                     versions,
                     Vec::new(),
                 ))
