@@ -208,7 +208,9 @@ mod skin_publication {
         )
         .unwrap();
 
+        let other_camera = camera(0.37);
         let camera = camera(0.0);
+        let empty_namespace = AssetServer::new();
         let heights = [-0.55, -0.35, -0.13, 0.12, 0.34];
         let mut extractor = OwnedViewExtractor::default();
         let mut last_submitted = None;
@@ -222,7 +224,9 @@ mod skin_publication {
                 frame_count: tick as u64,
                 ..Default::default()
             };
-            let packet = extractor.capture(&source, &camera, &assets, time).unwrap();
+            let first_camera = extractor
+                .capture(&source, &other_camera, &assets, time)
+                .unwrap();
             let translations = [y, last_submitted.unwrap_or(y)];
             let expected = (tick != 1).then(|| {
                 ordinary
@@ -238,6 +242,23 @@ mod skin_publication {
                     translations,
                 )
             });
+            // Both camera packets use the same publication, even when a shared
+            // author buffer is overwritten between their extractions.
+            source.scene().skeleton_pool[key].joint_matrices.write()[1] =
+                Mat4::from_translation(Vec3::new(0.0, 0.92, 0.0));
+            if tick == 2 {
+                let empty = extractor
+                    .capture(&source, &other_camera, &empty_namespace, time)
+                    .unwrap();
+                let mut installed = ExtractedSkinPoses::default();
+                installed.install_frozen(id, empty.skins);
+                assert!(
+                    installed.get(key).is_none(),
+                    "this namespace contains no drawable skin"
+                );
+            }
+            let packet = extractor.capture(&source, &camera, &assets, time).unwrap();
+            drop(first_camera);
             drop(source);
             // Advance the same author palette before the worker sees the packet.
             scene

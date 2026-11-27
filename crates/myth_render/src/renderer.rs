@@ -84,7 +84,7 @@ use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature
 use crate::graph::render_world::RenderWorldFullRebuildReason;
 use crate::graph::view_pose::ExtractedSkinPoses;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::graph::view_pose::FrozenSkinPoses;
+use crate::graph::view_pose::{FrozenSkinPoses, OwnedSkinExtractor};
 use myth_assets::AssetServer;
 use myth_core::Result;
 use myth_resources::AntiAliasingMode;
@@ -553,11 +553,13 @@ pub struct FrameTime {
 }
 
 /// Producer-side scratch for publishing views before a renderer is borrowed.
+/// Within a scene publication, each selected joint palette is frozen on its
+/// first capture by this extractor and shared by subsequent camera packets.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct OwnedViewExtractor {
     material_recipes: ExtractedMaterialRecipes,
-    skins: FrozenSkinPoses,
+    skins: OwnedSkinExtractor,
     retained: Option<Box<RetainedSceneExtraction>>,
     profile_capture: bool,
     last_profile: Option<OwnedViewCaptureProfile>,
@@ -716,6 +718,7 @@ impl OwnedViewExtractor {
         let assets_done = self.profile_capture.then(std::time::Instant::now);
         let skins = self.skins.capture(
             frame,
+            cursor.asset_shape(),
             frame
                 .scene()
                 .skins
