@@ -598,9 +598,8 @@ impl OwnedViewExtractor {
         self.last_profile.as_ref()
     }
 
-    /// Reuse authoring scene rows across a stream of views. Each packet
-    /// still carries complete recovery rows for an independent renderer or
-    /// a consumer that skipped a publication.
+    /// Share unchanged source rows between publications. Each packet can still
+    /// recover the complete scene for a new renderer or after a skipped frame.
     pub fn enable_scene_stream(&mut self) {
         self.retained.get_or_insert_with(Default::default);
     }
@@ -678,26 +677,33 @@ impl OwnedViewExtractor {
             (scene, None)
         };
         let rows_done = self.profile_capture.then(std::time::Instant::now);
-        let companions = scene.capture_transparent_companions(assets, companions);
+        let (items, retained_assets) = match self.retained.as_deref_mut() {
+            Some(retained) => (
+                retained.scene.render_items.as_slice(),
+                Some(&mut retained.assets),
+            ),
+            None => (scene.direct_items().expect("direct scene capture"), None),
+        };
+        let companions = OwnedRenderScene::capture_transparent_companions(items, assets, companions);
         let companions_done = self.profile_capture.then(std::time::Instant::now);
         // The receiving renderer chooses the path after this snapshot crosses threads.
         let settings = ScenePassSettings::capture(frame.scene(), RenderPath::HighFidelity);
         let extra_draws = [companions.as_slice()];
         let selected =
-            if let (Some(retained), Some(cursor)) = (&mut self.retained, next_cursor.as_ref()) {
+            if let Some((cache, cursor)) = retained_assets.zip(next_cursor) {
                 ExtractedAssets::capture_retained(
                     assets,
-                    &scene.items,
+                    items,
                     &extra_draws,
                     settings.tone_lut,
                     &mut self.material_recipes,
-                    &mut retained.assets,
+                    cache,
                     cursor.asset_shape(),
                 )
             } else {
                 ExtractedAssets::capture(
                     assets,
-                    &scene.items,
+                    items,
                     &extra_draws,
                     settings.tone_lut,
                     &mut self.material_recipes,
@@ -717,7 +723,7 @@ impl OwnedViewExtractor {
         let assets_done = self.profile_capture.then(std::time::Instant::now);
         let skins = self.skins.capture(
             frame,
-            scene.items.iter().filter_map(|item| item.skeleton),
+            items.iter().filter_map(|item| item.skeleton),
         );
         if let (Some(start), Some(rows_done), Some(companions_done), Some(assets_done)) =
             (capture_started, rows_done, companions_done, assets_done)

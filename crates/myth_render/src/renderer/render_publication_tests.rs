@@ -1088,6 +1088,123 @@ mod render_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
+    fn retained_packets_replay_stable_sparse_and_replaced_rows_on_independent_renderers() {
+        let make_renderer =
+            || init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let mut reference = make_renderer();
+        let mut hot = make_renderer();
+        let mut cold = make_renderer();
+        let (reference_depth, hot_depth, cold_depth) = (
+            depth_buffer(&reference),
+            depth_buffer(&hot),
+            depth_buffer(&cold),
+        );
+        let mut reference_view = ViewInstance::new();
+        let mut hot_view = ViewInstance::new();
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.ssao.set_enabled(false);
+        scene.bloom.set_enabled(false);
+        let geometry = assets.geometries.add(Geometry::new_box(0.65, 0.75, 0.3));
+        let material = assets
+            .materials
+            .add(UnlitMaterial::new(Vec4::new(0.9, 0.2, 0.1, 1.0)));
+        let nodes = [-0.8, 0.8].map(|x| {
+            let node = scene.add_mesh(Mesh::new(geometry, material));
+            scene.edit_node(node).set_position(x, 0., 0.);
+            node
+        });
+        let mut extractor = OwnedViewExtractor::default();
+        extractor.enable_scene_stream();
+        let eye = camera(0.);
+        let mut publish = |scene: &mut Scene, nodes, tick, submit_reference| {
+            let frame = scene.publish_frame();
+            let time = FrameTime {
+                frame_count: tick,
+                ..Default::default()
+            };
+            let packet = extractor.capture(&frame, &eye, &assets, time).unwrap();
+            let expected = if submit_reference {
+                reference
+                    .begin_view(&frame, &mut reference_view, &eye, &assets, time)
+                    .unwrap()
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&reference_depth))
+                    .render_with_output()
+                    .unwrap();
+                Some(observe(&mut reference, &reference_depth, nodes))
+            } else {
+                None
+            };
+            (packet, expected)
+        };
+        let replay = |renderer: &mut Renderer, view: &mut ViewInstance, depth, packet, nodes| {
+            renderer
+                .begin_snapshot_view(view, packet)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(depth))
+                .render_with_output()
+                .unwrap();
+            observe(renderer, depth, nodes)
+        };
+        let same_image = |expected: &Observation, actual: &Observation| {
+            assert_eq!(diff(&expected.color, &actual.color), 0);
+            assert_eq!(diff(&expected.depth, &actual.depth), 0);
+        };
+
+        let (first, reference_first) = publish(&mut scene, nodes, 0, true);
+        same_image(
+            &reference_first.unwrap(),
+            &replay(&mut hot, &mut hot_view, &hot_depth, first, nodes),
+        );
+        let (stable, reference_stable) = publish(&mut scene, nodes, 1, true);
+        scene.edit_node(nodes[0]).set_position(-0.25, 0.1, 0.35);
+        let (sparse, reference_sparse) = publish(&mut scene, nodes, 2, true);
+        let (cold_sparse, _) = publish(&mut scene, nodes, 3, false);
+        scene.edit_node(nodes[0]).set_position(0.4, 0.5, 0.);
+        let (abandoned, _) = publish(&mut scene, nodes, 4, false);
+        scene.edit_node(nodes[0]).set_position(-1.3, 0., 0.);
+        drop(publish(&mut scene, nodes, 5, false));
+        scene.remove_node(nodes[1]);
+        let replacement = scene.add_mesh(Mesh::new(geometry, material));
+        assert_ne!(nodes[1], replacement);
+        scene.edit_node(replacement).set_position(0.35, -0.7, 0.);
+        let latest_nodes = [nodes[0], replacement];
+        let (replaced, reference_replaced) = publish(&mut scene, latest_nodes, 6, true);
+        for node in latest_nodes {
+            scene.remove_node(node);
+        }
+        assets.geometries.remove(geometry);
+        assets.materials.remove(material);
+
+        let stable = replay(&mut hot, &mut hot_view, &hot_depth, stable, nodes);
+        let sparse = replay(&mut hot, &mut hot_view, &hot_depth, sparse, nodes);
+        same_image(&reference_stable.unwrap(), &stable);
+        same_image(&reference_sparse.unwrap(), &sparse);
+        assert!(diff(&stable.color, &sparse.color) > 0 && diff(&stable.depth, &sparse.depth) > 0);
+        assert_eq!(sparse.matrices[0].1, stable.matrices[0].0);
+        let recovered = replay(
+            &mut cold,
+            &mut ViewInstance::new(),
+            &cold_depth,
+            cold_sparse,
+            nodes,
+        );
+        same_image(&sparse, &recovered);
+        assert_eq!(recovered.matrices[0].0, recovered.matrices[0].1);
+        let serial = hot_view.submission_serial();
+        drop(hot.begin_snapshot_view(&mut hot_view, abandoned).unwrap());
+        assert_eq!(hot_view.submission_serial(), serial);
+        let replaced = replay(&mut hot, &mut hot_view, &hot_depth, replaced, latest_nodes);
+        same_image(&reference_replaced.unwrap(), &replaced);
+        assert!(
+            diff(&sparse.color, &replaced.color) > 0 && diff(&sparse.depth, &replaced.depth) > 0
+        );
+        assert_eq!(replaced.matrices[0].1, sparse.matrices[0].0);
+        assert_eq!(replaced.matrices[1].0, replaced.matrices[1].1);
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
     fn owned_snapshot_crosses_threads_with_frozen_assets_and_submission_history() {
         use crate::native_pipeline::NativeRenderWorker;
         use myth_resources::material::{

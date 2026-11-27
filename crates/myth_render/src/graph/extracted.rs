@@ -11,6 +11,10 @@
 //! - Single source of truth: one `render_items` list consumed by all `RenderView`s
 
 #[cfg(not(target_arch = "wasm32"))]
+mod owned_rows;
+#[cfg(not(target_arch = "wasm32"))]
+use owned_rows::{OwnedRows, RecoveryRows};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -479,7 +483,7 @@ pub struct ExtractedScene {
     #[cfg(not(target_arch = "wasm32"))]
     owned_history: OwnedWorldHistory,
     #[cfg(not(target_arch = "wasm32"))]
-    retained_owned_capture: Option<OwnedRenderSceneCursor>,
+    retained_owned_capture: Option<(OwnedRenderSceneCursor, RecoveryRows)>,
     render_world_scratch_underutilized_frames: u32,
     /// Whether the current snapshot carries the extra coherent topology and
     /// resource facts needed by GPU-driven preflight. The default CpuDirect
@@ -512,7 +516,7 @@ pub struct ExtractedScene {
 /// Authoring facts owned by one publication before camera-dependent work.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct OwnedRenderScene {
-    pub(crate) items: Vec<ExtractedRenderItem>,
+    items: OwnedRows,
     lights: Vec<ExtractedLight>,
     background: BackgroundMode,
     environment: Environment,
@@ -520,7 +524,6 @@ pub(crate) struct OwnedRenderScene {
     origin: myth_scene::OriginToken,
     topology_epoch: u64,
     items_examined: usize,
-    publication: Option<OwnedRenderScenePublication>,
 }
 
 /// Exact transport identity, in addition to the authoring frame and
@@ -555,6 +558,7 @@ struct OwnedRenderSceneDelta {
 struct OwnedRenderScenePublication {
     cursor: OwnedRenderSceneCursor,
     delta: Option<OwnedRenderSceneDelta>,
+    rows: RecoveryRows,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -562,15 +566,26 @@ static NEXT_OWNED_RENDER_SCENE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl OwnedRenderScene {
+    pub(crate) fn direct_items(&self) -> Option<&[ExtractedRenderItem]> {
+        match &self.items {
+            OwnedRows::Direct(rows) => Some(rows),
+            OwnedRows::Retained(_) => None,
+        }
+    }
+
     pub(crate) fn capture_transparent_companions(
-        &self,
+        rows: &[ExtractedRenderItem],
         assets: &AssetServer,
         requests: &[crate::TransparentCompanion],
     ) -> Vec<ExtractedRenderItem> {
-        capture_transparent_companions(assets, requests, |node| {
-            self.items.binary_search_by_key(&node_order(node), |item| node_order(item.node_handle))
-                .ok().and_then(|index| self.items.get(index))
-        })
+        let mut companions = capture_transparent_companions(assets, requests, |node| {
+            rows.binary_search_by_key(&node_order(node), |item| node_order(item.node_handle))
+                .ok().and_then(|index| rows.get(index))
+        });
+        for item in &mut companions {
+            item.prev_world_matrix = item.world_matrix;
+        }
+        companions
     }
 
     pub(crate) fn capture(
@@ -592,7 +607,11 @@ impl OwnedRenderScene {
             return Err("material changed during scene extraction".into());
         }
         items.sort_unstable_by_key(|item| node_order(item.node_handle));
-        Ok(Self::from_items(frame, items, status.items_examined, None))
+        Ok(Self::from_items(
+            frame,
+            OwnedRows::Direct(items),
+            status.items_examined,
+        ))
     }
 
     /// Retain the rendered source table against the author journal. The
@@ -606,10 +625,10 @@ impl OwnedRenderScene {
         previous: Option<OwnedRenderSceneCursor>,
     ) -> Result<(Self, OwnedRenderSceneCursor), String> {
         let origin = frame.scene().origin_token();
-        let previous = previous.filter(|previous| {
-            retained.retained_owned_capture == Some(*previous)
+        let previous = retained.retained_owned_capture.take().filter(|(cursor, _)| {
+            previous == Some(*cursor)
                 && retained.origin_token == Some(origin)
-                && previous.frame.scene_id() == frame.id().scene_id()
+                && cursor.frame.scene_id() == frame.id().scene_id()
         });
         let stats = retained.extract_published_inner(
             frame.scene(),
@@ -622,13 +641,20 @@ impl OwnedRenderScene {
         if retained.render_world.has_unstable_authority() {
             return Err("material changed during scene extraction".into());
         }
-        let delta = previous.and_then(|base| {
+        let updated = previous.and_then(|(base, rows)| {
             let delta = retained.render_world_delta(base.world);
-            (!delta.requires_full_rebuild).then(|| OwnedRenderSceneDelta {
+            if delta.requires_full_rebuild {
+                return None;
+            }
+            let rows = rows.update(&retained.render_items, delta.changes)?;
+            let delta = OwnedRenderSceneDelta {
                 base,
                 changes: delta.changes.to_vec(),
-            })
+            };
+            Some((rows, Some(delta)))
         });
+        let (items, delta) =
+            updated.unwrap_or_else(|| (RecoveryRows::capture(&retained.render_items), None));
         let sequence = NEXT_OWNED_RENDER_SCENE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let asset_shape = delta
             .as_ref()
@@ -649,32 +675,24 @@ impl OwnedRenderScene {
         // successful GPU submission are independent on the consumer.
         let acknowledged = retained.acknowledge_render_world_delta(cursor.world);
         debug_assert!(acknowledged);
-        retained.retained_owned_capture = Some(cursor);
-        let items = retained
-            .render_items
-            .iter()
-            .cloned()
-            .map(|mut item| {
-                // Only the consumer knows which pose was submitted.
-                item.prev_world_matrix = item.world_matrix;
-                item
-            })
-            .collect();
-        let publication = OwnedRenderScenePublication { cursor, delta };
+        retained.retained_owned_capture = Some((cursor, items.clone()));
+        let publication = OwnedRenderScenePublication {
+            cursor,
+            delta,
+            rows: items,
+        };
         let packet = Self::from_items(
             frame,
-            items,
+            OwnedRows::Retained(publication),
             stats.items_examined as usize,
-            Some(publication),
         );
         Ok((packet, cursor))
     }
 
     fn from_items(
         frame: &myth_scene::SceneFrame<'_>,
-        items: Vec<ExtractedRenderItem>,
+        items: OwnedRows,
         items_examined: usize,
-        publication: Option<OwnedRenderScenePublication>,
     ) -> Self {
         let scene = frame.scene();
         let mut lights = Vec::new();
@@ -688,7 +706,6 @@ impl OwnedRenderScene {
             origin: scene.origin_token(),
             topology_epoch: frame.mutations().topology_epoch,
             items_examined,
-            publication,
         }
     }
 }
@@ -1883,7 +1900,7 @@ impl ExtractedScene {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_owned_inputs(
         &mut self,
-        mut inputs: OwnedRenderScene,
+        inputs: OwnedRenderScene,
         camera: &RenderCamera,
         elapsed_seconds: f64,
         max_light_count: usize,
@@ -1899,20 +1916,20 @@ impl ExtractedScene {
             self.owned_history.origin = self.origin_token;
             self.owned_history.dense = self.origin_token.is_some();
         }
-        let delta = inputs
-            .publication
-            .as_ref()
-            .and_then(|publication| publication.delta.as_ref())
-            .filter(|delta| {
+        let publication = inputs.items.publication();
+        let cursor = publication.map(|publication| publication.cursor);
+        let delta = publication
+            .and_then(|publication| Some((publication.delta.as_ref()?, &publication.rows)))
+            .filter(|(delta, rows)| {
                 self.owned_history.installed == Some(delta.base)
                     && self.origin_token == Some(inputs.origin)
                     && self.render_world.owns_scene(inputs.origin.scene_id)
-                    && self.render_items.len() == inputs.items.len()
+                    && self.render_items.len() == rows.len()
                     && delta.changes.iter().all(|change| {
                         let index = change.source.index();
                         self.render_items
                             .get(index)
-                            .zip(inputs.items.get(index))
+                            .zip(rows.get(index))
                             .is_some_and(|(current, next)| {
                                 current.node_handle == change.node
                                     && next.node_handle == change.node
@@ -1930,12 +1947,12 @@ impl ExtractedScene {
             elapsed_seconds,
         );
         let matching_history = self.owned_history.origin == Some(inputs.origin);
-        if let Some(delta) = delta {
+        if let Some((delta, rows)) = delta {
             self.render_world_changed_sources.clear();
             for change in &delta.changes {
                 let index = change.source.index();
                 let current = &mut self.render_items[index];
-                let next = &mut inputs.items[index];
+                let mut next = rows.get(index).expect("validated dense source").clone();
                 if matching_history {
                     if self.owned_history.dense {
                         next.prev_world_matrix = current.prev_world_matrix;
@@ -1951,7 +1968,7 @@ impl ExtractedScene {
                         previous_material: current.material,
                         gpu_facts_valid: false,
                     });
-                std::mem::swap(current, next);
+                *current = next;
             }
             self.render_world.commit_owned_delta(
                 &self.render_items,
@@ -1959,8 +1976,10 @@ impl ExtractedScene {
                 inputs.items_examined,
             );
         } else {
+            // Materialize independent recovery rows only on a cold or missed baseline.
+            inputs.items.install_into(&mut self.render_items);
             if matching_history {
-                for item in &mut inputs.items {
+                for item in &mut self.render_items {
                     if let Some(previous) = self.owned_history.matrices.get(&item.node_handle) {
                         item.prev_world_matrix = *previous;
                     }
@@ -1968,7 +1987,6 @@ impl ExtractedScene {
             }
             // The owned table has no author Scene journal cursor that an
             // ordinary borrowed extraction could use.
-            self.render_items = inputs.items;
             self.render_world.commit_owned_snapshot(
                 &self.render_items,
                 inputs.origin.scene_id,
@@ -1976,7 +1994,7 @@ impl ExtractedScene {
                 inputs.items_examined,
             );
         }
-        self.owned_history.installed = inputs.publication.map(|publication| publication.cursor);
+        self.owned_history.installed = cursor;
         self.scene_id = inputs.origin.scene_id;
         self.origin_token = Some(inputs.origin);
         self.background = inputs.background;
@@ -3152,6 +3170,69 @@ mod tests {
         let (next, _) = capture(&mut producer, &mut scene, Some(resumed_cursor));
         consumer.install_owned_inputs(next, &camera, 0.0, 16);
         assert_pose(&consumer, 10.0, 8.0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn retained_owned_pages_recover_independently_after_sparse_edits() {
+        let (assets, mut scene, first) = loaded_mesh_fixture();
+        let mesh = scene.mesh(first).unwrap();
+        let (geometry, material) = (mesh.geometry, mesh.material);
+        let mut nodes = vec![first];
+        nodes.extend((0..128).map(|_| scene.add_mesh(Mesh::new(geometry, material))));
+        let mut producer = ExtractedScene::new();
+        let mut previous = None;
+        let mut capture = |scene: &mut Scene| {
+            let (packet, cursor) = super::OwnedRenderScene::capture_retained(
+                &scene.publish_frame(),
+                &mut producer,
+                &assets,
+                0.0,
+                previous,
+            )
+            .unwrap();
+            previous = Some(cursor);
+            packet
+        };
+        let shared_rows = |a: &super::OwnedRenderScene, b: &super::OwnedRenderScene| {
+            let a = &a.items.publication().unwrap().rows;
+            let b = &b.items.publication().unwrap().rows;
+            a.shared_row_count(b)
+        };
+        let oldest = capture(&mut scene);
+        let idle = capture(&mut scene);
+        assert_eq!(shared_rows(&oldest, &idle), nodes.len());
+        for &i in &[0, 1, 128] {
+            scene.edit_node(nodes[i]).set_position(2.0, 0.0, 0.0);
+        }
+        let moved = capture(&mut scene);
+        assert_eq!(shared_rows(&idle, &moved), 64);
+        scene.edit_node(nodes[1]).set_position(4.0, 0.0, 0.0);
+        let latest = capture(&mut scene);
+        assert_eq!(shared_rows(&moved, &latest), 65);
+        drop(producer);
+        drop(scene);
+        drop(assets);
+
+        // Each receiver missed the base. Deliver newest first and verify that
+        // subsequent edits left both older generations and the untouched page intact.
+        let camera = test_camera();
+        for (packet, expected) in [
+            (latest, [2.0, 4.0, 0.0, 2.0]),
+            (moved, [2.0, 2.0, 0.0, 2.0]),
+            (idle, [0.0; 4]),
+            (oldest, [0.0; 4]),
+        ] {
+            let mut cold = ExtractedScene::new();
+            cold.install_owned_inputs(packet, &camera, 0.0, 16);
+            assert_eq!(cold.render_items.len(), nodes.len());
+            for (i, x) in [0, 1, 64, 128].into_iter().zip(expected) {
+                let item = &cold.render_items[i];
+                assert_eq!(item.node_handle, nodes[i]);
+                assert_eq!(item.world_matrix.w_axis.x, x);
+                assert_eq!(item.prev_world_matrix, item.world_matrix);
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
