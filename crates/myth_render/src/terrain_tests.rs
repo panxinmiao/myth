@@ -2404,7 +2404,8 @@ mod terrain_gpu {
         );
         scene.set_terrain_instance(owner, instance.clone());
         instance.instance_id = uuid::Uuid::new_v4();
-        scene.add_terrain_instance("second-content-owner", instance);
+        let second = scene.add_terrain_instance("second-content-owner", instance);
+        scene.edit_node(second).set_position(0.0, 80.0, 0.0);
         scene
             .edit_node(camera)
             .set_position(8., 25., 8.)
@@ -2432,6 +2433,102 @@ mod terrain_gpu {
         settle_content(&mut renderer, &mut scene);
         let captured = renderer.terrain_content_visible_objects()[0].clone();
         assert!(captured.is_current(&scene, &assets));
+        #[cfg(feature = "rdg_bench_support")]
+        let (packet, token, expected_color, expected_depth, depth, eye) = {
+            use super::render_publication::{depth_buffer, read_buffer, read_depth};
+            let mut capped = config.clone();
+            capped.content.max_draw_instances = 1;
+            renderer.set_terrain_config(capped).unwrap();
+            scene.ssao.set_enabled(false);
+            scene.bloom.set_enabled(false);
+            let eyes = [12.0, 110.0].map(|height| {
+                let mut lens = Camera::new_perspective(60.0, 1.0, 0.1);
+                lens.set_aa_mode(AntiAliasingMode::None);
+                let eye = scene.add_camera(lens);
+                scene
+                    .edit_node(eye)
+                    .set_position(8., height, 14.)
+                    .look_at(Vec3::new(8., if height < 80.0 { 3.0 } else { 83.0 }, 8.));
+                eye
+            });
+            let time = FrameTime {
+                frame_count: 10000,
+                ..Default::default()
+            };
+            let frame = scene.publish_frame();
+            let samples = eyes.map(|eye| frame.scene().camera(eye).unwrap().sample());
+            let pages = renderer.publish_ready_terrain().unwrap();
+            let packets = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        samples.each_ref().map(|eye| {
+                            OwnedViewExtractor::default()
+                                .capture_with_ready_terrain(&frame, eye, &assets, time, &pages, &[])
+                                .unwrap()
+                        })
+                    })
+                    .join()
+                    .unwrap()
+            });
+            for (packet, owner) in packets.iter().zip([owner, second]) {
+                let objects = packet.terrain_content_visible_objects();
+                assert_eq!(
+                    objects.len(),
+                    1,
+                    "the published limit applies across both owners"
+                );
+                assert_eq!(
+                    objects[0].instance_id,
+                    frame.scene().terrain_instance(owner).unwrap().instance_id
+                );
+                assert!(objects[0].is_current(frame.scene(), &assets));
+            }
+            let token = packets[0].terrain_content_visible_objects()[0].clone();
+            let depth = depth_buffer(&renderer);
+            let mut views = [ViewInstance::new(), ViewInstance::new()];
+            let mut batch = renderer
+                .extract_views(&frame, views.iter_mut().zip(&samples), &assets, time)
+                .unwrap();
+            let mut baseline = None;
+            for (index, expected_owner) in [(1, second), (0, owner)] {
+                batch
+                    .take_view(index)
+                    .unwrap()
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                    .render_with_output()
+                    .unwrap();
+                let scene = &batch
+                    .renderer
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .render_frame
+                    .extracted_scene;
+                let instances: Vec<_> = scene
+                    .render_items
+                    .iter()
+                    .filter(|row| {
+                        row.geometry == prototype.geometry
+                            && (row.node_handle == owner || row.node_handle == second)
+                    })
+                    .map(|row| row.node_handle)
+                    .collect();
+                assert_eq!(
+                    instances,
+                    [expected_owner],
+                    "batch selects resident content for its own camera"
+                );
+                if index == 0 {
+                    baseline = Some((
+                        batch.renderer.readback_pixels().unwrap(),
+                        read_buffer(batch.renderer.device().unwrap(), &depth),
+                    ));
+                }
+            }
+            let (color, z) = baseline.unwrap();
+            let [packet, _other] = packets;
+            (packet, token, color, z, depth, samples[0])
+        };
         renderer
             .set_terrain_content_state(ContentSuppressionSnapshot {
                 instance_id: captured.instance_id,
@@ -2448,6 +2545,60 @@ mod terrain_gpu {
             !captured.is_current(&scene, &assets),
             "suppression must revoke an interaction before the next frame"
         );
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            use super::render_publication::{diff, read_buffer, read_depth};
+            assert!(!token.is_current(&scene, &assets));
+            renderer
+                .begin_snapshot_view(&mut ViewInstance::new(), packet)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render_with_output()
+                .unwrap();
+            assert!(
+                !token.is_current(&scene, &assets),
+                "replay must never renew gameplay authority"
+            );
+            assert_eq!(
+                diff(&expected_color, &renderer.readback_pixels().unwrap()),
+                0,
+                "suppressed historical tree color"
+            );
+            assert_eq!(
+                diff(
+                    &expected_depth,
+                    &read_buffer(renderer.device().unwrap(), &depth)
+                ),
+                0,
+                "suppressed historical tree depth"
+            );
+            let frame = scene.publish_frame();
+            renderer
+                .extract_view(
+                    &frame,
+                    &mut ViewInstance::new(),
+                    &eye,
+                    &assets,
+                    FrameTime::default(),
+                )
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render_with_output()
+                .unwrap();
+            let color_delta = diff(&expected_color, &renderer.readback_pixels().unwrap());
+            let depth_delta = diff(
+                &expected_depth,
+                &read_buffer(renderer.device().unwrap(), &depth),
+            );
+            assert!(
+                color_delta > 20 && depth_delta > 20,
+                "the suppressed tree must affect both color and depth ({color_delta}, {depth_delta})"
+            );
+            renderer.set_terrain_config(config.clone()).unwrap();
+            eprintln!(
+                "terrain-attachments content cameras=2 distinct_owners=2 draw_cap=1 color_pixels={color_delta} depth_pixels={depth_delta} historical_color_diff=0 historical_depth_diff=0 interaction_current=false"
+            );
+        }
         draw(&mut renderer, &mut scene, camera, &assets, 10001, 0);
         assert_eq!(renderer.terrain_content_stats().draw_instances, 1);
         renderer.clear_terrain_content_state(captured.instance_id, captured.namespace);
@@ -2673,6 +2824,17 @@ mod terrain_gpu {
                 assert!(stats.active_meshes > 0 && stats.active_meshes < region_count);
                 assert!(stats.active_gpu_bytes <= region_budget);
                 assert_eq!(stats.upload_bytes_this_frame, stats.active_gpu_bytes);
+                let partial = renderer
+                    .publish_ready_terrain()
+                    .unwrap()
+                    .select(
+                        frame.scene(),
+                        &assets,
+                        sample.world_matrix().translation.into(),
+                    )
+                    .expect("resident linear regions publish while later uploads wait")
+                    .unwrap();
+                assert_eq!(partial.attachment_frame().items.len(), stats.drawn_meshes);
                 assert_eq!(
                     *physical_bytes.get_or_insert(stats.active_gpu_bytes),
                     stats.active_gpu_bytes,
@@ -2731,5 +2893,152 @@ mod terrain_gpu {
         );
         assert!(replacement.terrain_linear_stats().active_gpu_bytes > 0);
         assert_eq!(scene.meshes.len(), author_meshes);
+
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            use super::render_publication::{depth_buffer, diff, read_buffer, read_depth};
+            scene.ssao.set_enabled(false);
+            scene.bloom.set_enabled(false);
+            scene
+                .camera_mut(camera)
+                .unwrap()
+                .set_aa_mode(AntiAliasingMode::None);
+            let depth = depth_buffer(&replacement);
+            let time = FrameTime {
+                frame_count: tick,
+                ..Default::default()
+            };
+            let frame = scene.publish_frame();
+            let eye = frame.scene().camera(camera).unwrap().sample();
+            replacement
+                .begin_view(&frame, &mut ViewInstance::new(), &eye, &assets, time)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render_with_output()
+                .unwrap();
+            let reference = replacement.readback_pixels().unwrap();
+            let reference_depth = read_buffer(replacement.device().unwrap(), &depth);
+            let bytes = replacement.terrain_linear_stats().active_gpu_bytes;
+            let bridge = replacement
+                .context
+                .as_ref()
+                .unwrap()
+                .render_frame
+                .extracted_scene
+                .render_items
+                .iter()
+                .find(|row| row.node_handle == owner && row.material == bridge_material)
+                .unwrap()
+                .geometry;
+            let ready = replacement.publish_ready_terrain().unwrap();
+            replacement
+                .extract_view(&frame, &mut ViewInstance::new(), &eye, &assets, time)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render_with_output()
+                .unwrap();
+            assert_eq!(
+                diff(&reference, &replacement.readback_pixels().unwrap()),
+                0,
+                "detached linear color"
+            );
+            assert_eq!(
+                diff(
+                    &reference_depth,
+                    &read_buffer(replacement.device().unwrap(), &depth)
+                ),
+                0,
+                "detached linear depth"
+            );
+            let mut disabled = replacement.terrain_config().clone();
+            disabled.linear.enabled = false;
+            replacement.set_terrain_config(disabled).unwrap();
+            replacement
+                .begin_view(&frame, &mut ViewInstance::new(), &eye, &assets, time)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render_with_output()
+                .unwrap();
+            let color_delta = diff(&reference, &replacement.readback_pixels().unwrap());
+            let depth_delta = diff(
+                &reference_depth,
+                &read_buffer(replacement.device().unwrap(), &depth),
+            );
+            assert!(
+                color_delta > 20 && depth_delta > 20,
+                "linear geometry must contribute color and depth ({color_delta}, {depth_delta})"
+            );
+            assert_eq!(replacement.terrain_linear_stats().retired_gpu_bytes, bytes);
+            let packet = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        OwnedViewExtractor::default().capture_with_ready_terrain(
+                            &frame,
+                            &eye,
+                            &assets,
+                            time,
+                            &ready,
+                            &[],
+                        )
+                    })
+                    .join()
+                    .unwrap()
+            })
+            .unwrap();
+            drop(ready);
+            assets
+                .geometries
+                .insert_ready(bridge, myth_resources::Geometry::new());
+            let new_identity = assets
+                .geometries
+                .get_version_and_identity(bridge)
+                .unwrap()
+                .1;
+            replacement
+                .begin_snapshot_view(&mut ViewInstance::new(), packet)
+                .unwrap()
+                .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                .render_with_output()
+                .unwrap();
+            assert_eq!(
+                diff(&reference, &replacement.readback_pixels().unwrap()),
+                0,
+                "retired linear color after same-handle replacement"
+            );
+            assert_eq!(
+                diff(
+                    &reference_depth,
+                    &read_buffer(replacement.device().unwrap(), &depth)
+                ),
+                0,
+                "retired linear depth after same-handle replacement"
+            );
+            let mut empty_scene = Scene::new();
+            let empty = empty_scene.publish_frame();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while replacement.terrain_linear_stats().retired_gpu_bytes > 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "detached submissions must drain linear retirement"
+                );
+                replacement
+                    .extract_view(&empty, &mut ViewInstance::new(), &eye, &assets, time)
+                    .unwrap()
+                    .render_with_output()
+                    .unwrap();
+                replacement.readback_pixels().unwrap();
+            }
+            assert_eq!(
+                assets
+                    .geometries
+                    .get_version_and_identity(bridge)
+                    .unwrap()
+                    .1,
+                new_identity
+            );
+            eprintln!(
+                "terrain-attachments linear color_pixels={color_delta} depth_pixels={depth_delta} held_bytes={bytes} detached_replay_diff=0 retired_bytes=0"
+            );
+        }
     }
 }

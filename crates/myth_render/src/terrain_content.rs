@@ -10,7 +10,7 @@ use myth_assets::{
     terrain::{
         TerrainContentConfig, TerrainContentFocus, TerrainContentSnapshot,
         TerrainContentSourceLimits, TerrainContentSourceRequest, TerrainContentStats,
-        TerrainContentStreamer, TerrainOwnerInput, TerrainSource,
+        TerrainContentStreamer, TerrainOwnerInput,
     },
 };
 use myth_core::NodeHandle;
@@ -29,7 +29,7 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TerrainContentRenderConfig {
     pub enabled: bool,
     /// Includes opening and cancelled/draining streams.
@@ -95,7 +95,7 @@ pub struct TerrainContentVisibleObject {
     owner: NodeHandle,
     instance: Arc<TerrainInstance>,
     translation: [f64; 3],
-    terrain_source: Weak<TerrainSource>,
+    terrain_identity: u64,
     content_snapshot: Weak<TerrainContentSnapshot>,
     visibility_epoch: Weak<()>,
 }
@@ -105,6 +105,7 @@ impl TerrainContentVisibleObject {
     pub fn is_current(&self, scene: &Scene, assets: &AssetServer) -> bool {
         scene.id() == self.scene_id
             && self.visibility_epoch.upgrade().is_some()
+            && scene.node(self.owner).is_some_and(|node| node.visible)
             && scene.world_origin().epoch == self.origin_epoch
             && scene.terrain_instance(self.owner) == Some(self.instance.as_ref())
             && TerrainOwnerInput::ancestor_translation(scene, self.owner)
@@ -114,12 +115,11 @@ impl TerrainContentVisibleObject {
                 .upgrade()
                 .is_some_and(|snapshot| snapshot.is_current())
             && assets
-                .terrain_source(self.instance.asset)
-                .is_some_and(|source| {
-                    self.terrain_source
-                        .upgrade()
-                        .is_some_and(|captured| Arc::ptr_eq(&source, &captured))
-                        && source.root.content_refs.iter().any(|r| {
+                .terrains
+                .get_entry_with_identity(self.instance.asset)
+                .is_some_and(|(terrain, _, identity)| {
+                    identity == self.terrain_identity
+                        && terrain.root.content_refs.iter().any(|r| {
                             r.id == self.namespace.to_string() && r.sha256 == self.source_revision
                         })
                 })
@@ -128,7 +128,7 @@ impl TerrainContentVisibleObject {
 
 type Key = (u32, NodeHandle, String);
 struct Entry {
-    terrain: Arc<TerrainSource>,
+    terrain_identity: u64,
     reference: ContentRef,
     instance_id: Uuid,
     source_config: TerrainContentSourceLimits,
@@ -158,6 +158,247 @@ impl Entry {
     }
 }
 
+pub(crate) struct ReadyContentStream {
+    snapshot: Arc<TerrainContentSnapshot>,
+    terrain_identity: u64,
+    namespace: Uuid,
+    instance: Uuid,
+    state: Option<ContentSuppressionSnapshot>,
+    visibility_epoch: Weak<()>,
+}
+
+impl ReadyContentStream {
+    fn new(
+        entry: &Entry,
+        states: &BTreeMap<(Uuid, Uuid), ContentSuppressionSnapshot>,
+        epoch: &Arc<()>,
+        snapshot: Arc<TerrainContentSnapshot>,
+    ) -> Option<Self> {
+        let namespace = Uuid::parse_str(&snapshot.source.manifest.recipe.namespace).ok()?;
+        Some(Self {
+            snapshot,
+            terrain_identity: entry.terrain_identity,
+            namespace,
+            instance: entry.instance_id,
+            state: states.get(&(entry.instance_id, namespace)).cloned(),
+            visibility_epoch: Arc::downgrade(epoch),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append(
+        &self,
+        owner_input: &TerrainOwnerInput,
+        assets: &AssetServer,
+        config: &TerrainContentRenderConfig,
+        camera_position: Vec3,
+        frame: &mut TerrainFrameSnapshot,
+        mut visible: Option<&mut Vec<TerrainContentVisibleObject>>,
+        stats: &mut TerrainContentRenderStats,
+    ) -> Result<(), &'static str> {
+        let instance = &owner_input.instance;
+        let Some((_, source)) =
+            owner_input
+                .current_source_with_identity(assets)
+                .filter(|(identity, _)| {
+                    *identity == self.terrain_identity && self.instance == instance.instance_id
+                })
+        else {
+            return Err("terrain content source or instance changed");
+        };
+        let Some(translation) = owner_input
+            .translation
+            .filter(|_| owner_input.origin.cell_size_m == source.root.grid.cell_size_m)
+        else {
+            return Err("terrain content placement changed");
+        };
+        let snapshot = &self.snapshot;
+        let manifest = &snapshot.source.manifest;
+        let state = self.state.as_ref();
+        if state.is_some_and(|state| !state.matches_manifest(instance.instance_id, manifest)) {
+            return Err("content state recipe mismatch; explicitly migrate or clear state");
+        }
+        let enabled = match manifest.kind {
+            ContentKind::Grass => config.grass,
+            ContentKind::Rock => config.rocks,
+            ContentKind::Tree => config.trees,
+        };
+        if !enabled {
+            return Ok(());
+        }
+        let geometries = assets.geometries.read_lock();
+        let materials = assets.materials.read_lock();
+        let instance_snapshot = visible.as_ref().map(|_| Arc::new(instance.clone()));
+        for page in snapshot.pages.values() {
+            for object in &page.instances {
+                if state.is_some_and(|s| s.suppressed_ids.contains(&object.object_id)) {
+                    stats.suppressed_instances += 1;
+                    continue;
+                }
+                if stats.draw_instances >= config.max_draw_instances {
+                    stats.last_error = Some("content draw instance budget reached".into());
+                    break;
+                }
+                let Some(prototype) = manifest
+                    .prototypes
+                    .iter()
+                    .find(|p| p.id == object.prototype_id)
+                else {
+                    continue;
+                };
+                let Some(binding) = instance.content_bindings.get(&prototype.binding_slot) else {
+                    stats.last_error = Some(format!(
+                        "unbound content prototype {}",
+                        prototype.binding_slot
+                    ));
+                    continue;
+                };
+                let Some(geometry) = geometries.get_loaded(binding.geometry) else {
+                    stats.last_error = Some(format!(
+                        "content geometry is unavailable: {}",
+                        prototype.binding_slot
+                    ));
+                    continue;
+                };
+                let Some(material) = materials.get_loaded(binding.material) else {
+                    stats.last_error = Some(format!(
+                        "content material is unavailable: {}",
+                        prototype.binding_slot
+                    ));
+                    continue;
+                };
+                if geometry.has_morph_targets()
+                    || geometry
+                        .attributes()
+                        .values()
+                        .any(|a| a.step_mode == wgpu::VertexStepMode::Instance)
+                {
+                    stats.last_error =
+                        Some("content prototype requires static non-instanced geometry".into());
+                    continue;
+                }
+                let Some(facts) = capture_coherent_material_facts(material, false) else {
+                    stats.last_error = Some(format!(
+                        "content material is not ready: {}",
+                        prototype.binding_slot
+                    ));
+                    continue;
+                };
+                let mut position = [0.0; 3];
+                for axis in 0..2 {
+                    let delta = i128::from(object.position_base_cell[axis])
+                        + i128::from(instance.anchor_tile[axis])
+                            * i128::from(source.root.grid.tile_cells)
+                        - i128::from(owner_input.origin.base_cells[axis]);
+                    position[axis * 2] = delta as f64 * manifest.cell_size_m[axis]
+                        + object.offset_m[axis * 2]
+                        + instance.anchor_offset_m[axis * 2]
+                        + translation[axis * 2];
+                }
+                position[1] = object.offset_m[1] + instance.anchor_offset_m[1] + translation.y
+                    - owner_input.origin.height_m;
+                let precise_position = DVec3::from_array(position);
+                if precise_position.distance(camera_position.as_dvec3()) > prototype.load_distance_m
+                {
+                    continue;
+                }
+                let position = Vec3::from_array(position.map(|v| v as f32));
+                if !position.is_finite()
+                    || (precise_position - position.as_dvec3()).abs().max_element() > 0.001
+                {
+                    stats.last_error = Some(
+                        "content visible placement exceeds 1 mm precision; rebase the world origin"
+                            .into(),
+                    );
+                    continue;
+                }
+                let rotation = Quat::from_rotation_arc(Vec3::Y, Vec3::from_array(object.normal))
+                    * Quat::from_rotation_y(object.yaw_radians);
+                let world = Mat4::from_scale_rotation_translation(
+                    Vec3::splat(object.scale),
+                    rotation,
+                    position,
+                );
+                let bounds = geometry.bounding_box.transform(&Affine3A::from_mat4(world));
+                let casts = instance.cast_shadows
+                    && facts.casts_shadows
+                    && (manifest.kind != ContentKind::Tree || config.tree_shadows);
+                if casts {
+                    stats.shadow_instances += 1;
+                    frame.caster_bounds =
+                        Some(frame.caster_bounds.map_or(bounds, |old| BoundingBox {
+                            min: old.min.min(bounds.min),
+                            max: old.max.max(bounds.max),
+                        }));
+                }
+                frame.items.push(ExtractedRenderItem {
+                    node_handle: owner_input.owner,
+                    world_matrix: world,
+                    prev_world_matrix: world,
+                    geometry: binding.geometry,
+                    material: binding.material,
+                    geometry_asset_version: geometry.version,
+                    geometry_asset_identity: geometry.identity,
+                    geometry_structure_version: geometry.structure_version(),
+                    geometry_layout_version: geometry.layout_version(),
+                    geometry_topology: geometry.topology,
+                    geometry_index_format: geometry.index_attribute().map(|a| a.format),
+                    geometry_index_count: geometry.index_attribute().map_or(0, |a| a.count),
+                    geometry_has_morph_targets: false,
+                    morph: None,
+                    geometry_has_vertex_attributes: !geometry.attributes().is_empty(),
+                    geometry_has_instanced_attributes: false,
+                    material_asset_version: material.version,
+                    material_asset_identity: material.identity,
+                    material_version: facts.material_version,
+                    material_gpu_scene_compatible: false,
+                    material_index: binding.material.data().as_ffi() as u32,
+                    material_classification: facts.classification,
+                    skeleton: None,
+                    item_variant_flags: 0,
+                    item_shader_features: if instance.receive_shadows {
+                        ItemShaderFeatures::RECEIVE_SHADOWS
+                    } else {
+                        ItemShaderFeatures::empty()
+                    },
+                    cast_shadows: casts,
+                    receive_shadows: instance.receive_shadows,
+                    world_aabb: bounds,
+                });
+                stats.draw_instances += 1;
+                match manifest.kind {
+                    ContentKind::Grass => stats.grass_instances += 1,
+                    ContentKind::Tree => stats.tree_instances += 1,
+                    ContentKind::Rock => stats.rock_instances += 1,
+                }
+                if let (Some(visible), Some(instance_snapshot)) =
+                    (visible.as_deref_mut(), &instance_snapshot)
+                {
+                    visible.push(TerrainContentVisibleObject {
+                        instance_id: instance.instance_id,
+                        namespace: self.namespace,
+                        object_id: object.object_id.clone(),
+                        kind: manifest.kind,
+                        interactive: prototype.interactive,
+                        position: position.to_array(),
+                        world_matrix: world.to_cols_array(),
+                        source_revision: snapshot.source.revision.clone(),
+                        origin_epoch: owner_input.origin.epoch,
+                        scene_id: owner_input.scene_id,
+                        owner: owner_input.owner,
+                        instance: instance_snapshot.clone(),
+                        translation: translation.to_array(),
+                        terrain_identity: self.terrain_identity,
+                        content_snapshot: Arc::downgrade(snapshot),
+                        visibility_epoch: self.visibility_epoch.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TerrainContentRenderRuntime {
     entries: BTreeMap<Key, Entry>,
@@ -168,6 +409,34 @@ pub(crate) struct TerrainContentRenderRuntime {
     visibility_epoch: Arc<()>,
 }
 impl TerrainContentRenderRuntime {
+    pub(crate) fn publish(
+        &self,
+        config: &TerrainContentRenderConfig,
+    ) -> BTreeMap<Key, ReadyContentStream> {
+        if !config.enabled || self.entries.len() > config.max_streams {
+            return BTreeMap::new();
+        }
+        self.entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                if entry.source_config != config.source
+                    || entry.residency_config != config.residency
+                {
+                    return None;
+                }
+                let snapshot = entry
+                    .stream
+                    .as_ref()?
+                    .snapshot()
+                    .filter(|s| s.is_current())?;
+                Some((
+                    key.clone(),
+                    ReadyContentStream::new(entry, &self.states, &self.visibility_epoch, snapshot)?,
+                ))
+            })
+            .collect()
+    }
+
     pub(crate) fn set_state(
         &mut self,
         state: ContentSuppressionSnapshot,
@@ -208,7 +477,7 @@ impl TerrainContentRenderRuntime {
     pub(crate) fn visible(&self) -> &[TerrainContentVisibleObject] {
         &self.visible
     }
-    fn invalidate_visible(&mut self) {
+    pub(crate) fn invalidate_visible(&mut self) {
         // A resident cell can stay unchanged while suppression, visibility or
         // camera selection changes. Residency alone cannot authorize a delayed
         // interaction with an object extracted in an earlier frame.
@@ -256,38 +525,22 @@ impl TerrainContentRenderRuntime {
             // streams indefinitely or admit replacements over that limit.
             self.clear();
         }
-        let mut wanted = BTreeMap::new();
         if !input.duplicate_instances.is_empty() {
             self.stats.last_error =
                 Some("duplicate terrain instance identity; content withheld".into());
         }
-        for (&(scene_id, owner), request) in &input.owners {
-            let owner_input = &request.input;
-            if input
-                .duplicate_instances
-                .contains(&owner_input.instance.instance_id)
-            {
-                continue;
-            }
-            let Some(source) = owner_input.current_source(assets) else {
-                self.stats.last_error = Some("content terrain source is not ready".into());
-                continue;
-            };
-            for reference in &source.root.content_refs {
-                if reference.kind == CONTENT_REF_KIND {
-                    wanted.insert(
-                        (scene_id, owner, reference.id.clone()),
-                        (source.clone(), reference.clone(), owner_input),
-                    );
-                }
-            }
-        }
+        let wanted = crate::terrain::attachments::requested_streams(
+            input.attachment_owners(),
+            assets,
+            CONTENT_REF_KIND,
+            &mut self.stats.last_error,
+        );
         for (key, mut entry) in std::mem::take(&mut self.entries) {
             let current = wanted
                 .get(&key)
-                .is_some_and(|(source, reference, owner_input)| {
-                    Arc::ptr_eq(source, &entry.terrain)
-                        && reference == &entry.reference
+                .is_some_and(|(identity, _, reference, owner_input)| {
+                    *identity == entry.terrain_identity
+                        && *reference == &entry.reference
                         && owner_input.instance.instance_id == entry.instance_id
                         && entry.source_config == config.source
                         && entry.residency_config == config.residency
@@ -301,7 +554,7 @@ impl TerrainContentRenderRuntime {
                 }
             }
         }
-        for (key, (source, reference, owner_input)) in &wanted {
+        for (key, (terrain_identity, source, reference, owner_input)) in &wanted {
             let instance = &owner_input.instance;
             if !self.entries.contains_key(key) {
                 if self.entries.len() + self.retiring.len() >= config.max_streams {
@@ -310,8 +563,8 @@ impl TerrainContentRenderRuntime {
                     continue;
                 }
                 let (request, error) = match TerrainContentSourceRequest::start(
-                    source.clone(),
-                    reference.clone(),
+                    Arc::clone(source),
+                    (*reference).clone(),
                     config.source,
                 ) {
                     Ok(request) => (Some(request), None),
@@ -320,8 +573,8 @@ impl TerrainContentRenderRuntime {
                 self.entries.insert(
                     key.clone(),
                     Entry {
-                        terrain: source.clone(),
-                        reference: reference.clone(),
+                        terrain_identity: *terrain_identity,
+                        reference: (*reference).clone(),
                         instance_id: instance.instance_id,
                         source_config: config.source,
                         residency_config: config.residency,
@@ -392,190 +645,19 @@ impl TerrainContentRenderRuntime {
             let Some(snapshot) = stream.snapshot().filter(|s| s.is_current()) else {
                 continue;
             };
-            let manifest = &snapshot.source.manifest;
-            let namespace = match Uuid::parse_str(&manifest.recipe.namespace) {
-                Ok(id) => id,
-                Err(_) => continue,
-            };
-            let state = self.states.get(&(instance.instance_id, namespace));
-            if state.is_some_and(|state| !state.matches_manifest(instance.instance_id, manifest)) {
-                self.stats.last_error =
-                    Some("content state recipe mismatch; explicitly migrate or clear state".into());
-                self.stats.is_settled = false;
-                continue;
-            }
-            let enabled = match manifest.kind {
-                ContentKind::Grass => config.grass,
-                ContentKind::Rock => config.rocks,
-                ContentKind::Tree => config.trees,
-            };
-            if !enabled {
-                continue;
-            }
-            let geometries = assets.geometries.read_lock();
-            let materials = assets.materials.read_lock();
-            let instance_snapshot = Arc::new(instance.clone());
-            for page in snapshot.pages.values() {
-                for object in &page.instances {
-                    if state.is_some_and(|s| s.suppressed_ids.contains(&object.object_id)) {
-                        self.stats.suppressed_instances += 1;
-                        continue;
-                    }
-                    if self.stats.draw_instances >= config.max_draw_instances {
-                        self.stats.last_error = Some("content draw instance budget reached".into());
-                        break;
-                    }
-                    let Some(prototype) = manifest
-                        .prototypes
-                        .iter()
-                        .find(|p| p.id == object.prototype_id)
-                    else {
-                        continue;
-                    };
-                    let Some(binding) = instance.content_bindings.get(&prototype.binding_slot)
-                    else {
-                        self.stats.last_error = Some(format!(
-                            "unbound content prototype {}",
-                            prototype.binding_slot
-                        ));
-                        continue;
-                    };
-                    let Some(geometry) = geometries.get_loaded(binding.geometry) else {
-                        self.stats.last_error = Some(format!(
-                            "content geometry is unavailable: {}",
-                            prototype.binding_slot
-                        ));
-                        continue;
-                    };
-                    let Some(material) = materials.get_loaded(binding.material) else {
-                        self.stats.last_error = Some(format!(
-                            "content material is unavailable: {}",
-                            prototype.binding_slot
-                        ));
-                        continue;
-                    };
-                    if geometry.has_morph_targets()
-                        || geometry
-                            .attributes()
-                            .values()
-                            .any(|a| a.step_mode == wgpu::VertexStepMode::Instance)
-                    {
-                        self.stats.last_error =
-                            Some("content prototype requires static non-instanced geometry".into());
-                        continue;
-                    }
-                    let Some(facts) = capture_coherent_material_facts(material, false) else {
-                        self.stats.last_error = Some(format!(
-                            "content material is not ready: {}",
-                            prototype.binding_slot
-                        ));
-                        continue;
-                    };
-                    let mut position = [0.0; 3];
-                    for axis in 0..2 {
-                        let delta = i128::from(object.position_base_cell[axis])
-                            + i128::from(instance.anchor_tile[axis])
-                                * i128::from(source.root.grid.tile_cells)
-                            - i128::from(owner_input.origin.base_cells[axis]);
-                        position[axis * 2] = delta as f64 * manifest.cell_size_m[axis]
-                            + object.offset_m[axis * 2]
-                            + instance.anchor_offset_m[axis * 2]
-                            + translation[axis * 2];
-                    }
-                    position[1] = object.offset_m[1] + instance.anchor_offset_m[1] + translation.y
-                        - owner_input.origin.height_m;
-                    let precise_position = DVec3::from_array(position);
-                    if precise_position.distance(input.camera_position.as_dvec3())
-                        > prototype.load_distance_m
-                    {
-                        continue;
-                    }
-                    let position = Vec3::from_array(position.map(|v| v as f32));
-                    if !position.is_finite()
-                        || (precise_position - position.as_dvec3()).abs().max_element() > 0.001
-                    {
-                        self.stats.last_error = Some("content visible placement exceeds 1 mm precision; rebase the world origin".into());
-                        continue;
-                    }
-                    let rotation =
-                        Quat::from_rotation_arc(Vec3::Y, Vec3::from_array(object.normal))
-                            * Quat::from_rotation_y(object.yaw_radians);
-                    let world = Mat4::from_scale_rotation_translation(
-                        Vec3::splat(object.scale),
-                        rotation,
-                        position,
-                    );
-                    let bounds = geometry.bounding_box.transform(&Affine3A::from_mat4(world));
-                    let casts = instance.cast_shadows
-                        && facts.casts_shadows
-                        && (manifest.kind != ContentKind::Tree || config.tree_shadows);
-                    if casts {
-                        self.stats.shadow_instances += 1;
-                        frame.caster_bounds =
-                            Some(frame.caster_bounds.map_or(bounds, |old| BoundingBox {
-                                min: old.min.min(bounds.min),
-                                max: old.max.max(bounds.max),
-                            }));
-                    }
-                    frame.items.push(ExtractedRenderItem {
-                        node_handle: key.1,
-                        world_matrix: world,
-                        prev_world_matrix: world,
-                        geometry: binding.geometry,
-                        material: binding.material,
-                        geometry_asset_version: geometry.version,
-                        geometry_asset_identity: geometry.identity,
-                        geometry_structure_version: geometry.structure_version(),
-                        geometry_layout_version: geometry.layout_version(),
-                        geometry_topology: geometry.topology,
-                        geometry_index_format: geometry.index_attribute().map(|a| a.format),
-                        geometry_index_count: geometry.index_attribute().map_or(0, |a| a.count),
-                        geometry_has_morph_targets: false,
-                        morph: None,
-                        geometry_has_vertex_attributes: !geometry.attributes().is_empty(),
-                        geometry_has_instanced_attributes: false,
-                        material_asset_version: material.version,
-                        material_asset_identity: material.identity,
-                        material_version: facts.material_version,
-                        material_gpu_scene_compatible: false,
-                        material_index: binding.material.data().as_ffi() as u32,
-                        material_classification: facts.classification,
-                        skeleton: None,
-                        item_variant_flags: 0,
-                        item_shader_features: if instance.receive_shadows {
-                            ItemShaderFeatures::RECEIVE_SHADOWS
-                        } else {
-                            ItemShaderFeatures::empty()
-                        },
-                        cast_shadows: casts,
-                        receive_shadows: instance.receive_shadows,
-                        world_aabb: bounds,
-                    });
-                    self.stats.draw_instances += 1;
-                    match manifest.kind {
-                        ContentKind::Grass => self.stats.grass_instances += 1,
-                        ContentKind::Tree => self.stats.tree_instances += 1,
-                        ContentKind::Rock => self.stats.rock_instances += 1,
-                    }
-                    self.visible.push(TerrainContentVisibleObject {
-                        instance_id: instance.instance_id,
-                        namespace,
-                        object_id: object.object_id.clone(),
-                        kind: manifest.kind,
-                        interactive: prototype.interactive,
-                        position: position.to_array(),
-                        world_matrix: world.to_cols_array(),
-                        source_revision: snapshot.source.revision.clone(),
-                        origin_epoch: owner_input.origin.epoch,
-                        scene_id: owner_input.scene_id,
-                        owner: key.1,
-                        instance: instance_snapshot.clone(),
-                        translation: translation.to_array(),
-                        terrain_source: Arc::downgrade(source),
-                        content_snapshot: Arc::downgrade(&snapshot),
-                        visibility_epoch: Arc::downgrade(&self.visibility_epoch),
-                    });
-                }
+            if let Some(ready) =
+                ReadyContentStream::new(entry, &self.states, &self.visibility_epoch, snapshot)
+                && let Err(error) = ready.append(
+                    owner_input,
+                    assets,
+                    config,
+                    input.camera_position,
+                    frame,
+                    Some(&mut self.visible),
+                    &mut self.stats,
+                )
+            {
+                self.stats.last_error = Some(error.into());
             }
         }
         self.stats.streams = self.entries.len();

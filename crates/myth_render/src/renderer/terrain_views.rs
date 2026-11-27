@@ -11,11 +11,26 @@ use myth_scene::Scene;
 use crate::terrain::ReadyTerrainPages;
 
 #[cfg(not(target_arch = "wasm32"))]
+impl OwnedViewSnapshot {
+    /// Objects selected for this camera. Check `is_current` before applying a
+    /// gameplay interaction since a stream or suppression update can revoke it.
+    pub fn terrain_content_visible_objects(
+        &self,
+    ) -> &[crate::terrain_content::TerrainContentVisibleObject] {
+        self.inputs
+            .terrain
+            .as_ref()
+            .map_or(&[], |terrain| terrain.visible_objects())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl OwnedViewExtractor {
     /// Extract a view on the scene's thread using a set of pages published by the
     /// render thread. Visible native terrain must match the publication's source
     /// and placement. Meshes and transparent companions are selected for this frame.
-    /// The returned packet keeps its selected page and morph generations alive.
+    /// The returned packet keeps selected pages, morphs and linear geometry alive.
+    /// Content prototypes are chosen for this camera from the published cells.
     pub fn capture_with_ready_terrain(
         &mut self,
         frame: &myth_scene::SceneFrame<'_>,
@@ -26,14 +41,18 @@ impl OwnedViewExtractor {
         companions: &[crate::TransparentCompanion],
     ) -> Result<OwnedViewSnapshot> {
         let terrain = pages
-            .select(frame.scene(), assets)
+            .select(
+                frame.scene(),
+                assets,
+                sample.world_matrix().translation.into(),
+            )
             .map_err(myth_core::Error::General)?;
         self.capture_inputs(frame, sample, assets, frame_time, companions, terrain)
     }
 }
 
 impl Renderer {
-    /// Publish the complete surface cuts currently ready on this renderer.
+    /// Publish resident surface cuts, linear geometry and vegetation cells.
     /// Send the returned value to the extraction thread, then render independently.
     /// The set and any views captured from it count against the terrain budgets.
     /// Drop superseded sets so subsequent render work can reclaim their resources.
@@ -117,7 +136,7 @@ impl Renderer {
             .context
             .as_ref()
             .ok_or_else(|| myth_core::Error::General("terrain renderer is unavailable".into()))?;
-        terrain.frames().try_for_each(|frame| {
+        terrain.surface_frames().try_for_each(|frame| {
             packet
                 .inputs
                 .assets()
@@ -130,15 +149,28 @@ impl Renderer {
         &self,
         scene: &Scene,
         assets: &AssetServer,
-    ) -> Result<Option<crate::terrain::TerrainFrameSnapshot>> {
+    ) -> Result<crate::terrain::attachments::DetachedTerrain> {
         let state = self
             .context
             .as_ref()
             .ok_or_else(|| myth_core::Error::General("renderer or target is unavailable".into()))?;
-        state
+        let surface = state
             .terrain_runtime
             .extract_surfaces(scene, assets, &self.terrain_config)
-            .map_err(myth_core::Error::General)
+            .map_err(myth_core::Error::General)?;
+        let attachments = (!scene.terrain_instances.is_empty()
+            && self.terrain_config.enabled
+            && (self.terrain_config.content.enabled || self.terrain_config.linear.enabled))
+            .then(|| {
+                state
+                    .terrain_runtime
+                    .ready_attachments(&self.terrain_config)
+                    .into()
+            });
+        Ok(crate::terrain::attachments::DetachedTerrain {
+            surface,
+            attachments,
+        })
     }
 
     /// Sets global terrain residency and upload budgets.
@@ -186,6 +218,12 @@ impl Renderer {
                     "new terrain texture/material budget is below live allocations; unload first",
                 );
             }
+        }
+        if (self.terrain_config.enabled != config.enabled
+            || self.terrain_config.content != config.content)
+            && let Some(state) = &mut self.context
+        {
+            state.terrain_runtime.content.invalidate_visible();
         }
         self.terrain_config = config;
         Ok(())
@@ -248,6 +286,8 @@ impl Renderer {
             })
     }
 
+    /// Objects selected by the last live terrain streaming view. Transferred
+    /// views expose their own selection on the captured packet.
     pub fn terrain_content_visible_objects(
         &self,
     ) -> &[crate::terrain_content::TerrainContentVisibleObject] {

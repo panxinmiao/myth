@@ -2,13 +2,19 @@
 //! and the queue that consumed their final submission have finished.
 use super::{DrawPatch, ResidentCut, patch_bytes, uniform_bytes};
 use crate::core::ResourceManager;
-use myth_assets::{AssetServer, MaterialHandle};
+use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
 enum Resources {
+    Geometry {
+        assets: AssetServer,
+        handle: GeometryHandle,
+        identity: u64,
+        bytes: u64,
+    },
     Pages {
         assets: AssetServer,
         patches: Vec<DrawPatch>,
@@ -19,6 +25,15 @@ enum Resources {
 
 impl Resources {
     fn unregister_geometry(&self) {
+        if let Self::Geometry {
+            assets,
+            handle,
+            identity,
+            ..
+        } = self
+        {
+            assets.geometries.remove_if_identity(*handle, *identity);
+        }
         if let Self::Pages {
             assets, patches, ..
         } = self
@@ -33,6 +48,9 @@ impl Resources {
 
     fn release(&mut self, resources: &mut ResourceManager) {
         match self {
+            Self::Geometry {
+                handle, identity, ..
+            } => resources.retire_terrain_geometry(*handle, *identity),
             Self::Pages { patches, .. } => {
                 for patch in patches.drain(..) {
                     // Release page weights per owner. Shared layers outlive all but
@@ -63,7 +81,7 @@ enum Retirement {
 }
 
 #[derive(Default)]
-pub(super) struct TerrainRetirement {
+pub(crate) struct TerrainRetirement {
     entries: Vec<(Resources, Retirement)>,
 }
 
@@ -71,15 +89,15 @@ impl TerrainRetirement {
     pub(super) fn pages(&self) -> impl Iterator<Item = &DrawPatch> {
         self.entries.iter().flat_map(|(payload, _)| match payload {
             Resources::Pages { patches, .. } => patches.as_slice(),
-            Resources::Uniforms(_) => &[],
+            Resources::Uniforms(_) | Resources::Geometry { .. } => &[],
         })
     }
 
-    pub(super) fn geometry_bytes(&self) -> u64 {
+    pub(crate) fn geometry_bytes(&self) -> u64 {
         self.entries
             .iter()
             .map(|(payload, _)| match payload {
-                Resources::Pages { bytes, .. } => *bytes,
+                Resources::Pages { bytes, .. } | Resources::Geometry { bytes, .. } => *bytes,
                 Resources::Uniforms(_) => 0,
             })
             .sum()
@@ -93,8 +111,28 @@ impl TerrainRetirement {
                 Resources::Uniforms(uniforms) => {
                     uniforms.iter().map(|(_, uniform)| uniform.1).sum()
                 }
+                Resources::Geometry { .. } => 0,
             })
             .sum()
+    }
+
+    pub(crate) fn retire_geometry(
+        &mut self,
+        assets: &AssetServer,
+        handle: GeometryHandle,
+        identity: u64,
+        bytes: u64,
+        lease: Option<Arc<()>>,
+    ) {
+        self.defer(
+            Resources::Geometry {
+                assets: assets.clone(),
+                handle,
+                identity,
+                bytes,
+            },
+            lease,
+        );
     }
 
     pub(super) fn retire_cut(&mut self, cut: ResidentCut, assets: &AssetServer) {
@@ -139,7 +177,7 @@ impl TerrainRetirement {
     }
 
     /// Reclaim signaled allocations before admission measures the available budget.
-    pub(super) fn collect_completed(&mut self, resources: &mut ResourceManager) -> bool {
+    pub(crate) fn collect_completed(&mut self, resources: &mut ResourceManager) -> bool {
         let before = self.entries.len();
         self.entries.retain_mut(|(payload, state)| {
             if matches!(state, Retirement::Queue(fence) if fence.load(Ordering::Acquire)) {
@@ -154,7 +192,7 @@ impl TerrainRetirement {
 
     /// A single fence covers every allocation whose last reader has gone.
     /// Submitting an empty command list also orders any queued staging writes.
-    pub(super) fn fence_ready(&mut self, resources: &ResourceManager) {
+    pub(crate) fn fence_ready(&mut self, resources: &ResourceManager) {
         let mut completed = None;
         for (payload, state) in &mut self.entries {
             if matches!(state, Retirement::Readers(readers) if readers.strong_count() == 0) {

@@ -1,4 +1,4 @@
-//! Read-only handoff of complete device-resident terrain surfaces.
+//! Read-only handoff of resident terrain surfaces, linear geometry and content cells.
 
 use super::{
     PreparedTerrainCut, ResidentCut, SurfaceFeatures, TerrainFrameSnapshot, TerrainRenderConfig,
@@ -18,11 +18,12 @@ use std::{
     sync::{Arc, Weak},
 };
 
-/// Complete surface cuts published by one renderer for independent CPU extraction.
+/// Resident terrain published by one renderer for independent CPU extraction.
 ///
 /// Cloning a publication shares its rows, frozen material bindings and GPU residency.
-/// Holding it keeps these allocations in the renderer's terrain budgets. A view
-/// takes its own references to its visible cuts, so the producer can then drop this set.
+/// Holding it keeps these allocations in the renderer's terrain budgets. Each
+/// camera selects content from the published cells. A captured view holds its
+/// own surface and linear draws, so the producer can drop the set after capture.
 #[derive(Clone)]
 pub struct ReadyTerrainPages(Arc<PublishedPages>);
 
@@ -30,6 +31,7 @@ struct PublishedPages {
     backend: u64,
     namespace: Option<AssetServer>,
     features: SurfaceFeatures,
+    attachments: super::attachments::ReadyAttachments,
     cuts: BTreeMap<(u32, NodeHandle), Arc<ReadyCut>>,
 }
 
@@ -120,7 +122,6 @@ impl TerrainRenderRuntime {
         {
             for (&key, entry) in &self.entries {
                 if let Some(active) = &entry.active
-                    && !features.streams_attachments(&active.cut.root)
                     && namespace
                         .terrains
                         .get_version_and_identity(active.cut.instance.asset)
@@ -140,6 +141,7 @@ impl TerrainRenderRuntime {
             backend,
             namespace,
             features,
+            attachments: self.ready_attachments(config),
             cuts,
         }))
     }
@@ -150,6 +152,7 @@ impl ReadyTerrainPages {
         &self,
         scene: &Scene,
         assets: &AssetServer,
+        camera_position: glam::Vec3,
     ) -> Result<Option<Box<ResidentTerrainView>>, String> {
         let mut cuts = SmallVec::new();
         let same_namespace = self
@@ -174,23 +177,44 @@ impl ReadyTerrainPages {
             cuts.push(Arc::clone(ready));
             Ok(())
         })?;
-        Ok((!cuts.is_empty()).then(|| {
-            Box::new(ResidentTerrainView {
-                backend: self.0.backend,
-                cuts,
-            })
-        }))
+        let attachments = self
+            .0
+            .attachments
+            .select(scene, assets, camera_position, true)?;
+        Ok(
+            (!cuts.is_empty() || !attachments.frame.items.is_empty()).then(|| {
+                Box::new(ResidentTerrainView {
+                    backend: self.0.backend,
+                    cuts,
+                    attachments,
+                })
+            }),
+        )
     }
 }
 
 pub(crate) struct ResidentTerrainView {
     pub(crate) backend: u64,
     cuts: SmallVec<[Arc<ReadyCut>; 1]>,
+    attachments: super::attachments::SelectedAttachments,
 }
 
 impl ResidentTerrainView {
     pub(crate) fn frames(&self) -> impl Iterator<Item = &TerrainFrameSnapshot> {
+        self.surface_frames()
+            .chain(std::iter::once(&self.attachments.frame))
+    }
+
+    pub(crate) fn surface_frames(&self) -> impl Iterator<Item = &TerrainFrameSnapshot> {
         self.cuts.iter().map(|cut| &cut.frame)
+    }
+
+    pub(crate) fn attachment_frame(&self) -> &TerrainFrameSnapshot {
+        &self.attachments.frame
+    }
+
+    pub(crate) fn visible_objects(&self) -> &[crate::terrain_content::TerrainContentVisibleObject] {
+        &self.attachments.visible
     }
 
     pub(crate) fn merge_assets(&self, into: ExtractedAssets) -> Result<ExtractedAssets, String> {

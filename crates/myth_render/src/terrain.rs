@@ -1,7 +1,8 @@
 //! Renderer-owned terrain residency. Author Scene contains only TerrainInstance.
+pub(crate) mod attachments;
 #[cfg(not(target_arch = "wasm32"))]
 mod publication;
-mod retirement;
+pub(crate) mod retirement;
 #[cfg(not(target_arch = "wasm32"))]
 pub use publication::ReadyTerrainPages;
 #[cfg(not(target_arch = "wasm32"))]
@@ -143,6 +144,13 @@ pub(crate) struct TerrainViewOwner {
 }
 
 impl TerrainViewInput {
+    pub(crate) fn attachment_owners(&self) -> impl Iterator<Item = &TerrainOwnerInput> {
+        self.owners
+            .values()
+            .map(|owner| &owner.input)
+            .filter(|owner| !self.duplicate_instances.contains(&owner.instance.instance_id))
+    }
+
     pub(crate) fn capture(
         scene: &Scene,
         assets: &AssetServer,
@@ -213,14 +221,6 @@ impl From<&TerrainRenderConfig> for SurfaceFeatures {
 }
 
 impl SurfaceFeatures {
-    fn streams_attachments(&self, root: &myth_terrain::Root) -> bool {
-        root.content_refs.iter().any(|reference| {
-            (self.content && reference.kind == myth_terrain::content::CONTENT_REF_KIND)
-                || (self.linear
-                    && reference.kind == myth_terrain::linear_content::LINEAR_CONTENT_REF_KIND)
-        })
-    }
-
     fn visit(
         &self,
         scene: &Scene,
@@ -237,12 +237,9 @@ impl SurfaceFeatures {
             }
             let input = TerrainOwnerInput::capture(scene, owner, assets)
                 .ok_or("terrain owner disappeared during extraction")?;
-            let (identity, source) = input
+            let (identity, _) = input
                 .current_source_with_identity(assets)
                 .ok_or("terrain source is unavailable during extraction")?;
-            if self.streams_attachments(&source.root) {
-                return Err("terrain attachments require live streaming inputs".into());
-            }
             if !legacy.contains(&owner) {
                 select(&input, identity)?;
             }
@@ -273,6 +270,9 @@ impl TerrainView<'_> {
         if released && self.demand.is_none() {
             self.runtime.refresh_stats();
         }
+        if self.demand.is_none() {
+            self.runtime.linear.maintain(resources);
+        }
         if let Some(input) = &self.demand {
             resources.retire_removed_geometries(assets);
             let terrain = self
@@ -281,6 +281,7 @@ impl TerrainView<'_> {
             scene.append_terrain(terrain);
         }
         self.runtime.retired.fence_ready(resources);
+        self.runtime.linear.fence_ready(resources);
     }
 
     pub(crate) fn commit_origin(&mut self, camera: u128, renderer_frame: u64) {
@@ -441,6 +442,13 @@ impl TerrainRenderRuntime {
             Ok(())
         })?;
         Ok((!frame.instances.is_empty()).then_some(frame))
+    }
+
+    pub(crate) fn ready_attachments(
+        &self,
+        config: &TerrainRenderConfig,
+    ) -> attachments::ReadyAttachments {
+        attachments::ReadyAttachments::publish(self, config)
     }
 
     pub(crate) fn raycast(

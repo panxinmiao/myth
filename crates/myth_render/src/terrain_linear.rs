@@ -3,14 +3,14 @@
 use crate::{
     core::ResourceManager,
     graph::extracted::{ExtractedRenderItem, ItemShaderFeatures, capture_coherent_material_facts},
-    terrain::{TerrainFrameSnapshot, TerrainViewInput},
+    terrain::{TerrainFrameSnapshot, TerrainViewInput, retirement::TerrainRetirement},
 };
 use glam::{Affine3A, DVec3, Mat4, Vec3};
 use myth_assets::{
     AssetServer,
     terrain::{
         TerrainLinearConfig, TerrainLinearFocus, TerrainLinearSourceLimits,
-        TerrainLinearSourceRequest, TerrainLinearStats, TerrainLinearStreamer, TerrainSource,
+        TerrainLinearSourceRequest, TerrainLinearStats, TerrainLinearStreamer,
     },
 };
 use myth_core::NodeHandle;
@@ -30,10 +30,7 @@ use serde::Serialize;
 use slotmap::Key as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 
 // Linear v1 carries positions/normals, not artist-authored UVs. Its renderer
@@ -203,14 +200,17 @@ impl DrawPlacement {
         }
     }
 }
+#[derive(Clone)]
 struct Draw {
     geometry: GeometryHandle,
-    mesh: DrawPlacement,
+    identity: u64,
+    reader: Arc<()>,
+    mesh: Arc<DrawPlacement>,
     bytes: u64,
     cpu_bytes: u64,
 }
 struct Entry {
-    source: Arc<TerrainSource>,
+    terrain_identity: u64,
     reference: ContentRef,
     instance: uuid::Uuid,
     request: Option<TerrainLinearSourceRequest>,
@@ -219,6 +219,52 @@ struct Entry {
     draws: BTreeMap<LinearRegionKey, Vec<Draw>>,
     source_config: TerrainLinearSourceLimits,
     residency_config: TerrainLinearConfig,
+}
+
+/// An immutable selection of a stream's resident registrations and suppression state.
+pub(crate) struct ReadyLinearStream {
+    terrain_identity: u64,
+    instance: uuid::Uuid,
+    draws: Vec<Draw>,
+}
+
+impl ReadyLinearStream {
+    pub(crate) fn append(
+        &self,
+        input: &myth_assets::terrain::TerrainOwnerInput,
+        assets: &AssetServer,
+        frame: &mut TerrainFrameSnapshot,
+        mut leases: Option<&mut Vec<Arc<()>>>,
+    ) -> Result<(), String> {
+        let (_, source) = input
+            .current_source_with_identity(assets)
+            .filter(|(identity, _)| {
+                *identity == self.terrain_identity && self.instance == input.instance.instance_id
+            })
+            .ok_or("linear terrain source or instance changed")?;
+        let translation = input
+            .translation
+            .filter(|_| input.origin.cell_size_m == source.root.grid.cell_size_m)
+            .ok_or("invalid linear terrain placement")?;
+        for draw in &self.draws {
+            if !TerrainLinearRenderRuntime::append(
+                frame,
+                input.origin,
+                assets,
+                input.owner,
+                &input.instance,
+                translation,
+                &source.root,
+                draw,
+            ) {
+                return Err("linear terrain binding or geometry generation changed".into());
+            }
+            if let Some(leases) = leases.as_deref_mut() {
+                leases.push(Arc::clone(&draw.reader));
+            }
+        }
+        Ok(())
+    }
 }
 impl Entry {
     fn cancel(&mut self) {
@@ -240,20 +286,13 @@ impl Entry {
             || self.stream.as_ref().is_some_and(|s| s.is_pending())
     }
 }
-struct Retired {
-    bytes: u64,
-    complete: Arc<AtomicBool>,
-    _buffers: Vec<wgpu::Buffer>,
-    frame: u64,
-}
 #[derive(Default)]
 pub(crate) struct TerrainLinearRenderRuntime {
     entries: BTreeMap<(u32, NodeHandle, String), Entry>,
     retiring: Vec<Entry>,
-    retired: Vec<Retired>,
+    retired: TerrainRetirement,
     stats: TerrainLinearRenderStats,
     assets: Option<AssetServer>,
-    frame: u64,
     states: BTreeMap<(uuid::Uuid, uuid::Uuid), ContentSuppressionSnapshot>,
 }
 impl Drop for TerrainLinearRenderRuntime {
@@ -265,13 +304,76 @@ impl Drop for TerrainLinearRenderRuntime {
             for entry in self.entries.values_mut().chain(&mut self.retiring) {
                 entry.cancel();
                 for draw in entry.draws.values().flatten() {
-                    assets.geometries.remove(draw.geometry);
+                    assets
+                        .geometries
+                        .remove_if_identity(draw.geometry, draw.identity);
                 }
             }
         }
     }
 }
 impl TerrainLinearRenderRuntime {
+    pub(crate) fn publish(
+        &self,
+        config: &TerrainLinearRenderConfig,
+    ) -> BTreeMap<(u32, NodeHandle, String), ReadyLinearStream> {
+        if !config.enabled
+            || self.entries.len() > config.max_streams
+            || self.stats.active_gpu_bytes > config.max_gpu_bytes
+            || self.stats.active_meshes > config.max_meshes
+        {
+            return BTreeMap::new();
+        }
+        self.entries
+            .iter()
+            .filter_map(|(key, entry)| {
+                if entry.source_config != config.source
+                    || entry.residency_config != config.residency
+                {
+                    return None;
+                }
+                let snapshot = entry
+                    .stream
+                    .as_ref()?
+                    .snapshot()
+                    .filter(|s| s.is_current())?;
+                let namespace = uuid::Uuid::parse_str(&snapshot.source.manifest.namespace).ok()?;
+                let state = self.states.get(&(entry.instance, namespace));
+                if state.is_some_and(|s| {
+                    !s.matches_linear_manifest(entry.instance, &snapshot.source.manifest)
+                }) {
+                    return None;
+                }
+                let mut resident = snapshot
+                    .pages
+                    .keys()
+                    .filter_map(|region| entry.draws.get(region))
+                    .peekable();
+                if !snapshot.pages.is_empty() && resident.peek().is_none() {
+                    return None;
+                }
+                let mut draws = Vec::new();
+                for region in resident {
+                    draws.extend(
+                        region
+                            .iter()
+                            .filter(|d| {
+                                state.is_none_or(|s| !s.suppressed_ids.contains(&d.mesh.object_id))
+                            })
+                            .cloned(),
+                    );
+                }
+                Some((
+                    key.clone(),
+                    ReadyLinearStream {
+                        terrain_identity: entry.terrain_identity,
+                        instance: entry.instance,
+                        draws,
+                    },
+                ))
+            })
+            .collect()
+    }
     pub(super) fn begin_upload_frame(&mut self) {
         self.stats.upload_bytes_this_frame = 0;
     }
@@ -317,12 +419,14 @@ impl TerrainLinearRenderRuntime {
         self.states.remove(&(instance, namespace));
     }
     pub(crate) fn stats(&self) -> TerrainLinearRenderStats {
-        self.stats.clone()
+        let mut stats = self.stats.clone();
+        stats.is_settled &= stats.retired_gpu_bytes == 0
+            && stats.retiring_streams == 0
+            && stats.pending_manifests == 0
+            && stats.last_error.is_none();
+        stats
     }
     pub(crate) fn clear(&mut self, resources: &mut ResourceManager) {
-        // The outer terrain-disabled path calls clear without prepare. Retired
-        // buffers must still age while waiting for their queue completion fence.
-        self.frame = self.frame.saturating_add(1);
         if let Some(assets) = self.assets.clone() {
             for (_, mut entry) in std::mem::take(&mut self.entries) {
                 self.retire(
@@ -331,7 +435,6 @@ impl TerrainLinearRenderRuntime {
                         .flatten()
                         .collect(),
                     &assets,
-                    resources,
                 );
                 entry.cancel();
                 if entry.drain() {
@@ -341,41 +444,29 @@ impl TerrainLinearRenderRuntime {
         }
         self.retiring.retain_mut(Entry::drain);
         self.reset_stats();
-        self.collect();
+        self.retired.collect_completed(resources);
         self.refresh();
     }
-    fn collect(&mut self) {
-        self.retired
-            .retain(|r| !r.complete.load(Ordering::Acquire) || self.frame <= r.frame + 1);
+    pub(crate) fn maintain(&mut self, resources: &mut ResourceManager) {
+        let draining = !self.retiring.is_empty();
+        self.retiring.retain_mut(Entry::drain);
+        if self.retired.collect_completed(resources) || draining {
+            self.refresh();
+        }
     }
-    fn retire(&mut self, draws: Vec<Draw>, assets: &AssetServer, resources: &mut ResourceManager) {
-        if draws.is_empty() {
-            return;
-        }
-        let mut buffers = Vec::new();
-        let mut bytes = 0;
+    pub(crate) fn fence_ready(&mut self, resources: &ResourceManager) {
+        self.retired.fence_ready(resources);
+    }
+    fn retire(&mut self, draws: Vec<Draw>, assets: &AssetServer) {
         for draw in draws {
-            bytes += draw.bytes;
-            if let Some(gpu) = resources.get_geometry(draw.geometry) {
-                buffers.extend(gpu.vertex_buffers.iter().cloned());
-                if let Some((buffer, _, _, _)) = &gpu.index_buffer {
-                    buffers.push(buffer.clone());
-                }
-            }
-            assets.geometries.remove(draw.geometry);
+            self.retired.retire_geometry(
+                assets,
+                draw.geometry,
+                draw.identity,
+                draw.bytes,
+                Some(draw.reader),
+            );
         }
-        let complete = Arc::new(AtomicBool::new(false));
-        let fence = complete.clone();
-        resources.queue.submit([]);
-        resources
-            .queue
-            .on_submitted_work_done(move || fence.store(true, Ordering::Release));
-        self.retired.push(Retired {
-            bytes,
-            complete,
-            _buffers: buffers,
-            frame: self.frame,
-        });
     }
     fn refresh(&mut self) {
         self.stats.streams = self.entries.len();
@@ -400,7 +491,7 @@ impl TerrainLinearRenderRuntime {
             .flatten()
             .map(|d| d.cpu_bytes)
             .sum();
-        self.stats.retired_gpu_bytes = self.retired.iter().map(|r| r.bytes).sum();
+        self.stats.retired_gpu_bytes = self.retired.geometry_bytes();
         self.stats.high_water_gpu_bytes = self
             .stats
             .high_water_gpu_bytes
@@ -413,10 +504,6 @@ impl TerrainLinearRenderRuntime {
                 self.stats.manifest_reservation_bytes += request.reservation_bytes();
             }
         }
-        self.stats.is_settled &= self.retiring.is_empty()
-            && self.retired.is_empty()
-            && self.stats.pending_manifests == 0
-            && self.stats.last_error.is_none();
     }
     pub(crate) fn prepare(
         &mut self,
@@ -426,8 +513,7 @@ impl TerrainLinearRenderRuntime {
         frame: &mut TerrainFrameSnapshot,
         resources: &mut ResourceManager,
     ) {
-        self.frame += 1;
-        self.collect();
+        self.retired.collect_completed(resources);
         self.retiring.retain_mut(Entry::drain);
         self.reset_stats();
         if self
@@ -461,40 +547,27 @@ impl TerrainLinearRenderRuntime {
         {
             self.clear(resources);
         }
-        let mut wanted = BTreeMap::new();
         if !input.duplicate_instances.is_empty() {
             self.stats.last_error =
                 Some("duplicate terrain instance identity; linear content withheld".into());
         }
-        for (&(scene_id, owner), request) in &input.owners {
-            let facts = &request.input;
-            if input
-                .duplicate_instances
-                .contains(&facts.instance.instance_id)
-            {
-                continue;
-            }
-            if let Some(source) = facts.current_source(assets) {
-                for reference in &source.root.content_refs {
-                    if reference.kind == LINEAR_CONTENT_REF_KIND {
-                        wanted.insert(
-                            (scene_id, owner, reference.id.clone()),
-                            (source.clone(), reference.clone(), facts),
-                        );
-                    }
-                }
-            } else {
-                self.stats.last_error = Some("linear terrain source is not ready".into());
-            }
-        }
+        let wanted = crate::terrain::attachments::requested_streams(
+            input.attachment_owners(),
+            assets,
+            LINEAR_CONTENT_REF_KIND,
+            &mut self.stats.last_error,
+        );
         for (key, mut entry) in std::mem::take(&mut self.entries) {
-            if wanted.get(&key).is_some_and(|(source, reference, facts)| {
-                Arc::ptr_eq(source, &entry.source)
-                    && reference == &entry.reference
-                    && facts.instance.instance_id == entry.instance
-                    && entry.source_config == config.source
-                    && entry.residency_config == config.residency
-            }) {
+            if wanted
+                .get(&key)
+                .is_some_and(|(identity, _, reference, facts)| {
+                    *identity == entry.terrain_identity
+                        && *reference == &entry.reference
+                        && facts.instance.instance_id == entry.instance
+                        && entry.source_config == config.source
+                        && entry.residency_config == config.residency
+                })
+            {
                 self.entries.insert(key, entry);
             } else {
                 self.retire(
@@ -503,7 +576,6 @@ impl TerrainLinearRenderRuntime {
                         .flatten()
                         .collect(),
                     assets,
-                    resources,
                 );
                 entry.cancel();
                 if entry.drain() {
@@ -518,14 +590,14 @@ impl TerrainLinearRenderRuntime {
             .flatten()
             .map(|d| d.bytes)
             .sum::<u64>()
-            + self.retired.iter().map(|r| r.bytes).sum::<u64>();
+            + self.retired.geometry_bytes();
         let mut meshes = self
             .entries
             .values()
             .flat_map(|e| e.draws.values())
             .map(Vec::len)
             .sum::<usize>();
-        for (key, (source, reference, facts)) in wanted {
+        for (key, (terrain_identity, source, reference, facts)) in wanted {
             let instance = &facts.instance;
             if !self.entries.contains_key(&key) {
                 if self.entries.len() + self.retiring.len() >= config.max_streams {
@@ -544,8 +616,8 @@ impl TerrainLinearRenderRuntime {
                 self.entries.insert(
                     key.clone(),
                     Entry {
-                        source: source.clone(),
-                        reference,
+                        terrain_identity,
+                        reference: reference.clone(),
                         instance: instance.instance_id,
                         request,
                         stream: None,
@@ -604,7 +676,7 @@ impl TerrainLinearRenderRuntime {
                     .flatten()
                     .collect::<Vec<_>>();
                 meshes = meshes.saturating_sub(draws.len());
-                self.retire(draws, assets, resources);
+                self.retire(draws, assets);
                 self.stats.last_error=Some("linear content requires a valid translation-only origin with matching terrain metric".into());
                 self.entries.insert(key, entry);
                 continue;
@@ -639,7 +711,7 @@ impl TerrainLinearRenderRuntime {
                 for region in remove {
                     let draws = entry.draws.remove(&region).unwrap();
                     meshes -= draws.len();
-                    self.retire(draws, assets, resources);
+                    self.retire(draws, assets);
                 }
                 if let Some(snapshot) = snapshot {
                     let namespace = uuid::Uuid::parse_str(&snapshot.source.manifest.namespace)
@@ -704,21 +776,24 @@ impl TerrainLinearRenderRuntime {
                                 if !resources
                                     .prepare_immutable_geometry(handle, &asset, version, identity)
                                 {
-                                    assets.geometries.remove(handle);
+                                    assets.geometries.remove_if_identity(handle, identity);
                                     entry.error = Some("linear geometry upload failed".into());
                                     break;
                                 }
                                 let gpu = resources.get_geometry(handle).unwrap();
                                 let bytes =
                                     gpu.vertex_allocation_bytes() + gpu.index_allocation_bytes();
+                                resources.retain_terrain_geometry(identity);
                                 allocated += bytes;
                                 self.stats.upload_bytes_this_frame += bytes;
                                 draws.push(Draw {
                                     geometry: handle,
-                                    mesh: DrawPlacement::new(
+                                    identity,
+                                    reader: Arc::new(()),
+                                    mesh: Arc::new(DrawPlacement::new(
                                         mesh,
                                         &snapshot.source.manifest.namespace,
-                                    ),
+                                    )),
                                     bytes,
                                     cpu_bytes: (mesh.vertices.len() * 32 + mesh.indices.len() * 4)
                                         as u64,
@@ -728,7 +803,7 @@ impl TerrainLinearRenderRuntime {
                                 meshes += draws.len();
                                 entry.draws.insert(*region, draws);
                             } else {
-                                self.retire(draws, assets, resources);
+                                self.retire(draws, assets);
                                 self.stats.last_error = entry.error.clone();
                                 self.stats.is_settled = false;
                             }
@@ -741,7 +816,7 @@ impl TerrainLinearRenderRuntime {
                                     self.stats.suppressed_meshes += 1;
                                     continue;
                                 }
-                                if self.append(
+                                if Self::append(
                                     frame,
                                     facts.origin,
                                     assets,
@@ -774,7 +849,6 @@ impl TerrainLinearRenderRuntime {
     }
     #[allow(clippy::too_many_arguments)]
     fn append(
-        &self,
         frame: &mut TerrainFrameSnapshot,
         origin: WorldOrigin,
         assets: &AssetServer,
@@ -792,6 +866,9 @@ impl TerrainLinearRenderRuntime {
         let Some(geometry) = geometries.get_loaded(draw.geometry) else {
             return false;
         };
+        if geometry.identity != draw.identity {
+            return false;
+        }
         let Some(material) = materials.get_loaded(binding.material) else {
             return false;
         };

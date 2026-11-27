@@ -4,12 +4,27 @@ use super::ResourceManager;
 use myth_assets::{GeometryHandle, MaterialHandle, terrain::PreparedTerrainMaterial};
 
 impl ResourceManager {
+    pub(crate) fn retain_terrain_geometry(&mut self, identity: u64) {
+        self.resources.retained_asset_ids.insert(identity);
+    }
+
+    pub(crate) fn retire_terrain_geometry(&mut self, handle: GeometryHandle, identity: u64) {
+        self.resources.retained_asset_ids.remove(&identity);
+        if self
+            .resources
+            .geometry(handle)
+            .is_some_and(|gpu| gpu.asset_identity == identity)
+        {
+            self.resources.gpu_geometries.remove(handle);
+        }
+    }
+
     pub(crate) fn retain_terrain_page(
         &mut self,
         geometry_identity: u64,
         page: &PreparedTerrainMaterial,
     ) {
-        self.resources.retained_asset_ids.insert(geometry_identity);
+        self.retain_terrain_geometry(geometry_identity);
         self.resources
             .retained_asset_ids
             .extend(page.texture_identities());
@@ -22,14 +37,7 @@ impl ResourceManager {
         page: &PreparedTerrainMaterial,
         release_shared_layers: bool,
     ) {
-        self.resources.retained_asset_ids.remove(&geometry_identity);
-        if self
-            .resources
-            .geometry(geometry)
-            .is_some_and(|gpu| gpu.asset_identity == geometry_identity)
-        {
-            self.resources.gpu_geometries.remove(geometry);
-        }
+        self.retire_terrain_geometry(geometry, geometry_identity);
         if self
             .resources
             .material(page.material)

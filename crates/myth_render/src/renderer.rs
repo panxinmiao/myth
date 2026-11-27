@@ -688,7 +688,13 @@ impl OwnedViewExtractor {
         let companions_done = self.profile_capture.then(std::time::Instant::now);
         // The receiving renderer chooses the path after this snapshot crosses threads.
         let settings = ScenePassSettings::capture(frame.scene(), assets, RenderPath::HighFidelity);
-        let extra_draws = [companions.as_slice()];
+        let extra_draws = [
+            companions.as_slice(),
+            #[cfg(feature = "terrain")]
+            terrain
+                .as_ref()
+                .map_or(&[][..], |view| view.attachment_frame().items.as_slice()),
+        ];
         let selected =
             if let Some((cache, cursor)) = retained_assets.zip(next_cursor) {
                 ExtractedAssets::capture_retained(
@@ -1817,8 +1823,8 @@ impl Renderer {
     /// live inputs. Bloom, SSAO, SSSS, SSGI and SSR use captured parameters.
     /// The receiving renderer supplies the sampling phase and temporal histories.
     /// Formal terrain surfaces use this renderer's current complete cut and morph
-    /// phase. A live render prepares a cold or changed cut. Streamed terrain
-    /// attachments require a live view.
+    /// phase. Streamed attachments use resident geometry and content cells.
+    /// A live view prepares cold terrain surfaces and attachments.
     /// Use [`Self::begin_view`] for the full compositor and scene-aware hooks.
     pub fn extract_view<'r>(
         &'r mut self,
@@ -1847,6 +1853,12 @@ impl Renderer {
         #[cfg(feature = "terrain")]
         let terrain = self.extract_terrain_surfaces(frame.scene(), assets)?;
         let camera = self.independent_camera(view, sample, frame.id().scene_id())?;
+        #[cfg(feature = "terrain")]
+        let surface_rows = terrain.surface_rows();
+        #[cfg(feature = "terrain")]
+        let terrain = terrain
+            .select(frame.scene(), assets, camera.position.into())
+            .map_err(myth_core::Error::General)?;
         self.start_view::<true, _, _>(
             SceneInput::borrowed(frame, assets, self.settings.path),
             Some(view),
@@ -1866,7 +1878,10 @@ impl Renderer {
                     None,
                 )?;
                 #[cfg(feature = "terrain")]
-                versions.require_resident_surfaces(items.terrain_items(), _resources)?;
+                versions.require_resident_surfaces(
+                    &items.terrain_items()[..surface_rows],
+                    _resources,
+                )?;
                 cache.skin_poses.capture(frame);
                 let settings = ExtractedViewInputs::new(
                     frame.id(),
@@ -2152,11 +2167,12 @@ impl Renderer {
                 None,
             );
             #[cfg(feature = "terrain")]
-            if let Some(terrain) = &terrain {
-                state
-                    .render_frame
-                    .extracted_scene
-                    .append_terrain(terrain.clone());
+            if let Some(terrain) = terrain
+                .clone()
+                .select(frame.scene(), assets, camera.position.into())
+                .map_err(myth_core::Error::General)?
+            {
+                state.render_frame.extracted_scene.append_terrain(terrain);
             }
             let inputs = ExtractedAssets::capture(
                 assets,
@@ -2169,7 +2185,7 @@ impl Renderer {
             .and_then(|versions| {
                 #[cfg(feature = "terrain")]
                 versions.require_resident_surfaces(
-                    state.render_frame.extracted_scene.terrain_items(),
+                    &state.render_frame.extracted_scene.terrain_items()[..terrain.surface_rows()],
                     &state.resource_manager,
                 )?;
                 state.view_extraction_cache.skin_poses.capture(frame);
