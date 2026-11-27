@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use myth_animation::{AnimationMixer, AnimationTarget};
@@ -624,10 +625,10 @@ pub struct Scene {
     /// Camera-facing annotation and point-of-interest batches.  They bypass
     /// the persistent mesh RenderWorld and are consumed as a small dynamic
     /// overlay at the current camera extraction boundary.
-    world_marker_batches: Vec<WorldMarkerBatch>,
+    world_marker_batches: Arc<Vec<WorldMarkerBatch>>,
     /// Always-visible editing helpers, independent of mesh/Gaussian assets
     /// and the persistent RenderWorld. Rendered only on the presentation branch.
-    helper_batches: Vec<HelperBatch>,
+    helper_batches: Arc<Vec<HelperBatch>>,
     // === Resource Pools (only truly shared resources) ===
     /// Low-level shared skeleton pool. Direct mutable access forces a
     /// conservative RenderWorld rebuild.
@@ -724,8 +725,8 @@ impl Scene {
             terrain_instances: SceneStorage::new(SparseSecondaryMap::new(), id),
             #[cfg(feature = "terrain")]
             terrain_generated_owners: SparseSecondaryMap::new(),
-            world_marker_batches: Vec::new(),
-            helper_batches: Vec::new(),
+            world_marker_batches: Arc::default(),
+            helper_batches: Arc::default(),
 
             // Resource pools (only truly shared resources)
             skeleton_pool: SceneStorage::new(SlotMap::with_key(), id),
@@ -775,9 +776,14 @@ impl Scene {
         &self.world_marker_batches
     }
 
+    /// Retain this publication's marker data while the scene continues updating.
+    pub fn published_world_marker_batches(&self) -> Option<Arc<Vec<WorldMarkerBatch>>> {
+        (!self.world_marker_batches.is_empty()).then(|| Arc::clone(&self.world_marker_batches))
+    }
+
     /// Atomically replaces all native world-marker batches.
     pub fn replace_world_marker_batches(&mut self, batches: Vec<WorldMarkerBatch>) {
-        self.world_marker_batches = batches;
+        self.world_marker_batches = Arc::new(batches);
     }
 
     /// Applies a scoped edit to the native world-marker batches.
@@ -785,13 +791,17 @@ impl Scene {
         &mut self,
         edit: impl FnOnce(&mut Vec<WorldMarkerBatch>) -> R,
     ) -> R {
-        edit(&mut self.world_marker_batches)
+        edit(Arc::make_mut(&mut self.world_marker_batches))
     }
 
     /// Removes every native world marker from the scene while preserving the
     /// allocations of unrelated scene domains.
     pub fn clear_world_marker_batches(&mut self) {
-        self.world_marker_batches.clear();
+        if let Some(batches) = Arc::get_mut(&mut self.world_marker_batches) {
+            batches.clear();
+        } else {
+            self.world_marker_batches = Arc::default();
+        }
     }
 
     /// Retained native editing helpers, drawn after post-processing using the
@@ -808,20 +818,29 @@ impl Scene {
         &self.helper_batches
     }
 
+    /// Retain this publication's editing helpers while the scene continues updating.
+    pub fn published_helper_batches(&self) -> Option<Arc<Vec<HelperBatch>>> {
+        (!self.helper_batches.is_empty()).then(|| Arc::clone(&self.helper_batches))
+    }
+
     /// Replaces every native helper batch without invalidating scene assets
     /// or the persistent mesh RenderWorld.
     pub fn replace_helper_batches(&mut self, batches: Vec<HelperBatch>) {
-        self.helper_batches = batches;
+        self.helper_batches = Arc::new(batches);
     }
 
     /// Applies a scoped edit to the retained native editing helpers.
     pub fn edit_helper_batches<R>(&mut self, edit: impl FnOnce(&mut Vec<HelperBatch>) -> R) -> R {
-        edit(&mut self.helper_batches)
+        edit(Arc::make_mut(&mut self.helper_batches))
     }
 
     /// Removes all native editing helpers while retaining the batch capacity.
     pub fn clear_helper_batches(&mut self) {
-        self.helper_batches.clear();
+        if let Some(batches) = Arc::get_mut(&mut self.helper_batches) {
+            batches.clear();
+        } else {
+            self.helper_batches = Arc::default();
+        }
     }
 
     /// Returns the unique scene identifier.

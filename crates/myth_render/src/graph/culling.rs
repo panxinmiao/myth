@@ -76,18 +76,17 @@ pub(crate) fn collect_draw_intents_with_gpu_complement(
 /// run before geometry/material topology capture so every selected source has
 /// an exact immutable asset recipe, even when GPU Main owns the same mesh.
 /// Blend/transmission surfaces are excluded by the same coverage contract as
-/// the opaque depth prepass. `selected_nodes` contains expanded subtree nodes.
+/// the opaque depth prepass. The selection contains expanded subtree nodes.
 pub(crate) fn collect_outline_draw_intents(
     extracted_scene: &ExtractedScene,
     render_lists: &mut RenderLists,
     camera: &RenderCamera,
-    selected_nodes: &[myth_scene::NodeHandle],
+    selected: &rustc_hash::FxHashSet<myth_scene::NodeHandle>,
 ) {
     render_lists.outline.clear();
-    if selected_nodes.is_empty() {
+    if selected.is_empty() {
         return;
     }
-    let selected: rustc_hash::FxHashSet<_> = selected_nodes.iter().copied().collect();
     let frustum =
         myth_scene::camera::Frustum::from_matrix(camera.unjittered_projection * camera.view_matrix);
     for (source_index, item) in extracted_scene.render_items.iter().enumerate() {

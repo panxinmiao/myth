@@ -1397,9 +1397,10 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 extracted.capture_transparent_companions(self.ctx.assets, &self.transparent_companions);
         }
         let live_scene = self.ctx.scene.live_scene();
-        let world_marker_batches =
-            live_scene.map_or(&[][..], myth_scene::Scene::world_marker_batches);
-        let helper_batches = live_scene.map_or(&[][..], myth_scene::Scene::helper_batches);
+        let world_marker_batches = self.ctx.pass_settings.markers.as_deref()
+            .map_or(&[][..], Vec::as_slice);
+        let helper_batches = self.ctx.pass_settings.helpers.as_deref()
+            .map_or(&[][..], Vec::as_slice);
 
         // ━━━ 1. Build CPU-only Logical RDG ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
         rdg_diagnostics.enter_phase(RdgFramePhase::Cull);
@@ -1812,27 +1813,15 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 self.ctx.assets,
             ));
         }
-        // Selection is presentation-only and is collected independently of
-        // CPU/GPU ownership of the main scene. Expand a root once so the whole
-        // device forms one mask, including animated child meshes.
-        if let Some(scene) =
-            live_scene.filter(|scene| scene.outline.enabled && !scene.outline.targets.is_empty())
-        {
-            let mut selected = rustc_hash::FxHashSet::default();
-            let mut pending = scene.outline.targets.clone();
-            while let Some(handle) = pending.pop() {
-                if let Some(node) = scene.node(handle)
-                    && selected.insert(handle)
-                {
-                    pending.extend_from_slice(node.children());
-                }
-            }
-            let nodes: Vec<_> = selected.into_iter().collect();
+        // The published selection includes descendants; visibility and drawn
+        // mask geometry still depend on the receiving view.
+        let outline = self.ctx.pass_settings.outline.as_deref();
+        if let Some(settings) = outline {
             crate::graph::culling::collect_outline_draw_intents(
                 self.ctx.extracted_scene,
                 self.ctx.render_lists,
                 &self.ctx.camera,
-                &nodes,
+                &settings.nodes,
             );
         }
         let outline_enabled = !self.ctx.render_lists.outline.is_empty();
@@ -3954,9 +3943,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     // Selection annotations stay out of TAA history and bloom,
                     // retain stable LDR color, and can be smoothed by FXAA.
                     if let (Some(mask), Some(depth)) = (outline_mask_depth, outline_scene_depth) {
-                        let settings = &live_scene
-                            .expect("outline draws require a live selection")
-                            .outline;
+                        let settings = outline.expect("outline draws have a published selection");
                         let snapshot = self.ctx.outline_pass.extract(
                             settings.color,
                             settings.width,
@@ -4228,9 +4215,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                         .ctx
                         .outline_mask_pass
                         .add_outline_mask_to_graph(&mut graph_ctx, key);
-                    let settings = &live_scene
-                        .expect("outline draws require a live selection")
-                        .outline;
+                    let settings = outline.expect("outline draws have a published selection");
                     let snapshot = self.ctx.outline_pass.extract(
                         settings.color,
                         settings.width,

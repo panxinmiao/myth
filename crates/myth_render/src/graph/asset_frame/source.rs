@@ -291,7 +291,7 @@ struct RetainedTextureSelection {
 
 struct TextureSelection {
     topology_revision: u64,
-    view_texture: Option<TextureHandle>,
+    view_textures: smallvec::SmallVec<[TextureHandle; 1]>,
     epochs: [u64; 2],
     textures: Arc<Selection<TextureHandle, Texture>>,
     images: Arc<ExtractedImages>,
@@ -302,7 +302,7 @@ impl RetainedTextureSelection {
         &mut self,
         source: &AssetServer,
         recipes: &ExtractedMaterialRecipes,
-        view_texture: Option<TextureHandle>,
+        view_textures: impl IntoIterator<Item = TextureHandle>,
         epochs: [u64; 2],
     ) -> (Arc<Selection<TextureHandle, Texture>>, Arc<ExtractedImages>) {
         if self
@@ -314,14 +314,15 @@ impl RetainedTextureSelection {
             self.namespace = Some(source.clone());
         }
 
+        let view_textures: smallvec::SmallVec<[_; 1]> = view_textures.into_iter().collect();
         let prior = self.selected.as_ref();
         let same_textures = prior.filter(|previous| {
             previous.topology_revision == recipes.topology_revision
-                && previous.view_texture == view_texture
+                && previous.view_textures == view_textures
                 && previous.epochs[0] == epochs[0]
         });
         let textures = same_textures.map_or_else(
-            || Arc::new(select_view_textures(source, recipes, view_texture)),
+            || Arc::new(select_view_textures(source, recipes, view_textures.iter().copied())),
             |previous| Arc::clone(&previous.textures),
         );
         let images = same_textures
@@ -340,7 +341,7 @@ impl RetainedTextureSelection {
 
         self.selected = Some(TextureSelection {
             topology_revision: recipes.topology_revision,
-            view_texture,
+            view_textures,
             epochs,
             textures: Arc::clone(&textures),
             images: Arc::clone(&images),
@@ -416,7 +417,7 @@ impl ExtractedAssets {
         source: &AssetServer,
         items: &[ExtractedRenderItem],
         additional_draws: &[&[ExtractedRenderItem]],
-        view_texture: Option<TextureHandle>,
+        view_textures: impl IntoIterator<Item = TextureHandle>,
         recipes: &mut ExtractedMaterialRecipes,
         batch: Option<&mut ExtractedAssetBatch>,
     ) -> Result<Self, String> {
@@ -426,7 +427,7 @@ impl ExtractedAssets {
             (&required, items),
             additional_draws,
             recipes,
-            view_texture,
+            view_textures,
             batch,
             None,
         )
@@ -437,7 +438,7 @@ impl ExtractedAssets {
         source: &AssetServer,
         items: &[ExtractedRenderItem],
         additional_draws: &[&[ExtractedRenderItem]],
-        view_texture: Option<TextureHandle>,
+        view_textures: impl IntoIterator<Item = TextureHandle>,
         recipes: &mut ExtractedMaterialRecipes,
         cached: &mut RetainedSceneAssets,
         asset_shape: u64,
@@ -459,7 +460,7 @@ impl ExtractedAssets {
             (ordinary, items),
             additional_draws,
             recipes,
-            view_texture,
+            view_textures,
             None,
             Some(&mut cached.textures),
         )
@@ -470,7 +471,7 @@ impl ExtractedAssets {
         ordinary: (&SceneAssetRequirements, &[ExtractedRenderItem]),
         additional_draws: &[&[ExtractedRenderItem]],
         recipes: &mut ExtractedMaterialRecipes,
-        view_texture: Option<TextureHandle>,
+        view_textures: impl IntoIterator<Item = TextureHandle>,
         mut batch: Option<&mut ExtractedAssetBatch>,
         retained_textures: Option<&mut RetainedTextureSelection>,
     ) -> Result<Self, String> {
@@ -543,9 +544,9 @@ impl ExtractedAssets {
         }
 
         let (textures, images) = if let Some(retained) = retained_textures {
-            retained.select(source, recipes, view_texture, [before[2], before[3]])
+            retained.select(source, recipes, view_textures, [before[2], before[3]])
         } else {
-            let textures = select_view_textures(source, recipes, view_texture);
+            let textures = select_view_textures(source, recipes, view_textures);
             let images = select_texture_images(&textures, |handle| {
                 if let Some(batch) = batch.as_deref_mut() {
                     let snapshot = source
@@ -695,7 +696,7 @@ fn cpu_backed_morph_targets(geometry: &Geometry) -> bool {
 fn select_view_textures(
     source: &AssetServer,
     recipes: &ExtractedMaterialRecipes,
-    view_texture: Option<TextureHandle>,
+    view_textures: impl IntoIterator<Item = TextureHandle>,
 ) -> Selection<TextureHandle, Texture> {
     select(
         &source.textures,
@@ -707,7 +708,7 @@ fn select_view_textures(
                 TextureSource::Asset(handle) => Some(*handle),
                 _ => None,
             })
-            .chain(view_texture),
+            .chain(view_textures),
     )
 }
 

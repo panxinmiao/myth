@@ -12,8 +12,8 @@ use myth_resources::ssgi::{SsgiQuality, SsgiUniforms};
 use myth_resources::ssr::{SsrQuality, SsrUniforms};
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
-use myth_scene::{Scene, SceneFrame, SceneFrameId, SceneMutationBatch, SkeletonKey};
-#[cfg(not(target_arch = "wasm32"))]
+use myth_scene::world_marker::WorldMarkerBatch;
+use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SceneMutationBatch, SkeletonKey};
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
 
@@ -85,6 +85,9 @@ pub(crate) struct ScenePassSettings {
     #[cfg(feature = "terrain")]
     pub(crate) origin_epoch: u64,
     pub(crate) sky: SkyboxParamsUniforms,
+    pub(crate) outline: Option<Arc<CapturedOutline>>,
+    pub(crate) markers: Option<Arc<Vec<WorldMarkerBatch>>>,
+    pub(crate) helpers: Option<Arc<Vec<myth_gizmos::HelperBatch>>>,
     pub(crate) tone_mode: ToneMappingMode,
     pub(crate) tone_uniforms: ToneMappingUniforms,
     pub(crate) tone_lut: Option<TextureHandle>,
@@ -93,6 +96,37 @@ pub(crate) struct ScenePassSettings {
     pub(crate) ssss: Option<Arc<CapturedSssProfiles>>,
     pub(crate) ssgi: Option<Arc<CapturedUniforms<SsgiUniforms, SsgiQuality>>>,
     pub(crate) ssr: Option<Arc<CapturedUniforms<SsrUniforms, SsrQuality>>>,
+}
+
+pub(crate) struct CapturedOutline {
+    pub(crate) nodes: FxHashSet<NodeHandle>,
+    pub(crate) color: [f32; 4],
+    pub(crate) width: f32,
+    pub(crate) depth_bias: f32,
+}
+
+impl CapturedOutline {
+    fn capture(scene: &Scene) -> Option<Arc<Self>> {
+        let settings = &scene.outline;
+        if !settings.enabled || settings.targets.is_empty() {
+            return None;
+        }
+        let mut nodes = FxHashSet::default();
+        let mut pending = settings.targets.clone();
+        while let Some(handle) = pending.pop() {
+            if let Some(node) = scene.node(handle)
+                && nodes.insert(handle)
+            {
+                pending.extend_from_slice(node.children());
+            }
+        }
+        Some(Arc::new(Self {
+            nodes,
+            color: settings.color,
+            width: settings.width,
+            depth_bias: settings.depth_bias,
+        }))
+    }
 }
 
 pub(crate) struct CapturedUniforms<U, Q = ()> {
@@ -113,8 +147,19 @@ impl<U: GpuData + Copy, Q> CapturedUniforms<U, Q> {
 }
 
 impl ScenePassSettings {
+    pub(crate) fn view_textures(&self) -> impl Iterator<Item = TextureHandle> + '_ {
+        self.tone_lut.into_iter().chain(
+            self.markers.iter().flat_map(|batches| batches.iter())
+                .filter(|batch| batch.enabled)
+                .filter_map(|batch| batch.atlas),
+        )
+    }
+
     pub(crate) fn capture(scene: &Scene, assets: &AssetServer, path: RenderPath) -> Self {
         let mut settings = Self {
+            outline: CapturedOutline::capture(scene),
+            markers: scene.published_world_marker_batches(),
+            helpers: scene.published_helper_batches(),
             #[cfg(feature = "terrain")]
             origin_epoch: scene.world_origin().epoch,
             ..Self::default()
@@ -242,14 +287,6 @@ impl ExtractedViewInputs {
         {
             return Err(
                 "texture/procedural backgrounds and environment maps require live assets".into(),
-            );
-        }
-        if (scene.outline.enabled && !scene.outline.targets.is_empty())
-            || !scene.world_marker_batches().is_empty()
-            || !scene.helper_batches().is_empty()
-        {
-            return Err(
-                "selection, world markers and helper overlays require live scene inputs".into(),
             );
         }
         #[cfg(feature = "3dgs")]

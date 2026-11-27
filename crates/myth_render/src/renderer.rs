@@ -695,7 +695,7 @@ impl OwnedViewExtractor {
                     assets,
                     items,
                     &extra_draws,
-                    settings.tone_lut,
+                    settings.view_textures(),
                     &mut self.material_recipes,
                     cache,
                     cursor.asset_shape(),
@@ -705,7 +705,7 @@ impl OwnedViewExtractor {
                     assets,
                     items,
                     &extra_draws,
-                    settings.tone_lut,
+                    settings.view_textures(),
                     &mut self.material_recipes,
                     None,
                 )
@@ -1860,7 +1860,7 @@ impl Renderer {
                     assets,
                     &items.render_items,
                     &[&companions],
-                    scene.settings.tone_lut,
+                    scene.settings.view_textures(),
                     &mut cache.material_recipes,
                     None,
                 )?;
@@ -2161,7 +2161,7 @@ impl Renderer {
                 assets,
                 &state.render_frame.extracted_scene.render_items,
                 &[],
-                settings.tone_lut,
+                settings.view_textures(),
                 &mut state.view_extraction_cache.material_recipes,
                 Some(&mut batch_assets),
             )
@@ -3911,6 +3911,8 @@ impl Renderer {
 mod tests {
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     include!("renderer/render_publication_tests.rs");
+    #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
+    include!("renderer/overlay_publication_tests.rs");
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
     include!("renderer/skin_publication_tests.rs");
     #[cfg(all(feature = "rdg_bench_support", not(target_arch = "wasm32")))]
