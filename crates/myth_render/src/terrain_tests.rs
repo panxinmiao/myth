@@ -284,6 +284,12 @@ mod terrain_gpu {
             let replacement = Fixture::with_relief(true);
             let (assets, mut scene, owner, camera) = original.scene();
             prepare_scene(&mut scene, camera);
+            let second = scene.add_camera(Camera::new_perspective(60.0, 1.0, 0.1));
+            prepare_scene(&mut scene, second);
+            scene
+                .edit_node(second)
+                .set_position(44.0, 29.0, 65.0)
+                .look_at(Vec3::new(20.0, 0.0, 17.0));
             let handle = scene.terrain_instance(owner).unwrap().asset;
             let mut renderer =
                 init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
@@ -291,6 +297,10 @@ mod terrain_gpu {
             let mut old_image = None;
             let mut old_height = None;
             let mut producer = OwnedViewExtractor::default();
+            let mut old_packet = None;
+            let mut old_demand = None;
+            let depth = depth_buffer(&renderer);
+            let mut tick = 0;
             for generation in 0..2 {
                 let ready = renderer.publish_ready_terrain().unwrap();
                 if generation == 1 {
@@ -306,6 +316,15 @@ mod terrain_gpu {
                 }
                 let frame = scene.publish_frame();
                 let eye = frame.scene().camera(camera).unwrap().sample();
+                let other = frame.scene().camera(second).unwrap().sample();
+                let demand = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| crate::TerrainDemand::capture(&frame, &assets, &[eye, other]))
+                        .join()
+                        .unwrap()
+                        .unwrap()
+                });
+                assert!(crate::TerrainDemand::capture(&frame, &assets, &[]).is_err());
                 assert!(
                     producer
                         .capture_with_ready_terrain(&frame, &eye, &assets, time(0), &ready, &[])
@@ -319,33 +338,131 @@ mod terrain_gpu {
                     .expect("selected terrain source has no matching resident cut");
                 assert!(err.to_string().contains("terrain"), "{err}");
                 assert_eq!(view.submission_serial(), generation);
-                drop(frame);
-                let tick = settle(&mut renderer, &mut scene, camera, &assets) + 1;
-                let height = peak_height(&renderer, &scene, &assets);
-                let frame = scene.publish_frame();
-                let expected = renderer.readback_pixels().unwrap();
+                if let Some(stale) = &old_demand {
+                    assert!(renderer.maintain_terrain(stale, time(tick)).is_err());
+                }
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let ready = loop {
+                    tick += 1;
+                    let first = renderer.maintain_terrain(&demand, time(tick)).unwrap();
+                    drop(first);
+                    let charged = renderer.terrain_stats().upload_bytes_this_frame;
+                    let ready = renderer.maintain_terrain(&demand, time(tick)).unwrap();
+                    let stats = renderer.terrain_stats();
+                    assert!(
+                        (charged..=renderer.terrain_config().max_upload_bytes_per_frame)
+                            .contains(&stats.upload_bytes_this_frame)
+                    );
+                    if stats.is_settled && stats.active_pages > 0 {
+                        break ready;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "maintenance timed out: {stats:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                };
+                if let Some(stale) = old_demand.replace(demand) {
+                    assert!(renderer.maintain_terrain(&stale, time(tick + 1)).is_err());
+                }
+                let height = peak_height(&renderer, frame.scene(), &assets);
+                let mut packet = |sample| {
+                    producer
+                        .capture_with_ready_terrain(
+                            &frame,
+                            sample,
+                            &assets,
+                            time(tick),
+                            &ready,
+                            &[],
+                        )
+                        .unwrap()
+                };
+                let mut owned = ViewInstance::new();
+                drop(
+                    renderer
+                        .begin_snapshot_view(&mut owned, packet(&eye))
+                        .unwrap(),
+                );
+                assert_eq!(
+                    owned.submission_serial(),
+                    0,
+                    "a cancelled draw cannot commit"
+                );
+                renderer
+                    .begin_snapshot_view(&mut owned, packet(&eye))
+                    .unwrap()
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                    .render_with_output()
+                    .unwrap();
+                let expected = image(&mut renderer, &depth);
+                renderer
+                    .begin_snapshot_view(&mut ViewInstance::new(), packet(&other))
+                    .unwrap()
+                    .render_with_output()
+                    .unwrap();
+                assert!(diff(&expected.0, &renderer.readback_pixels().unwrap()) > 200);
                 let receipt = renderer
                     .extract_view(&frame, &mut view, &eye, &assets, time(tick))
                     .unwrap()
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
                     .render_with_output()
                     .expect("retry draws the new ready cut");
                 assert_eq!(receipt.scene_frame, frame.id());
-                let actual = renderer.readback_pixels().unwrap();
-                assert_eq!(
-                    diff(&expected, &actual),
-                    0,
-                    "retry must draw the current generation"
-                );
-                assert!(green_pixels(&actual) > 200);
+                let actual = image(&mut renderer, &depth);
+                assert_eq!(diff(&expected.0, &actual.0), 0, "detached/owned color");
+                assert_eq!(diff(&expected.1, &actual.1), 0, "detached/owned depth");
+                assert!(green_pixels(&actual.0) > 200);
                 if let Some(previous_image) = old_image.replace(actual) {
+                    let color_changed = diff(&expected.0, &previous_image.0);
+                    let depth_changed = diff(&expected.1, &previous_image.1);
                     assert!(
-                        diff(&expected, &previous_image) > 0,
-                        "changed relief remained invisible"
+                        color_changed > 200 && depth_changed > 200,
+                        "new relief must be visible"
+                    );
+                    eprintln!(
+                        "terrain cold maintenance replacement: {color_changed} color pixels, {depth_changed} depth pixels"
                     );
                     assert!(height > old_height.unwrap() + 0.5);
+                    renderer
+                        .begin_snapshot_view(&mut ViewInstance::new(), old_packet.take().unwrap())
+                        .unwrap()
+                        .add_custom_pass(HookStage::BeforeTransparent, read_depth(&depth))
+                        .render_with_output()
+                        .unwrap();
+                    let replay = image(&mut renderer, &depth);
+                    assert_eq!(diff(&previous_image.0, &replay.0), 0, "old owned color");
+                    assert_eq!(diff(&previous_image.1, &replay.1), 0, "old owned depth");
+                } else {
+                    old_packet = Some(packet(&eye));
                 }
                 old_height = Some(height);
             }
+            let stale = old_demand.unwrap();
+            scene
+                .edit_node(camera)
+                .set_position(180.0, 60.0, 190.0)
+                .look_at(Vec3::new(32.0, 0.0, 24.0));
+            let frame = scene.publish_frame();
+            let moved = frame.scene().camera(camera).unwrap().sample();
+            let moved_demand = crate::TerrainDemand::capture(&frame, &assets, &[moved]).unwrap();
+            renderer
+                .maintain_terrain(&moved_demand, time(tick + 1))
+                .unwrap();
+            assert!(renderer.maintain_terrain(&stale, time(tick + 2)).is_err());
+            assert!(
+                renderer
+                    .maintain_terrain(&moved_demand, time(tick))
+                    .is_err()
+            );
+            drop(frame);
+            scene.remove_node(owner);
+            let frame = scene.publish_frame();
+            let eye = frame.scene().camera(camera).unwrap().sample();
+            let empty = crate::TerrainDemand::capture(&frame, &assets, &[eye]).unwrap();
+            renderer.maintain_terrain(&empty, time(tick + 2)).unwrap();
+            assert!(renderer.maintain_terrain(&stale, time(tick + 2)).is_err());
+            assert_eq!(renderer.terrain_stats().active_pages, 0);
         }
 
         #[test]
@@ -2457,7 +2574,8 @@ mod terrain_gpu {
             };
             let frame = scene.publish_frame();
             let samples = eyes.map(|eye| frame.scene().camera(eye).unwrap().sample());
-            let pages = renderer.publish_ready_terrain().unwrap();
+            let demand = crate::TerrainDemand::capture(&frame, &assets, &samples).unwrap();
+            let pages = renderer.maintain_terrain(&demand, time).unwrap();
             let packets = std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
@@ -2873,7 +2991,41 @@ mod terrain_gpu {
         );
         let mut replacement =
             init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
-        settle_linear(&mut replacement, &mut scene);
+        {
+            let frame = scene.publish_frame();
+            let eye = frame.scene().camera(camera).unwrap().sample();
+            let demand = crate::TerrainDemand::capture(&frame, &assets, &[eye]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                tick += 1;
+                let time = FrameTime {
+                    frame_count: tick,
+                    time: tick as f32 / 60.0,
+                    ..Default::default()
+                };
+                let pages = replacement.maintain_terrain(&demand, time).unwrap();
+                let linear = replacement.terrain_linear_stats();
+                if linear.is_settled
+                    && linear.active_gpu_bytes > 0
+                    && replacement.terrain_stats().is_settled
+                {
+                    let packet = OwnedViewExtractor::default()
+                        .capture_with_ready_terrain(&frame, &eye, &assets, time, &pages, &[])
+                        .unwrap();
+                    replacement
+                        .begin_snapshot_view(&mut ViewInstance::new(), packet)
+                        .unwrap()
+                        .render_with_output()
+                        .unwrap();
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "cold linear maintenance timeout: {linear:?}"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
         let pixels = replacement.readback_pixels().unwrap();
         assert!(
             pixels

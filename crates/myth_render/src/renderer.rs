@@ -628,7 +628,7 @@ impl OwnedViewExtractor {
         #[cfg(feature = "terrain")]
         if !frame.scene().terrain_instances.is_empty() {
             return Err(myth_core::Error::General(
-                "extract terrain with published pages or use Renderer::capture_resident_view"
+                "capture terrain with ready pages from Renderer::maintain_terrain or Renderer::publish_ready_terrain"
                     .into(),
             ));
         }
@@ -2454,13 +2454,11 @@ impl Renderer {
         }
         #[cfg(feature = "terrain")]
         let terrain_input = (!INDEPENDENT).then(|| {
-            crate::terrain::TerrainViewInput::capture(
-                &scene,
-                assets,
-                &camera,
-                surface_size.1,
-                &self.terrain_config,
-            )
+            if self.terrain_config.enabled {
+                crate::terrain::TerrainOwners::capture(&scene, assets)
+            } else {
+                crate::terrain::TerrainOwners::default()
+            }
         });
         state.render_frame.extract_published(
             &mut state.resource_manager,
@@ -2516,7 +2514,7 @@ impl Renderer {
         view_attempt: crate::graph::composer::ViewAttempt<'r>,
         camera: RenderCamera,
         frame_time: FrameTime,
-        #[cfg(feature = "terrain")] terrain_input: Option<crate::terrain::TerrainViewInput>,
+        #[cfg(feature = "terrain")] terrain_input: Option<crate::terrain::TerrainOwners>,
         inputs: impl FnOnce(
             &crate::graph::extracted::ExtractedScene,
             &'r AssetServer,

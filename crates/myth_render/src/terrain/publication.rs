@@ -18,6 +18,52 @@ use std::{
     sync::{Arc, Weak},
 };
 
+/// Terrain instances, source identities and active cameras from one publication.
+/// Send it to the renderer and reuse it until an owner, source or camera changes.
+pub struct TerrainDemand {
+    publication: myth_scene::SceneFrameId,
+    sequence: u64,
+    namespace: AssetServer,
+    owners: super::TerrainOwners,
+    cameras: SmallVec<[super::TerrainCamera; 1]>,
+}
+
+impl TerrainDemand {
+    /// Capture on the scene thread, including an empty scene after all terrain is removed.
+    pub fn capture(
+        frame: &myth_scene::SceneFrame<'_>,
+        assets: &AssetServer,
+        cameras: &[myth_scene::CameraSample],
+    ) -> myth_core::Result<Self> {
+        if cameras.is_empty() || cameras.len() > 32 {
+            return Err(myth_core::Error::General(
+                "terrain needs between one and 32 active cameras".into(),
+            ));
+        }
+        // Vertical projection scale is independent of aspect. Apply the receiving
+        // target's height on each maintenance tick, including after a resize.
+        let mut cameras = cameras
+            .iter()
+            .map(|sample| {
+                myth_scene::CameraViewState::default()
+                    .prepare(sample, myth_scene::CameraViewSettings::new(1, 1))
+                    .map(|camera| super::TerrainCamera::new(&camera))
+                    .ok_or_else(|| myth_core::Error::General("invalid terrain camera".into()))
+            })
+            .collect::<myth_core::Result<SmallVec<[super::TerrainCamera; 1]>>>()?;
+        // Changing the enumeration order of a camera set must not restart pending reads.
+        cameras.sort_by_key(|camera| camera.source);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Ok(Self {
+            publication: frame.id(),
+            sequence: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            namespace: assets.clone(),
+            owners: super::TerrainOwners::capture(frame.scene(), assets),
+            cameras,
+        })
+    }
+}
+
 /// Resident terrain published by one renderer for independent CPU extraction.
 ///
 /// Cloning a publication shares its rows, frozen material bindings and GPU residency.
@@ -77,7 +123,7 @@ impl ResidentCut {
             return Some(cut);
         }
         let mut frame = TerrainFrameSnapshot::default();
-        append_cut(&mut frame, self, namespace).ok()?;
+        append_cut(Some(&mut frame), self, namespace).ok()?;
         let assets = ExtractedAssets::capture(
             namespace,
             &frame.items,
@@ -109,6 +155,52 @@ impl ResidentCut {
 }
 
 impl TerrainRenderRuntime {
+    pub(crate) fn maintain_demand(
+        &mut self,
+        demand: &TerrainDemand,
+        height: u32,
+        time: crate::renderer::FrameTime,
+        config: &TerrainRenderConfig,
+        resources: &mut ResourceManager,
+    ) -> Result<(), String> {
+        let publication = demand.publication;
+        if demand.cameras.len() + config.extra_focuses.len() > 32 {
+            return Err("terrain supports at most 32 camera and extra focuses combined".into());
+        }
+        if demand.sequence < self.latest_demand
+            || self.upload_frame.is_some_and(|(current, tick)| {
+                current.scene_id() == publication.scene_id()
+                    && (current.publication() > publication.publication()
+                        || (current == publication && tick > time.frame_count))
+            })
+        {
+            return Err("a newer terrain demand has already been maintained".into());
+        }
+        if demand
+            .owners
+            .owners
+            .values()
+            .any(|owner| !owner.input.source_binding_is_current(&demand.namespace))
+        {
+            return Err("terrain source changed after demand publication".into());
+        }
+        self.latest_demand = demand.sequence;
+        self.maintain(
+            publication,
+            Some(super::TerrainViewInput {
+                terrain: &demand.owners,
+                cameras: &demand.cameras,
+                height,
+                collect_draws: false,
+            }),
+            &demand.namespace,
+            time,
+            config,
+            resources,
+        );
+        Ok(())
+    }
+
     pub(crate) fn publish_ready_terrain(
         &self,
         config: &TerrainRenderConfig,

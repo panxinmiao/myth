@@ -209,7 +209,17 @@ impl TerrainOwnerInput {
             .map(|(_, source)| source)
     }
 
-    /// Return the captured source and its storage identity while that allocation is current.
+    /// Check that the source binding, including an absent source, still matches publication.
+    #[must_use]
+    pub fn source_binding_is_current(&self, assets: &AssetServer) -> bool {
+        self.source.as_ref().map(|(id, _)| *id)
+            == assets
+                .terrains
+                .get_version_and_identity(self.instance.asset)
+                .map(|(_, id)| id)
+    }
+
+    /// Borrow the captured source while its allocation is current.
     pub fn current_source_with_identity(
         &self,
         assets: &AssetServer,

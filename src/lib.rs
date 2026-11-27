@@ -186,14 +186,14 @@ pub mod render {
         GaussianStreamingRepresentationKey, GaussianStreamingSourceKind,
         GaussianStreamingSourceStats, GaussianWorksetPolicy, GaussianWorksetStats,
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    pub use myth_render::{OwnedViewExtractor, OwnedViewSnapshot};
-    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
-    pub use myth_render::ReadyTerrainPages;
     #[cfg(feature = "terrain")]
     pub use myth_render::{
         ExtractedTerrainInstance, TerrainRenderConfig, TerrainRenderStats, TerrainVisualHit,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use myth_render::{OwnedViewExtractor, OwnedViewSnapshot};
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    pub use myth_render::{ReadyTerrainPages, TerrainDemand};
     #[cfg(feature = "3dgs")]
     pub use myth_render::{
         VisualPickCoverage, VisualPickError, VisualPickOptions, VisualPickRequestId,

@@ -79,12 +79,12 @@ pub use settings::{
     GaussianStreamingSourceKind, GaussianStreamingSourceStats, GaussianWorksetPolicy,
     GaussianWorksetStats,
 };
-#[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
-pub use terrain::ReadyTerrainPages;
 #[cfg(feature = "terrain")]
 pub use terrain::{
     ExtractedTerrainInstance, TerrainRenderConfig, TerrainRenderStats, TerrainVisualHit,
 };
+#[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+pub use terrain::{ReadyTerrainPages, TerrainDemand};
 pub use view::{
     PreparedViewCamera, PresentationFit, PresentationViewport, ViewCameraSettings, ViewId,
     ViewInstance, ViewOutput, ViewOutputKind, ViewportRect,

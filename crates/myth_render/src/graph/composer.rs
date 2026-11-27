@@ -1395,6 +1395,8 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             self.ctx.frame_time,
             self.ctx.resource_manager,
             self.ctx.extracted_scene,
+            &self.ctx.camera,
+            self.ctx.wgpu_ctx.size().1,
         );
         RenderFrame::prepare_views(
             self.ctx.extracted_scene,

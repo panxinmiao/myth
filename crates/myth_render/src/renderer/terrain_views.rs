@@ -52,6 +52,45 @@ impl OwnedViewExtractor {
 }
 
 impl Renderer {
+    /// Advance terrain streaming on this renderer using only published scene
+    /// and camera inputs. Send the result to [`OwnedViewExtractor::capture_with_ready_terrain`].
+    /// A cold cut may need several ticks. All captured cameras contribute
+    /// to the same residency and upload budget.
+    /// Maintenance never commits a view's history.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn maintain_terrain(
+        &mut self,
+        demand: &crate::terrain::TerrainDemand,
+        frame_time: FrameTime,
+    ) -> Result<ReadyTerrainPages> {
+        let state = self
+            .context
+            .as_mut()
+            .ok_or_else(|| myth_core::Error::General("terrain renderer is unavailable".into()))?;
+        let (width, height) = state.wgpu_ctx.size();
+        if width == 0 || height == 0 {
+            return Err(myth_core::Error::General(
+                "terrain renderer has an empty output".into(),
+            ));
+        }
+        state
+            .wgpu_ctx
+            .device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|error| myth_core::Error::General(error.to_string()))?;
+        state
+            .terrain_runtime
+            .maintain_demand(
+                demand,
+                height,
+                frame_time,
+                &self.terrain_config,
+                &mut state.resource_manager,
+            )
+            .map_err(myth_core::Error::General)?;
+        self.publish_ready_terrain()
+    }
+
     /// Publish resident surface cuts, linear geometry and vegetation cells.
     /// Send the returned value to the extraction thread, then render independently.
     /// The set and any views captured from it count against the terrain budgets.

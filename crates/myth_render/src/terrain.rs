@@ -4,9 +4,9 @@ pub(crate) mod attachments;
 mod publication;
 pub(crate) mod retirement;
 #[cfg(not(target_arch = "wasm32"))]
-pub use publication::ReadyTerrainPages;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use publication::ResidentTerrainView;
+#[cfg(not(target_arch = "wasm32"))]
+pub use publication::{ReadyTerrainPages, TerrainDemand};
 
 use crate::{
     core::ResourceManager,
@@ -130,12 +130,37 @@ impl Default for TerrainRenderConfig {
     }
 }
 
-/// Scene and camera facts consumed by renderer-owned terrain residency.
-pub(crate) struct TerrainViewInput {
-    pub(crate) owners: BTreeMap<(u32, NodeHandle), TerrainViewOwner>,
+/// Published owner facts shared by every camera maintaining this scene.
+#[derive(Default)]
+pub(crate) struct TerrainOwners {
+    owners: BTreeMap<(u32, NodeHandle), TerrainViewOwner>,
     pub(crate) duplicate_instances: BTreeSet<uuid::Uuid>,
-    pub(crate) camera_position: Vec3,
-    pixel_scale: f64,
+}
+
+pub(crate) struct TerrainViewInput<'a> {
+    pub(crate) terrain: &'a TerrainOwners,
+    pub(crate) cameras: &'a [TerrainCamera],
+    height: u32,
+    /// The ordinary composer collects draw rows. Independent views select them from ready pages.
+    pub(crate) collect_draws: bool,
+}
+
+pub(crate) struct TerrainCamera {
+    #[cfg(not(target_arch = "wasm32"))]
+    source: u128,
+    pub(crate) position: Vec3,
+    vertical_scale: f64,
+}
+
+impl TerrainCamera {
+    fn new(camera: &RenderCamera) -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            source: camera.camera_id,
+            position: camera.position.into(),
+            vertical_scale: f64::from(camera.unjittered_projection.y_axis.y.abs()) * 0.5,
+        }
+    }
 }
 
 pub(crate) struct TerrainViewOwner {
@@ -143,7 +168,7 @@ pub(crate) struct TerrainViewOwner {
     draw_surface: bool,
 }
 
-impl TerrainViewInput {
+impl TerrainOwners {
     pub(crate) fn attachment_owners(&self) -> impl Iterator<Item = &TerrainOwnerInput> {
         self.owners
             .values()
@@ -151,23 +176,9 @@ impl TerrainViewInput {
             .filter(|owner| !self.duplicate_instances.contains(&owner.instance.instance_id))
     }
 
-    pub(crate) fn capture(
-        scene: &Scene,
-        assets: &AssetServer,
-        camera: &RenderCamera,
-        height: u32,
-        config: &TerrainRenderConfig,
-    ) -> Self {
-        let mut input = Self {
-            owners: BTreeMap::new(),
-            duplicate_instances: BTreeSet::new(),
-            camera_position: camera.position.into(),
-            pixel_scale: (f64::from(camera.unjittered_projection.y_axis.y.abs())
-                * f64::from(height)
-                * 0.5)
-                .max(1.0),
-        };
-        if !config.is_enabled() || scene.terrain_instances.is_empty() {
+    pub(crate) fn capture(scene: &Scene, assets: &AssetServer) -> Self {
+        let mut input = Self::default();
+        if scene.terrain_instances.is_empty() {
             return input;
         }
         let legacy = scene.terrain_owners_with_generated_meshes();
@@ -251,7 +262,7 @@ impl SurfaceFeatures {
 /// Terrain state for one render attempt. Only live terrain views carry streaming
 /// demands. Every view publishes its world origin when its draw enters the queue.
 pub(crate) struct TerrainView<'a> {
-    pub(crate) demand: Option<TerrainViewInput>,
+    pub(crate) demand: Option<TerrainOwners>,
     pub(crate) publication: SceneFrameId,
     pub(crate) origin_epoch: u64,
     pub(crate) config: &'a TerrainRenderConfig,
@@ -265,23 +276,26 @@ impl TerrainView<'_> {
         time: FrameTime,
         resources: &mut ResourceManager,
         scene: &mut ExtractedScene,
+        camera: &RenderCamera,
+        height: u32,
     ) {
-        let released = self.runtime.retired.collect_completed(resources);
-        if released && self.demand.is_none() {
-            self.runtime.refresh_stats();
-        }
-        if self.demand.is_none() {
-            self.runtime.linear.maintain(resources);
-        }
-        if let Some(input) = &self.demand {
-            resources.retire_removed_geometries(assets);
-            let terrain = self
-                .runtime
-                .prepare(self.publication, input, assets, time, self.config, resources);
+        let cameras = [TerrainCamera::new(camera)];
+        let input = self.demand.as_ref().map(|terrain| TerrainViewInput {
+            terrain,
+            cameras: &cameras,
+            height,
+            collect_draws: true,
+        });
+        if let Some(terrain) = self.runtime.maintain(
+            self.publication,
+            input,
+            assets,
+            time,
+            self.config,
+            resources,
+        ) {
             scene.append_terrain(terrain);
         }
-        self.runtime.retired.fence_ready(resources);
-        self.runtime.linear.fence_ready(resources);
     }
 
     pub(crate) fn commit_origin(&mut self, camera: u128, renderer_frame: u64) {
@@ -409,9 +423,36 @@ pub(crate) struct TerrainRenderRuntime {
     view_origins: BTreeMap<u128, (OriginToken, u64)>,
     last_origin_collection: u64,
     upload_frame: Option<(SceneFrameId, u64)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    latest_demand: u64,
 }
 
 impl TerrainRenderRuntime {
+    pub(crate) fn maintain(
+        &mut self,
+        publication: SceneFrameId,
+        input: Option<TerrainViewInput<'_>>,
+        assets: &AssetServer,
+        time: FrameTime,
+        config: &TerrainRenderConfig,
+        resources: &mut ResourceManager,
+    ) -> Option<TerrainFrameSnapshot> {
+        let released = self.retired.collect_completed(resources);
+        let terrain = if let Some(input) = input {
+            resources.retire_removed_geometries(assets);
+            Some(self.prepare(publication, &input, assets, time, config, resources))
+        } else {
+            if released {
+                self.refresh_stats();
+            }
+            self.linear.maintain(resources);
+            None
+        };
+        self.retired.fence_ready(resources);
+        self.linear.fence_ready(resources);
+        terrain
+    }
+
     /// Read the currently admitted surface cuts without polling a streamer,
     /// selecting another LOD, advancing morph time or charging an upload.
     pub(crate) fn extract_surfaces(
@@ -436,7 +477,7 @@ impl TerrainRenderRuntime {
                         })
                 })
                 .ok_or("terrain surface requires a current resident cut on this renderer")?;
-            if append_cut(&mut frame, active, assets).is_err() {
+            if append_cut(Some(&mut frame), active, assets).is_err() {
                 return Err("terrain cut assets changed during extraction".into());
             }
             Ok(())
@@ -644,7 +685,7 @@ impl TerrainRenderRuntime {
     pub(crate) fn prepare(
         &mut self,
         publication: SceneFrameId,
-        input: &TerrainViewInput,
+        input: &TerrainViewInput<'_>,
         assets: &AssetServer,
         frame_time: FrameTime,
         config: &TerrainRenderConfig,
@@ -683,6 +724,7 @@ impl TerrainRenderRuntime {
         }
         let surface_requested = |key: &(u32, NodeHandle)| {
             input
+                .terrain
                 .owners
                 .get(key)
                 .is_some_and(|owner| owner.draw_surface)
@@ -703,6 +745,7 @@ impl TerrainRenderRuntime {
             .take(available_slots)
             .collect();
         for key in input
+            .terrain
             .owners
             .iter()
             .filter_map(|(key, owner)| owner.draw_surface.then_some(*key))
@@ -720,13 +763,19 @@ impl TerrainRenderRuntime {
         // world caches. Returning to a scene reuses immutable asset sources.
         let mut entries = std::mem::take(&mut self.entries);
         let mut frame = TerrainFrameSnapshot::default();
-        let mut focus = config.camera_focus.clone();
-        focus.position_m = input.camera_position.to_array().map(f64::from);
-        focus.pixel_scale = input.pixel_scale;
-        let mut focuses = vec![focus];
+        let mut focuses: smallvec::SmallVec<[_; 1]> = input
+            .cameras
+            .iter()
+            .map(|camera| {
+                let mut focus = config.camera_focus.clone();
+                focus.position_m = camera.position.to_array().map(f64::from);
+                focus.pixel_scale = (camera.vertical_scale * f64::from(input.height)).max(1.0);
+                focus
+            })
+            .collect();
         focuses.extend(config.extra_focuses.iter().cloned());
         for key in live {
-            let owner = &input.owners[&key].input;
+            let owner = &input.terrain.owners[&key].input;
             let mut entry = entries.remove(&key).unwrap_or_else(|| {
                 let mut runtime = TerrainRuntime::new(assets, key.1, config.runtime.clone());
                 runtime.set_publication_gate(true);
@@ -900,7 +949,9 @@ impl TerrainRenderRuntime {
                                 .as_ref()
                                 .map_or(0, |staging| uniform_bytes(&staging.patches))
                     });
-                    if let Err(failure) = append_cut(&mut frame, active, assets) {
+                    if let Err(failure) =
+                        append_cut(input.collect_draws.then_some(&mut frame), active, assets)
+                    {
                         self.stats.last_error =
                             Some("terrain cut assets changed before extraction".into());
                         if matches!(failure, CutExtractError::StalePage) {
@@ -1350,7 +1401,7 @@ enum CutExtractError {
 }
 
 fn append_cut(
-    destination: &mut TerrainFrameSnapshot,
+    destination: Option<&mut TerrainFrameSnapshot>,
     active: &ResidentCut,
     assets: &AssetServer,
 ) -> Result<(), CutExtractError> {
@@ -1373,6 +1424,9 @@ fn append_cut(
         let translation = Vec3::from_array(patch.offset_m.map(|value| value as f32));
         if !translation.is_finite() {
             return Err(CutExtractError::Unavailable);
+        }
+        if destination.is_none() {
+            continue;
         }
         let world = Mat4::from_translation(translation);
         let bounds = geometry
@@ -1420,6 +1474,9 @@ fn append_cut(
             world_aabb: bounds,
         });
     }
+    let Some(destination) = destination else {
+        return Ok(());
+    };
     frame.instances.push(ExtractedTerrainInstance {
         scene_id: cut.scene_id,
         owner: cut.owner,

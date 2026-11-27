@@ -502,7 +502,7 @@ impl TerrainContentRenderRuntime {
 
     pub(crate) fn prepare(
         &mut self,
-        input: &TerrainViewInput,
+        input: &TerrainViewInput<'_>,
         assets: &AssetServer,
         config: &TerrainContentRenderConfig,
         frame: &mut TerrainFrameSnapshot,
@@ -525,12 +525,12 @@ impl TerrainContentRenderRuntime {
             // streams indefinitely or admit replacements over that limit.
             self.clear();
         }
-        if !input.duplicate_instances.is_empty() {
+        if !input.terrain.duplicate_instances.is_empty() {
             self.stats.last_error =
                 Some("duplicate terrain instance identity; content withheld".into());
         }
         let wanted = crate::terrain::attachments::requested_streams(
-            input.attachment_owners(),
+            input.terrain.attachment_owners(),
             assets,
             CONTENT_REF_KIND,
             &mut self.stats.last_error,
@@ -621,18 +621,19 @@ impl TerrainContentRenderRuntime {
                 self.stats.last_error = Some("content origin metric differs from terrain".into());
                 continue;
             }
-            let Some(focus) = focus(
+            let Some(foci) = focuses(
                 owner_input.origin,
                 instance,
                 &source.root,
                 translation,
-                input.camera_position,
+                input.cameras,
+                std::convert::identity,
             ) else {
                 stream.clear();
                 self.stats.last_error = Some("content focus outside address range".into());
                 continue;
             };
-            if let Err(error) = stream.update(&[focus]) {
+            if let Err(error) = stream.update(&foci) {
                 self.stats.last_error = Some(error.to_string());
                 stream.clear();
             }
@@ -645,13 +646,14 @@ impl TerrainContentRenderRuntime {
             let Some(snapshot) = stream.snapshot().filter(|s| s.is_current()) else {
                 continue;
             };
-            if let Some(ready) =
-                ReadyContentStream::new(entry, &self.states, &self.visibility_epoch, snapshot)
+            if input.collect_draws
+                && let Some(ready) =
+                    ReadyContentStream::new(entry, &self.states, &self.visibility_epoch, snapshot)
                 && let Err(error) = ready.append(
                     owner_input,
                     assets,
                     config,
-                    input.camera_position,
+                    input.cameras[0].position,
                     frame,
                     Some(&mut self.visible),
                     &mut self.stats,
@@ -684,7 +686,21 @@ impl TerrainContentRenderRuntime {
     }
 }
 
-pub(crate) fn focus(
+pub(crate) fn focuses<T>(
+    origin: WorldOrigin,
+    instance: &TerrainInstance,
+    root: &myth_terrain::Root,
+    translation: DVec3,
+    cameras: &[crate::terrain::TerrainCamera],
+    convert: impl Fn(TerrainContentFocus) -> T,
+) -> Option<smallvec::SmallVec<[T; 1]>> {
+    cameras
+        .iter()
+        .map(|camera| focus(origin, instance, root, translation, camera.position).map(&convert))
+        .collect()
+}
+
+fn focus(
     origin: WorldOrigin,
     instance: &TerrainInstance,
     root: &myth_terrain::Root,

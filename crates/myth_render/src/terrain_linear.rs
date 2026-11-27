@@ -507,7 +507,7 @@ impl TerrainLinearRenderRuntime {
     }
     pub(crate) fn prepare(
         &mut self,
-        input: &TerrainViewInput,
+        input: &TerrainViewInput<'_>,
         assets: &AssetServer,
         config: &TerrainLinearRenderConfig,
         frame: &mut TerrainFrameSnapshot,
@@ -547,12 +547,12 @@ impl TerrainLinearRenderRuntime {
         {
             self.clear(resources);
         }
-        if !input.duplicate_instances.is_empty() {
+        if !input.terrain.duplicate_instances.is_empty() {
             self.stats.last_error =
                 Some("duplicate terrain instance identity; linear content withheld".into());
         }
         let wanted = crate::terrain::attachments::requested_streams(
-            input.attachment_owners(),
+            input.terrain.attachment_owners(),
             assets,
             LINEAR_CONTENT_REF_KIND,
             &mut self.stats.last_error,
@@ -655,17 +655,21 @@ impl TerrainLinearRenderRuntime {
                 self.stats.is_settled = false;
             }
             let translation = facts.translation;
-            let focus = translation.and_then(|translation| {
-                crate::terrain_content::focus(
+            let foci = translation.and_then(|translation| {
+                crate::terrain_content::focuses(
                     facts.origin,
                     instance,
                     &source.root,
                     translation,
-                    input.camera_position,
+                    input.cameras,
+                    |focus| TerrainLinearFocus {
+                        base_cells: focus.base_cells,
+                        offset_m: focus.offset_m,
+                    },
                 )
             });
             if translation.is_none()
-                || focus.is_none()
+                || foci.is_none()
                 || facts.origin.cell_size_m != source.root.grid.cell_size_m
             {
                 if let Some(stream) = &mut entry.stream {
@@ -682,11 +686,8 @@ impl TerrainLinearRenderRuntime {
                 continue;
             }
             if let (Some(stream), Some(translation)) = (&mut entry.stream, translation) {
-                if let Some(focus) = focus {
-                    if let Err(error) = stream.update(&[TerrainLinearFocus {
-                        base_cells: focus.base_cells,
-                        offset_m: focus.offset_m,
-                    }]) {
+                if let Some(foci) = foci {
+                    if let Err(error) = stream.update(&foci) {
                         self.stats.last_error = Some(error.to_string());
                         stream.clear();
                     }
@@ -808,7 +809,9 @@ impl TerrainLinearRenderRuntime {
                                 self.stats.is_settled = false;
                             }
                         }
-                        if let Some(draws) = entry.draws.get(region) {
+                        if input.collect_draws
+                            && let Some(draws) = entry.draws.get(region)
+                        {
                             for draw in draws {
                                 if state.as_ref().is_some_and(|state| {
                                     state.suppressed_ids.contains(&draw.mesh.object_id)
