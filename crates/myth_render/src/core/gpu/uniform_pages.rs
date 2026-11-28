@@ -49,6 +49,7 @@ impl MaterialUniformRegion {
         self.page.buffer.id
     }
 
+    #[cfg(test)]
     pub(super) fn same_allocation(&self, other: &Self) -> bool {
         self.physical_id() == other.physical_id()
             && self.offset == other.offset
@@ -217,6 +218,20 @@ impl MaterialUniformPagePool {
             }
             let promote = share_snapshot && entry.stamp == stamp && entry.promotion_due(self.frame);
             if entry.stamp == stamp && (!region.immutable() || share_snapshot) && !promote {
+                return Ok(Some(region));
+            }
+            // A logical buffer can change and return to the same bytes between
+            // captures. Its resident material still holds this exact lease.
+            if share_snapshot
+                && region.size == size
+                && entry.stamp.usage == stamp.usage
+                && let Some(current) = &region.snapshot
+                && self
+                    .snapshots
+                    .get(bytes)
+                    .is_some_and(|known| known.as_ptr() == Arc::as_ptr(current))
+            {
+                entry.stamp = stamp;
                 return Ok(Some(region));
             }
             first_snapshot = false;

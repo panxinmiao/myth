@@ -1229,7 +1229,9 @@ fn same_uniform_region(
     new: Option<&MaterialUniformRegion>,
 ) -> bool {
     match (old, new) {
-        (Some(old), Some(new)) => old.immutable() == new.immutable() && old.same_allocation(new),
+        // Resident material validation uses the page pool's current logical
+        // lease. Bind-group interning separately compares the physical range.
+        (Some(old), Some(new)) => std::ptr::eq(old, new),
         (None, None) => true,
         _ => false,
     }
