@@ -2314,11 +2314,7 @@ impl RenderFrame {
         );
         self.view_poses
             .begin_attempt(scene.id(), camera.camera_cut != 0);
-        if render_world_stats.full_rebuild_reason
-            != super::render_world::RenderWorldFullRebuildReason::None
-        {
-            self.view_poses.retain_scene(scene);
-        }
+        self.view_poses.retain_borrowed_skeletons(scene, mutations.cursor);
 
         // ── 2. Resolve frame-dependent shader variants ────────────────
         self.resolve_clustered_lighting(feature_config.clustered_shading);
@@ -2365,7 +2361,7 @@ impl RenderFrame {
             gpu_assets,
         );
         self.view_poses
-            .begin_attempt(self.extracted_scene.scene_id, camera.camera_cut != 0);
+            .begin_owned_attempt(self.extracted_scene.scene_id, camera.camera_cut != 0);
         self.resolve_clustered_lighting(clustered_shading);
     }
 

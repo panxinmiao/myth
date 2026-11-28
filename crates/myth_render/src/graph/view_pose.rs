@@ -13,11 +13,9 @@ use myth_resources::uniforms::MorphUniforms;
 use myth_resources::{GeometryHandle, MaterialHandle, Mesh};
 #[cfg(any(test, feature = "rdg_bench_support"))]
 use myth_scene::skeleton::Skeleton;
-use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SkeletonKey};
+use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SceneMutationCursor, SkeletonKey};
 use rustc_hash::FxHashMap;
 
-#[cfg(not(target_arch = "wasm32"))]
-use myth_scene::SceneMutationCursor;
 #[cfg(not(target_arch = "wasm32"))]
 use rustc_hash::FxHashSet;
 use std::sync::{Arc, Weak};
@@ -413,6 +411,16 @@ pub(crate) struct SkinBuffers<'a> {
     pub(crate) previous: &'a CpuBuffer<Vec<Mat4>>,
 }
 
+/// Pool against which the keys in one view's skin history were last checked.
+#[derive(Default)]
+enum SkinMembership {
+    #[default]
+    Unknown,
+    Borrowed(SceneMutationCursor),
+    #[cfg(not(target_arch = "wasm32"))]
+    Owned(Arc<FxHashSet<SkeletonKey>>),
+}
+
 /// Persistent deformation history for a single independently submitted view.
 #[derive(Default)]
 pub(crate) struct ViewPoseHistory {
@@ -423,8 +431,7 @@ pub(crate) struct ViewPoseHistory {
     // Reused during periodic retirement; no entries or allocation in rigid views.
     youngest_by_writer: FxHashMap<usize, u64>,
     skins: FxHashMap<SkeletonKey, SkinPose>,
-    #[cfg(not(target_arch = "wasm32"))]
-    submitted_owned_membership: Option<Arc<FxHashSet<SkeletonKey>>>,
+    skin_membership: SkinMembership,
 }
 
 impl ViewPoseHistory {
@@ -434,6 +441,7 @@ impl ViewPoseHistory {
         if self.scene_id != Some(scene_id) {
             self.morphs.clear();
             self.skins.clear();
+            self.skin_membership = SkinMembership::Unknown;
             self.scene_id = Some(scene_id);
         }
         self.reset = reset;
@@ -455,10 +463,17 @@ impl ViewPoseHistory {
         key: SkeletonKey,
         current: impl Into<CurrentSkin<'a>>,
     ) {
-        self.skins
-            .entry(key)
-            .or_insert_with(SkinPose::new)
-            .prepare(current.into(), self.reset);
+        let pose = self.skins.entry(key).or_insert_with(|| {
+            // An abandoned packet can prepare a key outside the last submitted pool.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let SkinMembership::Owned(live) = &self.skin_membership
+                && !live.contains(&key)
+            {
+                self.skin_membership = SkinMembership::Unknown;
+            }
+            SkinPose::new()
+        });
+        pose.prepare(current.into(), self.reset);
     }
 
     pub(crate) fn skin_buffers<'a>(
@@ -528,6 +543,15 @@ impl ViewPoseHistory {
         self.youngest_by_writer.clear();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin_owned_attempt(&mut self, scene_id: u32, reset: bool) {
+        self.begin_attempt(scene_id, reset);
+        // A frozen packet may prepare historical keys after the live pool removed them.
+        if matches!(self.skin_membership, SkinMembership::Borrowed(_)) {
+            self.skin_membership = SkinMembership::Unknown;
+        }
+    }
+
     /// Release retired palettes only on a successful owned submission.
     /// A packet abandoned during preparation leaves the submitted history intact.
     #[cfg(not(target_arch = "wasm32"))]
@@ -535,24 +559,26 @@ impl ViewPoseHistory {
         &mut self,
         membership: Option<&Arc<FxHashSet<SkeletonKey>>>,
     ) {
-        let Some(live) = membership else {
-            self.submitted_owned_membership = None;
-            return;
-        };
-        if self
-            .submitted_owned_membership
-            .as_ref()
-            .is_none_or(|previous| !Arc::ptr_eq(previous, live))
+        let Some(live) = membership else { return };
+        if let SkinMembership::Owned(previous) = &self.skin_membership
+            && Arc::ptr_eq(previous, live)
         {
-            self.skins.retain(|key, _| live.contains(key));
-            self.submitted_owned_membership = Some(Arc::clone(live));
+            return;
         }
+        self.skins.retain(|key, _| live.contains(key));
+        self.skin_membership = SkinMembership::Owned(Arc::clone(live));
     }
 
-    /// Remove deleted skeletons after topology changes.
-    pub(crate) fn retain_scene(&mut self, scene: &Scene) {
-        self.skins
-            .retain(|key, _| scene.skeleton_pool.contains_key(*key));
+    /// Typed additions can only add live keys. Deletions and pool replacements
+    /// change its storage generation, independently of visible mesh membership.
+    pub(crate) fn retain_borrowed_skeletons(&mut self, scene: &Scene, cursor: SceneMutationCursor) {
+        if let SkinMembership::Borrowed(previous) = self.skin_membership
+            && previous.same_skeleton_storage_generation(cursor)
+        {
+            return;
+        }
+        self.skins.retain(|key, _| scene.skeleton_pool.contains_key(*key));
+        self.skin_membership = SkinMembership::Borrowed(cursor);
     }
 }
 
@@ -646,14 +672,38 @@ mod tests {
         history.commit_owned_skeleton_membership(Some(&initial));
         assert!(history.skins.contains_key(&old));
 
+        let mut borrowed = ViewPoseHistory::default();
+        borrowed.begin_attempt(scene.id(), false);
+        borrowed.retain_borrowed_skeletons(&scene, scene.render_mutations().cursor);
+        borrowed.prepare_skin(old, &scene.skeleton_pool[old]);
         let skeleton = scene.skeleton_pool.remove(old).unwrap();
         let replacement = scene.skeleton_pool.insert(skeleton);
+        borrowed.retain_borrowed_skeletons(&scene, scene.render_mutations().cursor);
+        assert!(!borrowed.skins.contains_key(&old));
         let changed = extractor.capture(&scene.publish_frame(), 2, std::iter::empty());
         let changed = changed.membership.unwrap().1;
         assert!(initial.contains(&old));
         assert!(!changed.contains(&old));
         assert!(changed.contains(&replacement));
 
+        history.commit_owned_skeleton_membership(Some(&changed));
+        assert!(!history.skins.contains_key(&old));
+
+        let cursor = scene.render_mutations().cursor;
+        history.begin_attempt(scene.id(), false);
+        history.prepare_skin(replacement, &scene.skeleton_pool[replacement]);
+        history.retain_borrowed_skeletons(&scene, cursor);
+
+        // The older frozen packet prepares its own key, then never submits.
+        history.begin_owned_attempt(scene.id(), false);
+        history.prepare_skin(old, &scene.skeleton_pool[replacement]);
+        history.retain_borrowed_skeletons(&scene, cursor);
+        assert!(!history.skins.contains_key(&old));
+        assert!(history.skins.contains_key(&replacement));
+
+        history.commit_owned_skeleton_membership(Some(&changed));
+        history.begin_owned_attempt(scene.id(), false);
+        history.prepare_skin(old, &scene.skeleton_pool[replacement]);
         history.commit_owned_skeleton_membership(Some(&changed));
         assert!(!history.skins.contains_key(&old));
     }
@@ -897,7 +947,7 @@ mod tests {
         let in_flight = published(mesh);
         scene.remove_node(owner);
         // Ordinary extraction can see the deletion in an attempt that never submits.
-        view.retain_scene(&scene);
+        view.retain_borrowed_skeletons(&scene, scene.render_mutations().cursor);
         for _ in 0..64 {
             view.finish_morph_submission();
         }
