@@ -2419,6 +2419,13 @@ impl ExtractedScene {
         self.envvironment.clone_from(&scene.environment);
     }
 
+    pub(crate) fn material_texture_handles(
+        &mut self,
+        assets: &AssetServer,
+    ) -> Arc<[myth_assets::TextureHandle]> {
+        self.render_world.material_texture_handles(assets)
+    }
+
     /// Refreshed draws use the revision read with their render facts. Unchanged
     /// draws use the unique material authority revalidated by this extraction.
     pub(crate) fn material_publication_revision(&self, handle: MaterialHandle) -> Option<u64> {
@@ -4187,6 +4194,27 @@ mod tests {
                 .to_bits(),
             5.0_f32.to_bits()
         );
+    }
+
+    #[test]
+    fn authored_mesh_texture_handles_reuse_then_release_scene_membership() {
+        let (assets, mut scene, node) = loaded_mesh_fixture();
+        let texture = assets.textures.reserve();
+        let owner = assets.materials.get(scene.meshes[node].material).unwrap();
+        owner.as_unlit().unwrap().set_map(Some(texture));
+        let mut extracted = ExtractedScene::new();
+        extract(&mut extracted, &mut scene, &assets);
+        let handles = extracted.material_texture_handles(&assets);
+        assert_eq!(&*handles, &[texture]);
+
+        scene.edit_node(node).set_position(2.0, 0.0, 0.0);
+        owner.as_unlit().unwrap().set_color(Vec4::splat(0.5));
+        extract(&mut extracted, &mut scene, &assets);
+        assert!(std::sync::Arc::ptr_eq(&handles, &extracted.material_texture_handles(&assets)));
+
+        scene.remove_node(node);
+        extract(&mut extracted, &mut scene, &assets);
+        assert!(extracted.material_texture_handles(&assets).is_empty());
     }
 
     #[test]

@@ -44,13 +44,13 @@ impl Publication<'_> {
 pub struct SceneInput<'a> {
     publication: Publication<'a>,
     pub(crate) settings: ScenePassSettings,
-    environment_textures: Option<ViewTextureSelection>,
+    view_textures: Option<ViewTextureSelection>,
 }
 
 impl<'a> SceneInput<'a> {
     fn new(publication: Publication<'a>, assets: &AssetServer, path: RenderPath) -> Self {
         Self {
-            environment_textures: None,
+            view_textures: None,
             settings: ScenePassSettings::capture(publication.frame().scene(), assets, path),
             publication,
         }
@@ -83,20 +83,22 @@ impl<'a> SceneInput<'a> {
 
     pub(crate) fn freeze_additional_textures(&mut self, assets: &AssetServer, handles: &[TextureHandle]) {
         if !handles.is_empty() {
-            self.environment_textures
+            self.view_textures
                 .get_or_insert_with(ViewTextureSelection::default)
                 .extend(assets, handles);
         }
     }
 
-    pub(crate) fn freeze_environment_textures(
+    pub(crate) fn freeze_view_textures(
         &mut self,
         assets: &AssetServer,
+        mesh_textures: Arc<[TextureHandle]>,
         cache: &mut RetainedTextureSelection,
     ) {
-        self.environment_textures = ViewTextureSelection::capture(
+        self.view_textures = ViewTextureSelection::capture(
             assets,
             environment_sources(self).into_iter().flatten().filter_map(asset_handle),
+            mesh_textures,
             cache,
         );
     }
@@ -317,7 +319,7 @@ impl ComposerScene for SceneInput<'_> {
         })
     }
     fn frame_assets<'a>(&'a self, assets: &'a AssetServer) -> RenderAssetSource<'a> {
-        RenderAssetSource::Live(assets, self.environment_textures.as_ref())
+        RenderAssetSource::Live(assets, self.view_textures.as_ref())
     }
     fn frame_id(&self) -> SceneFrameId {
         SceneInput::frame_id(self)

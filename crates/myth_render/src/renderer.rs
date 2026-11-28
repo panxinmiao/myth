@@ -395,7 +395,7 @@ pub struct Renderer {
 struct ViewExtractionCache {
     material_recipes: ExtractedMaterialRecipes,
     skin_poses: ExtractedSkinPoses,
-    environment_textures: crate::graph::asset_frame::RetainedTextureSelection,
+    view_textures: crate::graph::asset_frame::RetainedTextureSelection,
 }
 
 /// Internal renderer state
@@ -1766,7 +1766,8 @@ impl Renderer {
     /// No scene update, animation step, or author-camera mutation occurs here.
     /// Bound meshes use the joint palettes captured for this scene publication.
     /// If an authored mesh material changes during composition, this view skips
-    /// its draw. The next view extraction observes the new material.
+    /// its draw. The next view extraction observes the new material. Authored meshes
+    /// sample their asset-backed texture and image generations selected at this call.
     /// Terrain owners and their source generations are selected here. Calling
     /// the composer's render method advances terrain streaming and checks that
     /// the selected sources still exist. Dropping the composer skips this work.
@@ -2355,8 +2356,12 @@ impl Renderer {
             frame_time,
             #[cfg(feature = "terrain")]
             None,
-            |mut scene, _, _, cache, _| {
-                scene.freeze_environment_textures(assets, &mut cache.environment_textures);
+            |mut scene, extracted, _, cache, _| {
+                scene.freeze_view_textures(
+                    assets,
+                    extracted.material_texture_handles(assets),
+                    &mut cache.view_textures,
+                );
                 Ok::<_, std::convert::Infallible>((scene, assets))
             },
         );
@@ -2374,7 +2379,7 @@ impl Renderer {
         #[cfg(feature = "terrain")] terrain: Option<crate::terrain::TerrainFrameSnapshot>,
         finish_extract: impl FnOnce(
             SceneInput<'scene>,
-            &crate::graph::extracted::ExtractedScene,
+            &mut crate::graph::extracted::ExtractedScene,
             &'r AssetServer,
             &mut ViewExtractionCache,
             &ResourceManager,
@@ -2504,7 +2509,7 @@ impl Renderer {
         camera: RenderCamera,
         frame_time: FrameTime,
         inputs: impl FnOnce(
-            &crate::graph::extracted::ExtractedScene,
+            &mut crate::graph::extracted::ExtractedScene,
             &'r AssetServer,
             &mut ViewExtractionCache,
             &ResourceManager,
@@ -2544,7 +2549,7 @@ impl Renderer {
         }
 
         let (mut scene, assets) = inputs(
-            &state.render_frame.extracted_scene,
+            &mut state.render_frame.extracted_scene,
             state
                 .render_frame
                 .asset_namespace

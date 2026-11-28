@@ -117,6 +117,16 @@ impl ExtractedMaterialRecipes {
         (self.shared_refreshes, self.rebuilt_recipes)
     }
 
+    fn textures(&self) -> impl Iterator<Item = TextureHandle> + '_ {
+        self.entries
+            .values()
+            .flat_map(|entry| entry.recipe.topology_sources())
+            .filter_map(|source| match source {
+                TextureSource::Asset(handle) => Some(*handle),
+                TextureSource::Attachment(..) => None,
+            })
+    }
+
     fn select(&mut self, materials: &Selection<MaterialHandle, Material>) -> Result<(), String> {
         self.shared_refreshes = 0;
         self.rebuilt_recipes = 0;
@@ -282,8 +292,23 @@ pub(crate) struct RetainedTextureSelection {
     selected: Option<TextureSelection>,
 }
 
+enum MaterialTextureTopology {
+    Recipes(u64),
+    Authored(Arc<[TextureHandle]>),
+}
+
+impl MaterialTextureTopology {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Recipes(a), Self::Recipes(b)) => a == b,
+            (Self::Authored(a), Self::Authored(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        }
+    }
+}
+
 struct TextureSelection {
-    topology_revision: u64,
+    topology: MaterialTextureTopology,
     view_textures: smallvec::SmallVec<[TextureHandle; 2]>,
     epochs: [u64; 2],
     textures: Arc<Selection<TextureHandle, Texture>>,
@@ -291,10 +316,27 @@ struct TextureSelection {
 }
 
 impl RetainedTextureSelection {
+    fn select_recipes(
+        &mut self,
+        source: &AssetServer,
+        recipes: &ExtractedMaterialRecipes,
+        view_textures: impl IntoIterator<Item = TextureHandle>,
+        epochs: [u64; 2],
+    ) -> (Arc<Selection<TextureHandle, Texture>>, Arc<ExtractedImages>) {
+        self.select(
+            source,
+            MaterialTextureTopology::Recipes(recipes.topology_revision),
+            recipes.textures(),
+            view_textures,
+            epochs,
+        )
+    }
+
     fn select(
         &mut self,
         source: &AssetServer,
-        recipes: Option<&ExtractedMaterialRecipes>,
+        topology: MaterialTextureTopology,
+        material_textures: impl Iterator<Item = TextureHandle>,
         view_textures: impl IntoIterator<Item = TextureHandle>,
         epochs: [u64; 2],
     ) -> (Arc<Selection<TextureHandle, Texture>>, Arc<ExtractedImages>) {
@@ -306,18 +348,18 @@ impl RetainedTextureSelection {
             self.selected = None;
             self.namespace = Some(source.clone());
         }
-
-
         let view_textures: smallvec::SmallVec<[_; 2]> = view_textures.into_iter().collect();
-        let topology_revision = recipes.map_or(0, |recipes| recipes.topology_revision);
         let prior = self.selected.as_ref();
         let same_textures = prior.filter(|previous| {
-            previous.topology_revision == topology_revision
+            previous.topology.same(&topology)
                 && previous.view_textures == view_textures
                 && previous.epochs[0] == epochs[0]
         });
         let textures = same_textures.map_or_else(
-            || Arc::new(select_view_textures(source, recipes, view_textures.iter().copied())),
+            || Arc::new(select(
+                &source.textures,
+                material_textures.chain(view_textures.iter().copied()),
+            )),
             |previous| Arc::clone(&previous.textures),
         );
         let images = same_textures
@@ -335,7 +377,7 @@ impl RetainedTextureSelection {
             );
 
         self.selected = Some(TextureSelection {
-            topology_revision,
+            topology,
             view_textures,
             epochs,
             textures: Arc::clone(&textures),
@@ -554,9 +596,9 @@ impl ExtractedAssets {
         }
 
         let (textures, images) = if let Some(retained) = retained_textures {
-            retained.select(source, Some(recipes), view_textures, [before[2], before[3]])
+            retained.select_recipes(source, recipes, view_textures, [before[2], before[3]])
         } else {
-            let textures = select_view_textures(source, Some(recipes), view_textures);
+            let textures = select(&source.textures, recipes.textures().chain(view_textures));
             let images = select_texture_images(&textures, |handle| {
                 if let Some(batch) = batch.as_deref_mut() {
                     let snapshot = source
@@ -703,24 +745,6 @@ fn cpu_backed_morph_targets(geometry: &Geometry) -> bool {
         })
 }
 
-fn select_view_textures(
-    source: &AssetServer,
-    recipes: Option<&ExtractedMaterialRecipes>,
-    view_textures: impl IntoIterator<Item = TextureHandle>,
-) -> Selection<TextureHandle, Texture> {
-    select(
-        &source.textures,
-        recipes.into_iter()
-            .flat_map(|recipes| recipes.entries.values())
-            .flat_map(|entry| entry.recipe.topology_sources())
-            .filter_map(|source| match source {
-                TextureSource::Asset(handle) => Some(*handle),
-                _ => None,
-            })
-            .chain(view_textures),
-    )
-}
-
 fn select_texture_images(
     textures: &Selection<TextureHandle, Texture>,
     mut snapshot: impl FnMut(ImageHandle) -> AssetSnapshot<ImageHandle, Image>,
@@ -740,9 +764,8 @@ fn still_selected<H: Key, T>(storage: &AssetStorage<H, T>, retained: &Selection<
         .all(|(handle, entry)| stamp(entry) == stamp(&retained[handle]))
 }
 
-/// The ordinary composer borrows live mesh assets but freezes the environment's
-/// sampled images before returning to the caller. The same handles must select
-/// the same generations if they are also used by a material in this graph.
+/// Asset-backed descriptors and sampled images selected at the receiving view's
+/// publication boundaries. All users of the same handle share its first generation.
 #[derive(Default)]
 pub(crate) struct ViewTextureSelection {
     textures: ViewAssets<TextureHandle, Texture>,
@@ -808,10 +831,11 @@ impl ViewTextureSelection {
     pub(crate) fn capture(
         source: &AssetServer,
         handles: impl Iterator<Item = TextureHandle>,
+        mesh_textures: Arc<[TextureHandle]>,
         cache: &mut RetainedTextureSelection,
     ) -> Option<Self> {
         let mut handles = handles.peekable();
-        if handles.peek().is_none() {
+        if mesh_textures.is_empty() && handles.peek().is_none() {
             cache.selected = None;
             cache.namespace = None;
             return None;
@@ -820,7 +844,13 @@ impl ViewTextureSelection {
             source.textures.global_version(),
             source.images.global_version(),
         ];
-        let (mut textures, images) = cache.select(source, None, handles, before);
+        let (mut textures, images) = cache.select(
+            source,
+            MaterialTextureTopology::Authored(Arc::clone(&mesh_textures)),
+            mesh_textures.iter().copied(),
+            handles,
+            before,
+        );
         if source.textures.global_version() != before[0] {
             for (handle, snapshot) in Arc::make_mut(&mut textures) {
                 if source.textures.get_version_and_identity(*handle) != stamp(snapshot) {
@@ -1250,12 +1280,12 @@ mod tests {
         };
 
         recipes.select(&selected).unwrap();
-        let (first, first_images) = cache.select(&assets, Some(&recipes), None, epochs());
+        let (first, first_images) = cache.select_recipes(&assets, &recipes, None, epochs());
         assets
             .images
             .update_dynamic_data(image, &[4, 5, 6, 255])
             .unwrap();
-        let (_, updated_images) = cache.select(&assets, Some(&recipes), None, epochs());
+        let (_, updated_images) = cache.select_recipes(&assets, &recipes, None, epochs());
         assets
             .materials
             .get(material)
@@ -1264,7 +1294,7 @@ mod tests {
             .unwrap()
             .set_map(Some(alternate));
         recipes.select(&selected).unwrap();
-        let (rebound, rebound_images) = cache.select(&assets, Some(&recipes), None, epochs());
+        let (rebound, rebound_images) = cache.select_recipes(&assets, &recipes, None, epochs());
 
         let bytes = |images: &ExtractedImages, handle| {
             images[&handle]
@@ -1301,6 +1331,47 @@ mod tests {
     }
 
     #[test]
+    fn authored_views_share_their_frozen_images_on_a_warm_selection() {
+        use myth_resources::image::{ImageDimension, PixelFormat};
+
+        let assets = AssetServer::new();
+        let image = assets.images.add(Image::new_dynamic(
+            1,
+            1,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            vec![1, 2, 3, 255],
+        ));
+        let texture = assets.textures.add(Texture::new_2d(None, image));
+        let epochs = [
+            assets.textures.global_version(),
+            assets.images.global_version(),
+        ];
+        let first = Arc::<[_]>::from([texture]);
+        let second = Arc::<[_]>::from([texture]);
+        let mut cache = RetainedTextureSelection::default();
+        let (descriptors, pixels) = cache.select(
+            &assets,
+            MaterialTextureTopology::Authored(Arc::clone(&first)),
+            std::iter::once(texture),
+            None,
+            epochs,
+        );
+        for handles in [first, second] {
+            let (warm_descriptors, warm_pixels) = cache.select(
+                &assets,
+                MaterialTextureTopology::Authored(handles),
+                std::iter::from_fn(|| panic!("warm view revisited material texture handles")),
+                None,
+                epochs,
+            );
+            assert!(Arc::ptr_eq(&descriptors, &warm_descriptors));
+            assert!(Arc::ptr_eq(&pixels, &warm_pixels));
+        }
+    }
+
+    #[test]
     fn retained_texture_selection_tracks_the_lut_without_storage_edits() {
         let assets = AssetServer::new();
         let first = assets.textures.reserve();
@@ -1311,11 +1382,11 @@ mod tests {
         ];
         let recipes = ExtractedMaterialRecipes::default();
         let mut cache = RetainedTextureSelection::default();
-        let (a, _) = cache.select(&assets, Some(&recipes), Some(first), epochs);
-        let (reused, _) = cache.select(&assets, Some(&recipes), Some(first), epochs);
+        let (a, _) = cache.select_recipes(&assets, &recipes, Some(first), epochs);
+        let (reused, _) = cache.select_recipes(&assets, &recipes, Some(first), epochs);
         assert!(Arc::ptr_eq(&a, &reused));
-        let (b, _) = cache.select(&assets, Some(&recipes), Some(second), epochs);
-        let (cleared, _) = cache.select(&assets, Some(&recipes), None, epochs);
+        let (b, _) = cache.select_recipes(&assets, &recipes, Some(second), epochs);
+        let (cleared, _) = cache.select_recipes(&assets, &recipes, None, epochs);
         assert!(a.contains_key(&first) && !a.contains_key(&second));
         assert!(b.contains_key(&second) && !b.contains_key(&first));
         assert!(cleared.is_empty());

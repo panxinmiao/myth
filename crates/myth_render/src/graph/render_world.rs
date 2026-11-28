@@ -8,11 +8,12 @@
 
 use bitflags::bitflags;
 use myth_assets::storage::AssetEntry;
-use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
+use myth_assets::{AssetServer, GeometryHandle, MaterialHandle, TextureHandle};
 use myth_resources::BoundingBox;
 #[cfg(feature = "3dgs")]
 use myth_resources::gaussian_splat::GaussianAsset;
-use myth_resources::material::Material;
+use myth_resources::material::{Material, MaterialType, RenderableMaterialTrait};
+use myth_resources::texture::TextureSource;
 #[cfg(feature = "3dgs")]
 use myth_scene::{GaussianInstance, Scene};
 use myth_scene::{
@@ -21,7 +22,6 @@ use myth_scene::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::Key;
-#[cfg(feature = "3dgs")]
 use std::sync::Arc;
 
 #[cfg(feature = "3dgs")]
@@ -292,6 +292,7 @@ struct RenderWorldDomain {
     material_ref_counts: FxHashMap<MaterialHandle, u32>,
     geometry_stamps: FxHashMap<GeometryHandle, GeometryAuthorityStamp>,
     material_stamps: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
+    material_textures: Option<Arc<[TextureHandle]>>,
     material_refreshes: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
     has_unresolved_assets: bool,
     has_unstable_authority: bool,
@@ -334,6 +335,7 @@ impl RenderWorldDomain {
             material_ref_counts: FxHashMap::default(),
             geometry_stamps: FxHashMap::default(),
             material_stamps: FxHashMap::default(),
+            material_textures: None,
             material_refreshes: FxHashMap::default(),
             has_unresolved_assets: false,
             has_unstable_authority: false,
@@ -446,6 +448,11 @@ impl RenderWorldDomain {
                     preparation.material_revision_fast_hits += 1;
                 }
                 continue;
+            }
+            // Hand-written materials can change their binding list under the
+            // publication gate without changing their pipeline.
+            if matches!(current.data, MaterialType::Custom(_)) {
+                self.material_textures = None;
             }
             expected.validated = None;
             #[cfg(feature = "rdg_bench_support")]
@@ -1035,6 +1042,7 @@ impl RenderWorldDomain {
     }
 
     fn rebuild_asset_stamps(&mut self, records: &[ExtractedRenderItem]) -> bool {
+        self.material_textures = None;
         self.geometry_ref_counts.clear();
         self.material_ref_counts.clear();
         self.geometry_stamps.clear();
@@ -1094,6 +1102,14 @@ impl RenderWorldDomain {
                 self.geometry_stamps.remove(&update.previous_geometry);
             }
             increment_ref_count(&mut self.geometry_ref_counts, record.geometry);
+        }
+        if update.previous_material != record.material
+            || self.material_stamps.get(&record.material).is_none_or(|stamp| {
+                stamp.material_version != record.material_version
+                    || stamp.asset_identity != record.material_asset_identity
+            })
+        {
+            self.material_textures = None;
         }
         if update.previous_material != record.material {
             if decrement_ref_count(&mut self.material_ref_counts, update.previous_material) {
@@ -1341,6 +1357,9 @@ impl RenderWorldDomain {
                 map_retained_bytes::<MaterialHandle, MaterialAuthorityStamp>(&self.material_stamps),
             )
             .saturating_add(map_retained_bytes(&self.material_refreshes))
+            .saturating_add(
+                self.material_textures.as_deref().map_or(0, std::mem::size_of_val),
+            )
             .saturating_add(set_retained_bytes(&self.history_nodes))
             .saturating_add(
                 self.shadow_caster_facts
@@ -1584,6 +1603,52 @@ impl PersistentRenderWorld {
     #[inline]
     pub(crate) const fn has_complete_mesh_membership(&self) -> bool {
         !self.active.has_unresolved_assets && !self.active.has_unstable_authority
+    }
+
+    /// Only a change to material membership or topology requires revisiting the
+    /// unique authored materials. Equal lists can share one image selection
+    /// across views, even if their mesh memberships differ.
+    pub(crate) fn material_texture_handles(&mut self, assets: &AssetServer) -> Arc<[TextureHandle]> {
+        let domain = &mut self.active;
+        if let Some(textures) = &domain.material_textures {
+            return Arc::clone(textures);
+        }
+        let mut textures = FxHashSet::default();
+        let mut complete = true;
+        let handles: Vec<_> = domain.material_stamps.keys().copied().collect();
+        let mut materials = Vec::new();
+        assets.materials.snapshot_batched(&handles, &mut materials);
+        for entry in &materials {
+            let stamp = &domain.material_stamps[&entry.handle()];
+            let Some(owner) = entry.loaded() else {
+                complete = false;
+                continue;
+            };
+            let material = owner.asset();
+            let Some(_publication) = material.try_read_publication() else {
+                complete = false;
+                continue;
+            };
+            if owner.identity() != stamp.asset_identity
+                || owner.version() != stamp.asset_version
+                || material.data.version() != stamp.material_version
+            {
+                complete = false;
+                continue;
+            }
+            material.visit_textures(&mut |source| {
+                if let TextureSource::Asset(handle) = *source {
+                    textures.insert(handle);
+                }
+            });
+        }
+        let mut textures: Vec<_> = textures.into_iter().collect();
+        textures.sort_unstable_by_key(|handle| handle.data().as_ffi());
+        let textures: Arc<[_]> = textures.into();
+        if complete {
+            domain.material_textures = Some(Arc::clone(&textures));
+        }
+        textures
     }
 
     pub(crate) fn material_publication_revision(&self, handle: MaterialHandle) -> Option<u64> {
