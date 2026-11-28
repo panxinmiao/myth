@@ -162,6 +162,7 @@ pub(crate) fn try_update(
     nodes: &mut SlotMap<NodeHandle, Node>,
     cameras: &mut SparseSecondaryMap<NodeHandle, Camera>,
     roots: &[NodeHandle],
+    on_propagated: Option<impl FnMut(NodeHandle)>,
 ) -> Option<TransformUpdateStats> {
     if roots.len() < 2 || nodes.len() < MIN_NODES {
         return None;
@@ -216,6 +217,13 @@ pub(crate) fn try_update(
             let item = &work[index];
             if item.propagated {
                 camera.update_view_projection(&item.node.as_ref().unwrap().transform.world_matrix);
+            }
+        }
+    }
+    if let Some(mut notify) = on_propagated {
+        for (node, &index) in &forest.indices {
+            if work[index].propagated {
+                notify(node);
             }
         }
     }

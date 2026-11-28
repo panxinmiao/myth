@@ -506,12 +506,28 @@ struct RenderPreparationState {
 struct SkinBindingLayout {
     inputs: Option<[SceneStorageStamp; 3]>,
     palettes: Vec<(SkeletonKey, PaletteBinding)>,
+    palettes_by_node: FxHashMap<NodeHandle, Vec<usize>>,
     meshes_by_root: FxHashMap<NodeHandle, Vec<NodeHandle>>,
     has_nested_roots: bool,
 }
 
+impl SkinBindingLayout {
+    fn invalidate_node(&mut self, node: NodeHandle) -> bool {
+        let Some(indices) = self.palettes_by_node.get(&node) else {
+            return false;
+        };
+        for &index in indices {
+            self.palettes[index].1.prepared_version = None;
+        }
+        true
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PaletteBinding {
+    // None until the bound mesh and all joints have been evaluated. Also
+    // detect writes through the public joint buffer's interior-mutable API.
+    prepared_version: Option<u64>,
     node: NodeHandle,
     mode: BindMode,
     bind_matrix_inv: Affine3A,
@@ -1030,6 +1046,7 @@ impl Scene {
             self.render_preparation.skin_layout.inputs = None;
         }
         if flags.contains(SceneMutationFlags::TOPOLOGY) {
+            self.render_preparation.skin_layout.invalidate_node(node);
             #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
             {
                 self.transform_update_state.parallel_forest = None;
@@ -1399,6 +1416,9 @@ impl Scene {
         // An escaping mutable reference can change visibility without using
         // the narrow setter. Keep the event even if the caller only edits TRS.
         self.node_visibility_journal.record(handle);
+        // An escaping reference can edit the cached world matrix directly.
+        self.render_preparation.skeletons_dirty |=
+            self.render_preparation.skin_layout.invalidate_node(handle);
         // A whole Node can be replaced through the escaping reference, even
         // without calling one of the low-level hierarchy setters.
         #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
@@ -2406,6 +2426,13 @@ impl Scene {
             stats.retained_bytes = self.transform_update_state.estimated_retained_bytes();
             return stats;
         }
+        let preparation = &mut self.render_preparation;
+        let has_skin_dependencies = !preparation.skin_layout.palettes_by_node.is_empty();
+        let mut on_propagated = |node| {
+            if has_skin_dependencies {
+                preparation.skeletons_dirty |= preparation.skin_layout.invalidate_node(node);
+            }
+        };
         if self.transform_update_state.full_traversal_required {
             #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
             {
@@ -2416,6 +2443,7 @@ impl Scene {
                 &mut self.cameras,
                 &self.root_nodes,
                 &mut self.transform_update_state.update_stack,
+                on_propagated,
             );
             stats.merge(update);
             stats.full_traversal = true;
@@ -2466,6 +2494,7 @@ impl Scene {
                     self.nodes.inner_mut_for(self.id),
                     &mut self.cameras,
                     &self.transform_update_state.dirty_roots,
+                    has_skin_dependencies.then_some(&mut on_propagated),
                 )
             } else {
                 None
@@ -2478,6 +2507,7 @@ impl Scene {
                     &mut self.cameras,
                     &self.transform_update_state.dirty_roots,
                     &mut self.transform_update_state.update_stack,
+                    &mut on_propagated,
                 )
             });
             stats.merge(update);
@@ -2799,6 +2829,7 @@ impl Scene {
                 palettes.insert(
                     binding.skeleton,
                     PaletteBinding {
+                        prepared_version: None,
                         node: mesh,
                         mode: binding.bind_mode,
                         bind_matrix_inv: binding.bind_matrix_inv,
@@ -2824,6 +2855,21 @@ impl Scene {
             .any(|root| self.skins.contains_key(*root));
         layout.palettes.clear();
         layout.palettes.extend(palettes);
+        layout.palettes_by_node.clear();
+        for (index, &(key, binding)) in layout.palettes.iter().enumerate() {
+            let Some(skeleton) = self.skeleton_pool.get(key) else {
+                continue;
+            };
+            // A joint can drive several palettes. Only the winning attached
+            // binding depends on its mesh transform; detached binds are fixed.
+            let mesh = (binding.mode == BindMode::Attached).then_some(binding.node);
+            for node in skeleton.bones.iter().copied().chain(mesh) {
+                let indices = layout.palettes_by_node.entry(node).or_default();
+                if indices.last() != Some(&index) {
+                    indices.push(index);
+                }
+            }
+        }
         layout.inputs = Some(inputs);
         true
     }
@@ -2878,7 +2924,7 @@ impl Scene {
         #[cfg(feature = "scene_bench_support")]
         let collect_started = profile.as_ref().map(|_| web_time::Instant::now());
         let _rebuild_layout = self.refresh_skin_layout();
-        let palettes = &self.render_preparation.skin_layout.palettes;
+        let palettes = &mut self.render_preparation.skin_layout.palettes;
 
         #[cfg(feature = "scene_bench_support")]
         let compute_started = profile.as_deref_mut().map(|sample| {
@@ -2892,29 +2938,33 @@ impl Scene {
             now
         });
 
-        for &(skeleton_id, binding) in palettes {
-            let Some(node) = self.nodes.get(binding.node) else {
-                continue;
-            };
-            let root_inv = match binding.mode {
-                BindMode::Attached => node.transform.world_matrix.inverse(),
-                BindMode::Detached => binding.bind_matrix_inv,
-            };
+        for (skeleton_id, binding) in palettes {
             if let Some(skeleton) = self
                 .skeleton_pool
                 .inner_mut_for(self.id)
-                .get_mut(skeleton_id)
+                .get_mut(*skeleton_id)
             {
-                #[cfg(feature = "scene_bench_support")]
-                let previous_version = profile.as_ref().map(|_| skeleton.joint_matrices.version());
+                let previous_version = skeleton.joint_matrices.version();
+                if binding.prepared_version == Some(previous_version) {
+                    continue;
+                }
+                let Some(node) = self.nodes.get(binding.node) else {
+                    continue;
+                };
+                let root_inv = match binding.mode {
+                    BindMode::Attached => node.transform.world_matrix.inverse(),
+                    BindMode::Detached => binding.bind_matrix_inv,
+                };
                 skeleton.compute_joint_matrices(&self.nodes, root_inv);
+                let version = skeleton.joint_matrices.version();
+                binding.prepared_version = Some(version);
                 #[cfg(feature = "scene_bench_support")]
                 if let Some(sample) = profile.as_deref_mut() {
                     sample.joints_checked =
                         sample.joints_checked.saturating_add(skeleton.bones.len());
-                    sample.palettes_changed = sample.palettes_changed.saturating_add(usize::from(
-                        previous_version != Some(skeleton.joint_matrices.version()),
-                    ));
+                    sample.palettes_changed = sample
+                        .palettes_changed
+                        .saturating_add(usize::from(previous_version != version));
                 }
                 // Bounds depend on the root bone's current world matrix, not
                 // this mesh binding or the just-computed palette.
@@ -3467,6 +3517,70 @@ mod tests {
                 version
             );
         }
+    }
+
+    #[cfg(feature = "scene_bench_support")]
+    #[test]
+    fn simulation_updates_only_palettes_whose_pose_or_buffer_changed() {
+        let (mut scene, mesh, joint, attached) = prepared_pose_scene();
+        let parent = scene.add_node(Node::new());
+        scene.attach(joint, parent);
+        let mut bind = |joint, mode| {
+            let mesh = scene.add_node(Node::new());
+            let skeleton = scene.add_skeleton(Skeleton::new(
+                "single joint",
+                vec![joint],
+                vec![Affine3A::IDENTITY],
+                0,
+            ));
+            scene.bind_skeleton(mesh, skeleton, mode);
+            skeleton
+        };
+        let detached = bind(joint, BindMode::Detached);
+        let independent = bind(parent, BindMode::Detached);
+        let update = |scene: &mut Scene| {
+            scene.update(&Input::default(), 0.0);
+            scene
+                .latest_scene_update_timings()
+                .unwrap()
+                .skeletons
+                .joints_checked
+        };
+        let translation = |scene: &Scene, key: SkeletonKey| {
+            scene.skeleton_pool[key].joint_matrices.read()[0]
+                .w_axis
+                .truncate()
+        };
+        assert_eq!(update(&mut scene), 3);
+        assert_eq!(update(&mut scene), 0);
+
+        scene.edit_node_transform(joint, |t| t.position = Vec3::X);
+        assert_eq!(update(&mut scene), 2);
+        assert_eq!(translation(&scene, attached), Vec3::X);
+        assert_eq!(translation(&scene, detached), Vec3::X);
+        assert_eq!(translation(&scene, independent), Vec3::ZERO);
+
+        scene.edit_node_transform(mesh, |t| t.position = Vec3::Y);
+        assert_eq!(update(&mut scene), 1);
+        assert_eq!(translation(&scene, attached), Vec3::X - Vec3::Y);
+        assert_eq!(translation(&scene, detached), Vec3::X);
+
+        scene.edit_node_transform(parent, |t| t.position = Vec3::Z);
+        scene.flush_dirty_world_matrices();
+        assert_eq!(update(&mut scene), 3);
+        assert_eq!(translation(&scene, attached), Vec3::X + Vec3::Z - Vec3::Y);
+        assert_eq!(translation(&scene, detached), Vec3::X + Vec3::Z);
+        assert_eq!(translation(&scene, independent), Vec3::Z);
+
+        // Mutable storage can replace the joint list without any transforms moving.
+        scene.skeleton_pool.get_mut(detached).unwrap().bones[0] = mesh;
+        update(&mut scene);
+        assert_eq!(translation(&scene, detached), Vec3::Y);
+
+        // A source-frame reader can edit the public derived buffer directly.
+        scene.skeleton_pool[independent].joint_matrices.write()[0] = glam::Mat4::IDENTITY;
+        assert_eq!(update(&mut scene), 1);
+        assert_eq!(translation(&scene, independent), Vec3::Z);
     }
 
     #[test]

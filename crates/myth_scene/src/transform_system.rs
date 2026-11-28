@@ -248,7 +248,7 @@ pub fn update_hierarchy_iterative(
 ) -> TransformUpdateStats {
     let mut stack: Vec<(NodeHandle, Affine3A, bool)> = Vec::with_capacity(64);
 
-    update_hierarchy_iterative_with_scratch(nodes, cameras, roots, &mut stack)
+    update_hierarchy_iterative_with_scratch(nodes, cameras, roots, &mut stack, |_| {})
 }
 
 pub(crate) fn update_hierarchy_iterative_with_scratch(
@@ -256,6 +256,7 @@ pub(crate) fn update_hierarchy_iterative_with_scratch(
     cameras: &mut SparseSecondaryMap<NodeHandle, Camera>,
     roots: &[NodeHandle],
     stack: &mut Vec<(NodeHandle, Affine3A, bool)>,
+    on_propagated: impl FnMut(NodeHandle),
 ) -> TransformUpdateStats {
     stack.clear();
 
@@ -263,13 +264,14 @@ pub(crate) fn update_hierarchy_iterative_with_scratch(
         stack.push((root_handle, Affine3A::IDENTITY, false));
     }
 
-    update_from_stack(nodes, cameras, stack)
+    update_from_stack(nodes, cameras, stack, on_propagated)
 }
 
 fn update_from_stack(
     nodes: &mut SlotMap<NodeHandle, Node>,
     cameras: &mut SparseSecondaryMap<NodeHandle, Camera>,
     stack: &mut Vec<(NodeHandle, Affine3A, bool)>,
+    mut on_propagated: impl FnMut(NodeHandle),
 ) -> TransformUpdateStats {
     let mut stats = TransformUpdateStats::default();
     while let Some((node_handle, parent_world_matrix, parent_changed)) = stack.pop() {
@@ -282,8 +284,11 @@ fn update_from_stack(
 
             let world_needs_update =
                 update_node(node, parent_world_matrix, parent_changed, &mut stats);
-            if world_needs_update && let Some(camera) = cameras.get_mut(node_handle) {
-                camera.update_view_projection(&node.transform.world_matrix);
+            if world_needs_update {
+                on_propagated(node_handle);
+                if let Some(camera) = cameras.get_mut(node_handle) {
+                    camera.update_view_projection(&node.transform.world_matrix);
+                }
             }
 
             (node.transform.world_matrix, world_needs_update)
@@ -333,7 +338,7 @@ pub fn update_subtrees_iterative(
     roots: &[NodeHandle],
 ) -> TransformUpdateStats {
     let mut stack = Vec::with_capacity(64.max(roots.len()));
-    update_subtrees_iterative_with_scratch(nodes, cameras, roots, &mut stack)
+    update_subtrees_iterative_with_scratch(nodes, cameras, roots, &mut stack, |_| {})
 }
 
 pub(crate) fn update_subtrees_iterative_with_scratch(
@@ -341,6 +346,7 @@ pub(crate) fn update_subtrees_iterative_with_scratch(
     cameras: &mut SparseSecondaryMap<NodeHandle, Camera>,
     roots: &[NodeHandle],
     stack: &mut Vec<(NodeHandle, Affine3A, bool)>,
+    on_propagated: impl FnMut(NodeHandle),
 ) -> TransformUpdateStats {
     stack.clear();
     for &root_handle in roots.iter().rev() {
@@ -351,7 +357,7 @@ pub(crate) fn update_subtrees_iterative_with_scratch(
             .map_or(Affine3A::IDENTITY, |parent| parent.transform.world_matrix);
         stack.push((root_handle, parent_world, false));
     }
-    update_from_stack(nodes, cameras, stack)
+    update_from_stack(nodes, cameras, stack, on_propagated)
 }
 
 /// Latches current world matrices into the legacy previous-world cache for a
