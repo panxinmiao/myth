@@ -87,6 +87,14 @@ struct MaterialGeneration {
     publication_revision: u64,
 }
 
+impl MaterialGeneration {
+    fn same_pipeline(self, other: Self) -> bool {
+        self.storage_identity == other.storage_identity
+            && self.storage_version == other.storage_version
+            && self.pipeline_version == other.pipeline_version
+    }
+}
+
 struct ExtractedMaterial {
     generation: MaterialGeneration,
     recipe: PlannedMaterialRecipe,
@@ -134,6 +142,7 @@ impl ExtractedMaterialRecipes {
             self.topology_revision += 1;
             Arc::make_mut(&mut self.entries).retain(|h, _| materials.contains_key(h));
         }
+        let mut topology = Vec::new();
         for (&handle, snapshot) in materials {
             let loaded = snapshot
                 .loaded()
@@ -188,7 +197,7 @@ impl ExtractedMaterialRecipes {
                 self.shared_refreshes += 1;
                 continue;
             }
-            let mut topology = Vec::new();
+            topology.clear();
             material
                 .data
                 .visit_textures(&mut |source| topology.push(*source));
@@ -199,13 +208,19 @@ impl ExtractedMaterialRecipes {
                 return Err("material reads an attachment owned by another view".into());
             }
             drop(publication);
+            // A content-only edit needs fresh binding bytes but keeps the shader and raster state.
+            let pipeline = self
+                .entries
+                .get(&handle)
+                .filter(|entry| entry.generation.same_pipeline(generation))
+                .map(|entry| Arc::clone(entry.recipe.pipeline_snapshot()));
             let mut recipe = PlannedMaterialRecipe::new();
             recipe
                 .capture(
                     material,
                     generation.pipeline_version,
                     &topology,
-                    None,
+                    pipeline,
                     None,
                     None,
                 )
@@ -1213,6 +1228,67 @@ mod tests {
             owned.morph_position_bytes().unwrap(),
             bytemuck::bytes_of(&[0.25_f32, 0.0, 0.0])
         );
+    }
+
+    #[test]
+    fn material_selection_reuses_only_the_registered_pipeline_generation() {
+        use myth_resources::material::AlphaMode;
+
+        let storage = AssetStorage::<MaterialHandle, Material>::new();
+        let handle = storage.add(UnlitMaterial::new(glam::Vec4::ONE));
+        let selected = select(&storage, std::iter::once(handle));
+        let mut recipes = ExtractedMaterialRecipes::default();
+        recipes.select(&selected).unwrap();
+        let pending = Arc::clone(&recipes.entries);
+        let before = &pending[&handle].recipe;
+        let uniform = before.extracted_primary_uniform().unwrap().clone();
+
+        let material = storage.get(handle).unwrap();
+        let unlit = material.as_unlit().unwrap();
+        unlit.set_color(glam::Vec4::ZERO);
+        let writing = material.publication_gate().write();
+        assert!(recipes.select(&selected).is_err());
+        assert!(Arc::ptr_eq(&pending, &recipes.entries));
+        drop(writing);
+        recipes.select(&selected).unwrap();
+        let edited = &recipes.entries[&handle].recipe;
+        assert!(Arc::ptr_eq(
+            before.pipeline_snapshot(),
+            edited.pipeline_snapshot()
+        ));
+        assert!(edited.extracted_primary_uniform().unwrap().version > uniform.version);
+        assert_eq!(before.extracted_primary_uniform().unwrap(), &uniform);
+
+        unlit.set_alpha_mode(AlphaMode::Blend);
+        recipes.select(&selected).unwrap();
+        let changed = Arc::clone(recipes.entries[&handle].recipe.pipeline_snapshot());
+        assert!(!Arc::ptr_eq(before.pipeline_snapshot(), &changed));
+        assert_eq!(changed.settings().alpha_mode, AlphaMode::Blend);
+        assert_eq!(
+            before.pipeline_snapshot().settings().alpha_mode,
+            AlphaMode::Opaque
+        );
+
+        let pipeline_epoch = recipes.entries[&handle].generation.pipeline_version;
+        storage.insert_ready(
+            handle,
+            UnlitMaterial::new(glam::Vec4::ONE).with_alpha_mode(AlphaMode::Mask),
+        );
+        let replacement = select(&storage, std::iter::once(handle));
+        recipes.select(&replacement).unwrap();
+        let replacement = &recipes.entries[&handle];
+        assert_eq!(replacement.generation.pipeline_version, pipeline_epoch);
+        let replaced = &replacement.recipe;
+        assert!(!Arc::ptr_eq(&changed, replaced.pipeline_snapshot()));
+        assert_eq!(
+            replaced.pipeline_snapshot().settings().alpha_mode,
+            AlphaMode::Mask
+        );
+        assert_ne!(uniform.id, replaced.extracted_primary_uniform().unwrap().id);
+        storage.remove(handle);
+        recipes.select(&Default::default()).unwrap();
+        assert!(recipes.entries.is_empty());
+        assert_eq!(before.extracted_primary_uniform().unwrap(), &uniform);
     }
 
     #[test]
