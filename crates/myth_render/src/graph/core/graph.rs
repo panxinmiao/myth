@@ -3389,6 +3389,8 @@ impl<'a> RenderGraph<'a> {
     /// ordinary drawing is their fallback. Generated mips are an explicit
     /// dependency of the returned node. `desc().format` is the actual sampled
     /// color-space format, not an unqualified underlying storage format.
+    /// If this import conflicts with a texture or image generation already
+    /// selected by the view, prepare observes an unavailable external input.
     pub fn import_texture_asset(
         &mut self,
         name: &'static str,
@@ -3396,20 +3398,27 @@ impl<'a> RenderGraph<'a> {
         handle: myth_assets::TextureHandle,
     ) -> Option<super::AssetTextureRead> {
         let snapshot = crate::core::gpu::snapshot_asset_texture(assets, handle)?;
-        let imported = self.import_asset_texture(name, snapshot);
-        let import = self.storage.resources[imported.index() as usize]
-            .asset_texture_import_id()
-            .expect("Asset Texture import must retain its logical backing");
-        let owner_plan = self.storage.asset_texture_imports.entry(import).owner_plan;
-        if let Some(ready) = owner_plan.and_then(|owner| self.planned_asset_texture_ready(owner)) {
-            // Canonical consumers already chose this snapshot's sampling-ready
-            // version. A warm root must stay a read: introducing a redundant
-            // mip write after its existing readers would form an SSA WAR cycle
-            // with an early-color pass that precedes those same readers.
-            return Some(super::AssetTextureRead {
-                node: ready,
-                snapshot,
-            });
+        let imported = self.import_asset_texture_with_owner(name, snapshot, None, Some(assets));
+        if let Some(plan) = self.storage.asset_texture_plans.id(handle)
+            && self.storage.asset_texture_plans.state(plan)
+                .is_some_and(|state| state.ready == Some(snapshot))
+        {
+            let import = self.storage.resources[imported.index() as usize]
+                .asset_texture_import_id()
+                .expect("live texture import must retain its logical backing");
+            let node = if let Some(checked) = self.storage.asset_texture_imports.checked_read(import) {
+                checked
+            } else {
+                let (selected, _) = self.import_selected_texture_asset(name, handle)?;
+                let checked = self.add_pass("Asset_Texture_Live_Read", |builder| {
+                    builder.read_texture(selected.node());
+                    let checked = builder.mutate_texture(imported, "Checked_Asset_Texture");
+                    (super::asset_texture::LiveTextureRead, checked)
+                });
+                self.storage.asset_texture_imports.use_selected_texture(import, plan, checked);
+                checked
+            };
+            return Some(super::AssetTextureRead { node, snapshot });
         }
         let node = crate::graph::passes::mipmap::MipmapFeature::add_asset_texture_to_graph_raw(
             self,
@@ -3465,7 +3474,7 @@ impl<'a> RenderGraph<'a> {
         name: &'static str,
         snapshot: AssetTextureSnapshot,
     ) -> TextureNodeId {
-        self.import_asset_texture_with_owner(name, snapshot, None)
+        self.import_asset_texture_with_owner(name, snapshot, None, None)
     }
 
     /// Import an exact Asset Texture through the canonical retained-owner
@@ -3485,7 +3494,7 @@ impl<'a> RenderGraph<'a> {
             Some(snapshot),
             "planned Asset Texture import disagrees with its retained owner"
         );
-        self.import_asset_texture_with_owner(name, snapshot, Some(owner_plan))
+        self.import_asset_texture_with_owner(name, snapshot, Some(owner_plan), None)
     }
 
     fn import_asset_texture_with_owner(
@@ -3493,12 +3502,13 @@ impl<'a> RenderGraph<'a> {
         name: &'static str,
         snapshot: AssetTextureSnapshot,
         owner_plan: Option<AssetTextureBatchId>,
+        live_source: Option<&myth_assets::AssetServer>,
     ) -> TextureNodeId {
         self.assert_topology_mutable();
         let desc = snapshot_texture_desc(snapshot);
         let existing = owner_plan
             .and_then(|owner_plan| self.storage.asset_texture_imports.find_planned(owner_plan))
-            .or_else(|| self.storage.asset_texture_imports.find(snapshot));
+            .or_else(|| self.storage.asset_texture_imports.find(snapshot, live_source.is_some()));
         if let Some(id) = existing {
             let entry = self.storage.asset_texture_imports.entry(id);
             assert_eq!(
@@ -3529,7 +3539,7 @@ impl<'a> RenderGraph<'a> {
         ));
         self.storage
             .asset_texture_imports
-            .insert(import_id, node, snapshot, owner_plan);
+            .insert(import_id, node, snapshot, owner_plan, live_source);
         node
     }
 

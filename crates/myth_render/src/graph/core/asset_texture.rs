@@ -173,9 +173,24 @@ pub(crate) struct AssetTextureImportEntry {
     /// Canonical graph-attempt owner plan. Built-in production imports always
     /// carry this ID so post-DPE preparation never reopens AssetStorage.
     pub(crate) owner_plan: Option<AssetTextureBatchId>,
+    // Explicit imports must still match their caller's live storage after DPE.
+    live_source: Option<Box<LiveTextureImport>>,
     mip_ready: Option<TextureNodeId>,
     materialization: OnceLock<AssetTextureMaterialization>,
     mipmaps_encoded: AtomicBool,
+}
+
+struct LiveTextureImport {
+    source: AssetServer,
+    selected: Option<(AssetTextureBatchId, TextureNodeId)>,
+}
+
+/// Joins a checked live import to the selected view's sampling-ready mip
+/// version. This pass only declares dependencies; it records no GPU commands.
+pub(crate) struct LiveTextureRead;
+
+impl super::PassNode<'_> for LiveTextureRead {
+    fn execute(&self, _: &super::ExecuteContext<'_>, _: &mut wgpu::CommandEncoder) {}
 }
 
 impl AssetTextureImportEntry {
@@ -183,11 +198,16 @@ impl AssetTextureImportEntry {
         node: TextureNodeId,
         snapshot: AssetTextureSnapshot,
         owner_plan: Option<AssetTextureBatchId>,
+        live_source: Option<&AssetServer>,
     ) -> Self {
         Self {
             node,
             snapshot,
             owner_plan,
+            live_source: live_source.map(|source| Box::new(LiveTextureImport {
+                source: source.clone(),
+                selected: None,
+            })),
             mip_ready: None,
             materialization: OnceLock::new(),
             mipmaps_encoded: AtomicBool::new(false),
@@ -198,7 +218,7 @@ impl AssetTextureImportEntry {
 /// GraphStorage-owned lookup and frame slots for logical asset imports.
 pub(crate) struct AssetTextureImportStore {
     entries: Vec<AssetTextureImportEntry>,
-    lookup: FxHashMap<AssetTextureLookupKey, AssetTextureImportId>,
+    lookup: FxHashMap<(AssetTextureLookupKey, bool), AssetTextureImportId>,
     /// Dense canonical-plan join. Repeated shadow/material/skybox consumers
     /// avoid re-hashing the complete snapshot and re-querying mip residency.
     planned: Vec<Option<PlannedAssetTextureImport>>,
@@ -316,9 +336,13 @@ impl AssetTextureImportStore {
     }
 
     #[must_use]
-    pub(crate) fn find(&self, snapshot: AssetTextureSnapshot) -> Option<AssetTextureImportId> {
+    pub(crate) fn find(
+        &self,
+        snapshot: AssetTextureSnapshot,
+        live: bool,
+    ) -> Option<AssetTextureImportId> {
         self.lookup
-            .get(&AssetTextureLookupKey::from(snapshot))
+            .get(&(AssetTextureLookupKey::from(snapshot), live))
             .copied()
     }
 
@@ -365,6 +389,7 @@ impl AssetTextureImportStore {
         node: TextureNodeId,
         snapshot: AssetTextureSnapshot,
         owner_plan: Option<AssetTextureBatchId>,
+        live_source: Option<&AssetServer>,
     ) {
         assert_eq!(
             id.index(),
@@ -373,10 +398,10 @@ impl AssetTextureImportStore {
         );
         let old = self
             .lookup
-            .insert(AssetTextureLookupKey::from(snapshot), id);
+            .insert((AssetTextureLookupKey::from(snapshot), live_source.is_some()), id);
         assert!(old.is_none(), "asset texture import key registered twice");
         self.entries
-            .push(AssetTextureImportEntry::new(node, snapshot, owner_plan));
+            .push(AssetTextureImportEntry::new(node, snapshot, owner_plan, live_source));
         if let Some(owner_plan) = owner_plan {
             self.bind_owner_plan(id, owner_plan);
         }
@@ -427,6 +452,20 @@ impl AssetTextureImportStore {
         self.entries
             .get(id.index())
             .expect("asset texture import ID is out of bounds")
+    }
+
+    pub(crate) fn use_selected_texture(
+        &mut self,
+        id: AssetTextureImportId,
+        plan: AssetTextureBatchId,
+        checked: TextureNodeId,
+    ) {
+        let live = self.entries[id.index()].live_source.as_mut().expect("live texture import");
+        live.selected = Some((plan, checked));
+    }
+
+    pub(crate) fn checked_read(&self, id: AssetTextureImportId) -> Option<TextureNodeId> {
+        self.entry(id).live_source.as_ref()?.selected.map(|(_, checked)| checked)
     }
 
     /// Return the unique mip-ready alias registered for this lazy import.
@@ -501,6 +540,7 @@ impl AssetTextureImportStore {
         #[cfg(feature = "rdg_bench_support")]
         let selection_started = asset_texture_bench_start();
 
+        let mut live_sources = smallvec::SmallVec::<[AssetTextureImportId; 4]>::new();
         for index in 0..self.entries.len() {
             let id = AssetTextureImportId::from_index(index);
             let entry = &self.entries[index];
@@ -510,6 +550,10 @@ impl AssetTextureImportStore {
                 continue;
             }
 
+            if entry.live_source.is_some() {
+                live_sources.push(id);
+                continue;
+            }
             let Some(owner_plan) = entry.owner_plan else {
                 // The generic import API is retained for isolated graph tests.
                 // All built-in production imports carry an owner plan.
@@ -686,6 +730,38 @@ impl AssetTextureImportStore {
             }
         }
 
+        // A live import has its own availability and mip dependency. Matching
+        // generations reuse the physical texture just published by the view.
+        for id in live_sources {
+            let entry = &self.entries[id.index()];
+            let live = entry.live_source.as_deref().unwrap();
+            let result = if let Some((plan, _)) = live.selected {
+                // The declared read keeps the canonical producer alive. Validate
+                // the caller's source but never upload or generate its mips twice.
+                let current = crate::core::gpu::snapshot_asset_texture(
+                    &live.source,
+                    entry.snapshot.texture_handle,
+                ) == Some(entry.snapshot);
+                let canonical = self.find_planned(plan).unwrap();
+                let texture = self.entry(canonical).materialization.get()
+                    .filter(|_| current)
+                    .and_then(|result| result.texture.clone());
+                AssetTextureMaterialization {
+                    texture,
+                    mipmap_request: None,
+                }
+            } else if owner_plans.allows_live_snapshot(entry.snapshot) {
+                resource_manager.materialize_asset_texture_for_graph(&live.source, entry.snapshot)
+            } else {
+                AssetTextureMaterialization::unavailable()
+            };
+            #[cfg(feature = "rdg_bench_support")]
+            {
+                bench.generic_logical_imports += 1;
+                bench.unavailable_logical_imports += u64::from(result.texture.is_none());
+            }
+            assert!(entry.materialization.set(result).is_ok());
+        }
         #[cfg(feature = "rdg_bench_support")]
         asset_texture_bench_merge(bench);
         self.candidate_current.clear();

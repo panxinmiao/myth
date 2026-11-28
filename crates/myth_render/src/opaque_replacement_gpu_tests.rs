@@ -971,19 +971,26 @@ mod opaque_replacement_contract {
     fn before_opaque_exact_replacement_loads_color_copies_mips_and_falls_back() {
         let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
         let assets = AssetServer::new();
-        let image = assets.images.add(Image::new(
+        let image = assets.images.add(Image::new_dynamic(
             4,
             4,
             1,
             ImageDimension::D2,
             PixelFormat::Rgba8Unorm,
-            Some([8u8, 32, 224, 255].repeat(16)),
+            [8u8, 32, 224, 255].repeat(16),
         ));
-        let mut texture = Texture::new_2d(Some("copy source contract"), image);
-        texture.color_space = ColorSpace::Linear;
-        texture.generate_mipmaps = true;
-        texture.copy_source = true;
-        let texture = assets.textures.add(texture);
+        let make_texture = || {
+            let mut texture = Texture::new_2d(Some("copy source contract"), image);
+            texture.color_space = ColorSpace::Linear;
+            texture.generate_mipmaps = true;
+            texture.copy_source = true;
+            assets.textures.add(texture)
+        };
+        let witness_texture = make_texture();
+        let alias = make_texture();
+        let texture = make_texture();
+        let external = std::cell::Cell::new(texture);
+        let edit_before_import = std::cell::Cell::new(false);
         let mut scene = Scene::new();
         scene
             .background
@@ -1049,8 +1056,11 @@ mod opaque_replacement_contract {
                 .unwrap()
                 .with_opaque_draw_replacement(cohort)
                 .add_custom_pass(HookStage::BeforeOpaque, |graph, cursor| {
+                    if edit_before_import.replace(false) {
+                        assets.images.update_dynamic_data(image, &[2u8, 224, 8, 255].repeat(16)).unwrap();
+                    }
                     let source = graph
-                        .import_texture_asset("contract exact asset", &assets, texture)
+                        .import_texture_asset("contract exact asset", &assets, external.get())
                         .unwrap();
                     assert_eq!(source.mip_count(), 3);
                     assert_eq!(source.desc().format, wgpu::TextureFormat::Rgba8Unorm);
@@ -1223,6 +1233,12 @@ mod opaque_replacement_contract {
         );
         let (missing, _) = run(&mut renderer, &state, &mut scene, exact, true, None, true);
         red(pixel(&missing, 64, 64));
+        let witness = pixel(&baseline, 101, 64);
+        blue(witness);
+        assert_eq!(
+            pixel(&missing, 101, 64), witness,
+            "explicit import drift must preserve the ordinary mesh's selected image"
+        );
         assert_eq!(
             pixel(&missing, 8, 8)[2],
             0,
@@ -1237,5 +1253,44 @@ mod opaque_replacement_contract {
             "OPAQUE_REPLACEMENT_CONTRACT encoded={} confirmed={} copied_mips={} rejected={} shared_asset_view=true leaf_unchanged=true",
             state.encoded, state.confirmed, state.copies, state.rejected
         );
+        drop(state);
+
+        // The external pass can observe a newer image before it registers its
+        // read. It must not upload those pixels over the ordinary mesh's lease,
+        // even when a different texture descriptor points to the same image.
+        assets.materials.get(witness_material).unwrap().as_unlit().unwrap().set_map(Some(witness_texture));
+        external.set(witness_texture);
+        {
+            let mut cold = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+            let state = Mutex::new(State::default());
+            let (pixels, _) = run(&mut cold, &state, &mut scene, exact, false, None, false);
+            red(pixel(&pixels, 64, 64));
+            blue(pixel(&pixels, 8, 8)); // Replacement samples the last mip.
+            assert_eq!(pixel(&pixels, 101, 64), witness);
+            let graph = &cold.context.as_ref().unwrap().graph_storage;
+            let queue: Vec<_> = graph.execution_queue.iter().map(|&id| &graph.passes[id]).collect();
+            let mip = "Asset_Texture_Mipmap_Generation";
+            let position = |name| queue.iter().position(|pass| pass.name == name).unwrap();
+            assert_eq!(queue.iter().filter(|pass| pass.name == mip).count(), 1);
+            assert!(position(mip) < position("Replacement_Contract"));
+            assert!(position(mip) < position("Opaque_Pass"));
+            eprintln!("EXPLICIT_COLD single_mip={} replacement={} opaque={}",
+                position(mip), position("Replacement_Contract"), position("Opaque_Pass"));
+        }
+        for external_texture in [witness_texture, alias] {
+            let state = Mutex::new(State::default());
+            assets.images.update_dynamic_data(image, &[8u8, 32, 224, 255].repeat(16)).unwrap();
+            external.set(external_texture);
+            edit_before_import.set(true);
+            let (conflict, _) = run(&mut renderer, &state, &mut scene, exact, true, None, false);
+            red(pixel(&conflict, 64, 64));
+            assert_eq!(pixel(&conflict, 101, 64), witness);
+            let (next, _) = run(&mut renderer, &state, &mut scene, exact, true, None, false);
+            for px in [pixel(&next, 64, 64), pixel(&next, 101, 64)] {
+                assert!(px[1] > px[2].saturating_add(20), "expected the new green image: {px:?}");
+            }
+            let state = state.lock().unwrap();
+            assert_eq!((state.confirmed, state.rejected), (1, 1));
+        }
     }
 }

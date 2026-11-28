@@ -382,6 +382,7 @@ pub(crate) struct TextureImageLease {
 }
 
 /// Physical result produced by live asset materialization.
+#[derive(Clone)]
 pub(crate) struct MaterializedAssetTexture {
     pub(crate) view: Tracked<wgpu::TextureView>,
     pub(crate) generation_key: PhysicalImageGenerationKey,
