@@ -188,6 +188,9 @@ fn rdg_render_world_rebuild_reason(
         RenderWorldFullRebuildReason::TopologyChanged => {
             RdgRenderWorldRebuildReason::TopologyChanged
         }
+        RenderWorldFullRebuildReason::SourceLayoutChanged => {
+            RdgRenderWorldRebuildReason::SourceLayoutChanged
+        }
         RenderWorldFullRebuildReason::AssetAuthorityDrift => {
             RdgRenderWorldRebuildReason::AssetAuthorityDrift
         }
@@ -1212,6 +1215,7 @@ fn render_world_snapshot(
         render_items_updated: render_world_stats.items_updated,
         render_items_removed: render_world_stats.items_removed,
         render_items_rebuilt: render_world_stats.items_rebuilt,
+        render_items_relocated: render_world_stats.items_relocated,
         shadow_casters_examined: render_world_stats.shadow_casters_examined,
         shadow_aggregate_rebuilt: render_world_stats.shadow_union_rebuilt,
         submitted_history_settled: render_world_stats.submitted_history_settled,

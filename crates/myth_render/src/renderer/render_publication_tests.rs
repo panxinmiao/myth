@@ -15,6 +15,7 @@ mod render_publication {
 
     include!("mesh_backend_publication_tests.rs");
     include!("ordinary_image_publication_tests.rs");
+    include!("visibility_membership_tests.rs");
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]

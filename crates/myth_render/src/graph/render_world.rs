@@ -32,6 +32,8 @@ use super::gpu_driven_policy::{GpuDrivenWorkloadSynopsis, mix64};
 
 const MAX_RETAINED_RENDER_WORLD_CHANGES: usize = 262_144;
 
+mod membership;
+
 bitflags! {
     /// Render-world facts changed for one stable dense source.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,6 +58,7 @@ pub(crate) enum RenderWorldFullRebuildReason {
     SceneCursorOrIdentityDrift,
     SceneUntrackedHierarchy,
     TopologyChanged,
+    SourceLayoutChanged,
     AssetAuthorityDrift,
     AssetEpochFallback,
     GpuFactsUpgrade,
@@ -118,6 +121,19 @@ struct GeometryAuthorityStamp {
     gpu_facts_valid: bool,
 }
 
+impl GeometryAuthorityStamp {
+    fn agrees_with(&self, observed: &Self) -> bool {
+        if self.gpu_facts_valid && observed.gpu_facts_valid {
+            return self == observed;
+        }
+        self.asset_version == observed.asset_version
+            && self.asset_identity == observed.asset_identity
+            && self.topology == observed.topology
+            && self.has_morph_targets == observed.has_morph_targets
+            && self.has_instanced_attributes == observed.has_instanced_attributes
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct MaterialAuthorityStamp {
     asset_version: u32,
@@ -164,7 +180,19 @@ impl Eq for MaterialAuthorityStamp {}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ShadowCasterFact {
+    node: NodeHandle,
+    casts: bool,
     bounds: Option<BoundingBox>,
+}
+
+impl ShadowCasterFact {
+    fn from_item(item: &ExtractedRenderItem) -> Self {
+        Self {
+            node: item.node_handle,
+            casts: item.cast_shadows,
+            bounds: conservative_shadow_bounds(item),
+        }
+    }
 }
 
 impl ItemSynopsisContribution {
@@ -251,6 +279,7 @@ pub(crate) struct RenderWorldSyncStats {
     pub(crate) items_updated: u32,
     pub(crate) items_removed: u32,
     pub(crate) items_rebuilt: u32,
+    pub(crate) items_relocated: u32,
     pub(crate) shadow_casters_examined: u32,
     pub(crate) shadow_union_rebuilt: bool,
     pub(crate) submitted_history_settled: u32,
@@ -714,7 +743,10 @@ impl RenderWorldDomain {
             self.last_stats.asset_epoch_fallback = true;
             self.last_stats.full_rebuild_reason = RenderWorldFullRebuildReason::AssetAuthorityDrift;
         }
-        self.rebuild_shadow_union(records);
+        self.shadow_caster_facts.clear();
+        self.shadow_caster_facts
+            .extend(records.iter().map(ShadowCasterFact::from_item));
+        let shadow_casters_examined = self.reduce_shadow_union();
         self.rebuild_history_sources(records);
         self.advance_revision();
         self.mark_full_rebuild();
@@ -727,10 +759,8 @@ impl RenderWorldDomain {
         self.last_stats.items_removed =
             u32::try_from(previous_item_count.saturating_sub(retained_item_count))
                 .unwrap_or(u32::MAX);
-        self.last_stats.shadow_casters_examined = self
-            .shadow_caster_count(records)
-            .try_into()
-            .unwrap_or(u32::MAX);
+        self.last_stats.shadow_casters_examined =
+            shadow_casters_examined.try_into().unwrap_or(u32::MAX);
         self.last_stats.shadow_union_rebuilt = true;
         self.finish_stats(records);
         self.commit_scene_cursor();
@@ -791,16 +821,8 @@ impl RenderWorldDomain {
                 stamp.gpu_facts_valid = false;
             }
         }
-        let shadow_union_update = self.update_shadow_union(records, changed_nodes);
-        #[cfg(feature = "3dgs")]
-        let (shadow_union_rebuilt, shadow_casters_examined) = if self.gaussian_shadow_union_dirty {
-            self.rebuild_shadow_union(records);
-            (true, self.shadow_caster_count(records))
-        } else {
-            shadow_union_update
-        };
-        #[cfg(not(feature = "3dgs"))]
-        let (shadow_union_rebuilt, shadow_casters_examined) = shadow_union_update;
+        let (shadow_union_rebuilt, shadow_casters_examined) =
+            self.update_shadow_union(records, changed_nodes);
         self.last_stats.item_count = u32::try_from(records.len()).unwrap_or(u32::MAX);
         self.last_stats.items_examined = u32::try_from(items_examined).unwrap_or(u32::MAX);
         self.last_stats.items_updated = u32::try_from(changed_nodes.len()).unwrap_or(u32::MAX);
@@ -1132,31 +1154,32 @@ impl RenderWorldDomain {
         }
     }
 
-    fn rebuild_shadow_union(&mut self, records: &[ExtractedRenderItem]) {
-        self.shadow_caster_facts.clear();
-        self.shadow_caster_facts.reserve(records.len());
+    // All membership and transform changes have already updated the per-source
+    // facts, including their dense addresses. An extremum can be lost without
+    // invalidating any surviving caster's conservative bounds.
+    fn reduce_shadow_union(&mut self) -> usize {
         self.shadow_caster_bounds_union = None;
         self.shadow_extrema_nodes = [None; 6];
-        for record in records {
-            let fact = ShadowCasterFact {
-                bounds: conservative_shadow_bounds(record),
-            };
-            self.shadow_caster_facts.push(fact);
+        let mut examined = 0;
+        for index in 0..self.shadow_caster_facts.len() {
+            let fact = self.shadow_caster_facts[index];
+            examined += usize::from(fact.casts);
             if let Some(bounds) = fact.bounds {
-                self.expand_shadow_union(record.node_handle, bounds);
-            }
-        }
-        #[cfg(feature = "3dgs")]
-        for index in 0..self.gaussian_instances.len() {
-            let instance = &self.gaussian_instances[index];
-            if let Some(bounds) = conservative_gaussian_shadow_bounds(instance) {
-                self.expand_shadow_union(instance.node_handle, bounds);
+                self.expand_shadow_union(fact.node, bounds);
             }
         }
         #[cfg(feature = "3dgs")]
         {
+            for index in 0..self.gaussian_instances.len() {
+                let instance = &self.gaussian_instances[index];
+                if let Some(bounds) = conservative_gaussian_shadow_bounds(instance) {
+                    examined += 1;
+                    self.expand_shadow_union(instance.node_handle, bounds);
+                }
+            }
             self.gaussian_shadow_union_dirty = false;
         }
+        examined
     }
 
     fn update_shadow_union(
@@ -1164,8 +1187,7 @@ impl RenderWorldDomain {
         records: &[ExtractedRenderItem],
         changed_nodes: &[RenderWorldSourceUpdate],
     ) -> (bool, usize) {
-        let mut rebuild = false;
-        let mut examined = 0usize;
+        let mut examined = 0;
         for &RenderWorldSourceUpdate { node, flags, .. } in changed_nodes {
             if !flags
                 .intersects(RenderWorldChangeFlags::TRANSFORM | RenderWorldChangeFlags::FIXED_STATE)
@@ -1175,99 +1197,62 @@ impl RenderWorldDomain {
             let Some(source) = self.source_for_node(node) else {
                 continue;
             };
-            let old = self
-                .shadow_caster_facts
-                .get(source.index())
-                .copied()
-                .unwrap_or_default();
-            let new = records
-                .get(source.index())
-                .and_then(conservative_shadow_bounds);
-            if shadow_bounds_eq(old.bounds, new) {
+            let next = ShadowCasterFact::from_item(&records[source.index()]);
+            let old = std::mem::replace(&mut self.shadow_caster_facts[source.index()], next);
+            if shadow_bounds_eq(old.bounds, next.bounds) {
                 continue;
             }
-            if old.bounds.is_some() || new.is_some() {
-                examined = examined.saturating_add(1);
+            examined += 1;
+            if old.bounds.is_some() {
+                self.invalidate_shadow_extrema(node, next.bounds);
             }
-            if let Some(old_bounds) = old.bounds {
-                for (axis, contributor) in self.shadow_extrema_nodes.iter().enumerate() {
-                    if *contributor != Some(node) {
-                        continue;
-                    }
-                    let contracted = new.is_none_or(|new_bounds| match axis {
-                        0 => new_bounds.min.x > old_bounds.min.x,
-                        1 => new_bounds.min.y > old_bounds.min.y,
-                        2 => new_bounds.min.z > old_bounds.min.z,
-                        3 => new_bounds.max.x < old_bounds.max.x,
-                        4 => new_bounds.max.y < old_bounds.max.y,
-                        _ => new_bounds.max.z < old_bounds.max.z,
-                    });
-                    rebuild |= contracted;
-                }
-            }
-            if let Some(slot) = self.shadow_caster_facts.get_mut(source.index()) {
-                slot.bounds = new;
-            }
-            if !rebuild && let Some(new_bounds) = new {
-                self.expand_shadow_union(node, new_bounds);
+            if let Some(bounds) = next.bounds {
+                self.expand_shadow_union(node, bounds);
             }
         }
-
-        if rebuild {
-            self.rebuild_shadow_union(records);
-            (true, self.shadow_caster_count(records))
+        let missing =
+            self.shadow_caster_bounds_union.is_some() && self.shadow_extrema_nodes.contains(&None);
+        #[cfg(feature = "3dgs")]
+        let missing = missing || self.gaussian_shadow_union_dirty;
+        if missing {
+            (true, self.reduce_shadow_union())
         } else {
             (false, examined)
         }
     }
 
-    fn shadow_caster_count(&self, records: &[ExtractedRenderItem]) -> usize {
-        let mesh_count = records.iter().filter(|item| item.cast_shadows).count();
-        #[cfg(feature = "3dgs")]
-        {
-            mesh_count.saturating_add(
-                self.gaussian_instances
-                    .iter()
-                    .filter(|instance| conservative_gaussian_shadow_bounds(instance).is_some())
-                    .count(),
-            )
+    // An inserted or moved caster can still supply the same extremum later
+    // in this publication, before the final aggregate is needed.
+    fn invalidate_shadow_extrema(&mut self, node: NodeHandle, new: Option<BoundingBox>) {
+        let Some(current) = self.shadow_caster_bounds_union else {
+            return;
+        };
+        for axis in 0..3 {
+            if self.shadow_extrema_nodes[axis] == Some(node)
+                && new.is_none_or(|bounds| bounds.min[axis] > current.min[axis])
+            {
+                self.shadow_extrema_nodes[axis] = None;
+            }
+            if self.shadow_extrema_nodes[axis + 3] == Some(node)
+                && new.is_none_or(|bounds| bounds.max[axis] < current.max[axis])
+            {
+                self.shadow_extrema_nodes[axis + 3] = None;
+            }
         }
-        #[cfg(not(feature = "3dgs"))]
-        mesh_count
     }
 
     fn expand_shadow_union(&mut self, node: NodeHandle, bounds: BoundingBox) {
-        let Some(current) = self.shadow_caster_bounds_union else {
-            self.shadow_caster_bounds_union = Some(bounds);
-            self.shadow_extrema_nodes.fill(Some(node));
-            return;
-        };
-        let mut next = current;
-        if bounds.min.x < next.min.x {
-            next.min.x = bounds.min.x;
-            self.shadow_extrema_nodes[0] = Some(node);
+        let current = self.shadow_caster_bounds_union.get_or_insert(bounds);
+        for axis in 0..3 {
+            if bounds.min[axis] <= current.min[axis] {
+                current.min[axis] = bounds.min[axis];
+                self.shadow_extrema_nodes[axis] = Some(node);
+            }
+            if bounds.max[axis] >= current.max[axis] {
+                current.max[axis] = bounds.max[axis];
+                self.shadow_extrema_nodes[axis + 3] = Some(node);
+            }
         }
-        if bounds.min.y < next.min.y {
-            next.min.y = bounds.min.y;
-            self.shadow_extrema_nodes[1] = Some(node);
-        }
-        if bounds.min.z < next.min.z {
-            next.min.z = bounds.min.z;
-            self.shadow_extrema_nodes[2] = Some(node);
-        }
-        if bounds.max.x > next.max.x {
-            next.max.x = bounds.max.x;
-            self.shadow_extrema_nodes[3] = Some(node);
-        }
-        if bounds.max.y > next.max.y {
-            next.max.y = bounds.max.y;
-            self.shadow_extrema_nodes[4] = Some(node);
-        }
-        if bounds.max.z > next.max.z {
-            next.max.z = bounds.max.z;
-            self.shadow_extrema_nodes[5] = Some(node);
-        }
-        self.shadow_caster_bounds_union = Some(next);
     }
 
     fn rebuild_change_indices(&mut self) {
@@ -1448,6 +1433,7 @@ const ACTIVE_RENDER_WORLD_TRIM_FRAMES: u32 = 300;
 /// scenes swaps that Vec into/out of the corresponding dormant domain.
 pub(crate) struct PersistentRenderWorld {
     active: RenderWorldDomain,
+    membership_destinations: Vec<usize>,
     dormant: FxHashMap<u32, DormantRenderWorldDomain>,
     sync_serial: u64,
     residency_clock_seconds: f64,
@@ -1498,7 +1484,10 @@ impl PersistentRenderWorld {
         if changes.is_empty() {
             #[cfg(feature = "3dgs")]
             if self.active.gaussian_shadow_union_dirty {
-                self.active.rebuild_shadow_union(records);
+                let examined = self.active.reduce_shadow_union();
+                self.active.last_stats.shadow_union_rebuilt = true;
+                self.active.last_stats.shadow_casters_examined =
+                    examined.try_into().unwrap_or(u32::MAX);
             }
             self.active.commit_reuse(records);
         } else {
@@ -1510,6 +1499,7 @@ impl PersistentRenderWorld {
     pub(crate) fn new() -> Self {
         Self {
             active: RenderWorldDomain::new(),
+            membership_destinations: Vec::new(),
             dormant: FxHashMap::default(),
             sync_serial: 0,
             residency_clock_seconds: 0.0,
@@ -1588,11 +1578,6 @@ impl PersistentRenderWorld {
     #[inline]
     pub(crate) fn note_unresolved_assets(&mut self) {
         self.active.has_unresolved_assets = true;
-    }
-
-    #[inline]
-    pub(crate) const fn has_unresolved_assets(&self) -> bool {
-        self.active.has_unresolved_assets
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1857,6 +1842,11 @@ impl PersistentRenderWorld {
         stats.retained_bytes = stats
             .retained_bytes
             .saturating_add(
+                self.membership_destinations
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(
                 self.dormant
                     .values()
                     .map(|cached| cached.domain.retained_bytes(&cached.records))
@@ -1876,6 +1866,8 @@ impl PersistentRenderWorld {
     fn maybe_trim_active(&mut self, records: &mut Vec<ExtractedRenderItem>) {
         let underutilized = (records.capacity() > 1024
             && records.len().saturating_mul(4) < records.capacity())
+            || (self.membership_destinations.capacity() > 1024
+                && records.len().saturating_mul(4) < self.membership_destinations.capacity())
             || self.active.retained_storage_underutilized();
         if !underutilized {
             self.active_underutilized_frames = 0;
@@ -1885,6 +1877,7 @@ impl PersistentRenderWorld {
         if self.active_underutilized_frames >= ACTIVE_RENDER_WORLD_TRIM_FRAMES {
             records.shrink_to(records.len().saturating_mul(2).max(1024));
             self.active.trim_retained_storage();
+            self.membership_destinations.shrink_to(records.len());
             self.active_trimmed_this_frame = true;
             self.active_underutilized_frames = 0;
         }

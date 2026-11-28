@@ -423,6 +423,9 @@ pub enum RdgRenderWorldRebuildReason {
     SceneIdentityDrift,
     MutationCursorDrift,
     TopologyChanged,
+    /// Visible mesh rows entered or left the ordered table. Consumers of dense
+    /// row addresses must refresh their layout even when the source retained its data.
+    SourceLayoutChanged,
     AssetAuthorityDrift,
     AssetEpochChanged,
     GpuFactProfileChanged,
@@ -455,6 +458,7 @@ pub struct RdgRenderWorldSnapshot {
     pub(crate) render_items_updated: u32,
     pub(crate) render_items_removed: u32,
     pub(crate) render_items_rebuilt: u32,
+    pub(crate) render_items_relocated: u32,
     pub(crate) gpu_members_reused: u32,
     pub(crate) gpu_members_examined: u32,
     pub(crate) gpu_members_updated: u32,
@@ -599,6 +603,12 @@ impl RdgRenderWorldSnapshot {
     #[must_use]
     pub const fn render_items_rebuilt(self) -> u32 {
         self.render_items_rebuilt
+    }
+
+    /// Retained rows whose dense addresses moved in a local membership update.
+    #[must_use]
+    pub const fn render_items_relocated(self) -> u32 {
+        self.render_items_relocated
     }
 
     #[must_use]

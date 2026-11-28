@@ -1495,6 +1495,10 @@ impl ExtractedScene {
                 }
                 let membership_changed = !self.render_world_inserted_items.is_empty()
                     || !self.render_world_removed_indices.is_empty();
+                // A profile transition changes the authority of all GPU-only facts.
+                // Re-extract once across this boundary rather than mixing profiles.
+                structural_fallback |= membership_changed
+                    && self.render_world.gpu_facts_complete() != capture_gpu_driven_facts;
                 if (membership_changed || refresh_materials) && !structural_fallback {
                     // A publication can race validation without changing the
                     // storage epoch. Verify refreshed users against the same
@@ -1567,48 +1571,19 @@ impl ExtractedScene {
                     // branch's transaction.
                     self.gpu_driven_synopsis = self.render_world.synopsis();
                 } else if membership_changed {
-                    // UpdateTransforms proved complete journal coverage and an
-                    // unchanged topology epoch. Retain the untouched records
-                    // and submit the membership change as a new dense layout.
-                    self.render_world_removed_indices.sort_unstable();
-                    let mut removed = self.render_world_removed_indices.iter().copied().peekable();
-                    let mut index = 0;
-                    self.render_items.retain_mut(|item| {
-                        let keep = removed.next_if_eq(&index).is_none();
-                        index += 1;
-                        if keep && !capture_gpu_driven_facts {
-                            // A previously enriched or partly downgraded table
-                            // can still carry GPU-only facts on retained items.
-                            item.geometry_structure_version = 0;
-                            item.geometry_layout_version = 0;
-                            item.geometry_index_format = None;
-                            item.geometry_index_count = 0;
-                            item.geometry_has_vertex_attributes = false;
-                            item.material_gpu_scene_compatible = false;
-                        }
-                        keep
-                    });
-                    if !self.render_world_inserted_items.is_empty() {
-                        self.render_items
-                            .append(&mut self.render_world_inserted_items);
-                        self.render_items
-                            .sort_unstable_by_key(|item| node_order(item.node_handle));
-                    }
                     #[cfg(feature = "3dgs")]
-                    self.render_world.rebuild_gaussian_instances(scene, assets);
-                    self.render_world
-                        .note_full_rebuild_reason(RenderWorldFullRebuildReason::TopologyChanged);
-                    let has_unresolved_assets = self.render_world.has_unresolved_assets();
-                    self.render_world.commit_full_rebuild(
-                        &self.render_items,
-                        scene_id,
-                        topology_epoch,
-                        capture_gpu_driven_facts,
-                        geometry_asset_epoch,
-                        material_asset_epoch,
-                        has_unresolved_assets,
-                        false,
+                    self.render_world.update_gaussian_instances(
+                        scene,
+                        assets,
+                        &self.render_world_ordered_changes,
+                    );
+                    self.render_world.commit_membership(
+                        &mut self.render_items,
+                        &mut self.render_world_inserted_items,
+                        &mut self.render_world_removed_indices,
+                        &self.render_world_changed_sources,
                         self.render_world_ordered_changes.len(),
+                        capture_gpu_driven_facts,
                     );
                 } else {
                     #[cfg(feature = "3dgs")]
@@ -3781,6 +3756,99 @@ mod tests {
         assert_eq!(auto.items_rebuilt, 0);
         assert_eq!(auto.full_rebuild_reason, RenderWorldFullRebuildReason::None);
         assert!(extracted.gpu_driven_facts_captured());
+    }
+
+    #[test]
+    fn visibility_membership_profile_change_reacquires_gpu_facts() {
+        let (assets, mut scene, active) = loaded_mesh_fixture();
+        let mesh = scene.mesh(active).unwrap();
+        let replacement = scene.add_mesh(Mesh::new(mesh.geometry, mesh.material));
+        scene.edit_node(replacement).set_visible(false);
+        let mut extracted = ExtractedScene::new();
+        scene.update_matrix_world();
+        extracted.extract_into(&mut scene, &test_camera(), &assets, 0.0, 16, true);
+        assert!(extracted.render_world.gpu_facts_complete());
+        scene.edit_node(active).set_visible(false);
+        scene.edit_node(replacement).set_visible(true);
+        extract(&mut extracted, &mut scene, &assets);
+        assert!(!extracted.render_world.gpu_facts_complete());
+        assert_eq!(extracted.render_items[0].node_handle, replacement);
+        scene.update_matrix_world();
+        let upgraded = extracted.extract_into(&mut scene, &test_camera(), &assets, 0.0, 16, true);
+        assert_eq!(
+            upgraded.full_rebuild_reason,
+            RenderWorldFullRebuildReason::GpuFactsUpgrade
+        );
+        assert!(extracted.render_world.gpu_facts_complete());
+        assert!(extracted.render_items[0].geometry_index_count > 0);
+    }
+
+    #[test]
+    fn visibility_membership_preserves_shared_material_shadow_extrema_and_pending_history() {
+        let (assets, mut scene, removed) = loaded_mesh_fixture();
+        let mesh = scene.mesh(removed).unwrap();
+        let (geometry, material) = (mesh.geometry, mesh.material);
+        let retained = scene.add_mesh(Mesh::new(geometry, material));
+        let added = scene.add_mesh(Mesh::new(geometry, material));
+        // The shared material changes to alpha blending. Keep an independent
+        // opaque caster so that the final (smaller) shadow bound is observable.
+        let opaque = assets.materials.add(Material::new_unlit(Vec4::ONE));
+        let caster = scene.add_mesh(Mesh::new(geometry, opaque));
+        scene.edit_node(caster).set_position(-3.0, 0.0, 0.0);
+        scene.edit_node(removed).set_position(50.0, 0.0, 0.0);
+        scene.edit_node(added).set_visible(false);
+        let mut extracted = ExtractedScene::new();
+        let gpu_extract = |extracted: &mut ExtractedScene, scene: &mut Scene| {
+            scene.update_matrix_world();
+            extracted.extract_into(scene, &test_camera(), &assets, 0.0, 16, true)
+        };
+        gpu_extract(&mut extracted, &mut scene);
+        let before = extracted.shadow_caster_bounds_union().unwrap();
+        scene.edit_node(retained).set_position(2.0, 0.0, 0.0);
+        gpu_extract(&mut extracted, &mut scene);
+        scene.edit_node(removed).set_visible(false);
+        scene.edit_node(added).set_visible(true);
+        assets
+            .materials
+            .get(material)
+            .unwrap()
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(myth_resources::AlphaMode::Blend);
+        let changed = gpu_extract(&mut extracted, &mut scene);
+        assert_eq!((changed.items_added, changed.items_removed), (1, 1));
+        assert_eq!(changed.items_rebuilt, 0);
+        assert_eq!(
+            changed.full_rebuild_reason,
+            RenderWorldFullRebuildReason::SourceLayoutChanged
+        );
+        assert_eq!(changed.items_relocated, 1);
+        assert!(changed.shadow_union_rebuilt);
+        assert!(extracted.shadow_caster_bounds_union().unwrap().max.x < before.max.x);
+        assert_eq!(extracted.render_items[0].node_handle, retained);
+        assert_eq!(
+            extracted.render_items[0].prev_world_matrix,
+            super::Mat4::IDENTITY
+        );
+        assert_eq!(extracted.render_items[1].node_handle, added);
+        assert_eq!(
+            extracted.render_items[1].prev_world_matrix,
+            extracted.render_items[1].world_matrix
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(!extracted.render_world.has_unstable_authority());
+        extracted.mark_world_history_submitted();
+        let settled = gpu_extract(&mut extracted, &mut scene);
+        assert_eq!(settled.submitted_history_settled, 1);
+        let mut reference = ExtractedScene::new();
+        gpu_extract(&mut reference, &mut scene);
+        assert_eq!(
+            extracted.render_world.synopsis(),
+            reference.render_world.synopsis()
+        );
+        let expected = reference.shadow_caster_bounds_union().unwrap();
+        let actual = extracted.shadow_caster_bounds_union().unwrap();
+        assert_eq!((actual.min, actual.max), (expected.min, expected.max));
     }
 
     #[test]
