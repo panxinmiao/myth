@@ -2491,7 +2491,7 @@ impl ExtractedScene {
                 if !self.render_world.matches_material_authority(item, false) {
                     return false;
                 }
-                let stamp = (material.identity, revision);
+                let stamp = (item.material_asset_identity, revision);
                 match self.registered_companion_materials.entry(item.material) {
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get() == stamp,
                     std::collections::hash_map::Entry::Vacant(entry) => {
@@ -2556,12 +2556,14 @@ fn capture_transparent_companions<'a>(
     requests: &[crate::TransparentCompanion],
     seen: &mut FxHashSet<crate::TransparentCompanion>,
     mut source: impl FnMut(NodeHandle) -> Option<&'a ExtractedRenderItem>,
-    mut admit: impl FnMut(&ExtractedRenderItem, &AssetEntry<Material>, u64) -> bool,
+    mut admit: impl FnMut(&ExtractedRenderItem, &Material, u64) -> bool,
 ) -> Vec<ExtractedRenderItem> {
     if requests.is_empty() {
         return Vec::new();
     }
-    let materials = assets.materials.read_lock();
+    // Custom material callbacks may publish other assets. Select each owner once
+    // and release its storage lock before invoking any material method.
+    let mut owners = FxHashMap::default();
     requests
         .iter()
         .filter_map(|request| {
@@ -2572,7 +2574,10 @@ fn capture_transparent_companions<'a>(
             if source.material == request.material {
                 return None;
             }
-            let material = materials.get_loaded(request.material)?;
+            let (material, version, identity) = owners
+                .entry(request.material)
+                .or_insert_with(|| assets.materials.get_entry_with_identity(request.material))
+                .as_ref()?;
             let publication = material.try_read_publication()?;
             let facts = coherent_material_facts(material, false, &publication);
             if !facts
@@ -2586,8 +2591,8 @@ fn capture_transparent_companions<'a>(
             }
             let mut item = source.clone();
             item.material = request.material;
-            item.material_asset_version = material.version;
-            item.material_asset_identity = material.identity;
+            item.material_asset_version = *version;
+            item.material_asset_identity = *identity;
             item.material_version = facts.material_version;
             item.material_gpu_scene_compatible = false;
             item.material_index = request.material.data().as_ffi() as u32;
@@ -2625,7 +2630,7 @@ pub(crate) fn capture_coherent_material_facts(
 }
 
 fn coherent_material_facts(
-    material: &AssetEntry<Material>,
+    material: &Material,
     capture_gpu_driven_facts: bool,
     publication: &myth_resources::material::MaterialPublicationReadGuard<'_>,
 ) -> CoherentMaterialFacts {
@@ -3927,6 +3932,47 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn companion_material_callbacks_can_write_the_asset_table() {
+        use myth_resources::material::AlphaMode;
+
+        let (assets, mut scene, first) = loaded_mesh_fixture();
+        let mesh = scene.mesh(first).unwrap();
+        let second = scene.add_mesh(Mesh::new(mesh.geometry, mesh.material));
+        let transparent = Material::new_unlit(Vec4::ONE);
+        transparent.as_unlit().unwrap().set_alpha_mode(AlphaMode::Blend);
+        let handle = assets.materials.add(transparent);
+        let (_, identity) = assets.materials.get_version_and_identity(handle).unwrap();
+        let mut extracted = ExtractedScene::new();
+        extract(&mut extracted, &mut scene, &assets);
+        let requests = [first, second].map(|source| crate::TransparentCompanion {
+            source, material: handle,
+        });
+        let table = parking_lot::RwLockReadGuard::rwlock(&assets.materials.read_lock());
+        let mut visits = 0;
+        let rows = super::capture_transparent_companions(
+            &assets,
+            &requests,
+            &mut Default::default(),
+            |node| {
+                let index = extracted.render_world.source_for_node(node)?.index();
+                extracted.render_items.get(index)
+            },
+            |_, _, _| {
+                assert!(table.try_write().is_some(), "material callback holds the asset table");
+                if visits == 0 {
+                    assets.materials.insert_ready(handle, Material::new_unlit(Vec4::ZERO));
+                }
+                visits += 1;
+                true
+            },
+        );
+        assert_eq!(visits, 2);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|item| item.material_asset_identity == identity));
+        assert_ne!(assets.materials.get_version_and_identity(handle).unwrap().1, identity);
     }
 
     #[test]
