@@ -33,7 +33,7 @@ use crate::graph::render_world::{
 use crate::graph::view_pose::ExtractedMorph;
 use bitflags::{Flags, bitflags};
 use myth_assets::storage::AssetEntry;
-use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
+use myth_assets::{AssetServer, GeometryHandle, MaterialHandle, TextureHandle};
 #[cfg(feature = "3dgs")]
 use myth_resources::GaussianAssetHandle;
 use myth_resources::buffer::CpuBuffer;
@@ -48,7 +48,7 @@ use myth_scene::camera::RenderCamera;
 use myth_scene::environment::Environment;
 use myth_scene::light::{LightKind, ShadowConfig, SpotLight};
 use myth_scene::{NodeHandle, Scene, SkeletonKey};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::Key;
 
 const SPOT_TIGHT_SPHERE_COS_THRESHOLD: f32 = std::f32::consts::FRAC_1_SQRT_2; // ~ 0.70710678, corresponds to a 90-degree outer cone angle
@@ -454,6 +454,9 @@ pub struct ExtractedScene {
     // Attempt-local sources use indices after the ordinary dense domain.
     // Scene extraction, topology, backend policy and history never own them.
     pub(crate) transparent_companions: Vec<ExtractedRenderItem>,
+    // The ordinary view may register materials absent from the published mesh set.
+    registered_companion_materials: FxHashMap<MaterialHandle, (u64, u64)>,
+    registered_companion_draws: FxHashSet<crate::TransparentCompanion>,
     #[cfg(feature = "terrain")]
     terrain_item_start: Option<usize>,
     #[cfg(feature = "terrain")]
@@ -826,6 +829,8 @@ impl ExtractedScene {
         Self {
             render_items: Vec::new(),
             transparent_companions: Vec::new(),
+            registered_companion_materials: FxHashMap::default(),
+            registered_companion_draws: FxHashSet::default(),
             #[cfg(feature = "terrain")]
             terrain_item_start: None,
             #[cfg(feature = "terrain")]
@@ -890,6 +895,8 @@ impl ExtractedScene {
         Self {
             render_items: Vec::with_capacity(item_capacity),
             transparent_companions: Vec::new(),
+            registered_companion_materials: FxHashMap::default(),
+            registered_companion_draws: FxHashSet::default(),
             #[cfg(feature = "terrain")]
             terrain_item_start: None,
             #[cfg(feature = "terrain")]
@@ -953,6 +960,8 @@ impl ExtractedScene {
         // `render_items` is the persistent render-world payload. Its length
         // and bytes remain untouched on a static warm frame.
         self.transparent_companions.clear();
+        self.registered_companion_materials.clear();
+        self.registered_companion_draws.clear();
         self.gpu_driven_facts_captured = false;
         self.gpu_driven_synopsis = GpuDrivenWorkloadSynopsis::default();
         self.scene_defines.clear();
@@ -2435,6 +2444,11 @@ impl ExtractedScene {
             .filter(|facts| facts.available)
             .map(|facts| facts.publication_revision)
             .or_else(|| self.render_world.material_publication_revision(handle))
+            .or_else(|| {
+                self.registered_companion_materials
+                    .get(&handle)
+                    .map(|&(_, revision)| revision)
+            })
     }
 
     pub(crate) fn render_item(&self, index: usize) -> Option<&ExtractedRenderItem> {
@@ -2450,7 +2464,50 @@ impl ExtractedScene {
         assets: &AssetServer,
         requests: &[crate::TransparentCompanion],
     ) -> Vec<ExtractedRenderItem> {
-        capture_transparent_companions(assets, requests, |node| self.row_for_node(node))
+        capture_transparent_companions(
+            assets,
+            requests,
+            &mut FxHashSet::default(),
+            |node| self.row_for_node(node),
+            |_, _, _| true,
+        )
+    }
+
+    pub(crate) fn register_transparent_companions(
+        &mut self,
+        assets: &AssetServer,
+        requests: &[crate::TransparentCompanion],
+    ) -> Vec<TextureHandle> {
+        let mut textures = Vec::new();
+        let rows = capture_transparent_companions(
+            assets,
+            requests,
+            &mut self.registered_companion_draws,
+            |node| {
+                let source = self.render_world.source_for_node(node)?;
+                self.render_items.get(source.index())
+            },
+            |item, material, revision| {
+                if !self.render_world.matches_material_authority(item, false) {
+                    return false;
+                }
+                let stamp = (material.identity, revision);
+                match self.registered_companion_materials.entry(item.material) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get() == stamp,
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(stamp);
+                        material.data.visit_textures(&mut |source| {
+                            if let myth_resources::texture::TextureSource::Asset(handle) = source {
+                                textures.push(*handle);
+                            }
+                        });
+                        true
+                    }
+                }
+            },
+        );
+        self.transparent_companions.extend(rows);
+        textures
     }
 
     pub(crate) fn row_for_node(&self, node: NodeHandle) -> Option<&ExtractedRenderItem> {
@@ -2497,36 +2554,53 @@ impl ExtractedScene {
 fn capture_transparent_companions<'a>(
     assets: &AssetServer,
     requests: &[crate::TransparentCompanion],
+    seen: &mut FxHashSet<crate::TransparentCompanion>,
     mut source: impl FnMut(NodeHandle) -> Option<&'a ExtractedRenderItem>,
+    mut admit: impl FnMut(&ExtractedRenderItem, &AssetEntry<Material>, u64) -> bool,
 ) -> Vec<ExtractedRenderItem> {
     if requests.is_empty() {
         return Vec::new();
     }
-    let mut seen = rustc_hash::FxHashSet::default();
     let materials = assets.materials.read_lock();
-    requests.iter().filter_map(|request| {
-        let source = source(request.source)?;
-        if source.material == request.material || !seen.insert(*request) {
-            return None;
-        }
-        let material = materials.get_loaded(request.material)?;
-        let facts = capture_coherent_material_facts(material, false)?;
-        if !facts.classification.contains(MaterialClassification::TRANSPARENT)
-            || facts.classification.contains(MaterialClassification::USES_TRANSMISSION)
-        {
-            return None;
-        }
-        let mut item = source.clone();
-        item.material = request.material;
-        item.material_asset_version = material.version;
-        item.material_asset_identity = material.identity;
-        item.material_version = facts.material_version;
-        item.material_gpu_scene_compatible = false;
-        item.material_index = request.material.data().as_ffi() as u32;
-        item.material_classification = facts.classification;
-        item.cast_shadows = false;
-        Some(item)
-    }).collect()
+    requests
+        .iter()
+        .filter_map(|request| {
+            if seen.contains(request) {
+                return None;
+            }
+            let source = source(request.source)?;
+            if source.material == request.material {
+                return None;
+            }
+            let material = materials.get_loaded(request.material)?;
+            let publication = material.try_read_publication()?;
+            let facts = coherent_material_facts(material, false, &publication);
+            if !facts
+                .classification
+                .contains(MaterialClassification::TRANSPARENT)
+                || facts
+                    .classification
+                    .contains(MaterialClassification::USES_TRANSMISSION)
+            {
+                return None;
+            }
+            let mut item = source.clone();
+            item.material = request.material;
+            item.material_asset_version = material.version;
+            item.material_asset_identity = material.identity;
+            item.material_version = facts.material_version;
+            item.material_gpu_scene_compatible = false;
+            item.material_index = request.material.data().as_ffi() as u32;
+            item.material_classification = facts.classification;
+            item.cast_shadows = false;
+            if admit(&item, material, publication.revision()) {
+                seen.insert(*request);
+                Some(item)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 impl Default for ExtractedScene {
@@ -2543,6 +2617,18 @@ pub(crate) fn capture_coherent_material_facts(
     // Never wait for a gameplay/editor writer from the render front end. A
     // busy material is retried through RenderWorld's unstable-authority latch.
     let publication = material.try_read_publication()?;
+    Some(coherent_material_facts(
+        material,
+        capture_gpu_driven_facts,
+        &publication,
+    ))
+}
+
+fn coherent_material_facts(
+    material: &AssetEntry<Material>,
+    capture_gpu_driven_facts: bool,
+    publication: &myth_resources::material::MaterialPublicationReadGuard<'_>,
+) -> CoherentMaterialFacts {
     let settings = material.settings();
     let mut classification = MaterialClassification::empty();
     classification.set(
@@ -2571,7 +2657,7 @@ pub(crate) fn capture_coherent_material_facts(
                     == wgpu::ColorWrites::ALL,
         );
     }
-    Some(CoherentMaterialFacts {
+    CoherentMaterialFacts {
         publication_revision: publication.revision(),
         material_version: material.data.version(),
         classification,
@@ -2579,7 +2665,7 @@ pub(crate) fn capture_coherent_material_facts(
         gpu_scene_compatible: capture_gpu_driven_facts
             && !matches!(&material.data, MaterialType::Custom(_)),
         available: true,
-    })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

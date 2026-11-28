@@ -379,6 +379,173 @@ mod morph_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
+    fn ordinary_transparent_companions_use_the_registered_material_generation() {
+        let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        scene.bloom.set_enabled(false);
+        scene.ssao.set_enabled(false);
+        let blend = |color| {
+            let mat = UnlitMaterial::new(color);
+            mat.set_alpha_mode(AlphaMode::Blend);
+            mat.set_depth_write(false);
+            mat
+        };
+        let source = scene.spawn_box(0.8, 0.8, 0.3, blend(Vec4::ZERO), &assets);
+        let stable = scene.spawn_box(0.5, 0.5, 0.3, UnlitMaterial::new(Vec4::ONE), &assets);
+        scene.edit_node(stable).set_position(-0.9, 0.0, 0.0);
+        let red = Vec4::new(0.95, 0.02, 0.01, 0.9);
+        let green = Vec4::new(0.03, 0.9, 0.1, 0.9);
+        let image = |color: [u8; 4]| {
+            myth_resources::Image::new(
+                1,
+                1,
+                1,
+                myth_resources::ImageDimension::D2,
+                myth_resources::PixelFormat::Rgba8Unorm,
+                Some(color.to_vec()),
+            )
+        };
+        let texels = assets.images.add(image([255, 0, 0, 255]));
+        let blue = assets.images.add(image([0, 0, 255, 255]));
+        let texture = assets
+            .textures
+            .add(myth_resources::Texture::new_2d(None, texels));
+        let alias = assets
+            .textures
+            .add(myth_resources::Texture::new_2d(None, blue));
+        let alias_material = || {
+            let material = blend(Vec4::ONE);
+            material.set_map(Some(alias));
+            material
+        };
+        let other_handle = assets.materials.add(alias_material());
+        let handle = assets.materials.reserve();
+        let request = crate::TransparentCompanion {
+            source,
+            material: handle,
+        };
+        let second = crate::TransparentCompanion {
+            source: stable,
+            material: handle,
+        };
+        let mut view = ViewInstance::new();
+        let eye = camera(0.0);
+        let mut sequence = 0;
+        let mut draw = |scene: &mut Scene,
+                        first: &[crate::TransparentCompanion],
+                        edit: &dyn Fn(),
+                        second: &[crate::TransparentCompanion],
+                        expected| {
+            let frame = scene.publish_frame();
+            let time = FrameTime {
+                frame_count: sequence,
+                ..Default::default()
+            };
+            let attempt = renderer
+                .begin_view(&frame, &mut view, &eye, &assets, time)
+                .unwrap()
+                .with_transparent_companions(first);
+            edit();
+            attempt.with_transparent_companions(second).render();
+            sequence += 1;
+            assert_eq!(view.submission_serial(), sequence);
+            let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
+            assert!(diagnostics.queue_submitted());
+            assert_eq!(diagnostics.mesh_submissions().cpu_indexed_draws, expected);
+            renderer.readback_pixels().unwrap()
+        };
+        let unchanged = || {};
+        let one = [request];
+        let baseline = draw(&mut scene, &[], &unchanged, &[], 2);
+        let publish_red = || assets.materials.insert_ready(handle, blend(red));
+        let set_green = || {
+            assets
+                .materials
+                .get(handle)
+                .unwrap()
+                .as_unlit()
+                .unwrap()
+                .set_color(green)
+        };
+        assert_eq!(draw(&mut scene, &one, &publish_red, &[], 2), baseline);
+        let red_view = draw(&mut scene, &[request, request], &unchanged, &one, 3);
+        assert_eq!(draw(&mut scene, &one, &set_green, &[], 2), baseline);
+        let green_view = draw(&mut scene, &one, &unchanged, &[], 3);
+        assert!(diff(&red_view, &green_view) > 64);
+        assert_eq!(draw(&mut scene, &one, &publish_red, &[], 2), baseline);
+        assert_eq!(draw(&mut scene, &one, &unchanged, &[], 3), red_view);
+        assert_eq!(draw(&mut scene, &[], &unchanged, &[], 2), baseline);
+
+        let loading = assets.materials.reserve();
+        let retry = [crate::TransparentCompanion { source, material: loading }];
+        let finish_loading = || assets.materials.insert_ready(loading, blend(red));
+        assert_eq!(draw(&mut scene, &retry, &finish_loading, &retry, 3), red_view);
+
+        let material = assets.materials.get(handle).unwrap();
+        let material = material.as_unlit().unwrap();
+        material.set_color(Vec4::ONE);
+        material.set_map(Some(texture));
+        let red_texels = draw(&mut scene, &one, &unchanged, &[], 3);
+        let update_image = || assets.images.insert_ready(texels, image([0, 255, 0, 255]));
+        assert_eq!(draw(&mut scene, &one, &update_image, &[], 3), red_texels);
+        let green_texels = draw(&mut scene, &one, &unchanged, &[], 3);
+        assert!(diff(&red_texels, &green_texels) > 64);
+        let replace_texture = || {
+            assets
+                .textures
+                .insert_ready(texture, myth_resources::Texture::new_2d(None, blue))
+        };
+        assert_eq!(
+            draw(&mut scene, &one, &replace_texture, &[], 3),
+            green_texels
+        );
+        let blue_texels = draw(&mut scene, &one, &unchanged, &[], 3);
+        assert!(diff(&green_texels, &blue_texels) > 64);
+
+        let both = draw(&mut scene, &one, &unchanged, &[request, second], 4);
+        assert_eq!(draw(&mut scene, &one, &set_green, &[second], 2), baseline);
+        let recolored = draw(&mut scene, &one, &unchanged, &[second], 4);
+        assert!(diff(&both, &recolored) > 64);
+
+        // Two descriptors use the same image. The first registration freezes
+        // its selected pixels for both sources.
+        let alias_draw = [crate::TransparentCompanion {
+            source: stable,
+            material: other_handle,
+        }];
+        let original = draw(&mut scene, &one, &unchanged, &alias_draw, 4);
+        let update_shared_image = || assets.images.insert_ready(blue, image([255, 255, 0, 255]));
+        assert_eq!(
+            draw(&mut scene, &one, &update_shared_image, &alias_draw, 4),
+            original
+        );
+        let updated = draw(&mut scene, &one, &unchanged, &alias_draw, 4);
+        assert!(diff(&original, &updated) > 64);
+
+        // Replacing an owner that was already selected by an ordinary mesh
+        // invalidates both uses, even if the new owner's revision is identical.
+        scene.meshes.get_mut(stable).unwrap().material = other_handle;
+        let shared_with_mesh = [crate::TransparentCompanion {
+            source,
+            material: other_handle,
+        }];
+        let replace_owner = || {
+            assets
+                .materials
+                .insert_ready(other_handle, alias_material())
+        };
+        draw(&mut scene, &[], &replace_owner, &shared_with_mesh, 1);
+        draw(&mut scene, &[], &unchanged, &shared_with_mesh, 3);
+        let edit_shared = || {
+            assets.materials.get(other_handle).unwrap().as_unlit().unwrap().set_color(green);
+        };
+        draw(&mut scene, &[], &edit_shared, &shared_with_mesh, 1);
+        draw(&mut scene, &[], &unchanged, &shared_with_mesh, 3);
+    }
+
+    #[test]
+    #[ignore = "requires a native headless Vulkan GPU"]
     fn transparent_morph_companion_draws_the_extracted_pose() {
         let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
         let assets = AssetServer::new();

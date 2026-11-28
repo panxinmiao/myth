@@ -479,7 +479,6 @@ struct TransparentOrderProvider<'a, S> {
 pub struct FrameComposer<'a, S = crate::scene_input::SceneInput<'a>> {
     transparent_order: Option<crate::TransparentOrderCohort>,
     transparent_order_provider: Option<TransparentOrderProvider<'a, S>>,
-    transparent_companions: Vec<crate::TransparentCompanion>,
     opaque_replacements: Vec<crate::OpaqueDrawReplacementCohort>,
     ctx: ComposerContext<'a, S>,
     frame_config: FrameConfig,
@@ -1086,6 +1085,29 @@ fn outline_screen_bounds(
     bounds
 }
 
+impl FrameComposer<'_> {
+    /// Adds transparent draws of the published meshes for this view.
+    ///
+    /// Registration selects the available material generation and its asset textures.
+    /// Handles already selected for this view keep their first generation. A
+    /// subsequent material edit skips its draws until a new view selects it.
+    /// Repeated requests for the same source and material contribute at most one draw.
+    /// Missing, stale, hidden, non-blended and transmissive entries never draw.
+    /// The ordinary draw is retained. The ordering provider identifies the added
+    /// draw by its source node, geometry and registered material.
+    #[must_use]
+    pub fn with_transparent_companions(mut self, companions: &[crate::TransparentCompanion]) -> Self {
+        let textures = self
+            .ctx
+            .extracted_scene
+            .register_transparent_companions(self.ctx.assets, companions);
+        self.ctx
+            .scene
+            .freeze_additional_textures(self.ctx.assets, &textures);
+        self
+    }
+}
+
 #[allow(private_bounds)]
 impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
     /// Creates a new frame composer.
@@ -1106,7 +1128,6 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             gpu_local_light_hook: None,
             transparent_order: None,
             transparent_order_provider: None,
-            transparent_companions: Vec::new(),
             opaque_replacements: Vec::new(),
             hooks: smallvec::SmallVec::new(),
             #[cfg(test)]
@@ -1122,19 +1143,6 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         reason: RdgSurfaceAcquireFailure,
     ) -> Self {
         self.forced_surface_acquisition_failure = Some(reason);
-        self
-    }
-
-    /// Adds transparent draws of the published meshes for this view.
-    ///
-    /// Copies the request list. Stale, unavailable, hidden, duplicate and
-    /// non-blended entries never draw. Only Blend and BlendMask materials
-    /// without transmission are admitted. The ordinary draw is retained.
-    /// The ordering provider identifies the additional draw by its source
-    /// node and geometry with the companion's material handle.
-    #[must_use]
-    pub fn with_transparent_companions(mut self, companions: &[crate::TransparentCompanion]) -> Self {
-        self.transparent_companions.extend_from_slice(companions);
         self
     }
 
@@ -1407,9 +1415,6 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         let extracted = &mut *self.ctx.extracted_scene;
         if let Some(companions) = self.ctx.scene.take_extracted_transparent_companions() {
             extracted.install_captured_transparent_companions(companions);
-        } else {
-            extracted.transparent_companions =
-                extracted.capture_transparent_companions(self.ctx.assets, &self.transparent_companions);
         }
         let frame_assets = self.ctx.scene.frame_assets(self.ctx.assets);
         let world_marker_batches = self.ctx.pass_settings.markers.as_deref()
