@@ -209,23 +209,30 @@ pub(crate) struct SharedStorageMaterialStamp {
     storage: SmallVec<[CpuBufferStamp; 2]>,
 }
 impl SharedStorageMaterialStamp {
-    pub(crate) fn capture(snapshot: &SharedStorageMaterialBindingSnapshot) -> Self {
+    fn storage_stamps(
+        snapshot: &SharedStorageMaterialBindingSnapshot,
+    ) -> impl Iterator<Item = CpuBufferStamp> + '_ {
+        snapshot.storage.iter().map(|resource| {
+            let buffer = resource.buffer();
+            CpuBufferStamp {
+                id: buffer.id,
+                usage: buffer.usage,
+                size: buffer.size,
+                version: buffer.version,
+            }
+        })
+    }
+
+    fn capture(snapshot: &SharedStorageMaterialBindingSnapshot) -> Self {
         Self {
             primary: snapshot.primary,
-            storage: snapshot
-                .storage
-                .iter()
-                .map(|snapshot| {
-                    let b = snapshot.buffer();
-                    CpuBufferStamp {
-                        id: b.id,
-                        usage: b.usage,
-                        size: b.size,
-                        version: b.version,
-                    }
-                })
-                .collect(),
+            storage: Self::storage_stamps(snapshot).collect(),
         }
+    }
+
+    pub(crate) fn matches(&self, snapshot: &SharedStorageMaterialBindingSnapshot) -> bool {
+        self.primary == snapshot.primary
+            && self.storage.iter().copied().eq(Self::storage_stamps(snapshot))
     }
 }
 
@@ -256,8 +263,7 @@ impl SharedStorageMaterialCache {
     }
 }
 
-/// Private to one owned capture -> candidate call. Never returned, retained
-/// across calls, or supplied by a graph callback. ResourceManager stays
+/// Private to one owned capture -> candidate call. ResourceManager stays
 /// exclusively borrowed until this proof is consumed by candidate preparation.
 struct OwnedSharedMaterialProof {
     handle: MaterialHandle,
@@ -1279,7 +1285,7 @@ impl ResourceManager {
         textures: &[PlannedMaterialTexture],
         accept_recipe: impl FnOnce(&PlannedMaterialRecipe) -> bool,
     ) -> Result<Option<PlannedMaterialCandidateId>, PlannedMaterialRecipeCaptureError> {
-        let (pipeline, canonical, shared) = self
+        let (pipeline, canonical, proof) = self
             .exact_material_preparation_cache(
                 handle,
                 asset_version,
@@ -1287,20 +1293,9 @@ impl ResourceManager {
                 material_version,
                 textures,
             )
-            .map_or((None, None, None), |(pipeline, canonical, shared)| {
-                (Some(pipeline), canonical, shared)
+            .map_or((None, None, None), |(pipeline, canonical, proof)| {
+                (Some(pipeline), canonical, proof)
             });
-        let proof = shared.and_then(|cache| {
-            let resident = self.resources.material(handle)?;
-            Some(OwnedSharedMaterialProof {
-                handle,
-                asset_version: resident.asset_version,
-                asset_identity: resident.asset_identity,
-                material_version: resident.version,
-                bind_group_id: resident.bind_group_id,
-                cache,
-            })
-        });
         recipe.capture(
             material,
             material_version,
@@ -1377,14 +1372,20 @@ impl ResourceManager {
         textures: &[PlannedMaterialTexture],
         proof: Option<&OwnedSharedMaterialProof>,
     ) -> PlannedMaterialCandidateId {
+        let shared = recipe
+            .shared_storage
+            .as_ref()
+            .map(|snapshot| (snapshot, SharedStorageMaterialStamp::capture(snapshot)));
         let candidate = if recipe.shared_fast_path {
+            let (snapshot, stamp) = shared.as_ref().expect("shared fast recipe");
             self.try_prepare_exact_shared_material(
                 batch,
                 handle,
                 asset_version,
                 asset_identity,
                 material_version,
-                recipe.shared_storage.as_ref().expect("shared fast recipe"),
+                snapshot,
+                stamp,
                 textures,
                 proof,
             )
@@ -1402,10 +1403,7 @@ impl ResourceManager {
                 textures,
             )
         };
-        batch.candidates[candidate.index()].shared_storage_stamp = recipe
-            .shared_storage
-            .as_ref()
-            .map(SharedStorageMaterialStamp::capture);
+        batch.candidates[candidate.index()].shared_storage_stamp = shared.map(|(_, stamp)| stamp);
         candidate
     }
 
@@ -1727,10 +1725,10 @@ impl ResourceManager {
         asset_identity: u64,
         material_version: u64,
         snapshot: &SharedStorageMaterialBindingSnapshot,
+        incoming: &SharedStorageMaterialStamp,
         textures: &[PlannedMaterialTexture],
         proof: Option<&OwnedSharedMaterialProof>,
     ) -> Option<PlannedMaterialCandidateId> {
-        let incoming = SharedStorageMaterialStamp::capture(snapshot);
         let (expected_bind_group_id, uniform_id, storage_ids, private_uniform) = {
             let material = self.resources.material(handle)?;
             if material.asset_version != asset_version
@@ -1991,7 +1989,7 @@ impl ResourceManager {
         let index = id.index();
         let candidate = batch
             .candidates
-            .get(index)
+            .get_mut(index)
             .expect("planned Material candidate ID is invalid");
         assert!(
             candidate.result.is_none(),
@@ -2089,13 +2087,13 @@ impl ResourceManager {
                 .expect("published Material candidate has no cache entry");
             debug_assert!(exact_cache(gpu_mat));
             gpu_mat.canonical_binding_stamp = candidate.canonical_binding_stamp;
-            gpu_mat.shared_storage_stamp = candidate.shared_storage_stamp.clone();
+            gpu_mat.shared_storage_stamp = candidate.shared_storage_stamp.take();
             gpu_mat.last_used_frame = self.frame_index;
             if !candidate.has_pending_textures {
                 gpu_mat.last_verified_frame = self.frame_index;
             }
         }
-        batch.candidates[index].result = Some(accepted);
+        candidate.result = Some(accepted);
         batch.published_count += 1;
         accepted
     }
@@ -2313,7 +2311,7 @@ impl ResourceManager {
     /// These are capture hints only; candidate preparation and the final
     /// publication barriers still independently validate their live inputs.
     #[must_use]
-    pub(crate) fn exact_material_preparation_cache(
+    fn exact_material_preparation_cache(
         &self,
         handle: MaterialHandle,
         asset_version: u32,
@@ -2323,7 +2321,7 @@ impl ResourceManager {
     ) -> Option<(
         Arc<MaterialPipelineSnapshot>,
         Option<CanonicalMaterialBindingStamp>,
-        Option<SharedStorageMaterialCache>,
+        Option<OwnedSharedMaterialProof>,
     )> {
         self.resources.material(handle).and_then(|material| {
             (material.asset_version == asset_version
@@ -2333,7 +2331,15 @@ impl ResourceManager {
                     (
                         Arc::clone(&material.pipeline_snapshot),
                         self.canonical_material_cache_stamp(material, textures),
-                        self.shared_storage_material_cache(material, textures),
+                        self.shared_storage_material_cache(material, textures)
+                            .map(|cache| OwnedSharedMaterialProof {
+                                handle,
+                                asset_version,
+                                asset_identity,
+                                material_version,
+                                bind_group_id: material.bind_group_id,
+                                cache,
+                            }),
                     )
                 })
         })

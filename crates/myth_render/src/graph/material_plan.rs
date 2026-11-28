@@ -1874,7 +1874,7 @@ fn material_publication_is_current(
             material
                 .data
                 .shared_storage_binding_snapshot()
-                .is_some_and(|snapshot| SharedStorageMaterialStamp::capture(&snapshot) == *expected)
+                .is_some_and(|snapshot| expected.matches(&snapshot))
         })
 }
 
