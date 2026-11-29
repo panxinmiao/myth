@@ -24,6 +24,12 @@ impl PersistentRenderWorld {
                 .windows(2)
                 .all(|p| node_order(p[0].node_handle) < node_order(p[1].node_handle))
         );
+        let previous_len = rows.len();
+        let can_publish = domain.revision == domain.acknowledged_revision
+            && domain.full_rebuild_revision.is_none()
+            && adds.saturating_add(removes) <= MAX_RETAINED_RENDER_WORLD_CHANGES;
+        let removed_nodes =
+            can_publish.then(|| removed.iter().map(|&i| (i, rows[i].node_handle)).collect());
         let mut shadows_examined = 0usize;
         for &index in removed.iter() {
             let row = &rows[index];
@@ -44,26 +50,20 @@ impl PersistentRenderWorld {
                 domain.invalidate_shadow_extrema(row.node_handle, None);
             }
         }
-        let mut conflicting = false;
         for row in inserted.iter() {
             let first_geo = increment_ref_count(&mut domain.geometry_ref_counts, row.geometry);
             let geometry = geometry_authority_stamp(row, capture_gpu_facts);
             if first_geo {
                 domain.geometry_stamps.insert(row.geometry, geometry);
-            } else {
-                conflicting |= !domain.geometry_stamps[&row.geometry].agrees_with(&geometry);
             }
             let first_mat = increment_ref_count(&mut domain.material_ref_counts, row.material);
             let material = material_authority_stamp(row, capture_gpu_facts);
             if first_mat {
                 domain.material_stamps.insert(row.material, material);
                 domain.material_textures = None;
-            } else {
-                let expected = domain
-                    .material_refreshes
-                    .get(&row.material)
-                    .unwrap_or(&domain.material_stamps[&row.material]);
-                conflicting |= !expected.agrees_with(&material);
+            }
+            if row.prev_world_matrix != row.world_matrix {
+                domain.history_nodes.insert(row.node_handle);
             }
             let fact = ShadowCasterFact::from_item(row);
             domain.shadow_caster_facts.push(fact);
@@ -78,7 +78,8 @@ impl PersistentRenderWorld {
             }
         }
 
-        domain.remap_visible_rows(rows, inserted, removed, &mut self.membership_destinations);
+        let added =
+            domain.remap_visible_rows(rows, inserted, removed, &mut self.membership_destinations);
 
         if updates.is_empty() {
             domain.advance_revision();
@@ -96,16 +97,36 @@ impl PersistentRenderWorld {
             .last_stats
             .items_reused
             .saturating_sub(domain.last_stats.items_added);
-        // Downstream addresses still identify dense positions. A consumer which
-        // skipped this revision must recover its layout even if the length matches.
-        domain.last_stats.full_rebuild_reason = RenderWorldFullRebuildReason::SourceLayoutChanged;
+        // Compare after all surviving users have refreshed. An inserted row
+        // may share a material whose pipeline also changed in this transaction.
+        let conflicting = added.iter().any(|source| {
+            let row = &rows[source.index()];
+            !domain.geometry_stamps[&row.geometry]
+                .agrees_with(&geometry_authority_stamp(row, capture_gpu_facts))
+                || !domain.material_stamps[&row.material]
+                    .agrees_with(&material_authority_stamp(row, capture_gpu_facts))
+        });
         if conflicting {
             domain.has_unstable_authority = true;
             domain.last_stats.asset_epoch_fallback = true;
             domain.last_stats.full_rebuild_reason =
                 RenderWorldFullRebuildReason::AssetAuthorityDrift;
+            domain.mark_full_rebuild();
+        } else if let Some(removed) = removed_nodes
+            && domain.full_rebuild_revision.is_none()
+        {
+            domain.membership = Some(Arc::new(RenderWorldMembership {
+                previous_len,
+                removed,
+                added,
+            }));
+        } else {
+            // Multiple unacknowledged layouts cannot be replayed with one edit.
+            domain.last_stats.full_rebuild_reason =
+                RenderWorldFullRebuildReason::SourceLayoutChanged;
+            domain.mark_full_rebuild();
         }
-        domain.mark_full_rebuild();
+        domain.last_stats.retained_bytes = domain.retained_storage_bytes(rows);
     }
 }
 
@@ -116,7 +137,8 @@ impl RenderWorldDomain {
         inserted: &mut Vec<ExtractedRenderItem>,
         removed: &[usize],
         destinations: &mut Vec<usize>,
-    ) {
+    ) -> Vec<ExtractedSourceId> {
+        let mut added_sources = Vec::with_capacity(inserted.len());
         let old_len = rows.len();
         let new_len = old_len + inserted.len() - removed.len();
         let start = removed
@@ -143,6 +165,7 @@ impl RenderWorldDomain {
                 || (added < rows.len()
                     && node_order(rows[added].node_handle) < node_order(rows[old].node_handle))
             {
+                added_sources.push(ExtractedSourceId::from_index(target));
                 let from = added;
                 added += 1;
                 from
@@ -186,5 +209,6 @@ impl RenderWorldDomain {
         );
 
         destinations.clear();
+        added_sources
     }
 }

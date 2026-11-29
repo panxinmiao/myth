@@ -2062,12 +2062,15 @@ impl GpuScene {
             target_topology_epoch = delta.topology_epoch;
             let needs_full_rebuild = !self.canonical_recipe.initialized
                 || delta.requires_full_rebuild
+                || delta.membership.is_some()
                 || delta.scene_id != self.canonical_recipe.scene_id
                 || delta.topology_epoch != self.canonical_recipe.topology_epoch;
             if needs_full_rebuild {
                 rebuild_reason = Some(
                     if delta.full_rebuild_reason != RenderWorldFullRebuildReason::None {
                         delta.full_rebuild_reason
+                    } else if delta.membership.is_some() {
+                        RenderWorldFullRebuildReason::SourceLayoutChanged
                     } else if !self.canonical_recipe.initialized {
                         RenderWorldFullRebuildReason::Cold
                     } else if delta.scene_id != self.canonical_recipe.scene_id {

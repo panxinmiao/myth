@@ -23,13 +23,13 @@ use glam::{Mat4, Vec3};
 
 use crate::graph::frame::{DrawPlanStore, RenderLists};
 use crate::graph::gpu_driven_policy::GpuDrivenWorkloadSynopsis;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::graph::render_world::RenderWorldChangedSource;
 use crate::graph::render_world::{
     PersistentRenderWorld, RenderWorldChangeFlags, RenderWorldConsumerCursor, RenderWorldDelta,
     RenderWorldFullRebuildReason, RenderWorldSourceUpdate, RenderWorldSyncPlan,
     RenderWorldSyncStats, node_order,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::graph::render_world::{RenderWorldChangedSource, RenderWorldMembership};
 use crate::graph::view_pose::ExtractedMorph;
 use bitflags::{Flags, bitflags};
 use myth_assets::storage::AssetEntry;
@@ -552,6 +552,52 @@ impl OwnedRenderSceneCursor {
 struct OwnedRenderSceneDelta {
     base: OwnedRenderSceneCursor,
     changes: Vec<RenderWorldChangedSource>,
+    membership: Option<Arc<RenderWorldMembership>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OwnedRenderSceneDelta {
+    fn old_index(
+        &self,
+        change: &RenderWorldChangedSource,
+        world: &PersistentRenderWorld,
+    ) -> Option<usize> {
+        if self.membership.is_some() {
+            world
+                .source_for_node(change.node)
+                .map(|source| source.index())
+        } else {
+            Some(change.source.index())
+        }
+    }
+
+    fn applies_to(&self, scene: &ExtractedScene, next: &RecoveryRows) -> bool {
+        let current = &scene.render_items;
+        let layout_matches = match &self.membership {
+            None => current.len() == next.len(),
+            Some(layout) => {
+                layout.matches_lengths(current.len(), next.len())
+                    && layout
+                        .removed
+                        .iter()
+                        .all(|&(i, node)| current.get(i).is_some_and(|r| r.node_handle == node))
+                    && layout.added.iter().all(|source| {
+                        next.get(source.index()).is_some_and(|r| {
+                            scene.render_world.source_for_node(r.node_handle).is_none()
+                        })
+                    })
+            }
+        };
+        layout_matches
+            && self.changes.iter().all(|change| {
+                self.old_index(change, &scene.render_world)
+                    .and_then(|i| current.get(i))
+                    .zip(next.get(change.source.index()))
+                    .is_some_and(|(old, new)| {
+                        old.node_handle == change.node && new.node_handle == change.node
+                    })
+            })
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -605,7 +651,11 @@ impl OwnedRenderScene {
             if delta.requires_full_rebuild {
                 return None;
             }
-            let (rows, same_assets) = rows.update(&retained.render_items, delta.changes)?;
+            let (rows, same_assets) = rows.update(
+                &retained.render_items,
+                delta.changes,
+                delta.membership.map(Arc::as_ref),
+            )?;
             let asset_shape = if same_assets {
                 base.asset_shape()
             } else {
@@ -614,6 +664,7 @@ impl OwnedRenderScene {
             let delta = OwnedRenderSceneDelta {
                 base,
                 changes: delta.changes.to_vec(),
+                membership: delta.membership.cloned(),
             };
             Some((rows, Some(delta), asset_shape))
         });
@@ -678,10 +729,9 @@ impl OwnedRenderScene {
 #[derive(Default)]
 struct OwnedWorldHistory {
     origin: Option<myth_scene::OriginToken>,
-    matrices: FxHashMap<NodeHandle, Mat4>,
-    /// With unchanged membership the dense rows already carry exactly the
-    /// last submitted history. Build the fallback map only before replacing
-    /// that membership.
+    /// Between submissions, remember only departures and arrivals. None
+    /// denotes a node absent at the last submission even if it reappears.
+    matrices: FxHashMap<NodeHandle, Option<Mat4>>,
     dense: bool,
     installed: Option<OwnedRenderSceneCursor>,
 }
@@ -695,14 +745,21 @@ impl OwnedWorldHistory {
         self.installed = None;
     }
 
+    fn previous(&self, node: NodeHandle, current: Option<Mat4>) -> Option<Mat4> {
+        if self.dense {
+            self.matrices.get(&node).copied().unwrap_or(current)
+        } else {
+            self.matrices.get(&node).copied().flatten()
+        }
+    }
+
     fn materialize(&mut self, items: &[ExtractedRenderItem]) {
         if self.dense {
-            self.matrices.clear();
-            self.matrices.extend(
-                items
-                    .iter()
-                    .map(|item| (item.node_handle, item.prev_world_matrix)),
-            );
+            for item in items {
+                self.matrices
+                    .entry(item.node_handle)
+                    .or_insert(Some(item.prev_world_matrix));
+            }
             self.dense = false;
         }
     }
@@ -1863,6 +1920,7 @@ impl ExtractedScene {
         }
         let previous_submission = self.commit_marked_submitted_world_history();
         if previous_submission.is_some() {
+            self.owned_history.matrices.clear();
             self.owned_history.origin = self.origin_token;
             self.owned_history.dense = self.origin_token.is_some();
         }
@@ -1870,21 +1928,11 @@ impl ExtractedScene {
         let delta = publication.delta.as_ref()
             .map(|delta| (delta, &publication.rows))
             .filter(|(delta, rows)| {
-                (gpu_assets.is_none() || self.gpu_driven_facts_captured)
+                gpu_assets.is_some() == self.gpu_driven_facts_captured
                     && self.owned_history.installed == Some(delta.base)
                     && self.origin_token == Some(inputs.origin)
                     && self.render_world.owns_scene(inputs.origin.scene_id)
-                    && self.render_items.len() == rows.len()
-                    && delta.changes.iter().all(|change| {
-                        let index = change.source.index();
-                        self.render_items
-                            .get(index)
-                            .zip(rows.get(index))
-                            .is_some_and(|(current, next)| {
-                                current.node_handle == change.node
-                                    && next.node_handle == change.node
-                            })
-                    })
+                    && delta.applies_to(self, rows)
             });
         if delta.is_none() {
             self.owned_history.materialize(&self.render_items);
@@ -1902,19 +1950,59 @@ impl ExtractedScene {
         let matching_history = self.owned_history.origin == Some(inputs.origin);
         if let Some((delta, rows)) = delta {
             self.render_world_changed_sources.clear();
+            self.render_world_removed_indices.clear();
+            self.render_world_inserted_items.clear();
+            if let Some(layout) = &delta.membership {
+                for &(index, node) in &layout.removed {
+                    self.render_world_removed_indices.push(index);
+                    if matching_history && self.owned_history.dense {
+                        self.owned_history
+                            .matrices
+                            .entry(node)
+                            .or_insert(Some(self.render_items[index].prev_world_matrix));
+                    }
+                }
+                for source in &layout.added {
+                    let mut next = rows
+                        .get(source.index())
+                        .expect("validated new source")
+                        .clone();
+                    if let Some(assets) = gpu_assets {
+                        assets.set_row_gpu_facts(&mut next);
+                    }
+                    if matching_history {
+                        if let Some(previous) = self.owned_history.previous(next.node_handle, None)
+                        {
+                            next.prev_world_matrix = previous;
+                        }
+                        if self.owned_history.dense {
+                            self.owned_history
+                                .matrices
+                                .entry(next.node_handle)
+                                .or_insert(None);
+                        }
+                    }
+                    self.render_world_inserted_items.push(next);
+                }
+            }
             for change in &delta.changes {
-                let index = change.source.index();
-                let current = &mut self.render_items[index];
-                let mut next = rows.get(index).expect("validated dense source").clone();
+                let old = delta
+                    .old_index(change, &self.render_world)
+                    .expect("validated source");
+                let current = &mut self.render_items[old];
+                let mut next = rows
+                    .get(change.source.index())
+                    .expect("validated source")
+                    .clone();
                 if let Some(assets) = gpu_assets {
                     assets.set_row_gpu_facts(&mut next);
                 }
-                if matching_history {
-                    if self.owned_history.dense {
-                        next.prev_world_matrix = current.prev_world_matrix;
-                    } else if let Some(previous) = self.owned_history.matrices.get(&change.node) {
-                        next.prev_world_matrix = *previous;
-                    }
+                if matching_history
+                    && let Some(previous) = self
+                        .owned_history
+                        .previous(change.node, Some(current.prev_world_matrix))
+                {
+                    next.prev_world_matrix = previous;
                 }
                 self.render_world_changed_sources
                     .push(RenderWorldSourceUpdate {
@@ -1927,8 +2015,11 @@ impl ExtractedScene {
                 *current = next;
             }
             self.render_world.commit_owned_delta(
-                &self.render_items,
+                &mut self.render_items,
                 &self.render_world_changed_sources,
+                &mut self.render_world_inserted_items,
+                &mut self.render_world_removed_indices,
+                inputs.topology_epoch,
                 inputs.items_examined,
                 gpu_assets.is_some(),
             );
@@ -1942,8 +2033,8 @@ impl ExtractedScene {
             }
             if matching_history {
                 for item in &mut self.render_items {
-                    if let Some(previous) = self.owned_history.matrices.get(&item.node_handle) {
-                        item.prev_world_matrix = *previous;
+                    if let Some(previous) = self.owned_history.previous(item.node_handle, None) {
+                        item.prev_world_matrix = previous;
                     }
                 }
             }
@@ -1974,10 +2065,9 @@ impl ExtractedScene {
         stats.submitted_history_settled =
             u32::try_from(previous_submission.unwrap_or(0)).unwrap_or(u32::MAX);
         stats.retained_bytes = stats.retained_bytes.saturating_add(
-            self.owned_history
-                .matrices
-                .capacity()
-                .saturating_mul(std::mem::size_of::<NodeHandle>() + std::mem::size_of::<Mat4>()),
+            self.owned_history.matrices.capacity().saturating_mul(
+                std::mem::size_of::<NodeHandle>() + std::mem::size_of::<Option<Mat4>>(),
+            ),
         );
         stats
     }
@@ -3196,6 +3286,69 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn retained_owned_reentry_uses_last_submitted_pose_after_dense_rows_shift() {
+        let (assets, mut scene, first) = loaded_mesh_fixture();
+        let mesh = scene.mesh(first).unwrap();
+        let other = scene.add_mesh(Mesh::new(mesh.geometry, mesh.material));
+        let camera = test_camera();
+        let mut producer = ExtractedScene::new();
+        let mut consumer = ExtractedScene::new();
+        let mut cursor = None;
+        let mut next = |scene: &mut Scene| {
+            let frame = scene.publish_frame();
+            let (packet, published, _) = super::OwnedRenderScene::capture_retained(
+                &frame,
+                &mut producer,
+                &assets,
+                0.0,
+                cursor,
+            )
+            .unwrap();
+            cursor = Some(published);
+            packet
+        };
+        let pose = |consumer: &ExtractedScene, node| {
+            let row = consumer.row_for_node(node).unwrap();
+            (row.world_matrix.w_axis.x, row.prev_world_matrix.w_axis.x)
+        };
+        scene.edit_node(first).set_position(1.0, 0.0, 0.0);
+        consumer.install_owned_inputs(next(&mut scene), &camera, 0.0, 16, None);
+        consumer.mark_world_history_submitted();
+
+        // Hide the first row and move its surviving neighbor into that address.
+        scene.edit_node(first).set_visible(false);
+        scene.edit_node(other).set_position(3.0, 0.0, 0.0);
+        consumer.install_owned_inputs(next(&mut scene), &camera, 0.0, 16, None);
+        assert!(consumer.row_for_node(first).is_none());
+        assert_eq!(pose(&consumer, other), (3.0, 0.0));
+
+        // Neither the hide nor the move was submitted. Re-entry must recover
+        // the prior pose by node identity while the neighbor shifts back.
+        scene.edit_node(first).set_position(8.0, 0.0, 0.0);
+        scene.edit_node(first).set_visible(true);
+        scene.edit_node(other).set_position(4.0, 0.0, 0.0);
+        let installed = consumer.install_owned_inputs(next(&mut scene), &camera, 0.0, 16, None);
+        assert_eq!(installed.items_rebuilt, 1);
+        assert_eq!(pose(&consumer, first), (8.0, 1.0));
+        assert_eq!(pose(&consumer, other), (4.0, 0.0));
+
+        // Miss a layout and install its successor from frozen pages. The
+        // renderer still has the same last successful submission.
+        scene.edit_node(first).set_visible(false);
+        drop(next(&mut scene));
+        scene.edit_node(first).set_position(9.0, 0.0, 0.0);
+        scene.edit_node(first).set_visible(true);
+        consumer.install_owned_inputs(next(&mut scene), &camera, 0.0, 16, None);
+        assert_eq!(pose(&consumer, first), (9.0, 1.0));
+        consumer.mark_world_history_submitted();
+        scene.edit_node(first).set_position(10.0, 0.0, 0.0);
+        consumer.install_owned_inputs(next(&mut scene), &camera, 0.0, 16, None);
+        assert_eq!(pose(&consumer, first), (10.0, 9.0));
+        assert_eq!(pose(&consumer, other), (4.0, 4.0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn retained_owned_pages_recover_independently_after_sparse_edits() {
         let (assets, mut scene, first) = loaded_mesh_fixture();
         let mesh = scene.mesh(first).unwrap();
@@ -4165,7 +4318,18 @@ mod tests {
         if super::refresh_membership_incrementally() {
             assert_eq!(refreshed.items_examined, 3);
         }
-        assert!(extracted.render_world_delta(cursor).requires_full_rebuild);
+        let delta = extracted.render_world_delta(cursor);
+        if super::refresh_membership_incrementally() {
+            let layout = delta.membership.expect("exact-base visibility edit");
+            assert_eq!(layout.removed, [(0, removed)]);
+            assert_eq!(layout.added.len(), 1);
+            assert_eq!(
+                extracted.render_items[layout.added[0].index()].node_handle,
+                restored
+            );
+        } else {
+            assert!(delta.requires_full_rebuild);
+        }
         let [retained_item, restored_item] = extracted.render_items.as_slice() else {
             panic!("expected two visible render items");
         };

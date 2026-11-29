@@ -1,7 +1,9 @@
 //! Immutable recovery rows for the native render worker. A publication can be
 //! installed without intermediate packets or a particular consumer.
 
-use super::{ExtractedRenderItem, RenderWorldChangeFlags, RenderWorldChangedSource};
+use super::{
+    ExtractedRenderItem, RenderWorldChangeFlags, RenderWorldChangedSource, RenderWorldMembership,
+};
 use std::sync::Arc;
 
 // Fixed-size pages keep dense RenderWorld indices and bound the cost of
@@ -21,7 +23,13 @@ impl RecoveryRows {
         &self,
         rows: &[ExtractedRenderItem],
         changes: &[RenderWorldChangedSource],
+        membership: Option<&RenderWorldMembership>,
     ) -> Option<(Self, bool)> {
+        if let Some(layout) = membership {
+            return self
+                .reconcile_layout(rows, changes, layout)
+                .map(|next| (next, false));
+        }
         if self.len() != rows.len() {
             return None;
         }
@@ -61,6 +69,55 @@ impl RecoveryRows {
             }
         }
         Some((next, same_assets))
+    }
+
+    /// Surviving nodes retain their relative order. An untouched page with
+    /// the same endpoints and length cannot have lost a member unless it
+    /// also gained one. Insertions and row edits therefore identify all
+    /// pages needing a copy, including replacements which preserve length.
+    fn reconcile_layout(
+        &self,
+        rows: &[ExtractedRenderItem],
+        changes: &[RenderWorldChangedSource],
+        layout: &RenderWorldMembership,
+    ) -> Option<Self> {
+        if !layout.matches_lengths(self.len(), rows.len())
+            || !layout
+                .removed
+                .iter()
+                .all(|&(index, node)| self.get(index).is_some_and(|r| r.node_handle == node))
+        {
+            return None;
+        }
+        let mut dirty = vec![false; rows.len().div_ceil(PAGE_ROWS)];
+        for source in &layout.added {
+            rows.get(source.index())?;
+            dirty[source.index() / PAGE_ROWS] = true;
+        }
+        for change in changes {
+            let index = change.source.index();
+            if rows.get(index)?.node_handle != change.node {
+                return None;
+            }
+            dirty[index / PAGE_ROWS] = true;
+        }
+        let pages = rows
+            .chunks(PAGE_ROWS)
+            .enumerate()
+            .map(|(index, chunk)| {
+                if !dirty[index]
+                    && let Some(old) = self.0.get(index)
+                    && old.len() == chunk.len()
+                    && old[0].node_handle == chunk[0].node_handle
+                    && old[old.len() - 1].node_handle == chunk[chunk.len() - 1].node_handle
+                {
+                    Arc::clone(old)
+                } else {
+                    freeze_page(chunk)
+                }
+            })
+            .collect();
+        Some(Self(pages))
     }
 
     pub(super) fn len(&self) -> usize {

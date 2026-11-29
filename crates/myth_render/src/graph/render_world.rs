@@ -252,6 +252,25 @@ impl ItemSynopsisContribution {
     }
 }
 
+/// Membership relative to one acknowledged row table. Removed addresses refer
+/// to the base; added addresses and all changed sources refer to the new table.
+#[derive(Debug, Default)]
+pub(crate) struct RenderWorldMembership {
+    pub(crate) previous_len: usize,
+    pub(crate) removed: Vec<(usize, NodeHandle)>,
+    pub(crate) added: Vec<ExtractedSourceId>,
+}
+
+impl RenderWorldMembership {
+    pub(crate) fn matches_lengths(&self, previous: usize, next: usize) -> bool {
+        self.previous_len == previous
+            && previous
+                .checked_sub(self.removed.len())
+                .and_then(|retained| retained.checked_add(self.added.len()))
+                == Some(next)
+    }
+}
+
 /// Retained delta view. `changes` remains valid until the next mutable access
 /// to the extracted scene.
 #[derive(Debug, Clone, Copy)]
@@ -262,6 +281,7 @@ pub(crate) struct RenderWorldDelta<'a> {
     pub(crate) requires_full_rebuild: bool,
     pub(crate) full_rebuild_reason: RenderWorldFullRebuildReason,
     pub(crate) changes: &'a [RenderWorldChangedSource],
+    pub(crate) membership: Option<&'a Arc<RenderWorldMembership>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -330,6 +350,7 @@ struct RenderWorldDomain {
     asset_authority_drifted: bool,
     mutation_scratch: Vec<SceneMutation>,
     changes: Vec<RenderWorldChangedSource>,
+    membership: Option<Arc<RenderWorldMembership>>,
     change_indices: FxHashMap<NodeHandle, usize>,
     history_sources: Vec<ExtractedSourceId>,
     history_nodes: FxHashSet<NodeHandle>,
@@ -374,6 +395,7 @@ impl RenderWorldDomain {
             asset_authority_drifted: false,
             mutation_scratch: Vec::new(),
             changes: Vec::new(),
+            membership: None,
             change_indices: FxHashMap::default(),
             history_sources: Vec::new(),
             history_nodes: FxHashSet::default(),
@@ -928,6 +950,11 @@ impl RenderWorldDomain {
             } else {
                 RenderWorldFullRebuildReason::None
             },
+            membership: if requires_full_rebuild {
+                None
+            } else {
+                self.membership.as_ref()
+            },
             changes: if requires_full_rebuild {
                 &[]
             } else {
@@ -941,6 +968,7 @@ impl RenderWorldDomain {
             return false;
         }
         self.acknowledged_revision = cursor.revision;
+        self.membership = None;
         self.changes
             .retain(|change| change.revision > self.acknowledged_revision);
         self.rebuild_change_indices();
@@ -1017,6 +1045,7 @@ impl RenderWorldDomain {
     }
 
     fn mark_full_rebuild(&mut self) {
+        self.membership = None;
         self.changes.clear();
         self.change_indices.clear();
         self.full_rebuild_revision = Some(self.revision);
@@ -1346,6 +1375,10 @@ impl RenderWorldDomain {
             .saturating_add(
                 map_retained_bytes::<MaterialHandle, MaterialAuthorityStamp>(&self.material_stamps),
             )
+            .saturating_add(self.membership.as_ref().map_or(0, |layout| {
+                layout.added.capacity() * size_of::<ExtractedSourceId>()
+                    + layout.removed.capacity() * size_of::<(usize, NodeHandle)>()
+            }))
             .saturating_add(map_retained_bytes(&self.material_refreshes))
             .saturating_add(self.material_edits.capacity() * size_of::<MaterialHandle>())
             .saturating_add(
@@ -1479,8 +1512,11 @@ impl PersistentRenderWorld {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn commit_owned_delta(
         &mut self,
-        records: &Vec<ExtractedRenderItem>,
+        records: &mut Vec<ExtractedRenderItem>,
         changes: &[RenderWorldSourceUpdate],
+        inserted: &mut Vec<ExtractedRenderItem>,
+        removed: &mut [usize],
+        topology_epoch: u64,
         items_examined: usize,
         gpu_facts: bool,
     ) {
@@ -1488,7 +1524,19 @@ impl PersistentRenderWorld {
             items_examined: u32::try_from(items_examined).unwrap_or(u32::MAX),
             ..Default::default()
         };
-        if changes.is_empty() {
+        self.active.topology_epoch = topology_epoch;
+        if !inserted.is_empty() || !removed.is_empty() {
+            let new_rows = inserted.len();
+            self.commit_membership(
+                records,
+                inserted,
+                removed,
+                changes,
+                items_examined,
+                gpu_facts,
+            );
+            self.active.last_stats.items_rebuilt = new_rows.try_into().unwrap_or(u32::MAX);
+        } else if changes.is_empty() {
             #[cfg(feature = "3dgs")]
             if self.active.gaussian_shadow_union_dirty {
                 let examined = self.active.reduce_shadow_union();
