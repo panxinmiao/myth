@@ -52,15 +52,15 @@ impl SharedBufferSnapshot {
 
 /// A stable storage-buffer identity with explicit immutable publication.
 ///
-/// Cloning an `Arc<SharedBuffer>` shares the owner. Publishing swaps an owned
+/// Clones share one owner. Publishing swaps an owned
 /// POD vector and advances its generation, leaving older snapshots untouched.
 /// A live material plan rejects conflicting snapshots of one id and stale GPU
 /// generations. Publish before preparing materials; do not mix old/new snapshots
 /// of this owner within one frame. Every material using this resource must use
 /// `ResourceBuilder::add_shared_storage_buffer`, not a raw `BufferRef` alias.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SharedBuffer {
-    current: RwLock<SharedBufferSnapshot>,
+    current: Arc<RwLock<SharedBufferSnapshot>>,
 }
 
 impl SharedBuffer {
@@ -71,14 +71,14 @@ impl SharedBuffer {
         let size = payload.byte_size();
         validate_size(size);
         Self {
-            current: RwLock::new(SharedBufferSnapshot {
+            current: Arc::new(RwLock::new(SharedBufferSnapshot {
                 buffer: BufferRef::new(
                     size,
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     label,
                 ),
                 payload,
-            }),
+            })),
         }
     }
 

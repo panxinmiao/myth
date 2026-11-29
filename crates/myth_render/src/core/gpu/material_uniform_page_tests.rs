@@ -24,7 +24,7 @@ fn prepare(
         7,
         owner,
         version,
-        &recipe,
+        (&recipe, recipe.captured_storage()),
         &[],
     );
     resources.publish_planned_material_candidates(&mut candidates, &[true]);

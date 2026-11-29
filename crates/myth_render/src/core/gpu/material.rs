@@ -187,6 +187,7 @@ enum PlannedMaterialBindingResource {
         data: Option<Range<usize>>,
     },
     SharedBuffer(SharedBufferSnapshot),
+    StorageSlot(usize),
     Texture(Option<TextureSource>),
 }
 
@@ -210,9 +211,9 @@ pub(crate) struct SharedStorageMaterialStamp {
 }
 impl SharedStorageMaterialStamp {
     fn storage_stamps(
-        snapshot: &SharedStorageMaterialBindingSnapshot,
+        storage: &[SharedBufferSnapshot],
     ) -> impl Iterator<Item = CpuBufferStamp> + '_ {
-        snapshot.storage.iter().map(|resource| {
+        storage.iter().map(|resource| {
             let buffer = resource.buffer();
             CpuBufferStamp {
                 id: buffer.id,
@@ -223,16 +224,20 @@ impl SharedStorageMaterialStamp {
         })
     }
 
-    fn capture(snapshot: &SharedStorageMaterialBindingSnapshot) -> Self {
+    fn capture(primary: CanonicalMaterialBindingStamp, storage: &[SharedBufferSnapshot]) -> Self {
         Self {
-            primary: snapshot.primary,
-            storage: Self::storage_stamps(snapshot).collect(),
+            primary,
+            storage: Self::storage_stamps(storage).collect(),
         }
     }
 
     pub(crate) fn matches(&self, snapshot: &SharedStorageMaterialBindingSnapshot) -> bool {
         self.primary == snapshot.primary
-            && self.storage.iter().copied().eq(Self::storage_stamps(snapshot))
+            && self
+                .storage
+                .iter()
+                .copied()
+                .eq(Self::storage_stamps(&snapshot.storage))
     }
 }
 
@@ -467,12 +472,26 @@ impl PlannedMaterialRecipe {
                     desc,
                 });
             }
-            if self
-                .shared_storage
-                .as_ref()
-                .is_some_and(|snapshot| !self.matches_shared_shape(snapshot))
-            {
-                self.shared_storage = None;
+            if let Some(storage) = &self.shared_storage {
+                if self.matches_shared_shape(storage) {
+                    // A certified tail uses one ordered array of generations.
+                    // Detached frames can supply that array independently.
+                    for (slot, binding) in self
+                        .bindings
+                        .iter_mut()
+                        .filter(|binding| {
+                            matches!(
+                                binding.resource,
+                                PlannedMaterialBindingResource::SharedBuffer(_)
+                            )
+                        })
+                        .enumerate()
+                    {
+                        binding.resource = PlannedMaterialBindingResource::StorageSlot(slot);
+                    }
+                } else {
+                    self.shared_storage = None;
+                }
             }
         }
 
@@ -518,7 +537,11 @@ impl PlannedMaterialRecipe {
             .expect("captured Material recipe lost its pipeline snapshot")
     }
 
-    fn borrowed_builder(&self, full_metadata: bool) -> ResourceBuilder<'_> {
+    fn borrowed_builder(
+        &self,
+        full_metadata: bool,
+        storage: &[SharedBufferSnapshot],
+    ) -> ResourceBuilder<'_> {
         let mut builder = ResourceBuilder::new();
         for binding in &self.bindings {
             let resource = match &binding.resource {
@@ -540,6 +563,9 @@ impl PlannedMaterialRecipe {
                 }
                 PlannedMaterialBindingResource::SharedBuffer(snapshot) => {
                     BindingResource::SharedBuffer(snapshot.clone())
+                }
+                PlannedMaterialBindingResource::StorageSlot(slot) => {
+                    BindingResource::SharedBuffer(storage[*slot].clone())
                 }
             };
             let (name, struct_name) = if full_metadata {
@@ -603,19 +629,35 @@ impl PlannedMaterialRecipe {
         .then_some(stamp)
     }
 
+    pub(crate) fn captured_storage(&self) -> &[SharedBufferSnapshot] {
+        self.shared_storage
+            .as_ref()
+            .map_or(&[], |s| s.storage.as_slice())
+    }
+
+    pub(crate) fn detach_storage(&mut self) {
+        self.shared_storage
+            .as_mut()
+            .expect("certified material storage")
+            .storage
+            .clear();
+    }
+
     pub(crate) fn shared_buffers(&self) -> impl Iterator<Item = &SharedBufferSnapshot> {
+        self.buffers_with_storage(self.captured_storage())
+    }
+
+    fn buffers_with_storage<'a>(
+        &'a self,
+        storage: &'a [SharedBufferSnapshot],
+    ) -> impl Iterator<Item = &'a SharedBufferSnapshot> {
         self.bindings
             .iter()
             .filter_map(|binding| match &binding.resource {
                 PlannedMaterialBindingResource::SharedBuffer(snapshot) => Some(snapshot),
                 _ => None,
             })
-            .chain(
-                self.shared_storage
-                    .iter()
-                    .filter(|_| self.shared_fast_path)
-                    .flat_map(|snapshot| snapshot.storage.iter()),
-            )
+            .chain(storage)
     }
 
     pub(crate) fn matches_extracted_storage(
@@ -659,18 +701,6 @@ impl PlannedMaterialRecipe {
             return false;
         }
 
-        // Capture only stores a non-fast-path shared tail after proving it
-        // exactly matches the ordered bindings.
-        let bindings = self.bindings.iter_mut().filter_map(|binding| {
-            if let PlannedMaterialBindingResource::SharedBuffer(snapshot) = &mut binding.resource {
-                Some(snapshot)
-            } else {
-                None
-            }
-        });
-        for (binding, snapshot) in bindings.zip(&current.storage) {
-            *binding = snapshot.clone();
-        }
         self.shared_storage = Some(current.clone());
         true
     }
@@ -704,13 +734,13 @@ impl PlannedMaterialRecipe {
                 (PlannedMaterialBindingResource::Texture(_), BindingDesc::Texture { .. })
                     if index > 0 => {}
                 (
-                    PlannedMaterialBindingResource::SharedBuffer(_),
+                    PlannedMaterialBindingResource::StorageSlot(_),
                     BindingDesc::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         ..
                     },
-                ) if index > 0 && self.shared_storage.is_some() => {}
+                ) if index > 0 => {}
                 _ => return Err("extracted material has an unsupported binding"),
             }
         }
@@ -1313,7 +1343,7 @@ impl ResourceManager {
             asset_version,
             asset_identity,
             material_version,
-            recipe,
+            (recipe, recipe.captured_storage()),
             textures,
             proof.as_ref(),
         )))
@@ -1334,7 +1364,7 @@ impl ResourceManager {
         asset_version: u32,
         asset_identity: u64,
         material_version: u64,
-        recipe: &PlannedMaterialRecipe,
+        (recipe, storage): (&PlannedMaterialRecipe, &[SharedBufferSnapshot]),
         textures: &[PlannedMaterialTexture],
     ) -> PlannedMaterialCandidateId {
         if recipe.canonical_binding_stamp.is_none()
@@ -1354,7 +1384,7 @@ impl ResourceManager {
             asset_version,
             asset_identity,
             material_version,
-            recipe,
+            (recipe, storage),
             textures,
             None,
         )
@@ -1368,14 +1398,16 @@ impl ResourceManager {
         asset_version: u32,
         asset_identity: u64,
         material_version: u64,
-        recipe: &PlannedMaterialRecipe,
+        (recipe, storage): (&PlannedMaterialRecipe, &[SharedBufferSnapshot]),
         textures: &[PlannedMaterialTexture],
         proof: Option<&OwnedSharedMaterialProof>,
     ) -> PlannedMaterialCandidateId {
-        let shared = recipe
-            .shared_storage
-            .as_ref()
-            .map(|snapshot| (snapshot, SharedStorageMaterialStamp::capture(snapshot)));
+        let shared = recipe.shared_storage.as_ref().map(|snapshot| {
+            (
+                snapshot,
+                SharedStorageMaterialStamp::capture(snapshot.primary, storage),
+            )
+        });
         let candidate = if recipe.shared_fast_path {
             let (snapshot, stamp) = shared.as_ref().expect("shared fast recipe");
             self.try_prepare_exact_shared_material(
@@ -1399,7 +1431,7 @@ impl ResourceManager {
                 asset_version,
                 asset_identity,
                 material_version,
-                recipe,
+                (recipe, storage),
                 textures,
             )
         };
@@ -1415,19 +1447,19 @@ impl ResourceManager {
         asset_version: u32,
         asset_identity: u64,
         material_version: u64,
-        recipe: &PlannedMaterialRecipe,
+        (recipe, storage): (&PlannedMaterialRecipe, &[SharedBufferSnapshot]),
         textures: &[PlannedMaterialTexture],
     ) -> PlannedMaterialCandidateId {
         // Shared payload owners outlive capture; materialization belongs to this
         // phase, before physical-id fingerprints or bind groups. A stale frozen
         // generation must not silently read newer resident GPU contents.
-        if recipe.shared_buffers().any(|snapshot| {
+        if recipe.buffers_with_storage(storage).any(|snapshot| {
             self.get_gpu_buffer_by_cpu_id(snapshot.buffer().id)
                 .is_some_and(|gpu| gpu.last_uploaded_version > snapshot.buffer().version)
         }) {
             return batch.push_unavailable(handle, asset_version, asset_identity, material_version);
         }
-        let has_shared_buffers = recipe.shared_buffers().next().is_some();
+        let has_shared_buffers = recipe.buffers_with_storage(storage).next().is_some();
         let canonical_binding_stamp = recipe.canonical_binding_stamp;
         if let Some(stamp) = canonical_binding_stamp
             && let Some(candidate) = self.try_prepare_exact_canonical_material(
@@ -1449,7 +1481,7 @@ impl ResourceManager {
         if recipe.canonical_fast_path {
             return batch.push_unavailable(handle, asset_version, asset_identity, material_version);
         }
-        let builder = recipe.borrowed_builder(false);
+        let builder = recipe.borrowed_builder(false, storage);
 
         // Upload the canonical material uniform before the buffer-only recipe
         // preparation below. Both the primary uniform and custom inline bytes
@@ -1572,7 +1604,7 @@ impl ResourceManager {
             .resources
             .material(handle)
             .map(|material| material.bind_group_id);
-        let full_builder = recipe.borrowed_builder(true);
+        let full_builder = recipe.borrowed_builder(true, storage);
         let mut candidate = Box::new(self.build_material_from_builder(
             &full_builder,
             current_resource_ids,
@@ -3057,7 +3089,7 @@ mod tests {
             ASSET_VERSION,
             ASSET_IDENTITY,
             stamp.topology_epoch,
-            &recipe,
+            (&recipe, recipe.captured_storage()),
             &[],
         );
         resources.publish_planned_material_candidates(&mut candidates, &[true]);

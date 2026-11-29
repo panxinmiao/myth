@@ -210,7 +210,7 @@ fn detached_private_uniform_replays_previous_versions_and_restores_live_contents
             ASSET_VERSION,
             ASSET_IDENTITY,
             mat.data.version(),
-            recipe,
+            (recipe, recipe.captured_storage()),
             &[],
         );
         resources.publish_planned_material_candidates(&mut candidates, &[true]);
@@ -496,7 +496,7 @@ fn shared_storage_cache_reuses_content_and_recovers_binding_lifecycle() {
         ASSET_VERSION,
         ASSET_IDENTITY,
         version,
-        &recipe,
+        (&recipe, recipe.captured_storage()),
         &[],
     );
     assert_eq!(calls.load(Ordering::Relaxed), 4);

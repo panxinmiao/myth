@@ -1734,7 +1734,7 @@ mod render_publication {
         use crate::native_pipeline::NativeRenderWorker;
         use myth_resources::material::{
             Material, MaterialPublicationGate, MaterialSettings, MaterialTrait,
-            RenderableMaterialTrait, SharedStorageMaterialBindingSnapshot,
+            RenderableMaterialTrait, SharedStorageMaterialSources,
         };
         use myth_resources::shader_defines::ShaderDefines;
         use myth_resources::{BufferRef, ResourceBuilder, SharedBuffer, WgslStructName};
@@ -1815,12 +1815,10 @@ mod render_publication {
                 self.unlit.with_uniform_bytes(visit);
             }
 
-            fn shared_storage_binding_snapshot(
-                &self,
-            ) -> Option<SharedStorageMaterialBindingSnapshot> {
-                Some(SharedStorageMaterialBindingSnapshot::new(
+            fn shared_storage_sources(&self) -> Option<SharedStorageMaterialSources<'_>> {
+                Some(SharedStorageMaterialSources::new(
                     self.unlit.canonical_binding_stamp()?,
-                    [self.color.snapshot()],
+                    [self.color.as_ref()],
                 ))
             }
         }
@@ -1935,7 +1933,7 @@ mod render_publication {
                         )
                         .unwrap();
                 }
-                1 => color.publish(Arc::new(vec![[1.0f32, 0.25, 0.5, 1.0]])),
+                1 => color.publish(Arc::new(vec![[1.0f32, 0.25, 0.5, 1.0]; 32])),
                 2 => {
                     scene.edit_node(parent).set_position(-0.31, 0.12, 0.2);
                 }

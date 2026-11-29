@@ -51,7 +51,7 @@ pub(super) fn capture(
             if version != item.material_asset_version || identity != item.material_asset_identity {
                 return None;
             }
-            let policy = if let Some(recipe) = assets.recipe(item.material) {
+            let policy = if let Some((recipe, _)) = assets.recipe(item.material) {
                 let pipeline = recipe.pipeline_snapshot();
                 shader_policy(
                     pipeline.shader_name(),

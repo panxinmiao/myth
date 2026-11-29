@@ -578,6 +578,7 @@ pub struct OwnedViewCaptureProfile {
     pub rebuilt_rows: u32,
     pub rebuild_reason: Option<RdgRenderWorldRebuildReason>,
     pub refreshed_shared_materials: u32,
+    pub frozen_storage_owners: u32,
     pub rebuilt_material_recipes: u32,
 }
 
@@ -732,7 +733,8 @@ impl OwnedViewExtractor {
             (capture_started, rows_done, companions_done, assets_done)
         {
             let stats = retained.scene.owned_capture_stats();
-            let (refreshed_shared_materials, rebuilt_material_recipes) = self.material_recipes.work();
+            let (refreshed_shared_materials, rebuilt_material_recipes, frozen_storage_owners) =
+                self.material_recipes.work();
             self.last_profile = Some(OwnedViewCaptureProfile {
                 scene_rows: rows_done.duration_since(start),
                 companions: companions_done.duration_since(rows_done),
@@ -741,6 +743,7 @@ impl OwnedViewExtractor {
                 rebuilt_rows: stats.items_rebuilt,
                 rebuild_reason: rdg_render_world_rebuild_reason(stats.full_rebuild_reason),
                 refreshed_shared_materials,
+                frozen_storage_owners,
                 rebuilt_material_recipes,
             });
         }

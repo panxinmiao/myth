@@ -644,6 +644,35 @@ impl SharedStorageMaterialBindingSnapshot {
     }
 }
 
+/// Ordered storage-buffer owners bound by a material. Until its publication
+/// revision changes, only these owners may independently update binding data.
+/// Each owner supplies its current generation at view extraction.
+pub struct SharedStorageMaterialSources<'a> {
+    pub primary: CanonicalMaterialBindingStamp,
+    pub storage: smallvec::SmallVec<[&'a crate::SharedBuffer; 2]>,
+}
+
+impl<'a> SharedStorageMaterialSources<'a> {
+    #[must_use]
+    pub fn new(
+        primary: CanonicalMaterialBindingStamp,
+        storage: impl IntoIterator<Item = &'a crate::SharedBuffer>,
+    ) -> Self {
+        Self {
+            primary,
+            storage: storage.into_iter().collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> SharedStorageMaterialBindingSnapshot {
+        SharedStorageMaterialBindingSnapshot::new(
+            self.primary,
+            self.storage.iter().map(|owner| owner.snapshot()),
+        )
+    }
+}
+
 /// Advanced rendering interface for materials.
 ///
 /// This trait is for internal use by the rendering system and for implementing
@@ -775,6 +804,14 @@ pub trait RenderableMaterialTrait: MaterialTrait {
     /// Independent opt-in for the shared-storage shape. Returning a snapshot
     /// does not opt into or weaken the original canonical binding contract.
     fn shared_storage_binding_snapshot(&self) -> Option<SharedStorageMaterialBindingSnapshot> {
+        self.shared_storage_sources()
+            .map(|sources| sources.snapshot())
+    }
+
+    /// Declares all external storage owners in binding order. Changing any
+    /// owner, the primary uniform, or the binding layout requires publishing a
+    /// material edit. Storage content and length are published by each owner.
+    fn shared_storage_sources(&self) -> Option<SharedStorageMaterialSources<'_>> {
         None
     }
 
@@ -1258,6 +1295,13 @@ impl RenderableMaterialTrait for MaterialType {
     fn shared_storage_binding_snapshot(&self) -> Option<SharedStorageMaterialBindingSnapshot> {
         match self {
             Self::Custom(material) => material.shared_storage_binding_snapshot(),
+            _ => None,
+        }
+    }
+
+    fn shared_storage_sources(&self) -> Option<SharedStorageMaterialSources<'_>> {
+        match self {
+            Self::Custom(material) => material.shared_storage_sources(),
             _ => None,
         }
     }

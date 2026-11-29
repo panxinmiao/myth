@@ -8,13 +8,14 @@ use myth_assets::{
     storage::AssetStorage,
 };
 use myth_resources::{
-    Geometry, Image, Material, SharedBufferSnapshot, Texture,
+    Geometry, Image, Material, SharedBuffer, SharedBufferSnapshot, Texture,
     buffer::BufferRef,
     material::{MaterialType, RenderableMaterialTrait},
     texture::TextureSource,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::Key;
+use smallvec::SmallVec;
 use std::sync::Arc;
 
 use super::ExtractedRenderItem;
@@ -22,6 +23,8 @@ use crate::core::gpu::PlannedMaterialRecipe;
 
 type Selection<H, T> = FxHashMap<H, AssetSnapshot<H, T>>;
 type ExtractedImages = Selection<ImageHandle, Image>;
+type StorageIds = SmallVec<[u64; 2]>;
+type FrameStorage = FxHashMap<StorageIds, SmallVec<[SharedBufferSnapshot; 2]>>;
 
 #[derive(Default)]
 pub(crate) struct ExtractedAssetBatch {
@@ -48,13 +51,18 @@ impl ExtractedBufferGenerations {
             return Err("conflicting material uniform generations in extracted views".into());
         }
         for snapshot in recipe.shared_buffers() {
-            let previous = self
-                .shared
-                .entry(snapshot.buffer().id)
-                .or_insert_with(|| snapshot.clone());
-            if !previous.same_snapshot(snapshot) {
-                return Err("conflicting shared storage generations in extracted views".into());
-            }
+            self.retain_storage(snapshot)?;
+        }
+        Ok(())
+    }
+
+    fn retain_storage(&mut self, snapshot: &SharedBufferSnapshot) -> Result<(), String> {
+        let previous = self
+            .shared
+            .entry(snapshot.buffer().id)
+            .or_insert_with(|| snapshot.clone());
+        if !previous.same_snapshot(snapshot) {
+            return Err("conflicting shared storage generations in extracted views".into());
         }
         Ok(())
     }
@@ -98,17 +106,72 @@ impl MaterialGeneration {
 struct ExtractedMaterial {
     generation: MaterialGeneration,
     recipe: PlannedMaterialRecipe,
+    storage_ids: StorageIds,
 }
 
 type MaterialRecipes = Arc<FxHashMap<MaterialHandle, Arc<ExtractedMaterial>>>;
+
+/// Only the extractor holds live owners. A detached view gets immutable
+/// generations grouped in the binding order expected by its material recipes.
+#[derive(Default)]
+struct MaterialStorageSources {
+    groups: FxHashMap<StorageIds, (usize, SmallVec<[SharedBuffer; 2]>)>,
+}
+
+impl MaterialStorageSources {
+    fn remove(&mut self, ids: &StorageIds) {
+        if let Some((users, _)) = self.groups.get_mut(ids) {
+            *users -= 1;
+            if *users == 0 {
+                self.groups.remove(ids);
+            }
+        }
+    }
+
+    fn insert(&mut self, ids: &StorageIds, owners: &[&SharedBuffer]) {
+        if !ids.is_empty() {
+            self.groups
+                .entry(ids.clone())
+                .or_insert_with(|| (0, owners.iter().map(|owner| (*owner).clone()).collect()))
+                .0 += 1;
+        }
+    }
+
+    fn freeze(
+        &self,
+        batch: &mut ExtractedBufferGenerations,
+    ) -> Result<(FrameStorage, u32), String> {
+        let mut generations = FxHashMap::default();
+        let mut groups = FrameStorage::default();
+        for (ids, (_, owners)) in &self.groups {
+            let storage = ids
+                .iter()
+                .zip(owners)
+                .map(|(&id, owner)| {
+                    generations
+                        .entry(id)
+                        .or_insert_with(|| owner.snapshot())
+                        .clone()
+                })
+                .collect();
+            groups.insert(ids.clone(), storage);
+        }
+        for snapshot in generations.values() {
+            batch.retain_storage(snapshot)?;
+        }
+        Ok((groups, generations.len() as u32))
+    }
+}
 
 /// Views sharing a selection retain one table. Replacing a generation while a
 /// view is pending shares the unchanged recipes with the previous table.
 #[derive(Default)]
 pub(crate) struct ExtractedMaterialRecipes {
     entries: MaterialRecipes,
+    sources: MaterialStorageSources,
     topology_revision: u64,
     shared_refreshes: u32,
+    frozen_storage_owners: u32,
     rebuilt_recipes: u32,
     #[cfg(test)]
     captures: usize,
@@ -121,8 +184,12 @@ impl ExtractedMaterialRecipes {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn work(&self) -> (u32, u32) {
-        (self.shared_refreshes, self.rebuilt_recipes)
+    pub(crate) fn work(&self) -> (u32, u32, u32) {
+        (
+            self.shared_refreshes,
+            self.rebuilt_recipes,
+            self.frozen_storage_owners,
+        )
     }
 
     fn textures(&self) -> impl Iterator<Item = TextureHandle> + '_ {
@@ -140,7 +207,13 @@ impl ExtractedMaterialRecipes {
         self.rebuilt_recipes = 0;
         if self.entries.keys().any(|h| !materials.contains_key(h)) {
             self.topology_revision += 1;
-            Arc::make_mut(&mut self.entries).retain(|h, _| materials.contains_key(h));
+            Arc::make_mut(&mut self.entries).retain(|h, entry| {
+                let selected = materials.contains_key(h);
+                if !selected {
+                    self.sources.remove(&entry.storage_ids);
+                }
+                selected
+            });
         }
         let mut topology = Vec::new();
         for (&handle, snapshot) in materials {
@@ -163,7 +236,7 @@ impl ExtractedMaterialRecipes {
                 .entries
                 .get(&handle)
                 .filter(|entry| entry.generation == generation);
-            if !custom && cached.is_some() {
+            if cached.is_some_and(|entry| !custom || !entry.storage_ids.is_empty()) {
                 continue;
             }
             let publication = material
@@ -178,11 +251,11 @@ impl ExtractedMaterialRecipes {
                     material.shader_name()
                 ));
             }
-            let storage = if custom {
-                material.data.shared_storage_binding_snapshot()
-            } else {
-                None
-            };
+            let sources = material.data.shared_storage_sources();
+            let storage = sources
+                .as_ref()
+                .map(|s| s.snapshot())
+                .or_else(|| material.data.shared_storage_binding_snapshot());
             if cached.is_some_and(|entry| entry.recipe.matches_extracted_storage(storage.as_ref()))
             {
                 continue;
@@ -241,8 +314,28 @@ impl ExtractedMaterialRecipes {
             }) {
                 self.topology_revision += 1;
             }
-            Arc::make_mut(&mut self.entries)
-                .insert(handle, Arc::new(ExtractedMaterial { generation, recipe }));
+            let mut storage_ids = StorageIds::new();
+            if sources.is_some() && !recipe.captured_storage().is_empty() {
+                storage_ids.extend(recipe.captured_storage().iter().map(|s| s.buffer().id));
+                recipe.detach_storage();
+            }
+            let previous = self.entries.get(&handle);
+            if previous.is_none_or(|entry| entry.storage_ids != storage_ids) {
+                if let Some(entry) = previous {
+                    self.sources.remove(&entry.storage_ids);
+                }
+                if let Some(sources) = sources {
+                    self.sources.insert(&storage_ids, &sources.storage);
+                }
+            }
+            Arc::make_mut(&mut self.entries).insert(
+                handle,
+                Arc::new(ExtractedMaterial {
+                    generation,
+                    recipe,
+                    storage_ids,
+                }),
+            );
             self.rebuilt_recipes += 1;
             #[cfg(test)]
             {
@@ -262,6 +355,7 @@ pub(crate) struct ExtractedAssets {
     textures: Arc<Selection<TextureHandle, Texture>>,
     images: Arc<ExtractedImages>,
     recipes: MaterialRecipes,
+    storage: FrameStorage,
 }
 
 #[derive(Default)]
@@ -629,6 +723,8 @@ impl ExtractedAssets {
         };
         let mut view_buffers = ExtractedBufferGenerations::default();
         let buffers = batch.map_or(&mut view_buffers, |batch| &mut batch.buffers);
+        let (storage, frozen_owners) = recipes.sources.freeze(buffers)?;
+        recipes.frozen_storage_owners = frozen_owners;
         for (handle, entry) in recipes.entries.iter() {
             let material = materials[handle].loaded().unwrap().asset();
             if material.publication_gate().idle_revision()
@@ -654,6 +750,7 @@ impl ExtractedAssets {
             textures,
             images,
             recipes: Arc::clone(&recipes.entries),
+            storage,
         })
     }
 }
@@ -900,10 +997,20 @@ impl<'a> RenderAssetSource<'a> {
         }
     }
 
-    pub(crate) fn recipe(self, handle: MaterialHandle) -> Option<&'a PlannedMaterialRecipe> {
+    pub(crate) fn recipe(
+        self,
+        handle: MaterialHandle,
+    ) -> Option<(&'a PlannedMaterialRecipe, &'a [SharedBufferSnapshot])> {
         match self {
             Self::Live(..) => None,
-            Self::Extracted(frame) => frame.recipes.get(&handle).map(|entry| &entry.recipe),
+            Self::Extracted(frame) => frame.recipes.get(&handle).map(|entry| {
+                let storage = if entry.storage_ids.is_empty() {
+                    entry.recipe.captured_storage()
+                } else {
+                    frame.storage[&entry.storage_ids].as_slice()
+                };
+                (&entry.recipe, storage)
+            }),
         }
     }
     pub(crate) fn is_extracted(self) -> bool {

@@ -722,7 +722,7 @@ impl MaterialPlanStore {
         let material = loaded.asset();
         let key = MaterialPlanKey::from_item(item);
         let texture_plan_start = self.texture_sources.len();
-        let live_revision = if let Some(recipe) = assets.recipe(item.material) {
+        let live_revision = if let Some((recipe, _)) = assets.recipe(item.material) {
             self.texture_sources
                 .extend_from_slice(recipe.topology_sources());
             None
@@ -1110,7 +1110,7 @@ impl MaterialPlanStore {
                 self.preparation.resource_builder_capture_calls +=
                     self.candidate_recipe.benchmark_builder_capture_calls();
                 match retained_recipe
-                    .unwrap_or(&self.candidate_recipe)
+                    .map_or(&self.candidate_recipe, |(recipe, _)| recipe)
                     .benchmark_recipe_kind()
                 {
                     0 => self.preparation.recipe_canonical += 1,
@@ -1133,7 +1133,7 @@ impl MaterialPlanStore {
             // warm candidates do not. Move the recipe's sole remaining owner
             // into the frame plan without another atomic increment/decrement.
             self.plans[id.index()].pipeline = Some(match retained_recipe {
-                Some(recipe) => Arc::clone(recipe.pipeline_snapshot()),
+                Some((recipe, _)) => Arc::clone(recipe.pipeline_snapshot()),
                 None => self.candidate_recipe.take_pipeline_snapshot(),
             });
             self.candidate_recipe.clear();
@@ -3311,7 +3311,7 @@ mod tests {
             record.key.asset_version,
             record.key.asset_identity,
             record.key.material_version,
-            &recipe,
+            (&recipe, recipe.captured_storage()),
             &textures,
         );
         resource_manager.publish_planned_material_candidates(&mut candidates, &[true]);
@@ -3349,7 +3349,7 @@ mod tests {
             record.key.asset_version,
             record.key.asset_identity,
             record.key.material_version,
-            &recipe,
+            (&recipe, recipe.captured_storage()),
             &textures,
         );
         assert!(warm_candidates.used_canonical_fast_path(warm));
