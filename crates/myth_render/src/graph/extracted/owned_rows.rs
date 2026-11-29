@@ -1,5 +1,4 @@
-//! Immutable recovery rows for the native render worker. A publication can be
-//! installed without intermediate packets or a particular consumer.
+//! Immutable mesh pages shared by all views of a published world.
 
 use super::{
     ExtractedRenderItem, RenderWorldChangeFlags, RenderWorldChangedSource, RenderWorldMembership,
@@ -11,10 +10,10 @@ use std::sync::Arc;
 const PAGE_ROWS: usize = 64;
 type Page = Arc<[ExtractedRenderItem]>;
 
-#[derive(Clone)]
-pub(super) struct RecoveryRows(Arc<[Page]>);
+#[derive(Clone, Default)]
+pub(super) struct PublishedRows(Arc<[Page]>);
 
-impl RecoveryRows {
+impl PublishedRows {
     pub(super) fn capture(rows: &[ExtractedRenderItem]) -> Self {
         Self(rows.chunks(PAGE_ROWS).map(freeze_page).collect())
     }
@@ -120,6 +119,18 @@ impl RecoveryRows {
         Some(Self(pages))
     }
 
+    /// A skipped view only needs to reconcile history on pages changed since it submitted.
+    pub(super) fn different_rows<'a>(
+        &'a self,
+        previous: &'a Self,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.0
+            .iter()
+            .enumerate()
+            .filter(|(i, page)| previous.0.get(*i).is_none_or(|old| !Arc::ptr_eq(page, old)))
+            .flat_map(|(i, page)| i * PAGE_ROWS..i * PAGE_ROWS + page.len())
+    }
+
     pub(super) fn len(&self) -> usize {
         self.0
             .last()
@@ -128,14 +139,6 @@ impl RecoveryRows {
 
     pub(super) fn get(&self, index: usize) -> Option<&ExtractedRenderItem> {
         self.0.get(index / PAGE_ROWS)?.get(index % PAGE_ROWS)
-    }
-
-    pub(super) fn install_into(&self, destination: &mut Vec<ExtractedRenderItem>) {
-        destination.clear();
-        destination.reserve(self.len());
-        for page in self.0.iter() {
-            destination.extend_from_slice(page);
-        }
     }
 
     #[cfg(test)]
@@ -158,4 +161,113 @@ fn freeze_page(rows: &[ExtractedRenderItem]) -> Page {
             item
         })
         .collect()
+}
+
+/// Author extraction writes the dense suffix. A view installs the published pages
+/// by reference and appends its procedural terrain to the same index space.
+#[derive(Default)]
+pub struct RenderRows {
+    base: PublishedRows,
+    local: Vec<ExtractedRenderItem>,
+}
+
+impl From<Vec<ExtractedRenderItem>> for RenderRows {
+    fn from(local: Vec<ExtractedRenderItem>) -> Self {
+        Self {
+            base: Default::default(),
+            local,
+        }
+    }
+}
+
+impl RenderRows {
+    pub(super) fn published(base: &PublishedRows) -> Self {
+        Self {
+            base: base.clone(),
+            local: Vec::new(),
+        }
+    }
+
+    pub(crate) fn authored(&self) -> &[ExtractedRenderItem] {
+        debug_assert!(self.base.0.is_empty());
+        &self.local
+    }
+
+    pub(crate) fn authored_mut(&mut self) -> &mut Vec<ExtractedRenderItem> {
+        debug_assert!(self.base.0.is_empty());
+        &mut self.local
+    }
+
+    pub(crate) fn has_published_base(&self) -> bool {
+        !self.base.0.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.base.len() + self.local.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.base.0.is_empty() && self.local.is_empty()
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &ExtractedRenderItem> + Clone {
+        self.base
+            .0
+            .iter()
+            .flat_map(|page| page.iter())
+            .chain(self.local.iter())
+    }
+    pub fn last(&self) -> Option<&ExtractedRenderItem> {
+        self.iter().next_back()
+    }
+    pub fn get(&self, index: usize) -> Option<&ExtractedRenderItem> {
+        if index < self.base.len() {
+            self.base.get(index)
+        } else {
+            self.local.get(index - self.base.len())
+        }
+    }
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut ExtractedRenderItem> {
+        if index < self.base.len() {
+            let page = &mut Arc::make_mut(&mut self.base.0)[index / PAGE_ROWS];
+            Arc::make_mut(page).get_mut(index % PAGE_ROWS)
+        } else {
+            self.local.get_mut(index - self.base.len())
+        }
+    }
+    pub fn push(&mut self, item: ExtractedRenderItem) {
+        self.local.push(item);
+    }
+    pub(crate) fn tail(&mut self) -> &mut Vec<ExtractedRenderItem> {
+        &mut self.local
+    }
+    pub(crate) fn retained_row_capacity(&self) -> usize {
+        // Include referenced pages in the dormant-domain budget even when another view shares them.
+        self.base.len() + self.local.capacity()
+    }
+    pub(crate) fn local_capacity(&self) -> usize {
+        self.local.capacity()
+    }
+    #[cfg(feature = "terrain")]
+    pub(super) fn suffix(&self, start: usize) -> &[ExtractedRenderItem] {
+        &self.local[start - self.base.len()..]
+    }
+    #[cfg(feature = "terrain")]
+    pub(super) fn truncate_suffix(&mut self, len: usize) {
+        self.local.truncate(len - self.base.len());
+    }
+}
+
+impl Extend<ExtractedRenderItem> for RenderRows {
+    fn extend<T: IntoIterator<Item = ExtractedRenderItem>>(&mut self, rows: T) {
+        self.local.extend(rows);
+    }
+}
+impl std::ops::Index<usize> for RenderRows {
+    type Output = ExtractedRenderItem;
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("render row index")
+    }
+}
+impl std::ops::IndexMut<usize> for RenderRows {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.get_mut(index).expect("render row index")
+    }
 }

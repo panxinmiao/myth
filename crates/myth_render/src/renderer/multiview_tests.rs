@@ -117,7 +117,7 @@ fn draw(
         // Inspect the canonical table consumed by Patch/Cull, rather than
         // validating only the CPU extraction record that precedes it.
         let state = renderer.context.as_ref().unwrap();
-        for item in &state.render_frame.extracted_scene.render_items {
+        for item in state.render_frame.extracted_scene.render_items.iter() {
             let id = state
                 .gpu_scene
                 .instance_id(frame.scene().id(), item.node_handle)

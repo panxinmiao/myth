@@ -262,7 +262,7 @@ impl SurfaceFeatures {
 /// Terrain state for one render attempt. Only live terrain views carry streaming
 /// demands. Every view publishes its world origin when its draw enters the queue.
 pub(crate) struct TerrainView<'a> {
-    pub(crate) demand: Option<TerrainOwners>,
+    pub(crate) demand: Option<std::sync::Arc<TerrainOwners>>,
     pub(crate) publication: SceneFrameId,
     pub(crate) origin_epoch: u64,
     pub(crate) config: &'a TerrainRenderConfig,

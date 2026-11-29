@@ -570,6 +570,7 @@ pub struct Scene {
     pub(crate) world_origin_initialized: bool,
     /// Unique scene identifier (assigned automatically, read-only)
     id: u32,
+    lifetime: Arc<()>,
     /// Publication identity is independent of mutation and simulation clocks.
     published_frame_sequence: u64,
 
@@ -708,6 +709,7 @@ impl Scene {
             .expect("Scene identity space exhausted");
         Self {
             id,
+            lifetime: Arc::new(()),
             world_origin: crate::WorldOrigin::default(),
             world_origin_initialized: false,
             published_frame_sequence: 0,
@@ -864,6 +866,11 @@ impl Scene {
     #[must_use]
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    /// Lets scene-keyed caches expire when the authoring scene is dropped.
+    pub fn lifetime(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.lifetime)
     }
 
     /// Returns the render-relevant mutations not yet acknowledged by the

@@ -8,12 +8,11 @@
 
 use bitflags::bitflags;
 use myth_assets::storage::AssetEntry;
-use myth_assets::{AssetServer, GeometryHandle, MaterialHandle, TextureHandle};
+use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
 use myth_resources::BoundingBox;
 #[cfg(feature = "3dgs")]
 use myth_resources::gaussian_splat::GaussianAsset;
-use myth_resources::material::{Material, MaterialType, RenderableMaterialTrait};
-use myth_resources::texture::TextureSource;
+use myth_resources::material::Material;
 #[cfg(feature = "3dgs")]
 use myth_scene::{GaussianInstance, Scene};
 use myth_scene::{
@@ -26,7 +25,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "3dgs")]
 use super::extracted::ExtractedGaussianInstance;
-use super::extracted::{ExtractedRenderItem, capture_coherent_material_facts};
+use super::extracted::{ExtractedRenderItem, RenderRows, capture_coherent_material_facts};
 use super::frame::ExtractedSourceId;
 use super::gpu_driven_policy::{GpuDrivenWorkloadSynopsis, mix64};
 
@@ -344,7 +343,6 @@ struct RenderWorldDomain {
     material_ref_counts: FxHashMap<MaterialHandle, u32>,
     geometry_stamps: FxHashMap<GeometryHandle, GeometryAuthorityStamp>,
     material_stamps: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
-    material_textures: Option<Arc<[TextureHandle]>>,
     material_refreshes: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
     material_cursor: myth_resources::asset_changes::AssetChangeCursor,
     changed_materials: Vec<MaterialHandle>,
@@ -390,7 +388,6 @@ impl RenderWorldDomain {
             material_ref_counts: FxHashMap::default(),
             geometry_stamps: FxHashMap::default(),
             material_stamps: FxHashMap::default(),
-            material_textures: None,
             material_refreshes: FxHashMap::default(),
             material_cursor: Default::default(),
             changed_materials: Vec::new(),
@@ -522,11 +519,6 @@ impl RenderWorldDomain {
                     preparation.material_revision_fast_hits += 1;
                 }
                 continue;
-            }
-            // Hand-written materials can change their binding list under the
-            // publication gate without changing their pipeline.
-            if matches!(current.data, MaterialType::Custom(_)) {
-                self.material_textures = None;
             }
             expected.validated = None;
             #[cfg(feature = "rdg_bench_support")]
@@ -743,7 +735,7 @@ impl RenderWorldDomain {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_full_rebuild(
         &mut self,
-        records: &Vec<ExtractedRenderItem>,
+        records: &RenderRows,
         scene_id: u32,
         topology_epoch: u64,
         capture_gpu_facts: bool,
@@ -788,7 +780,10 @@ impl RenderWorldDomain {
             Some(index) => self.node_to_source = Arc::clone(index),
             None => self.rebuild_indices(records),
         }
-        let conflicting_asset_stamps = self.rebuild_asset_stamps(records);
+        // Only the extractor reconciles author registrations. Published rows already
+        // carry coherent versions and their assets are owned by RenderWorldFrame.
+        let conflicting_asset_stamps =
+            published_index.is_none() && self.rebuild_asset_stamps(records);
         self.has_unstable_authority |= conflicting_asset_stamps;
         if conflicting_asset_stamps {
             self.last_stats.asset_epoch_fallback = true;
@@ -819,7 +814,7 @@ impl RenderWorldDomain {
 
     pub(crate) fn commit_transform_updates(
         &mut self,
-        records: &Vec<ExtractedRenderItem>,
+        records: &RenderRows,
         changed_nodes: &[RenderWorldSourceUpdate],
         items_examined: usize,
         capture_gpu_facts: bool,
@@ -849,7 +844,9 @@ impl RenderWorldDomain {
             let Some(item) = records.get(source.index()) else {
                 continue;
             };
-            if update.flags.contains(RenderWorldChangeFlags::FIXED_STATE) {
+            if !records.has_published_base()
+                && update.flags.contains(RenderWorldChangeFlags::FIXED_STATE)
+            {
                 self.refresh_record_asset_authority(update, item);
             }
             // A previously enriched domain stays enriched while Off is
@@ -889,7 +886,7 @@ impl RenderWorldDomain {
         self.commit_scene_cursor();
     }
 
-    pub(crate) fn commit_reuse(&mut self, records: &Vec<ExtractedRenderItem>) {
+    pub(crate) fn commit_reuse(&mut self, records: &RenderRows) {
         self.last_stats.item_count = u32::try_from(records.len()).unwrap_or(u32::MAX);
         self.last_stats.items_reused = self.last_stats.item_count;
         self.finish_stats(records);
@@ -901,7 +898,7 @@ impl RenderWorldDomain {
     pub(crate) fn commit_submitted_history(
         &mut self,
         cursor: RenderWorldConsumerCursor,
-        records: &mut [ExtractedRenderItem],
+        records: &mut RenderRows,
     ) -> Option<usize> {
         // The retained source list is not revision-partitioned: settling a
         // newer authority for an older/stale submission would advance CPU
@@ -951,7 +948,7 @@ impl RenderWorldDomain {
     /// An origin migration changes coordinates, not object motion. All current
     /// rigid transforms become the new temporal baseline, including GPU-scene
     /// records; this is an explicit discontinuity rather than a submission.
-    pub(crate) fn reset_coordinate_history(&mut self, records: &mut [ExtractedRenderItem]) {
+    pub(crate) fn reset_coordinate_history(&mut self, records: &mut RenderRows) {
         let _ = self.commit_submitted_history(self.cursor(), records);
     }
 
@@ -1112,7 +1109,7 @@ impl RenderWorldDomain {
         self.change_indices.insert(node, index);
     }
 
-    fn rebuild_indices(&mut self, records: &[ExtractedRenderItem]) {
+    fn rebuild_indices(&mut self, records: &RenderRows) {
         if Arc::strong_count(&self.node_to_source) > 1 {
             self.node_to_source = Arc::default();
         }
@@ -1126,13 +1123,12 @@ impl RenderWorldDomain {
         );
     }
 
-    fn rebuild_asset_stamps(&mut self, records: &[ExtractedRenderItem]) -> bool {
-        self.material_textures = None;
+    fn rebuild_asset_stamps(&mut self, records: &RenderRows) -> bool {
         self.geometry_ref_counts.clear();
         self.material_ref_counts.clear();
         self.geometry_stamps.clear();
         let mut conflicting_authority = false;
-        for record in records {
+        for record in records.iter() {
             increment_ref_count(&mut self.geometry_ref_counts, record.geometry);
             let first_material_use =
                 increment_ref_count(&mut self.material_ref_counts, record.material);
@@ -1188,14 +1184,6 @@ impl RenderWorldDomain {
             }
             increment_ref_count(&mut self.geometry_ref_counts, record.geometry);
         }
-        if update.previous_material != record.material
-            || self.material_stamps.get(&record.material).is_none_or(|stamp| {
-                stamp.material_version != record.material_version
-                    || stamp.asset_identity != record.material_asset_identity
-            })
-        {
-            self.material_textures = None;
-        }
         if update.previous_material != record.material {
             if decrement_ref_count(&mut self.material_ref_counts, update.previous_material) {
                 self.material_stamps.remove(&update.previous_material);
@@ -1205,7 +1193,7 @@ impl RenderWorldDomain {
         self.observe_record_asset_stamps(record);
     }
 
-    fn rebuild_history_sources(&mut self, records: &[ExtractedRenderItem]) {
+    fn rebuild_history_sources(&mut self, records: &RenderRows) {
         self.history_sources.clear();
         self.history_nodes.clear();
         for (index, record) in records.iter().enumerate() {
@@ -1247,7 +1235,7 @@ impl RenderWorldDomain {
 
     fn update_shadow_union(
         &mut self,
-        records: &[ExtractedRenderItem],
+        records: &RenderRows,
         changed_nodes: &[RenderWorldSourceUpdate],
     ) -> (bool, usize) {
         let mut examined = 0;
@@ -1325,11 +1313,11 @@ impl RenderWorldDomain {
         }
     }
 
-    fn rebuild_synopsis(&mut self, records: &[ExtractedRenderItem]) {
+    fn rebuild_synopsis(&mut self, records: &RenderRows) {
         self.contributions.clear();
         self.contributions.reserve(records.len());
         self.synopsis = GpuDrivenWorkloadSynopsis::default();
-        for item in records {
+        for item in records.iter() {
             let contribution = ItemSynopsisContribution::from_item(item);
             add_contribution(&mut self.synopsis, contribution);
             self.contributions.push(contribution);
@@ -1348,15 +1336,15 @@ impl RenderWorldDomain {
         *previous = next;
     }
 
-    fn finish_stats(&mut self, records: &Vec<ExtractedRenderItem>) {
+    fn finish_stats(&mut self, records: &RenderRows) {
         self.last_stats.revision = self.revision;
         self.last_stats.resident_domain_count = 1;
         self.last_stats.retained_bytes = self.retained_storage_bytes(records);
     }
 
-    fn retained_storage_bytes(&self, records: &Vec<ExtractedRenderItem>) -> usize {
+    fn retained_storage_bytes(&self, records: &RenderRows) -> usize {
         records
-            .capacity()
+            .retained_row_capacity()
             .saturating_mul(std::mem::size_of::<ExtractedRenderItem>())
             .saturating_add({
                 #[cfg(feature = "3dgs")]
@@ -1410,9 +1398,6 @@ impl RenderWorldDomain {
             }))
             .saturating_add(map_retained_bytes(&self.material_refreshes))
             .saturating_add(self.changed_materials.capacity() * size_of::<MaterialHandle>())
-            .saturating_add(
-                self.material_textures.as_deref().map_or(0, std::mem::size_of_val),
-            )
             .saturating_add(set_retained_bytes(&self.history_nodes))
             .saturating_add(
                 self.shadow_caster_facts
@@ -1421,7 +1406,7 @@ impl RenderWorldDomain {
             )
     }
 
-    fn retained_bytes(&self, records: &Vec<ExtractedRenderItem>) -> usize {
+    fn retained_bytes(&self, records: &RenderRows) -> usize {
         self.retained_storage_bytes(records)
     }
 
@@ -1487,7 +1472,7 @@ impl Default for RenderWorldDomain {
 
 struct DormantRenderWorldDomain {
     domain: RenderWorldDomain,
-    records: Vec<ExtractedRenderItem>,
+    records: RenderRows,
     last_used_seconds: f64,
     last_used_sync: u64,
 }
@@ -1519,9 +1504,18 @@ impl PersistentRenderWorld {
         &self.active.node_to_source
     }
 
+    pub(crate) fn history_nodes(&self) -> impl Iterator<Item = &NodeHandle> {
+        self.active.history_nodes.iter()
+    }
+
+    pub(crate) fn commit_owned_reuse(&mut self, records: &RenderRows) {
+        self.active.last_stats = Default::default();
+        self.active.commit_reuse(records);
+    }
+
     pub(crate) fn commit_owned_snapshot(
         &mut self,
-        records: &Vec<ExtractedRenderItem>,
+        records: &RenderRows,
         scene_id: u32,
         topology_epoch: u64,
         items_examined: usize,
@@ -1548,15 +1542,16 @@ impl PersistentRenderWorld {
 
     pub(crate) fn commit_owned_delta(
         &mut self,
-        records: &mut Vec<ExtractedRenderItem>,
+        records: &mut RenderRows,
         changes: &[RenderWorldSourceUpdate],
         inserted: &mut Vec<ExtractedRenderItem>,
         removed: &mut [usize],
         topology_epoch: u64,
-        items_examined: usize,
         gpu_facts: bool,
         published_index: &RenderSourceIndex,
+        next: RenderRows,
     ) {
+        let items_examined = changes.len() + inserted.len() + removed.len();
         self.active.last_stats = RenderWorldSyncStats {
             items_examined: u32::try_from(items_examined).unwrap_or(u32::MAX),
             ..Default::default()
@@ -1571,10 +1566,13 @@ impl PersistentRenderWorld {
                 changes,
                 items_examined,
                 gpu_facts,
-                Some(published_index),
+                Some((published_index, next)),
             );
             self.active.last_stats.items_rebuilt = new_rows.try_into().unwrap_or(u32::MAX);
-        } else if changes.is_empty() {
+            return;
+        }
+        *records = next;
+        if changes.is_empty() {
             #[cfg(feature = "3dgs")]
             if self.active.gaussian_shadow_union_dirty {
                 let examined = self.active.reduce_shadow_union();
@@ -1607,7 +1605,7 @@ impl PersistentRenderWorld {
     pub(crate) fn activate_scene(
         &mut self,
         scene_id: u32,
-        records: &mut Vec<ExtractedRenderItem>,
+        records: &mut RenderRows,
         elapsed_seconds: f64,
     ) -> bool {
         self.sync_serial = self.sync_serial.saturating_add(1);
@@ -1642,7 +1640,7 @@ impl PersistentRenderWorld {
             *records = cached.records;
         } else {
             self.active = RenderWorldDomain::new();
-            *records = Vec::with_capacity(1024);
+            *records = Vec::with_capacity(1024).into();
         }
         self.active_underutilized_frames = 0;
         self.evict_dormant_domains(now_seconds);
@@ -1680,52 +1678,6 @@ impl PersistentRenderWorld {
     #[inline]
     pub(crate) const fn has_complete_mesh_membership(&self) -> bool {
         !self.active.has_unresolved_assets && !self.active.has_unstable_authority
-    }
-
-    /// Only a change to material membership or topology requires revisiting the
-    /// unique authored materials. Equal lists can share one image selection
-    /// across views, even if their mesh memberships differ.
-    pub(crate) fn material_texture_handles(&mut self, assets: &AssetServer) -> Arc<[TextureHandle]> {
-        let domain = &mut self.active;
-        if let Some(textures) = &domain.material_textures {
-            return Arc::clone(textures);
-        }
-        let mut textures = FxHashSet::default();
-        let mut complete = true;
-        let handles: Vec<_> = domain.material_stamps.keys().copied().collect();
-        let mut materials = Vec::new();
-        assets.materials.snapshot_batched(&handles, &mut materials);
-        for entry in &materials {
-            let stamp = &domain.material_stamps[&entry.handle()];
-            let Some(owner) = entry.loaded() else {
-                complete = false;
-                continue;
-            };
-            let material = owner.asset();
-            let Some(_publication) = material.try_read_publication() else {
-                complete = false;
-                continue;
-            };
-            if owner.identity() != stamp.asset_identity
-                || owner.version() != stamp.asset_version
-                || material.data.version() != stamp.material_version
-            {
-                complete = false;
-                continue;
-            }
-            material.visit_textures(&mut |source| {
-                if let TextureSource::Asset(handle) = *source {
-                    textures.insert(handle);
-                }
-            });
-        }
-        let mut textures: Vec<_> = textures.into_iter().collect();
-        textures.sort_unstable_by_key(|handle| handle.data().as_ffi());
-        let textures: Arc<[_]> = textures.into();
-        if complete {
-            domain.material_textures = Some(Arc::clone(&textures));
-        }
-        textures
     }
 
     pub(crate) fn material_publication_revision(&self, handle: MaterialHandle) -> Option<u64> {
@@ -1848,7 +1800,7 @@ impl PersistentRenderWorld {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_full_rebuild(
         &mut self,
-        records: &Vec<ExtractedRenderItem>,
+        records: &RenderRows,
         scene_id: u32,
         topology_epoch: u64,
         capture_gpu_facts: bool,
@@ -1875,7 +1827,7 @@ impl PersistentRenderWorld {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_transform_updates(
         &mut self,
-        records: &Vec<ExtractedRenderItem>,
+        records: &RenderRows,
         changed_nodes: &[RenderWorldSourceUpdate],
         items_examined: usize,
         capture_gpu_facts: bool,
@@ -1889,7 +1841,7 @@ impl PersistentRenderWorld {
     }
 
     #[inline]
-    pub(crate) fn commit_reuse(&mut self, records: &Vec<ExtractedRenderItem>) {
+    pub(crate) fn commit_reuse(&mut self, records: &RenderRows) {
         self.active.commit_reuse(records);
     }
 
@@ -1897,12 +1849,12 @@ impl PersistentRenderWorld {
     pub(crate) fn commit_submitted_history(
         &mut self,
         cursor: RenderWorldConsumerCursor,
-        records: &mut [ExtractedRenderItem],
+        records: &mut RenderRows,
     ) -> Option<usize> {
         self.active.commit_submitted_history(cursor, records)
     }
 
-    pub(crate) fn reset_coordinate_history(&mut self, records: &mut [ExtractedRenderItem]) {
+    pub(crate) fn reset_coordinate_history(&mut self, records: &mut RenderRows) {
         self.active.reset_coordinate_history(records);
     }
 
@@ -1970,9 +1922,9 @@ impl PersistentRenderWorld {
         std::mem::take(&mut self.active_trimmed_this_frame)
     }
 
-    fn maybe_trim_active(&mut self, records: &mut Vec<ExtractedRenderItem>) {
-        let underutilized = (records.capacity() > 1024
-            && records.len().saturating_mul(4) < records.capacity())
+    fn maybe_trim_active(&mut self, records: &mut RenderRows) {
+        let underutilized = (records.local_capacity() > 1024
+            && records.len().saturating_mul(4) < records.local_capacity())
             || (self.membership_destinations.capacity() > 1024
                 && records.len().saturating_mul(4) < self.membership_destinations.capacity())
             || self.active.retained_storage_underutilized();
@@ -1982,7 +1934,8 @@ impl PersistentRenderWorld {
         }
         self.active_underutilized_frames = self.active_underutilized_frames.saturating_add(1);
         if self.active_underutilized_frames >= ACTIVE_RENDER_WORLD_TRIM_FRAMES {
-            records.shrink_to(records.len().saturating_mul(2).max(1024));
+            let target = records.len().saturating_mul(2).max(1024);
+            records.tail().shrink_to(target);
             self.active.trim_retained_storage();
             self.membership_destinations.shrink_to(records.len());
             self.active_trimmed_this_frame = true;
@@ -2485,13 +2438,11 @@ mod tests {
     #[cfg(feature = "3dgs")]
     use super::gaussian_presentation_shadow_bounds;
     use super::{
-        DORMANT_RENDER_WORLD_TTL_SECONDS, PersistentRenderWorld, RenderWorldChangeFlags,
-        RenderWorldConsumerCursor, RenderWorldDomain, RenderWorldFullRebuildReason,
-        RenderWorldSourceUpdate, capture_material_authority_stamp,
+        RenderRows, DORMANT_RENDER_WORLD_TTL_SECONDS, PersistentRenderWorld,
+        RenderWorldChangeFlags, RenderWorldConsumerCursor, RenderWorldDomain,
+        RenderWorldFullRebuildReason, RenderWorldSourceUpdate, capture_material_authority_stamp,
     };
-    use crate::graph::extracted::{
-        ExtractedRenderItem, ItemShaderFeatures, MaterialClassification,
-    };
+    use crate::graph::extracted::{ExtractedRenderItem, ItemShaderFeatures, MaterialClassification};
 
     fn test_item(node_discriminator: u64) -> ExtractedRenderItem {
         ExtractedRenderItem {
@@ -2612,7 +2563,7 @@ mod tests {
         let mut second = test_item(2);
         second.material_version += 1;
 
-        assert!(domain.rebuild_asset_stamps(&[first, second]));
+        assert!(domain.rebuild_asset_stamps(&vec![first, second].into()));
         assert_eq!(domain.material_stamps.len(), 1);
         assert_eq!(
             domain
@@ -2629,7 +2580,7 @@ mod tests {
     #[test]
     fn fixed_state_replacement_releases_last_unique_asset_authority() {
         let mut domain = RenderWorldDomain::new();
-        let mut records = vec![test_item(1), test_item(2)];
+        let mut records: RenderRows = vec![test_item(1), test_item(2)].into();
         domain.commit_full_rebuild(
             &records,
             7,
@@ -2684,9 +2635,9 @@ mod tests {
     #[test]
     fn full_rebuild_counts_same_length_node_replacement_exactly() {
         let mut domain = RenderWorldDomain::new();
-        let old_records = vec![test_item(1), test_item(2)];
+        let old_records: RenderRows = vec![test_item(1), test_item(2)].into();
         domain.rebuild_indices(&old_records);
-        let new_records = vec![test_item(2), test_item(3)];
+        let new_records: RenderRows = vec![test_item(2), test_item(3)].into();
 
         domain.commit_full_rebuild(&new_records, 7, 1, false, 0, 0, false, false, 2, None);
 
@@ -2724,7 +2675,7 @@ mod tests {
     #[test]
     fn stale_submission_cursor_cannot_settle_newer_world_history() {
         let mut domain = RenderWorldDomain::new();
-        let mut records = vec![test_item(1)];
+        let mut records: RenderRows = vec![test_item(1)].into();
         records[0].world_matrix = Mat4::from_translation(Vec3::X);
         domain.commit_full_rebuild(&records, 7, 1, false, 0, 0, false, false, 1, None);
         let stale_submission = domain.cursor();
@@ -2756,7 +2707,7 @@ mod tests {
 
     fn activate_test_scene(
         world: &mut PersistentRenderWorld,
-        records: &mut Vec<ExtractedRenderItem>,
+        records: &mut RenderRows,
         scene_id: u32,
         elapsed_seconds: f64,
     ) -> bool {
@@ -2771,7 +2722,7 @@ mod tests {
 
     fn assert_dormant_ttl_at_rate(frames_per_second: u32) {
         let mut world = PersistentRenderWorld::new();
-        let mut records = Vec::new();
+        let mut records = RenderRows::default();
         assert!(activate_test_scene(&mut world, &mut records, 1, 0.0));
         assert!(activate_test_scene(&mut world, &mut records, 2, 0.0));
         assert!(world.dormant.contains_key(&1));
@@ -2811,7 +2762,7 @@ mod tests {
     #[test]
     fn dormant_residency_clock_regression_only_rebases_the_sampler() {
         let mut world = PersistentRenderWorld::new();
-        let mut records = Vec::new();
+        let mut records = RenderRows::default();
         assert!(activate_test_scene(&mut world, &mut records, 1, 100.0));
         assert!(activate_test_scene(&mut world, &mut records, 2, 100.0));
 

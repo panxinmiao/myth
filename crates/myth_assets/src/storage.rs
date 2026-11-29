@@ -29,11 +29,18 @@ static NEXT_LOADED_ASSET_IDENTITY: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub struct LoadedAssetSnapshot<T> {
     asset: Arc<T>,
+    frozen_copy: bool,
     version: u32,
     identity: u64,
 }
 
 impl<T> LoadedAssetSnapshot<T> {
+    /// True when a mutable registration was copied into immutable snapshot storage.
+    #[must_use]
+    pub const fn is_frozen_copy(&self) -> bool {
+        self.frozen_copy
+    }
+
     /// Returns the retained asset owner.
     #[inline]
     #[must_use]
@@ -88,6 +95,7 @@ impl<H: Key, T> Clone for AssetSnapshot<H, T> {
             handle: self.handle,
             loaded: self.loaded.as_ref().map(|entry| LoadedAssetSnapshot {
                 asset: Arc::clone(&entry.asset),
+                frozen_copy: entry.frozen_copy,
                 version: entry.version,
                 identity: entry.identity,
             }),
@@ -799,6 +807,7 @@ impl<H: Key, T> AssetStorage<H, T> {
         for &handle in handles {
             let loaded = guard.get_loaded(handle).map(|entry| LoadedAssetSnapshot {
                 asset: Arc::clone(&entry.asset),
+                frozen_copy: false,
                 version: entry.version,
                 identity: entry.identity,
             });
@@ -1067,6 +1076,7 @@ impl AssetStorage<ImageHandle, Image> {
                 Arc::new(value)
             };
             LoadedAssetSnapshot {
+                frozen_copy: !Arc::ptr_eq(&asset, image),
                 asset,
                 version: entry.version,
                 identity: entry.identity,

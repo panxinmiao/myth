@@ -7,6 +7,36 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct RenderWorldFrame(pub(super) Arc<WorldInputs>);
 
+/// Input accepted by the ordinary compositor.
+#[derive(Clone, Copy)]
+pub enum ViewWorld<'a> {
+    Scene(&'a myth_scene::SceneFrame<'a>),
+    Published(&'a RenderWorldFrame),
+}
+impl<'a> From<&'a myth_scene::SceneFrame<'_>> for ViewWorld<'a> {
+    fn from(frame: &'a myth_scene::SceneFrame<'_>) -> Self {
+        Self::Scene(frame)
+    }
+}
+impl<'a> From<&'a mut myth_scene::SceneFrame<'_>> for ViewWorld<'a> {
+    fn from(frame: &'a mut myth_scene::SceneFrame<'_>) -> Self {
+        Self::Scene(frame)
+    }
+}
+impl<'a> From<&'a RenderWorldFrame> for ViewWorld<'a> {
+    fn from(world: &'a RenderWorldFrame) -> Self {
+        Self::Published(world)
+    }
+}
+impl ViewWorld<'_> {
+    pub(super) fn id(self) -> myth_scene::SceneFrameId {
+        match self {
+            Self::Scene(f) => f.id(),
+            Self::Published(w) => w.frame_id(),
+        }
+    }
+}
+
 pub(super) struct WorldInputs {
     pub(super) scene: OwnedRenderScene,
     pub(super) frame_time: FrameTime,
@@ -14,6 +44,9 @@ pub(super) struct WorldInputs {
     pub(super) assets: Arc<ExtractedAssets>,
     pub(super) skins: FrozenSkinPoses,
     pub(super) namespace: AssetServer,
+    local_sky: Option<String>,
+    #[cfg(feature = "terrain")]
+    pub(super) terrain: Arc<crate::terrain::TerrainOwners>,
     pub(super) hierarchy: myth_scene::TransformUpdateStats,
     pub(super) mutation_journal_bytes: usize,
     requests: Vec<crate::TransparentCompanion>,
@@ -32,7 +65,7 @@ impl RenderWorldFrame {
             extract_elapsed_ns: 0,
             sample: *camera,
             world: self.clone(),
-            inputs: ExtractedViewInputs::new(
+            inputs: SceneInput::new(
                 self.frame_id(),
                 self.0.settings.clone(),
                 Arc::clone(&self.0.assets),
@@ -48,6 +81,8 @@ pub(super) struct ScenePublisher {
 }
 
 struct SceneSource {
+    scene_id: u32,
+    lifetime: std::sync::Weak<()>,
     namespace: AssetServer,
     scene: ExtractedScene,
     selection: RetainedSceneAssets,
@@ -71,25 +106,53 @@ impl ScenePublisher {
         frame: &myth_scene::SceneFrame<'_>,
         assets: &AssetServer,
         frame_time: FrameTime,
-        path: RenderPath,
         requests: &[crate::TransparentCompanion],
         extra: &[ExtractedRenderItem],
         profile: bool,
     ) -> Result<(RenderWorldFrame, Option<OwnedViewCaptureProfile>, bool)> {
-        // Keep alternate namespaces only while the same publication is being rendered.
+        let (world, profile, first) =
+            self.publish(frame, assets, frame_time, requests, extra, profile)?;
+        if let Some(reason) = &world.0.local_sky {
+            return Err(myth_core::Error::General(reason.clone()));
+        }
+        world
+            .0
+            .assets
+            .require_portable()
+            .map_err(myth_core::Error::General)?;
+        Ok((world, profile, first))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish(
+        &mut self,
+        frame: &myth_scene::SceneFrame<'_>,
+        assets: &AssetServer,
+        frame_time: FrameTime,
+        requests: &[crate::TransparentCompanion],
+        extra: &[ExtractedRenderItem],
+        profile: bool,
+    ) -> Result<(RenderWorldFrame, Option<OwnedViewCaptureProfile>, bool)> {
+        let scene_id = frame.id().scene_id();
         self.sources.retain(|source| {
-            source.namespace.same_namespace(assets)
-                || source
-                    .world
-                    .as_ref()
-                    .is_some_and(|world| world.frame_id() == frame.id())
+            source.lifetime.strong_count() != 0
+                && (source.scene_id != scene_id
+                    || source.namespace.same_namespace(assets)
+                    || source
+                        .world
+                        .as_ref()
+                        .is_some_and(|world| world.frame_id() == frame.id()))
         });
         let index = self
             .sources
             .iter()
-            .position(|source| source.namespace.same_namespace(assets))
+            .position(|source| {
+                source.scene_id == scene_id && source.namespace.same_namespace(assets)
+            })
             .unwrap_or_else(|| {
                 self.sources.push(SceneSource {
+                    scene_id,
+                    lifetime: frame.scene().lifetime(),
                     namespace: assets.clone(),
                     scene: ExtractedScene::new(),
                     selection: Default::default(),
@@ -105,7 +168,6 @@ impl ScenePublisher {
         {
             return Ok((world.clone(), profile.then(Default::default), false));
         }
-        ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
         let previous = source.world.take().map(|world| world.0.scene.cursor());
         let started = profile.then(web_time::Instant::now);
         let (scene, cursor) = OwnedRenderScene::capture_retained(
@@ -119,15 +181,15 @@ impl ScenePublisher {
         let rows_done = profile.then(web_time::Instant::now);
         let mut companions = source
             .scene
-            .capture_transparent_companions(assets, requests);
+            .capture_transparent_companions(assets, requests, None);
         for item in &mut companions {
             item.prev_world_matrix = item.world_matrix;
         }
         let companions_done = profile.then(web_time::Instant::now);
-        let settings = ScenePassSettings::capture(frame.scene(), assets, path);
+        let settings = ScenePassSettings::capture(frame.scene(), assets, RenderPath::HighFidelity);
         let selected = ExtractedAssets::capture_retained(
             assets,
-            &source.scene.render_items,
+            source.scene.render_items.authored(),
             &[&companions, extra],
             settings.view_textures(frame.scene()),
             &mut source.recipes,
@@ -169,6 +231,12 @@ impl ScenePublisher {
             assets: Arc::new(selected),
             skins,
             namespace: assets.clone(),
+            local_sky: SceneInput::validate(frame.scene()).err(),
+            #[cfg(feature = "terrain")]
+            terrain: Arc::new(crate::terrain::TerrainOwners::capture(
+                frame.scene(),
+                assets,
+            )),
             hierarchy: frame.scene().last_transform_update_stats(),
             mutation_journal_bytes: frame
                 .scene()
@@ -199,17 +267,28 @@ impl ScenePublisher {
             let source = self
                 .sources
                 .iter()
-                .find(|s| s.namespace.same_namespace(&world.0.namespace))
+                .find(|s| {
+                    s.scene_id == world.frame_id().scene_id()
+                        && s.namespace.same_namespace(&world.0.namespace)
+                })
                 .expect("published scene");
-            let mut rows = source
-                .scene
-                .capture_transparent_companions(&world.0.namespace, requests);
+            let mut rows = source.scene.capture_transparent_companions(
+                &world.0.namespace,
+                requests,
+                Some(&world.0.assets),
+            );
             for item in &mut rows {
                 item.prev_world_matrix = item.world_matrix;
             }
             rows
         };
-        if first || (known && extra.is_empty()) {
+        if first
+            || (extra.is_empty()
+                && (known
+                    || companions
+                        .iter()
+                        .all(|row| world.0.assets.companion_material(row.material).is_some())))
+        {
             return Ok((Arc::clone(&world.0.assets), companions));
         }
         let additional = ExtractedAssets::capture(

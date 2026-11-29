@@ -4,9 +4,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::core::context::PreparedWindowSurface;
-use crate::scene_input::{
-    ComposerScene, ExtractedViewInputs, SceneInput, ScenePassSettings,
-};
+use crate::scene_input::{SceneInput, ScenePassSettings};
 use crate::view::{PreparedViewCamera, ViewInstance, ViewOutput};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
@@ -52,7 +50,7 @@ use crate::graph::core::{
 #[cfg(feature = "rdg_bench_support")]
 use crate::graph::core::{RdgGpuFrameTimings, RdgGpuTimingRecorder};
 use crate::graph::extracted::{ExtractedScene, OwnedRenderScene};
-use crate::graph::frame::{RenderFrameFeatureConfig, RenderLists};
+use crate::graph::frame::RenderLists;
 use crate::graph::gpu_driven_policy::GpuDrivenAutoPolicy;
 use crate::graph::gpu_scene::GpuScene;
 use crate::graph::gpu_scene_capacity::GpuSceneCapacityLedger;
@@ -393,9 +391,8 @@ pub struct Renderer {
 /// submission history stays in its own RenderFrame.
 #[derive(Default)]
 struct ViewExtractionCache {
-    scene_publication: ScenePublisher,
+    scene_publication: std::sync::Arc<parking_lot::Mutex<ScenePublisher>>,
     skin_poses: ExtractedSkinPoses,
-    view_textures: crate::graph::asset_frame::RetainedTextureSelection,
 }
 
 /// Internal renderer state
@@ -579,7 +576,7 @@ pub struct OwnedViewCaptureProfile {
 }
 
 mod world_publication;
-pub use world_publication::RenderWorldFrame;
+pub use world_publication::{RenderWorldFrame, ViewWorld};
 use world_publication::ScenePublisher;
 
 impl OwnedViewExtractor {
@@ -597,15 +594,9 @@ impl OwnedViewExtractor {
                 "extract terrain views using the renderer’s ready page publication".into(),
             ));
         }
-        let (world, profile, _) = self.scene_publication.extract(
-            frame,
-            assets,
-            time,
-            RenderPath::HighFidelity,
-            &[],
-            &[],
-            self.profile_capture,
-        )?;
+        let (world, profile, _) =
+            self.scene_publication
+                .extract(frame, assets, time, &[], &[], self.profile_capture)?;
         self.last_profile = profile;
         Ok(world)
     }
@@ -690,7 +681,6 @@ impl OwnedViewExtractor {
             frame,
             assets,
             frame_time,
-            RenderPath::HighFidelity,
             companions,
             extra,
             self.profile_capture,
@@ -708,8 +698,7 @@ impl OwnedViewExtractor {
         } else {
             selected
         };
-        let inputs =
-            ExtractedViewInputs::new(frame.id(), world.0.settings.clone(), selected, companions);
+        let inputs = SceneInput::new(frame.id(), world.0.settings.clone(), selected, companions);
         #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
         let inputs = inputs.with_resident_terrain(terrain);
         Ok(OwnedViewSnapshot {
@@ -732,7 +721,7 @@ pub struct OwnedViewSnapshot {
     extract_elapsed_ns: u64,
     sample: myth_scene::CameraSample,
     world: RenderWorldFrame,
-    inputs: ExtractedViewInputs,
+    inputs: SceneInput,
 }
 
 impl OwnedViewSnapshot {
@@ -803,7 +792,7 @@ const _: fn() = || {
 /// A render attempt whose scene and mesh asset inputs have already been extracted.
 /// It retains the ordinary renderer's per-view caches until submission or abandonment.
 #[must_use = "render or drop the extracted attempt"]
-pub struct ExtractedView<'r>(FrameComposer<'r, ExtractedViewInputs>);
+pub struct ExtractedView<'r>(FrameComposer<'r>);
 
 impl<'r> ExtractedView<'r> {
     /// Supplies a custom order using the sealed publication and accepted
@@ -1394,6 +1383,11 @@ impl Renderer {
         }
         view.size = (width, height);
         view.assemble_state(wgpu_ctx);
+        view.context
+            .as_mut()
+            .expect("assembled offscreen view")
+            .view_extraction_cache
+            .scene_publication = state.view_extraction_cache.scene_publication.clone();
         view.legacy_show_helpers = false;
         Ok(view)
     }
@@ -1641,27 +1635,31 @@ impl Renderer {
         assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        self.begin_published_frame(&scene.publish_frame(), None, camera, assets, frame_time)
+        self.begin_published_frame(
+            (&scene.publish_frame()).into(),
+            None,
+            camera,
+            assets,
+            frame_time,
+        )
     }
 
-    /// Render a persistent view from a publication shared with other views.
-    /// No scene update, animation step, or author-camera mutation occurs here.
-    /// Bound meshes use the joint palettes captured for this scene publication.
-    /// If an authored mesh material changes during composition, this view skips
-    /// its draw. The next view extraction observes the new material. Authored meshes
-    /// sample their asset-backed texture and image generations selected at this call.
-    /// Terrain owners and their source generations are selected here. Calling
-    /// the composer's render method advances terrain streaming and checks that
-    /// the selected sources still exist. Dropping the composer skips this work.
-    pub fn begin_view<'a>(
+    /// Compose a camera from a shared render world. Passing a SceneFrame publishes it once for
+    /// this renderer and its offscreen views. Passing the RenderWorldFrame explicitly also shares
+    /// that generation across independent renderers. Later edits are visible at the next extraction.
+    pub fn begin_view<'a, 'f>(
         &'a mut self,
-        frame: &myth_scene::SceneFrame<'_>,
+        frame: impl Into<ViewWorld<'f>>,
         view: &'a mut ViewInstance,
         sample: &myth_scene::CameraSample,
         assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        let Some(camera) = self.prepare_view_camera(view, sample, frame.scene().id(), self.size)
+        let frame = frame.into();
+        if self.view_has_newer_submission(view, frame.id()) {
+            return None;
+        }
+        let Some(camera) = self.prepare_view_camera(view, sample, frame.id().scene_id(), self.size)
         else {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(
@@ -1778,23 +1776,15 @@ impl Renderer {
         #[cfg(not(feature = "terrain"))]
         let extra = &[];
         let state = self.context.as_mut().expect("validated target");
-        let publisher = &mut state.view_extraction_cache.scene_publication;
-        let (world, _, first) = publisher.extract(
-            frame,
-            assets,
-            frame_time,
-            self.settings.path,
-            companions,
-            extra,
-            false,
-        )?;
+        let mut publisher = state.view_extraction_cache.scene_publication.lock();
+        let (world, _, first) =
+            publisher.extract(frame, assets, frame_time, companions, extra, false)?;
         let (selected, companions) = publisher.view_assets(&world, companions, extra, first)?;
         #[cfg(feature = "terrain")]
         selected
             .require_resident_surfaces(&extra[..surface_rows], &state.resource_manager)
             .map_err(myth_core::Error::General)?;
-        let inputs =
-            ExtractedViewInputs::new(frame.id(), world.0.settings.clone(), selected, companions);
+        let inputs = SceneInput::new(frame.id(), world.0.settings.clone(), selected, companions);
         let packet = OwnedViewSnapshot {
             #[cfg(feature = "rdg_bench_support")]
             extract_elapsed_ns: started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
@@ -1906,6 +1896,13 @@ impl Renderer {
         ))
     }
 
+    fn view_has_newer_submission(&self, view: &ViewInstance, id: myth_scene::SceneFrameId) -> bool {
+        view.backend_matches(self.backend_id)
+            && view.last_submitted_scene_frame().is_some_and(|submitted| {
+                submitted.scene_id() == id.scene_id() && submitted.publication() > id.publication()
+            })
+    }
+
     fn publication_camera(
         &self,
         view: &mut ViewInstance,
@@ -1918,11 +1915,7 @@ impl Renderer {
             .as_ref()
             .filter(|_| self.size.0 != 0 && self.size.1 != 0)
             .ok_or_else(|| myth_core::Error::General("renderer or target is unavailable".into()))?;
-        if view.backend_matches(self.backend_id)
-            && view.last_submitted_scene_frame().is_some_and(|submitted| {
-                submitted.scene_id() == id.scene_id() && submitted.publication() > id.publication()
-            })
-        {
+        if self.view_has_newer_submission(view, id) {
             return Err(myth_core::Error::General(
                 "owned view publication is older than the last submission".into(),
             ));
@@ -1941,23 +1934,45 @@ impl Renderer {
         prepared: PreparedView,
     ) -> ExtractedView<'r> {
         let packet = prepared.packet;
-        let mut camera = prepared.camera;
-        let id = packet.frame_id();
-        let view = attempt
-            .0
-            .as_deref()
-            .expect("extracted views have a view instance");
-        let view_key = view.id().as_u128();
-        let committed_scene = view.committed_scene();
-        let reset_history = view.last_submitted_scene_frame().is_none();
-        let frame_time = packet.world.0.frame_time;
+        let composer = self.install_world_view(
+            attempt,
+            prepared.camera,
+            &packet.world,
+            packet.world.0.frame_time,
+            packet.inputs,
+            #[cfg(feature = "terrain")]
+            prepared.terrain,
+            #[cfg(feature = "rdg_bench_support")]
+            (packet.extract_elapsed_ns, None),
+        );
+        ExtractedView(composer)
+    }
+
+    fn install_world_view<'r>(
+        &'r mut self,
+        attempt: crate::graph::composer::ViewAttempt<'r>,
+        mut camera: RenderCamera,
+        world: &RenderWorldFrame,
+        frame_time: FrameTime,
+        inputs: SceneInput,
+        #[cfg(feature = "terrain")] terrain: Option<crate::terrain::TerrainFrameSnapshot>,
+        #[cfg(feature = "rdg_bench_support")] extraction: (
+            u64,
+            Option<crate::graph::core::RdgExtractPreparation>,
+        ),
+    ) -> FrameComposer<'r> {
+        let id = world.frame_id();
+        let view = attempt.0.as_deref();
+        let view_key = view.map_or(0, |view| view.id().as_u128());
+        let committed_scene = view.and_then(ViewInstance::committed_scene);
+        let reset_history = view.is_some_and(|view| view.last_submitted_scene_frame().is_none());
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let trace = self.timeline_keys(id, view_key, frame_time);
         let state = self.context.as_mut().expect("validated snapshot target");
         state.graph_storage.clear();
         state.settle_view_rebinds();
         state.activate_view(view_key);
-        state.bind_view_domain(&packet.world.0.namespace, id.scene_id(), committed_scene);
+        state.bind_view_domain(&world.0.namespace, id.scene_id(), committed_scene);
         if reset_history {
             state.render_frame.extracted_scene.reset_owned_history();
         }
@@ -1978,24 +1993,23 @@ impl Renderer {
         let live_skeletons = state
             .view_extraction_cache
             .skin_poses
-            .install_frozen(id, packet.world.0.skins.clone());
+            .install_frozen(id, world.0.skins.clone());
         let size = state.wgpu_ctx.size();
         state
             .render_frame
             .view_poses
             .begin_owned_attempt(id.scene_id(), camera.camera_cut != 0);
         state.render_frame.install_scene_inputs(
-            &packet.world.0.scene,
+            &world.0.scene,
             &camera,
             frame_time,
             max_extracted_light_count(&state.wgpu_ctx.device),
             self.settings.clustered_shading,
-            (self.settings.gpu_driven != GpuDrivenMode::Off).then_some(packet.inputs.assets()),
+            self.settings.gpu_driven != GpuDrivenMode::Off,
         );
         // Keep the residency lease in the composer through submission or cancellation.
-        let inputs = packet.inputs;
         #[cfg(feature = "terrain")]
-        if let Some(terrain) = prepared.terrain {
+        if let Some(terrain) = terrain {
             state.render_frame.extracted_scene.append_terrain(terrain);
         }
         #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
@@ -2018,22 +2032,27 @@ impl Renderer {
         state
             .rdg_diagnostics
             .record_render_world(render_world_snapshot(
-                packet.world.0.hierarchy,
-                packet.world.0.mutation_journal_bytes,
+                world.0.hierarchy,
+                world.0.mutation_journal_bytes,
                 state.render_frame.last_render_world_sync_stats(),
             ));
         #[cfg(feature = "rdg_bench_support")]
         state
             .rdg_diagnostics
-            .record_deferred_extract_elapsed(packet.extract_elapsed_ns);
+            .record_deferred_extract_elapsed(extraction.0);
+        #[cfg(feature = "rdg_bench_support")]
+        if let Some(preparation) = extraction.1 {
+            state
+                .rdg_diagnostics
+                .record_extract_preparation(preparation);
+        }
         frame_attempt.hand_off();
-        let composer = self.compose_view(
+        self.compose_view(
             attempt,
             camera,
             frame_time,
             inputs.with_owned_skeleton_membership(live_skeletons),
-        );
-        ExtractedView(composer)
+        )
     }
 
     /// Extract all requested views of one publication before
@@ -2051,7 +2070,7 @@ impl Renderer {
         assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Result<ExtractedViews<'r, 'v>> {
-        ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
+        SceneInput::validate(frame.scene()).map_err(myth_core::Error::General)?;
         #[cfg(feature = "terrain")]
         let terrain = self.extract_terrain_surfaces(frame.scene(), assets)?;
         if self.context.is_none() || self.size.0 == 0 || self.size.1 == 0 {
@@ -2119,17 +2138,21 @@ impl Renderer {
     /// clip-space mapping. Rejects superseded, abandoned, or target/backend-
     /// invalidated preparations without committing history. Rejection of an
     /// older token preserves any newer pending preparation on the same view.
-    pub fn begin_prepared_view<'a>(
+    pub fn begin_prepared_view<'a, 'f>(
         &'a mut self,
-        frame: &myth_scene::SceneFrame<'_>,
+        frame: impl Into<ViewWorld<'f>>,
         view: &'a mut ViewInstance,
         camera: PreparedViewCamera,
         assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
+        let frame = frame.into();
+        if self.view_has_newer_submission(view, frame.id()) {
+            return None;
+        }
         let Some(camera) = view.accept_prepared(
             camera,
-            frame.scene().id(),
+            frame.id().scene_id(),
             self.backend_id,
             self.target_generation,
         ) else {
@@ -2200,139 +2223,98 @@ impl Renderer {
     #[allow(clippy::large_types_passed_by_value)] // Own the adjustable snapshot through frame composition.
     fn begin_published_frame<'r>(
         &'r mut self,
-        frame: &myth_scene::SceneFrame<'_>,
+        frame: ViewWorld<'_>,
         view_instance: Option<&'r mut ViewInstance>,
         camera: RenderCamera,
         assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'r>> {
-        let scene = frame.scene();
+        let attempt = crate::graph::composer::ViewAttempt(view_instance);
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
-        let view_key = view_instance.as_ref().map_or(0, |view| view.id().as_u128());
-        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
-        let trace_keys = self.timeline_keys(frame.id(), view_key, frame_time);
-        // Own cancellation before any fallible target/backend preparation.
-        // The guard moves into the composer only after construction succeeds.
-        let view_attempt = crate::graph::composer::ViewAttempt(view_instance);
+        let keys = self.timeline_keys(
+            frame.id(),
+            attempt.0.as_ref().map_or(0, |v| v.id().as_u128()),
+            frame_time,
+        );
         if self.size.0 == 0 || self.size.1 == 0 {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
-            myth_core::frame_timeline::mark(trace_keys, "skip", "ZeroSize");
+            myth_core::frame_timeline::mark(keys, "skip", "ZeroSize");
             return None;
         }
-
+        let Some(state) = self.context.as_ref() else {
+            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
+            myth_core::frame_timeline::mark(keys, "skip", "NoContext");
+            return None;
+        };
+        #[cfg(feature = "rdg_bench_support")]
+        let started = web_time::Instant::now();
+        let (world, _first) = match frame {
+            ViewWorld::Published(world) => {
+                if !world.0.namespace.same_namespace(assets) {
+                    return None;
+                }
+                (world.clone(), false)
+            }
+            ViewWorld::Scene(frame) => {
+                let result = state
+                    .view_extraction_cache
+                    .scene_publication
+                    .lock()
+                    .publish(frame, assets, frame_time, &[], &[], false);
+                match result {
+                    Ok((world, _, first)) => (world, first),
+                    Err(error) => {
+                        log::debug!("scene extraction unavailable: {error}");
+                        return None;
+                    }
+                }
+            }
+        };
         #[cfg(feature = "debug_view")]
         let camera = camera_with_debug_view_override(camera, self.debug_view_mode_override);
-        let Some(state) = self.context.as_mut() else {
-            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
-            myth_core::frame_timeline::mark(trace_keys, "skip", "NoContext");
-            return None;
-        };
+        let inputs = SceneInput::new(
+            world.frame_id(),
+            world.0.settings.clone(),
+            world.0.assets.clone(),
+            Vec::new(),
+        )
+        .for_local_graph();
         #[cfg(feature = "terrain")]
-        let camera = state
-            .terrain_runtime
-            .camera_for_origin(camera, scene.origin_token());
-        let mut camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
-        #[cfg(feature = "rdg_bench_support")]
-        state
-            .rdg_gpu_timings
-            .poll(&state.wgpu_ctx.device, frame_time.frame_count);
-
-        // ── Frame Arena Lifecycle ───────────────────────────────────────
-        // Invalidate every raw NodeSlot before resetting the arena that owns
-        // its pointee. This also makes an abandoned Composer or a later surface
-        // acquisition failure leave an empty, safe graph inspection state.
-        state
-            .rdg_diagnostics
-            .start_renderer_attempt(frame_time.frame_count);
-        #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
-        state.rdg_diagnostics.attach_timeline(trace_keys);
-        // Invalidate every arena node before GPU Scene maintenance can clear
-        // or shrink slices borrowed by the previous graph's pass payloads.
-        state.graph_storage.clear();
-        // Preserve per-view CPU history by moving retained caches, never
-        // cloning scene tables. The common one-view path does not allocate a
-        // map entry or scan objects for this switch.
-        #[cfg(any(not(feature = "frame_timeline"), target_arch = "wasm32"))]
-        let view_key = view_attempt
-            .0
-            .as_ref()
-            .map_or(0, |view| view.id().as_u128());
-        state.settle_view_rebinds();
-        state.activate_view(view_key);
-        let committed_scene = view_attempt.0.as_deref().and_then(ViewInstance::committed_scene);
-        state.bind_view_domain(assets, scene.id(), committed_scene);
-        state.begin_graph(self.settings.gpu_driven, frame_time);
-        state.set_view_msaa(&camera);
-        let frame_attempt = RdgRendererAttemptGuard::new(&state.rdg_diagnostics);
-
-        // ── Phase 1: Extract a CPU-only frame snapshot ─────────────────
-
-        frame_attempt.enter_phase(RdgFramePhase::Extract);
-
-        let surface_size = state.wgpu_ctx.size();
-        let max_extracted_lights = max_extracted_light_count(&state.wgpu_ctx.device);
-        let feature_config = RenderFrameFeatureConfig {
-            clustered_shading: self.settings.clustered_shading,
-            gpu_driven: self.settings.gpu_driven,
-            render_path: state.wgpu_ctx.render_path,
-            msaa_samples: state.wgpu_ctx.msaa_samples,
+        let (camera, inputs) = {
+            let camera = state
+                .terrain_runtime
+                .camera_for_origin(camera, inputs.origin_token());
+            let mut inputs = inputs;
+            inputs.terrain_demand = Some(if self.terrain_config.enabled {
+                world.0.terrain.clone()
+            } else {
+                Default::default()
+            });
+            (camera, inputs)
         };
-        state.view_extraction_cache.skin_poses.capture(frame);
-        state.render_frame.extract_published(
-            &mut state.resource_manager,
-            scene,
-            &frame.mutations(),
-            &camera,
-            assets,
-            frame_time,
-            surface_size,
-            max_extracted_lights,
-            feature_config,
-        );
-        // New/retired namespace or view caches have no committed frame. Keep
-        // the cut asserted through failed attempts, regardless of camera age.
-        if state.render_frame.render_state.temporal_serial() == 1 {
-            camera.camera_cut = 1;
-        }
-        let render_world_stats = state.render_frame.last_render_world_sync_stats();
+        let camera = camera_for_render_path(camera, state.wgpu_ctx.render_path);
         #[cfg(feature = "rdg_bench_support")]
-        state
-            .rdg_diagnostics
-            .record_extract_preparation(render_world_stats.preparation);
-        state
-            .rdg_diagnostics
-            .record_render_world(render_world_snapshot(
-                scene.last_transform_update_stats(),
-                scene
-                    .render_mutation_journal_stats()
-                    .estimated_retained_bytes,
-                render_world_stats,
-            ));
-
-        let textures = state
-            .render_frame
-            .extracted_scene
-            .material_texture_handles(assets);
-        let inputs = SceneInput::capture(
-            frame,
-            assets,
-            self.settings.path,
-            textures,
-            &mut state.view_extraction_cache.view_textures,
+        let elapsed = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        Some(self.install_world_view(
+            attempt,
+            camera,
+            &world,
+            frame_time,
+            inputs,
             #[cfg(feature = "terrain")]
-            self.terrain_config.enabled,
-        );
-        frame_attempt.hand_off();
-        Some(self.compose_view(view_attempt, camera, frame_time, inputs))
+            None,
+            #[cfg(feature = "rdg_bench_support")]
+            (elapsed, _first.then_some(world.0.scene.preparation)),
+        ))
     }
 
-    fn compose_view<'r, S: ComposerScene>(
+    fn compose_view<'r>(
         &'r mut self,
         view_attempt: crate::graph::composer::ViewAttempt<'r>,
         camera: RenderCamera,
         frame_time: FrameTime,
-        mut scene: S,
-    ) -> FrameComposer<'r, S> {
+        mut scene: SceneInput,
+    ) -> FrameComposer<'r> {
         let state = self
             .context
             .as_mut()
@@ -2401,7 +2383,7 @@ impl Renderer {
             resource_manager: &mut state.resource_manager,
             #[cfg(feature = "terrain")]
             terrain: crate::terrain::TerrainView {
-                demand: scene.take_terrain_owners(),
+                demand: scene.terrain_demand.take(),
                 publication: scene.frame_id(),
                 origin_epoch: state.render_frame.pass_settings.origin_epoch,
                 config: &self.terrain_config,

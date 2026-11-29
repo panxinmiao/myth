@@ -558,10 +558,12 @@ impl AssetTextureImportStore {
                 // The generic import API is retained for isolated graph tests.
                 // All built-in production imports carry an owner plan.
                 let result = match assets {
-                    RenderAssetSource::Live(server, _) => {
+                    RenderAssetSource::Live(server) | RenderAssetSource::Local(_, server, _)
+                        if !assets.textures().is_selected(entry.snapshot.texture_handle) =>
+                    {
                         resource_manager.materialize_asset_texture_for_graph(server, entry.snapshot)
                     }
-                    RenderAssetSource::Extracted(_) => AssetTextureMaterialization::unavailable(),
+                    _ => AssetTextureMaterialization::unavailable(),
                 };
                 #[cfg(feature = "rdg_bench_support")]
                 {

@@ -1967,7 +1967,7 @@ mod terrain_gpu {
         let state = renderer.context.as_ref().unwrap();
         let mut shared = None;
         let mut observed_owners = std::collections::BTreeSet::new();
-        for item in &state.render_frame.extracted_scene.render_items {
+        for item in state.render_frame.extracted_scene.render_items.iter() {
             if item.node_handle != owner && item.node_handle != second {
                 continue;
             }

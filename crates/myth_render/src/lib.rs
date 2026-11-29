@@ -61,7 +61,7 @@ pub use native_pipeline::{NativeFrameMode, NativeFramePipeline};
 pub use renderer::RdgPipelineCacheSnapshot;
 pub use renderer::{
     ExtractedView, ExtractedViews, OwnedViewExtractor, OwnedViewSnapshot, RenderWorldFrame,
-    Renderer,
+    ViewWorld, Renderer,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use renderer::SnapshotSurfaceTarget;

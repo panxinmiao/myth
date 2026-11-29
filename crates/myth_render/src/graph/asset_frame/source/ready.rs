@@ -51,6 +51,7 @@ impl ExtractedAssets {
     ) -> Result<Self, String> {
         let mut buffers = None;
         for pages in ready {
+            self.static_mesh_signature.take();
             if !self.recipes.is_empty() && !pages.recipes.is_empty() {
                 let generations = match &mut buffers {
                     Some(known) => known,

@@ -6,9 +6,7 @@
 //! only after the resolve node survives DPE. The next bank is published only
 //! after successful queue submission.
 
-use super::taa_stability::StaticSceneEvidence;
 use rustc_hash::FxHashMap;
-use std::sync::Arc;
 
 use crate::HDR_TEXTURE_FORMAT;
 use crate::core::binding::PreparedBindGroupId;
@@ -32,17 +30,9 @@ pub struct TaaSnapshot {
     history: HistoryPlan<2>,
     extent: wgpu::Extent3d,
     copy_output: bool,
-    static_evidence: Option<Arc<StaticSceneEvidence>>,
 }
 
 impl TaaSnapshot {
-    pub(crate) fn with_static_evidence(
-        mut self,
-        evidence: Option<Arc<StaticSceneEvidence>>,
-    ) -> Self {
-        self.static_evidence = evidence;
-        self
-    }
     /// SSR merge and TAA are adjacent. Only this explicit producer/consumer
     /// contract permits interpreting HDR alpha as reflection reactivity.
     pub(crate) fn with_ssr_reactivity(mut self, enabled: bool) -> Self {
@@ -104,7 +94,6 @@ impl TaaSnapshot {
 struct TaaPipelineResources {
     pipeline_id: Option<RenderPipelineId>,
     layout: Option<Tracked<wgpu::BindGroupLayout>>,
-    static_evidence: Option<Arc<StaticSceneEvidence>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -326,7 +315,6 @@ impl TaaFeature {
             history,
             extent,
             copy_output: true,
-            static_evidence: None,
         }
         .with_camera_history(camera, view_projection, camera.jitter, false)
     }
@@ -376,7 +364,6 @@ impl TaaFeature {
             .graph
             .import_persistent_texture("TAA_History_Depth_Next", snapshot.history.next[1]);
 
-        self.pipeline.static_evidence = snapshot.static_evidence.clone();
         let pipeline = &mut self.pipeline;
         let resolved_color = ctx.graph.add_pass("TAA_Resolve", |builder| {
             builder.read_texture(active_color);
@@ -548,16 +535,6 @@ impl<'a> PassNode<'a> for TaaPassNode<'a> {
     fn prepare(&mut self, ctx: &mut PrepareContext<'a>) {
         self.resources.ensure_resources(ctx);
         self.pipeline_id = Some(self.resources.pipeline_id());
-        if self.params[3] as u32 & 8 != 0
-            && self
-                .resources
-                .static_evidence
-                .as_ref()
-                .is_none_or(|evidence| !evidence.assets_still_match(ctx.assets))
-        {
-            log::debug!("TAA static accumulation disabled by prepare-time asset revalidation");
-            self.params[3] = ((self.params[3] as u32) & !8) as f32;
-        }
         ctx.write_buffer(self.params_buffer, 0, bytemuck::cast_slice(&self.params));
         self.bind_group = Some(
             crate::myth_bind_group!(ctx, self.resources.layout(), Some("TAA BindGroup"), [

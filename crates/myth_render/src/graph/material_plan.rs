@@ -261,8 +261,8 @@ pub(crate) struct MaterialPlanStore {
     recipe_material_active_len: usize,
     recipe_texture_active_len: usize,
     recipe_generation: u32,
+    has_live_material: bool,
     captured: bool,
-    extracted_assets: bool,
     initialized: bool,
 }
 
@@ -423,6 +423,26 @@ impl SelectedTexturePlanLookup {
     }
 }
 
+// All captured plans of a world share one sealed selection for the whole graph attempt.
+fn with_current_materials(
+    has_live_material: bool,
+    assets: RenderAssetSource<'_>,
+    snapshots: &[AssetSnapshot<MaterialHandle, Material>],
+    indices: &[usize],
+    current: &mut Vec<bool>,
+    mut publish: impl FnMut(usize, &[usize], &[bool]),
+) {
+    if has_live_material {
+        assets
+            .materials()
+            .revalidate_selected_batched_at_publish(snapshots, indices, current, publish);
+    } else {
+        current.clear();
+        current.resize(indices.len(), true);
+        publish(0, indices, current);
+    }
+}
+
 impl MaterialPlanStore {
     #[must_use]
     pub(crate) fn new() -> Self {
@@ -461,8 +481,8 @@ impl MaterialPlanStore {
             recipe_material_active_len: 0,
             recipe_texture_active_len: 0,
             recipe_generation: 0,
+            has_live_material: false,
             captured: false,
-            extracted_assets: false,
             initialized: false,
         }
     }
@@ -581,7 +601,6 @@ impl MaterialPlanStore {
         }
 
         self.captured = true;
-        self.extracted_assets = assets.is_extracted();
     }
 
     /// Resolve all Material texture recipes from the one canonical
@@ -614,7 +633,7 @@ impl MaterialPlanStore {
             let record = &self.plans[index];
             let texture_sources = &self.texture_sources[record.texture_plan_range.clone()];
             let texture_plan_ids = &self.texture_plan_ids[record.texture_plan_range.clone()];
-            let current = assets.is_extracted()
+            let current = record.live_revision.is_none()
                 || self.material_owner(id).is_some_and(|material| {
                     material_record_content_matches_batch(
                         material,
@@ -626,10 +645,13 @@ impl MaterialPlanStore {
                 });
             self.selected_current.push(current);
         }
-        assets.materials().revalidate_selected_batched(
+        with_current_materials(
+            self.has_live_material,
+            assets,
             &self.asset_snapshots,
             &self.selected_snapshot_indices,
             &mut self.asset_current,
+            |_, _, _| {},
         );
         debug_assert_eq!(self.plans.len(), self.asset_current.len());
         for index in 0..self.plans.len() {
@@ -756,6 +778,7 @@ impl MaterialPlanStore {
             self.texture_plan_ids.push(asset_plan);
         }
         let texture_plan_range = texture_plan_start..self.texture_plan_ids.len();
+        self.has_live_material |= live_revision.is_some();
         let record = MaterialFrameRecord {
             live_revision,
             key,
@@ -791,7 +814,7 @@ impl MaterialPlanStore {
                     && snapshot.loaded().is_some_and(|loaded| {
                         (loaded.version(), loaded.identity())
                             == (item.material_asset_version, item.material_asset_identity)
-                            && (assets.is_extracted()
+                            && (assets.materials().is_selected(item.material)
                                 || loaded.asset().data.version() == item.material_version)
                     })
             })
@@ -995,10 +1018,13 @@ impl MaterialPlanStore {
         }
         #[cfg(feature = "rdg_bench_support")]
         let material_preflight_started = web_time::Instant::now();
-        assets.materials().revalidate_selected_batched(
+        with_current_materials(
+            self.has_live_material,
+            assets,
             &self.asset_snapshots,
             &self.selected_snapshot_indices,
             &mut self.selected_current,
+            |_, _, _| {},
         );
         debug_assert_eq!(self.live_plans.len(), self.selected_current.len());
         #[cfg(feature = "rdg_bench_support")]
@@ -1189,7 +1215,7 @@ impl MaterialPlanStore {
                     .copied()
                     == Some(true)
             });
-            let content_current = assets.is_extracted()
+            let content_current = record.live_revision.is_none()
                 || self.material_owner(id).is_some_and(|material| {
                     material_record_content_matches_batch(
                         material,
@@ -1249,7 +1275,9 @@ impl MaterialPlanStore {
             let candidates = &mut self.candidates;
             let plans = &self.plans;
 
-            assets.materials().revalidate_selected_batched_at_publish(
+            with_current_materials(
+                self.has_live_material,
+                assets,
                 asset_snapshots,
                 selected_snapshot_indices,
                 &mut self.asset_current,
@@ -1263,7 +1291,7 @@ impl MaterialPlanStore {
                         };
                         let id = live_plans[live_index];
                         let snapshot_id = plan_snapshots[id.index()];
-                        let final_epoch_is_current = assets.is_extracted()
+                        let final_epoch_is_current = plans[id.index()].live_revision.is_none()
                             || asset_snapshots[snapshot_id.index()].loaded().is_some_and(
                                 |loaded| {
                                     material_publication_is_current(
@@ -1453,6 +1481,7 @@ impl MaterialPlanStore {
         self.asset_snapshots.clear();
         self.asset_handle_lookup.clear();
         self.asset_handles.clear();
+        self.has_live_material = false;
         self.captured = false;
         self.initialized = false;
     }
@@ -1739,8 +1768,9 @@ impl<'a> MaterialPlanResolver<'a> {
     ) -> Option<PreparedMaterialFrame<'a>> {
         let id = self.store.source_plans.get(source.index())?;
         let plan = self.store.plans.get(id.index())?;
-        let material =
-            (!self.store.extracted_assets).then_some(self.store.material_owner(id)?.as_ref());
+        let material = plan
+            .live_revision
+            .and_then(|_| self.store.material_owner(id).map(Arc::as_ref));
         let interface = self.store.interfaces.get(plan.interface?.index())?;
         plan.key
             .matches_item(item)
@@ -1755,8 +1785,9 @@ impl<'a> MaterialPlanResolver<'a> {
     #[must_use]
     pub(crate) fn material(self, id: MaterialFrameId) -> Option<PreparedMaterialFrame<'a>> {
         let record = self.store.plans.get(id.index())?;
-        let material =
-            (!self.store.extracted_assets).then_some(self.store.material_owner(id)?.as_ref());
+        let material = record
+            .live_revision
+            .and_then(|_| self.store.material_owner(id).map(Arc::as_ref));
         let interface = self.store.interfaces.get(record.interface?.index())?;
         Some(PreparedMaterialFrame {
             id,

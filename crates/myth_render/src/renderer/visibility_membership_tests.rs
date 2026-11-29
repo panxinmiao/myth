@@ -29,7 +29,7 @@ fn visibility_membership_freezes_only_active_rows_and_assets() {
             .unwrap();
         let mut retained = ExtractedScene::new();
         let camera = Camera::new_perspective(45.0, 1.0, 0.1).extract_render_camera();
-        retained.install_owned_inputs(&packet.world.0.scene, &camera, 0.0, 16, None);
+        retained.install_owned_inputs(&packet.world.0.scene, &camera, 0.0, 16, false);
         let rows: Vec<_> = retained
             .render_items
             .iter()
@@ -68,10 +68,10 @@ fn visibility_membership_freezes_only_active_rows_and_assets() {
     // removed, then skip a publication and recover directly to the new slot.
     let camera = Camera::new_perspective(45.0, 1.0, 0.1).extract_render_camera();
     let mut consumer = ExtractedScene::new();
-    consumer.install_owned_inputs(&pending.world.0.scene, &camera, 0.0, 16, None);
+    consumer.install_owned_inputs(&pending.world.0.scene, &camera, 0.0, 16, false);
     assert_eq!(consumer.render_items[1].node_handle, old);
     consumer.mark_world_history_submitted();
-    consumer.install_owned_inputs(&latest.world.0.scene, &camera, 0.0, 16, None);
+    consumer.install_owned_inputs(&latest.world.0.scene, &camera, 0.0, 16, false);
     assert_eq!(consumer.render_items.len(), 2);
     assert_eq!(consumer.render_items[1].node_handle, next);
     assert_eq!(

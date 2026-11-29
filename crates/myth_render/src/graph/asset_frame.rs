@@ -7,8 +7,7 @@
 mod source;
 pub(crate) use source::RetainedSceneAssets;
 pub(crate) use source::{
-    ExtractedAssets, ExtractedMaterialRecipes, RenderAssetSource, RetainedTextureSelection,
-    ViewTextureSelection,
+    ExtractedAssets, ExtractedMaterialRecipes, RenderAssetSource, ViewTextureSelection,
 };
 
 use std::{num::NonZeroU32, sync::Arc};
@@ -474,7 +473,7 @@ impl GeometryFrameStore {
                 &record.asset,
                 record.key.asset_version,
                 record.key.asset_identity,
-                assets.is_extracted(),
+                assets.geometries().is_selected(record.key.handle),
             ) {
                 continue;
             }

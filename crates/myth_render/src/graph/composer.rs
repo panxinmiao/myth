@@ -220,7 +220,7 @@ impl Drop for ViewAttempt<'_> {
     }
 }
 
-pub struct ComposerContext<'a, S = crate::scene_input::SceneInput> {
+pub struct ComposerContext<'a> {
     pub wgpu_ctx: &'a mut WgpuContext,
     pub(crate) frame_readback: &'a mut FrameReadbackQueue,
     pub resource_manager: &'a mut ResourceManager,
@@ -240,7 +240,7 @@ pub struct ComposerContext<'a, S = crate::scene_input::SceneInput> {
     pub render_lists: &'a mut RenderLists,
 
     // External scene data
-    pub scene: S,
+    pub scene: crate::scene_input::SceneInput,
     pub(crate) pass_settings: &'a crate::scene_input::ScenePassSettings,
     pub(crate) skin_poses: &'a super::view_pose::ExtractedSkinPoses,
     pub(crate) view_poses: &'a mut super::view_pose::ViewPoseHistory,
@@ -471,11 +471,11 @@ type TransparentOrderProvider<'a> =
 /// Holds all context references needed to render a single frame and provides
 /// a fluent API for injecting custom RDG passes via hooks.
 ///
-pub struct FrameComposer<'a, S = crate::scene_input::SceneInput> {
+pub struct FrameComposer<'a> {
     transparent_order: Option<crate::TransparentOrderCohort>,
     transparent_order_provider: Option<TransparentOrderProvider<'a>>,
     opaque_replacements: Vec<crate::OpaqueDrawReplacementCohort>,
-    ctx: ComposerContext<'a, S>,
+    ctx: ComposerContext<'a>,
     frame_config: FrameConfig,
     #[allow(clippy::type_complexity)]
     gpu_local_light_hook: Option<
@@ -1091,11 +1091,15 @@ impl FrameComposer<'_> {
     /// The ordinary draw is retained. The ordering provider identifies the added
     /// draw by its source node, geometry and registered material.
     #[must_use]
-    pub fn with_transparent_companions(mut self, companions: &[crate::TransparentCompanion]) -> Self {
-        let textures = self
-            .ctx
-            .extracted_scene
-            .register_transparent_companions(self.ctx.assets, companions);
+    pub fn with_transparent_companions(
+        mut self,
+        companions: &[crate::TransparentCompanion],
+    ) -> Self {
+        let textures = self.ctx.extracted_scene.register_transparent_companions(
+            self.ctx.assets,
+            self.ctx.scene.assets(),
+            companions,
+        );
         self.ctx
             .scene
             .freeze_additional_textures(self.ctx.assets, &textures);
@@ -1103,10 +1107,9 @@ impl FrameComposer<'_> {
     }
 }
 
-#[allow(private_bounds)]
-impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
+impl<'a> FrameComposer<'a> {
     /// Creates a new frame composer.
-    pub(crate) fn new(ctx: ComposerContext<'a, S>, size: (u32, u32)) -> Self {
+    pub(crate) fn new(ctx: ComposerContext<'a>, size: (u32, u32)) -> Self {
         let frame_config = FrameConfig {
             width: size.0,
             height: size.1,
@@ -1387,7 +1390,8 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             self.ctx.wgpu_ctx.size(),
         );
         let extracted = &mut *self.ctx.extracted_scene;
-        if let Some(companions) = self.ctx.scene.take_extracted_transparent_companions() {
+        let companions = self.ctx.scene.take_companions();
+        if !companions.is_empty() {
             extracted.install_captured_transparent_companions(companions);
         }
         let frame_assets = self.ctx.scene.frame_assets(self.ctx.assets);
@@ -2244,13 +2248,11 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 && self.gpu_local_light_hook.is_none()
             {
                 super::passes::taa_stability::signature(
-                    self.ctx.assets,
-                    frame_assets,
+                    self.ctx.scene.assets(),
                     self.ctx.extracted_scene,
                     self.ctx.renderer_settings,
                     self.ctx.pass_settings,
                 )
-                .map(std::sync::Arc::new)
             } else {
                 None
             };
@@ -2281,9 +2283,8 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                         self.ctx.resource_manager.frame_index(),
                         (self.frame_config.width, self.frame_config.height),
                         self.frame_config.depth_format,
-                        static_evidence.as_ref().map(|evidence| evidence.signature),
+                        static_evidence,
                     )
-                    .with_static_evidence(static_evidence)
                     .with_camera_history(
                         &self.ctx.camera,
                         state.prev_unjittered_view_projection,

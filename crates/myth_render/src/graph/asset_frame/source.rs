@@ -82,7 +82,7 @@ fn stamp<H: Key, T>(snapshot: &AssetSnapshot<H, T>) -> Option<(u32, u64)> {
         .map(|entry| (entry.version(), entry.identity()))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct MaterialGeneration {
     storage_version: u32,
     // Loaded identities are process-wide, including across asset namespaces.
@@ -101,6 +101,7 @@ impl MaterialGeneration {
 }
 
 struct ExtractedMaterial {
+    static_surface: Option<myth_resources::material::CanonicalMaterialBindingStamp>,
     generation: MaterialGeneration,
     recipe: PlannedMaterialRecipe,
     storage_ids: StorageIds,
@@ -167,6 +168,7 @@ pub(crate) struct ExtractedMaterialRecipes {
     entries: MaterialRecipes,
     cursor: myth_resources::asset_changes::AssetChangeCursor,
     custom_materials: FxHashSet<MaterialHandle>,
+    local_materials: FxHashMap<MaterialHandle, &'static str>,
     externally_polled: FxHashSet<MaterialHandle>,
     pub(crate) examined_recipes: u32,
     pub(crate) registrations_read: u32,
@@ -216,6 +218,7 @@ impl ExtractedMaterialRecipes {
                 self.sources.remove(&previous.storage_ids);
                 self.externally_polled.remove(handle);
                 self.custom_materials.remove(handle);
+                self.local_materials.remove(handle);
                 self.topology_revision += 1;
             }
         }
@@ -256,12 +259,8 @@ impl ExtractedMaterialRecipes {
         if publication.revision() != revision {
             return Err("material content changed during extraction".into());
         }
-        if custom && !material.data.supports_extracted_rendering() {
-            return Err(format!(
-                "custom material '{}' ({handle:?}) requires an explicit extraction publication contract",
-                material.shader_name()
-            ));
-        }
+        let mut local_reason = (custom && !material.data.supports_extracted_rendering())
+            .then_some("custom material requires an explicit extraction publication contract");
         let sources = material.data.shared_storage_sources();
         let storage = sources
             .as_ref()
@@ -288,8 +287,9 @@ impl ExtractedMaterialRecipes {
             .iter()
             .any(|source| matches!(source, TextureSource::Attachment(_, _)))
         {
-            return Err("material reads an attachment owned by another view".into());
+            local_reason = Some("material reads an attachment owned by another view");
         }
+        let static_surface = crate::graph::passes::taa_stability::static_surface_stamp(material);
         drop(publication);
         // A content-only edit needs fresh binding bytes but keeps the shader and raster state.
         let pipeline = self
@@ -309,8 +309,8 @@ impl ExtractedMaterialRecipes {
             )
             .map_err(|err| format!("material changed during extraction: {err:?}"))?;
         if custom && !recipe.matches_extracted_storage(storage.as_ref()) {
-            return Err(
-                "custom material shared storage changed or disagrees with its bindings".into(),
+            local_reason.get_or_insert(
+                "custom material shared storage changed or disagrees with its bindings",
             );
         }
         // capture takes its own read guard. A uniform-only edit between
@@ -330,8 +330,15 @@ impl ExtractedMaterialRecipes {
             storage_ids.extend(recipe.captured_storage().iter().map(|s| s.buffer().id));
             recipe.detach_storage();
         }
-        if custom {
-            recipe.extracted_primary_uniform()?;
+        if custom && let Err(reason) = recipe.extracted_primary_uniform() {
+            local_reason.get_or_insert(reason);
+        }
+        if let Some(reason) = local_reason {
+            self.local_materials.insert(handle, reason);
+        } else {
+            self.local_materials.remove(&handle);
+        }
+        if custom && local_reason.is_none() {
             self.custom_materials.insert(handle);
         } else {
             self.custom_materials.remove(&handle);
@@ -353,6 +360,7 @@ impl ExtractedMaterialRecipes {
         Arc::make_mut(&mut self.entries).insert(
             handle,
             Arc::new(ExtractedMaterial {
+                static_surface,
                 generation,
                 recipe,
                 storage_ids,
@@ -372,6 +380,8 @@ impl ExtractedMaterialRecipes {
 /// during extraction. No asset handles are allocated by the renderer.
 #[derive(Clone)]
 pub(crate) struct ExtractedAssets {
+    pub(crate) static_mesh_signature: std::sync::OnceLock<Option<u64>>,
+    local_reason: Option<&'static str>,
     geometries: Arc<Selection<GeometryHandle, Geometry>>,
     materials: Arc<Selection<MaterialHandle, Material>>,
     textures: Arc<Selection<TextureHandle, Texture>>,
@@ -418,6 +428,7 @@ pub(crate) struct RetainedSceneAssets {
 
 #[derive(Default)]
 struct SceneAssetSelection {
+    local_geometries: FxHashMap<GeometryHandle, &'static str>,
     geometries: Registrations<GeometryHandle, Geometry>,
     materials: Registrations<MaterialHandle, Material>,
     textures: RetainedTextureSelection,
@@ -425,28 +436,13 @@ struct SceneAssetSelection {
 }
 
 #[derive(Default)]
-pub(crate) struct RetainedTextureSelection {
+struct RetainedTextureSelection {
     namespace: Option<AssetServer>,
     selected: Option<TextureSelection>,
 }
 
-enum MaterialTextureTopology {
-    Recipes(u64),
-    Authored(Arc<[TextureHandle]>),
-}
-
-impl MaterialTextureTopology {
-    fn same(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Recipes(a), Self::Recipes(b)) => a == b,
-            (Self::Authored(a), Self::Authored(b)) => Arc::ptr_eq(a, b) || a == b,
-            _ => false,
-        }
-    }
-}
-
 struct TextureSelection {
-    topology: MaterialTextureTopology,
+    topology: u64,
     view_textures: smallvec::SmallVec<[TextureHandle; 2]>,
     epochs: [u64; 2],
     textures: Arc<Selection<TextureHandle, Texture>>,
@@ -463,7 +459,7 @@ impl RetainedTextureSelection {
     ) -> (Arc<Selection<TextureHandle, Texture>>, Arc<ExtractedImages>) {
         self.select(
             source,
-            MaterialTextureTopology::Recipes(recipes.topology_revision),
+            recipes.topology_revision,
             recipes.textures(),
             view_textures,
             epochs,
@@ -473,7 +469,7 @@ impl RetainedTextureSelection {
     fn select(
         &mut self,
         source: &AssetServer,
-        topology: MaterialTextureTopology,
+        topology: u64,
         material_textures: impl Iterator<Item = TextureHandle>,
         view_textures: impl IntoIterator<Item = TextureHandle>,
         epochs: [u64; 2],
@@ -489,7 +485,7 @@ impl RetainedTextureSelection {
         let view_textures: smallvec::SmallVec<[_; 2]> = view_textures.into_iter().collect();
         let prior = self.selected.as_ref();
         let same_textures = prior.filter(|previous| {
-            previous.topology.same(&topology)
+            previous.topology == topology
                 && previous.view_textures == view_textures
                 && previous.epochs[0] == epochs[0]
         });
@@ -526,18 +522,60 @@ impl RetainedTextureSelection {
 }
 
 impl ExtractedAssets {
-    /// Resolve indirect submission facts from the generations retained by the packet.
-    pub(crate) fn set_row_gpu_facts(&self, item: &mut ExtractedRenderItem) {
-        let geometry = self.geometries[&item.geometry]
-            .loaded()
-            .expect("selected mesh geometry");
-        let material = self.materials[&item.material]
-            .loaded()
-            .expect("selected mesh material");
-        item.set_gpu_facts(
-            geometry.asset(),
-            !matches!(&material.asset().data, MaterialType::Custom(_)),
+    pub(crate) fn companion_material(
+        &self,
+        handle: MaterialHandle,
+    ) -> Option<(
+        u32,
+        u64,
+        u64,
+        crate::graph::extracted::MaterialClassification,
+    )> {
+        use crate::graph::extracted::MaterialClassification as Flags;
+        let selected = self.recipes.get(&handle)?;
+        let pipeline = selected.recipe.pipeline_snapshot();
+        let settings = pipeline.settings();
+        let mut flags = Flags::empty();
+        flags.set(
+            Flags::TRANSPARENT,
+            matches!(
+                settings.alpha_mode,
+                myth_resources::AlphaMode::Blend | myth_resources::AlphaMode::BlendMask
+            ),
         );
+        flags.set(Flags::USES_TRANSMISSION, pipeline.use_transmission());
+        flags.set(Flags::DEPTH_WRITE, settings.depth_write);
+        let g = selected.generation;
+        Some((
+            g.storage_version,
+            g.storage_identity,
+            g.pipeline_version,
+            flags,
+        ))
+    }
+
+    pub(crate) fn hash_static_surface(
+        &self,
+        handle: MaterialHandle,
+        hash: &mut impl std::hash::Hasher,
+    ) -> Option<&[TextureSource]> {
+        use std::hash::Hash;
+        let entry = self.recipes.get(&handle)?;
+        let textures = entry.recipe.topology_sources();
+        (handle, entry.generation, entry.static_surface?, textures).hash(hash);
+        Some(textures)
+    }
+
+    pub(crate) fn static_image(&self, handle: ImageHandle) -> bool {
+        self.images
+            .get(&handle)
+            .and_then(AssetSnapshot::loaded)
+            .is_some_and(|image| !image.is_frozen_copy())
+    }
+
+    pub(crate) fn require_portable(&self) -> Result<(), String> {
+        self.local_reason
+            .map_or(Ok(()), |reason| Err(reason.into()))
     }
 
     #[cfg(feature = "terrain")]
@@ -610,14 +648,16 @@ impl ExtractedAssets {
         recipes: &mut ExtractedMaterialRecipes,
     ) -> Result<Self, String> {
         let required = SceneAssetRequirements::collect(items.iter())?;
-        Self::capture_required(
+        let selected = Self::capture_required(
             source,
             (&required, items),
             additional_draws,
             recipes,
             view_textures,
             None,
-        )
+        )?;
+        selected.require_portable()?;
+        Ok(selected)
     }
 
     pub(crate) fn capture_retained(
@@ -689,7 +729,7 @@ impl ExtractedAssets {
         // reconcile the complete selection before accepting another delta.
         let previous_shape = cached.complete_shape.take();
         let same_shape = shape.is_some() && shape == previous_shape;
-        let (geometry_reads, _) = cached.geometries.select(
+        let (geometry_reads, retired_geometry) = cached.geometries.select(
             &source.geometries,
             shape,
             &ordinary.0.geometries,
@@ -697,9 +737,22 @@ impl ExtractedAssets {
                 .iter()
                 .flat_map(|(set, _)| set.geometries.iter().map(|(&h, &v)| (h, v))),
             |&v| v,
-            certify_geometry,
+            |_| Ok(()),
             "mesh geometry changed since scene extraction",
         )?;
+        for handle in &retired_geometry {
+            cached.local_geometries.remove(handle);
+        }
+        for handle in &geometry_reads {
+            let geometry = cached.geometries.entries[handle]
+                .loaded()
+                .expect("selected geometry");
+            if let Err(reason) = certify_geometry(geometry.asset()) {
+                cached.local_geometries.insert(*handle, reason);
+            } else {
+                cached.local_geometries.remove(handle);
+            }
+        }
         let (material_reads, retired) = cached.materials.select(
             &source.materials,
             shape,
@@ -810,6 +863,13 @@ impl ExtractedAssets {
         recipes.cursor = capture_start;
         cached.complete_shape = shape;
         Ok(Self {
+            static_mesh_signature: Default::default(),
+            local_reason: cached
+                .local_geometries
+                .values()
+                .chain(recipes.local_materials.values())
+                .next()
+                .copied(),
             geometries: Arc::clone(geometries),
             materials: Arc::clone(materials),
             textures,
@@ -820,15 +880,14 @@ impl ExtractedAssets {
     }
 }
 
-fn certify_geometry(geometry: &Geometry) -> Result<(), String> {
+fn certify_geometry(geometry: &Geometry) -> Result<(), &'static str> {
     if !cpu_backed_geometry_streams(geometry) {
         return Err(
-            "extracted meshes require CPU-backed vertex and index data covering their draw layout"
-                .into(),
+            "extracted meshes require CPU-backed vertex and index data covering their draw layout",
         );
     }
     if geometry.morph_target_count() != 0 && !cpu_backed_morph_targets(geometry) {
-        return Err("extracted morph targets require complete CPU storage data".into());
+        return Err("extracted morph targets require complete CPU storage data");
     }
     Ok(())
 }
@@ -1018,184 +1077,164 @@ impl ViewTextureSelection {
         }
     }
 
-    pub(crate) fn capture(
-        source: &AssetServer,
-        handles: impl Iterator<Item = TextureHandle>,
-        mesh_textures: Arc<[TextureHandle]>,
-        cache: &mut RetainedTextureSelection,
-    ) -> Option<Self> {
-        let mut handles = handles.peekable();
-        if mesh_textures.is_empty() && handles.peek().is_none() {
-            cache.selected = None;
-            cache.namespace = None;
-            return None;
+    pub(crate) fn from_frame(frame: &ExtractedAssets) -> Self {
+        Self {
+            textures: Arc::clone(&frame.textures).into(),
+            images: Arc::clone(&frame.images).into(),
         }
-        let before = [
-            source.textures.global_version(),
-            source.images.global_version(),
-        ];
-        let (mut textures, images) = cache.select(
-            source,
-            MaterialTextureTopology::Authored(Arc::clone(&mesh_textures)),
-            mesh_textures.iter().copied(),
-            handles,
-            before,
-        );
-        if source.textures.global_version() != before[0] {
-            for (handle, snapshot) in Arc::make_mut(&mut textures) {
-                if source.textures.get_version_and_identity(*handle) != stamp(snapshot) {
-                    *snapshot = AssetSnapshot::unavailable(*handle);
-                }
-            }
-        }
-        Some(Self { textures: textures.into(), images: images.into() })
     }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum RenderAssetSource<'a> {
-    Live(&'a AssetServer, Option<&'a ViewTextureSelection>),
+    Live(&'a AssetServer),
     Extracted(&'a ExtractedAssets),
+    /// Local graph imports and renderer-produced draws may name assets outside the world.
+    Local(
+        &'a ExtractedAssets,
+        &'a AssetServer,
+        &'a ViewTextureSelection,
+    ),
 }
 
 impl<'a> From<&'a AssetServer> for RenderAssetSource<'a> {
     fn from(server: &'a AssetServer) -> Self {
-        Self::Live(server, None)
+        Self::Live(server)
     }
 }
 
 impl<'a> RenderAssetSource<'a> {
-    pub(crate) fn material_revision_matches(self, handle: MaterialHandle, revision: u64) -> bool {
+    fn frame(self) -> Option<&'a ExtractedAssets> {
         match self {
-            Self::Live(..) => true,
-            Self::Extracted(frame) => frame
-                .recipes
-                .get(&handle)
-                .is_some_and(|entry| entry.generation.publication_revision == revision),
+            Self::Live(_) => None,
+            Self::Extracted(f) | Self::Local(f, ..) => Some(f),
         }
     }
-
+    fn namespace(self) -> Option<&'a AssetServer> {
+        match self {
+            Self::Live(s) | Self::Local(_, s, _) => Some(s),
+            Self::Extracted(_) => None,
+        }
+    }
     pub(crate) fn recipe(
         self,
         handle: MaterialHandle,
     ) -> Option<(&'a PlannedMaterialRecipe, &'a [SharedBufferSnapshot])> {
-        match self {
-            Self::Live(..) => None,
-            Self::Extracted(frame) => frame.recipes.get(&handle).map(|entry| {
-                let storage = if entry.storage_ids.is_empty() {
-                    entry.recipe.captured_storage()
-                } else {
-                    frame.storage[&entry.storage_ids].as_slice()
-                };
-                (&entry.recipe, storage)
-            }),
-        }
-    }
-    pub(crate) fn is_extracted(self) -> bool {
-        matches!(self, Self::Extracted(_))
+        let frame = self.frame()?;
+        let entry = frame.recipes.get(&handle)?;
+        let storage = if entry.storage_ids.is_empty() {
+            entry.recipe.captured_storage()
+        } else {
+            frame.storage[&entry.storage_ids].as_slice()
+        };
+        Some((&entry.recipe, storage))
     }
     pub(crate) fn geometries(self) -> AssetRead<'a, GeometryHandle, Geometry> {
-        match self {
-            Self::Live(s, _) => AssetRead::Live(&s.geometries),
-            Self::Extracted(s) => AssetRead::Selection(&s.geometries),
-        }
+        AssetRead::new(
+            self.namespace().map(|s| s.geometries.as_ref()),
+            self.frame().map(|f| f.geometries.as_ref()),
+        )
     }
     pub(crate) fn materials(self) -> AssetRead<'a, MaterialHandle, Material> {
-        match self {
-            Self::Live(s, _) => AssetRead::Live(&s.materials),
-            Self::Extracted(s) => AssetRead::Selection(&s.materials),
-        }
+        AssetRead::new(
+            self.namespace().map(|s| s.materials.as_ref()),
+            self.frame().map(|f| f.materials.as_ref()),
+        )
     }
     pub(crate) fn textures(self) -> AssetRead<'a, TextureHandle, Texture> {
-        match self {
-            Self::Live(s, Some(selected)) => {
-                AssetRead::WithSelection(&s.textures, &selected.textures)
-            }
-            Self::Live(s, None) => AssetRead::Live(&s.textures),
-            Self::Extracted(s) => AssetRead::Selection(&s.textures),
+        let mut read = AssetRead::new(
+            self.namespace().map(|s| s.textures.as_ref()),
+            self.frame().map(|f| f.textures.as_ref()),
+        );
+        if let Self::Local(_, _, extra) = self {
+            read.additional = extra.textures.additional.as_deref();
         }
+        read
     }
     pub(crate) fn images(self) -> AssetRead<'a, ImageHandle, Image> {
-        match self {
-            Self::Live(s, Some(selected)) => AssetRead::WithSelection(&s.images, &selected.images),
-            Self::Live(s, None) => AssetRead::Live(&s.images),
-            Self::Extracted(s) => AssetRead::Selection(&s.images),
+        let mut read = AssetRead::new(
+            self.namespace().map(|s| s.images.as_ref()),
+            self.frame().map(|f| f.images.as_ref()),
+        );
+        if let Self::Local(_, _, extra) = self {
+            read.additional = extra.images.additional.as_deref();
         }
+        read
     }
 }
 
-pub(crate) enum AssetRead<'a, H: Key, T> {
-    Live(&'a AssetStorage<H, T>),
-    WithSelection(&'a AssetStorage<H, T>, &'a ViewAssets<H, T>),
-    Selection(&'a Selection<H, T>),
+pub(crate) struct AssetRead<'a, H: Key, T> {
+    live: Option<&'a AssetStorage<H, T>>,
+    selected: Option<&'a Selection<H, T>>,
+    additional: Option<&'a Selection<H, T>>,
 }
 
-impl<H: Key, T> AssetRead<'_, H, T> {
+impl<'a, H: Key, T> AssetRead<'a, H, T> {
+    fn new(live: Option<&'a AssetStorage<H, T>>, selected: Option<&'a Selection<H, T>>) -> Self {
+        Self {
+            live,
+            selected,
+            additional: None,
+        }
+    }
+    fn frozen(&self, handle: H) -> Option<&AssetSnapshot<H, T>> {
+        self.selected
+            .and_then(|s| s.get(&handle))
+            .or_else(|| self.additional?.get(&handle))
+    }
     pub(crate) fn is_selected(&self, handle: H) -> bool {
-        match self {
-            Self::Live(_) => false,
-            Self::Selection(_) => true,
-            Self::WithSelection(_, selection) => selection.contains_key(&handle),
-        }
+        self.live.is_none() || self.frozen(handle).is_some()
     }
-
     pub(crate) fn get_entry_with_identity(&self, handle: H) -> Option<(Arc<T>, u32, u64)> {
-        let selected = match self {
-            Self::Live(storage) => return storage.get_entry_with_identity(handle),
-            Self::WithSelection(storage, sources) => match sources.get(&handle) {
-                Some(selected) => selected,
-                None => return storage.get_entry_with_identity(handle),
-            },
-            Self::Selection(sources) => sources.get(&handle)?,
-        };
-        let entry = selected.loaded()?;
-        Some((Arc::clone(entry.asset()), entry.version(), entry.identity()))
+        if let Some(selected) = self.frozen(handle) {
+            let entry = selected.loaded()?;
+            return Some((Arc::clone(entry.asset()), entry.version(), entry.identity()));
+        }
+        self.live?.get_entry_with_identity(handle)
     }
-
     pub(crate) fn snapshot_batched(&self, handles: &[H], out: &mut Vec<AssetSnapshot<H, T>>) {
-        match self {
-            Self::Live(s) => s.snapshot_batched(handles, out),
-            Self::WithSelection(s, selected) => {
-                s.snapshot_batched(handles, out);
-                for entry in out {
-                    if let Some(frozen) = selected.get(&entry.handle()) {
-                        *entry = frozen.clone();
-                    }
-                }
-            }
-            Self::Selection(s) => {
-                out.clear();
-                out.extend(handles.iter().map(|h| {
-                    s.get(h)
+        if self.selected.is_none()
+            && let Some(live) = self.live
+        {
+            return live.snapshot_batched(handles, out);
+        }
+        out.clear();
+        let mut external = Vec::new();
+        for group in handles.chunk_by(|a, b| self.is_selected(*a) == self.is_selected(*b)) {
+            if self.is_selected(group[0]) {
+                out.extend(group.iter().map(|&h| {
+                    self.frozen(h)
                         .cloned()
-                        .unwrap_or_else(|| AssetSnapshot::unavailable(*h))
+                        .unwrap_or_else(|| AssetSnapshot::unavailable(h))
                 }));
+            } else if let Some(live) = self.live {
+                live.snapshot_batched(group, &mut external);
+                out.append(&mut external);
             }
         }
     }
     pub(crate) fn global_version(&self) -> u64 {
-        match self {
-            Self::Live(s) | Self::WithSelection(s, _) => s.global_version(),
-            Self::Selection(_) => 0,
-        }
+        self.live.map_or(0, AssetStorage::global_version)
     }
     pub(crate) fn revalidate_batched(&self, items: &[AssetSnapshot<H, T>], out: &mut Vec<bool>) {
-        match self {
-            Self::Live(s) => s.revalidate_batched(items, out),
-            Self::WithSelection(s, selected) => {
-                s.revalidate_batched(items, out);
-                for (item, valid) in items.iter().zip(out) {
-                    if let Some(frozen) = selected.get(&item.handle()) {
-                        *valid = stamp(frozen) == stamp(item);
-                    }
-                }
-            }
-            Self::Selection(s) => {
-                out.clear();
-                out.extend(items.iter().map(|item| {
-                    s.get(&item.handle())
-                        .is_some_and(|entry| stamp(entry) == stamp(item))
+        if self.selected.is_none()
+            && let Some(live) = self.live
+        {
+            return live.revalidate_batched(items, out);
+        }
+        out.clear();
+        let mut external = Vec::new();
+        for group in
+            items.chunk_by(|a, b| self.is_selected(a.handle()) == self.is_selected(b.handle()))
+        {
+            if self.is_selected(group[0].handle()) {
+                out.extend(group.iter().map(|item| {
+                    self.frozen(item.handle())
+                        .is_some_and(|f| stamp(f) == stamp(item))
                 }));
+            } else if let Some(live) = self.live {
+                live.revalidate_batched(group, &mut external);
+                out.append(&mut external);
             }
         }
     }
@@ -1205,13 +1244,7 @@ impl<H: Key, T> AssetRead<'_, H, T> {
         indices: &[usize],
         out: &mut Vec<bool>,
     ) {
-        match self {
-            Self::Live(storage) => storage.revalidate_selected_batched(items, indices, out),
-            Self::WithSelection(..) => {
-                self.revalidate_selected_batched_at_publish(items, indices, out, |_, _, _| {});
-            }
-            Self::Selection(selection) => Self::validate_selection(selection, items, indices, out),
-        }
+        self.revalidate_selected_batched_at_publish(items, indices, out, |_, _, _| {});
     }
     pub(crate) fn revalidate_selected_batched_at_publish(
         &self,
@@ -1220,49 +1253,38 @@ impl<H: Key, T> AssetRead<'_, H, T> {
         out: &mut Vec<bool>,
         mut publish: impl FnMut(usize, &[usize], &[bool]),
     ) {
-        match self {
-            Self::Live(s) => s.revalidate_selected_batched_at_publish(items, indices, out, publish),
-            Self::WithSelection(s, selected) => {
-                let overlay = |indices: &[usize], mask: &mut [bool]| {
-                    for (&index, valid) in indices.iter().zip(mask) {
-                        if let Some(item) = items.get(index)
-                            && let Some(frozen) = selected.get(&item.handle())
-                        {
-                            *valid = stamp(frozen) == stamp(item);
-                        }
-                    }
-                };
-                s.revalidate_selected_batched_at_publish(
-                    items, indices, out, |offset, chunk, live| {
-                        let mut mask = [false; myth_assets::ASSET_READ_BATCH_WIDTH];
-                        let mask = &mut mask[..live.len()];
-                        mask.copy_from_slice(live);
-                        overlay(chunk, mask);
-                        publish(offset, chunk, mask);
-                    },
+        if self.selected.is_none()
+            && let Some(live) = self.live
+        {
+            return live.revalidate_selected_batched_at_publish(items, indices, out, publish);
+        }
+        out.clear();
+        let is_frozen = |&i: &usize| {
+            items
+                .get(i)
+                .is_none_or(|item| self.is_selected(item.handle()))
+        };
+        let mut external = Vec::new();
+        for group in indices.chunk_by(|a, b| is_frozen(a) == is_frozen(b)) {
+            let start = out.len();
+            if is_frozen(&group[0]) {
+                out.extend(group.iter().map(|&i| {
+                    items.get(i).is_some_and(|item| {
+                        self.frozen(item.handle())
+                            .is_some_and(|f| stamp(f) == stamp(item))
+                    })
+                }));
+                publish(start, group, &out[start..]);
+            } else if let Some(live) = self.live {
+                live.revalidate_selected_batched_at_publish(
+                    items,
+                    group,
+                    &mut external,
+                    |offset, part, mask| publish(start + offset, part, mask),
                 );
-                overlay(indices, out);
-            }
-            Self::Selection(s) => {
-                Self::validate_selection(s, items, indices, out);
-                publish(0, indices, out);
+                out.append(&mut external);
             }
         }
-    }
-    fn validate_selection(
-        selected: &Selection<H, T>,
-        items: &[AssetSnapshot<H, T>],
-        indices: &[usize],
-        out: &mut Vec<bool>,
-    ) {
-        out.clear();
-        out.extend(indices.iter().map(|&index| {
-            items.get(index).is_some_and(|item| {
-                selected
-                    .get(&item.handle())
-                    .is_some_and(|entry| stamp(entry) == stamp(item))
-            })
-        }));
     }
 }
 
@@ -1390,6 +1412,10 @@ mod tests {
                 None,
                 None,
             )
+            .and_then(|selection| {
+                selection.require_portable()?;
+                Ok(selection)
+            })
         };
         let make = || {
             let mut geometry = Geometry::new();
@@ -1638,47 +1664,6 @@ mod tests {
         assert_eq!(recipes.captures(), 2);
         recipes.select(&selected).unwrap();
         assert_eq!(recipes.captures(), 2);
-    }
-
-    #[test]
-    fn authored_views_share_their_frozen_images_on_a_warm_selection() {
-        use myth_resources::image::{ImageDimension, PixelFormat};
-
-        let assets = AssetServer::new();
-        let image = assets.images.add(Image::new_dynamic(
-            1,
-            1,
-            1,
-            ImageDimension::D2,
-            PixelFormat::Rgba8Unorm,
-            vec![1, 2, 3, 255],
-        ));
-        let texture = assets.textures.add(Texture::new_2d(None, image));
-        let epochs = [
-            assets.textures.global_version(),
-            assets.images.global_version(),
-        ];
-        let first = Arc::<[_]>::from([texture]);
-        let second = Arc::<[_]>::from([texture]);
-        let mut cache = RetainedTextureSelection::default();
-        let (descriptors, pixels) = cache.select(
-            &assets,
-            MaterialTextureTopology::Authored(Arc::clone(&first)),
-            std::iter::once(texture),
-            None,
-            epochs,
-        );
-        for handles in [first, second] {
-            let (warm_descriptors, warm_pixels) = cache.select(
-                &assets,
-                MaterialTextureTopology::Authored(handles),
-                std::iter::from_fn(|| panic!("warm view revisited material texture handles")),
-                None,
-                epochs,
-            );
-            assert!(Arc::ptr_eq(&descriptors, &warm_descriptors));
-            assert!(Arc::ptr_eq(&pixels, &warm_pixels));
-        }
     }
 
     #[test]

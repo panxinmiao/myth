@@ -19,7 +19,7 @@ mod render_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
-    fn ordinary_material_uniform_edits_after_begin_skip_only_that_draw() {
+    fn ordinary_views_share_world_rows_and_render_the_published_uniforms() {
         use myth_resources::material::RenderableMaterialTrait;
 
         let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
@@ -34,40 +34,86 @@ mod render_publication {
         let green = Vec4::new(0.04, 0.9, 0.1, 1.0);
         let changing = scene.spawn_box(0.8, 0.8, 0.3, PhysicalMaterial::new(red), &assets);
         scene.edit_node(changing).set_position(0.7, 0.0, 0.0);
-        let owner = assets.materials.get(scene.meshes[changing].material).unwrap();
+        let owner = assets
+            .materials
+            .get(scene.meshes[changing].material)
+            .unwrap();
         let mut view = ViewInstance::new();
         let eye = camera(0.0);
-        let mut render = |scene: &mut Scene, tick: u64, edit: Option<Vec4>| {
-            let frame = scene.publish_frame();
-            let time = FrameTime { frame_count: tick, ..Default::default() };
-            let attempt = renderer.begin_view(&frame, &mut view, &eye, &assets, time).unwrap();
-            if let Some(color) = edit {
-                let version = owner.data.version();
-                owner.as_physical().unwrap().set_color(color);
-                assert_eq!(owner.data.version(), version, "the edit must only change uniforms");
-            }
-            attempt.render();
-            let counts = renderer.latest_rdg_diagnostics().unwrap().mesh_submissions();
-            let draws = counts.cpu_indexed_draws + counts.cpu_nonindexed_draws;
-            (renderer.readback_pixels().unwrap(), draws)
-        };
+        let mut inset = renderer.create_offscreen_view(SIDE, SIDE).unwrap();
+        let mut inset_view = ViewInstance::new();
+        let time = FrameTime::default();
+        let frame = scene.publish_frame();
+        let first = renderer
+            .begin_view(&frame, &mut view, &eye, &assets, time)
+            .unwrap();
+        let version = owner.data.version();
+        owner.as_physical().unwrap().set_color(green);
+        assert_eq!(owner.data.version(), version);
+        first.render();
+        inset
+            .begin_view(&frame, &mut inset_view, &eye, &assets, time)
+            .unwrap()
+            .render();
 
-        let (cold_drift, cold_count) = render(&mut scene, 0, Some(green));
-        let (green_frame, green_count) = render(&mut scene, 1, None);
-        let (warm_drift, warm_count) = render(&mut scene, 2, Some(red));
-        let (red_frame, red_count) = render(&mut scene, 3, None);
-        scene.edit_node(changing).set_visible(false);
-        let (stable_only, stable_count) = render(&mut scene, 4, None);
-        let cold_difference = diff(&cold_drift, &stable_only);
-        let warm_difference = diff(&warm_drift, &stable_only);
-        let color_difference = diff(&red_frame, &green_frame);
-        let cold_new_color = diff(&cold_drift, &green_frame);
-        let warm_new_color = diff(&warm_drift, &red_frame);
-        eprintln!("UNIFORM_PUBLICATION cold_diff={cold_difference} warm_diff={warm_difference} colors_diff={color_difference} cold_new_color_diff={cold_new_color} warm_new_color_diff={warm_new_color} draws={cold_count}/{green_count}/{warm_count}/{red_count}/{stable_count}");
-        assert!(color_difference > 64);
-        assert_eq!((cold_difference, warm_difference), (0, 0));
-        assert!(cold_new_color > 64 && warm_new_color > 64);
-        assert_eq!([cold_count, green_count, warm_count, red_count, stable_count], [1, 2, 1, 2, 1]);
+        drop(frame);
+        let first_color = renderer.readback_pixels().unwrap();
+        assert_eq!(diff(&first_color, &inset.readback_pixels().unwrap()), 0);
+        let main_rows = &renderer
+            .context
+            .as_ref()
+            .unwrap()
+            .render_frame
+            .extracted_scene
+            .render_items;
+        let inset_rows = &inset
+            .context
+            .as_ref()
+            .unwrap()
+            .render_frame
+            .extracted_scene
+            .render_items;
+        assert_eq!(main_rows.len(), 2);
+        assert!(std::ptr::eq(&main_rows[0], &inset_rows[0]));
+        assert!(std::ptr::eq(&main_rows[1], &inset_rows[1]));
+        assert_eq!(
+            renderer
+                .context
+                .as_ref()
+                .unwrap()
+                .view_extraction_cache
+                .scene_publication
+                .lock()
+                .recipe_captures(&assets),
+            2
+        );
+
+        let mut extractor = OwnedViewExtractor::default();
+        let world = extractor
+            .extract_world(&scene.publish_frame(), &assets, time)
+            .unwrap();
+        owner.as_physical().unwrap().set_color(red);
+        renderer
+            .begin_view(&world, &mut view, &eye, &assets, time)
+            .unwrap()
+            .render();
+        let green_frame = renderer.readback_pixels().unwrap();
+        assert!(diff(&first_color, &green_frame) > 64);
+        renderer
+            .begin_view(&scene.publish_frame(), &mut view, &eye, &assets, time)
+            .unwrap()
+            .render();
+        assert_eq!(diff(&first_color, &renderer.readback_pixels().unwrap()), 0);
+        assert!(
+            renderer
+                .begin_view(&world, &mut view, &eye, &assets, time)
+                .is_none()
+        );
+        inset
+            .begin_view(&world, &mut inset_view, &eye, &assets, time)
+            .unwrap()
+            .render();
+        assert_eq!(diff(&green_frame, &inset.readback_pixels().unwrap()), 0);
     }
 
     #[cfg(feature = "terrain")]
@@ -425,6 +471,7 @@ mod render_publication {
                 .unwrap()
                 .view_extraction_cache
                 .scene_publication
+                .lock()
                 .recipe_captures(namespace)
         };
         let mut previous: Option<Observation> = None;
@@ -1070,7 +1117,7 @@ mod render_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
-    fn live_views_capture_tone_and_gradient_before_graph_construction() {
+    fn ordinary_views_keep_tone_and_gradient_until_the_next_publication() {
         let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
         let assets = AssetServer::new();
         let mut scene = Scene::new();
@@ -1079,7 +1126,7 @@ mod render_publication {
         scene
             .background
             .set_gradient_colors(Vec4::new(0.2, 0.6, 0.1, 1.0), Vec4::new(0.7, 0.1, 0.2, 1.0));
-        let frame = scene.publish_frame();
+        let mut frame = scene.publish_frame();
         let eye = camera(0.0);
         let time = FrameTime::default();
         let mut first = ViewInstance::new();
@@ -1108,10 +1155,17 @@ mod render_publication {
                 .begin_view(&frame, &mut second, &eye, &assets, time)
                 .unwrap()
                 .render();
+            assert_eq!(diff(&renderer.readback_pixels().unwrap(), &expected), 0);
+            drop(frame);
+            frame = scene.publish_frame();
+            renderer
+                .begin_view(&frame, &mut second, &eye, &assets, time)
+                .unwrap()
+                .render();
             let updated = renderer.readback_pixels().unwrap();
             assert!(
                 diff(&expected, &updated) > 0,
-                "next view must show the edit"
+                "next publication must show the edit"
             );
             expected = updated;
         }

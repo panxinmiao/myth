@@ -31,7 +31,7 @@ mod gaussian_publication {
             let packet = producer
                 .capture(&frame, &camera(0.0), assets, FrameTime::default())
                 .unwrap();
-            consumer.install_owned_inputs(&packet.world.0.scene, &render_camera, 0.0, 16, None);
+            consumer.install_owned_inputs(&packet.world.0.scene, &render_camera, 0.0, 16, false);
             let rows = consumer.gaussian_instances();
             assert_eq!(rows[0].asset_version, 1);
             assert!(std::sync::Arc::ptr_eq(
@@ -76,6 +76,8 @@ mod gaussian_publication {
         let coarse = request(2);
         wait_for_mgs_test_demand(&coarse);
         let middle = assets.myth_gaussian_stream_snapshot(handle).unwrap();
+        drop(frame);
+        let frame = scene.publish_frame();
         let middle_packets: Vec<_> = (0..3)
             .map(|_| producer.capture(&frame, &eyes[0], &assets, time).unwrap())
             .collect();

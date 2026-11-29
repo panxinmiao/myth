@@ -249,30 +249,13 @@ pub(crate) struct ExtractedSkinPoses {
 }
 
 impl ExtractedSkinPoses {
+    #[cfg(test)]
     pub(crate) fn capture(&mut self, frame: &SceneFrame<'_>) {
-        let id = frame.id();
-        if self.publication == Some(id) {
-            return;
-        }
-        let scene = frame.scene();
-        for (_, binding) in &scene.skins {
-            let key = binding.skeleton;
-            if self
-                .skins
-                .get(&key)
-                .is_some_and(|skin| skin.last_seen == id)
-            {
-                continue;
-            }
-            // Extract selects a rigid draw when the bound skeleton disappeared.
-            let Some(skeleton) = scene.skeleton_pool.get(key) else {
-                continue;
-            };
-            let (stamp, matrices) = skeleton.joint_matrices.read_stamped();
-            self.install_palette(id, key, stamp, matrices.as_slice());
-        }
-        self.skins.retain(|_, skin| skin.last_seen == id);
-        self.publication = Some(id);
+        let poses = FrozenSkinPoses::default().capture(
+            frame,
+            frame.scene().skins.values().map(|binding| binding.skeleton),
+        );
+        self.install_frozen(frame.id(), poses);
     }
 
     pub(crate) fn install_frozen(

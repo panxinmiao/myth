@@ -1,148 +1,25 @@
-//! Conservative CPU-content evidence for a possible static TAA accumulation.
-//!
-//! A matching signature is NOT authorization to bypass visibility rejection.
-//! The caller must separately prove a fixed camera/output grid, trusted shader
-//! templates, no pre-TAA custom producer or untracked GPU writes, and resident
-//! GPU inputs matching this CPU snapshot. Revalidate at the consumed rendering
-//! boundary if application writers may publish after this function returns.
-//! In particular, this helper cannot certify shader time dependence, async GPU
-//! upload completion, or the stationarity of screen-space effect histories.
-//!
-//! Only ordinary built-in physical triangle meshes with CPU-owned immutable
-//! image/geometry data qualify. Unknown features fail closed. Asset epochs are
-//! bracketed, interior material uniform stamps are checked independently, and
-//! exact loaded-allocation identities prevent replacement/version-reset ABA.
+//! Static TAA hashes the immutable world once, then adds each view's lighting and settings.
+//! Only built-in physical triangle meshes with CPU-owned geometry and static images qualify.
 
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 
-use myth_assets::AssetServer;
 use myth_resources::material::{
     AlphaMode, CanonicalMaterialBindingStamp, MaterialType, PhysicalFeatures,
 };
 use myth_resources::texture::TextureSource;
-use myth_resources::{
-    GeometryHandle, ImageHandle, MaterialHandle, RenderableMaterialTrait, TextureHandle,
-};
+use myth_resources::{RenderableMaterialTrait, TextureHandle};
 use myth_scene::Scene;
 use myth_scene::background::BackgroundMode;
 use myth_scene::light::LightKind;
 use rustc_hash::{FxHashSet, FxHasher};
 use slotmap::Key;
 
-use crate::graph::asset_frame::RenderAssetSource;
+use crate::graph::asset_frame::{ExtractedAssets, RenderAssetSource};
 use crate::graph::extracted::{ExtractedLight, ExtractedScene, ItemShaderFeatures, SceneFeatures};
 use crate::scene_input::ScenePassSettings;
 use crate::settings::RendererSettings;
 
-#[derive(Clone, Copy, Debug)]
-struct AssetEntryEvidence<H> {
-    handle: H,
-    version: u32,
-    identity: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct MaterialEvidence {
-    entry: AssetEntryEvidence<MaterialHandle>,
-    canonical: CanonicalMaterialBindingStamp,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct GeometryEvidence {
-    entry: AssetEntryEvidence<GeometryHandle>,
-    data_version: u64,
-    structure_version: u64,
-    layout_version: u64,
-}
-
-/// Retained CPU evidence to revalidate immediately before the TAA pass upload.
-///
-/// Scene contents are protected by SceneFrame; asset interiors can still be
-/// published independently. This object is evidence, not a GPU residency or
-/// shader trust certificate. Its fingerprint deliberately excludes Scene's
-/// mutation cursor: an equal camera.node_mut edit advances that cursor too.
-#[derive(Clone, Debug)]
-pub(crate) struct StaticSceneEvidence {
-    pub(crate) signature: u64,
-    pub(super) asset_epoch: [u64; 4],
-    materials: Vec<MaterialEvidence>,
-    geometries: Vec<GeometryEvidence>,
-    textures: Vec<AssetEntryEvidence<TextureHandle>>,
-    images: Vec<AssetEntryEvidence<ImageHandle>>,
-}
-
-impl StaticSceneEvidence {
-    /// Rechecks loaded identities/content versions and coherent uniform stamps.
-    /// Busy material publishers fail closed without waiting for application
-    /// code. All material publication read windows overlap during validation.
-    pub(super) fn assets_still_match(&self, assets: &AssetServer) -> bool {
-        if asset_epochs(assets) != self.asset_epoch {
-            return false;
-        }
-        for expected in &self.geometries {
-            let Some((geometry, version, identity)) = assets
-                .geometries
-                .get_entry_with_identity(expected.entry.handle)
-            else {
-                return false;
-            };
-            if version != expected.entry.version
-                || identity != expected.entry.identity
-                || geometry.data_version() != expected.data_version
-                || geometry.structure_version() != expected.structure_version
-                || geometry.layout_version() != expected.layout_version
-            {
-                return false;
-            }
-        }
-        for expected in &self.textures {
-            if assets.textures.get_version_and_identity(expected.handle)
-                != Some((expected.version, expected.identity))
-            {
-                return false;
-            }
-        }
-        for expected in &self.images {
-            if assets.images.get_version_and_identity(expected.handle)
-                != Some((expected.version, expected.identity))
-            {
-                return false;
-            }
-        }
-        // Resolve storage entries before entering publication windows, keeping
-        // AssetStorage out of callbacks under material publication locks.
-        let mut materials = Vec::with_capacity(self.materials.len());
-        for expected in &self.materials {
-            let Some((material, version, identity)) = assets
-                .materials
-                .get_entry_with_identity(expected.entry.handle)
-            else {
-                return false;
-            };
-            if version != expected.entry.version || identity != expected.entry.identity {
-                return false;
-            }
-            materials.push(material);
-        }
-        let Some(_publications): Option<Vec<_>> = materials
-            .iter()
-            .map(|material| material.try_read_publication())
-            .collect()
-        else {
-            return false;
-        };
-        for (material, expected) in materials.iter().zip(&self.materials) {
-            if material.data.canonical_binding_stamp() != Some(expected.canonical) {
-                return false;
-            }
-        }
-        asset_epochs(assets) == self.asset_epoch
-    }
-}
-
-/// The publisher can reject unsupported author features without scanning draw rows,
-/// lights or asset contents. Only a receiving TAA view examines those inputs.
 pub(crate) fn static_candidate(scene: &Scene) -> bool {
     let mutations = scene.render_mutations();
     if mutations.requires_full_rebuild
@@ -169,30 +46,22 @@ pub(crate) fn static_candidate(scene: &Scene) -> bool {
 
 /// Fingerprints the effective renderer settings and frozen input generations of a TAA view.
 pub(crate) fn signature(
-    assets: &AssetServer,
-    source: RenderAssetSource<'_>,
+    assets: &ExtractedAssets,
     extracted: &ExtractedScene,
     settings: &RendererSettings,
     passes: &ScenePassSettings,
-) -> Option<StaticSceneEvidence> {
+) -> Option<u64> {
     if !passes.taa_static_candidate
         || !extracted.transparent_companions.is_empty()
         || extracted.scene_variants.contains(SceneFeatures::USE_SSS)
     {
         return None;
     }
-
-    let epochs = asset_epochs(assets);
-    let mut evidence = StaticSceneEvidence {
-        signature: 0,
-        asset_epoch: epochs,
-        materials: Vec::new(),
-        geometries: Vec::new(),
-        textures: Vec::new(),
-        images: Vec::new(),
-    };
+    let mesh = (*assets
+        .static_mesh_signature
+        .get_or_init(|| mesh_signature(assets, extracted)))?;
     let mut hash = FxHasher::default();
-    epochs.hash(&mut hash);
+    mesh.hash(&mut hash);
     hash_debug(settings, &mut hash);
     bytemuck::bytes_of(&passes.sky).hash(&mut hash);
     passes.tone_mode.hash(&mut hash);
@@ -202,11 +71,59 @@ pub(crate) fn signature(
     extracted.scene_id.hash(&mut hash);
     extracted.scene_defines.compute_hash().hash(&mut hash);
     extracted.scene_variants.bits().hash(&mut hash);
+    extracted.lights.len().hash(&mut hash);
+    for light in &extracted.lights {
+        hash_light(light, &mut hash)?;
+    }
+    passes.ssao.as_ref().map(|ssao| ssao.stamp).hash(&mut hash);
+    passes
+        .ssgi
+        .as_ref()
+        .map(|ssgi| (ssgi.quality, ssgi.stamp))
+        .hash(&mut hash);
+    passes
+        .ssr
+        .as_ref()
+        .map(|ssr| (ssr.quality, ssr.stamp))
+        .hash(&mut hash);
 
+    Some(hash.finish())
+}
+
+pub(crate) fn static_surface_stamp(
+    material: &myth_resources::Material,
+) -> Option<CanonicalMaterialBindingStamp> {
+    let MaterialType::Physical(physical) = &material.data else {
+        return None;
+    };
+    let allowed = PhysicalFeatures::IBL
+        | PhysicalFeatures::SPECULAR
+        | PhysicalFeatures::IOR
+        | PhysicalFeatures::CLEARCOAT
+        | PhysicalFeatures::SHEEN
+        | PhysicalFeatures::IRIDESCENCE
+        | PhysicalFeatures::ANISOTROPY
+        | PhysicalFeatures::SSR;
+    let settings = material.settings();
+    if !allowed.contains(physical.features())
+        || material.data.shader_name() != "entry/main/physical"
+        || material.data.shader_template().is_some()
+        || !matches!(settings.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask)
+        || !settings.depth_test
+        || !settings.depth_write
+    {
+        return None;
+    }
+    material.data.canonical_binding_stamp()
+}
+
+fn mesh_signature(assets: &ExtractedAssets, extracted: &ExtractedScene) -> Option<u64> {
+    let source = RenderAssetSource::Extracted(assets);
+    let mut hash = FxHasher::default();
     let mut geometries = FxHashSet::default();
     let mut materials = FxHashSet::default();
     extracted.render_items.len().hash(&mut hash);
-    for item in &extracted.render_items {
+    for item in extracted.render_items.iter() {
         if item.skeleton.is_some()
             || item.geometry_has_morph_targets
             || item.geometry_has_instanced_attributes
@@ -255,16 +172,6 @@ pub(crate) fn signature(
         geometry.structure_version().hash(&mut hash);
         geometry.layout_version().hash(&mut hash);
         geometry.draw_range.hash(&mut hash);
-        evidence.geometries.push(GeometryEvidence {
-            entry: AssetEntryEvidence {
-                handle,
-                version,
-                identity,
-            },
-            data_version: geometry.data_version(),
-            structure_version: geometry.structure_version(),
-            layout_version: geometry.layout_version(),
-        });
         let mut attributes: Vec<_> = geometry.attributes().iter().collect();
         attributes.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         attributes.len().hash(&mut hash);
@@ -299,127 +206,26 @@ pub(crate) fn signature(
     }
 
     let mut textures = FxHashSet::default();
-    let mut material_rechecks = Vec::new();
     let mut materials: Vec<_> = materials.into_iter().collect();
     materials.sort_unstable_by_key(|handle| handle.data().as_ffi());
-    let allowed_features = PhysicalFeatures::IBL
-        | PhysicalFeatures::SPECULAR
-        | PhysicalFeatures::IOR
-        | PhysicalFeatures::CLEARCOAT
-        | PhysicalFeatures::SHEEN
-        | PhysicalFeatures::IRIDESCENCE
-        | PhysicalFeatures::ANISOTROPY
-        | PhysicalFeatures::SSR;
     for handle in materials {
-        let (material, version, identity) = source.materials().get_entry_with_identity(handle)?;
-        let mut sources = Vec::new();
-        let stamp = {
-            let publication = material.try_read_publication()?;
-            // The selected Material owner can still receive interior edits. Only its
-            // captured revision describes the recipe that this view will actually draw.
-            if !source.material_revision_matches(handle, publication.revision()) {
-                return None;
-            }
-            let MaterialType::Physical(physical) = &material.data else {
-                return None;
-            };
-            let features = physical.features();
-            if features.bits() & !allowed_features.bits() != 0
-                || material.data.shader_name() != "entry/main/physical"
-                || material.data.shader_template().is_some()
-            {
-                return None;
-            }
-            let settings = material.settings();
-            if !matches!(settings.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask)
-                || !settings.depth_test
-                || !settings.depth_write
-            {
-                return None;
-            }
-            let stamp = material.data.canonical_binding_stamp()?;
-            handle.hash(&mut hash);
-            version.hash(&mut hash);
-            identity.hash(&mut hash);
-            stamp.hash(&mut hash);
-            features.bits().hash(&mut hash);
-            material
-                .data
-                .shader_defines()
-                .compute_hash()
-                .hash(&mut hash);
-            hash_debug(&settings, &mut hash);
-            material
-                .data
-                .with_uniform_bytes(&mut |bytes| bytes.hash(&mut hash));
-            material
-                .data
-                .visit_textures(&mut |source| sources.push(*source));
-            stamp
-        };
-        evidence.materials.push(MaterialEvidence {
-            entry: AssetEntryEvidence {
-                handle,
-                version,
-                identity,
-            },
-            canonical: stamp,
-        });
-        // Never enter AssetStorage from a material publication callback.
-        sources.len().hash(&mut hash);
-        for source in sources {
-            source.hash(&mut hash);
+        let sources = assets.hash_static_surface(handle, &mut hash)?;
+        for &source in sources {
             require_asset_texture(source, &mut textures)?;
         }
-        material_rechecks.push((material, stamp));
     }
 
     hash_environment_and_background(extracted, &mut textures, &mut hash)?;
-    extracted.lights.len().hash(&mut hash);
-    for light in &extracted.lights {
-        hash_light(light, &mut hash)?;
-    }
-    passes.ssao.as_ref().map(|ssao| ssao.stamp).hash(&mut hash);
-    passes
-        .ssgi
-        .as_ref()
-        .map(|ssgi| (ssgi.quality, ssgi.stamp))
-        .hash(&mut hash);
-    passes
-        .ssr
-        .as_ref()
-        .map(|ssr| (ssr.quality, ssr.stamp))
-        .hash(&mut hash);
-
     let mut textures: Vec<_> = textures.into_iter().collect();
     textures.sort_unstable_by_key(|handle| handle.data().as_ffi());
-    let mut recorded_images = FxHashSet::default();
     for handle in textures {
         let (texture, version, identity) = source.textures().get_entry_with_identity(handle)?;
         let (image, image_version, image_identity) =
             source.images().get_entry_with_identity(texture.image)?;
         // Publication freezes dynamic pixels into a different immutable allocation.
         // Only the original immutable image owner qualifies for stationary sampling.
-        if image.is_dynamic()
-            || image.data()?.is_empty()
-            || (source.images().is_selected(texture.image) && assets
-                .images
-                .get(texture.image)
-                .is_none_or(|original| !std::sync::Arc::ptr_eq(&image, &original)))
-        {
+        if !assets.static_image(texture.image) || image.data()?.is_empty() {
             return None;
-        }
-        evidence.textures.push(AssetEntryEvidence {
-            handle,
-            version,
-            identity,
-        });
-        if recorded_images.insert(texture.image) {
-            evidence.images.push(AssetEntryEvidence {
-                handle: texture.image,
-                version: image_version,
-                identity: image_identity,
-            });
         }
         handle.hash(&mut hash);
         version.hash(&mut hash);
@@ -441,31 +247,7 @@ pub(crate) fn signature(
         image.format.hash(&mut hash);
     }
 
-    // Hold every publication read window during final validation so interior
-    // uniform writers cannot slip between checks of different materials.
-    let _publications: Vec<_> = material_rechecks
-        .iter()
-        .map(|(material, _)| material.try_read_publication())
-        .collect::<Option<_>>()?;
-    for (material, expected) in &material_rechecks {
-        if material.data.canonical_binding_stamp() != Some(*expected) {
-            return None;
-        }
-    }
-    if asset_epochs(assets) != epochs {
-        return None;
-    }
-    evidence.signature = hash.finish();
-    Some(evidence)
-}
-
-fn asset_epochs(assets: &AssetServer) -> [u64; 4] {
-    [
-        assets.geometries.global_version(),
-        assets.materials.global_version(),
-        assets.textures.global_version(),
-        assets.images.global_version(),
-    ]
+    Some(hash.finish())
 }
 
 fn require_asset_texture(
@@ -570,8 +352,8 @@ fn hash_debug(value: &impl Debug, hash: &mut FxHasher) {
 
 #[cfg(test)]
 mod tests {
-    use super::{StaticSceneEvidence, signature};
-    use crate::graph::asset_frame::{ExtractedAssets, RenderAssetSource};
+    use super::signature;
+    use crate::graph::asset_frame::ExtractedAssets;
     use crate::graph::extracted::ExtractedScene;
     use crate::scene_input::ScenePassSettings;
     use crate::settings::{RenderPath, RendererSettings};
@@ -642,10 +424,20 @@ mod tests {
             );
         }
 
-        fn published_evidence(&self, published: &ScenePassSettings) -> Option<StaticSceneEvidence> {
-            signature(
+        fn selection(&self) -> Option<ExtractedAssets> {
+            ExtractedAssets::capture(
                 &self.assets,
-                (&self.assets).into(),
+                self.extracted.render_items.authored(),
+                &[],
+                None,
+                &mut Default::default(),
+            )
+            .ok()
+        }
+
+        fn published_evidence(&self, published: &ScenePassSettings) -> Option<u64> {
+            signature(
+                &self.selection()?,
                 &self.extracted,
                 &RendererSettings::default(),
                 published,
@@ -656,7 +448,7 @@ mod tests {
             ScenePassSettings::capture(&self.scene, &self.assets, RenderPath::HighFidelity)
         }
 
-        fn evidence(&self) -> StaticSceneEvidence {
+        fn evidence(&self) -> u64 {
             self.published_evidence(&self.capture_settings())
                 .expect("ordinary physical mesh with resident static CPU assets must qualify")
         }
@@ -668,20 +460,20 @@ mod tests {
         let off = fixture.capture_settings();
         fixture.scene.ssao.set_enabled(true);
         let a = fixture.capture_settings();
-        let first = fixture.published_evidence(&a).unwrap().signature;
+        let first = fixture.published_evidence(&a).unwrap();
         fixture.scene.ssao.set_radius(3.0);
-        assert_eq!(fixture.published_evidence(&a).unwrap().signature, first);
-        assert_ne!(fixture.evidence().signature, first);
-        assert_ne!(fixture.published_evidence(&off).unwrap().signature, first);
+        assert_eq!(fixture.published_evidence(&a).unwrap(), first);
+        assert_ne!(fixture.evidence(), first);
+        assert_ne!(fixture.published_evidence(&off).unwrap(), first);
     }
 
     #[test]
     fn taa_static_evidence_excludes_the_published_subsurface_pass() {
         let mut fixture = Fixture::new();
-        let original = fixture.evidence().signature;
+        let original = fixture.evidence();
 
         fixture.scene.ssss.set_enabled(true);
-        assert_eq!(fixture.evidence().signature, original);
+        assert_eq!(fixture.evidence(), original);
 
         let published = fixture.capture_settings();
         fixture.extracted.set_post_process_variants(&published);
@@ -694,14 +486,12 @@ mod tests {
         let mut fixture = Fixture::new();
         let evidence = |fixture: &Fixture, published: &ScenePassSettings| {
             signature(
-                &fixture.assets,
-                (&fixture.assets).into(),
+                &fixture.selection().unwrap(),
                 &fixture.extracted,
                 &RendererSettings::default(),
                 published,
             )
             .unwrap()
-            .signature
         };
         let off = fixture.capture_settings();
         let disabled = evidence(&fixture, &off);
@@ -740,6 +530,7 @@ mod tests {
                     source: fixture.mesh,
                     material,
                 }],
+                None,
             );
         assert_eq!(fixture.extracted.transparent_companions.len(), 1);
         assert!(
@@ -748,14 +539,13 @@ mod tests {
                 .is_none()
         );
         fixture.extracted.transparent_companions.clear();
-        assert_eq!(fixture.evidence().signature, before.signature);
+        assert_eq!(fixture.evidence(), before);
     }
 
     #[test]
     fn taa_static_evidence_tracks_uniforms_outside_scene_and_storage_epochs() {
         let fixture = Fixture::new();
         let before = fixture.evidence();
-        assert!(before.assets_still_match(&fixture.assets));
         let scene_cursor = fixture.scene.render_mutations().cursor;
         let storage_epoch = fixture.assets.materials.global_version();
         let material = fixture.assets.materials.get(fixture.material).unwrap();
@@ -763,12 +553,10 @@ mod tests {
 
         assert_eq!(fixture.scene.render_mutations().cursor, scene_cursor);
         assert_eq!(fixture.assets.materials.global_version(), storage_epoch);
-        assert!(!before.assets_still_match(&fixture.assets));
+        assert_ne!(before, fixture.evidence());
         let after = fixture.evidence();
-        assert_ne!(before.signature, after.signature);
-        assert!(after.assets_still_match(&fixture.assets));
+        assert_ne!(before, after);
         let _writer = material.publication_gate().write();
-        assert!(!after.assets_still_match(&fixture.assets));
         assert!(
             fixture
                 .published_evidence(&fixture.capture_settings())
@@ -777,13 +565,13 @@ mod tests {
     }
 
     #[test]
-    fn selected_material_edits_and_frozen_video_cannot_certify_static_coverage() {
+    fn frozen_material_keeps_static_coverage_while_video_is_excluded() {
         let mut fixture = Fixture::new();
         let published = fixture.capture_settings();
         let select = |fixture: &Fixture| {
             ExtractedAssets::capture(
                 &fixture.assets,
-                &fixture.extracted.render_items,
+                fixture.extracted.render_items.authored(),
                 &[],
                 None,
                 &mut Default::default(),
@@ -792,21 +580,20 @@ mod tests {
         };
         let evidence = |fixture: &Fixture, selected: &ExtractedAssets| {
             signature(
-                &fixture.assets,
-                RenderAssetSource::Extracted(selected),
+                selected,
                 &fixture.extracted,
                 &RendererSettings::default(),
                 &published,
             )
         };
         let selected = select(&fixture);
-        assert_eq!(
-            evidence(&fixture, &selected).unwrap().signature,
-            fixture.evidence().signature
-        );
+        assert_eq!(evidence(&fixture, &selected).unwrap(), fixture.evidence());
         let material = fixture.assets.materials.get(fixture.material).unwrap();
         material.as_physical().unwrap().set_emissive_intensity(2.0);
-        assert!(evidence(&fixture, &selected).is_none());
+        assert_ne!(
+            evidence(&fixture, &selected),
+            evidence(&fixture, &select(&fixture))
+        );
         assert!(evidence(&fixture, &select(&fixture)).is_some());
 
         let video = fixture
@@ -828,13 +615,13 @@ mod tests {
         assert!(fixture.scene.node_mut(fixture.camera_node).is_some());
         assert_ne!(fixture.scene.render_mutations().cursor, cursor);
         fixture.refresh();
-        assert_eq!(before.signature, fixture.evidence().signature);
+        assert_eq!(before, fixture.evidence());
 
         let cursor = fixture.scene.render_mutations().cursor;
         fixture.scene.light_mut(fixture.light).unwrap().intensity = 50.0;
         assert_eq!(fixture.scene.render_mutations().cursor, cursor);
         fixture.refresh();
-        assert_ne!(before.signature, fixture.evidence().signature);
+        assert_ne!(before, fixture.evidence());
     }
 
     #[test]
@@ -846,7 +633,7 @@ mod tests {
             .images
             .update(fixture.image, Image::solid_color([200, 30, 10, 255]))
             .unwrap();
-        assert!(!before_image.assets_still_match(&fixture.assets));
+        assert_ne!(before_image, fixture.evidence());
         let before_texture = fixture.evidence();
         fixture
             .assets
@@ -856,16 +643,15 @@ mod tests {
                 Texture::new_2d(Some("replacement"), fixture.image),
             )
             .unwrap();
-        assert!(!before_texture.assets_still_match(&fixture.assets));
+        assert_ne!(before_texture, fixture.evidence());
         let before_geometry = fixture.evidence();
         fixture
             .assets
             .geometries
             .update(fixture.geometry, Geometry::new_box(2.0, 1.0, 1.0))
             .unwrap();
-        assert!(!before_geometry.assets_still_match(&fixture.assets));
         fixture.refresh();
-        assert_ne!(before_geometry.signature, fixture.evidence().signature);
+        assert_ne!(before_geometry, fixture.evidence());
     }
 
     #[test]
@@ -910,7 +696,11 @@ mod tests {
             .update(fixture.material, Material::new_physical(Vec4::ONE))
             .unwrap();
         fixture.refresh();
-        assert!(fixture.evidence().assets_still_match(&fixture.assets));
+        assert!(
+            fixture
+                .published_evidence(&fixture.capture_settings())
+                .is_some()
+        );
         fixture.scene.set_morph_weights(fixture.mesh, vec![1.0]);
         assert!(
             fixture
@@ -928,14 +718,13 @@ mod tests {
             ..RendererSettings::default()
         };
         let changed = signature(
-            &fixture.assets,
-            (&fixture.assets).into(),
+            &fixture.selection().unwrap(),
             &fixture.extracted,
             &settings,
             &fixture.capture_settings(),
         )
         .expect("supported settings keep the CPU subset eligible");
-        assert_ne!(before.signature, changed.signature);
+        assert_ne!(before, changed);
         let mut geometry = Geometry::new_box(1.0, 1.0, 1.0);
         geometry.set_attribute(
             "instance_offset",
