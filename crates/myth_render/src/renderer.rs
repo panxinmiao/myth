@@ -81,7 +81,7 @@ use crate::graph::passes::{
 use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature};
 use crate::graph::render_world::RenderWorldFullRebuildReason;
 use crate::graph::view_pose::ExtractedSkinPoses;
-use crate::graph::view_pose::{FrozenSkinPoses, OwnedSkinExtractor};
+use crate::graph::view_pose::FrozenSkinPoses;
 use myth_assets::AssetServer;
 use myth_core::Result;
 use myth_resources::AntiAliasingMode;
@@ -678,6 +678,8 @@ impl OwnedViewExtractor {
             Box<crate::terrain::ResidentTerrainView>,
         >,
     ) -> Result<OwnedViewSnapshot> {
+        #[cfg(feature = "rdg_bench_support")]
+        let started = web_time::Instant::now();
         #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
         let extra = terrain
             .as_ref()
@@ -711,6 +713,8 @@ impl OwnedViewExtractor {
         #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
         let inputs = inputs.with_resident_terrain(terrain);
         Ok(OwnedViewSnapshot {
+            #[cfg(feature = "rdg_bench_support")]
+            extract_elapsed_ns: started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
             sample: *sample,
             world,
             inputs,
@@ -724,6 +728,8 @@ impl OwnedViewExtractor {
 /// renderer until submission or cancellation.
 #[must_use = "submit or drop the render publication"]
 pub struct OwnedViewSnapshot {
+    #[cfg(feature = "rdg_bench_support")]
+    extract_elapsed_ns: u64,
     sample: myth_scene::CameraSample,
     world: RenderWorldFrame,
     inputs: ExtractedViewInputs,
@@ -1749,6 +1755,8 @@ impl Renderer {
         companions: &[crate::TransparentCompanion],
         #[cfg(feature = "terrain")] terrain: &crate::terrain::attachments::DetachedTerrain,
     ) -> Result<(crate::graph::composer::ViewAttempt<'v>, PreparedView)> {
+        #[cfg(feature = "rdg_bench_support")]
+        let started = web_time::Instant::now();
         let camera = self.publication_camera(
             view,
             sample,
@@ -1789,6 +1797,8 @@ impl Renderer {
         let inputs =
             ExtractedViewInputs::new(frame.id(), world.0.settings.clone(), selected, companions);
         let packet = OwnedViewSnapshot {
+            #[cfg(feature = "rdg_bench_support")]
+            extract_elapsed_ns: started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
             sample: *sample,
             world,
             inputs,
@@ -2016,7 +2026,7 @@ impl Renderer {
         #[cfg(feature = "rdg_bench_support")]
         state
             .rdg_diagnostics
-            .record_deferred_extract_elapsed(packet.world.0.extract_elapsed_ns);
+            .record_deferred_extract_elapsed(packet.extract_elapsed_ns);
         frame_attempt.hand_off();
         let Ok(composer) = self.compose_view(
             attempt,

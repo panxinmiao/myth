@@ -202,44 +202,23 @@ pub(crate) struct FrozenSkinPoses {
     membership: Option<(SceneMutationCursor, Arc<FxHashSet<SkeletonKey>>)>,
 }
 
-#[derive(Default)]
-pub(crate) struct OwnedSkinExtractor {
-    selection: Option<(SceneFrameId, u64)>,
-    selected: FrozenSkinPoses,
-    // Allocates only if another asset selection is captured in the same publication.
-    earlier: FxHashMap<SkeletonKey, FrozenSkinPose>,
-}
-
-impl OwnedSkinExtractor {
+impl FrozenSkinPoses {
+    /// Capture the palettes selected by one world publication.
     pub(crate) fn capture(
         &mut self,
         frame: &SceneFrame<'_>,
-        asset_shape: u64,
         keys: impl Iterator<Item = SkeletonKey>,
-    ) -> FrozenSkinPoses {
-        let selection = (frame.id(), asset_shape);
-        if self.selection == Some(selection) {
-            return self.selected.clone();
-        }
-        if self.selection.is_some_and(|(id, _)| id == frame.id()) {
-            if let Some(previous) = &self.selected.poses {
-                self.earlier
-                    .extend(previous.iter().map(|(&key, pose)| (key, pose.clone())));
-            }
-        } else {
-            self.earlier.clear();
-        }
+    ) -> Self {
         let pool = &frame.scene().skeleton_pool;
         let cursor = frame.mutation_cursor();
         if self
-            .selected
             .membership
             .as_ref()
             .is_none_or(|(previous, live)| {
                 !cursor.same_skeleton_storage_generation(*previous) || live.len() != pool.len()
             })
         {
-            self.selected.membership = Some((cursor, Arc::new(pool.keys().collect())));
+            self.membership = Some((cursor, Arc::new(pool.keys().collect())));
         }
 
         let mut poses = FxHashMap::default();
@@ -247,26 +226,17 @@ impl OwnedSkinExtractor {
             let std::collections::hash_map::Entry::Vacant(entry) = poses.entry(key) else {
                 continue;
             };
-            if let Some(pose) = self.earlier.get(&key) {
-                entry.insert(pose.clone());
-                continue;
-            }
             let skeleton = &pool[key];
             let (stamp, matrices) = skeleton.joint_matrices.read_stamped();
-            let retained = self
-                .selected
-                .poses
-                .as_ref()
-                .and_then(|poses| poses.get(&key));
+            let retained = self.poses.as_ref().and_then(|poses| poses.get(&key));
             let matrices = retained.filter(|pose| pose.stamp == stamp).map_or_else(
                 || Arc::from(matrices.as_slice()),
                 |pose| Arc::clone(&pose.matrices),
             );
             entry.insert(FrozenSkinPose { stamp, matrices });
         }
-        self.selected.poses = (!poses.is_empty()).then(|| Arc::new(poses));
-        self.selection = Some(selection);
-        self.selected.clone()
+        self.poses = (!poses.is_empty()).then(|| Arc::new(poses));
+        self.clone()
     }
 }
 
@@ -582,7 +552,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn camera_packets_freeze_each_selected_skin_once_per_publication() {
+    fn world_publications_share_unchanged_palettes_and_freeze_pose_edits() {
         let mut scene = Scene::new();
         let keys = [0, 1, 2].map(|_| {
             let joint = scene.create_node();
@@ -594,50 +564,25 @@ mod tests {
             ))
         });
         let [a, b, hidden] = keys;
-        let frame = scene.publish_frame();
+        let mut producer = FrozenSkinPoses::default();
         let initial = Mat4::from_translation(Vec3::X);
         let edited = Mat4::from_translation(Vec3::Y);
-        let write = |key: SkeletonKey, pose| {
-            frame.scene().skeleton_pool[key].joint_matrices.write()[0] = pose;
-        };
-        write(a, initial);
-        let mut producer = OwnedSkinExtractor::default();
-        let first = producer.capture(&frame, 1, [a].into_iter()).poses.unwrap();
-        write(a, edited);
-        let again = producer
-            .capture(
-                &frame,
-                1,
-                std::iter::from_fn(|| panic!("an unchanged selection must not scan bindings")),
-            )
-            .poses
-            .unwrap();
-        assert!(Arc::ptr_eq(&first, &again));
-
-        write(b, edited);
-        let other = producer.capture(&frame, 2, [b].into_iter()).poses.unwrap();
-        assert_eq!(other.keys().copied().collect::<Vec<_>>(), [b]);
-        write(b, initial);
-        let both = producer
-            .capture(&frame, 3, [a, b, a].into_iter())
-            .poses
-            .unwrap();
-        assert_eq!(both.len(), 2);
-        assert!(!both.contains_key(&hidden) && !producer.earlier.contains_key(&hidden));
-        assert!(Arc::ptr_eq(&first[&a].matrices, &both[&a].matrices));
-        assert!(Arc::ptr_eq(&other[&b].matrices, &both[&b].matrices));
-        assert_eq!(
-            (both[&a].matrices[0], both[&b].matrices[0]),
-            (initial, edited)
-        );
-        drop(frame);
-
         let frame = scene.publish_frame();
-        frame.scene().skeleton_pool[a].joint_matrices.write()[0] = edited;
-        let next = producer.capture(&frame, 3, [a, b].into_iter()).poses.unwrap();
-        assert_eq!(next[&a].matrices[0], edited);
-        assert_eq!(first[&a].matrices[0], initial);
-        assert!(producer.earlier.is_empty());
+        frame.scene().skeleton_pool[a].joint_matrices.write()[0] = initial;
+        frame.scene().skeleton_pool[b].joint_matrices.write()[0] = initial;
+        let first = producer
+            .capture(&frame, [a, b, a].into_iter())
+            .poses
+            .unwrap();
+        drop(frame);
+        let next = scene.publish_frame();
+        next.scene().skeleton_pool[b].joint_matrices.write()[0] = edited;
+        let second = producer.capture(&next, [a, b].into_iter()).poses.unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(!first.contains_key(&hidden));
+        assert!(Arc::ptr_eq(&first[&a].matrices, &second[&a].matrices));
+        assert_eq!(first[&b].matrices[0], initial);
+        assert_eq!(second[&b].matrices[0], edited);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -651,10 +596,10 @@ mod tests {
             vec![Affine3A::IDENTITY],
             0,
         ));
-        let mut extractor = OwnedSkinExtractor::default();
-        let initial = extractor.capture(&scene.publish_frame(), 1, std::iter::empty());
+        let mut extractor = FrozenSkinPoses::default();
+        let initial = extractor.capture(&scene.publish_frame(), std::iter::empty());
         let initial = initial.membership.unwrap().1;
-        let unchanged = extractor.capture(&scene.publish_frame(), 1, std::iter::empty());
+        let unchanged = extractor.capture(&scene.publish_frame(), std::iter::empty());
         assert!(Arc::ptr_eq(&initial, &unchanged.membership.unwrap().1));
 
         let mut history = ViewPoseHistory::default();
@@ -670,7 +615,7 @@ mod tests {
         let replacement = scene.skeleton_pool.insert(skeleton);
         borrowed.retain_borrowed_skeletons(&scene, scene.render_mutations().cursor);
         assert!(!borrowed.skins.contains_key(&old));
-        let changed = extractor.capture(&scene.publish_frame(), 2, std::iter::empty());
+        let changed = extractor.capture(&scene.publish_frame(), std::iter::empty());
         let changed = changed.membership.unwrap().1;
         assert!(initial.contains(&old));
         assert!(!changed.contains(&old));

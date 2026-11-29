@@ -1914,9 +1914,10 @@ mod render_publication {
             };
             let source = scene.publish_frame();
             let id = source.id();
-            let packet = extractor.capture(&source, &eye, &assets, time).unwrap();
+            let world = extractor.extract_world(&source, &assets, time).unwrap();
+            let packet = world.view(&eye);
             if tick == 1 {
-                stale = Some(extractor.capture(&source, &eye, &assets, time).unwrap());
+                stale = Some(world.view(&eye));
             }
             #[cfg(feature = "terrain")]
             if tick == 2 {

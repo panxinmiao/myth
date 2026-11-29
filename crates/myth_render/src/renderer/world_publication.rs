@@ -16,8 +16,6 @@ pub(super) struct WorldInputs {
     pub(super) namespace: AssetServer,
     pub(super) hierarchy: myth_scene::TransformUpdateStats,
     pub(super) mutation_journal_bytes: usize,
-    #[cfg(feature = "rdg_bench_support")]
-    pub(super) extract_elapsed_ns: u64,
     requests: Vec<crate::TransparentCompanion>,
     companions: Vec<ExtractedRenderItem>,
 }
@@ -30,6 +28,8 @@ impl RenderWorldFrame {
     /// Samples a camera against this publication, including its original assets.
     pub fn view(&self, camera: &myth_scene::CameraSample) -> OwnedViewSnapshot {
         OwnedViewSnapshot {
+            #[cfg(feature = "rdg_bench_support")]
+            extract_elapsed_ns: 0,
             sample: *camera,
             world: self.clone(),
             inputs: ExtractedViewInputs::new(
@@ -52,7 +52,7 @@ struct SceneSource {
     scene: ExtractedScene,
     selection: RetainedSceneAssets,
     recipes: ExtractedMaterialRecipes,
-    skins: OwnedSkinExtractor,
+    skins: FrozenSkinPoses,
     world: Option<RenderWorldFrame>,
 }
 
@@ -107,7 +107,7 @@ impl ScenePublisher {
         }
         ExtractedViewInputs::validate(frame.scene()).map_err(myth_core::Error::General)?;
         let previous = source.world.take().map(|world| world.0.scene.cursor());
-        let started = (profile || cfg!(feature = "rdg_bench_support")).then(web_time::Instant::now);
+        let started = profile.then(web_time::Instant::now);
         let (scene, cursor) = OwnedRenderScene::capture_retained(
             frame,
             &mut source.scene,
@@ -138,7 +138,6 @@ impl ScenePublisher {
         let assets_done = profile.then(web_time::Instant::now);
         let skins = source.skins.capture(
             frame,
-            cursor.asset_shape(),
             frame
                 .scene()
                 .skins
@@ -176,12 +175,6 @@ impl ScenePublisher {
                 .scene()
                 .render_mutation_journal_stats()
                 .estimated_retained_bytes,
-            #[cfg(feature = "rdg_bench_support")]
-            extract_elapsed_ns: started
-                .unwrap()
-                .elapsed()
-                .as_nanos()
-                .min(u128::from(u64::MAX)) as u64,
             requests: requests.to_vec(),
             companions,
         }));
