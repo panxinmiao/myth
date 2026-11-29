@@ -371,7 +371,7 @@ mod render_publication {
 
     #[test]
     #[ignore = "requires a native headless Vulkan GPU"]
-    fn material_recipes_across_views_follow_edits_within_one_publication() {
+    fn camera_views_share_frozen_appearance_until_the_next_extraction() {
         use myth_resources::material::RenderableMaterialTrait;
 
         fn setup(colors: [[u8; 4]; 2]) -> (Scene, AssetServer, Pair) {
@@ -418,16 +418,15 @@ mod render_publication {
         let other_texture = assets
             .textures
             .add(texture(pair.image, wgpu::FilterMode::Nearest));
-        let capture_count = |renderer: &Renderer| {
+        let capture_count = |renderer: &Renderer, namespace: &AssetServer| {
             renderer
                 .context
                 .as_ref()
                 .unwrap()
                 .view_extraction_cache
-                .material_recipes
-                .captures()
+                .scene_publication
+                .recipe_captures(namespace)
         };
-        let frame = scene.publish_frame();
         let mut previous: Option<Observation> = None;
         let states = [
             "cold",
@@ -441,6 +440,7 @@ mod render_publication {
             "other_namespace",
         ];
         for (step, state) in states.into_iter().enumerate() {
+            let frame = scene.publish_frame();
             let view = step % 2;
             let namespace = if state == "other_namespace" {
                 &other_assets
@@ -457,13 +457,12 @@ mod render_publication {
                 .add_custom_pass(HookStage::BeforeTransparent, read_depth(&taps[0]))
                 .render();
             let expected = observe(&mut ordinary, &taps[0], pair.nodes);
-            let before = capture_count(&candidate);
+            let before = capture_count(&candidate, namespace);
             let pending = candidate
                 .extract_view(&frame, &mut views[view], &eye, namespace, time)
                 .unwrap();
 
-            // The pending view must still render the pre-edit value. The next
-            // view sees the edit using this very same SceneFrame and handle.
+            // Write into the main world while this publication is in flight.
             match state {
                 "unchanged" => {
                     let owner = assets.materials.get(pair.material).unwrap();
@@ -533,7 +532,23 @@ mod render_publication {
                 .add_custom_pass(HookStage::BeforeTransparent, read_depth(&taps[1]))
                 .render();
             let actual = observe(&mut candidate, &taps[1], pair.nodes);
-            let captures = capture_count(&candidate) - before;
+            if state == "unchanged" {
+                let mut second_camera = ViewInstance::new();
+                candidate
+                    .extract_views(&frame, [(&mut second_camera, &eye)], namespace, time)
+                    .unwrap()
+                    .next_view()
+                    .unwrap()
+                    .add_custom_pass(HookStage::BeforeTransparent, read_depth(&taps[1]))
+                    .render();
+                let second = observe(&mut candidate, &taps[1], pair.nodes);
+                assert_eq!(
+                    diff(&actual.color, &second.color),
+                    0,
+                    "both cameras see the same published color"
+                );
+            }
+            let captures = capture_count(&candidate, namespace) - before;
             assert_eq!(
                 captures,
                 usize::from(!matches!(state, "unchanged" | "pixels" | "descriptor")),
@@ -1907,7 +1922,7 @@ mod render_publication {
             if tick == 2 {
                 use crate::graph::asset_frame::RenderAssetSource;
                 let empty_view = || {
-                    ExtractedAssets::capture(&assets, &[], &[], None, &mut Default::default(), None)
+                    ExtractedAssets::capture(&assets, &[], &[], None, &mut Default::default())
                         .unwrap()
                 };
                 let pages = packet.inputs.assets();

@@ -2,6 +2,8 @@
 
 在深入 Render Graph 的底层机制之前，理解 Myth 的**渲染路径 (Render Path)** 与**帧合成器 (Frame Composer)** 有助于你建立全局视角：一帧画面究竟由哪些阶段、按什么顺序组装而成。
 
+世界更新、提取和相机共享的边界见[三阶段架构](./three-stage-frame.md)。
+
 ## 1. 两条渲染路径
 
 引擎在创建 `App` 时通过 `RendererSettings` 选择渲染路径：

@@ -1,6 +1,5 @@
 //! Asset generations consumed by the ordinary graph after extracting a view.
 
-#[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
 mod ready;
 mod registrations;
 use registrations::Registrations;
@@ -27,12 +26,6 @@ type Selection<H, T> = FxHashMap<H, AssetSnapshot<H, T>>;
 type ExtractedImages = Selection<ImageHandle, Image>;
 type StorageIds = SmallVec<[u64; 2]>;
 type FrameStorage = FxHashMap<StorageIds, SmallVec<[SharedBufferSnapshot; 2]>>;
-
-#[derive(Default)]
-pub(crate) struct ExtractedAssetBatch {
-    images: ExtractedImages,
-    buffers: ExtractedBufferGenerations,
-}
 
 #[derive(Default)]
 struct ExtractedBufferGenerations {
@@ -172,6 +165,8 @@ impl MaterialStorageSources {
 #[derive(Default)]
 pub(crate) struct ExtractedMaterialRecipes {
     entries: MaterialRecipes,
+    cursor: myth_resources::asset_changes::AssetChangeCursor,
+    custom_materials: FxHashSet<MaterialHandle>,
     externally_polled: FxHashSet<MaterialHandle>,
     pub(crate) examined_recipes: u32,
     pub(crate) registrations_read: u32,
@@ -190,7 +185,6 @@ impl ExtractedMaterialRecipes {
         self.captures
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn work(&self) -> (u32, u32, u32) {
         (
             self.shared_refreshes,
@@ -229,6 +223,7 @@ impl ExtractedMaterialRecipes {
             if let Some(previous) = Arc::make_mut(&mut self.entries).remove(handle) {
                 self.sources.remove(&previous.storage_ids);
                 self.externally_polled.remove(handle);
+                self.custom_materials.remove(handle);
                 self.topology_revision += 1;
             }
         }
@@ -345,6 +340,9 @@ impl ExtractedMaterialRecipes {
         }
         if custom {
             recipe.extracted_primary_uniform()?;
+            self.custom_materials.insert(handle);
+        } else {
+            self.custom_materials.remove(&handle);
         }
         if custom && storage_ids.is_empty() {
             self.externally_polled.insert(handle);
@@ -380,6 +378,7 @@ impl ExtractedMaterialRecipes {
 /// The original storage stamps identify GPU cache entries. Immutable CPU
 /// allocations are retained, while mutable pixels and uniform data are read
 /// during extraction. No asset handles are allocated by the renderer.
+#[derive(Clone)]
 pub(crate) struct ExtractedAssets {
     geometries: Arc<Selection<GeometryHandle, Geometry>>,
     materials: Arc<Selection<MaterialHandle, Material>>,
@@ -419,7 +418,6 @@ impl SceneAssetRequirements {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct RetainedSceneAssets {
     required: Option<(u64, SceneAssetRequirements)>,
@@ -537,7 +535,6 @@ impl RetainedTextureSelection {
 
 impl ExtractedAssets {
     /// Resolve indirect submission facts from the generations retained by the packet.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_row_gpu_facts(&self, item: &mut ExtractedRenderItem) {
         let geometry = self.geometries[&item.geometry]
             .loaded()
@@ -619,7 +616,6 @@ impl ExtractedAssets {
         additional_draws: &[&[ExtractedRenderItem]],
         view_textures: impl IntoIterator<Item = TextureHandle>,
         recipes: &mut ExtractedMaterialRecipes,
-        batch: Option<&mut ExtractedAssetBatch>,
     ) -> Result<Self, String> {
         let required = SceneAssetRequirements::collect(items.iter())?;
         Self::capture_required(
@@ -628,12 +624,10 @@ impl ExtractedAssets {
             additional_draws,
             recipes,
             view_textures,
-            batch,
             None,
         )
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn capture_retained(
         source: &AssetServer,
         items: &[ExtractedRenderItem],
@@ -642,7 +636,6 @@ impl ExtractedAssets {
         recipes: &mut ExtractedMaterialRecipes,
         cached: &mut RetainedSceneAssets,
         asset_shape: u64,
-        material_edits: Option<&[MaterialHandle]>,
     ) -> Result<Self, String> {
         if cached
             .required
@@ -662,8 +655,7 @@ impl ExtractedAssets {
             additional_draws,
             recipes,
             view_textures,
-            None,
-            Some((&mut cached.selected, asset_shape, material_edits)),
+            Some((&mut cached.selected, asset_shape)),
         )
     }
 
@@ -673,8 +665,7 @@ impl ExtractedAssets {
         additional_draws: &[&[ExtractedRenderItem]],
         recipes: &mut ExtractedMaterialRecipes,
         view_textures: impl IntoIterator<Item = TextureHandle>,
-        mut batch: Option<&mut ExtractedAssetBatch>,
-        retained: Option<(&mut SceneAssetSelection, u64, Option<&[MaterialHandle]>)>,
+        retained: Option<(&mut SceneAssetSelection, u64)>,
     ) -> Result<Self, String> {
         let additional = additional_draws
             .iter()
@@ -694,10 +685,14 @@ impl ExtractedAssets {
         };
         let before = epochs();
         let mut fresh = SceneAssetSelection::default();
-        let (cached, shape, edits) = match retained {
-            Some((cached, shape, edits)) => (cached, Some(shape), edits),
-            None => (&mut fresh, None, None),
+        let (cached, shape) = match retained {
+            Some((cached, shape)) => (cached, Some(shape)),
+            None => (&mut fresh, None),
         };
+        let publications = source.materials.publications();
+        let mut edits = Vec::new();
+        let frontier = publications.changes_since(recipes.cursor, &mut edits);
+        let capture_start = frontier.unwrap_or_else(|| publications.cursor());
         // A failed capture may have consumed part of the edit list. On retry
         // reconcile the complete selection before accepting another delta.
         let previous_shape = cached.complete_shape.take();
@@ -730,7 +725,7 @@ impl ExtractedAssets {
         recipes.shared_refreshes = 0;
         recipes.rebuilt_recipes = 0;
         recipes.examined_recipes = 0;
-        if let Some(edits) = edits.filter(|_| previous_shape.is_some()) {
+        if previous_shape.is_some() && frontier.is_some() {
             recipes.remove(&retired);
             let mut changed = FxHashSet::default();
             changed.extend(edits.iter().copied());
@@ -784,33 +779,33 @@ impl ExtractedAssets {
                 .select_recipes(source, recipes, view_textures, [before[2], before[3]])
         } else {
             let textures = select(&source.textures, recipes.textures().chain(view_textures));
-            let images = select_texture_images(&textures, |handle| {
-                if let Some(batch) = batch.as_deref_mut() {
-                    let snapshot = source
-                        .images
-                        .snapshot_image_reusing(handle, batch.images.get(&handle));
-                    batch.images.insert(handle, snapshot.clone());
-                    snapshot
-                } else {
-                    source.images.snapshot_image(handle)
-                }
-            });
+            let images =
+                select_texture_images(&textures, |handle| source.images.snapshot_image(handle));
             (Arc::new(textures), Arc::new(images))
         };
-        let mut view_buffers = ExtractedBufferGenerations::default();
-        let buffers = batch.map_or(&mut view_buffers, |batch| &mut batch.buffers);
-        let (storage, frozen_owners) = recipes.sources.freeze(buffers)?;
+        let mut buffers = ExtractedBufferGenerations::default();
+        let (storage, frozen_owners) = recipes.sources.freeze(&mut buffers)?;
         recipes.frozen_storage_owners = frozen_owners;
-        for (handle, entry) in recipes.entries.iter() {
-            let material = materials[handle].loaded().unwrap().asset();
-            if material.publication_gate().idle_revision()
-                != Some(entry.generation.publication_revision)
-            {
-                return Err("material content changed during extraction".into());
+        // A concurrent writer only invalidates its selected registrations. A
+        // reader that missed history reconciles the complete selection once.
+        if publications
+            .changes_since(capture_start, &mut edits)
+            .is_none()
+        {
+            edits.extend(recipes.entries.keys().copied());
+        }
+        for handle in edits {
+            if let Some(entry) = recipes.entries.get(&handle) {
+                let material = materials[&handle].loaded().unwrap().asset();
+                if material.publication_gate().idle_revision()
+                    != Some(entry.generation.publication_revision)
+                {
+                    return Err("material content changed during extraction".into());
+                }
             }
-            if matches!(&material.data, MaterialType::Custom(_)) {
-                buffers.retain(&entry.recipe)?;
-            }
+        }
+        for handle in &recipes.custom_materials {
+            buffers.retain(&recipes.entries[handle].recipe)?;
         }
         let after = epochs();
         if (before[0] != after[0] && !still_selected(&source.geometries, geometries))
@@ -820,6 +815,7 @@ impl ExtractedAssets {
         {
             return Err("mesh asset storage changed during extraction".into());
         }
+        recipes.cursor = capture_start;
         cached.complete_shape = shape;
         Ok(Self {
             geometries: Arc::clone(geometries),
@@ -1401,7 +1397,6 @@ mod tests {
                 &mut ExtractedMaterialRecipes::default(),
                 None,
                 None,
-                None,
             )
         };
         let make = || {
@@ -1428,7 +1423,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_view_recovers_a_missed_material_edit_and_rejects_a_replaced_slot() {
+    fn retained_view_consumes_material_edits_and_rejects_a_replaced_slot() {
         let assets = AssetServer::new();
         let handle = assets.materials.add(UnlitMaterial::new(glam::Vec4::ONE));
         let (material, version, id) = assets.materials.get_entry_with_identity(handle).unwrap();
@@ -1444,8 +1439,7 @@ mod tests {
                 &[],
                 &mut recipes,
                 None,
-                None,
-                Some((&mut selected, shape, Some(&[]))),
+                Some((&mut selected, shape)),
             )
         };
         let first = capture(&rows, 1).unwrap();
@@ -1453,9 +1447,8 @@ mod tests {
             view.recipes[&handle].recipe.extracted_primary_uniform().unwrap().clone()
         };
         let prior = uniform(&first);
-        // The edit occurs after the producer has already polled this material.
+        // A later extraction receives the committed uniform edit even when the row is unchanged.
         material.as_unlit().unwrap().set_color(glam::Vec4::ZERO);
-        assert!(capture(&rows, 1).is_err());
         let next = capture(&rows, 1).unwrap();
         assert!(uniform(&next).version > prior.version);
         assets.materials

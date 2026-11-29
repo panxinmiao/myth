@@ -16,7 +16,6 @@ use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
 use myth_scene::world_marker::WorldMarkerBatch;
 use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SceneMutationBatch};
-#[cfg(not(target_arch = "wasm32"))]
 use myth_scene::SkeletonKey;
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
@@ -288,7 +287,6 @@ pub(crate) trait ComposerScene {
         self.extracted_assets().map_or_else(|| assets.into(), RenderAssetSource::Extracted)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn owned_skeleton_membership(&self) -> Option<&Arc<FxHashSet<SkeletonKey>>> {
         None
     }
@@ -336,16 +334,15 @@ impl ComposerScene for SceneInput<'_> {
 pub(crate) struct ExtractedViewInputs {
     id: SceneFrameId,
     settings: ScenePassSettings,
-    assets: ExtractedAssets,
+    assets: Arc<ExtractedAssets>,
     transparent_companions: Vec<crate::graph::extracted::ExtractedRenderItem>,
     #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
     pub(crate) terrain: Option<Box<crate::terrain::ResidentTerrainView>>,
-    #[cfg(not(target_arch = "wasm32"))]
     owned_skeleton_membership: Option<Arc<FxHashSet<SkeletonKey>>>,
 }
 
 impl ExtractedViewInputs {
-    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    #[cfg(feature = "terrain")]
     pub(crate) fn origin_token(&self) -> myth_scene::OriginToken {
         myth_scene::OriginToken {
             scene_id: self.id.scene_id(),
@@ -353,7 +350,6 @@ impl ExtractedViewInputs {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn assets(&self) -> &ExtractedAssets {
         &self.assets
     }
@@ -380,17 +376,16 @@ impl ExtractedViewInputs {
     pub(crate) fn new(
         id: SceneFrameId,
         settings: ScenePassSettings,
-        assets: ExtractedAssets,
+        assets: impl Into<Arc<ExtractedAssets>>,
         transparent_companions: Vec<crate::graph::extracted::ExtractedRenderItem>,
     ) -> Self {
         Self {
             id,
             settings,
-            assets,
+            assets: assets.into(),
             transparent_companions,
             #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
             terrain: None,
-            #[cfg(not(target_arch = "wasm32"))]
             owned_skeleton_membership: None,
         }
     }
@@ -404,7 +399,6 @@ impl ExtractedViewInputs {
         self
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn with_owned_skeleton_membership(
         mut self,
         membership: Arc<FxHashSet<SkeletonKey>>,
@@ -416,7 +410,6 @@ impl ExtractedViewInputs {
 }
 
 impl ComposerScene for ExtractedViewInputs {
-    #[cfg(not(target_arch = "wasm32"))]
     fn owned_skeleton_membership(&self) -> Option<&Arc<FxHashSet<SkeletonKey>>> {
         self.owned_skeleton_membership.as_ref()
     }

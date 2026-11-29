@@ -251,7 +251,7 @@ mod skin_publication {
                     .capture(&source, &other_camera, &empty_namespace, time)
                     .unwrap();
                 let mut installed = ExtractedSkinPoses::default();
-                installed.install_frozen(id, empty.skins);
+                installed.install_frozen(id, empty.world.0.skins.clone());
                 assert!(
                     installed.get(key).is_none(),
                     "this namespace contains no drawable skin"

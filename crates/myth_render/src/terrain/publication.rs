@@ -130,7 +130,6 @@ impl ResidentCut {
             &[],
             None,
             &mut ExtractedMaterialRecipes::default(),
-            None,
         )
         .ok()?;
         assets

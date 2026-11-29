@@ -2342,11 +2342,10 @@ impl RenderFrame {
         scene.prepare_gpu_scene_inputs(env_max_mip);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn install_owned_inputs(
+    pub(crate) fn install_scene_inputs(
         &mut self,
-        inputs: super::extracted::OwnedRenderScene,
+        inputs: &super::extracted::OwnedRenderScene,
         camera: &RenderCamera,
         frame_time: FrameTime,
         max_extracted_lights: usize,
@@ -2360,8 +2359,6 @@ impl RenderFrame {
             max_extracted_lights,
             gpu_assets,
         );
-        self.view_poses
-            .begin_owned_attempt(self.extracted_scene.scene_id, camera.camera_cut != 0);
         self.resolve_clustered_lighting(clustered_shading);
     }
 

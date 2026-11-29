@@ -251,6 +251,9 @@ impl From<Option<TextureSource>> for TextureSlot {
 // Material publication protocol
 // ============================================================================
 
+type MaterialRegistration =
+    std::sync::Weak<crate::asset_changes::AssetRegistration<crate::MaterialHandle>>;
+
 /// Per-material gate that makes a render snapshot coherent across the
 /// material's independently locked settings, texture, feature, and uniform
 /// state.
@@ -272,6 +275,7 @@ impl From<Option<TextureSource>> for TextureSlot {
 #[derive(Default)]
 pub struct MaterialPublicationGate {
     lock: RwLock<()>,
+    registrations: std::sync::OnceLock<parking_lot::Mutex<Vec<MaterialRegistration>>>,
     // Even values identify completed publication windows; odd values mean a
     // writer may be changing any component, including uniform-only state.
     revision: AtomicU64,
@@ -293,7 +297,28 @@ impl MaterialPublicationGate {
     pub fn new() -> Self {
         Self {
             lock: RwLock::new(()),
+            registrations: std::sync::OnceLock::new(),
             revision: AtomicU64::new(0),
+        }
+    }
+
+    /// Bind a live storage registration without taking a material component lock.
+    pub fn observe(&self, slot: MaterialRegistration) {
+        let mut slots = self.registrations.get_or_init(Default::default).lock();
+        slots.retain(|old| old.strong_count() != 0);
+        slots.push(slot);
+    }
+
+    fn notify_registrations(&self) {
+        if let Some(slots) = self.registrations.get() {
+            slots.lock().retain(|slot| {
+                if let Some(slot) = slot.upgrade() {
+                    slot.changed();
+                    true
+                } else {
+                    false
+                }
+            });
         }
     }
 
@@ -354,9 +379,10 @@ impl MaterialPublicationGate {
         // Acquire prevents component work from moving before the active-writer
         // marker. The exclusive lock serializes all revision transitions.
         self.revision.fetch_add(1, Ordering::AcqRel);
+        self.notify_registrations();
         MaterialPublicationWriteGuard {
             _guard: guard,
-            revision: &self.revision,
+            gate: self,
             completed_revision,
         }
     }
@@ -387,7 +413,7 @@ impl MaterialPublicationReadGuard<'_> {
 /// Write side of a coherent material publication transaction.
 pub struct MaterialPublicationWriteGuard<'a> {
     _guard: RwLockWriteGuard<'a, ()>,
-    revision: &'a AtomicU64,
+    gate: &'a MaterialPublicationGate,
     completed_revision: u64,
 }
 
@@ -404,8 +430,10 @@ impl Drop for MaterialPublicationWriteGuard<'_> {
         // Component guards must finalize before this guard. Publish the new
         // revision before unlocking so the next writer always starts from an
         // even revision; the component state is already complete at this point.
-        self.revision
+        self.gate
+            .revision
             .store(self.completed_revision, Ordering::Release);
+        self.gate.notify_registrations();
     }
 }
 

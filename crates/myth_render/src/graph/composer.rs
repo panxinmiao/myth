@@ -5290,7 +5290,6 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                 &graph.storage.draw_plans,
             );
             self.ctx.view_poses.finish_morph_submission();
-            #[cfg(not(target_arch = "wasm32"))]
             self.ctx
                 .view_poses
                 .commit_owned_skeleton_membership(self.ctx.scene.owned_skeleton_membership());

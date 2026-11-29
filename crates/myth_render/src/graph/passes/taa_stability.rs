@@ -787,7 +787,6 @@ mod tests {
                 &[],
                 None,
                 &mut Default::default(),
-                None,
             )
             .unwrap()
         };

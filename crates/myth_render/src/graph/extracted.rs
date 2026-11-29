@@ -10,11 +10,8 @@
 //! - Carry cache IDs to avoid repeated lookups each frame
 //! - Single source of truth: one `render_items` list consumed by all `RenderView`s
 
-#[cfg(not(target_arch = "wasm32"))]
 mod owned_rows;
-#[cfg(not(target_arch = "wasm32"))]
 use owned_rows::RecoveryRows;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -28,7 +25,6 @@ use crate::graph::render_world::{
     RenderWorldFullRebuildReason, RenderWorldSourceUpdate, RenderWorldSyncPlan,
     RenderWorldSyncStats, node_order,
 };
-#[cfg(not(target_arch = "wasm32"))]
 use crate::graph::render_world::{RenderWorldChangedSource, RenderWorldMembership};
 use crate::graph::view_pose::ExtractedMorph;
 use bitflags::{Flags, bitflags};
@@ -478,9 +474,7 @@ pub struct ExtractedScene {
     /// items are actually refreshed, so a static warm frame remains O(1).
     material_fact_scratch: MaterialFactScratch,
     submitted_world_history: SubmittedWorldHistoryMarker,
-    #[cfg(not(target_arch = "wasm32"))]
     owned_history: OwnedWorldHistory,
-    #[cfg(not(target_arch = "wasm32"))]
     retained_owned_capture: Option<(OwnedRenderSceneCursor, RecoveryRows)>,
     render_world_scratch_underutilized_frames: u32,
     /// Whether the current snapshot carries the extra coherent topology and
@@ -512,7 +506,6 @@ pub struct ExtractedScene {
 }
 
 /// Authoring facts owned by one publication before camera-dependent work.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct OwnedRenderScene {
     #[cfg(feature = "3dgs")]
     gaussian_instances: Arc<Vec<ExtractedGaussianInstance>>,
@@ -529,7 +522,6 @@ pub(crate) struct OwnedRenderScene {
 /// Exact transport identity, in addition to the authoring frame and
 /// producer's internal RenderWorld journal revision. Two extractors can
 /// consume the same SceneFrame independently.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OwnedRenderSceneCursor {
     frame: myth_scene::SceneFrameId,
@@ -538,8 +530,10 @@ pub(crate) struct OwnedRenderSceneCursor {
     asset_shape: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl OwnedRenderSceneCursor {
+    pub(crate) fn frame_id(self) -> myth_scene::SceneFrameId {
+        self.frame
+    }
     /// A conservative identity for the dense source geometry, materials and
     /// skeleton selection. Lights, environment and app-supplied resources
     /// have their own authority.
@@ -548,14 +542,12 @@ impl OwnedRenderSceneCursor {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct OwnedRenderSceneDelta {
     base: OwnedRenderSceneCursor,
     changes: Vec<RenderWorldChangedSource>,
     membership: Option<Arc<RenderWorldMembership>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl OwnedRenderSceneDelta {
     fn old_index(
         &self,
@@ -600,18 +592,19 @@ impl OwnedRenderSceneDelta {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct OwnedRenderScenePublication {
     cursor: OwnedRenderSceneCursor,
     delta: Option<OwnedRenderSceneDelta>,
     rows: RecoveryRows,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 static NEXT_OWNED_RENDER_SCENE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl OwnedRenderScene {
+    pub(crate) fn cursor(&self) -> OwnedRenderSceneCursor {
+        self.items.cursor
+    }
+
     /// Retain the rendered source table against the author journal. The
     /// packet still owns complete recovery rows so that a skipped packet or
     /// a fresh renderer can install it independently of prior attempts.
@@ -621,7 +614,7 @@ impl OwnedRenderScene {
         assets: &AssetServer,
         elapsed_seconds: f64,
         previous: Option<OwnedRenderSceneCursor>,
-    ) -> Result<(Self, OwnedRenderSceneCursor, bool), String> {
+    ) -> Result<(Self, OwnedRenderSceneCursor), String> {
         let origin = frame.scene().origin_token();
         let previous = retained.retained_owned_capture.take().filter(|(cursor, _)| {
             previous == Some(*cursor)
@@ -639,12 +632,6 @@ impl OwnedRenderScene {
         if retained.render_world.has_unstable_authority() {
             return Err("material changed during scene extraction".into());
         }
-        // Reordering dense rows invalidates row addresses. Material edits
-        // still cover the same producer's previous view across that change.
-        let material_edits_valid = previous.is_some() && matches!(
-            stats.full_rebuild_reason,
-            RenderWorldFullRebuildReason::None | RenderWorldFullRebuildReason::SourceLayoutChanged
-        );
         let sequence = NEXT_OWNED_RENDER_SCENE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let updated = previous.and_then(|(base, rows)| {
             let delta = retained.render_world_delta(base.world);
@@ -698,7 +685,7 @@ impl OwnedRenderScene {
             Arc::clone(retained.render_world.gaussian_instances()),
             stats.items_examined as usize,
         );
-        Ok((packet, cursor, material_edits_valid))
+        Ok((packet, cursor))
     }
 
     fn from_items(
@@ -725,7 +712,6 @@ impl OwnedRenderScene {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct OwnedWorldHistory {
     origin: Option<myth_scene::OriginToken>,
@@ -736,7 +722,6 @@ struct OwnedWorldHistory {
     installed: Option<OwnedRenderSceneCursor>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl OwnedWorldHistory {
     fn clear(&mut self) {
         self.origin = None;
@@ -912,9 +897,7 @@ impl ExtractedScene {
             origin_token: None,
             material_fact_scratch: MaterialFactScratch::default(),
             submitted_world_history: SubmittedWorldHistoryMarker::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             owned_history: OwnedWorldHistory::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             retained_owned_capture: None,
             render_world_scratch_underutilized_frames: 0,
             gpu_driven_facts_captured: false,
@@ -978,9 +961,7 @@ impl ExtractedScene {
             origin_token: None,
             material_fact_scratch: MaterialFactScratch::default(),
             submitted_world_history: SubmittedWorldHistoryMarker::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             owned_history: OwnedWorldHistory::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             retained_owned_capture: None,
             render_world_scratch_underutilized_frames: 0,
             gpu_driven_facts_captured: false,
@@ -1137,7 +1118,6 @@ impl ExtractedScene {
         // result only now, after the previous graph/arena has been cleared and
         // before another Scene domain can become active.
         let submitted_history_settled = self.commit_marked_submitted_world_history().unwrap_or(0);
-        #[cfg(not(target_arch = "wasm32"))]
         {
             if self.owned_history.origin.is_some() || self.owned_history.installed.is_some() {
                 self.owned_history.clear();
@@ -1669,6 +1649,18 @@ impl ExtractedScene {
                 self.render_world.commit_reuse(&self.render_items);
             }
         }
+        // Seed the retained authority from the coherent reads already made for
+        // new and changed rows. A later write will arrive through the asset store.
+        for handle in &self.material_fact_scratch.touched {
+            let facts = self.material_fact_scratch.captures[handle];
+            if facts.available {
+                self.render_world.note_material_revision(
+                    *handle,
+                    facts.publication_revision,
+                    capture_gpu_driven_facts,
+                );
+            }
+        }
         let origin_token = scene.origin_token();
         if self
             .origin_token
@@ -1892,21 +1884,18 @@ impl ExtractedScene {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn owned_capture_stats(&self) -> RenderWorldSyncStats {
         self.render_world.last_stats()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reset_owned_history(&mut self) {
         self.submitted_world_history.take();
         self.owned_history.clear();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_owned_inputs(
         &mut self,
-        inputs: OwnedRenderScene,
+        inputs: &OwnedRenderScene,
         camera: &RenderCamera,
         elapsed_seconds: f64,
         max_light_count: usize,
@@ -1946,7 +1935,7 @@ impl ExtractedScene {
         );
         #[cfg(feature = "3dgs")]
         self.render_world
-            .install_gaussian_instances(inputs.gaussian_instances);
+            .install_gaussian_instances(Arc::clone(&inputs.gaussian_instances));
         let matching_history = self.owned_history.origin == Some(inputs.origin);
         if let Some((delta, rows)) = delta {
             self.render_world_changed_sources.clear();
@@ -2053,10 +2042,10 @@ impl ExtractedScene {
         self.gpu_driven_synopsis = self.render_world.synopsis();
         self.scene_id = inputs.origin.scene_id;
         self.origin_token = Some(inputs.origin);
-        self.background = inputs.background;
-        self.envvironment = inputs.environment;
-        self.scene_defines = inputs.shader_defines;
-        self.lights = inputs.lights;
+        self.background.clone_from(&inputs.background);
+        self.envvironment.clone_from(&inputs.environment);
+        self.scene_defines.clone_from(&inputs.shader_defines);
+        self.lights.clone_from(&inputs.lights);
         self.lights
             .retain(|light| light_is_visible_for_camera(light, camera));
         self.sort_lights(camera, max_light_count);
@@ -2175,11 +2164,6 @@ impl ExtractedScene {
     #[must_use]
     pub(crate) const fn gpu_driven_workload_synopsis(&self) -> GpuDrivenWorkloadSynopsis {
         self.gpu_driven_synopsis
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn material_edits(&self) -> &[MaterialHandle] {
-        self.render_world.material_edits()
     }
 
     #[inline]
@@ -3238,7 +3222,7 @@ mod tests {
         let camera = test_camera();
         let capture = |producer: &mut ExtractedScene, scene: &mut Scene, previous| {
             let frame = scene.publish_frame();
-            let (packet, cursor, _) =
+            let (packet, cursor) =
                 super::OwnedRenderScene::capture_retained(&frame, producer, &assets, 0.0, previous)
                     .unwrap();
             (packet, cursor)
@@ -3250,12 +3234,12 @@ mod tests {
         };
 
         let (first, first_cursor) = capture(&mut producer, &mut scene, None);
-        consumer.install_owned_inputs(first, &camera, 0.0, 16, None);
+        consumer.install_owned_inputs(&first, &camera, 0.0, 16, None);
         consumer.mark_world_history_submitted();
 
         scene.edit_node(node).set_position(2.0, 0.0, 0.0);
         let (abandoned, abandoned_cursor) = capture(&mut producer, &mut scene, Some(first_cursor));
-        let sparse = consumer.install_owned_inputs(abandoned, &camera, 0.0, 16, None);
+        let sparse = consumer.install_owned_inputs(&abandoned, &camera, 0.0, 16, None);
         assert_eq!(sparse.items_rebuilt, 0);
         assert_eq!(sparse.items_updated, 1);
         assert_eq!(first_cursor.asset_shape(), abandoned_cursor.asset_shape());
@@ -3267,20 +3251,20 @@ mod tests {
 
         scene.edit_node(node).set_position(6.0, 0.0, 0.0);
         let (recovered, recovered_cursor) = capture(&mut producer, &mut scene, Some(dropped_cursor));
-        let recovery = consumer.install_owned_inputs(recovered, &camera, 0.0, 16, None);
+        let recovery = consumer.install_owned_inputs(&recovered, &camera, 0.0, 16, None);
         assert_eq!(recovery.items_rebuilt, 1);
         assert_pose(&consumer, 6.0, 0.0);
 
         scene.edit_node(node).set_position(8.0, 0.0, 0.0);
         let (resumed, resumed_cursor) = capture(&mut producer, &mut scene, Some(recovered_cursor));
-        let sparse = consumer.install_owned_inputs(resumed, &camera, 0.0, 16, None);
+        let sparse = consumer.install_owned_inputs(&resumed, &camera, 0.0, 16, None);
         assert_eq!(sparse.items_rebuilt, 0);
         assert_pose(&consumer, 8.0, 0.0);
         consumer.mark_world_history_submitted();
 
         scene.edit_node(node).set_position(10.0, 0.0, 0.0);
         let (next, _) = capture(&mut producer, &mut scene, Some(resumed_cursor));
-        consumer.install_owned_inputs(next, &camera, 0.0, 16, None);
+        consumer.install_owned_inputs(&next, &camera, 0.0, 16, None);
         assert_pose(&consumer, 10.0, 8.0);
     }
 
@@ -3296,7 +3280,7 @@ mod tests {
         let mut cursor = None;
         let mut next = |scene: &mut Scene| {
             let frame = scene.publish_frame();
-            let (packet, published, _) = super::OwnedRenderScene::capture_retained(
+            let (packet, published) = super::OwnedRenderScene::capture_retained(
                 &frame,
                 &mut producer,
                 &assets,
@@ -3312,13 +3296,13 @@ mod tests {
             (row.world_matrix.w_axis.x, row.prev_world_matrix.w_axis.x)
         };
         scene.edit_node(first).set_position(1.0, 0.0, 0.0);
-        consumer.install_owned_inputs(next(&mut scene), &camera, 0.0, 16, None);
+        consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, None);
         consumer.mark_world_history_submitted();
 
         // Hide the first row and move its surviving neighbor into that address.
         scene.edit_node(first).set_visible(false);
         scene.edit_node(other).set_position(3.0, 0.0, 0.0);
-        consumer.install_owned_inputs(next(&mut scene), &camera, 0.0, 16, None);
+        consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, None);
         assert!(consumer.row_for_node(first).is_none());
         assert_eq!(pose(&consumer, other), (3.0, 0.0));
 
@@ -3327,7 +3311,7 @@ mod tests {
         scene.edit_node(first).set_position(8.0, 0.0, 0.0);
         scene.edit_node(first).set_visible(true);
         scene.edit_node(other).set_position(4.0, 0.0, 0.0);
-        let installed = consumer.install_owned_inputs(next(&mut scene), &camera, 0.0, 16, None);
+        let installed = consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, None);
         assert_eq!(installed.items_rebuilt, 1);
         assert_eq!(pose(&consumer, first), (8.0, 1.0));
         assert_eq!(pose(&consumer, other), (4.0, 0.0));
@@ -3338,11 +3322,11 @@ mod tests {
         drop(next(&mut scene));
         scene.edit_node(first).set_position(9.0, 0.0, 0.0);
         scene.edit_node(first).set_visible(true);
-        consumer.install_owned_inputs(next(&mut scene), &camera, 0.0, 16, None);
+        consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, None);
         assert_eq!(pose(&consumer, first), (9.0, 1.0));
         consumer.mark_world_history_submitted();
         scene.edit_node(first).set_position(10.0, 0.0, 0.0);
-        consumer.install_owned_inputs(next(&mut scene), &camera, 0.0, 16, None);
+        consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, None);
         assert_eq!(pose(&consumer, first), (10.0, 9.0));
         assert_eq!(pose(&consumer, other), (4.0, 4.0));
     }
@@ -3358,7 +3342,7 @@ mod tests {
         let mut producer = ExtractedScene::new();
         let mut previous = None;
         let mut capture = |scene: &mut Scene| {
-            let (packet, cursor, _) = super::OwnedRenderScene::capture_retained(
+            let (packet, cursor) = super::OwnedRenderScene::capture_retained(
                 &scene.publish_frame(),
                 &mut producer,
                 &assets,
@@ -3399,7 +3383,7 @@ mod tests {
             (oldest, [0.0; 4]),
         ] {
             let mut cold = ExtractedScene::new();
-            cold.install_owned_inputs(packet, &camera, 0.0, 16, None);
+            cold.install_owned_inputs(&packet, &camera, 0.0, 16, None);
             assert_eq!(cold.render_items.len(), nodes.len());
             for (i, x) in [0, 1, 64, 128].into_iter().zip(expected) {
                 let item = &cold.render_items[i];
@@ -3425,7 +3409,7 @@ mod tests {
         }
         let capture = |producer: &mut ExtractedScene, scene: &mut Scene, previous| {
             let frame = scene.publish_frame();
-            let (packet, cursor, _) =
+            let (packet, cursor) =
                 super::OwnedRenderScene::capture_retained(&frame, producer, &assets, 0.0, previous)
                     .unwrap();
             (packet, cursor)
@@ -3434,7 +3418,7 @@ mod tests {
         let mut consumer = ExtractedScene::new();
         let camera = test_camera();
         let (first, first_cursor) = capture(&mut producer, &mut scene, None);
-        consumer.install_owned_inputs(first, &camera, 0.0, 16, None);
+        consumer.install_owned_inputs(&first, &camera, 0.0, 16, None);
 
         scene.attach(branch, new_parent);
         scene.add_node(myth_scene::Node::new());
@@ -3442,7 +3426,7 @@ mod tests {
         let source = producer.owned_capture_stats();
         assert_eq!(source.full_rebuild_reason, RenderWorldFullRebuildReason::None);
         assert!(source.items_examined < source.item_count);
-        let installed = consumer.install_owned_inputs(reparented, &camera, 0.0, 16, None);
+        let installed = consumer.install_owned_inputs(&reparented, &camera, 0.0, 16, None);
         assert_eq!(installed.items_updated, 1);
         let moved = consumer
             .render_items
@@ -3458,7 +3442,7 @@ mod tests {
         assert_eq!(source.items_added, 1);
         assert_eq!(source.items_removed, 1);
         assert!(source.items_examined < source.item_count);
-        consumer.install_owned_inputs(changed, &camera, 0.0, 16, None);
+        consumer.install_owned_inputs(&changed, &camera, 0.0, 16, None);
         assert_eq!(consumer.render_items.len(), 33);
         assert!(consumer.render_world.source_for_node(leaf).is_none());
         assert!(consumer.render_world.source_for_node(replacement).is_some());
@@ -3489,7 +3473,7 @@ mod tests {
         let mut previous = None;
         let mut install = |scene: &mut Scene| {
             let frame = scene.publish_frame();
-            let (retained, cursor, _) = super::OwnedRenderScene::capture_retained(
+            let (retained, cursor) = super::OwnedRenderScene::capture_retained(
                 &frame,
                 &mut producer,
                 &assets,
@@ -3498,11 +3482,11 @@ mod tests {
             )
             .unwrap();
             previous = Some(cursor);
-            let (full, _, _) = super::OwnedRenderScene::capture_retained(
+            let (full, _) = super::OwnedRenderScene::capture_retained(
                 &frame, &mut ExtractedScene::new(), &assets, 0.0, None,
             ).unwrap();
-            let stats = delta_consumer.install_owned_inputs(retained, &camera, 0.0, 16, None);
-            full_consumer.install_owned_inputs(full, &camera, 0.0, 16, None);
+            let stats = delta_consumer.install_owned_inputs(&retained, &camera, 0.0, 16, None);
+            full_consumer.install_owned_inputs(&full, &camera, 0.0, 16, None);
 
             let actual = delta_consumer.render_items[0].world_aabb;
             let expected = full_consumer.render_items[0].world_aabb;

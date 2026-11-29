@@ -4,6 +4,7 @@ use super::*;
 impl ExtractedAssets {
     /// A storage epoch change requires exact registration checks. Material edits
     /// through an existing CPU handle advance only its publication revision.
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
     pub(crate) fn ready_materials_current(
         &self,
         check_registrations: Option<&AssetServer>,
@@ -73,7 +74,8 @@ impl ExtractedAssets {
             include_shared(&mut self.images, &pages.images, |a, b| stamp(a) == stamp(b))?;
             include_shared(&mut self.recipes, &pages.recipes, |a, b| {
                 a.generation == b.generation && a.storage_ids == b.storage_ids
-            })?;
+            })
+            .map_err(|_| "conflicting material generations in the extracted view".to_owned())?;
             for (ids, storage) in &pages.storage {
                 self.storage
                     .entry(ids.clone())
@@ -140,7 +142,6 @@ mod tests {
             (&rows, &[]),
             &[],
             &mut Default::default(),
-            None,
             None,
             None,
         )
@@ -217,7 +218,7 @@ mod tests {
         ));
         let tex = assets.textures.add(Texture::new_2d(None, image));
         let capture = |lut| {
-            ExtractedAssets::capture(&assets, &[], &[], lut, &mut Default::default(), None).unwrap()
+            ExtractedAssets::capture(&assets, &[], &[], lut, &mut Default::default()).unwrap()
         };
         let ready = capture(Some(tex));
         let only_pages = capture(None).include_ready([&ready].into_iter()).unwrap();

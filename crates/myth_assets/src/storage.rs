@@ -1,12 +1,13 @@
 use parking_lot::{RwLock, RwLockReadGuard};
 use rustc_hash::FxHashMap;
 use slotmap::{Key, SlotMap};
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
-use myth_resources::ImageHandle;
+use myth_resources::asset_changes::{AssetChangeHistory, AssetPublications, AssetRegistration};
+use myth_resources::{ImageHandle, MaterialHandle};
+use myth_resources::material::Material;
 use myth_resources::image::{DynamicImageError, Image};
 
 /// Maximum number of asset slots inspected while holding one storage read lock.
@@ -14,9 +15,6 @@ use myth_resources::image::{DynamicImageError, Image};
 /// Batch APIs split larger inputs into chunks of this width so asset streaming
 /// writers are never blocked behind an unbounded read-side scan.
 pub const ASSET_READ_BATCH_WIDTH: usize = 64;
-
-// Older readers can always recover from an exact selection of their handles.
-const ASSET_CHANGE_HISTORY_LIMIT: usize = 4096;
 
 /// Process-wide exact identity for a loaded asset allocation. Keeping this
 /// global (rather than per `AssetStorage`) also distinguishes two AssetServer
@@ -242,25 +240,41 @@ impl<T> AssetSlot<T> {
     }
 }
 
+/// Installed only on stores whose assets can be edited through shared references.
+/// The storage owns each registration for precisely the lifetime of its slot.
+struct ContentPublications<H: Key, T> {
+    changes: Arc<AssetPublications<H>>,
+    slots: FxHashMap<H, Arc<AssetRegistration<H>>>,
+    observe: fn(&T, std::sync::Weak<AssetRegistration<H>>),
+}
+
+impl<H: Key, T> ContentPublications<H, T> {
+    fn bind(&mut self, handle: H, entry: Option<&AssetEntry<T>>) {
+        if let Some(entry) = entry {
+            let slot = Arc::new(AssetRegistration::new(Arc::clone(&self.changes), handle));
+            (self.observe)(&entry.asset, Arc::downgrade(&slot));
+            self.slots.insert(handle, slot);
+        } else {
+            self.slots.remove(&handle);
+        }
+    }
+}
+
 /// Internal data structure, protected by a lock.
 pub struct StorageInner<H: Key, T> {
     pub(crate) map: SlotMap<H, AssetSlot<T>>,
     pub lookup: FxHashMap<Uuid, H>,
-    changed_through: u64,
-    changes: VecDeque<H>,
+    changes: AssetChangeHistory<H>,
+    content: Option<Box<ContentPublications<H, T>>>,
 }
 
 impl<H: Key, T> StorageInner<H, T> {
     fn record_change(&mut self, version: u64, handle: H) {
-        // A bulk invalidation or an interrupted mutation has no single handle.
-        if self.changed_through != version - 1 {
-            self.changes.clear();
+        self.changes.record(version, handle);
+        if let Some(content) = &mut self.content {
+            content.bind(handle, self.map.get(handle).and_then(AssetSlot::as_loaded));
+            content.changes.record(handle);
         }
-        if self.changes.len() == ASSET_CHANGE_HISTORY_LIMIT {
-            self.changes.pop_front();
-        }
-        self.changes.push_back(handle);
-        self.changed_through = version;
     }
 
     /// Gets a reference to the loaded [`AssetEntry`] at `handle`.
@@ -277,8 +291,8 @@ impl<H: Key, T> Default for StorageInner<H, T> {
         Self {
             map: SlotMap::default(),
             lookup: FxHashMap::default(),
-            changed_through: 0,
-            changes: VecDeque::new(),
+            changes: AssetChangeHistory::default(),
+            content: None,
         }
     }
 }
@@ -338,13 +352,7 @@ impl<H: Key, T> AssetStorage<H, T> {
         }
         let guard = self.inner.read();
         let now = self.global_version();
-        let count = usize::try_from(now.checked_sub(previous)?).ok()?;
-        let first = guard.changes.len().checked_sub(count)?;
-        if guard.changed_through != now {
-            return None;
-        }
-        out.extend(guard.changes.range(first..).copied());
-        Some(now)
+        guard.changes.changes_since(previous, now, out)
     }
 
     /// Announce a storage mutation before the protected data is changed.
@@ -981,8 +989,38 @@ impl<H: Key, T> AssetStorage<H, T> {
             if let Some(slot) = guard.map.get_mut(handle) {
                 *slot = AssetSlot::Loading;
             }
+            if let Some(content) = &mut guard.content {
+                content.bind(handle, None);
+                content.changes.record(handle);
+            }
         }
         guard.lookup.clear();
+    }
+}
+
+impl AssetStorage<MaterialHandle, Material> {
+    /// Registration changes and in-place writes share one stream per material storage.
+    /// The first reader attaches existing allocations under the same lock as insertion.
+    pub fn publications(&self) -> Arc<AssetPublications<MaterialHandle>> {
+        if let Some(content) = &self.inner.read().content {
+            return Arc::clone(&content.changes);
+        }
+        let mut guard = self.inner.write();
+        let StorageInner { map, content, .. } = &mut *guard;
+        let content = content.get_or_insert_with(|| {
+            let mut tracked = ContentPublications {
+                changes: Arc::default(),
+                slots: FxHashMap::default(),
+                observe: |material: &Material, slot| material.publication_gate().observe(slot),
+            };
+            for (handle, slot) in map.iter() {
+                if let Some(entry) = slot.as_loaded() {
+                    tracked.bind(handle, Some(entry));
+                }
+            }
+            Box::new(tracked)
+        });
+        Arc::clone(&content.changes)
     }
 }
 
@@ -1088,6 +1126,37 @@ mod tests {
         let current = storage.global_version();
         assert_eq!(current, *epoch + 1);
         *epoch = current;
+    }
+
+    #[test]
+    fn shared_material_edits_reach_only_live_registrations_in_each_storage() {
+        use myth_resources::material::UnlitMaterial;
+
+        let left = AssetStorage::<MaterialHandle, Material>::new();
+        let right = AssetStorage::<MaterialHandle, Material>::new();
+        let first = left.add(UnlitMaterial::new(Default::default()));
+        let material = left.get(first).unwrap();
+        let second = left.add_shared(Arc::clone(&material));
+        let other = right.add_shared(Arc::clone(&material));
+        let a = left.publications();
+        let b = right.publications();
+        let (before_a, before_b) = (a.cursor(), b.cursor());
+        let mut edits = Vec::new();
+        let writer = material.publication_gate().write();
+        let active = a.changes_since(before_a, &mut edits).unwrap();
+        edits.sort_unstable();
+        assert_eq!(edits, [first, second]);
+
+        left.remove(first);
+        right.insert_ready(other, UnlitMaterial::new(Default::default()));
+        let replaced = b.cursor();
+        drop(writer);
+        a.changes_since(active, &mut edits).unwrap();
+        assert_eq!(edits, [first, second]); // Removal, followed by the surviving writer.
+        b.changes_since(replaced, &mut edits).unwrap();
+        assert!(edits.is_empty());
+        b.changes_since(before_b, &mut edits).unwrap();
+        assert_eq!(edits, [other, other]); // Start of the old edit and replacement.
     }
 
     #[test]

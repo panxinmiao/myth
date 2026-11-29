@@ -25,16 +25,14 @@ mod gaussian_publication {
         let frame = scene.publish_frame();
         let mut producer = OwnedViewExtractor::default();
         producer.enable_scene_stream();
+        let render_camera = Camera::new_perspective(45.0, 1.0, 0.1).extract_render_camera();
+        let mut consumer = ExtractedScene::new();
         for assets in [&first, &second, &first] {
-            let _packet = producer
+            let packet = producer
                 .capture(&frame, &camera(0.0), assets, FrameTime::default())
                 .unwrap();
-            let rows = producer
-                .retained
-                .as_ref()
-                .unwrap()
-                .scene
-                .gaussian_instances();
+            consumer.install_owned_inputs(&packet.world.0.scene, &render_camera, 0.0, 16, None);
+            let rows = consumer.gaussian_instances();
             assert_eq!(rows[0].asset_version, 1);
             assert!(std::sync::Arc::ptr_eq(
                 rows[0].asset.as_ref().unwrap(),

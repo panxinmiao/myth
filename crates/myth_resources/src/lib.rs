@@ -20,6 +20,7 @@
 //! - [`binding`] - GPU binding resource descriptions
 
 pub mod anti_aliasing;
+pub mod asset_changes;
 pub mod binding;
 pub mod bloom;
 pub mod buffer;

@@ -16,7 +16,6 @@ use myth_scene::skeleton::Skeleton;
 use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SceneMutationCursor, SkeletonKey};
 use rustc_hash::FxHashMap;
 
-#[cfg(not(target_arch = "wasm32"))]
 use rustc_hash::FxHashSet;
 use std::sync::{Arc, Weak};
 
@@ -190,7 +189,6 @@ struct ExtractedSkin {
     last_seen: SceneFrameId,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 struct FrozenSkinPose {
     stamp: CpuBufferStamp,
@@ -198,14 +196,12 @@ struct FrozenSkinPose {
 }
 
 /// Immutable palettes selected for one owned snapshot.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 pub(crate) struct FrozenSkinPoses {
     poses: Option<Arc<FxHashMap<SkeletonKey, FrozenSkinPose>>>,
     membership: Option<(SceneMutationCursor, Arc<FxHashSet<SkeletonKey>>)>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct OwnedSkinExtractor {
     selection: Option<(SceneFrameId, u64)>,
@@ -214,7 +210,6 @@ pub(crate) struct OwnedSkinExtractor {
     earlier: FxHashMap<SkeletonKey, FrozenSkinPose>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl OwnedSkinExtractor {
     pub(crate) fn capture(
         &mut self,
@@ -310,7 +305,6 @@ impl ExtractedSkinPoses {
         self.publication = Some(id);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_frozen(
         &mut self,
         id: SceneFrameId,
@@ -417,7 +411,6 @@ enum SkinMembership {
     #[default]
     Unknown,
     Borrowed(SceneMutationCursor),
-    #[cfg(not(target_arch = "wasm32"))]
     Owned(Arc<FxHashSet<SkeletonKey>>),
 }
 
@@ -465,7 +458,6 @@ impl ViewPoseHistory {
     ) {
         let pose = self.skins.entry(key).or_insert_with(|| {
             // An abandoned packet can prepare a key outside the last submitted pool.
-            #[cfg(not(target_arch = "wasm32"))]
             if let SkinMembership::Owned(live) = &self.skin_membership
                 && !live.contains(&key)
             {
@@ -543,7 +535,6 @@ impl ViewPoseHistory {
         self.youngest_by_writer.clear();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn begin_owned_attempt(&mut self, scene_id: u32, reset: bool) {
         self.begin_attempt(scene_id, reset);
         // A frozen packet may prepare historical keys after the live pool removed them.
@@ -554,7 +545,6 @@ impl ViewPoseHistory {
 
     /// Release retired palettes only on a successful owned submission.
     /// A packet abandoned during preparation leaves the submitted history intact.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn commit_owned_skeleton_membership(
         &mut self,
         membership: Option<&Arc<FxHashSet<SkeletonKey>>>,

@@ -343,8 +343,8 @@ struct RenderWorldDomain {
     material_stamps: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
     material_textures: Option<Arc<[TextureHandle]>>,
     material_refreshes: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
-    // Includes uniform-only edits that leave all draw classifications intact.
-    material_edits: Vec<MaterialHandle>,
+    material_cursor: myth_resources::asset_changes::AssetChangeCursor,
+    changed_materials: Vec<MaterialHandle>,
     has_unresolved_assets: bool,
     has_unstable_authority: bool,
     asset_authority_drifted: bool,
@@ -389,7 +389,8 @@ impl RenderWorldDomain {
             material_stamps: FxHashMap::default(),
             material_textures: None,
             material_refreshes: FxHashMap::default(),
-            material_edits: Vec::new(),
+            material_cursor: Default::default(),
+            changed_materials: Vec::new(),
             has_unresolved_assets: false,
             has_unstable_authority: false,
             asset_authority_drifted: false,
@@ -417,7 +418,9 @@ impl RenderWorldDomain {
         #[cfg(feature = "rdg_bench_support")] preparation: &mut super::core::RdgExtractPreparation,
     ) {
         self.material_refreshes.clear();
-        self.material_edits.clear();
+        let publications = assets.materials.publications();
+        let previous = self.material_cursor;
+        self.material_cursor = publications.cursor();
         if self.scene_id.is_none() || self.asset_authority_drifted || self.has_unstable_authority {
             return;
         }
@@ -480,8 +483,21 @@ impl RenderWorldDomain {
             }
         }
 
+        if let Some(frontier) = publications.changes_since(previous, &mut self.changed_materials) {
+            self.material_cursor = frontier;
+            self.changed_materials
+                .sort_unstable_by_key(|h| h.data().as_ffi());
+            self.changed_materials.dedup();
+        } else {
+            // First attachment, storage replacement or a gap in the bounded history.
+            self.changed_materials
+                .extend(self.material_stamps.keys().copied());
+        }
         let material_guard = assets.materials.read_lock();
-        for (&handle, expected) in &mut self.material_stamps {
+        for &handle in &self.changed_materials {
+            let Some(expected) = self.material_stamps.get_mut(&handle) else {
+                continue;
+            };
             #[cfg(feature = "rdg_bench_support")]
             {
                 preparation.material_authorities_checked += 1;
@@ -504,7 +520,6 @@ impl RenderWorldDomain {
                 }
                 continue;
             }
-            self.material_edits.push(handle);
             // Hand-written materials can change their binding list under the
             // publication gate without changing their pipeline.
             if matches!(current.data, MaterialType::Custom(_)) {
@@ -556,10 +571,6 @@ impl RenderWorldDomain {
             self.gaussian_asset_epoch = gaussian_epoch;
         }
 
-        // Materials can mutate behind a stable storage entry, so their
-        // interior versions are deliberately polled once per referenced
-        // unique material. Unrelated storage transactions merely advance the
-        // watermarks after all referenced authorities remain exact.
         self.geometry_asset_epoch = geometry_epoch;
         self.material_asset_epoch = material_epoch;
     }
@@ -1380,7 +1391,7 @@ impl RenderWorldDomain {
                     + layout.removed.capacity() * size_of::<(usize, NodeHandle)>()
             }))
             .saturating_add(map_retained_bytes(&self.material_refreshes))
-            .saturating_add(self.material_edits.capacity() * size_of::<MaterialHandle>())
+            .saturating_add(self.changed_materials.capacity() * size_of::<MaterialHandle>())
             .saturating_add(
                 self.material_textures.as_deref().map_or(0, std::mem::size_of_val),
             )
@@ -1404,7 +1415,7 @@ impl RenderWorldDomain {
         self.geometry_stamps.shrink_to_fit();
         self.material_stamps.shrink_to_fit();
         self.material_refreshes.shrink_to_fit();
-        self.material_edits.shrink_to_fit();
+        self.changed_materials.shrink_to_fit();
         #[cfg(feature = "3dgs")]
         if let Some(rows) = Arc::get_mut(&mut self.gaussian_instances) {
             rows.shrink_to_fit();
@@ -1483,7 +1494,6 @@ pub(crate) struct PersistentRenderWorld {
 }
 
 impl PersistentRenderWorld {
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn commit_owned_snapshot(
         &mut self,
         records: &Vec<ExtractedRenderItem>,
@@ -1509,7 +1519,6 @@ impl PersistentRenderWorld {
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn commit_owned_delta(
         &mut self,
         records: &mut Vec<ExtractedRenderItem>,
@@ -1635,7 +1644,6 @@ impl PersistentRenderWorld {
         self.active.has_unresolved_assets = true;
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) const fn has_unstable_authority(&self) -> bool {
         self.active.has_unstable_authority
     }
@@ -1699,8 +1707,18 @@ impl PersistentRenderWorld {
             .map(|stamp| stamp.revision)
     }
 
-    pub(crate) fn material_edits(&self) -> &[MaterialHandle] {
-        &self.active.material_edits
+    pub(crate) fn note_material_revision(
+        &mut self,
+        handle: MaterialHandle,
+        revision: u64,
+        gpu_facts: bool,
+    ) {
+        if let Some(stamp) = self.active.material_stamps.get_mut(&handle) {
+            stamp.validated = Some(ValidatedMaterialRevision {
+                revision,
+                gpu_facts_valid: gpu_facts && stamp.gpu_facts_valid,
+            });
+        }
     }
 
     pub(crate) fn has_material_refreshes(&self) -> bool {
@@ -1768,7 +1786,7 @@ impl PersistentRenderWorld {
         &self.active.gaussian_instances
     }
 
-    #[cfg(all(feature = "3dgs", not(target_arch = "wasm32")))]
+    #[cfg(feature = "3dgs")]
     pub(crate) fn install_gaussian_instances(&mut self, rows: Arc<Vec<ExtractedGaussianInstance>>) {
         if !Arc::ptr_eq(&self.active.gaussian_instances, &rows) {
             self.active.gaussian_shadow_union_dirty |= self
@@ -2582,8 +2600,7 @@ mod tests {
     fn fixed_state_replacement_releases_last_unique_asset_authority() {
         let mut domain = RenderWorldDomain::new();
         let mut records = vec![test_item(1), test_item(2)];
-        domain.rebuild_indices(&records);
-        assert!(!domain.rebuild_asset_stamps(&records));
+        domain.commit_full_rebuild(&records, 7, 1, false, 0, 0, false, false, records.len());
 
         let old_material = records[0].material;
         let new_material = MaterialHandle::from(KeyData::from_ffi(401));

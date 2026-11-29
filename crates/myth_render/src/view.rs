@@ -309,7 +309,6 @@ impl ViewInstance {
         self.camera.committed_frames()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) const fn last_submitted_scene_frame(&self) -> Option<SceneFrameId> {
         self.last_submitted_scene_frame
     }

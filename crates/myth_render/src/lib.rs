@@ -59,9 +59,12 @@ pub use graph::passes::{
 pub use native_pipeline::{NativeFrameMode, NativeFramePipeline};
 #[cfg(feature = "rdg_bench_support")]
 pub use renderer::RdgPipelineCacheSnapshot;
-pub use renderer::{ExtractedView, ExtractedViews, Renderer};
+pub use renderer::{
+    ExtractedView, ExtractedViews, OwnedViewExtractor, OwnedViewSnapshot, RenderWorldFrame,
+    Renderer,
+};
 #[cfg(not(target_arch = "wasm32"))]
-pub use renderer::{OwnedViewExtractor, OwnedViewSnapshot, SnapshotSurfaceTarget};
+pub use renderer::SnapshotSurfaceTarget;
 #[cfg(feature = "3dgs")]
 pub use settings::GaussianLodPolicy;
 #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]
