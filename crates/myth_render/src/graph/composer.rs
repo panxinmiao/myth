@@ -131,7 +131,7 @@ use crate::graph::passes::{
 #[cfg(feature = "3dgs")]
 use crate::graph::passes::{GaussianShadowRasterFeature, GaussianSplattingFeature};
 use crate::pipeline::{PipelineCache, ShaderCompilationOptions, ShaderManager, ShaderSource};
-use crate::renderer::FrameTime;
+use crate::renderer::{FrameTime, RenderAttemptTime};
 use crate::settings::{GpuDrivenMode, OpaqueDepthMode, RendererSettings};
 use myth_assets::AssetServer;
 use myth_resources::texture::TextureSource;
@@ -250,7 +250,9 @@ pub struct ComposerContext<'a> {
     pub(crate) submitted_output: &'a mut Option<crate::view::ViewOutput>,
     pub camera: RenderCamera,
     pub assets: &'a AssetServer,
+    /// World sample shared by all cameras of the publication.
     pub frame_time: FrameTime,
+    pub(crate) attempt_time: RenderAttemptTime,
 
     pub graph_storage: &'a mut GraphStorage,
     pub(crate) rdg_diagnostics: &'a RdgDiagnosticsRecorder,
@@ -1350,7 +1352,11 @@ impl<'a> FrameComposer<'a> {
         #[cfg(feature = "terrain")]
         self.ctx.terrain.prepare(
             self.ctx.assets,
-            self.ctx.frame_time,
+            // Morphs use world time. The render request owns the upload allowance.
+            FrameTime {
+                frame_count: self.ctx.attempt_time.tick,
+                ..self.ctx.frame_time
+            },
             self.ctx.resource_manager,
             self.ctx.extracted_scene,
             &self.ctx.camera,
@@ -1729,7 +1735,7 @@ impl<'a> FrameComposer<'a> {
                 self.ctx.extracted_scene,
                 preflight,
                 selected_families,
-                f64::from(self.ctx.frame_time.time),
+                self.ctx.attempt_time.residency_seconds,
                 self.ctx.render_lists,
             ) {
                 record_gpu_scene_recipe_diagnostics(rdg_diagnostics, self.ctx.gpu_scene);
@@ -1779,7 +1785,7 @@ impl<'a> FrameComposer<'a> {
             &self.ctx.camera,
         );
         #[cfg(feature = "rdg_bench_support")]
-        if self.ctx.frame_time.frame_count % 120 == 0 {
+        if self.ctx.attempt_time.tick % 120 == 0 {
             // Included in CPU-intent timing; sampled frames are explicitly tagged.
             rdg_diagnostics.record_mesh_cohorts(super::mesh_cohort_census::capture(
                 self.ctx.extracted_scene,
@@ -2099,7 +2105,7 @@ impl<'a> FrameComposer<'a> {
         #[cfg(feature = "3dgs")]
         let gaussian_residency_attempt = self.ctx.gaussian_splatting_pass.begin_residency_attempt(
             self.ctx.resource_manager.frame_index(),
-            f64::from(self.ctx.frame_time.time),
+            self.ctx.attempt_time.residency_seconds,
         );
         #[cfg(feature = "3dgs")]
         let mut gaussian_workset_submission = GaussianWorksetSubmission::empty(
@@ -2205,7 +2211,7 @@ impl<'a> FrameComposer<'a> {
             .and_then(|_| {
                 self.ctx
                     .gaussian_shadow_raster_pass
-                    .begin_atlas_readback_sample(self.ctx.frame_time.frame_count)
+                    .begin_atlas_readback_sample(self.ctx.attempt_time.tick)
             });
         #[cfg(feature = "3dgs")]
         self.ctx
@@ -4765,7 +4771,7 @@ impl<'a> FrameComposer<'a> {
 
             #[cfg(feature = "rdg_bench_support")]
             let mut gpu_timing_sample = self.ctx.rdg_gpu_timings.begin_sample(
-                self.ctx.frame_time.frame_count,
+                self.ctx.attempt_time.tick,
                 graph.storage.execution_queue.len(),
             );
             {

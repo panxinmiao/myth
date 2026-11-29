@@ -397,6 +397,7 @@ struct ViewExtractionCache {
 
 /// Internal renderer state
 struct RendererState {
+    residency_epoch: web_time::Instant,
     #[cfg(feature = "terrain")]
     terrain_runtime: crate::terrain::TerrainRenderRuntime,
     wgpu_ctx: WgpuContext,
@@ -549,6 +550,13 @@ pub struct FrameTime {
     pub frame_count: u64,
 }
 
+/// Renderer request attribution and the monotonic time used to age its resources.
+#[derive(Clone, Copy)]
+pub(crate) struct RenderAttemptTime {
+    pub(crate) tick: u64,
+    pub(crate) residency_seconds: f64,
+}
+
 /// Producer-side scratch for publishing views before a renderer is borrowed.
 /// Published rows, material generations and joint palettes are shared by all
 /// ordinary cameras using the same scene publication and asset namespace.
@@ -581,7 +589,8 @@ use world_publication::ScenePublisher;
 
 impl OwnedViewExtractor {
     /// Extract one immutable render world. Cameras created from it can be drawn
-    /// after authoring advances and share the same material generations.
+    /// after authoring advances and share the same material generations. Reusing a sealed
+    /// scene generation also reuses its original sample time.
     pub fn extract_world(
         &mut self,
         frame: &myth_scene::SceneFrame<'_>,
@@ -633,7 +642,8 @@ impl OwnedViewExtractor {
 
     /// Retains the mesh data, material recipes, texture generations and scene
     /// settings selected by this publication. The renderer resolves the camera
-    /// for its own target and may consume the packet after the world advances.
+    /// for its own target and may consume the packet after the world advances. The request's
+    /// frame count labels diagnostics even when the publisher reuses an earlier world sample.
     /// Supports the detached view restrictions of [`Renderer::extract_view`],
     /// including skinning and CPU-backed morph targets. A full snapshot can cross a native thread.
     pub fn capture(
@@ -718,6 +728,7 @@ impl OwnedViewExtractor {
         Ok(OwnedViewSnapshot {
             #[cfg(feature = "rdg_bench_support")]
             extract_elapsed_ns: started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            render_tick: frame_time.frame_count,
             sample: *sample,
             world,
             inputs,
@@ -733,6 +744,7 @@ impl OwnedViewExtractor {
 pub struct OwnedViewSnapshot {
     #[cfg(feature = "rdg_bench_support")]
     extract_elapsed_ns: u64,
+    render_tick: u64,
     sample: myth_scene::CameraSample,
     world: RenderWorldFrame,
     inputs: SceneInput,
@@ -744,9 +756,10 @@ impl OwnedViewSnapshot {
         self.inputs.frame_id()
     }
 
+    /// The immutable world sample used for rendering this packet.
     #[must_use]
     pub fn frame_time(&self) -> FrameTime {
-        self.world.0.frame_time
+        self.world.sample_time()
     }
 }
 
@@ -1034,15 +1047,13 @@ impl RendererState {
         self.displaced_views = displaced;
     }
 
-    fn begin_graph(&mut self, mode: GpuDrivenMode, frame_time: FrameTime) {
+    fn begin_graph(&mut self, mode: GpuDrivenMode, residency_seconds: f64) {
         if mode != GpuDrivenMode::Off {
             self.gpu_scene_maintenance_armed = true;
         }
         if self.gpu_scene_maintenance_armed {
-            self.gpu_scene.maintain_residency(
-                &mut self.persistent_buffer_registry,
-                f64::from(frame_time.time),
-            );
+            self.gpu_scene
+                .maintain_residency(&mut self.persistent_buffer_registry, residency_seconds);
         }
         if self.gpu_scene_maintenance_armed || self.gpu_scene_capacity.has_queued_maintenance() {
             self.gpu_scene_capacity
@@ -1448,6 +1459,7 @@ impl Renderer {
         let mut pipeline_cache = PipelineCache::new();
         pipeline_cache.set_compilation_mode(self.pipeline_compilation_mode);
         self.context = Some(RendererState {
+            residency_epoch: web_time::Instant::now(),
             #[cfg(feature = "terrain")]
             terrain_runtime: crate::terrain::TerrainRenderRuntime::default(),
             wgpu_ctx,
@@ -1661,6 +1673,8 @@ impl Renderer {
     /// Compose a camera from a shared render world. Passing a SceneFrame publishes it once for
     /// this renderer and its offscreen views. Passing the RenderWorldFrame explicitly also shares
     /// that generation across independent renderers. Later edits are visible at the next extraction.
+    /// The first extraction chooses the world sample time. The supplied frame count labels this
+    /// render request even when the world was already published.
     pub fn begin_view<'a, 'f>(
         &'a mut self,
         frame: impl Into<ViewWorld<'f>>,
@@ -1677,7 +1691,7 @@ impl Renderer {
         else {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(
-                self.timeline_keys(frame.id(), view.id().as_u128(), frame_time),
+                self.timeline_keys(frame.id(), view.id().as_u128(), frame_time.frame_count),
                 "skip",
                 "ViewCameraUnavailable",
             );
@@ -1803,6 +1817,7 @@ impl Renderer {
         let packet = OwnedViewSnapshot {
             #[cfg(feature = "rdg_bench_support")]
             extract_elapsed_ns: started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+            render_tick: frame_time.frame_count,
             sample: *sample,
             world,
             inputs,
@@ -1953,7 +1968,7 @@ impl Renderer {
             attempt,
             prepared.camera,
             &packet.world,
-            packet.world.0.frame_time,
+            packet.render_tick,
             packet.inputs,
             #[cfg(feature = "terrain")]
             prepared.terrain,
@@ -1968,7 +1983,7 @@ impl Renderer {
         attempt: crate::graph::composer::ViewAttempt<'r>,
         mut camera: RenderCamera,
         world: &RenderWorldFrame,
-        frame_time: FrameTime,
+        render_tick: u64,
         inputs: SceneInput,
         #[cfg(feature = "terrain")] terrain: Option<crate::terrain::TerrainFrameSnapshot>,
         #[cfg(feature = "rdg_bench_support")] extraction: (
@@ -1982,8 +1997,12 @@ impl Renderer {
         let committed_scene = view.and_then(ViewInstance::committed_scene);
         let reset_history = view.is_some_and(|view| view.last_submitted_scene_frame().is_none());
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
-        let trace = self.timeline_keys(id, view_key, frame_time);
+        let trace = self.timeline_keys(id, view_key, render_tick);
         let state = self.context.as_mut().expect("validated snapshot target");
+        let attempt_time = RenderAttemptTime {
+            tick: render_tick,
+            residency_seconds: state.residency_epoch.elapsed().as_secs_f64(),
+        };
         state.graph_storage.clear();
         state.settle_view_rebinds();
         state.activate_view(view_key);
@@ -1993,14 +2012,14 @@ impl Renderer {
         }
         state
             .rdg_diagnostics
-            .start_renderer_attempt(frame_time.frame_count);
+            .start_renderer_attempt(attempt_time.tick);
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         state.rdg_diagnostics.attach_timeline(trace);
         #[cfg(feature = "rdg_bench_support")]
         state
             .rdg_gpu_timings
-            .poll(&state.wgpu_ctx.device, frame_time.frame_count);
-        state.begin_graph(self.settings.gpu_driven, frame_time);
+            .poll(&state.wgpu_ctx.device, render_tick);
+        state.begin_graph(self.settings.gpu_driven, attempt_time.residency_seconds);
         state.set_view_msaa(&camera);
         let frame_attempt = RdgRendererAttemptGuard::new(&state.rdg_diagnostics);
         frame_attempt.enter_phase(RdgFramePhase::Extract);
@@ -2017,7 +2036,7 @@ impl Renderer {
         state.render_frame.install_scene_inputs(
             &world.0.scene,
             &camera,
-            frame_time,
+            attempt_time.residency_seconds,
             max_extracted_light_count(&state.wgpu_ctx.device),
             self.settings.clustered_shading,
             self.settings.gpu_driven != GpuDrivenMode::Off,
@@ -2038,7 +2057,7 @@ impl Renderer {
         state.render_frame.render_state.update(
             id.scene_id(),
             &camera,
-            frame_time,
+            world.sample_time(),
             state.resource_manager.frame_index(),
             size,
         );
@@ -2066,7 +2085,8 @@ impl Renderer {
         self.compose_view(
             attempt,
             camera,
-            frame_time,
+            world.sample_time(),
+            attempt_time,
             inputs.with_owned_skeleton_membership(live_skeletons),
         )
     }
@@ -2174,7 +2194,7 @@ impl Renderer {
         ) else {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(
-                self.timeline_keys(frame.id(), view.id().as_u128(), frame_time),
+                self.timeline_keys(frame.id(), view.id().as_u128(), frame_time.frame_count),
                 "skip",
                 "PreparedViewRejected",
             );
@@ -2223,10 +2243,10 @@ impl Renderer {
         &self,
         frame: myth_scene::SceneFrameId,
         view: u128,
-        time: FrameTime,
+        render_tick: u64,
     ) -> myth_core::frame_timeline::FrameKeys {
         myth_core::frame_timeline::FrameKeys {
-            tick: Some(time.frame_count),
+            tick: Some(render_tick),
             renderer: Some(self.backend_id),
             scene: Some(frame.scene_id()),
             publication: Some(frame.publication()),
@@ -2250,7 +2270,7 @@ impl Renderer {
         let keys = self.timeline_keys(
             frame.id(),
             attempt.0.as_ref().map_or(0, |v| v.id().as_u128()),
-            frame_time,
+            frame_time.frame_count,
         );
         if self.size.0 == 0 || self.size.1 == 0 {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
@@ -2314,7 +2334,7 @@ impl Renderer {
             attempt,
             camera,
             &world,
-            frame_time,
+            frame_time.frame_count,
             inputs,
             #[cfg(feature = "terrain")]
             None,
@@ -2327,7 +2347,8 @@ impl Renderer {
         &'r mut self,
         view_attempt: crate::graph::composer::ViewAttempt<'r>,
         camera: RenderCamera,
-        frame_time: FrameTime,
+        sample_time: FrameTime,
+        attempt_time: RenderAttemptTime,
         mut scene: SceneInput,
     ) -> FrameComposer<'r> {
         let state = self
@@ -2430,7 +2451,8 @@ impl Renderer {
             scene,
             camera,
             assets,
-            frame_time,
+            frame_time: sample_time,
+            attempt_time,
 
             graph_storage: &mut state.graph_storage,
             rdg_diagnostics: &state.rdg_diagnostics,

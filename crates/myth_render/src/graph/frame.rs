@@ -2345,7 +2345,7 @@ impl RenderFrame {
         &mut self,
         inputs: &super::extracted::OwnedRenderScene,
         camera: &RenderCamera,
-        frame_time: FrameTime,
+        residency_seconds: f64,
         max_extracted_lights: usize,
         clustered_shading: crate::settings::ClusteredShadingMode,
         gpu_driven: bool,
@@ -2353,7 +2353,7 @@ impl RenderFrame {
         self.last_render_world_sync_stats = self.extracted_scene.install_owned_inputs(
             inputs,
             camera,
-            f64::from(frame_time.time),
+            residency_seconds,
             max_extracted_lights,
             gpu_driven,
         );

@@ -51,7 +51,7 @@ impl<'a> ViewWorld<'a> {
 
 pub(super) struct WorldInputs {
     pub(super) scene: OwnedRenderScene,
-    pub(super) frame_time: FrameTime,
+    sample_time: FrameTime,
     pub(super) settings: ScenePassSettings,
     pub(super) assets: Arc<ExtractedAssets>,
     pub(super) skins: FrozenSkinPoses,
@@ -70,11 +70,18 @@ impl RenderWorldFrame {
         self.0.scene.cursor().frame_id()
     }
 
+    /// World sample time sealed by the publisher for this scene generation.
+    pub fn sample_time(&self) -> FrameTime {
+        self.0.sample_time
+    }
+
     /// Samples a camera against this publication, including its original assets.
+    /// The packet attributes this request to the publication tick.
     pub fn view(&self, camera: &myth_scene::CameraSample) -> OwnedViewSnapshot {
         OwnedViewSnapshot {
             #[cfg(feature = "rdg_bench_support")]
             extract_elapsed_ns: 0,
+            render_tick: self.sample_time().frame_count,
             sample: *camera,
             world: self.clone(),
             inputs: SceneInput::new(
@@ -261,7 +268,7 @@ impl ScenePublisher {
         });
         let world = RenderWorldFrame(Arc::new(WorldInputs {
             scene,
-            frame_time,
+            sample_time: frame_time,
             settings,
             assets: Arc::new(selected),
             skins,

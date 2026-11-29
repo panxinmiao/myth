@@ -16,6 +16,8 @@ Benilla 所用的 Bevy 0.18.1 在主线程执行提取，将 RenderApp 交给渲
 
 - 显式提取使用 `OwnedViewExtractor::extract_world`。同一个 `RenderWorldFrame` 可以调用多次 `view(&camera)`。创建普通相机包只需要相机采样和这一代世界。
 - `Renderer::extract_view`、`extract_views` 和后台工作线程的普通快照共用世界提取及渲染安装逻辑。同一提取器在同一场景发布代和资源命名空间复用结果。相机的投影、裁剪、透明排序和历史按视图计算。
+- 首次成功发布时确定世界采样时钟，可用 `RenderWorldFrame::sample_time()` 读取。着色器的 `time`、`delta_time` 和普通视图的地形变形使用这份采样。同代重绘仍可传入新的 `frame_count`，用于本次请求的诊断、GPU 计时归因及地形上传额度。`world.view(camera)` 默认沿用发布时的帧号。接收端用单调时间管理资源驻留，每次有效渲染尝试推进资源帧序号，每个相机在成功提交后推进历史。
+- 父渲染器及其 `create_offscreen_view` 创建的视图共享提取器，同一个 `OwnedViewExtractor` 的 `extract_world`、`capture` 也共享各自的发布。建立独立渲染器、使用不同提取器或跨线程消费时，应传递同一份 `RenderWorldFrame` 或从它创建的视图包，以共享同一份资产。单独的 `SceneFrameId` 只标识场景发布进度。
 - 材质存储记录注册和原位编辑。每个提取器独立消费变更记录。首次提取和记录缺口会重新核对所选材质。提取遇到重叠写入时可以重试，已经交给渲染端的代继续使用原值。
 - 就绪地形页带有渲染设备的驻留信息。带地形的后台视图通过已有的只读页发布接口提取。地形和附加绘制显式提供所需资源，附加绘制从指定 `RenderWorldFrame` 取得基础网格和姿态，已选资源保持该代的版本。普通入口在世界提取结束时释放提取器的锁。
 - 普通合成入口 `begin_frame`、`begin_view` 和 `begin_prepared_view` 直接使用这一代的基础网格行表、已选资产和姿势。相机之间对材质的编辑在下一次世界提取时生效。需要随默认视图发布应用数据时，可用 `Engine::compose_frame_with` 在同一份 `SceneFrame` 采样。

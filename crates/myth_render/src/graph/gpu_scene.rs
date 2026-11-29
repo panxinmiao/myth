@@ -46,7 +46,7 @@ const GPU_SCENE_INSTANCE_BUFFER_USAGE: wgpu::BufferUsages =
 /// Real idle time after which an inactive scene domain stops occupying the
 /// shared instance table. This is deliberately time-based: a 30 Hz editor and
 /// a 4000 Hz benchmark should retain a dormant scene for the same duration.
-const GPU_SCENE_DOMAIN_IDLE_TTL_SECONDS: f64 = 1.5;
+pub(crate) const GPU_SCENE_DOMAIN_IDLE_TTL_SECONDS: f64 = 1.5;
 /// Bound the number of scene domains whose stable slots participate in one
 /// shared table scan. The current scene consumes one entry; the remaining
 /// three entries form a small deterministic LRU of dormant domains.

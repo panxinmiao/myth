@@ -215,3 +215,77 @@ fn published_debug_views_resolve_material_and_depth_on_the_receiver() {
         previous = expected;
     }
 }
+
+#[test]
+#[ignore = "requires a native GPU with indirect draws"]
+fn old_world_replay_keeps_mesh_residency_on_the_receivers_clock() {
+    use crate::graph::gpu_scene::GPU_SCENE_DOMAIN_IDLE_TTL_SECONDS;
+
+    let mut renderer = init_headless_basic_forward_gpu_renderer(GpuDrivenMode::Required);
+    assert!(
+        renderer
+            .gpu_driven_capabilities()
+            .unwrap()
+            .supports_indirect_primitives()
+    );
+    let assets = AssetServer::new();
+    let mut scene = Scene::new();
+    scene.spawn_box(1.0, 1.0, 1.0, UnlitMaterial::new(Vec4::ONE), &assets);
+    let eye = camera(0.0);
+    let mut view = ViewInstance::new();
+    let mut extractor = OwnedViewExtractor::default();
+    let mut publish = |time| {
+        extractor
+            .extract_world(
+                &scene.publish_frame(),
+                &assets,
+                FrameTime {
+                    time,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let old = publish(1_000_000.0);
+    let newer = publish(1_000_000.25);
+    let started_at = renderer
+        .context
+        .as_ref()
+        .unwrap()
+        .residency_epoch
+        .elapsed()
+        .as_secs_f64();
+    renderer
+        .begin_snapshot_view(&mut view, old.view(&eye))
+        .unwrap()
+        .render();
+    let state = renderer.context.as_ref().unwrap();
+    assert!(renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
+    assert!(state.gpu_scene.recipe_stats().retained_bytes > 0);
+
+    renderer.set_gpu_driven_mode(GpuDrivenMode::Off);
+    drop(
+        renderer
+            .begin_snapshot_view(&mut view, newer.view(&eye))
+            .unwrap(),
+    );
+    drop(
+        renderer
+            .begin_snapshot_view(&mut view, old.view(&eye))
+            .unwrap(),
+    );
+    assert_eq!(view.submission_serial(), 1);
+    let state = renderer.context.as_mut().unwrap();
+    let now = state.residency_epoch.elapsed().as_secs_f64();
+    assert!(now >= started_at);
+    if now - started_at < GPU_SCENE_DOMAIN_IDLE_TTL_SECONDS {
+        assert!(state.gpu_scene.recipe_stats().retained_bytes > 0);
+    }
+    // Advance the actual eviction pass by a full idle interval on the receiving clock.
+    // The million-second world timestamp would prevent this eviction if it rebased residency.
+    state.gpu_scene.maintain_residency(
+        &mut state.persistent_buffer_registry,
+        now + GPU_SCENE_DOMAIN_IDLE_TTL_SECONDS + 1.0,
+    );
+    assert_eq!(state.gpu_scene.recipe_stats().retained_bytes, 0);
+}
