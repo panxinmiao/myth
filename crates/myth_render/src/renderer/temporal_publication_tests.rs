@@ -26,12 +26,9 @@ impl TemporalEffect {
     }
 }
 
-#[test]
-#[ignore = "requires a native headless Vulkan GPU"]
-fn ssgi_publications_use_the_last_submitted_view_lighting() {
+fn ssgi_receiver_scene(assets: &AssetServer) -> (Scene, NodeHandle) {
     // A bright matte panel faces the gray receiver. With the environment fallback
     // at zero, a cold render cannot inject radiance from the current frame.
-    let assets = AssetServer::new();
     let mut scene = Scene::new();
     scene.bloom.set_enabled(false);
     scene.environment.set_ambient_light(Vec3::splat(0.18));
@@ -43,7 +40,7 @@ fn ssgi_publications_use_the_last_submitted_view_lighting() {
         3.5,
         0.15,
         PhysicalMaterial::new(Vec4::splat(0.75)),
-        &assets,
+        assets,
     );
     scene.edit_node(wall).set_position(0.0, 0.0, -0.25);
     let emitter = scene.spawn_box(
@@ -51,12 +48,181 @@ fn ssgi_publications_use_the_last_submitted_view_lighting() {
         2.8,
         0.16,
         PhysicalMaterial::new(Vec4::ONE).with_emissive(Vec3::new(1.0, 0.02, 0.005), 5.0),
-        &assets,
+        assets,
     );
     scene
         .edit_node(emitter)
         .set_position(-0.9, 0.0, 0.62)
         .set_rotation(glam::Quat::from_rotation_y(0.95));
+    (scene, wall)
+}
+
+#[test]
+#[ignore = "requires a native headless Vulkan GPU"]
+fn submitted_history_drift_keeps_view_output_and_restarts_ssgi() {
+    use crate::graph::core::{RenderTargetOps, TextureNodeId};
+
+    struct ClearHistory(TextureNodeId);
+    impl PassNode<'_> for ClearHistory {
+        fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
+            let color =
+                ctx.get_color_attachment(self.0, RenderTargetOps::Clear(wgpu::Color::RED), None);
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[color],
+                ..Default::default()
+            });
+        }
+    }
+
+    let assets = AssetServer::new();
+    let (mut scene, wall) = ssgi_receiver_scene(&assets);
+    TemporalEffect::Ssgi.configure(&mut scene, true, 4.0);
+    let mut renderer = init_headless_gpu_renderer(RenderPath::HighFidelity, GpuDrivenMode::Off);
+    let mut view = ViewInstance::new();
+    let mut peer = ViewInstance::new();
+    let origin = camera(0.0);
+    let eye = |x| {
+        let mut sample = camera(x);
+        sample.source_id = origin.source_id;
+        sample
+    };
+    let time = |frame_count| FrameTime {
+        frame_count,
+        ..Default::default()
+    };
+    let poses = |renderer: &Renderer| {
+        let frame = &renderer.context.as_ref().unwrap().render_frame;
+        let uniforms = frame.render_state.uniforms().read();
+        let (current, previous) = frame.extracted_scene.test_mesh_transforms(wall);
+        (
+            (uniforms.unjittered_view_projection, current),
+            (uniforms.prev_unjittered_view_projection, previous),
+        )
+    };
+    let draw = |renderer: &mut Renderer,
+                frame: &myth_scene::SceneFrame<'_>,
+                view: &mut ViewInstance,
+                eye: &CameraSample,
+                tick| {
+        let output = renderer
+            .begin_view(frame, view, eye, &assets, time(tick))
+            .unwrap()
+            .render_with_output()
+            .unwrap();
+        assert!(renderer.is_output_current(output));
+        let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
+        assert!(diagnostics.queue_submitted());
+        assert_eq!(diagnostics.outcome(), RdgAttemptOutcome::Submitted);
+        (output, renderer.readback_pixels().unwrap())
+    };
+    let first = scene.publish_frame();
+    draw(&mut renderer, &first, &mut peer, &origin, 1);
+    let (baseline, first_pixels) = draw(&mut renderer, &first, &mut view, &origin, 1);
+    let baseline_pose = poses(&renderer).0;
+    drop(first);
+
+    scene.edit_node(wall).set_position(-0.4, 0.0, -0.25);
+    let canceled = scene.publish_frame();
+    assert!(
+        renderer
+            .begin_view(&canceled, &mut view, &eye(-0.5), &assets, time(2))
+            .unwrap()
+            .with_forced_surface_acquisition_failure(RdgSurfaceAcquireFailure::Timeout)
+            .render_with_output()
+            .is_none()
+    );
+    let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
+    assert!(!diagnostics.queue_submitted());
+    assert_eq!(
+        diagnostics.outcome(),
+        RdgAttemptOutcome::SurfaceAcquisitionFailed(RdgSurfaceAcquireFailure::Timeout)
+    );
+    assert_eq!(view.output(), Some(baseline));
+    assert!(renderer.is_output_current(baseline));
+    drop(canceled);
+
+    // Replanning a bank leaves its texture usable but supersedes the commit token.
+    // The stale writer and the real SSGI passes all enter the same GPU submission.
+    let histories = &mut renderer.context.as_mut().unwrap().history_registry;
+    let set = histories.create_set();
+    let desc = TextureDesc::new_2d(
+        1,
+        1,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    let stale = histories.plan_set(set, [desc], 1, false);
+    let _ = histories.plan_set(set, [desc], 2, false);
+    scene.edit_node(wall).set_position(0.04, 0.0, -0.25);
+    let frame = scene.publish_frame();
+    let final_eye = eye(0.1);
+    let submitted = renderer
+        .begin_view(&frame, &mut view, &final_eye, &assets, time(3))
+        .unwrap()
+        .add_custom_pass(HookStage::AfterPostProcess, |graph, blackboard| {
+            let target = graph.import_persistent_texture("Superseded history", stale.next[0]);
+            graph.add_pass("Clear superseded history", |builder| {
+                builder.write_texture(target);
+                builder.mark_side_effect();
+                (ClearHistory(target), ())
+            });
+            graph.register_history_commit(stale.commit, &[target]);
+            blackboard
+        })
+        .render_with_output()
+        .unwrap();
+    let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
+    assert!(diagnostics.queue_submitted());
+    assert_eq!(
+        diagnostics.outcome(),
+        RdgAttemptOutcome::PostSubmitPublicationFailed(
+            RdgPostSubmitPublicationFailure::HistoryStateDrift
+        )
+    );
+    assert_eq!(submitted.scene_frame, frame.id());
+    assert_eq!(submitted.submission_serial, baseline.submission_serial + 1);
+    assert_eq!(view.output(), Some(submitted));
+    assert!(renderer.is_output_current(submitted));
+    assert!(changed_pixels(&first_pixels, &renderer.readback_pixels().unwrap()) > 0);
+    let (submitted_pose, previous) = poses(&renderer);
+    assert_eq!(previous, baseline_pose);
+    assert_ne!(submitted_pose.0, baseline_pose.0);
+    assert_ne!(submitted_pose.1, baseline_pose.1);
+
+    let (recovered, recovery_pixels) = draw(&mut renderer, &frame, &mut view, &final_eye, 4);
+    assert_eq!(recovered.submission_serial, submitted.submission_serial + 1);
+    assert_eq!(poses(&renderer).1, submitted_pose);
+    let (_, cold) = draw(
+        &mut renderer,
+        &frame,
+        &mut ViewInstance::new(),
+        &final_eye,
+        4,
+    );
+    assert_eq!(
+        changed_pixels(&cold, &recovery_pixels),
+        0,
+        "failed SSGI history must start cold"
+    );
+    let (peer_output, peer_pixels) = draw(&mut renderer, &frame, &mut peer, &final_eye, 4);
+    assert_eq!(peer_output.submission_serial, 2);
+    assert!(
+        changed_pixels(&cold, &peer_pixels) > 0,
+        "the other view's submitted lighting survives"
+    );
+    let (warm, rebuilt) = draw(&mut renderer, &frame, &mut view, &final_eye, 5);
+    assert_eq!(warm.submission_serial, recovered.submission_serial + 1);
+    assert!(
+        changed_pixels(&cold, &rebuilt) > 0,
+        "SSGI uses the recovered frame's lighting"
+    );
+}
+
+#[test]
+#[ignore = "requires a native headless Vulkan GPU"]
+fn ssgi_publications_use_the_last_submitted_view_lighting() {
+    let assets = AssetServer::new();
+    let (scene, _) = ssgi_receiver_scene(&assets);
     check_temporal_publication(
         TemporalEffect::Ssgi,
         scene,

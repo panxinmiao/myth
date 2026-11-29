@@ -746,17 +746,21 @@ mod terrain_gpu {
             let before = peak_height(&renderer, &scene, &assets);
             let mut producer = OwnedViewExtractor::default();
             producer.enable_scene_stream();
-            let earlier = scene.publish_frame();
-            let camera_sample = earlier.scene().camera(camera).unwrap().sample();
+            let first = scene.publish_frame();
+            let camera_sample = first.scene().camera(camera).unwrap().sample();
             let mut reference = ReferenceView::new(&renderer, camera_sample, &assets);
-            let old_id = earlier.id();
-            let old_expected = reference.draw(&mut renderer, &earlier, phase, &[]);
+            let old_expected = reference.draw(&mut renderer, &first, phase, &[]);
+            drop(first);
             let old_material_bytes = renderer.terrain_stats().gpu_material_bytes;
             let phase_bytes = renderer.terrain_stats().morphing_pages as u64
                 * std::mem::size_of::<myth_resources::material::TerrainPbrUniforms>() as u64;
             assert!(phase_bytes > 0);
             let ready = renderer.publish_ready_terrain().unwrap();
             let tick = phase + 12;
+            // The renderer samples the next morph time on a new publication. The
+            // delayed extractor still selects A's ready pages for the same placement.
+            let shared_frame = scene.publish_frame();
+            let old_id = shared_frame.id();
             let (new_expected, advanced, [old_phase, oldest]) = std::thread::scope(|scope| {
                 let (world, receive) =
                     std::sync::mpsc::sync_channel::<myth_scene::SceneFrame<'_>>(0);
@@ -791,9 +795,9 @@ mod terrain_gpu {
                     })
                 });
                 // Only the ready pages protect A when the renderer actually draws B.
-                let new_expected = reference.draw(&mut renderer, &earlier, tick, &[]);
+                let new_expected = reference.draw(&mut renderer, &shared_frame, tick, &[]);
                 let advanced = renderer.terrain_stats();
-                world.send(earlier).unwrap();
+                world.send(shared_frame).unwrap();
                 // The world now belongs to the producer. Both threads can do real
                 // work without sharing a Renderer or waiting to borrow it back.
                 let mut empty = Scene::new();
