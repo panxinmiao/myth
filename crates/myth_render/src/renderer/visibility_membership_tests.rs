@@ -76,7 +76,7 @@ fn visibility_membership_freezes_only_active_rows_and_assets() {
     assert_eq!(consumer.render_items[1].node_handle, next);
     assert_eq!(
         consumer.render_items[1].world_matrix,
-        consumer.render_items[1].prev_world_matrix
+        consumer.previous_world_matrix(1).unwrap()
     );
 }
 

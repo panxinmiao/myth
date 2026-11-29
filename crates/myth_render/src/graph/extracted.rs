@@ -253,9 +253,6 @@ pub struct ExtractedRenderItem {
     /// World transform matrix (64 bytes)
     pub world_matrix: Mat4,
 
-    /// Previous frame's world transform matrix (64 bytes)
-    pub prev_world_matrix: Mat4,
-
     /// Geometry handle (8 bytes)
     pub geometry: GeometryHandle,
     /// Material handle (8 bytes)
@@ -495,7 +492,6 @@ pub struct ExtractedScene {
     render_world_changed_sources: Vec<RenderWorldSourceUpdate>,
     render_world_inserted_items: Vec<ExtractedRenderItem>,
     render_world_removed_indices: Vec<usize>,
-    submitted_previous_scratch: FxHashMap<NodeHandle, Mat4>,
     /// Unique-material transaction scratch. It is cleared only when render
     /// items are actually refreshed, so a static warm frame remains O(1).
     material_fact_scratch: MaterialFactScratch,
@@ -734,65 +730,68 @@ struct OwnedWorldHistory {
 }
 
 impl OwnedRenderScenePublication {
-    /// Project the last successful submission onto this publication's source addresses.
-    fn rows_for_view(
+    /// Compare stable node identities against the last successful submission.
+    fn update_view_motion(
         &self,
-        previous: Option<&Self>,
+        submitted: Option<&Self>,
         delta: Option<&OwnedRenderSceneDelta>,
-        moving: &mut FxHashSet<NodeHandle>,
-        workload: &mut GpuDrivenWorkloadSynopsis,
-    ) -> (RenderRows, usize) {
-        let mut rows = RenderRows::published(&self.rows);
-        let Some(previous) = previous else {
-            moving.clear();
-            return (rows, 0);
+        motion: &mut FxHashMap<NodeHandle, Mat4>,
+    ) -> usize {
+        let Some(submitted) = submitted else {
+            motion.clear();
+            return 0;
         };
         let mut examined = 0;
-        let mut apply_previous = |index: usize| {
+        let mut compare = |index: usize, motion: &mut FxHashMap<NodeHandle, Mat4>| {
             examined += 1;
-            let item = &rows[index];
-            let node = item.node_handle;
-            let old = previous.source_index.get(&node)?;
-            let pose = previous.rows.get(old.index())?.world_matrix;
-            if pose == item.world_matrix {
-                return None;
+            let item = self.rows.get(index).expect("published source");
+            let previous = submitted
+                .source_index
+                .get(&item.node_handle)
+                .and_then(|source| submitted.rows.get(source.index()));
+            if let Some(old) = previous
+                && old.world_matrix != item.world_matrix
+            {
+                motion.insert(item.node_handle, old.world_matrix);
+            } else {
+                motion.remove(&item.node_handle);
             }
-            workload.account_previous_transform(item, pose);
-            rows[index].prev_world_matrix = pose;
-            Some(node)
         };
         if let Some(delta) = delta {
-            // Unsubmitted motion survives an unchanged or dropped view. Insertions
-            // can bring a previously submitted node back at a different address.
-            moving.extend(
-                delta
-                    .changes
-                    .iter()
-                    .filter(|c| c.flags.contains(RenderWorldChangeFlags::TRANSFORM))
-                    .map(|c| c.node),
-            );
             if let Some(layout) = &delta.membership {
-                moving.extend(layout.added.iter().map(|source| {
-                    self.rows
-                        .get(source.index())
-                        .expect("published source")
-                        .node_handle
-                }));
+                for &(_, node) in &layout.removed {
+                    motion.remove(&node);
+                }
+                for source in &layout.added {
+                    compare(source.index(), motion);
+                }
             }
-            moving.retain(|node| {
-                self.source_index
-                    .get(node)
-                    .is_some_and(|source| apply_previous(source.index()).is_some())
-            });
+            for change in &delta.changes {
+                if change.flags.contains(RenderWorldChangeFlags::TRANSFORM) {
+                    compare(change.source.index(), motion);
+                }
+            }
         } else {
-            moving.clear();
-            moving.extend(
-                self.rows
-                    .different_rows(&previous.rows)
-                    .filter_map(apply_previous),
-            );
+            motion.clear();
+            for index in self.rows.different_rows(&submitted.rows) {
+                compare(index, motion);
+            }
         }
-        (rows, examined)
+        examined
+    }
+
+    fn view_workload(&self, motion: &FxHashMap<NodeHandle, Mat4>) -> GpuDrivenWorkloadSynopsis {
+        let mut workload = self.workload;
+        workload.transform_changed_count = motion.len().try_into().unwrap_or(u32::MAX);
+        for (node, previous) in motion {
+            if !previous.is_finite() {
+                let source = self.source_index[node];
+                workload.exclude_invalid_previous(
+                    self.rows.get(source.index()).expect("published source"),
+                );
+            }
+        }
+        workload
     }
 }
 
@@ -939,7 +938,6 @@ impl ExtractedScene {
             render_world_changed_sources: Vec::new(),
             render_world_inserted_items: Vec::new(),
             render_world_removed_indices: Vec::new(),
-            submitted_previous_scratch: FxHashMap::default(),
             origin_token: None,
             material_fact_scratch: MaterialFactScratch::default(),
             submitted_world_history: SubmittedWorldHistoryMarker::default(),
@@ -1003,7 +1001,6 @@ impl ExtractedScene {
             render_world_changed_sources: Vec::new(),
             render_world_inserted_items: Vec::new(),
             render_world_removed_indices: Vec::new(),
-            submitted_previous_scratch: FxHashMap::default(),
             origin_token: None,
             material_fact_scratch: MaterialFactScratch::default(),
             submitted_world_history: SubmittedWorldHistoryMarker::default(),
@@ -1221,15 +1218,10 @@ impl ExtractedScene {
 
         match render_world_plan {
             RenderWorldSyncPlan::FullRebuild(reason) => {
-                self.submitted_previous_scratch.clear();
-                if view.is_some() && self.render_world.owns_scene(scene_id) {
-                    self.submitted_previous_scratch.extend(
-                        self.render_items
-                            .iter()
-                            .map(|item| (item.node_handle, item.prev_world_matrix)),
-                    );
-                }
-                self.render_items.authored_mut().clear();
+                self.clear_rows_for_rebuild(
+                    scene,
+                    view.is_some() && self.render_world.owns_scene(scene_id),
+                );
                 let previous_sources = self.render_world.source_index();
                 let known_node_upper_bound = previous_sources
                     .len()
@@ -1266,7 +1258,6 @@ impl ExtractedScene {
                         capture_gpu_driven_facts,
                         scene,
                         assets,
-                        &self.submitted_previous_scratch,
                         nodes.map(|node| (node, scene.meshes.get(node))),
                     )
                 } else {
@@ -1276,7 +1267,6 @@ impl ExtractedScene {
                         capture_gpu_driven_facts,
                         scene,
                         assets,
-                        &self.submitted_previous_scratch,
                     )
                 };
                 self.render_items
@@ -1463,7 +1453,6 @@ impl ExtractedScene {
                                         material_facts,
                                         capture_gpu_driven_facts,
                                         None,
-                                        None,
                                     )
                                 {
                                     self.render_world_inserted_items.push(item);
@@ -1528,7 +1517,6 @@ impl ExtractedScene {
                         material,
                         material_facts,
                         capture_gpu_driven_facts,
-                        view.map(|_| previous_item.prev_world_matrix),
                         previous_item.morph.as_ref(),
                     ) else {
                         if refresh_membership {
@@ -1568,6 +1556,13 @@ impl ExtractedScene {
                     }
                     if !render_item_fixed_state_eq(&previous_item, &next_item) {
                         change_flags.insert(RenderWorldChangeFlags::FIXED_STATE);
+                    }
+                    if view.is_some() {
+                        self.render_world.track_transform(
+                            node_handle,
+                            previous_item.world_matrix,
+                            next_item.world_matrix,
+                        );
                     }
                     self.render_items[source.index()] = next_item;
                     if !change_flags.is_empty() {
@@ -1621,22 +1616,13 @@ impl ExtractedScene {
                 }
 
                 if structural_fallback {
-                    self.submitted_previous_scratch.clear();
-                    if view.is_some() {
-                        self.submitted_previous_scratch.extend(
-                            self.render_items
-                                .iter()
-                                .map(|item| (item.node_handle, item.prev_world_matrix)),
-                        );
-                    }
-                    self.render_items.authored_mut().clear();
+                    self.clear_rows_for_rebuild(scene, view.is_some());
                     let extraction = Self::extract_render_items(
                         self.render_items.authored_mut(),
                         &mut self.material_fact_scratch,
                         capture_gpu_driven_facts,
                         scene,
                         assets,
-                        &self.submitted_previous_scratch,
                     );
                     self.render_items
                         .authored_mut()
@@ -1714,7 +1700,7 @@ impl ExtractedScene {
             .is_some_and(|previous| previous != origin_token)
         {
             self.render_world
-                .reset_coordinate_history(&mut self.render_items);
+                .reset_coordinate_history(&self.render_items);
         }
         self.origin_token = Some(origin_token);
         self.gpu_driven_synopsis = if capture_gpu_driven_facts {
@@ -1744,30 +1730,26 @@ impl ExtractedScene {
         }
         stats.submitted_history_settled =
             u32::try_from(submitted_history_settled).unwrap_or(u32::MAX);
-        stats.retained_bytes =
-            stats
-                .retained_bytes
-                .saturating_add(self.render_world_pending.capacity().saturating_mul(
-                    std::mem::size_of::<NodeHandle>()
-                        + std::mem::size_of::<myth_scene::SceneMutationFlags>(),
-                ))
-                .saturating_add(
-                    self.render_world_hierarchy_stack
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<NodeHandle>()),
-                )
-                .saturating_add(self.render_world_ordered_changes.capacity().saturating_mul(
-                    std::mem::size_of::<(NodeHandle, myth_scene::SceneMutationFlags)>(),
-                ))
-                .saturating_add(
-                    self.render_world_changed_sources
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<RenderWorldSourceUpdate>()),
-                )
-                .saturating_add(self.submitted_previous_scratch.capacity().saturating_mul(
-                    std::mem::size_of::<NodeHandle>() + std::mem::size_of::<Mat4>(),
-                ))
-                .saturating_add(self.material_fact_scratch.retained_bytes());
+        stats.retained_bytes = stats
+            .retained_bytes
+            .saturating_add(self.render_world_pending.capacity().saturating_mul(
+                std::mem::size_of::<NodeHandle>()
+                    + std::mem::size_of::<myth_scene::SceneMutationFlags>(),
+            ))
+            .saturating_add(
+                self.render_world_hierarchy_stack
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<NodeHandle>()),
+            )
+            .saturating_add(self.render_world_ordered_changes.capacity().saturating_mul(
+                std::mem::size_of::<(NodeHandle, myth_scene::SceneMutationFlags)>(),
+            ))
+            .saturating_add(
+                self.render_world_changed_sources
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<RenderWorldSourceUpdate>()),
+            )
+            .saturating_add(self.material_fact_scratch.retained_bytes());
         stats
     }
 
@@ -1982,9 +1964,6 @@ impl ExtractedScene {
         if repeat {
             let settled_workload =
                 previous_submission.and(gpu_driven.then_some(publication.workload));
-            if previous_submission.is_some_and(|count| count != 0) {
-                self.render_items = RenderRows::published(&publication.rows);
-            }
             self.render_world
                 .reuse_published_rows(&self.render_items, settled_workload);
         } else {
@@ -1994,23 +1973,19 @@ impl ExtractedScene {
                 .as_ref()
                 .filter(|(origin, _)| *origin == inputs.origin)
                 .map(|(_, publication)| publication.as_ref());
-            let mut workload = publication.workload;
-            let (rows, examined) = publication.rows_for_view(
-                previous,
-                delta,
-                self.render_world.history_nodes_mut(),
-                &mut workload,
-            );
-            self.render_items = rows;
+            let motion = self.render_world.previous_transforms_mut();
+            let examined = publication.update_view_motion(previous, delta, motion);
+            let workload = if gpu_driven {
+                publication.view_workload(motion)
+            } else {
+                GpuDrivenWorkloadSynopsis::default()
+            };
+            self.render_items = RenderRows::published(&publication.rows);
             self.render_world.install_published_rows(
                 &self.render_items,
                 publication,
                 delta,
-                if gpu_driven {
-                    workload
-                } else {
-                    GpuDrivenWorkloadSynopsis::default()
-                },
+                workload,
                 examined,
             );
         }
@@ -2169,7 +2144,7 @@ impl ExtractedScene {
         let cursor = self.submitted_world_history.take()?;
         let Some(settled) = self
             .render_world
-            .commit_submitted_history(cursor, &mut self.render_items)
+            .commit_submitted_history(cursor, &self.render_items)
         else {
             // A stale or cross-domain marker must never settle the current
             // authority. Drop the derived cache so the following extraction
@@ -2283,6 +2258,30 @@ impl ExtractedScene {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_mesh_transforms(&self, node: NodeHandle) -> (Mat4, Mat4) {
+        let index = self
+            .render_world
+            .source_for_node(node)
+            .expect("mesh source")
+            .index();
+        (
+            self.render_items[index].world_matrix,
+            self.previous_world_matrix(index).unwrap(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_previous_world(&mut self, index: usize, previous: Mat4) {
+        let item = &self.render_items[index];
+        let motion = self.render_world.previous_transforms_mut();
+        if previous == item.world_matrix {
+            motion.remove(&item.node_handle);
+        } else {
+            motion.insert(item.node_handle, previous);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn mark_test_source_change(
         &mut self,
         source: crate::graph::frame::ExtractedSourceId,
@@ -2315,7 +2314,6 @@ impl ExtractedScene {
         self.render_world_changed_sources.shrink_to_fit();
         self.render_world_inserted_items.shrink_to_fit();
         self.render_world_removed_indices.shrink_to_fit();
-        self.submitted_previous_scratch.shrink_to_fit();
         self.material_fact_scratch.shrink_to_fit();
         self.render_world_scratch_underutilized_frames = 0;
     }
@@ -2327,7 +2325,6 @@ impl ExtractedScene {
             || vec_underutilized(&self.render_world_changed_sources)
             || vec_underutilized(&self.render_world_inserted_items)
             || vec_underutilized(&self.render_world_removed_indices)
-            || map_underutilized(&self.submitted_previous_scratch)
             || self.material_fact_scratch.is_underutilized();
         if !underutilized {
             self.render_world_scratch_underutilized_frames = 0;
@@ -2357,7 +2354,6 @@ impl ExtractedScene {
         capture_gpu_driven_facts: bool,
         scene: &Scene,
         assets: &AssetServer,
-        submitted_previous: &FxHashMap<NodeHandle, Mat4>,
     ) -> RenderItemExtractionStatus {
         Self::extract_render_item_candidates(
             render_items,
@@ -2365,7 +2361,6 @@ impl ExtractedScene {
             capture_gpu_driven_facts,
             scene,
             assets,
-            submitted_previous,
             scene.meshes.iter().map(|(node, mesh)| (node, Some(mesh))),
         )
     }
@@ -2376,7 +2371,6 @@ impl ExtractedScene {
         capture_gpu_driven_facts: bool,
         scene: &'scene Scene,
         assets: &AssetServer,
-        submitted_previous: &FxHashMap<NodeHandle, Mat4>,
         candidates: impl IntoIterator<Item = (NodeHandle, Option<&'scene myth_resources::mesh::Mesh>)>,
     ) -> RenderItemExtractionStatus {
         material_facts.begin();
@@ -2408,7 +2402,6 @@ impl ExtractedScene {
                 status.has_unstable_authority = true;
                 continue;
             };
-            let previous = submitted_previous.get(&node_handle).copied();
             if let Some(item) = extract_render_item(
                 scene,
                 node_handle,
@@ -2418,7 +2411,6 @@ impl ExtractedScene {
                 material,
                 facts,
                 capture_gpu_driven_facts,
-                previous,
                 None,
             ) {
                 render_items.push(item);
@@ -2430,6 +2422,23 @@ impl ExtractedScene {
             }
         }
         status
+    }
+
+    fn clear_rows_for_rebuild(&mut self, scene: &Scene, preserve_motion: bool) {
+        if preserve_motion {
+            for item in self.render_items.authored() {
+                if let Some(node) = scene.node(item.node_handle) {
+                    self.render_world.track_transform(
+                        item.node_handle,
+                        item.world_matrix,
+                        Mat4::from(node.transform.world_matrix),
+                    );
+                }
+            }
+        } else {
+            self.render_world.previous_transforms_mut().clear();
+        }
+        self.render_items.authored_mut().clear();
     }
 
     /// Advance view deformation history for draw resources consumed by a submitted
@@ -2484,6 +2493,22 @@ impl ExtractedScene {
         }
     }
 
+    /// Last successfully submitted model transform for this view and draw source.
+    /// A stationary or newly observed source uses its current transform.
+    pub fn previous_world_matrix(&self, index: usize) -> Option<Mat4> {
+        self.render_item(index)
+            .map(|item| self.previous_world_for(index, item))
+    }
+
+    pub(crate) fn previous_world_for(&self, index: usize, item: &ExtractedRenderItem) -> Mat4 {
+        // The procedural suffix has independent draw transforms, even if its owner
+        // also has a mesh. Companion draws after that suffix use their source mesh.
+        if (self.render_world.source_index().len()..self.render_items.len()).contains(&index) {
+            return item.world_matrix;
+        }
+        self.render_world.previous_world(item)
+    }
+
     pub(crate) fn register_transparent_companions(
         &mut self,
         assets: &AssetServer,
@@ -2532,16 +2557,10 @@ impl ExtractedScene {
         &mut self,
         mut companions: Vec<ExtractedRenderItem>,
     ) {
-        // Owned view installation resolves previous transforms for the
-        // destination view after asset sealing. Share that same history.
-        companions.retain_mut(|companion| {
-            let Some(base) = self.render_world.source_for_node(companion.node_handle)
-                .and_then(|source| self.render_items.get(source.index()))
-            else {
-                return false;
-            };
-            companion.prev_world_matrix = base.prev_world_matrix;
-            true
+        companions.retain(|item| {
+            self.render_world
+                .source_for_node(item.node_handle)
+                .is_some()
         });
         self.transparent_companions = companions;
     }
@@ -2699,7 +2718,6 @@ fn extract_render_item(
     material: &AssetEntry<Material>,
     material_facts: CoherentMaterialFacts,
     capture_gpu_driven_facts: bool,
-    submitted_previous: Option<Mat4>,
     previous_morph: Option<&Arc<ExtractedMorph>>,
 ) -> Option<ExtractedRenderItem> {
     if !mesh.visible || !node.visible {
@@ -2708,10 +2726,6 @@ fn extract_render_item(
 
     let node_world = node.transform.world_matrix;
     let world_matrix = Mat4::from(node_world);
-    // A newly observed source has no submitted render history. Starting it at
-    // current avoids a spurious first-frame velocity. Existing sources retain
-    // the RenderWorld-owned baseline even across a conservative full rebuild.
-    let prev_world_matrix = submitted_previous.unwrap_or(world_matrix);
     let skeleton_key = scene
         .skins
         .get(node_handle)
@@ -2764,7 +2778,6 @@ fn extract_render_item(
     let mut item = ExtractedRenderItem {
         node_handle,
         world_matrix,
-        prev_world_matrix,
         geometry: mesh.geometry,
         material: mesh.material,
         geometry_asset_version: geometry.version,
@@ -3186,7 +3199,12 @@ mod tests {
             let item = &consumer.render_items[0];
             assert_eq!(item.world_matrix.w_axis.x.to_bits(), current.to_bits());
             assert_eq!(
-                item.prev_world_matrix.w_axis.x.to_bits(),
+                consumer
+                    .previous_world_matrix(0)
+                    .unwrap()
+                    .w_axis
+                    .x
+                    .to_bits(),
                 previous.to_bits()
             );
         };
@@ -3257,8 +3275,8 @@ mod tests {
             packet
         };
         let pose = |consumer: &ExtractedScene, node| {
-            let row = consumer.row_for_node(node).unwrap();
-            (row.world_matrix.w_axis.x, row.prev_world_matrix.w_axis.x)
+            let (current, previous) = consumer.test_mesh_transforms(node);
+            (current.w_axis.x, previous.w_axis.x)
         };
         scene.edit_node(first).set_position(1.0, 0.0, 0.0);
         let first_frame = next(&mut scene);
@@ -3369,6 +3387,71 @@ mod tests {
         let oldest = capture(&mut scene);
         let idle = capture(&mut scene);
         assert_eq!(shared_rows(&oldest, &idle), nodes.len());
+        // One moving mesh must not privatize its page for either camera.
+        let camera = test_camera();
+        let mut moving_view = ExtractedScene::new();
+        let mut new_view = ExtractedScene::new();
+        moving_view.install_owned_inputs(&idle, &camera, 0.0, 16, true);
+        moving_view.mark_world_history_submitted();
+        scene.edit_node(nodes[1]).set_position(1.0, 0.0, 0.0);
+        let single = capture(&mut scene);
+        for (view, expected_previous, entries) in
+            [(&mut moving_view, 0.0, 1), (&mut new_view, 1.0, 0)]
+        {
+            view.install_owned_inputs(&single, &camera, 0.0, 16, true);
+            assert_eq!(
+                view.previous_world_matrix(1).unwrap().w_axis.x,
+                expected_previous
+            );
+            assert_eq!(view.render_world.previous_transforms_mut().len(), entries);
+            assert!(
+                view.render_items
+                    .iter()
+                    .enumerate()
+                    .all(|(i, row)| std::ptr::eq(row, single.items.rows.get(i).unwrap()))
+            );
+        }
+        #[cfg(feature = "terrain")]
+        {
+            // All three draws have the same owner. Only the companion follows the mesh.
+            let mesh = moving_view.render_items[1].clone();
+            let procedural_pose = glam::Mat4::from_translation(Vec3::Y);
+            let local_index = moving_view.render_items.len();
+            moving_view.append_terrain(crate::terrain::TerrainFrameSnapshot {
+                items: vec![super::ExtractedRenderItem {
+                    world_matrix: procedural_pose,
+                    ..mesh.clone()
+                }],
+                ..Default::default()
+            });
+            moving_view.install_captured_transparent_companions(vec![mesh]);
+            assert_eq!(
+                moving_view.previous_world_matrix(local_index),
+                Some(procedural_pose)
+            );
+            assert_eq!(
+                moving_view.previous_world_matrix(local_index + 1),
+                moving_view.previous_world_matrix(1)
+            );
+        }
+        let retry = capture(&mut scene);
+        moving_view.install_owned_inputs(&retry, &camera, 0.0, 16, true);
+        assert_eq!(moving_view.previous_world_matrix(1).unwrap().w_axis.x, 0.0);
+        moving_view.mark_world_history_submitted();
+        let settled = moving_view.install_owned_inputs(&retry, &camera, 0.0, 16, true);
+        assert_eq!(settled.submitted_history_settled, 1);
+        assert_eq!(moving_view.previous_world_matrix(1).unwrap().w_axis.x, 1.0);
+        assert!(
+            moving_view
+                .render_world
+                .previous_transforms_mut()
+                .is_empty()
+        );
+        assert!(std::ptr::eq(
+            &moving_view.render_items[1],
+            single.items.rows.get(1).unwrap()
+        ));
+
         for &i in &[0, 1, 128] {
             scene.edit_node(nodes[i]).set_position(2.0, 0.0, 0.0);
         }
@@ -3403,7 +3486,7 @@ mod tests {
                 let item = &cold.render_items[i];
                 assert_eq!(item.node_handle, nodes[i]);
                 assert_eq!(item.world_matrix.w_axis.x, x);
-                assert_eq!(item.prev_world_matrix, item.world_matrix);
+                assert_eq!(cold.previous_world_matrix(i), Some(item.world_matrix));
             }
         }
     }
@@ -4003,12 +4086,12 @@ mod tests {
         assert!(extracted.shadow_caster_bounds_union().unwrap().max.x < before.max.x);
         assert_eq!(extracted.render_items[0].node_handle, retained);
         assert_eq!(
-            extracted.render_items[0].prev_world_matrix,
+            extracted.previous_world_matrix(0).unwrap(),
             super::Mat4::IDENTITY
         );
         assert_eq!(extracted.render_items[1].node_handle, added);
         assert_eq!(
-            extracted.render_items[1].prev_world_matrix,
+            extracted.previous_world_matrix(1).unwrap(),
             extracted.render_items[1].world_matrix
         );
         #[cfg(not(target_arch = "wasm32"))]
@@ -4049,7 +4132,7 @@ mod tests {
             .expect("descendant mesh source missing");
         // Allow only rounding at this unit-scale parent/child composition.
         assert!((item.world_matrix.w_axis.x - 3.0).abs() <= 3.0 * f32::EPSILON);
-        assert!(item.prev_world_matrix.w_axis.x.abs() <= f32::EPSILON);
+        assert!(extracted.test_mesh_transforms(child).1.w_axis.x.abs() <= f32::EPSILON);
 
         // Skinned sources also depend on their root-bone branch, even when
         // that branch is a sibling of the mesh instead of its ancestor.
@@ -4390,13 +4473,19 @@ mod tests {
             panic!("expected two visible render items");
         };
         assert_eq!(retained_item.node_handle, retained);
-        assert_eq!(retained_item.prev_world_matrix, super::Mat4::IDENTITY);
+        assert_eq!(
+            extracted.previous_world_matrix(0).unwrap(),
+            super::Mat4::IDENTITY
+        );
         assert_eq!(
             retained_item.world_matrix.w_axis.x.to_bits(),
             3.0_f32.to_bits()
         );
         assert_eq!(restored_item.node_handle, restored);
-        assert_eq!(restored_item.prev_world_matrix, restored_item.world_matrix);
+        assert_eq!(
+            extracted.previous_world_matrix(1).unwrap(),
+            restored_item.world_matrix
+        );
         assert_eq!(
             extracted
                 .render_world
@@ -4584,8 +4673,9 @@ mod tests {
         scene.edit_node(node).set_position(5.0, 0.0, 0.0);
         extract(&mut extracted, &mut scene, &assets);
         assert_eq!(
-            extracted.render_items[0]
-                .prev_world_matrix
+            extracted
+                .previous_world_matrix(0)
+                .unwrap()
                 .w_axis
                 .x
                 .to_bits(),
@@ -4607,8 +4697,9 @@ mod tests {
             RenderWorldFullRebuildReason::AssetAuthorityDrift
         );
         assert_eq!(
-            extracted.render_items[0]
-                .prev_world_matrix
+            extracted
+                .previous_world_matrix(0)
+                .unwrap()
                 .w_axis
                 .x
                 .to_bits(),
@@ -4623,8 +4714,9 @@ mod tests {
         let submitted = extract(&mut extracted, &mut scene, &assets);
         assert_eq!(submitted.submitted_history_settled, 1);
         assert_eq!(
-            extracted.render_items[0]
-                .prev_world_matrix
+            extracted
+                .previous_world_matrix(0)
+                .unwrap()
                 .w_axis
                 .x
                 .to_bits(),
@@ -4642,8 +4734,9 @@ mod tests {
 
         extract(&mut extracted, &mut scene_a, &assets_a);
         assert_eq!(
-            extracted.render_items[0]
-                .prev_world_matrix
+            extracted
+                .previous_world_matrix(0)
+                .unwrap()
                 .w_axis
                 .x
                 .to_bits(),
@@ -4651,8 +4744,9 @@ mod tests {
         );
         extract(&mut extracted, &mut scene_b, &assets_b);
         assert_eq!(
-            extracted.render_items[0]
-                .prev_world_matrix
+            extracted
+                .previous_world_matrix(0)
+                .unwrap()
                 .w_axis
                 .x
                 .to_bits(),
@@ -4663,8 +4757,9 @@ mod tests {
         assert_eq!(restored.items_reused, 1);
         assert_eq!(restored.resident_domain_count, 2);
         assert_eq!(
-            extracted.render_items[0]
-                .prev_world_matrix
+            extracted
+                .previous_world_matrix(0)
+                .unwrap()
                 .w_axis
                 .x
                 .to_bits(),

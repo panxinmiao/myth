@@ -117,7 +117,8 @@ fn draw(
         // Inspect the canonical table consumed by Patch/Cull, rather than
         // validating only the CPU extraction record that precedes it.
         let state = renderer.context.as_ref().unwrap();
-        for item in state.render_frame.extracted_scene.render_items.iter() {
+        let scene = &state.render_frame.extracted_scene;
+        for (index, item) in scene.render_items.iter().enumerate() {
             let id = state
                 .gpu_scene
                 .instance_id(frame.scene().id(), item.node_handle)
@@ -129,7 +130,10 @@ fn draw(
             assert_eq!(record.world_matrix, item.world_matrix.to_cols_array_2d());
             assert_eq!(
                 record.previous_world_matrix,
-                item.prev_world_matrix.to_cols_array_2d()
+                scene
+                    .previous_world_matrix(index)
+                    .unwrap()
+                    .to_cols_array_2d()
             );
             assert_eq!(record.metadata[2], frame.scene().id());
         }
@@ -145,17 +149,13 @@ fn executed(renderer: &Renderer, name: &str) -> bool {
 }
 
 fn object_matrices(renderer: &Renderer, node: NodeHandle) -> (Mat4, Mat4) {
-    let item = renderer
+    renderer
         .context
         .as_ref()
         .unwrap()
         .render_frame
         .extracted_scene
-        .render_items
-        .iter()
-        .find(|item| item.node_handle == node)
-        .expect("rendered object must have an extracted record");
-    (item.world_matrix, item.prev_world_matrix)
+        .test_mesh_transforms(node)
 }
 
 fn jitter(renderer: &Renderer) -> Vec2 {

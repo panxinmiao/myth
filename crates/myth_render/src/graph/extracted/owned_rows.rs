@@ -210,13 +210,9 @@ impl RenderRows {
             self.local.get(index - self.base.len())
         }
     }
+    /// Only locally owned rows can be edited. Published mesh pages are immutable.
     pub fn get_mut(&mut self, index: usize) -> Option<&mut ExtractedRenderItem> {
-        if index < self.base.len() {
-            let page = &mut Arc::make_mut(&mut self.base.0)[index / PAGE_ROWS];
-            Arc::make_mut(page).get_mut(index % PAGE_ROWS)
-        } else {
-            self.local.get_mut(index - self.base.len())
-        }
+        self.local.get_mut(index.checked_sub(self.base.len())?)
     }
     pub fn push(&mut self, item: ExtractedRenderItem) {
         self.local.push(item);

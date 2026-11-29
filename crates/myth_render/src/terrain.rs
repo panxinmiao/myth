@@ -1442,7 +1442,6 @@ fn append_cut(
         frame.items.push(ExtractedRenderItem {
             node_handle: cut.owner,
             world_matrix: world,
-            prev_world_matrix: world,
             geometry: draw.geometry,
             material: draw.surface.material,
             geometry_asset_version: geometry.version,

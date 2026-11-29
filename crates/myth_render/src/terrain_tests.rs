@@ -2141,16 +2141,18 @@ mod terrain_gpu {
             energy(&steady)
         );
         assert!(energy(&after).abs_diff(energy(&before)) <= 512);
+        let scene = &renderer
+            .context
+            .as_ref()
+            .unwrap()
+            .render_frame
+            .extracted_scene;
         assert!(
-            renderer
-                .context
-                .as_ref()
-                .unwrap()
-                .render_frame
-                .extracted_scene
+            scene
                 .render_items
                 .iter()
-                .all(|item| item.world_matrix == item.prev_world_matrix)
+                .enumerate()
+                .all(|(index, item)| scene.previous_world_matrix(index) == Some(item.world_matrix))
         );
     }
 

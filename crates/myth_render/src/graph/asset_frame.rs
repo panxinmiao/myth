@@ -1134,7 +1134,6 @@ mod tests {
         ExtractedRenderItem {
             node_handle: myth_scene::NodeHandle::null(),
             world_matrix: Mat4::IDENTITY,
-            prev_world_matrix: Mat4::IDENTITY,
             geometry,
             material: MaterialHandle::null(),
             geometry_asset_version: asset_version,

@@ -307,7 +307,8 @@ impl SceneSourcePrepareStore {
                 world_matrix: item.world_matrix,
                 world_matrix_inverse,
                 normal_matrix: Mat3Uniform::from_mat4(world_matrix_inverse.transpose()),
-                previous_world_matrix: item.prev_world_matrix,
+                previous_world_matrix: extracted_scene
+                    .previous_world_for(extracted_source.index(), item),
                 ..Default::default()
             };
             let id = SceneSourceRecipeId::from_index(self.recipes.len());

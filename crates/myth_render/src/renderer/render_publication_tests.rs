@@ -381,20 +381,13 @@ mod render_publication {
         let bytes = read_buffer(renderer.device().unwrap(), depth);
         let rw = diagnostics.render_world();
         assert_eq!(rw.render_item_count(), 2);
-        let items = &renderer
+        let scene = &renderer
             .context
             .as_ref()
             .unwrap()
             .render_frame
-            .extracted_scene
-            .render_items;
-        let matrices = nodes.map(|n| {
-            let item = items
-                .iter()
-                .find(|item| item.node_handle == n)
-                .expect("expected source node identity");
-            (item.world_matrix, item.prev_world_matrix)
-        });
+            .extracted_scene;
+        let matrices = nodes.map(|node| scene.test_mesh_transforms(node));
         Observation {
             color,
             depth: bytes,

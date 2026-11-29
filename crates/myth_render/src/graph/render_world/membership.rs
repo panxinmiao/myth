@@ -33,7 +33,7 @@ impl PersistentRenderWorld {
         let mut shadows_examined = 0usize;
         for &index in removed.iter() {
             let row = &rows[index];
-            domain.history_nodes.remove(&row.node_handle);
+            domain.previous_transforms.remove(&row.node_handle);
             if decrement_ref_count(&mut domain.geometry_ref_counts, row.geometry) {
                 domain.geometry_stamps.remove(&row.geometry);
             }
@@ -59,9 +59,6 @@ impl PersistentRenderWorld {
             if first_mat {
                 domain.material_stamps.insert(row.material, material);
             }
-            if row.prev_world_matrix != row.world_matrix {
-                domain.history_nodes.insert(row.node_handle);
-            }
             let fact = ShadowCasterFact::from_item(row);
             domain.shadow_caster_facts.push(fact);
             if let Some(bounds) = fact.bounds {
@@ -69,7 +66,7 @@ impl PersistentRenderWorld {
                 domain.expand_shadow_union(row.node_handle, bounds);
             }
             if domain.gpu_facts_complete {
-                let contribution = ItemSynopsisContribution::from_item(row);
+                let contribution = ItemSynopsisContribution::from_item(row, None);
                 add_contribution(&mut domain.synopsis, contribution);
                 domain.contributions.push(contribution);
             }

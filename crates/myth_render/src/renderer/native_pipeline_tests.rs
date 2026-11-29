@@ -740,21 +740,18 @@ mod native_pipeline {
                 .unwrap()
                 .render();
             assert!(renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
-            let item = renderer
+            let (current, previous) = renderer
                 .context
                 .as_ref()
                 .unwrap()
                 .render_frame
                 .extracted_scene
-                .render_items
-                .iter()
-                .find(|item| item.node_handle == mesh)
-                .unwrap();
+                .test_mesh_transforms(mesh);
             let uploaded = read_joint(renderer, &reader, world.skeletons[0]).0;
             let (previous_model, previous_joint) = last.unwrap_or((model, joint));
-            assert_eq!(item.world_matrix, model);
+            assert_eq!(current, model);
             assert_eq!(uploaded[0], joint);
-            if item.prev_world_matrix != previous_model {
+            if previous != previous_model {
                 mismatches.push((label, "previous model transform"));
             }
             if uploaded[1] != previous_joint {

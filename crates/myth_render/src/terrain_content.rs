@@ -334,7 +334,6 @@ impl ReadyContentStream {
                 frame.items.push(ExtractedRenderItem {
                     node_handle: owner_input.owner,
                     world_matrix: world,
-                    prev_world_matrix: world,
                     geometry: binding.geometry,
                     material: binding.material,
                     geometry_asset_version: geometry.version,

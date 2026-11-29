@@ -5300,15 +5300,12 @@ mod tests {
         render_frame(&mut renderer, &mut scene, make_camera(), &assets, 0);
         let baseline_world = {
             let state = renderer.context.as_ref().expect("renderer state missing");
-            let item = state
+            let (current, previous) = state
                 .render_frame
                 .extracted_scene
-                .render_items
-                .iter()
-                .find(|item| item.node_handle == mesh_node)
-                .expect("baseline render-world item missing");
-            assert_eq!(item.prev_world_matrix, item.world_matrix);
-            item.world_matrix
+                .test_mesh_transforms(mesh_node);
+            assert_eq!(previous, current);
+            current
         };
         assert!(
             renderer
@@ -5344,15 +5341,12 @@ mod tests {
         assert_eq!(failed.render_world().submitted_history_settled(), 0);
         {
             let state = renderer.context.as_ref().expect("renderer state missing");
-            let item = state
+            let (current, previous) = state
                 .render_frame
                 .extracted_scene
-                .render_items
-                .iter()
-                .find(|item| item.node_handle == mesh_node)
-                .expect("failed-frame render-world item missing");
-            assert_eq!(item.prev_world_matrix, baseline_world);
-            assert_ne!(item.world_matrix, baseline_world);
+                .test_mesh_transforms(mesh_node);
+            assert_eq!(previous, baseline_world);
+            assert_ne!(current, baseline_world);
         }
 
         // The acquisition failure must not publish the moved transform. The
@@ -5366,15 +5360,12 @@ mod tests {
         assert_eq!(submitted.render_world().submitted_history_settled(), 0);
         {
             let state = renderer.context.as_ref().expect("renderer state missing");
-            let item = state
+            let (current, previous) = state
                 .render_frame
                 .extracted_scene
-                .render_items
-                .iter()
-                .find(|item| item.node_handle == mesh_node)
-                .expect("recovery render-world item missing");
-            assert_eq!(item.prev_world_matrix, baseline_world);
-            assert_ne!(item.world_matrix, baseline_world);
+                .test_mesh_transforms(mesh_node);
+            assert_eq!(previous, baseline_world);
+            assert_ne!(current, baseline_world);
         }
 
         // Settlement is deliberately replayed at the next extraction, after
@@ -5386,17 +5377,14 @@ mod tests {
         assert!(settled.queue_submitted());
         assert_eq!(settled.render_world().submitted_history_settled(), 1);
         let state = renderer.context.as_ref().expect("renderer state missing");
-        let item = state
+        let (current, previous) = state
             .render_frame
             .extracted_scene
-            .render_items
-            .iter()
-            .find(|item| item.node_handle == mesh_node)
-            .expect("settled render-world item missing");
-        assert_eq!(item.prev_world_matrix, item.world_matrix);
-        assert_ne!(item.world_matrix, baseline_world);
+            .test_mesh_transforms(mesh_node);
+        assert_eq!(previous, current);
+        assert_ne!(current, baseline_world);
 
-        let settled_world = item.world_matrix;
+        let settled_world = current;
         scene.edit_node(mesh_node).set_position(4.0, 0.0, 0.0);
         scene.update_matrix_world();
         let abandoned = renderer
@@ -5420,15 +5408,12 @@ mod tests {
         assert!(!diagnostics.queue_submitted());
         {
             let state = renderer.context.as_ref().expect("renderer state missing");
-            let item = state
+            let (current, previous) = state
                 .render_frame
                 .extracted_scene
-                .render_items
-                .iter()
-                .find(|item| item.node_handle == mesh_node)
-                .expect("abandoned-frame render-world item missing");
-            assert_eq!(item.prev_world_matrix, settled_world);
-            assert_ne!(item.world_matrix, settled_world);
+                .test_mesh_transforms(mesh_node);
+            assert_eq!(previous, settled_world);
+            assert_ne!(current, settled_world);
         }
 
         // Dropping a fully composed CPU graph is the other unsubmitted-frame
@@ -5436,15 +5421,12 @@ mod tests {
         // target acquisition failure.
         render_frame(&mut renderer, &mut scene, make_camera(), &assets, 5);
         let state = renderer.context.as_ref().expect("renderer state missing");
-        let item = state
+        let (current, previous) = state
             .render_frame
             .extracted_scene
-            .render_items
-            .iter()
-            .find(|item| item.node_handle == mesh_node)
-            .expect("post-abandon render-world item missing");
-        assert_eq!(item.prev_world_matrix, settled_world);
-        assert_ne!(item.world_matrix, settled_world);
+            .test_mesh_transforms(mesh_node);
+        assert_eq!(previous, settled_world);
+        assert_ne!(current, settled_world);
 
         render_frame(&mut renderer, &mut scene, make_camera(), &assets, 6);
         let diagnostics = renderer
@@ -5452,15 +5434,12 @@ mod tests {
             .expect("post-abandon settlement diagnostics missing");
         assert_eq!(diagnostics.render_world().submitted_history_settled(), 1);
         let state = renderer.context.as_ref().expect("renderer state missing");
-        let item = state
+        let (current, previous) = state
             .render_frame
             .extracted_scene
-            .render_items
-            .iter()
-            .find(|item| item.node_handle == mesh_node)
-            .expect("post-abandon settled render-world item missing");
-        assert_eq!(item.prev_world_matrix, item.world_matrix);
-        assert_ne!(item.world_matrix, settled_world);
+            .test_mesh_transforms(mesh_node);
+        assert_eq!(previous, current);
+        assert_ne!(current, settled_world);
     }
 
     #[test]

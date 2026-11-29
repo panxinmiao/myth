@@ -19,7 +19,8 @@ use myth_scene::{
     NodeHandle, SceneFullRebuildReasons, SceneMutation, SceneMutationBatch, SceneMutationCursor,
     SceneMutationFlags,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+use glam::Mat4;
 use slotmap::Key;
 use std::sync::Arc;
 
@@ -201,7 +202,7 @@ impl ShadowCasterFact {
 }
 
 impl ItemSynopsisContribution {
-    fn from_item(item: &ExtractedRenderItem) -> Self {
+    fn from_item(item: &ExtractedRenderItem, previous: Option<&Mat4>) -> Self {
         let opaque = item
             .material_classification
             .is_gpu_scene_prefrustum_opaque();
@@ -216,7 +217,7 @@ impl ItemSynopsisContribution {
             && item.geometry_has_vertex_attributes
             && item.geometry_topology == wgpu::PrimitiveTopology::TriangleList
             && item.world_matrix.is_finite()
-            && item.prev_world_matrix.is_finite()
+            && previous.is_none_or(|pose| pose.is_finite())
             && determinant.is_finite()
             && determinant.abs() > f32::EPSILON
             && item.world_aabb.is_finite()
@@ -246,7 +247,7 @@ impl ItemSynopsisContribution {
             supported: u32::from(supported),
             shadow_caster: u32::from(shadow_caster),
             supported_shadow_caster: u32::from(supported && shadow_caster),
-            transform_changed: u32::from(item.world_matrix != item.prev_world_matrix),
+            transform_changed: u32::from(previous.is_some()),
             indexed_primitives: if supported {
                 u64::from(item.geometry_index_count / 3)
             } else {
@@ -291,25 +292,15 @@ pub(crate) struct RenderWorldDelta<'a> {
 
 impl GpuDrivenWorkloadSynopsis {
     /// All eligibility facts except the last submitted pose are in the publication.
-    pub(super) fn account_previous_transform(
-        &mut self,
-        item: &ExtractedRenderItem,
-        previous: glam::Mat4,
-    ) {
-        if item.prev_world_matrix == item.world_matrix {
-            self.transform_changed_count = self.transform_changed_count.saturating_add(1);
-        }
-        if !previous.is_finite() && item.world_matrix.is_finite() {
-            let base = ItemSynopsisContribution::from_item(item);
-            self.supported_opaque_count =
-                self.supported_opaque_count.saturating_sub(base.supported);
-            self.supported_shadow_caster_count = self
-                .supported_shadow_caster_count
-                .saturating_sub(base.supported_shadow_caster);
-            self.indexed_primitive_count = self
-                .indexed_primitive_count
-                .saturating_sub(base.indexed_primitives);
-        }
+    pub(super) fn exclude_invalid_previous(&mut self, item: &ExtractedRenderItem) {
+        let base = ItemSynopsisContribution::from_item(item, None);
+        self.supported_opaque_count = self.supported_opaque_count.saturating_sub(base.supported);
+        self.supported_shadow_caster_count = self
+            .supported_shadow_caster_count
+            .saturating_sub(base.supported_shadow_caster);
+        self.indexed_primitive_count = self
+            .indexed_primitive_count
+            .saturating_sub(base.indexed_primitives);
     }
 }
 
@@ -380,7 +371,8 @@ struct RenderWorldDomain {
     changes: Vec<RenderWorldChangedSource>,
     membership: Option<Arc<RenderWorldMembership>>,
     change_indices: FxHashMap<NodeHandle, usize>,
-    history_nodes: FxHashSet<NodeHandle>,
+    /// Only moving meshes have a view-local previous model transform.
+    previous_transforms: FxHashMap<NodeHandle, Mat4>,
     acknowledged_revision: u64,
     full_rebuild_revision: Option<u64>,
     full_rebuild_reason: RenderWorldFullRebuildReason,
@@ -424,7 +416,7 @@ impl RenderWorldDomain {
             changes: Vec::new(),
             membership: None,
             change_indices: FxHashMap::default(),
-            history_nodes: FxHashSet::default(),
+            previous_transforms: FxHashMap::default(),
             acknowledged_revision: 0,
             full_rebuild_revision: None,
             full_rebuild_reason: RenderWorldFullRebuildReason::None,
@@ -799,6 +791,8 @@ impl RenderWorldDomain {
             self.synopsis = GpuDrivenWorkloadSynopsis::default();
         }
         self.rebuild_indices(records);
+        self.previous_transforms
+            .retain(|node, _| self.node_to_source.contains_key(node));
         let conflicting_asset_stamps = self.rebuild_asset_stamps(records);
         self.has_unstable_authority |= conflicting_asset_stamps;
         if conflicting_asset_stamps {
@@ -806,14 +800,8 @@ impl RenderWorldDomain {
             self.last_stats.full_rebuild_reason = RenderWorldFullRebuildReason::AssetAuthorityDrift;
         }
         self.shadow_caster_facts.clear();
-        self.history_nodes.clear();
-        for row in records.iter() {
-            self.shadow_caster_facts
-                .push(ShadowCasterFact::from_item(row));
-            if row.world_matrix != row.prev_world_matrix {
-                self.history_nodes.insert(row.node_handle);
-            }
-        }
+        self.shadow_caster_facts
+            .extend(records.iter().map(ShadowCasterFact::from_item));
         let shadow_casters_examined = self.reduce_shadow_union();
         self.advance_revision();
         self.mark_full_rebuild();
@@ -845,12 +833,6 @@ impl RenderWorldDomain {
             for &RenderWorldSourceUpdate { node, flags, .. } in changed_nodes {
                 if let Some(source) = self.source_for_node(node) {
                     self.record_change(node, source, flags);
-                    if records
-                        .get(source.index())
-                        .is_some_and(|item| item.world_matrix != item.prev_world_matrix)
-                    {
-                        self.history_nodes.insert(node);
-                    }
                 }
             }
         }
@@ -874,7 +856,10 @@ impl RenderWorldDomain {
             if profile_remains_complete {
                 self.replace_contribution(
                     source.index(),
-                    ItemSynopsisContribution::from_item(item),
+                    ItemSynopsisContribution::from_item(
+                        item,
+                        self.previous_transforms.get(&item.node_handle),
+                    ),
                 );
             }
         }
@@ -916,48 +901,40 @@ impl RenderWorldDomain {
     pub(crate) fn commit_submitted_history(
         &mut self,
         cursor: RenderWorldConsumerCursor,
-        records: &mut RenderRows,
+        records: &RenderRows,
     ) -> Option<usize> {
         // Only the exact submitted revision may advance a view's motion history.
         if cursor != self.cursor() {
             return None;
         }
-        if self.history_nodes.is_empty() {
+        if self.previous_transforms.is_empty() {
             return Some(0);
         }
-        let mut moving = std::mem::take(&mut self.history_nodes);
+        let mut moving = std::mem::take(&mut self.previous_transforms);
         let mut settled = 0;
-        for node in moving.drain() {
+        for (node, _) in moving.drain() {
             let Some(source) = self.source_for_node(node) else {
                 continue;
             };
-            let Some(item) = records.get_mut(source.index()) else {
-                continue;
-            };
-            if item.prev_world_matrix == item.world_matrix {
-                continue;
-            }
-            item.prev_world_matrix = item.world_matrix;
-            let next_contribution = self
-                .gpu_facts_complete
-                .then(|| ItemSynopsisContribution::from_item(item));
             if settled == 0 {
                 self.advance_revision();
             }
-            if let Some(next_contribution) = next_contribution {
-                self.replace_contribution(source.index(), next_contribution);
+            if self.gpu_facts_complete {
+                let contribution =
+                    ItemSynopsisContribution::from_item(&records[source.index()], None);
+                self.replace_contribution(source.index(), contribution);
             }
             self.record_change(node, source, RenderWorldChangeFlags::PREVIOUS_SETTLE);
             settled += 1;
         }
-        self.history_nodes = moving;
+        self.previous_transforms = moving;
         Some(settled)
     }
 
     /// An origin migration changes coordinates, not object motion. All current
     /// rigid transforms become the new temporal baseline, including GPU-scene
     /// records; this is an explicit discontinuity rather than a submission.
-    pub(crate) fn reset_coordinate_history(&mut self, records: &mut RenderRows) {
+    pub(crate) fn reset_coordinate_history(&mut self, records: &RenderRows) {
         let _ = self.commit_submitted_history(self.cursor(), records);
     }
 
@@ -1315,7 +1292,10 @@ impl RenderWorldDomain {
         self.contributions.reserve(records.len());
         self.synopsis = GpuDrivenWorkloadSynopsis::default();
         for item in records.iter() {
-            let contribution = ItemSynopsisContribution::from_item(item);
+            let contribution = ItemSynopsisContribution::from_item(
+                item,
+                self.previous_transforms.get(&item.node_handle),
+            );
             add_contribution(&mut self.synopsis, contribution);
             self.contributions.push(contribution);
         }
@@ -1390,7 +1370,7 @@ impl RenderWorldDomain {
             }))
             .saturating_add(map_retained_bytes(&self.material_refreshes))
             .saturating_add(self.changed_materials.capacity() * size_of::<MaterialHandle>())
-            .saturating_add(set_retained_bytes(&self.history_nodes))
+            .saturating_add(map_retained_bytes(&self.previous_transforms))
             .saturating_add(
                 self.shadow_caster_facts
                     .capacity()
@@ -1423,7 +1403,7 @@ impl RenderWorldDomain {
         // graph attempt's retained delta.
         self.changes.shrink_to_fit();
         self.change_indices.shrink_to_fit();
-        self.history_nodes.shrink_to_fit();
+        self.previous_transforms.shrink_to_fit();
         self.shadow_caster_facts.shrink_to_fit();
     }
 
@@ -1450,7 +1430,7 @@ impl RenderWorldDomain {
             || map_underutilized(&self.geometry_stamps)
             || map_underutilized(&self.material_stamps)
             || map_underutilized(&self.change_indices)
-            || set_underutilized(&self.history_nodes)
+            || map_underutilized(&self.previous_transforms)
     }
 }
 
@@ -1494,8 +1474,25 @@ impl PersistentRenderWorld {
         &self.active.node_to_source
     }
 
-    pub(super) fn history_nodes_mut(&mut self) -> &mut FxHashSet<NodeHandle> {
-        &mut self.active.history_nodes
+    pub(super) fn previous_transforms_mut(&mut self) -> &mut FxHashMap<NodeHandle, Mat4> {
+        &mut self.active.previous_transforms
+    }
+
+    pub(super) fn previous_world(&self, item: &ExtractedRenderItem) -> Mat4 {
+        self.active
+            .previous_transforms
+            .get(&item.node_handle)
+            .copied()
+            .unwrap_or(item.world_matrix)
+    }
+
+    pub(super) fn track_transform(&mut self, node: NodeHandle, from: Mat4, to: Mat4) {
+        if from != to {
+            let previous = self.active.previous_transforms.entry(node).or_insert(from);
+            if *previous == to {
+                self.active.previous_transforms.remove(&node);
+            }
+        }
     }
 
     pub(super) fn reuse_published_rows(
@@ -1823,12 +1820,12 @@ impl PersistentRenderWorld {
     pub(crate) fn commit_submitted_history(
         &mut self,
         cursor: RenderWorldConsumerCursor,
-        records: &mut RenderRows,
+        records: &RenderRows,
     ) -> Option<usize> {
         self.active.commit_submitted_history(cursor, records)
     }
 
-    pub(crate) fn reset_coordinate_history(&mut self, records: &mut RenderRows) {
+    pub(crate) fn reset_coordinate_history(&mut self, records: &RenderRows) {
         self.active.reset_coordinate_history(records);
     }
 
@@ -2020,23 +2017,12 @@ fn map_retained_bytes<K, V>(map: &FxHashMap<K, V>) -> usize {
 }
 
 #[inline]
-fn set_retained_bytes<T>(set: &FxHashSet<T>) -> usize {
-    set.capacity()
-        .saturating_mul(std::mem::size_of::<T>().saturating_add(1))
-}
-
-#[inline]
 fn vec_underutilized<T>(values: &Vec<T>) -> bool {
     values.capacity() > 1024 && values.len().saturating_mul(4) < values.capacity()
 }
 
 #[inline]
 fn map_underutilized<K, V>(values: &FxHashMap<K, V>) -> bool {
-    values.capacity() > 1024 && values.len().saturating_mul(4) < values.capacity()
-}
-
-#[inline]
-fn set_underutilized<T>(values: &FxHashSet<T>) -> bool {
     values.capacity() > 1024 && values.len().saturating_mul(4) < values.capacity()
 }
 
@@ -2422,7 +2408,6 @@ mod tests {
         ExtractedRenderItem {
             node_handle: NodeHandle::from(KeyData::from_ffi(node_discriminator * 2 + 1)),
             world_matrix: Mat4::IDENTITY,
-            prev_world_matrix: Mat4::IDENTITY,
             geometry: GeometryHandle::from(KeyData::from_ffi(101)),
             material: MaterialHandle::from(KeyData::from_ffi(201)),
             geometry_asset_version: 1,
@@ -2641,6 +2626,9 @@ mod tests {
         let mut records: RenderRows = vec![test_item(1)].into();
         records[0].world_matrix = Mat4::from_translation(Vec3::X);
         domain.commit_full_rebuild(&records, 7, 1, false, 0, 0, false, false, 1);
+        domain
+            .previous_transforms
+            .insert(records[0].node_handle, Mat4::IDENTITY);
         let stale_submission = domain.cursor();
 
         let previous_geometry = records[0].geometry;
@@ -2661,11 +2649,17 @@ mod tests {
         assert_ne!(domain.cursor(), stale_submission);
 
         assert_eq!(
-            domain.commit_submitted_history(stale_submission, &mut records),
+            domain.commit_submitted_history(stale_submission, &records),
             None
         );
-        assert_eq!(records[0].prev_world_matrix, Mat4::IDENTITY);
-        assert_ne!(records[0].prev_world_matrix, records[0].world_matrix);
+        assert_eq!(
+            domain.previous_transforms[&records[0].node_handle],
+            Mat4::IDENTITY
+        );
+        assert_ne!(
+            domain.previous_transforms[&records[0].node_handle],
+            records[0].world_matrix
+        );
     }
 
     fn activate_test_scene(

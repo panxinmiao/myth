@@ -824,6 +824,7 @@ fn is_gpu_scene_prefrustum_opaque(item: &ExtractedRenderItem) -> bool {
 
 fn preflight_gpu_scene_item(
     item: &ExtractedRenderItem,
+    previous: Mat4,
 ) -> Result<Option<GpuSceneItemPreflight>, GpuSceneSelectionRejection> {
     if !is_gpu_scene_prefrustum_opaque(item) {
         return Ok(None);
@@ -856,7 +857,7 @@ fn preflight_gpu_scene_item(
     if item.geometry_topology != wgpu::PrimitiveTopology::TriangleList {
         return Err(GpuSceneSelectionRejection::UnsupportedTopology);
     }
-    if !item.world_matrix.is_finite() || !item.prev_world_matrix.is_finite() {
+    if !item.world_matrix.is_finite() || !previous.is_finite() {
         return Err(GpuSceneSelectionRejection::NonFiniteTransform);
     }
     let determinant = item.world_matrix.determinant();
@@ -2196,7 +2197,10 @@ impl GpuScene {
         else {
             return false;
         };
-        let current = preflight_gpu_scene_item(item);
+        let current = preflight_gpu_scene_item(
+            item,
+            extracted_scene.previous_world_for(source.index(), item),
+        );
         match (state, current) {
             (GpuSceneCanonicalSourceState::CpuOnly, Ok(None)) => true,
             (GpuSceneCanonicalSourceState::Unsupported(old), Err(current)) => old == current,
@@ -2259,7 +2263,10 @@ impl GpuScene {
                         GpuSceneSelectionRejection::TooManyCandidates,
                     ))?;
             }
-            let item_preflight = match preflight_gpu_scene_item(item) {
+            let item_preflight = match preflight_gpu_scene_item(
+                item,
+                extracted_scene.previous_world_for(item_index, item),
+            ) {
                 Ok(None) => continue,
                 Ok(Some(item_preflight)) => item_preflight,
                 Err(rejection) => {
@@ -2636,7 +2643,7 @@ impl GpuScene {
             let input = GpuSceneInstanceInput::new(
                 item.node_handle,
                 item.world_matrix,
-                item.prev_world_matrix,
+                extracted_scene.previous_world_for(member.item as usize, item),
                 item.world_aabb,
             )
             .with_flags(
@@ -3043,12 +3050,13 @@ impl GpuScene {
             extracted_scene
                 .render_items
                 .iter()
-                .filter(|item| is_gpu_scene_prefrustum_opaque(item))
-                .map(|item| {
+                .enumerate()
+                .filter(|(_, item)| is_gpu_scene_prefrustum_opaque(item))
+                .map(|(index, item)| {
                     GpuSceneInstanceInput::new(
                         item.node_handle,
                         item.world_matrix,
-                        item.prev_world_matrix,
+                        extracted_scene.previous_world_for(index, item),
                         item.world_aabb,
                     )
                     .with_flags(if item.cast_shadows {
@@ -4331,7 +4339,6 @@ mod tests {
         ExtractedRenderItem {
             node_handle: node(node_value),
             world_matrix: world,
-            prev_world_matrix: world,
             geometry: geometry(101),
             material: material(201),
             geometry_asset_version: 11,
@@ -4663,7 +4670,6 @@ mod tests {
         unsupported.geometry_has_morph_targets = true;
         for item in [&mut supported_a, &mut supported_b, &mut unsupported] {
             item.world_matrix = Mat4::IDENTITY;
-            item.prev_world_matrix = Mat4::IDENTITY;
             item.world_aabb = BoundingBox {
                 min: -Vec3::ONE,
                 max: Vec3::ONE,
@@ -5254,8 +5260,8 @@ mod tests {
             glam::Quat::from_rotation_y(0.4),
             glam::Vec3::new(9.0, 2.0, -3.0),
         );
-        scene.render_items[0].prev_world_matrix = previous_world;
         scene.render_items[0].world_matrix = moved_world;
+        scene.set_test_previous_world(0, previous_world);
         scene.render_items[0].world_aabb = BoundingBox {
             min: glam::Vec3::new(8.0, 1.0, -4.0),
             max: glam::Vec3::new(10.0, 3.0, -2.0),
@@ -5288,7 +5294,7 @@ mod tests {
             moved_world.inverse().to_cols_array_2d()
         );
 
-        scene.render_items[0].prev_world_matrix = moved_world;
+        scene.set_test_previous_world(0, moved_world);
         scene.mark_test_source_change(
             ExtractedSourceId::from_index(0),
             RenderWorldChangeFlags::PREVIOUS_SETTLE,
@@ -5748,14 +5754,6 @@ mod tests {
                 },
             ),
             (
-                "non-finite previous transform",
-                GpuSceneSelectionRejection::NonFiniteTransform,
-                |item| {
-                    item.prev_world_matrix =
-                        Mat4::from_translation(glam::Vec3::new(0.0, f32::INFINITY, 0.0));
-                },
-            ),
-            (
                 "non-invertible transform",
                 GpuSceneSelectionRejection::NonInvertibleTransform,
                 |item| item.world_matrix = Mat4::from_scale(glam::Vec3::new(0.0, 1.0, 1.0)),
@@ -5777,10 +5775,7 @@ mod tests {
             ),
         ];
 
-        for &(label, expected, mutate) in cases {
-            let mut unsupported = rigid_item_with_assets(2, 11, 21);
-            mutate(&mut unsupported);
-            let mut scene = extracted_scene([rigid_item_with_assets(1, 10, 20), unsupported]);
+        let assert_rejected = |label: &str, expected, mut scene: ExtractedScene| {
             let mut authority = GpuScene::new();
 
             assert_eq!(
@@ -5794,7 +5789,26 @@ mod tests {
             assert!(authority.geometries.records.is_empty(), "{label}");
             assert!(authority.materials.records.is_empty(), "{label}");
             assert!(authority.batches.records.is_empty(), "{label}");
+        };
+        for &(label, expected, mutate) in cases {
+            let mut unsupported = rigid_item_with_assets(2, 11, 21);
+            mutate(&mut unsupported);
+            let scene = extracted_scene([rigid_item_with_assets(1, 10, 20), unsupported]);
+            assert_rejected(label, expected, scene);
         }
+        let mut scene = extracted_scene([
+            rigid_item_with_assets(1, 10, 20),
+            rigid_item_with_assets(2, 11, 21),
+        ]);
+        scene.set_test_previous_world(
+            1,
+            Mat4::from_translation(glam::Vec3::new(0.0, f32::INFINITY, 0.0)),
+        );
+        assert_rejected(
+            "non-finite previous transform",
+            GpuSceneSelectionRejection::NonFiniteTransform,
+            scene,
+        );
     }
 
     #[test]

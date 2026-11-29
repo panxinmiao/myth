@@ -1396,7 +1396,6 @@ impl MaterialSceneCpuBenchHarness {
         extracted_scene.render_items.push(ExtractedRenderItem {
             node_handle: myth_scene::NodeHandle::null(),
             world_matrix: glam::Mat4::IDENTITY,
-            prev_world_matrix: glam::Mat4::IDENTITY,
             geometry,
             material,
             geometry_asset_version,
