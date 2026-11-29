@@ -580,6 +580,8 @@ pub struct OwnedViewCaptureProfile {
     pub refreshed_shared_materials: u32,
     pub frozen_storage_owners: u32,
     pub rebuilt_material_recipes: u32,
+    pub examined_material_recipes: u32,
+    pub mesh_registrations_read: u32,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -708,6 +710,7 @@ impl OwnedViewExtractor {
             &mut self.material_recipes,
             &mut retained.assets,
             cursor.asset_shape(),
+            retained.scene.material_edits(),
         )
         .map_err(myth_core::Error::General)?;
         // Page recipes belong to the render-side publication and can precede
@@ -745,6 +748,8 @@ impl OwnedViewExtractor {
                 refreshed_shared_materials,
                 frozen_storage_owners,
                 rebuilt_material_recipes,
+                examined_material_recipes: self.material_recipes.examined_recipes,
+                mesh_registrations_read: self.material_recipes.registrations_read,
             });
         }
         retained.previous = Some(cursor);

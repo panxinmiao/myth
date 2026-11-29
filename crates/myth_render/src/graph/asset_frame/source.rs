@@ -2,6 +2,8 @@
 
 #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
 mod ready;
+mod registrations;
+use registrations::Registrations;
 
 use myth_assets::{
     AssetServer, AssetSnapshot, GeometryHandle, ImageHandle, MaterialHandle, TextureHandle,
@@ -42,7 +44,9 @@ impl ExtractedBufferGenerations {
     fn retain(&mut self, recipe: &PlannedMaterialRecipe) -> Result<(), String> {
         // A batch permits reordered submission. A shared GPU buffer must not
         // be overwritten by an earlier submission at a different generation.
-        let uniform = recipe.extracted_primary_uniform()?;
+        let uniform = recipe
+            .primary_uniform()
+            .ok_or("extracted material has no primary uniform")?;
         let previous = self
             .uniforms
             .entry(uniform.id)
@@ -50,7 +54,7 @@ impl ExtractedBufferGenerations {
         if previous != uniform {
             return Err("conflicting material uniform generations in extracted views".into());
         }
-        for snapshot in recipe.shared_buffers() {
+        for snapshot in recipe.captured_storage() {
             self.retain_storage(snapshot)?;
         }
         Ok(())
@@ -168,6 +172,9 @@ impl MaterialStorageSources {
 #[derive(Default)]
 pub(crate) struct ExtractedMaterialRecipes {
     entries: MaterialRecipes,
+    externally_polled: FxHashSet<MaterialHandle>,
+    pub(crate) examined_recipes: u32,
+    pub(crate) registrations_read: u32,
     sources: MaterialStorageSources,
     topology_revision: u64,
     shared_refreshes: u32,
@@ -203,144 +210,168 @@ impl ExtractedMaterialRecipes {
     }
 
     fn select(&mut self, materials: &Selection<MaterialHandle, Material>) -> Result<(), String> {
-        self.shared_refreshes = 0;
-        self.rebuilt_recipes = 0;
-        if self.entries.keys().any(|h| !materials.contains_key(h)) {
-            self.topology_revision += 1;
-            Arc::make_mut(&mut self.entries).retain(|h, entry| {
-                let selected = materials.contains_key(h);
-                if !selected {
-                    self.sources.remove(&entry.storage_ids);
-                }
-                selected
-            });
-        }
+        let retired: Vec<_> = self
+            .entries
+            .keys()
+            .filter(|h| !materials.contains_key(h))
+            .copied()
+            .collect();
+        self.remove(&retired);
         let mut topology = Vec::new();
         for (&handle, snapshot) in materials {
-            let loaded = snapshot
-                .loaded()
-                .ok_or("material is unavailable during extraction")?;
-            let material = loaded.asset();
-            let custom = matches!(&material.data, MaterialType::Custom(_));
-            let revision = material
-                .publication_gate()
-                .idle_revision()
-                .ok_or("material is being edited during extraction")?;
-            let generation = MaterialGeneration {
-                storage_version: loaded.version(),
-                storage_identity: loaded.identity(),
-                pipeline_version: material.data.version(),
-                publication_revision: revision,
-            };
-            let cached = self
-                .entries
-                .get(&handle)
-                .filter(|entry| entry.generation == generation);
-            if cached.is_some_and(|entry| !custom || !entry.storage_ids.is_empty()) {
-                continue;
-            }
-            let publication = material
-                .try_read_publication()
-                .ok_or("material is being edited during extraction")?;
-            if publication.revision() != revision {
-                return Err("material content changed during extraction".into());
-            }
-            if custom && !material.data.supports_extracted_rendering() {
-                return Err(format!(
-                    "custom material '{}' ({handle:?}) requires an explicit extraction publication contract",
-                    material.shader_name()
-                ));
-            }
-            let sources = material.data.shared_storage_sources();
-            let storage = sources
-                .as_ref()
-                .map(|s| s.snapshot())
-                .or_else(|| material.data.shared_storage_binding_snapshot());
-            if cached.is_some_and(|entry| entry.recipe.matches_extracted_storage(storage.as_ref()))
-            {
-                continue;
-            }
-            if let Some(storage) = storage.as_ref()
-                && let Some(cached) = Arc::get_mut(&mut self.entries)
-                    .and_then(|entries| entries.get_mut(&handle))
-                    .and_then(Arc::get_mut)
-                && cached.generation == generation
-                && cached.recipe.refresh_extracted_storage(storage)
-            {
-                self.shared_refreshes += 1;
-                continue;
-            }
-            topology.clear();
-            material
-                .data
-                .visit_textures(&mut |source| topology.push(*source));
-            if topology
-                .iter()
-                .any(|source| matches!(source, TextureSource::Attachment(_, _)))
-            {
-                return Err("material reads an attachment owned by another view".into());
-            }
-            drop(publication);
-            // A content-only edit needs fresh binding bytes but keeps the shader and raster state.
-            let pipeline = self
-                .entries
-                .get(&handle)
-                .filter(|entry| entry.generation.same_pipeline(generation))
-                .map(|entry| Arc::clone(entry.recipe.pipeline_snapshot()));
-            let mut recipe = PlannedMaterialRecipe::new();
-            recipe
-                .capture(
-                    material,
-                    generation.pipeline_version,
-                    &topology,
-                    pipeline,
-                    None,
-                    None,
-                )
-                .map_err(|err| format!("material changed during extraction: {err:?}"))?;
-            if custom && !recipe.matches_extracted_storage(storage.as_ref()) {
-                return Err(
-                    "custom material shared storage changed or disagrees with its bindings".into(),
-                );
-            }
-            // capture takes its own read guard. A uniform-only edit between
-            // the two reads must not associate these bytes with the old key.
-            if material.publication_gate().idle_revision() != Some(generation.publication_revision)
-            {
-                return Err("material content changed during extraction".into());
-            }
-            if self.entries.get(&handle).is_none_or(|previous| {
-                previous.recipe.topology_sources() != recipe.topology_sources()
-            }) {
+            self.select_one(handle, snapshot, &mut topology)?;
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, retired: &[MaterialHandle]) {
+        for handle in retired {
+            if let Some(previous) = Arc::make_mut(&mut self.entries).remove(handle) {
+                self.sources.remove(&previous.storage_ids);
+                self.externally_polled.remove(handle);
                 self.topology_revision += 1;
             }
-            let mut storage_ids = StorageIds::new();
-            if sources.is_some() && !recipe.captured_storage().is_empty() {
-                storage_ids.extend(recipe.captured_storage().iter().map(|s| s.buffer().id));
-                recipe.detach_storage();
-            }
-            let previous = self.entries.get(&handle);
-            if previous.is_none_or(|entry| entry.storage_ids != storage_ids) {
-                if let Some(entry) = previous {
-                    self.sources.remove(&entry.storage_ids);
-                }
-                if let Some(sources) = sources {
-                    self.sources.insert(&storage_ids, &sources.storage);
-                }
-            }
-            Arc::make_mut(&mut self.entries).insert(
-                handle,
-                Arc::new(ExtractedMaterial {
-                    generation,
-                    recipe,
-                    storage_ids,
-                }),
+        }
+    }
+
+    fn select_one(
+        &mut self,
+        handle: MaterialHandle,
+        snapshot: &AssetSnapshot<MaterialHandle, Material>,
+        topology: &mut Vec<TextureSource>,
+    ) -> Result<(), String> {
+        self.examined_recipes += 1;
+        let loaded = snapshot
+            .loaded()
+            .ok_or("material is unavailable during extraction")?;
+        let material = loaded.asset();
+        let custom = matches!(&material.data, MaterialType::Custom(_));
+        let revision = material
+            .publication_gate()
+            .idle_revision()
+            .ok_or("material is being edited during extraction")?;
+        let generation = MaterialGeneration {
+            storage_version: loaded.version(),
+            storage_identity: loaded.identity(),
+            pipeline_version: material.data.version(),
+            publication_revision: revision,
+        };
+        let cached = self
+            .entries
+            .get(&handle)
+            .filter(|entry| entry.generation == generation);
+        if cached.is_some_and(|entry| !custom || !entry.storage_ids.is_empty()) {
+            return Ok(());
+        }
+        let publication = material
+            .try_read_publication()
+            .ok_or("material is being edited during extraction")?;
+        if publication.revision() != revision {
+            return Err("material content changed during extraction".into());
+        }
+        if custom && !material.data.supports_extracted_rendering() {
+            return Err(format!(
+                "custom material '{}' ({handle:?}) requires an explicit extraction publication contract",
+                material.shader_name()
+            ));
+        }
+        let sources = material.data.shared_storage_sources();
+        let storage = sources
+            .as_ref()
+            .map(|s| s.snapshot())
+            .or_else(|| material.data.shared_storage_binding_snapshot());
+        if cached.is_some_and(|entry| entry.recipe.matches_extracted_storage(storage.as_ref())) {
+            return Ok(());
+        }
+        if let Some(storage) = storage.as_ref()
+            && let Some(cached) = Arc::get_mut(&mut self.entries)
+                .and_then(|entries| entries.get_mut(&handle))
+                .and_then(Arc::get_mut)
+            && cached.generation == generation
+            && cached.recipe.refresh_extracted_storage(storage)
+        {
+            self.shared_refreshes += 1;
+            return Ok(());
+        }
+        topology.clear();
+        material
+            .data
+            .visit_textures(&mut |source| topology.push(*source));
+        if topology
+            .iter()
+            .any(|source| matches!(source, TextureSource::Attachment(_, _)))
+        {
+            return Err("material reads an attachment owned by another view".into());
+        }
+        drop(publication);
+        // A content-only edit needs fresh binding bytes but keeps the shader and raster state.
+        let pipeline = self
+            .entries
+            .get(&handle)
+            .filter(|entry| entry.generation.same_pipeline(generation))
+            .map(|entry| Arc::clone(entry.recipe.pipeline_snapshot()));
+        let mut recipe = PlannedMaterialRecipe::new();
+        recipe
+            .capture(
+                material,
+                generation.pipeline_version,
+                topology,
+                pipeline,
+                None,
+                None,
+            )
+            .map_err(|err| format!("material changed during extraction: {err:?}"))?;
+        if custom && !recipe.matches_extracted_storage(storage.as_ref()) {
+            return Err(
+                "custom material shared storage changed or disagrees with its bindings".into(),
             );
-            self.rebuilt_recipes += 1;
-            #[cfg(test)]
-            {
-                self.captures += 1;
+        }
+        // capture takes its own read guard. A uniform-only edit between
+        // the two reads must not associate these bytes with the old key.
+        if material.publication_gate().idle_revision() != Some(generation.publication_revision) {
+            return Err("material content changed during extraction".into());
+        }
+        if self
+            .entries
+            .get(&handle)
+            .is_none_or(|previous| previous.recipe.topology_sources() != recipe.topology_sources())
+        {
+            self.topology_revision += 1;
+        }
+        let mut storage_ids = StorageIds::new();
+        if sources.is_some() && !recipe.captured_storage().is_empty() {
+            storage_ids.extend(recipe.captured_storage().iter().map(|s| s.buffer().id));
+            recipe.detach_storage();
+        }
+        if custom {
+            recipe.extracted_primary_uniform()?;
+        }
+        if custom && storage_ids.is_empty() {
+            self.externally_polled.insert(handle);
+        } else {
+            self.externally_polled.remove(&handle);
+        }
+        let previous = self.entries.get(&handle);
+        if previous.is_none_or(|entry| entry.storage_ids != storage_ids) {
+            if let Some(entry) = previous {
+                self.sources.remove(&entry.storage_ids);
             }
+            if let Some(sources) = sources {
+                self.sources.insert(&storage_ids, &sources.storage);
+            }
+        }
+        Arc::make_mut(&mut self.entries).insert(
+            handle,
+            Arc::new(ExtractedMaterial {
+                generation,
+                recipe,
+                storage_ids,
+            }),
+        );
+        self.rebuilt_recipes += 1;
+        #[cfg(test)]
+        {
+            self.captures += 1;
         }
         Ok(())
     }
@@ -350,8 +381,8 @@ impl ExtractedMaterialRecipes {
 /// allocations are retained, while mutable pixels and uniform data are read
 /// during extraction. No asset handles are allocated by the renderer.
 pub(crate) struct ExtractedAssets {
-    geometries: Selection<GeometryHandle, Geometry>,
-    materials: Selection<MaterialHandle, Material>,
+    geometries: Arc<Selection<GeometryHandle, Geometry>>,
+    materials: Arc<Selection<MaterialHandle, Material>>,
     textures: Arc<Selection<TextureHandle, Texture>>,
     images: Arc<ExtractedImages>,
     recipes: MaterialRecipes,
@@ -392,7 +423,15 @@ impl SceneAssetRequirements {
 #[derive(Default)]
 pub(crate) struct RetainedSceneAssets {
     required: Option<(u64, SceneAssetRequirements)>,
+    selected: SceneAssetSelection,
+}
+
+#[derive(Default)]
+struct SceneAssetSelection {
+    geometries: Registrations<GeometryHandle, Geometry>,
+    materials: Registrations<MaterialHandle, Material>,
     textures: RetainedTextureSelection,
+    complete_shape: Option<u64>,
 }
 
 #[derive(Default)]
@@ -603,6 +642,7 @@ impl ExtractedAssets {
         recipes: &mut ExtractedMaterialRecipes,
         cached: &mut RetainedSceneAssets,
         asset_shape: u64,
+        material_edits: &[MaterialHandle],
     ) -> Result<Self, String> {
         if cached
             .required
@@ -623,7 +663,7 @@ impl ExtractedAssets {
             recipes,
             view_textures,
             None,
-            Some(&mut cached.textures),
+            Some((&mut cached.selected, asset_shape, material_edits)),
         )
     }
 
@@ -634,7 +674,7 @@ impl ExtractedAssets {
         recipes: &mut ExtractedMaterialRecipes,
         view_textures: impl IntoIterator<Item = TextureHandle>,
         mut batch: Option<&mut ExtractedAssetBatch>,
-        retained_textures: Option<&mut RetainedTextureSelection>,
+        retained: Option<(&mut SceneAssetSelection, u64, &[MaterialHandle])>,
     ) -> Result<Self, String> {
         let additional = additional_draws
             .iter()
@@ -653,34 +693,66 @@ impl ExtractedAssets {
             ]
         };
         let before = epochs();
-        let geometries = select(
+        let mut fresh = SceneAssetSelection::default();
+        let (cached, shape, edits) = match retained {
+            Some((cached, shape, edits)) => (cached, Some(shape), edits),
+            None => (&mut fresh, None, &[][..]),
+        };
+        // A failed capture may have consumed part of the edit list. On retry
+        // reconcile the complete selection before accepting another delta.
+        let warm = cached
+            .complete_shape
+            .take()
+            .is_some_and(|last| Some(last) == shape);
+        let (geometry_reads, _) = cached.geometries.select(
             &source.geometries,
-            required().flat_map(|(set, _)| set.geometries.keys().copied()),
-        );
-        let materials = select(
+            shape,
+            &ordinary.0.geometries,
+            additional
+                .iter()
+                .flat_map(|(set, _)| set.geometries.iter().map(|(&h, &v)| (h, v))),
+            |&v| v,
+            certify_geometry,
+            "mesh geometry changed since scene extraction",
+        )?;
+        let (material_reads, retired) = cached.materials.select(
             &source.materials,
-            required().flat_map(|(set, _)| set.materials.keys().copied()),
-        );
-        for geometry in geometries.values() {
-            let geometry = geometry
-                .loaded()
-                .ok_or("geometry is unavailable during extraction")?
-                .asset();
-            if !cpu_backed_geometry_streams(geometry) {
-                return Err("extracted meshes require CPU-backed vertex and index data covering their draw layout".into());
-            }
-            if geometry.morph_target_count() != 0 && !cpu_backed_morph_targets(geometry) {
-                return Err("extracted morph targets require complete CPU storage data".into());
-            }
-        }
-
-        recipes.select(&materials)?;
-        for (set, items) in required() {
-            for (&handle, &expected) in &set.geometries {
-                if stamp(&geometries[&handle]) != Some(expected) {
-                    return Err("mesh geometry changed since scene extraction".into());
+            shape,
+            &ordinary.0.materials,
+            additional
+                .iter()
+                .flat_map(|(set, _)| set.materials.iter().map(|(&h, &(v, id, _))| (h, (v, id)))),
+            |&(v, id, _)| (v, id),
+            |_| Ok(()),
+            "mesh material changed since scene extraction",
+        )?;
+        let geometries = &cached.geometries.entries;
+        let materials = &cached.materials.entries;
+        recipes.registrations_read = (geometry_reads + material_reads) as u32;
+        recipes.shared_refreshes = 0;
+        recipes.rebuilt_recipes = 0;
+        recipes.examined_recipes = 0;
+        if warm {
+            recipes.remove(&retired);
+            let mut changed = FxHashSet::default();
+            changed.extend(edits.iter().copied());
+            changed.extend(cached.materials.extra_handles());
+            changed.extend(recipes.externally_polled.iter().copied());
+            let mut topology = Vec::new();
+            for handle in changed {
+                if let Some(snapshot) = materials.get(&handle) {
+                    recipes.select_one(handle, snapshot, &mut topology)?;
+                    if let Some(&(_, _, pipeline)) = ordinary.0.materials.get(&handle)
+                        && recipes.entries[&handle].generation.pipeline_version != pipeline
+                    {
+                        return Err("mesh material changed since scene extraction".into());
+                    }
                 }
             }
+        } else {
+            recipes.select(materials)?;
+        }
+        for (set, items) in required() {
             for &index in &set.morph_rows {
                 let item = &items[index];
                 let geometry = geometries[&item.geometry].loaded().unwrap().asset();
@@ -695,17 +767,22 @@ impl ExtractedAssets {
                     );
                 }
             }
-            for (&handle, &(version, identity, pipeline)) in &set.materials {
-                if stamp(&materials[&handle]) != Some((version, identity))
-                    || recipes.entries[&handle].generation.pipeline_version != pipeline
-                {
-                    return Err("mesh material changed since scene extraction".into());
-                }
-            }
+        }
+        let check_pipelines = |set: &SceneAssetRequirements| {
+            set.materials.iter().all(|(h, &(_, _, pipeline))| {
+                recipes.entries[h].generation.pipeline_version == pipeline
+            })
+        };
+        if (!warm && !check_pipelines(ordinary.0))
+            || additional.iter().any(|(set, _)| !check_pipelines(set))
+        {
+            return Err("mesh material changed since scene extraction".into());
         }
 
-        let (textures, images) = if let Some(retained) = retained_textures {
-            retained.select_recipes(source, recipes, view_textures, [before[2], before[3]])
+        let (textures, images) = if shape.is_some() {
+            cached
+                .textures
+                .select_recipes(source, recipes, view_textures, [before[2], before[3]])
         } else {
             let textures = select(&source.textures, recipes.textures().chain(view_textures));
             let images = select_texture_images(&textures, |handle| {
@@ -737,22 +814,36 @@ impl ExtractedAssets {
             }
         }
         let after = epochs();
-        if (before[0] != after[0] && !still_selected(&source.geometries, &geometries))
-            || (before[1] != after[1] && !still_selected(&source.materials, &materials))
+        if (before[0] != after[0] && !still_selected(&source.geometries, geometries))
+            || (before[1] != after[1] && !still_selected(&source.materials, materials))
             || (before[2] != after[2] && !still_selected(&source.textures, &textures))
             || (before[3] != after[3] && !still_selected(&source.images, &images))
         {
             return Err("mesh asset storage changed during extraction".into());
         }
+        cached.complete_shape = shape;
         Ok(Self {
-            geometries,
-            materials,
+            geometries: Arc::clone(geometries),
+            materials: Arc::clone(materials),
             textures,
             images,
             recipes: Arc::clone(&recipes.entries),
             storage,
         })
     }
+}
+
+fn certify_geometry(geometry: &Geometry) -> Result<(), String> {
+    if !cpu_backed_geometry_streams(geometry) {
+        return Err(
+            "extracted meshes require CPU-backed vertex and index data covering their draw layout"
+                .into(),
+        );
+    }
+    if geometry.morph_target_count() != 0 && !cpu_backed_morph_targets(geometry) {
+        return Err("extracted morph targets require complete CPU storage data".into());
+    }
+    Ok(())
 }
 
 fn cpu_backed_geometry_streams(geometry: &Geometry) -> bool {
@@ -1335,6 +1426,43 @@ mod tests {
             owned.morph_position_bytes().unwrap(),
             bytemuck::bytes_of(&[0.25_f32, 0.0, 0.0])
         );
+    }
+
+    #[test]
+    fn retained_view_recovers_a_missed_material_edit_and_rejects_a_replaced_slot() {
+        let assets = AssetServer::new();
+        let handle = assets.materials.add(UnlitMaterial::new(glam::Vec4::ONE));
+        let (material, version, id) = assets.materials.get_entry_with_identity(handle).unwrap();
+        let mut rows = SceneAssetRequirements::default();
+        rows.materials
+            .insert(handle, (version, id, material.data.version()));
+        let mut selected = SceneAssetSelection::default();
+        let mut recipes = ExtractedMaterialRecipes::default();
+        let mut capture = |rows: &SceneAssetRequirements| {
+            ExtractedAssets::capture_required(
+                &assets,
+                (rows, &[]),
+                &[],
+                &mut recipes,
+                None,
+                None,
+                Some((&mut selected, 1, &[])),
+            )
+        };
+        let first = capture(&rows).unwrap();
+        let uniform = |view: &ExtractedAssets| {
+            view.recipes[&handle].recipe.extracted_primary_uniform().unwrap().clone()
+        };
+        let prior = uniform(&first);
+        // The edit occurs after the producer has already polled this material.
+        material.as_unlit().unwrap().set_color(glam::Vec4::ZERO);
+        assert!(capture(&rows).is_err());
+        let next = capture(&rows).unwrap();
+        assert!(uniform(&next).version > prior.version);
+        assets.materials
+            .insert_ready(handle, UnlitMaterial::new(glam::Vec4::ONE));
+        assert!(capture(&rows).is_err());
+        assert_eq!(uniform(&first), prior);
     }
 
     #[test]

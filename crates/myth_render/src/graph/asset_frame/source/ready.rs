@@ -1,6 +1,5 @@
 //! Join immutable render-side page selections with the producer's view selection.
 use super::*;
-use std::collections::hash_map::Entry;
 
 impl ExtractedAssets {
     /// A storage epoch change requires exact registration checks. Material edits
@@ -62,8 +61,12 @@ impl ExtractedAssets {
                 };
                 pages.retain_custom_buffers(generations)?;
             }
-            include_registrations(&mut self.geometries, &pages.geometries)?;
-            include_registrations(&mut self.materials, &pages.materials)?;
+            include_shared(&mut self.geometries, &pages.geometries, |a, b| {
+                stamp(a) == stamp(b)
+            })?;
+            include_shared(&mut self.materials, &pages.materials, |a, b| {
+                stamp(a) == stamp(b)
+            })?;
             include_shared(&mut self.textures, &pages.textures, |a, b| {
                 stamp(a) == stamp(b)
             })?;
@@ -99,24 +102,6 @@ impl ExtractedAssets {
     }
 }
 
-fn include_registrations<H: Key, T>(
-    view: &mut Selection<H, T>,
-    pages: &Selection<H, T>,
-) -> Result<(), String> {
-    for (&handle, page) in pages {
-        match view.entry(handle) {
-            Entry::Vacant(slot) => {
-                slot.insert(page.clone());
-            }
-            Entry::Occupied(slot) if stamp(slot.get()) != stamp(page) => {
-                return Err("conflicting asset registrations in ready terrain and view".into());
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 fn include_shared<H: Key, T: Clone>(
     view: &mut Arc<FxHashMap<H, T>>,
     pages: &Arc<FxHashMap<H, T>>,
@@ -128,7 +113,7 @@ fn include_shared<H: Key, T: Clone>(
         for (&handle, page) in pages.iter() {
             if let Some(selected) = view.get(&handle) {
                 if !compatible(selected, page) {
-                    return Err("conflicting texture, image or material generations in ready terrain and view".into());
+                    return Err("conflicting asset generations in ready terrain and view".into());
                 }
             } else {
                 // Only detach a retained table when we actually insert a key.

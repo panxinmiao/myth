@@ -705,6 +705,10 @@ impl PlannedMaterialRecipe {
         true
     }
 
+    pub(crate) fn primary_uniform(&self) -> Option<&BufferRef> {
+        self.uniform_buffer.as_ref()
+    }
+
     pub(crate) fn extracted_primary_uniform(&self) -> Result<&BufferRef, &'static str> {
         let Some(primary) = self.uniform_buffer.as_ref() else {
             return Err("extracted material has no primary uniform");

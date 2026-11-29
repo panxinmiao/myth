@@ -1,6 +1,7 @@
 use parking_lot::{RwLock, RwLockReadGuard};
 use rustc_hash::FxHashMap;
 use slotmap::{Key, SlotMap};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
@@ -13,6 +14,9 @@ use myth_resources::image::{DynamicImageError, Image};
 /// Batch APIs split larger inputs into chunks of this width so asset streaming
 /// writers are never blocked behind an unbounded read-side scan.
 pub const ASSET_READ_BATCH_WIDTH: usize = 64;
+
+// Older readers can always recover from an exact selection of their handles.
+const ASSET_CHANGE_HISTORY_LIMIT: usize = 4096;
 
 /// Process-wide exact identity for a loaded asset allocation. Keeping this
 /// global (rather than per `AssetStorage`) also distinguishes two AssetServer
@@ -242,9 +246,23 @@ impl<T> AssetSlot<T> {
 pub struct StorageInner<H: Key, T> {
     pub(crate) map: SlotMap<H, AssetSlot<T>>,
     pub lookup: FxHashMap<Uuid, H>,
+    changed_through: u64,
+    changes: VecDeque<H>,
 }
 
 impl<H: Key, T> StorageInner<H, T> {
+    fn record_change(&mut self, version: u64, handle: H) {
+        // A bulk invalidation or an interrupted mutation has no single handle.
+        if self.changed_through != version - 1 {
+            self.changes.clear();
+        }
+        if self.changes.len() == ASSET_CHANGE_HISTORY_LIMIT {
+            self.changes.pop_front();
+        }
+        self.changes.push_back(handle);
+        self.changed_through = version;
+    }
+
     /// Gets a reference to the loaded [`AssetEntry`] at `handle`.
     ///
     /// Returns `None` if the handle is invalid or the asset is not yet loaded.
@@ -259,6 +277,8 @@ impl<H: Key, T> Default for StorageInner<H, T> {
         Self {
             map: SlotMap::default(),
             lookup: FxHashMap::default(),
+            changed_through: 0,
+            changes: VecDeque::new(),
         }
     }
 }
@@ -308,6 +328,25 @@ impl<H: Key, T> AssetStorage<H, T> {
         self.global_version.load(Ordering::Acquire)
     }
 
+    /// Copies the handles touched since an epoch of this storage. Readers have
+    /// independent cursors. A bulk edit or expired history requires a full read.
+    /// Repeated handles are possible. The returned epoch covers this exact list.
+    pub fn changes_since(&self, previous: u64, out: &mut Vec<H>) -> Option<u64> {
+        out.clear();
+        if self.global_version() == previous {
+            return Some(previous);
+        }
+        let guard = self.inner.read();
+        let now = self.global_version();
+        let count = usize::try_from(now.checked_sub(previous)?).ok()?;
+        let first = guard.changes.len().checked_sub(count)?;
+        if guard.changed_through != now {
+            return None;
+        }
+        out.extend(guard.changes.range(first..).copied());
+        Some(now)
+    }
+
     /// Announce a storage mutation before the protected data is changed.
     ///
     /// The acquire half prevents the following map/slot write from moving
@@ -315,12 +354,13 @@ impl<H: Key, T> AssetStorage<H, T> {
     /// are therefore ordered before this mutation and readers that bracket a
     /// snapshot will fail closed as soon as a writer starts.
     #[inline]
-    fn begin_mutation(&self) {
+    fn begin_mutation(&self) -> u64 {
         self.global_version
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
                 epoch.checked_add(1)
             })
-            .expect("AssetStorage mutation epoch exhausted");
+            .expect("AssetStorage mutation epoch exhausted")
+            + 1
     }
 
     // ── Immediate insertion (asset data available now) ───────────────────
@@ -350,8 +390,10 @@ impl<H: Key, T> AssetStorage<H, T> {
             version: 1,
             identity,
         });
-        self.begin_mutation();
-        (guard.map.insert(slot), identity)
+        let version = self.begin_mutation();
+        let handle = guard.map.insert(slot);
+        guard.record_change(version, handle);
+        (handle, identity)
     }
 
     /// Inserts a fully-loaded resource keyed by UUID for deduplication.
@@ -372,8 +414,9 @@ impl<H: Key, T> AssetStorage<H, T> {
                     version: 1,
                     identity: Self::allocate_identity(),
                 });
-                self.begin_mutation();
+                let version = self.begin_mutation();
                 *slot = loaded;
+                guard.record_change(version, handle);
             }
 
             return handle;
@@ -383,8 +426,9 @@ impl<H: Key, T> AssetStorage<H, T> {
             version: 1,
             identity: Self::allocate_identity(),
         });
-        self.begin_mutation();
+        let version = self.begin_mutation();
         let handle = guard.map.insert(slot);
+        guard.record_change(version, handle);
         guard.lookup.insert(uuid, handle);
         handle
     }
@@ -398,8 +442,10 @@ impl<H: Key, T> AssetStorage<H, T> {
     /// [`insert_ready`](Self::insert_ready) or [`mark_failed`](Self::mark_failed).
     pub fn reserve(&self) -> H {
         let mut guard = self.inner.write();
-        self.begin_mutation();
-        guard.map.insert(AssetSlot::Loading)
+        let version = self.begin_mutation();
+        let handle = guard.map.insert(AssetSlot::Loading);
+        guard.record_change(version, handle);
+        handle
     }
 
     /// Pre-allocates a handle keyed by UUID, with built-in deduplication.
@@ -413,8 +459,9 @@ impl<H: Key, T> AssetStorage<H, T> {
         if let Some(&handle) = guard.lookup.get(&uuid) {
             return (handle, false);
         }
-        self.begin_mutation();
+        let version = self.begin_mutation();
         let handle = guard.map.insert(AssetSlot::Loading);
+        guard.record_change(version, handle);
         guard.lookup.insert(uuid, handle);
         (handle, true)
     }
@@ -440,15 +487,17 @@ impl<H: Key, T> AssetStorage<H, T> {
             match guard.map.get(handle) {
                 Some(AssetSlot::Loading | AssetSlot::Loaded(_)) => return (handle, false),
                 Some(AssetSlot::Failed(_)) | None => {
-                    self.begin_mutation();
+                    let version = self.begin_mutation();
                     let retry = guard.map.insert(AssetSlot::Loading);
+                    guard.record_change(version, retry);
                     guard.lookup.insert(uuid, retry);
                     return (retry, true);
                 }
             }
         }
-        self.begin_mutation();
+        let version = self.begin_mutation();
         let handle = guard.map.insert(AssetSlot::Loading);
+        guard.record_change(version, handle);
         guard.lookup.insert(uuid, handle);
         (handle, true)
     }
@@ -461,12 +510,13 @@ impl<H: Key, T> AssetStorage<H, T> {
     pub fn insert_ready(&self, handle: H, asset: impl Into<T>) {
         let mut guard = self.inner.write();
         if let Some(slot) = guard.map.get_mut(handle) {
-            self.begin_mutation();
+            let version = self.begin_mutation();
             *slot = AssetSlot::Loaded(AssetEntry {
                 asset: Arc::new(asset.into()),
                 version: 1,
                 identity: Self::allocate_identity(),
             });
+            guard.record_change(version, handle);
         }
     }
 
@@ -474,8 +524,9 @@ impl<H: Key, T> AssetStorage<H, T> {
     pub fn mark_failed(&self, handle: H, error: String) {
         let mut guard = self.inner.write();
         if let Some(slot) = guard.map.get_mut(handle) {
-            self.begin_mutation();
+            let version = self.begin_mutation();
             *slot = AssetSlot::Failed(error);
+            guard.record_change(version, handle);
         }
     }
 
@@ -489,12 +540,13 @@ impl<H: Key, T> AssetStorage<H, T> {
         let Some(slot @ AssetSlot::Loading) = guard.map.get_mut(handle) else {
             return false;
         };
-        self.begin_mutation();
+        let version = self.begin_mutation();
         *slot = AssetSlot::Loaded(AssetEntry {
             asset: Arc::new(asset.into()),
             version: 1,
             identity: Self::allocate_identity(),
         });
+        guard.record_change(version, handle);
         true
     }
 
@@ -510,8 +562,9 @@ impl<H: Key, T> AssetStorage<H, T> {
         let Some(slot @ AssetSlot::Loading) = guard.map.get_mut(handle) else {
             return false;
         };
-        self.begin_mutation();
+        let version = self.begin_mutation();
         *slot = AssetSlot::Failed(error);
+        guard.record_change(version, handle);
         true
     }
 
@@ -525,11 +578,13 @@ impl<H: Key, T> AssetStorage<H, T> {
         let mut guard = self.inner.write();
         if let Some(AssetSlot::Loaded(entry)) = guard.map.get_mut(handle) {
             let asset = Arc::new(asset.into());
-            self.begin_mutation();
+            let epoch = self.begin_mutation();
             entry.asset = asset;
             entry.version += 1;
             entry.identity = Self::allocate_identity();
-            Some(entry.version)
+            let version = entry.version;
+            guard.record_change(epoch, handle);
+            Some(version)
         } else {
             None
         }
@@ -558,8 +613,9 @@ impl<H: Key, T> AssetStorage<H, T> {
         if !matches(guard.map.get(handle)?) {
             return None;
         }
-        self.begin_mutation();
+        let version = self.begin_mutation();
         let removed = guard.map.remove(handle);
+        guard.record_change(version, handle);
         guard.lookup.retain(|_, mapped| *mapped != handle);
         removed
     }
@@ -899,11 +955,12 @@ impl<H: Key, T> AssetStorage<H, T> {
     pub fn invalidate_uuid(&self, uuid: &Uuid) -> bool {
         let mut guard = self.inner.write();
         if let Some(handle) = guard.lookup.get(uuid).copied() {
-            self.begin_mutation();
+            let version = self.begin_mutation();
             guard.lookup.remove(uuid);
             if let Some(slot) = guard.map.get_mut(handle) {
                 *slot = AssetSlot::Loading;
             }
+            guard.record_change(version, handle);
             true
         } else {
             false
@@ -998,7 +1055,7 @@ impl AssetStorage<ImageHandle, Image> {
             return Err(DynamicImageUpdateError::NotLoaded);
         };
 
-        self.begin_mutation();
+        let version = self.begin_mutation();
         entry
             .asset
             .update_dynamic_data(new_bytes)
@@ -1011,7 +1068,9 @@ impl AssetStorage<ImageHandle, Image> {
             // so `(version, identity)` still cannot ABA against old GPU state.
             entry.identity = Self::allocate_identity();
         }
-        Ok(entry.version)
+        let image_version = entry.version;
+        guard.record_change(version, handle);
+        Ok(image_version)
     }
 }
 
@@ -1029,6 +1088,30 @@ mod tests {
         let current = storage.global_version();
         assert_eq!(current, *epoch + 1);
         *epoch = current;
+    }
+
+    #[test]
+    fn independent_readers_can_resume_after_a_bulk_invalidation() {
+        let storage = AssetStorage::<ImageHandle, u32>::new();
+        let start = storage.global_version();
+        let first = storage.add_with_uuid(Uuid::new_v4(), 10_u32);
+        let fast = storage.global_version();
+        let second = storage.add(20_u32);
+        storage.insert_ready(first, 30_u32);
+        let mut edits = Vec::new();
+        let current = storage.changes_since(fast, &mut edits).unwrap();
+        assert_eq!(edits, [second, first]);
+        assert_eq!(storage.changes_since(start, &mut edits), Some(current));
+        assert_eq!(edits, [first, second, first]);
+        storage.invalidate_all_uuids();
+        let recovered = storage.global_version();
+        let last = storage.add(40_u32);
+        assert_eq!(storage.changes_since(current, &mut edits), None);
+        assert_eq!(
+            storage.changes_since(recovered, &mut edits),
+            Some(storage.global_version())
+        );
+        assert_eq!(edits, [last]);
     }
 
     #[test]

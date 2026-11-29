@@ -593,30 +593,31 @@ impl OwnedRenderScene {
         if retained.render_world.has_unstable_authority() {
             return Err("material changed during scene extraction".into());
         }
+        let sequence = NEXT_OWNED_RENDER_SCENE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let updated = previous.and_then(|(base, rows)| {
             let delta = retained.render_world_delta(base.world);
             if delta.requires_full_rebuild {
                 return None;
             }
-            let rows = rows.update(&retained.render_items, delta.changes)?;
+            let (rows, same_assets) = rows.update(&retained.render_items, delta.changes)?;
+            let asset_shape = if same_assets {
+                base.asset_shape()
+            } else {
+                sequence
+            };
             let delta = OwnedRenderSceneDelta {
                 base,
                 changes: delta.changes.to_vec(),
             };
-            Some((rows, Some(delta)))
+            Some((rows, Some(delta), asset_shape))
         });
-        let (items, delta) =
-            updated.unwrap_or_else(|| (RecoveryRows::capture(&retained.render_items), None));
-        let sequence = NEXT_OWNED_RENDER_SCENE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let asset_shape = delta
-            .as_ref()
-            .filter(|delta| {
-                delta
-                    .changes
-                    .iter()
-                    .all(|change| !change.flags.contains(RenderWorldChangeFlags::FIXED_STATE))
-            })
-            .map_or(sequence, |delta| delta.base.asset_shape());
+        let (items, delta, asset_shape) = updated.unwrap_or_else(|| {
+            (
+                RecoveryRows::capture(&retained.render_items),
+                None,
+                sequence,
+            )
+        });
         let cursor = OwnedRenderSceneCursor {
             frame: frame.id(),
             sequence,
@@ -2078,6 +2079,11 @@ impl ExtractedScene {
     #[must_use]
     pub(crate) const fn gpu_driven_workload_synopsis(&self) -> GpuDrivenWorkloadSynopsis {
         self.gpu_driven_synopsis
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn material_edits(&self) -> &[MaterialHandle] {
+        self.render_world.material_edits()
     }
 
     #[inline]

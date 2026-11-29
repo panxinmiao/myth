@@ -323,6 +323,8 @@ struct RenderWorldDomain {
     material_stamps: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
     material_textures: Option<Arc<[TextureHandle]>>,
     material_refreshes: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
+    // Includes uniform-only edits that leave all draw classifications intact.
+    material_edits: Vec<MaterialHandle>,
     has_unresolved_assets: bool,
     has_unstable_authority: bool,
     asset_authority_drifted: bool,
@@ -366,6 +368,7 @@ impl RenderWorldDomain {
             material_stamps: FxHashMap::default(),
             material_textures: None,
             material_refreshes: FxHashMap::default(),
+            material_edits: Vec::new(),
             has_unresolved_assets: false,
             has_unstable_authority: false,
             asset_authority_drifted: false,
@@ -392,6 +395,7 @@ impl RenderWorldDomain {
         #[cfg(feature = "rdg_bench_support")] preparation: &mut super::core::RdgExtractPreparation,
     ) {
         self.material_refreshes.clear();
+        self.material_edits.clear();
         if self.scene_id.is_none() || self.asset_authority_drifted || self.has_unstable_authority {
             return;
         }
@@ -478,6 +482,7 @@ impl RenderWorldDomain {
                 }
                 continue;
             }
+            self.material_edits.push(handle);
             // Hand-written materials can change their binding list under the
             // publication gate without changing their pipeline.
             if matches!(current.data, MaterialType::Custom(_)) {
@@ -1342,6 +1347,7 @@ impl RenderWorldDomain {
                 map_retained_bytes::<MaterialHandle, MaterialAuthorityStamp>(&self.material_stamps),
             )
             .saturating_add(map_retained_bytes(&self.material_refreshes))
+            .saturating_add(self.material_edits.capacity() * size_of::<MaterialHandle>())
             .saturating_add(
                 self.material_textures.as_deref().map_or(0, std::mem::size_of_val),
             )
@@ -1365,6 +1371,7 @@ impl RenderWorldDomain {
         self.geometry_stamps.shrink_to_fit();
         self.material_stamps.shrink_to_fit();
         self.material_refreshes.shrink_to_fit();
+        self.material_edits.shrink_to_fit();
         #[cfg(feature = "3dgs")]
         if let Some(rows) = Arc::get_mut(&mut self.gaussian_instances) {
             rows.shrink_to_fit();
@@ -1642,6 +1649,10 @@ impl PersistentRenderWorld {
             .get(&handle)?
             .validated
             .map(|stamp| stamp.revision)
+    }
+
+    pub(crate) fn material_edits(&self) -> &[MaterialHandle] {
+        &self.active.material_edits
     }
 
     pub(crate) fn has_material_refreshes(&self) -> bool {

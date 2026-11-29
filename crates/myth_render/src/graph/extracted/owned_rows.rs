@@ -1,7 +1,7 @@
 //! Immutable recovery rows for the native render worker. A publication can be
 //! installed without intermediate packets or a particular consumer.
 
-use super::{ExtractedRenderItem, RenderWorldChangedSource};
+use super::{ExtractedRenderItem, RenderWorldChangeFlags, RenderWorldChangedSource};
 use std::sync::Arc;
 
 // Fixed-size pages keep dense RenderWorld indices and bound the cost of
@@ -21,20 +21,33 @@ impl RecoveryRows {
         &self,
         rows: &[ExtractedRenderItem],
         changes: &[RenderWorldChangedSource],
-    ) -> Option<Self> {
+    ) -> Option<(Self, bool)> {
         if self.len() != rows.len() {
             return None;
         }
         if changes.is_empty() {
-            return Some(self.clone());
+            return Some((self.clone(), true));
         }
         // Validate the complete delta before copying any rows. A layout mismatch
         // takes the full capture path and should only copy each row once.
+        let mut same_assets = true;
         for change in changes {
             let index = change.source.index();
-            if self.get(index)?.node_handle != change.node || rows[index].node_handle != change.node
-            {
+            let old = self.get(index)?;
+            let new = &rows[index];
+            if old.node_handle != change.node || new.node_handle != change.node {
                 return None;
+            }
+            if change.flags.contains(RenderWorldChangeFlags::FIXED_STATE) {
+                same_assets &= old.geometry == new.geometry
+                    && old.geometry_asset_version == new.geometry_asset_version
+                    && old.geometry_asset_identity == new.geometry_asset_identity
+                    && old.geometry_has_morph_targets == new.geometry_has_morph_targets
+                    && old.material == new.material
+                    && old.material_asset_version == new.material_asset_version
+                    && old.material_asset_identity == new.material_asset_identity
+                    && old.material_version == new.material_version
+                    && old.skeleton == new.skeleton;
             }
         }
         let mut next = self.clone();
@@ -47,7 +60,7 @@ impl RecoveryRows {
                 pages[page] = freeze_page(&rows[start..start + length]);
             }
         }
-        Some(next)
+        Some((next, same_assets))
     }
 
     pub(super) fn len(&self) -> usize {
