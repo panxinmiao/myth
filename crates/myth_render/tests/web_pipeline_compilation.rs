@@ -149,7 +149,7 @@ async fn background_fallback_preserves_equal_depth_blending() {
 }
 
 #[wasm_bindgen_test]
-async fn ordinary_and_registered_draws_hold_the_selected_image_until_the_next_view() {
+async fn ordinary_and_companion_draws_hold_the_selected_image_until_the_next_extraction() {
     let mut renderer = Renderer::new(
         Default::default(),
         RendererSettings {
@@ -202,7 +202,7 @@ async fn ordinary_and_registered_draws_hold_the_selected_image_until_the_next_vi
         let frame = scene.publish_frame();
         let attempt = renderer
             .begin_view(
-                &frame,
+                myth_render::ViewWorld::with_transparent_companions(&frame, &[companion]),
                 &mut view,
                 &eye,
                 &assets,
@@ -211,8 +211,7 @@ async fn ordinary_and_registered_draws_hold_the_selected_image_until_the_next_vi
                     ..Default::default()
                 },
             )
-            .unwrap()
-            .with_transparent_companions(&[companion]);
+            .unwrap();
         if frame_count == 1 {
             assets
                 .images

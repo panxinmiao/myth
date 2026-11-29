@@ -705,9 +705,14 @@ mod terrain_gpu {
                 companions: &[crate::TransparentCompanion],
             ) -> (Vec<u8>, Vec<u8>) {
                 renderer
-                    .begin_view(frame, &mut self.view, &self.sample, self.assets, time(tick))
+                    .begin_view(
+                        crate::ViewWorld::with_transparent_companions(frame, companions),
+                        &mut self.view,
+                        &self.sample,
+                        self.assets,
+                        time(tick),
+                    )
                     .unwrap()
-                    .with_transparent_companions(companions)
                     .add_custom_pass(HookStage::BeforeTransparent, read_depth(&self.depth))
                     .render_with_output()
                     .expect("ordinary reference draw must submit");
@@ -807,7 +812,6 @@ mod terrain_gpu {
                 (new_expected, advanced, worker.join().unwrap())
             });
             let frame = scene.publish_frame();
-            let id = frame.id();
             let eye = frame.scene().camera(camera).unwrap().sample();
             assert!(
                 diff(&old_expected.1, &new_expected.1) > 0,
@@ -861,6 +865,9 @@ mod terrain_gpu {
                 0,
                 "new phase depth after old replay"
             );
+            drop(frame);
+            let frame = scene.publish_frame();
+            let id = frame.id();
             let expected = reference.draw(&mut renderer, &frame, tick, &companions);
             assert!(
                 diff(&new_expected.0, &expected.0) > 5,

@@ -523,10 +523,16 @@ mod tests {
             .set_alpha_mode(myth_resources::AlphaMode::Blend);
         let material = fixture.assets.materials.add(material);
         let before = fixture.evidence();
-        let selected = fixture.selection().unwrap();
-        fixture.extracted.register_transparent_companions(
+        let (scene, _) = crate::graph::extracted::OwnedRenderScene::capture_retained(
+            &fixture.scene.publish_frame(),
+            &mut ExtractedScene::new(),
             &fixture.assets,
-            &selected,
+            0.0,
+            None,
+        )
+        .unwrap();
+        fixture.extracted.transparent_companions = scene.capture_transparent_companions(
+            &fixture.assets,
             &[crate::TransparentCompanion {
                 source: fixture.mesh,
                 material,
@@ -538,7 +544,7 @@ mod tests {
                 .published_evidence(&fixture.capture_settings())
                 .is_none()
         );
-        fixture.extracted.transparent_companions.clear();
+        fixture.extracted.transparent_companions = Default::default();
         assert_eq!(fixture.evidence(), before);
     }
 

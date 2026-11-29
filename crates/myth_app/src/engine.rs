@@ -581,6 +581,15 @@ impl Engine {
         &mut self,
         extract: impl FnOnce(&SceneFrame<'_>) -> T,
     ) -> Option<(FrameComposer<'_>, T)> {
+        self.compose_frame_with_companions(&[], extract)
+    }
+
+    /// Publish the default view's transparent draws together with application-owned render data.
+    pub fn compose_frame_with_companions<T>(
+        &mut self,
+        companions: &[myth_render::TransparentCompanion],
+        extract: impl FnOnce(&SceneFrame<'_>) -> T,
+    ) -> Option<(FrameComposer<'_>, T)> {
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let keys = FrameKeys::tick(self.frame_time.frame_count);
         let Some(scene) = self.scene_manager.active_scene_mut() else {
@@ -607,8 +616,8 @@ impl Engine {
             return None;
         };
         let extracted = extract(&frame);
-        let composer = self.renderer.begin_owned_view(
-            frame,
+        let composer = self.renderer.begin_view(
+            myth_render::ViewWorld::with_transparent_companions(&frame, companions),
             &mut self.default_view,
             &sample,
             &self.assets,

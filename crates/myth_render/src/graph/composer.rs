@@ -1080,33 +1080,6 @@ fn outline_screen_bounds(
     bounds
 }
 
-impl FrameComposer<'_> {
-    /// Adds transparent draws of the published meshes for this view.
-    ///
-    /// Registration selects the available material generation and its asset textures.
-    /// Handles already selected for this view keep their first generation. A
-    /// subsequent material edit skips its draws until a new view selects it.
-    /// Repeated requests for the same source and material contribute at most one draw.
-    /// Missing, stale, hidden, non-blended and transmissive entries never draw.
-    /// The ordinary draw is retained. The ordering provider identifies the added
-    /// draw by its source node, geometry and registered material.
-    #[must_use]
-    pub fn with_transparent_companions(
-        mut self,
-        companions: &[crate::TransparentCompanion],
-    ) -> Self {
-        let textures = self.ctx.extracted_scene.register_transparent_companions(
-            self.ctx.assets,
-            self.ctx.scene.assets(),
-            companions,
-        );
-        self.ctx
-            .scene
-            .freeze_additional_textures(self.ctx.assets, &textures);
-        self
-    }
-}
-
 impl<'a> FrameComposer<'a> {
     /// Creates a new frame composer.
     pub(crate) fn new(ctx: ComposerContext<'a>, size: (u32, u32)) -> Self {
@@ -1389,15 +1362,18 @@ impl<'a> FrameComposer<'a> {
             self.ctx.render_lists,
             self.ctx.wgpu_ctx.size(),
         );
-        let extracted = &mut *self.ctx.extracted_scene;
-        let companions = self.ctx.scene.take_companions();
-        if !companions.is_empty() {
-            extracted.install_captured_transparent_companions(companions);
-        }
         let frame_assets = self.ctx.scene.frame_assets(self.ctx.assets);
-        let world_marker_batches = self.ctx.pass_settings.markers.as_deref()
+        let world_marker_batches = self
+            .ctx
+            .pass_settings
+            .markers
+            .as_deref()
             .map_or(&[][..], Vec::as_slice);
-        let helper_batches = self.ctx.pass_settings.helpers.as_deref()
+        let helper_batches = self
+            .ctx
+            .pass_settings
+            .helpers
+            .as_deref()
             .map_or(&[][..], Vec::as_slice);
 
         // ━━━ 1. Build CPU-only Logical RDG ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

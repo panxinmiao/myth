@@ -531,38 +531,6 @@ impl RetainedTextureSelection {
 }
 
 impl ExtractedAssets {
-    pub(crate) fn companion_material(
-        &self,
-        handle: MaterialHandle,
-    ) -> Option<(
-        u32,
-        u64,
-        u64,
-        crate::graph::extracted::MaterialClassification,
-    )> {
-        use crate::graph::extracted::MaterialClassification as Flags;
-        let selected = self.recipes.get(&handle)?;
-        let pipeline = selected.recipe.pipeline_snapshot();
-        let settings = pipeline.settings();
-        let mut flags = Flags::empty();
-        flags.set(
-            Flags::TRANSPARENT,
-            matches!(
-                settings.alpha_mode,
-                myth_resources::AlphaMode::Blend | myth_resources::AlphaMode::BlendMask
-            ),
-        );
-        flags.set(Flags::USES_TRANSMISSION, pipeline.use_transmission());
-        flags.set(Flags::DEPTH_WRITE, settings.depth_write);
-        let g = selected.generation;
-        Some((
-            g.storage_version,
-            g.storage_identity,
-            g.pipeline_version,
-            flags,
-        ))
-    }
-
     pub(crate) fn hash_static_surface(
         &self,
         handle: MaterialHandle,
@@ -1020,88 +988,12 @@ fn still_selected<H: Key, T>(storage: &AssetStorage<H, T>, retained: &Selection<
         .all(|(handle, entry)| stamp(entry) == stamp(&retained[handle]))
 }
 
-/// Asset-backed descriptors and sampled images selected at the receiving view's
-/// publication boundaries. All users of the same handle share its first generation.
-#[derive(Default)]
-pub(crate) struct ViewTextureSelection {
-    textures: ViewAssets<TextureHandle, Texture>,
-    images: ViewAssets<ImageHandle, Image>,
-}
-
-/// Extra sources can be registered on a composer without copying the base
-/// selection shared by other views. The first capture owns each handle.
-pub(crate) struct ViewAssets<H: Key, T> {
-    base: Arc<Selection<H, T>>,
-    additional: Option<Box<Selection<H, T>>>,
-}
-
-impl<H: Key, T> Default for ViewAssets<H, T> {
-    fn default() -> Self {
-        Self::from(Arc::default())
-    }
-}
-
-impl<H: Key, T> From<Arc<Selection<H, T>>> for ViewAssets<H, T> {
-    fn from(base: Arc<Selection<H, T>>) -> Self {
-        Self { base, additional: None }
-    }
-}
-
-impl<H: Key, T> ViewAssets<H, T> {
-    fn get(&self, handle: &H) -> Option<&AssetSnapshot<H, T>> {
-        self.base.get(handle).or_else(|| self.additional.as_ref()?.get(handle))
-    }
-
-    fn contains_key(&self, handle: &H) -> bool {
-        self.get(handle).is_some()
-    }
-
-    fn insert(&mut self, handle: H, snapshot: AssetSnapshot<H, T>) {
-        self.additional.get_or_insert_with(Box::default).insert(handle, snapshot);
-    }
-}
-
-impl ViewTextureSelection {
-    pub(crate) fn extend(&mut self, source: &AssetServer, handles: &[TextureHandle]) {
-        let before = source.textures.global_version();
-        let textures = select(
-            &source.textures,
-            handles.iter().copied().filter(|h| !self.textures.contains_key(h)),
-        );
-        for (handle, mut descriptor) in textures {
-            if let Some(texture) = descriptor.loaded() {
-                let image = texture.asset().image;
-                if !self.images.contains_key(&image) {
-                    self.images.insert(image, source.images.snapshot_image(image));
-                }
-            }
-            if source.textures.global_version() != before
-                && source.textures.get_version_and_identity(handle) != stamp(&descriptor)
-            {
-                descriptor = AssetSnapshot::unavailable(handle);
-            }
-            self.textures.insert(handle, descriptor);
-        }
-    }
-
-    pub(crate) fn from_frame(frame: &ExtractedAssets) -> Self {
-        Self {
-            textures: Arc::clone(&frame.textures).into(),
-            images: Arc::clone(&frame.images).into(),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum RenderAssetSource<'a> {
     Live(&'a AssetServer),
     Extracted(&'a ExtractedAssets),
     /// Local graph imports and renderer-produced draws may name assets outside the world.
-    Local(
-        &'a ExtractedAssets,
-        &'a AssetServer,
-        &'a ViewTextureSelection,
-    ),
+    Local(&'a ExtractedAssets, &'a AssetServer),
 }
 
 impl<'a> From<&'a AssetServer> for RenderAssetSource<'a> {
@@ -1119,7 +1011,7 @@ impl<'a> RenderAssetSource<'a> {
     }
     fn namespace(self) -> Option<&'a AssetServer> {
         match self {
-            Self::Live(s) | Self::Local(_, s, _) => Some(s),
+            Self::Live(s) | Self::Local(_, s) => Some(s),
             Self::Extracted(_) => None,
         }
     }
@@ -1149,45 +1041,30 @@ impl<'a> RenderAssetSource<'a> {
         )
     }
     pub(crate) fn textures(self) -> AssetRead<'a, TextureHandle, Texture> {
-        let mut read = AssetRead::new(
+        AssetRead::new(
             self.namespace().map(|s| s.textures.as_ref()),
             self.frame().map(|f| f.textures.as_ref()),
-        );
-        if let Self::Local(_, _, extra) = self {
-            read.additional = extra.textures.additional.as_deref();
-        }
-        read
+        )
     }
     pub(crate) fn images(self) -> AssetRead<'a, ImageHandle, Image> {
-        let mut read = AssetRead::new(
+        AssetRead::new(
             self.namespace().map(|s| s.images.as_ref()),
             self.frame().map(|f| f.images.as_ref()),
-        );
-        if let Self::Local(_, _, extra) = self {
-            read.additional = extra.images.additional.as_deref();
-        }
-        read
+        )
     }
 }
 
 pub(crate) struct AssetRead<'a, H: Key, T> {
     live: Option<&'a AssetStorage<H, T>>,
     selected: Option<&'a Selection<H, T>>,
-    additional: Option<&'a Selection<H, T>>,
 }
 
 impl<'a, H: Key, T> AssetRead<'a, H, T> {
     fn new(live: Option<&'a AssetStorage<H, T>>, selected: Option<&'a Selection<H, T>>) -> Self {
-        Self {
-            live,
-            selected,
-            additional: None,
-        }
+        Self { live, selected }
     }
     fn frozen(&self, handle: H) -> Option<&AssetSnapshot<H, T>> {
-        self.selected
-            .and_then(|s| s.get(&handle))
-            .or_else(|| self.additional?.get(&handle))
+        self.selected?.get(&handle)
     }
     pub(crate) fn is_selected(&self, handle: H) -> bool {
         self.live.is_none() || self.frozen(handle).is_some()

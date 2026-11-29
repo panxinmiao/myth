@@ -1,6 +1,6 @@
 //! Render inputs captured before the authoring publication is released.
 
-use crate::graph::asset_frame::{ExtractedAssets, RenderAssetSource, ViewTextureSelection};
+use crate::graph::asset_frame::{ExtractedAssets, RenderAssetSource};
 use crate::graph::passes::bloom::BloomSnapshot;
 use crate::graph::passes::ssss::CapturedSssProfiles;
 use crate::settings::RenderPath;
@@ -181,13 +181,12 @@ fn asset_handle(source: TextureSource) -> Option<TextureHandle> {
 
 /// Selected assets and pass settings for one independently extracted view.
 pub struct SceneInput {
-    local_textures: Option<ViewTextureSelection>,
+    local_graph: bool,
     #[cfg(feature = "terrain")]
     pub(crate) terrain_demand: Option<Arc<crate::terrain::TerrainOwners>>,
     id: SceneFrameId,
     settings: ScenePassSettings,
     assets: Arc<ExtractedAssets>,
-    transparent_companions: Vec<crate::graph::extracted::ExtractedRenderItem>,
     #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
     pub(crate) terrain: Option<Box<crate::terrain::ResidentTerrainView>>,
     owned_skeleton_membership: Option<Arc<FxHashSet<SkeletonKey>>>,
@@ -229,16 +228,14 @@ impl SceneInput {
         id: SceneFrameId,
         settings: ScenePassSettings,
         assets: impl Into<Arc<ExtractedAssets>>,
-        transparent_companions: Vec<crate::graph::extracted::ExtractedRenderItem>,
     ) -> Self {
         Self {
-            local_textures: None,
+            local_graph: false,
             #[cfg(feature = "terrain")]
             terrain_demand: None,
             id,
             settings,
             assets: assets.into(),
-            transparent_companions,
             #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
             terrain: None,
             owned_skeleton_membership: None,
@@ -265,36 +262,23 @@ impl SceneInput {
 
 impl SceneInput {
     pub(crate) fn for_local_graph(mut self) -> Self {
-        self.local_textures = Some(ViewTextureSelection::from_frame(&self.assets));
+        self.local_graph = true;
         self
     }
 
     pub(crate) fn frame_assets<'a>(&'a self, namespace: &'a AssetServer) -> RenderAssetSource<'a> {
-        match &self.local_textures {
-            Some(extra) => RenderAssetSource::Local(&self.assets, namespace, extra),
-            None => RenderAssetSource::Extracted(&self.assets),
+        if self.local_graph {
+            RenderAssetSource::Local(&self.assets, namespace)
+        } else {
+            RenderAssetSource::Extracted(&self.assets)
         }
     }
 
-    pub(crate) fn freeze_additional_textures(
-        &mut self,
-        assets: &AssetServer,
-        handles: &[TextureHandle],
-    ) {
-        if let Some(extra) = self.local_textures.as_mut()
-            && !handles.is_empty()
-        {
-            extra.extend(assets, handles);
-        }
-    }
     pub(crate) fn id(&self) -> u32 {
         self.id.scene_id()
     }
     pub(crate) fn take_pass_settings(&mut self) -> ScenePassSettings {
         std::mem::take(&mut self.settings)
-    }
-    pub(crate) fn take_companions(&mut self) -> Vec<crate::graph::extracted::ExtractedRenderItem> {
-        std::mem::take(&mut self.transparent_companions)
     }
     pub(crate) fn owned_skeleton_membership(&self) -> Option<&Arc<FxHashSet<SkeletonKey>>> {
         self.owned_skeleton_membership.as_ref()

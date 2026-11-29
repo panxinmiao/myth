@@ -6,9 +6,7 @@
 
 mod source;
 pub(crate) use source::RetainedSceneAssets;
-pub(crate) use source::{
-    ExtractedAssets, ExtractedMaterialRecipes, RenderAssetSource, ViewTextureSelection,
-};
+pub(crate) use source::{ExtractedAssets, ExtractedMaterialRecipes, RenderAssetSource};
 
 use std::{num::NonZeroU32, sync::Arc};
 

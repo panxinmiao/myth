@@ -10,17 +10,20 @@ pub struct RenderWorldFrame(pub(super) Arc<WorldInputs>);
 /// Input accepted by the ordinary compositor.
 #[derive(Clone, Copy)]
 pub enum ViewWorld<'a> {
-    Scene(&'a myth_scene::SceneFrame<'a>),
+    Scene(
+        &'a myth_scene::SceneFrame<'a>,
+        &'a [crate::TransparentCompanion],
+    ),
     Published(&'a RenderWorldFrame),
 }
 impl<'a> From<&'a myth_scene::SceneFrame<'_>> for ViewWorld<'a> {
     fn from(frame: &'a myth_scene::SceneFrame<'_>) -> Self {
-        Self::Scene(frame)
+        Self::Scene(frame, &[])
     }
 }
 impl<'a> From<&'a mut myth_scene::SceneFrame<'_>> for ViewWorld<'a> {
     fn from(frame: &'a mut myth_scene::SceneFrame<'_>) -> Self {
-        Self::Scene(frame)
+        Self::Scene(frame, &[])
     }
 }
 impl<'a> From<&'a RenderWorldFrame> for ViewWorld<'a> {
@@ -28,10 +31,19 @@ impl<'a> From<&'a RenderWorldFrame> for ViewWorld<'a> {
         Self::Published(world)
     }
 }
-impl ViewWorld<'_> {
+impl<'a> ViewWorld<'a> {
+    /// Declare the complete set of additional transparent draws at the first extraction.
+    /// Later views inherit it. A different nonempty declaration requires a new publication.
+    pub fn with_transparent_companions(
+        frame: &'a myth_scene::SceneFrame<'_>,
+        companions: &'a [crate::TransparentCompanion],
+    ) -> Self {
+        Self::Scene(frame, companions)
+    }
+
     pub(super) fn id(self) -> myth_scene::SceneFrameId {
         match self {
-            Self::Scene(f) => f.id(),
+            Self::Scene(f, _) => f.id(),
             Self::Published(w) => w.frame_id(),
         }
     }
@@ -50,7 +62,7 @@ pub(super) struct WorldInputs {
     pub(super) hierarchy: myth_scene::TransformUpdateStats,
     pub(super) mutation_journal_bytes: usize,
     requests: Vec<crate::TransparentCompanion>,
-    companions: Vec<ExtractedRenderItem>,
+    pub(super) companions: Arc<[ExtractedRenderItem]>,
 }
 
 impl RenderWorldFrame {
@@ -69,44 +81,25 @@ impl RenderWorldFrame {
                 self.frame_id(),
                 self.0.settings.clone(),
                 Arc::clone(&self.0.assets),
-                Vec::new(),
             ),
         }
     }
 
-    /// Extensions may request additional draws at extraction. Existing scene
-    /// generations remain immutable and incompatible joins are rejected.
+    // Terrain can select different ready pages per camera. World draws and their assets
+    // are already sealed, including the materials used only by transparent companions.
     pub(super) fn view_assets(
         &self,
-        requests: &[crate::TransparentCompanion],
+        source: &AssetServer,
         extra: &[ExtractedRenderItem],
         first: bool,
-    ) -> Result<(Arc<ExtractedAssets>, Vec<ExtractedRenderItem>)> {
-        let known = requests == self.0.requests || requests.is_empty();
-        let companions = if requests.is_empty() {
-            Vec::new()
-        } else if known {
-            self.0.companions.clone()
-        } else {
-            self.0.scene.capture_transparent_companions(
-                &self.0.namespace,
-                requests,
-                Some(&self.0.assets),
-            )
-        };
-        if first
-            || (extra.is_empty()
-                && (known
-                    || companions
-                        .iter()
-                        .all(|row| self.0.assets.companion_material(row.material).is_some())))
-        {
-            return Ok((Arc::clone(&self.0.assets), companions));
+    ) -> Result<Arc<ExtractedAssets>> {
+        if first || extra.is_empty() {
+            return Ok(Arc::clone(&self.0.assets));
         }
         let additional = ExtractedAssets::capture(
-            &self.0.namespace,
+            source,
             extra,
-            &[&companions],
+            &[],
             std::iter::empty(),
             &mut Default::default(),
         )
@@ -115,7 +108,7 @@ impl RenderWorldFrame {
             .clone()
             .include_ready(std::iter::once(&additional))
             .map_err(myth_core::Error::General)?;
-        Ok((Arc::new(assets), companions))
+        Ok(Arc::new(assets))
     }
 }
 
@@ -210,6 +203,16 @@ impl ScenePublisher {
         if let Some(world) = &source.world
             && world.frame_id() == frame.id()
         {
+            if !requests.is_empty() && requests != world.0.requests {
+                // Declarations are a set. Reordering or repeating a draw does not add one.
+                let declared: rustc_hash::FxHashSet<_> = world.0.requests.iter().collect();
+                let requested: rustc_hash::FxHashSet<_> = requests.iter().collect();
+                if requested != declared {
+                    return Err(myth_core::Error::General(
+                        "transparent companion declarations differ from the published world; declare all draws at the next world extraction".into(),
+                    ));
+                }
+            }
             return Ok((world.clone(), profile.then(Default::default), false));
         }
         let previous = source.world.take().map(|world| world.0.scene.cursor());
@@ -223,7 +226,7 @@ impl ScenePublisher {
         )
         .map_err(myth_core::Error::General)?;
         let rows_done = profile.then(web_time::Instant::now);
-        let companions = scene.capture_transparent_companions(assets, requests, None);
+        let companions = scene.capture_transparent_companions(assets, requests);
         let companions_done = profile.then(web_time::Instant::now);
         let settings = ScenePassSettings::capture(frame.scene(), assets, RenderPath::HighFidelity);
         let selected = ExtractedAssets::capture_retained(

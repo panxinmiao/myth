@@ -588,15 +588,31 @@ impl OwnedViewExtractor {
         assets: &AssetServer,
         time: FrameTime,
     ) -> Result<RenderWorldFrame> {
+        self.extract_world_with_transparent_companions(frame, assets, time, &[])
+    }
+
+    /// Freeze the declared transparent draws and their material and texture generations for every camera.
+    pub fn extract_world_with_transparent_companions(
+        &mut self,
+        frame: &myth_scene::SceneFrame<'_>,
+        assets: &AssetServer,
+        time: FrameTime,
+        companions: &[crate::TransparentCompanion],
+    ) -> Result<RenderWorldFrame> {
         #[cfg(feature = "terrain")]
         if !frame.scene().terrain_instances.is_empty() {
             return Err(myth_core::Error::General(
                 "extract terrain views using the renderer’s ready page publication".into(),
             ));
         }
-        let (world, profile, _) =
-            self.scene_publication
-                .extract(frame, assets, time, &[], &[], self.profile_capture)?;
+        let (world, profile, _) = self.scene_publication.extract(
+            frame,
+            assets,
+            time,
+            companions,
+            &[],
+            self.profile_capture,
+        )?;
         self.last_profile = profile;
         Ok(world)
     }
@@ -630,8 +646,8 @@ impl OwnedViewExtractor {
         self.capture_with_transparent_companions(frame, sample, assets, frame_time, &[])
     }
 
-    /// Captures a view with additional transparent mesh draws.
-    /// Their materials and textures are sealed along with the ordinary view.
+    /// Declare additional transparent draws when first extracting this world.
+    /// Later camera packets inherit the accepted draws and their selected assets.
     pub fn capture_with_transparent_companions(
         &mut self,
         frame: &myth_scene::SceneFrame<'_>,
@@ -686,7 +702,7 @@ impl OwnedViewExtractor {
             self.profile_capture,
         )?;
         self.last_profile = profile;
-        let (selected, companions) = world.view_assets(companions, extra, first)?;
+        let selected = world.view_assets(assets, extra, first)?;
         #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
         let selected = if let Some(view) = &terrain {
             std::sync::Arc::new(
@@ -696,7 +712,7 @@ impl OwnedViewExtractor {
         } else {
             selected
         };
-        let inputs = SceneInput::new(frame.id(), world.0.settings.clone(), selected, companions);
+        let inputs = SceneInput::new(frame.id(), world.0.settings.clone(), selected);
         #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
         let inputs = inputs.with_resident_terrain(terrain);
         Ok(OwnedViewSnapshot {
@@ -1712,9 +1728,8 @@ impl Renderer {
         self.extract_view_with_transparent_companions(frame, view, sample, assets, frame_time, &[])
     }
 
-    /// Extracts a detached view with additional transparent mesh draws.
-    /// As with ordinary draws, the companion asset generations are sealed
-    /// before returning. Subsequent asset edits cannot change these draws.
+    /// Extracts a detached view of the world's declared transparent draws.
+    /// The first extraction seals the material and texture generations for subsequent cameras.
     pub fn extract_view_with_transparent_companions<'r>(
         &'r mut self,
         frame: &myth_scene::SceneFrame<'_>,
@@ -1779,12 +1794,12 @@ impl Renderer {
             .scene_publication
             .lock()
             .extract(frame, assets, frame_time, companions, extra, false)?;
-        let (selected, companions) = world.view_assets(companions, extra, first)?;
+        let selected = world.view_assets(assets, extra, first)?;
         #[cfg(feature = "terrain")]
         selected
             .require_resident_surfaces(&extra[..surface_rows], &state.resource_manager)
             .map_err(myth_core::Error::General)?;
-        let inputs = SceneInput::new(frame.id(), world.0.settings.clone(), selected, companions);
+        let inputs = SceneInput::new(frame.id(), world.0.settings.clone(), selected);
         let packet = OwnedViewSnapshot {
             #[cfg(feature = "rdg_bench_support")]
             extract_elapsed_ns: started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
@@ -2007,6 +2022,7 @@ impl Renderer {
             self.settings.clustered_shading,
             self.settings.gpu_driven != GpuDrivenMode::Off,
         );
+        state.render_frame.extracted_scene.transparent_companions = world.0.companions.clone();
         // Keep the residency lease in the composer through submission or cancellation.
         #[cfg(feature = "terrain")]
         if let Some(terrain) = terrain {
@@ -2255,12 +2271,12 @@ impl Renderer {
                 }
                 (world.clone(), false)
             }
-            ViewWorld::Scene(frame) => {
+            ViewWorld::Scene(frame, companions) => {
                 let result = state
                     .view_extraction_cache
                     .scene_publication
                     .lock()
-                    .publish(frame, assets, frame_time, &[], &[], false);
+                    .publish(frame, assets, frame_time, companions, &[], false);
                 match result {
                     Ok((world, _, first)) => (world, first),
                     Err(error) => {
@@ -2276,7 +2292,6 @@ impl Renderer {
             world.frame_id(),
             world.0.settings.clone(),
             world.0.assets.clone(),
-            Vec::new(),
         )
         .for_local_graph();
         #[cfg(feature = "terrain")]

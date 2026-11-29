@@ -19,6 +19,7 @@ Benilla 所用的 Bevy 0.18.1 在主线程执行提取，将 RenderApp 交给渲
 - 材质存储记录注册和原位编辑。每个提取器独立消费变更记录。首次提取和记录缺口会重新核对所选材质。提取遇到重叠写入时可以重试，已经交给渲染端的代继续使用原值。
 - 就绪地形页带有渲染设备的驻留信息。带地形的后台视图通过已有的只读页发布接口提取。地形和附加绘制显式提供所需资源，附加绘制从指定 `RenderWorldFrame` 取得基础网格和姿态，已选资源保持该代的版本。普通入口在世界提取结束时释放提取器的锁。
 - 普通合成入口 `begin_frame`、`begin_view` 和 `begin_prepared_view` 直接使用这一代的基础网格行表、已选资产和姿势。相机之间对材质的编辑在下一次世界提取时生效。需要随默认视图发布应用数据时，可用 `Engine::compose_frame_with` 在同一份 `SceneFrame` 采样。
+- 透明附加绘制在该代的首次提取时声明。普通入口使用 `ViewWorld::with_transparent_companions`，默认相机可用 `Engine::compose_frame_with_companions`。显式提取使用 `OwnedViewExtractor::extract_world_with_transparent_companions`。所有相机及后台快照共享已接受的绘制行、材质版本和纹理内容。首次提取时尚未就绪的绘制在下一代重新选择，同一代追加新的声明会被拒绝。
 - 透明排序扩展通过 `TransparentOrderView` 取得发布标识、相机和实际接受的绘制。用 `world_transform(i)` 和 `is_companion(i)` 读取第 i 个绘制的姿势及角色。模型父级等应用数据应在提取时采样。
 - `RenderWorldFrame` 持有节点到渲染行的索引。新建视图、连续增量和断档恢复都安装该代的同一索引。成员变化会发布新的地址映射，仍在渲染旧代的视图可以继续使用旧地址。裁剪、排序、上一次成功提交的姿势仍由每个视图管理。
 

@@ -26,13 +26,11 @@ use crate::graph::render_world::{
     RenderWorldFullRebuildReason, RenderWorldSourceUpdate, RenderWorldSyncPlan,
     RenderWorldSyncStats, node_order,
 };
-use crate::graph::render_world::{
-    RenderSourceIndex, RenderWorldChangedSource, RenderWorldMembership,
-};
+use crate::graph::render_world::{RenderSourceIndex, RenderWorldChangedSource, RenderWorldMembership};
 use crate::graph::view_pose::ExtractedMorph;
 use bitflags::{Flags, bitflags};
 use myth_assets::storage::AssetEntry;
-use myth_assets::{AssetServer, GeometryHandle, MaterialHandle, TextureHandle};
+use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
 #[cfg(feature = "3dgs")]
 use myth_resources::GaussianAssetHandle;
 use myth_resources::buffer::CpuBuffer;
@@ -470,12 +468,8 @@ pub struct ExtractedScene {
     /// All active render items (NOT frustum-culled).
     /// Each `RenderView` in the Cull phase filters and culls from this list.
     pub render_items: RenderRows,
-    // Attempt-local sources use indices after the ordinary dense domain.
-    // Scene extraction, topology, backend policy and history never own them.
-    pub(crate) transparent_companions: Vec<ExtractedRenderItem>,
-    // The ordinary view may register materials absent from the published mesh set.
-    registered_companion_materials: FxHashMap<MaterialHandle, (u64, u64)>,
-    registered_companion_draws: FxHashSet<crate::TransparentCompanion>,
+    // Shared draw rows use indices after the ordinary and procedural sources of this view.
+    pub(crate) transparent_companions: Arc<[ExtractedRenderItem]>,
     #[cfg(feature = "terrain")]
     terrain_item_start: Option<usize>,
     #[cfg(feature = "terrain")]
@@ -591,20 +585,12 @@ impl OwnedRenderScene {
         &self,
         assets: &AssetServer,
         requests: &[crate::TransparentCompanion],
-        published: Option<&super::asset_frame::ExtractedAssets>,
-    ) -> Vec<ExtractedRenderItem> {
-        capture_transparent_companions(
-            assets,
-            published,
-            requests,
-            &mut FxHashSet::default(),
-            |node| {
-                self.items
-                    .rows
-                    .get(self.items.source_index.get(&node)?.index())
-            },
-            |_, _, _| true,
-        )
+    ) -> Arc<[ExtractedRenderItem]> {
+        capture_transparent_companions(assets, requests, |node| {
+            self.items
+                .rows
+                .get(self.items.source_index.get(&node)?.index())
+        })
     }
 
     /// Retain the rendered source table against the author journal. The
@@ -922,9 +908,7 @@ impl ExtractedScene {
     pub fn new() -> Self {
         Self {
             render_items: RenderRows::default(),
-            transparent_companions: Vec::new(),
-            registered_companion_materials: FxHashMap::default(),
-            registered_companion_draws: FxHashSet::default(),
+            transparent_companions: Arc::default(),
             #[cfg(feature = "terrain")]
             terrain_item_start: None,
             #[cfg(feature = "terrain")]
@@ -985,9 +969,7 @@ impl ExtractedScene {
     pub fn with_capacity(item_capacity: usize) -> Self {
         Self {
             render_items: Vec::with_capacity(item_capacity).into(),
-            transparent_companions: Vec::new(),
-            registered_companion_materials: FxHashMap::default(),
-            registered_companion_draws: FxHashSet::default(),
+            transparent_companions: Arc::default(),
             #[cfg(feature = "terrain")]
             terrain_item_start: None,
             #[cfg(feature = "terrain")]
@@ -1047,9 +1029,7 @@ impl ExtractedScene {
     pub fn clear(&mut self) {
         // `render_items` is the persistent render-world payload. Its length
         // and bytes remain untouched on a static warm frame.
-        self.transparent_companions.clear();
-        self.registered_companion_materials.clear();
-        self.registered_companion_draws.clear();
+        self.transparent_companions = Arc::default();
         self.gpu_driven_facts_captured = false;
         self.gpu_driven_synopsis = GpuDrivenWorkloadSynopsis::default();
         self.scene_defines.clear();
@@ -2478,11 +2458,6 @@ impl ExtractedScene {
             .filter(|facts| facts.available)
             .map(|facts| facts.publication_revision)
             .or_else(|| self.render_world.material_publication_revision(handle))
-            .or_else(|| {
-                self.registered_companion_materials
-                    .get(&handle)
-                    .map(|&(_, revision)| revision)
-            })
     }
 
     pub(crate) fn render_item(&self, index: usize) -> Option<&ExtractedRenderItem> {
@@ -2509,61 +2484,10 @@ impl ExtractedScene {
         self.render_world.previous_world(item)
     }
 
-    pub(crate) fn register_transparent_companions(
-        &mut self,
-        assets: &AssetServer,
-        published: &super::asset_frame::ExtractedAssets,
-        requests: &[crate::TransparentCompanion],
-    ) -> Vec<TextureHandle> {
-        let mut textures = Vec::new();
-        let rows = capture_transparent_companions(
-            assets,
-            Some(published),
-            requests,
-            &mut self.registered_companion_draws,
-            |node| {
-                let source = self.render_world.source_for_node(node)?;
-                self.render_items.get(source.index())
-            },
-            |item, material, revision| {
-                if !self.render_world.matches_material_authority(item, false) {
-                    return false;
-                }
-                let stamp = (item.material_asset_identity, revision);
-                match self.registered_companion_materials.entry(item.material) {
-                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get() == stamp,
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(stamp);
-                        material.data.visit_textures(&mut |source| {
-                            if let myth_resources::texture::TextureSource::Asset(handle) = source {
-                                textures.push(*handle);
-                            }
-                        });
-                        true
-                    }
-                }
-            },
-        );
-        self.transparent_companions.extend(rows);
-        textures
-    }
-
     #[cfg(test)]
     pub(crate) fn row_for_node(&self, node: NodeHandle) -> Option<&ExtractedRenderItem> {
         let source = self.render_world.source_for_node(node)?;
         self.render_items.get(source.index())
-    }
-
-    pub(crate) fn install_captured_transparent_companions(
-        &mut self,
-        mut companions: Vec<ExtractedRenderItem>,
-    ) {
-        companions.retain(|item| {
-            self.render_world
-                .source_for_node(item.node_handle)
-                .is_some()
-        });
-        self.transparent_companions = companions;
     }
 
     /// Get render item count
@@ -2586,60 +2510,45 @@ impl ExtractedScene {
 /// materials and stale/hidden source nodes produce no companion.
 fn capture_transparent_companions<'a>(
     assets: &AssetServer,
-    published: Option<&super::asset_frame::ExtractedAssets>,
     requests: &[crate::TransparentCompanion],
-    seen: &mut FxHashSet<crate::TransparentCompanion>,
     mut source: impl FnMut(NodeHandle) -> Option<&'a ExtractedRenderItem>,
-    mut admit: impl FnMut(&ExtractedRenderItem, &Material, u64) -> bool,
-) -> Vec<ExtractedRenderItem> {
-    if requests.is_empty() {
-        return Vec::new();
-    }
-    // Custom material callbacks may publish other assets. Select each owner once
-    // and release its storage lock before invoking any material method.
-    let mut owners = FxHashMap::default();
+) -> Arc<[ExtractedRenderItem]> {
+    let mut seen = FxHashSet::default();
+    let mut materials = FxHashMap::default();
     requests
         .iter()
         .filter_map(|request| {
-            if seen.contains(request) {
+            if !seen.insert(*request) {
                 return None;
             }
-            let source = source(request.source)?;
-            if source.material == request.material {
+            let item = source(request.source)?;
+            if item.material == request.material {
                 return None;
             }
-            if let Some((version, identity, pipeline, classification)) =
-                published.and_then(|world| world.companion_material(request.material))
-            {
-                let item = source.companion(
-                    request.material,
-                    version,
-                    identity,
-                    pipeline,
-                    classification,
-                )?;
-                seen.insert(*request);
-                return Some(item);
-            }
-            let (material, version, identity) = owners
+            // Release the asset table before invoking custom material code. All draws
+            // of this material must agree with the recipe captured for the world.
+            let &(version, identity, pipeline, classification) = materials
                 .entry(request.material)
-                .or_insert_with(|| assets.materials.get_entry_with_identity(request.material))
+                .or_insert_with(|| {
+                    let (material, version, identity) =
+                        assets.materials.get_entry_with_identity(request.material)?;
+                    let publication = material.try_read_publication()?;
+                    let facts = coherent_material_facts(&material, false, &publication);
+                    Some((
+                        version,
+                        identity,
+                        facts.material_version,
+                        facts.classification,
+                    ))
+                })
                 .as_ref()?;
-            let publication = material.try_read_publication()?;
-            let facts = coherent_material_facts(material, false, &publication);
-            let item = source.companion(
+            item.companion(
                 request.material,
-                *version,
-                *identity,
-                facts.material_version,
-                facts.classification,
-            )?;
-            if admit(&item, material, publication.revision()) {
-                seen.insert(*request);
-                Some(item)
-            } else {
-                None
-            }
+                version,
+                identity,
+                pipeline,
+                classification,
+            )
         })
         .collect()
 }
@@ -3425,7 +3334,7 @@ mod tests {
                 }],
                 ..Default::default()
             });
-            moving_view.install_captured_transparent_companions(vec![mesh]);
+            moving_view.transparent_companions = [mesh].into();
             assert_eq!(
                 moving_view.previous_world_matrix(local_index),
                 Some(procedural_pose)
@@ -4263,7 +4172,7 @@ mod tests {
     }
 
     #[test]
-    fn companion_material_callbacks_can_write_the_asset_table() {
+    fn companion_material_selection_survives_registration_replacement_between_sources() {
         use myth_resources::material::AlphaMode;
 
         let (assets, mut scene, first) = loaded_mesh_fixture();
@@ -4281,28 +4190,26 @@ mod tests {
         });
         let table = parking_lot::RwLockReadGuard::rwlock(&assets.materials.read_lock());
         let mut visits = 0;
-        let rows = super::capture_transparent_companions(
-            &assets,
-            None,
-            &requests,
-            &mut Default::default(),
-            |node| {
-                let index = extracted.render_world.source_for_node(node)?.index();
-                extracted.render_items.get(index)
-            },
-            |_, _, _| {
-                assert!(table.try_write().is_some(), "material callback holds the asset table");
-                if visits == 0 {
-                    assets.materials.insert_ready(handle, Material::new_unlit(Vec4::ZERO));
-                }
-                visits += 1;
-                true
-            },
-        );
+        let rows = super::capture_transparent_companions(&assets, &requests, |node| {
+            if visits == 1 {
+                assert!(table.try_write().is_some());
+                assets
+                    .materials
+                    .insert_ready(handle, Material::new_unlit(Vec4::ZERO));
+            }
+            visits += 1;
+            extracted.row_for_node(node)
+        });
         assert_eq!(visits, 2);
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|item| item.material_asset_identity == identity));
-        assert_ne!(assets.materials.get_version_and_identity(handle).unwrap().1, identity);
+        assert!(
+            rows.iter()
+                .all(|item| item.material_asset_identity == identity)
+        );
+        assert_ne!(
+            assets.materials.get_version_and_identity(handle).unwrap().1,
+            identity
+        );
     }
 
     #[test]
@@ -4379,12 +4286,10 @@ mod tests {
         )
         .unwrap();
         drop(producer);
-        let next_rows = next.capture_transparent_companions(&assets, &requests, None);
+        let next_rows = next.capture_transparent_companions(&assets, &requests);
         assert_eq!(next_rows[0].world_matrix.w_axis.x, 3.0);
         let mut lists = RenderLists::new();
-        extracted.install_captured_transparent_companions(
-            world.capture_transparent_companions(&assets, &requests, None),
-        );
+        extracted.transparent_companions = world.capture_transparent_companions(&assets, &requests);
         collect_transparent_companion_intents(&extracted, &mut lists, &camera);
         let [draw] = lists.transparent.as_slice() else {
             panic!("expected exactly one admitted companion");
