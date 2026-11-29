@@ -180,6 +180,9 @@ pub(crate) enum PlannedMaterialRecipeCaptureError {
 }
 
 enum PlannedMaterialBindingResource {
+    PrimaryUniform {
+        size: Option<u64>,
+    },
     Buffer {
         buffer: BufferRef,
         offset: u64,
@@ -308,6 +311,11 @@ pub(crate) struct PlannedMaterialRecipe {
     share_binding_snapshot: bool,
     uniform_buffer: Option<BufferRef>,
     uniform_bytes: Vec<u8>,
+    layout: Arc<MaterialBindingLayout>,
+}
+
+/// A captured binding declaration can outlive any one revision of its primary uniform.
+struct MaterialBindingLayout {
     topology_sources: Vec<TextureSource>,
     bindings: Vec<PlannedMaterialBinding>,
     binding_strings: String,
@@ -316,6 +324,17 @@ pub(crate) struct PlannedMaterialRecipe {
 
 const MATERIAL_RECIPE_BINDING_BASELINE: usize = 24;
 const MATERIAL_RECIPE_BYTE_BASELINE: usize = 256;
+
+impl MaterialBindingLayout {
+    fn new() -> Self {
+        Self {
+            topology_sources: Vec::with_capacity(MATERIAL_RECIPE_BINDING_BASELINE),
+            bindings: Vec::with_capacity(MATERIAL_RECIPE_BINDING_BASELINE),
+            binding_strings: String::with_capacity(MATERIAL_RECIPE_BYTE_BASELINE),
+            binding_bytes: Vec::with_capacity(MATERIAL_RECIPE_BYTE_BASELINE),
+        }
+    }
+}
 
 impl PlannedMaterialRecipe {
     #[must_use]
@@ -331,10 +350,7 @@ impl PlannedMaterialRecipe {
             share_binding_snapshot: false,
             uniform_buffer: None,
             uniform_bytes: Vec::with_capacity(MATERIAL_RECIPE_BYTE_BASELINE),
-            topology_sources: Vec::with_capacity(MATERIAL_RECIPE_BINDING_BASELINE),
-            bindings: Vec::with_capacity(MATERIAL_RECIPE_BINDING_BASELINE),
-            binding_strings: String::with_capacity(MATERIAL_RECIPE_BYTE_BASELINE),
-            binding_bytes: Vec::with_capacity(MATERIAL_RECIPE_BYTE_BASELINE),
+            layout: Arc::new(MaterialBindingLayout::new()),
         }
     }
 
@@ -365,10 +381,11 @@ impl PlannedMaterialRecipe {
             return Err(PlannedMaterialRecipeCaptureError::EpochDrift);
         }
 
+        let layout = Arc::get_mut(&mut self.layout).expect("cleared material layout");
         material.data.visit_textures(&mut |source| {
-            self.topology_sources.push(*source);
+            layout.topology_sources.push(*source);
         });
-        if self.topology_sources != expected_topology {
+        if layout.topology_sources != expected_topology {
             drop(publication);
             self.clear();
             return Err(PlannedMaterialRecipeCaptureError::TopologyDrift);
@@ -428,16 +445,26 @@ impl PlannedMaterialRecipe {
                     struct_name,
                     desc,
                 } = binding;
-                let name = append_recipe_string(&mut self.binding_strings, name);
+                let name = append_recipe_string(&mut layout.binding_strings, name);
                 let struct_name = struct_name.map(|name| match name {
                     WgslStructName::Generator(generator) => {
                         PlannedMaterialStructName::Generator(generator)
                     }
                     WgslStructName::Name(name) => PlannedMaterialStructName::Name(
-                        append_recipe_string(&mut self.binding_strings, &name),
+                        append_recipe_string(&mut layout.binding_strings, &name),
                     ),
                 });
                 let resource = match resource {
+                    BindingResource::Buffer {
+                        buffer,
+                        offset: 0,
+                        size,
+                        data: None,
+                    } if layout.bindings.is_empty()
+                        && self.uniform_buffer.as_ref() == Some(&buffer) =>
+                    {
+                        PlannedMaterialBindingResource::PrimaryUniform { size }
+                    }
                     BindingResource::Buffer {
                         buffer,
                         offset,
@@ -445,9 +472,9 @@ impl PlannedMaterialRecipe {
                         data,
                     } => {
                         let data = data.map(|bytes| {
-                            let start = self.binding_bytes.len();
-                            self.binding_bytes.extend_from_slice(bytes);
-                            start..self.binding_bytes.len()
+                            let start = layout.binding_bytes.len();
+                            layout.binding_bytes.extend_from_slice(bytes);
+                            start..layout.binding_bytes.len()
                         });
                         PlannedMaterialBindingResource::Buffer {
                             buffer,
@@ -464,7 +491,7 @@ impl PlannedMaterialRecipe {
                     }
                     BindingResource::_Phantom(_) => unreachable!(),
                 };
-                self.bindings.push(PlannedMaterialBinding {
+                layout.bindings.push(PlannedMaterialBinding {
                     resource,
                     visibility,
                     name,
@@ -476,7 +503,8 @@ impl PlannedMaterialRecipe {
                 if self.matches_shared_shape(storage) {
                     // A certified tail uses one ordered array of generations.
                     // Detached frames can supply that array independently.
-                    for (slot, binding) in self
+                    for (slot, binding) in Arc::get_mut(&mut self.layout)
+                        .expect("capturing material layout")
                         .bindings
                         .iter_mut()
                         .filter(|binding| {
@@ -506,7 +534,7 @@ impl PlannedMaterialRecipe {
 
     #[inline]
     pub(crate) fn topology_sources(&self) -> &[TextureSource] {
-        &self.topology_sources
+        &self.layout.topology_sources
     }
 
     pub(crate) fn pipeline_snapshot(&self) -> &Arc<MaterialPipelineSnapshot> {
@@ -543,8 +571,19 @@ impl PlannedMaterialRecipe {
         storage: &[SharedBufferSnapshot],
     ) -> ResourceBuilder<'_> {
         let mut builder = ResourceBuilder::new();
-        for binding in &self.bindings {
+        for binding in &self.layout.bindings {
             let resource = match &binding.resource {
+                PlannedMaterialBindingResource::PrimaryUniform { size } => {
+                    BindingResource::Buffer {
+                        buffer: self
+                            .uniform_buffer
+                            .clone()
+                            .expect("captured primary uniform"),
+                        offset: 0,
+                        size: *size,
+                        data: None,
+                    }
+                }
                 PlannedMaterialBindingResource::Buffer {
                     buffer,
                     offset,
@@ -556,7 +595,7 @@ impl PlannedMaterialRecipe {
                     size: *size,
                     data: data
                         .as_ref()
-                        .map(|range| &self.binding_bytes[range.clone()]),
+                        .map(|range| &self.layout.binding_bytes[range.clone()]),
                 },
                 PlannedMaterialBindingResource::Texture(source) => {
                     BindingResource::Texture(*source)
@@ -569,13 +608,13 @@ impl PlannedMaterialRecipe {
                 }
             };
             let (name, struct_name) = if full_metadata {
-                let name = &self.binding_strings[binding.name.clone()];
+                let name = &self.layout.binding_strings[binding.name.clone()];
                 let struct_name = binding.struct_name.as_ref().map(|name| match name {
                     PlannedMaterialStructName::Generator(generator) => {
                         WgslStructName::Generator(*generator)
                     }
                     PlannedMaterialStructName::Name(range) => {
-                        WgslStructName::Name(self.binding_strings[range.clone()].to_owned())
+                        WgslStructName::Name(self.layout.binding_strings[range.clone()].to_owned())
                     }
                 });
                 (name, struct_name)
@@ -651,7 +690,8 @@ impl PlannedMaterialRecipe {
         &'a self,
         storage: &'a [SharedBufferSnapshot],
     ) -> impl Iterator<Item = &'a SharedBufferSnapshot> {
-        self.bindings
+        self.layout
+            .bindings
             .iter()
             .filter_map(|binding| match &binding.resource {
                 PlannedMaterialBindingResource::SharedBuffer(snapshot) => Some(snapshot),
@@ -709,26 +749,75 @@ impl PlannedMaterialRecipe {
         self.uniform_buffer.as_ref()
     }
 
+    /// Capture a content revision while the caller holds the material publication read.
+    /// Only materials which declare an exact binding shape can share its layout.
+    pub(crate) fn with_updated_uniform(
+        &self,
+        material: &Material,
+        topology: &[TextureSource],
+        storage: Option<&SharedStorageMaterialBindingSnapshot>,
+    ) -> Option<Self> {
+        let canonical = material.data.canonical_binding_stamp();
+        let (old, new) = match (&self.shared_storage, storage) {
+            (Some(old), Some(new)) => (old.primary, new.primary),
+            (None, None) => (self.canonical_binding_stamp?, canonical?),
+            _ => return None,
+        };
+        if old.topology_epoch != new.topology_epoch
+            || new.topology_epoch != material.data.version()
+            || self.topology_sources() != topology
+            || old.uniform.id != new.uniform.id
+            || old.uniform.size != new.uniform.size
+            || old.uniform.usage != new.uniform.usage
+        {
+            return None;
+        }
+        let primary = material.data.uniform_buffer();
+        if self.extracted_primary_uniform().is_err()
+            || primary.id != new.uniform.id
+            || primary.version != new.uniform.version
+            || primary.size != new.uniform.size
+            || primary.usage != new.uniform.usage
+        {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        material
+            .data
+            .with_uniform_bytes(&mut |v| bytes.extend_from_slice(v));
+        if bytes.len() != primary.size {
+            return None;
+        }
+        Some(Self {
+            #[cfg(feature = "rdg_bench_support")]
+            builder_capture_calls: 0,
+            pipeline_snapshot: self.pipeline_snapshot.clone(),
+            canonical_binding_stamp: canonical
+                .filter(|stamp| stamp.topology_epoch == new.topology_epoch),
+            canonical_fast_path: false,
+            shared_storage: storage.cloned(),
+            shared_fast_path: false,
+            share_binding_snapshot: material.data.share_material_binding_snapshot(),
+            uniform_buffer: Some(primary),
+            uniform_bytes: bytes,
+            layout: Arc::clone(&self.layout),
+        })
+    }
+
     pub(crate) fn extracted_primary_uniform(&self) -> Result<&BufferRef, &'static str> {
         let Some(primary) = self.uniform_buffer.as_ref() else {
             return Err("extracted material has no primary uniform");
         };
-        for (index, binding) in self.bindings.iter().enumerate() {
+        for (index, binding) in self.layout.bindings.iter().enumerate() {
             match (&binding.resource, &binding.desc) {
                 (
-                    PlannedMaterialBindingResource::Buffer {
-                        buffer,
-                        offset: 0,
-                        size,
-                        data: None,
-                    },
+                    PlannedMaterialBindingResource::PrimaryUniform { size },
                     BindingDesc::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         ..
                     },
                 ) if index == 0
-                    && buffer == primary
                     && primary.size != 0
                     && primary
                         .usage
@@ -748,7 +837,7 @@ impl PlannedMaterialRecipe {
                 _ => return Err("extracted material has an unsupported binding"),
             }
         }
-        if self.bindings.is_empty() {
+        if self.layout.bindings.is_empty() {
             return Err("extracted material has no primary uniform binding");
         }
         Ok(primary)
@@ -768,27 +857,18 @@ impl PlannedMaterialRecipe {
         }
         let mut shared = snapshot.storage.iter();
         let mut tail = false;
-        for (index, binding) in self.bindings.iter().enumerate() {
+        for (index, binding) in self.layout.bindings.iter().enumerate() {
             match &binding.resource {
-                PlannedMaterialBindingResource::Buffer {
-                    buffer,
-                    offset,
-                    data: None,
-                    ..
-                } if index == 0
-                    && buffer.id == stamp.id
-                    && *offset == 0
-                    && buffer.version == stamp.version
-                    && buffer.usage == stamp.usage
-                    && buffer.size == stamp.size
-                    && matches!(
-                        &binding.desc,
-                        BindingDesc::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            ..
-                        }
-                    ) => {}
+                PlannedMaterialBindingResource::PrimaryUniform { .. }
+                    if index == 0
+                        && matches!(
+                            &binding.desc,
+                            BindingDesc::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                ..
+                            }
+                        ) => {}
                 PlannedMaterialBindingResource::Texture(_) if index > 0 && !tail => {}
                 PlannedMaterialBindingResource::SharedBuffer(actual) => {
                     tail = true;
@@ -812,7 +892,7 @@ impl PlannedMaterialRecipe {
                 _ => return false,
             }
         }
-        !self.bindings.is_empty() && shared.next().is_none()
+        !self.layout.bindings.is_empty() && shared.next().is_none()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -823,38 +903,46 @@ impl PlannedMaterialRecipe {
         self.shared_fast_path = false;
         self.uniform_buffer = None;
         self.uniform_bytes.clear();
-        self.topology_sources.clear();
-        self.bindings.clear();
-        self.binding_strings.clear();
-        self.binding_bytes.clear();
+        if let Some(layout) = Arc::get_mut(&mut self.layout) {
+            layout.topology_sources.clear();
+            layout.bindings.clear();
+            layout.binding_strings.clear();
+            layout.binding_bytes.clear();
+        } else {
+            self.layout = Arc::new(MaterialBindingLayout::new());
+        }
     }
 
     pub(crate) fn active_bytes(&self) -> usize {
         self.uniform_bytes.len()
             + self
+                .layout
                 .topology_sources
                 .len()
                 .saturating_mul(size_of::<TextureSource>())
             + self
+                .layout
                 .bindings
                 .len()
                 .saturating_mul(size_of::<PlannedMaterialBinding>())
-            + self.binding_strings.len()
-            + self.binding_bytes.len()
+            + self.layout.binding_strings.len()
+            + self.layout.binding_bytes.len()
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
         self.uniform_bytes.capacity()
             + self
+                .layout
                 .topology_sources
                 .capacity()
                 .saturating_mul(size_of::<TextureSource>())
             + self
+                .layout
                 .bindings
                 .capacity()
                 .saturating_mul(size_of::<PlannedMaterialBinding>())
-            + self.binding_strings.capacity()
-            + self.binding_bytes.capacity()
+            + self.layout.binding_strings.capacity()
+            + self.layout.binding_bytes.capacity()
     }
 
     pub(crate) const fn baseline_bytes() -> usize {
@@ -868,12 +956,17 @@ impl PlannedMaterialRecipe {
     pub(crate) fn trim_capacity(&mut self) {
         debug_assert_eq!(self.active_bytes(), 0);
         self.uniform_bytes.shrink_to(MATERIAL_RECIPE_BYTE_BASELINE);
-        self.topology_sources
+        let layout = Arc::get_mut(&mut self.layout).expect("cleared material layout");
+        layout
+            .topology_sources
             .shrink_to(MATERIAL_RECIPE_BINDING_BASELINE);
-        self.bindings.shrink_to(MATERIAL_RECIPE_BINDING_BASELINE);
-        self.binding_strings
+        layout.bindings.shrink_to(MATERIAL_RECIPE_BINDING_BASELINE);
+        layout
+            .binding_strings
             .shrink_to(MATERIAL_RECIPE_BYTE_BASELINE);
-        self.binding_bytes.shrink_to(MATERIAL_RECIPE_BYTE_BASELINE);
+        layout
+            .binding_bytes
+            .shrink_to(MATERIAL_RECIPE_BYTE_BASELINE);
     }
 }
 

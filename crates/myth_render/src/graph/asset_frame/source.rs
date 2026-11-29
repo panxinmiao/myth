@@ -379,24 +379,47 @@ impl ExtractedMaterialRecipes {
             local_reason = Some("material reads an attachment owned by another view");
         }
         let static_surface = crate::graph::passes::taa_stability::static_surface_stamp(material);
-        drop(publication);
-        // A content-only edit needs fresh binding bytes but keeps the shader and raster state.
-        let pipeline = self
+        let previous = self
             .entries
             .get(&handle)
-            .filter(|entry| entry.generation.same_pipeline(generation))
-            .map(|entry| Arc::clone(entry.recipe.pipeline_snapshot()));
-        let mut recipe = PlannedMaterialRecipe::new();
-        recipe
-            .capture(
-                material,
-                generation.pipeline_version,
-                topology,
-                pipeline,
-                None,
-                None,
-            )
-            .map_err(|err| format!("material changed during extraction: {err:?}"))?;
+            .filter(|entry| entry.generation.same_pipeline(generation));
+        let revised = previous.and_then(|entry| {
+            let same_owners = match (&sources, &storage) {
+                (Some(_), Some(snapshot)) => entry
+                    .storage_ids
+                    .iter()
+                    .copied()
+                    .eq(snapshot.storage.iter().map(|buffer| buffer.buffer().id)),
+                (None, None) => entry.storage_ids.is_empty(),
+                _ => false,
+            };
+            if !same_owners || self.local_materials.contains_key(&handle) {
+                return None;
+            }
+            entry
+                .recipe
+                .with_updated_uniform(material, topology, storage.as_ref())
+        });
+        drop(publication);
+        let built_layout = revised.is_none();
+        let mut recipe = match revised {
+            Some(recipe) => recipe,
+            None => {
+                let pipeline = previous.map(|entry| Arc::clone(entry.recipe.pipeline_snapshot()));
+                let mut recipe = PlannedMaterialRecipe::new();
+                recipe
+                    .capture(
+                        material,
+                        generation.pipeline_version,
+                        topology,
+                        pipeline,
+                        None,
+                        None,
+                    )
+                    .map_err(|err| format!("material changed during extraction: {err:?}"))?;
+                recipe
+            }
+        };
         if custom && !recipe.matches_extracted_storage(storage.as_ref()) {
             local_reason.get_or_insert(
                 "custom material shared storage changed or disagrees with its bindings",
@@ -460,7 +483,7 @@ impl ExtractedMaterialRecipes {
                 portable_custom,
             }),
         );
-        self.rebuilt_recipes += 1;
+        self.rebuilt_recipes += u32::from(built_layout);
         #[cfg(test)]
         {
             self.captures += 1;
@@ -1484,6 +1507,7 @@ mod tests {
         recipes.select(&selected).unwrap();
         let pending = Arc::clone(&recipes.entries);
         let before = &pending[&handle].recipe;
+        let initial_layouts = recipes.rebuilt_recipes;
         let uniform = before.extracted_primary_uniform().unwrap().clone();
 
         let material = storage.get(handle).unwrap();
@@ -1501,9 +1525,11 @@ mod tests {
         ));
         assert!(edited.extracted_primary_uniform().unwrap().version > uniform.version);
         assert_eq!(before.extracted_primary_uniform().unwrap(), &uniform);
+        assert_eq!(recipes.rebuilt_recipes, initial_layouts);
 
         unlit.set_alpha_mode(AlphaMode::Blend);
         recipes.select(&selected).unwrap();
+        assert_eq!(recipes.rebuilt_recipes, initial_layouts + 1);
         let changed = Arc::clone(recipes.entries[&handle].recipe.pipeline_snapshot());
         assert!(!Arc::ptr_eq(before.pipeline_snapshot(), &changed));
         assert_eq!(changed.settings().alpha_mode, AlphaMode::Blend);

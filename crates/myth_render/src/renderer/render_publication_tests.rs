@@ -1953,10 +1953,11 @@ mod render_publication {
         let ordinary_depth = depth_buffer(&ordinary);
         let eye = camera(0.0);
         let mut extractor = OwnedViewExtractor::default();
+        extractor.profile_capture(true);
         let mut stale = None;
         let mut prior = None;
         let mut expected_serial = 0;
-        for tick in 0..=4 {
+        for tick in 0..=5 {
             let time = FrameTime {
                 frame_count: tick,
                 ..FrameTime::default()
@@ -1964,6 +1965,11 @@ mod render_publication {
             let source = scene.publish_frame();
             let id = source.id();
             let world = extractor.extract_world(&source, &assets, time).unwrap();
+            if tick == 5 {
+                let profile = extractor.last_capture_profile().unwrap();
+                assert!(profile.examined_material_recipes > 0);
+                assert_eq!(profile.rebuilt_material_recipes, 0);
+            }
             let packet = world.view(&eye);
             if tick == 1 {
                 stale = Some(world.view(&eye));
@@ -2024,7 +2030,17 @@ mod render_publication {
                 2 => {
                     scene.edit_node(parent).set_position(-0.31, 0.12, 0.2);
                 }
-                4 => pair.remove(&mut scene, &assets),
+                // Only the primary color changes. The pending packet must keep its
+                // bytes while the next one shares its texture and storage layout.
+                4 => assets
+                    .materials
+                    .get(pair.material)
+                    .unwrap()
+                    .as_custom::<SharedColor>()
+                    .unwrap()
+                    .unlit
+                    .set_color(Vec4::new(0.25, 0.5, 0.33, 1.0)),
+                5 => pair.remove(&mut scene, &assets),
                 _ => unreachable!(),
             }
             let (output, actual) = worker
