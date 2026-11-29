@@ -642,7 +642,7 @@ impl ExtractedAssets {
         recipes: &mut ExtractedMaterialRecipes,
         cached: &mut RetainedSceneAssets,
         asset_shape: u64,
-        material_edits: &[MaterialHandle],
+        material_edits: Option<&[MaterialHandle]>,
     ) -> Result<Self, String> {
         if cached
             .required
@@ -674,7 +674,7 @@ impl ExtractedAssets {
         recipes: &mut ExtractedMaterialRecipes,
         view_textures: impl IntoIterator<Item = TextureHandle>,
         mut batch: Option<&mut ExtractedAssetBatch>,
-        retained: Option<(&mut SceneAssetSelection, u64, &[MaterialHandle])>,
+        retained: Option<(&mut SceneAssetSelection, u64, Option<&[MaterialHandle]>)>,
     ) -> Result<Self, String> {
         let additional = additional_draws
             .iter()
@@ -696,14 +696,12 @@ impl ExtractedAssets {
         let mut fresh = SceneAssetSelection::default();
         let (cached, shape, edits) = match retained {
             Some((cached, shape, edits)) => (cached, Some(shape), edits),
-            None => (&mut fresh, None, &[][..]),
+            None => (&mut fresh, None, None),
         };
         // A failed capture may have consumed part of the edit list. On retry
         // reconcile the complete selection before accepting another delta.
-        let warm = cached
-            .complete_shape
-            .take()
-            .is_some_and(|last| Some(last) == shape);
+        let previous_shape = cached.complete_shape.take();
+        let same_shape = shape.is_some() && shape == previous_shape;
         let (geometry_reads, _) = cached.geometries.select(
             &source.geometries,
             shape,
@@ -728,14 +726,15 @@ impl ExtractedAssets {
         )?;
         let geometries = &cached.geometries.entries;
         let materials = &cached.materials.entries;
-        recipes.registrations_read = (geometry_reads + material_reads) as u32;
+        recipes.registrations_read = (geometry_reads.len() + material_reads.len()) as u32;
         recipes.shared_refreshes = 0;
         recipes.rebuilt_recipes = 0;
         recipes.examined_recipes = 0;
-        if warm {
+        if let Some(edits) = edits.filter(|_| previous_shape.is_some()) {
             recipes.remove(&retired);
             let mut changed = FxHashSet::default();
             changed.extend(edits.iter().copied());
+            changed.extend(material_reads);
             changed.extend(cached.materials.extra_handles());
             changed.extend(recipes.externally_polled.iter().copied());
             let mut topology = Vec::new();
@@ -773,7 +772,7 @@ impl ExtractedAssets {
                 recipes.entries[h].generation.pipeline_version == pipeline
             })
         };
-        if (!warm && !check_pipelines(ordinary.0))
+        if (!same_shape && !check_pipelines(ordinary.0))
             || additional.iter().any(|(set, _)| !check_pipelines(set))
         {
             return Err("mesh material changed since scene extraction".into());
@@ -1438,7 +1437,7 @@ mod tests {
             .insert(handle, (version, id, material.data.version()));
         let mut selected = SceneAssetSelection::default();
         let mut recipes = ExtractedMaterialRecipes::default();
-        let mut capture = |rows: &SceneAssetRequirements| {
+        let mut capture = |rows: &SceneAssetRequirements, shape| {
             ExtractedAssets::capture_required(
                 &assets,
                 (rows, &[]),
@@ -1446,22 +1445,37 @@ mod tests {
                 &mut recipes,
                 None,
                 None,
-                Some((&mut selected, 1, &[])),
+                Some((&mut selected, shape, Some(&[]))),
             )
         };
-        let first = capture(&rows).unwrap();
+        let first = capture(&rows, 1).unwrap();
         let uniform = |view: &ExtractedAssets| {
             view.recipes[&handle].recipe.extracted_primary_uniform().unwrap().clone()
         };
         let prior = uniform(&first);
         // The edit occurs after the producer has already polled this material.
         material.as_unlit().unwrap().set_color(glam::Vec4::ZERO);
-        assert!(capture(&rows).is_err());
-        let next = capture(&rows).unwrap();
+        assert!(capture(&rows, 1).is_err());
+        let next = capture(&rows, 1).unwrap();
         assert!(uniform(&next).version > prior.version);
         assets.materials
             .insert_ready(handle, UnlitMaterial::new(glam::Vec4::ONE));
-        assert!(capture(&rows).is_err());
+        assert!(capture(&rows, 1).is_err());
+        let requirement = |handle| {
+            let (material, version, id) = assets.materials.get_entry_with_identity(handle).unwrap();
+            (version, id, material.data.version())
+        };
+        rows.materials.insert(handle, requirement(handle));
+        let replaced = capture(&rows, 2).unwrap();
+        // Changing membership while the previous packet is in flight must
+        // resolve a newly visible registration and retire the old handle.
+        let other = assets.materials.add(UnlitMaterial::new(glam::Vec4::ZERO));
+        rows.materials.clear();
+        rows.materials.insert(other, requirement(other));
+        let different_layout = capture(&rows, 3).unwrap();
+        assert_eq!(different_layout.recipes.len(), 1);
+        assert!(different_layout.recipes.contains_key(&other));
+        assert!(replaced.recipes.contains_key(&handle));
         assert_eq!(uniform(&first), prior);
     }
 

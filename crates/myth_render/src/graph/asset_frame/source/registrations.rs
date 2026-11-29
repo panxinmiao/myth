@@ -32,7 +32,7 @@ impl<H: Key, T> Registrations<H, T> {
         expected_stamp: impl Fn(&V) -> (u32, u64),
         certify: impl Fn(&T) -> Result<(), String>,
         changed_error: &'static str,
-    ) -> Result<(usize, Vec<H>), String> {
+    ) -> Result<(Vec<H>, Vec<H>), String> {
         let mut extra = FxHashMap::default();
         for (handle, expected) in extras {
             let previous = base
@@ -111,7 +111,7 @@ impl<H: Key, T> Registrations<H, T> {
         self.extra = extra;
         self.epoch = Some(epoch);
         self.shape = shape;
-        Ok((handles.len(), removed))
+        Ok((handles, removed))
     }
 
     pub(super) fn extra_handles(&self) -> impl Iterator<Item = H> + '_ {

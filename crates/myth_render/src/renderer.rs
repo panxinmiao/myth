@@ -679,7 +679,7 @@ impl OwnedViewExtractor {
                 assets: RetainedSceneAssets::default(),
             })
         });
-        let (scene, cursor) = OwnedRenderScene::capture_retained(
+        let (scene, cursor, material_edits_valid) = OwnedRenderScene::capture_retained(
             frame,
             &mut retained.scene,
             assets,
@@ -710,7 +710,7 @@ impl OwnedViewExtractor {
             &mut self.material_recipes,
             &mut retained.assets,
             cursor.asset_shape(),
-            retained.scene.material_edits(),
+            material_edits_valid.then(|| retained.scene.material_edits()),
         )
         .map_err(myth_core::Error::General)?;
         // Page recipes belong to the render-side publication and can precede

@@ -575,7 +575,7 @@ impl OwnedRenderScene {
         assets: &AssetServer,
         elapsed_seconds: f64,
         previous: Option<OwnedRenderSceneCursor>,
-    ) -> Result<(Self, OwnedRenderSceneCursor), String> {
+    ) -> Result<(Self, OwnedRenderSceneCursor, bool), String> {
         let origin = frame.scene().origin_token();
         let previous = retained.retained_owned_capture.take().filter(|(cursor, _)| {
             previous == Some(*cursor)
@@ -593,6 +593,12 @@ impl OwnedRenderScene {
         if retained.render_world.has_unstable_authority() {
             return Err("material changed during scene extraction".into());
         }
+        // Reordering dense rows invalidates row addresses. Material edits
+        // still cover the same producer's previous view across that change.
+        let material_edits_valid = previous.is_some() && matches!(
+            stats.full_rebuild_reason,
+            RenderWorldFullRebuildReason::None | RenderWorldFullRebuildReason::SourceLayoutChanged
+        );
         let sequence = NEXT_OWNED_RENDER_SCENE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let updated = previous.and_then(|(base, rows)| {
             let delta = retained.render_world_delta(base.world);
@@ -641,7 +647,7 @@ impl OwnedRenderScene {
             Arc::clone(retained.render_world.gaussian_instances()),
             stats.items_examined as usize,
         );
-        Ok((packet, cursor))
+        Ok((packet, cursor, material_edits_valid))
     }
 
     fn from_items(
@@ -3142,8 +3148,10 @@ mod tests {
         let camera = test_camera();
         let capture = |producer: &mut ExtractedScene, scene: &mut Scene, previous| {
             let frame = scene.publish_frame();
-            super::OwnedRenderScene::capture_retained(&frame, producer, &assets, 0.0, previous)
-                .unwrap()
+            let (packet, cursor, _) =
+                super::OwnedRenderScene::capture_retained(&frame, producer, &assets, 0.0, previous)
+                    .unwrap();
+            (packet, cursor)
         };
         let assert_pose = |consumer: &ExtractedScene, current: f32, previous: f32| {
             let item = &consumer.render_items[0];
@@ -3197,7 +3205,7 @@ mod tests {
         let mut producer = ExtractedScene::new();
         let mut previous = None;
         let mut capture = |scene: &mut Scene| {
-            let (packet, cursor) = super::OwnedRenderScene::capture_retained(
+            let (packet, cursor, _) = super::OwnedRenderScene::capture_retained(
                 &scene.publish_frame(),
                 &mut producer,
                 &assets,
@@ -3264,8 +3272,10 @@ mod tests {
         }
         let capture = |producer: &mut ExtractedScene, scene: &mut Scene, previous| {
             let frame = scene.publish_frame();
-            super::OwnedRenderScene::capture_retained(&frame, producer, &assets, 0.0, previous)
-                .unwrap()
+            let (packet, cursor, _) =
+                super::OwnedRenderScene::capture_retained(&frame, producer, &assets, 0.0, previous)
+                    .unwrap();
+            (packet, cursor)
         };
         let mut producer = ExtractedScene::new();
         let mut consumer = ExtractedScene::new();
@@ -3326,7 +3336,7 @@ mod tests {
         let mut previous = None;
         let mut install = |scene: &mut Scene| {
             let frame = scene.publish_frame();
-            let (retained, cursor) = super::OwnedRenderScene::capture_retained(
+            let (retained, cursor, _) = super::OwnedRenderScene::capture_retained(
                 &frame,
                 &mut producer,
                 &assets,
@@ -3335,7 +3345,7 @@ mod tests {
             )
             .unwrap();
             previous = Some(cursor);
-            let (full, _) = super::OwnedRenderScene::capture_retained(
+            let (full, _, _) = super::OwnedRenderScene::capture_retained(
                 &frame, &mut ExtractedScene::new(), &assets, 0.0, None,
             ).unwrap();
             let stats = delta_consumer.install_owned_inputs(retained, &camera, 0.0, 16, None);
