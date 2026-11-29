@@ -172,9 +172,9 @@ pub(crate) struct ExtractedMaterialRecipes {
     pub(crate) registrations_read: u32,
     sources: MaterialStorageSources,
     topology_revision: u64,
-    shared_refreshes: u32,
-    frozen_storage_owners: u32,
-    rebuilt_recipes: u32,
+    pub(crate) shared_refreshes: u32,
+    pub(crate) frozen_storage_owners: u32,
+    pub(crate) rebuilt_recipes: u32,
     #[cfg(test)]
     captures: usize,
 }
@@ -183,14 +183,6 @@ impl ExtractedMaterialRecipes {
     #[cfg(test)]
     pub(crate) fn captures(&self) -> usize {
         self.captures
-    }
-
-    pub(crate) fn work(&self) -> (u32, u32, u32) {
-        (
-            self.shared_refreshes,
-            self.rebuilt_recipes,
-            self.frozen_storage_owners,
-        )
     }
 
     fn textures(&self) -> impl Iterator<Item = TextureHandle> + '_ {

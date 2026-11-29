@@ -146,7 +146,6 @@ impl ScenePublisher {
         );
         let measurement = profile.then(|| {
             let stats = source.scene.owned_capture_stats();
-            let (shared, owners, rebuilt) = source.recipes.work();
             OwnedViewCaptureProfile {
                 scene_rows: rows_done.unwrap().duration_since(started.unwrap()),
                 companions: companions_done.unwrap().duration_since(rows_done.unwrap()),
@@ -156,9 +155,9 @@ impl ScenePublisher {
                 skin_poses: assets_done.unwrap().elapsed(),
                 rebuilt_rows: stats.items_rebuilt,
                 rebuild_reason: rdg_render_world_rebuild_reason(stats.full_rebuild_reason),
-                refreshed_shared_materials: shared,
-                frozen_storage_owners: owners,
-                rebuilt_material_recipes: rebuilt,
+                refreshed_shared_materials: source.recipes.shared_refreshes,
+                frozen_storage_owners: source.recipes.frozen_storage_owners,
+                rebuilt_material_recipes: source.recipes.rebuilt_recipes,
                 examined_material_recipes: source.recipes.examined_recipes,
                 mesh_registrations_read: source.recipes.registrations_read,
             }
