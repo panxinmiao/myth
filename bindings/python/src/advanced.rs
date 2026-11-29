@@ -6,12 +6,12 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use myth_engine::math::Vec4;
-use myth_engine::renderer::HDR_TEXTURE_FORMAT;
 use myth_engine::renderer::core::gpu::CommonSampler;
 use myth_engine::renderer::graph::core::{
     HookStage, RenderPassBuilder, RenderTargetOps, TemplateFullscreenPass, TextureDesc,
 };
 use myth_engine::renderer::wgpu;
+use myth_engine::renderer::{HDR_TEXTURE_FORMAT, ViewOutput};
 use myth_engine::resources::buffer::{BufferRef, CpuBuffer};
 use myth_engine::resources::builder::ResourceBuilder;
 use myth_engine::resources::material::{
@@ -922,13 +922,13 @@ pub(crate) fn register_app_post_pass(pass: &PyFullscreenPostPass) {
 
 pub(crate) fn render_engine_with_registered_post_passes(engine: &mut Engine) {
     let passes = APP_POST_PASSES.with(|cell| cell.borrow().clone());
-    render_engine_with_post_passes(engine, &passes);
+    let _ = render_engine_with_post_passes(engine, &passes);
 }
 
 pub(crate) fn render_engine_with_post_passes(
     engine: &mut Engine,
     post_passes: &[Rc<RefCell<FullscreenPostPassState>>],
-) {
+) -> Option<ViewOutput> {
     let active_passes: Vec<_> = post_passes
         .iter()
         .filter_map(|state| {
@@ -940,19 +940,12 @@ pub(crate) fn render_engine_with_post_passes(
         })
         .collect();
 
-    if active_passes.is_empty() {
-        engine.render_active_scene();
-        return;
-    }
-
     for state in &active_passes {
         state.borrow_mut().ensure_prepared(&mut engine.renderer);
     }
 
     let (width, height) = engine.renderer.size();
-    let Some(mut composer) = engine.compose_frame() else {
-        return;
-    };
+    let mut composer = engine.compose_frame()?;
 
     for state in active_passes {
         composer =
@@ -1004,5 +997,5 @@ pub(crate) fn render_engine_with_post_passes(
             });
     }
 
-    composer.render();
+    composer.render_with_output()
 }

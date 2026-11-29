@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use std::num::NonZero;
 use std::rc::Rc;
 
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 use raw_window_handle::{
@@ -459,7 +460,7 @@ impl PyMythRenderer {
     fn render(&mut self) -> PyResult<()> {
         let post_passes = self.post_passes.clone();
         let engine = self.engine_mut()?;
-        advanced::render_engine_with_post_passes(engine, &post_passes);
+        let _ = advanced::render_engine_with_post_passes(engine, &post_passes);
         engine.renderer.maybe_prune();
         Ok(())
     }
@@ -811,52 +812,61 @@ impl PyMythRenderer {
 
     /// Update, render, and record one frame — all in a single call.
     ///
-    /// Equivalent to ``update(dt) → render() → submit → poll_device``.
+    /// Only a frame submitted by this call is enqueued and assigned a recording index.
     /// Pull completed frames with :meth:`try_pull_frame`.
+    /// To record at a new size, flush this session and start another.
     ///
     /// Args:
     ///     dt: Delta time in seconds. If ``None``, computed from wall-clock.
     ///
     /// Raises:
-    ///     RuntimeError: If no recording session is active.
+    ///     RuntimeError: If no session is active, no frame was submitted, or the
+    ///         output no longer matches the recording dimensions or format.
     #[pyo3(signature = (dt=None))]
     fn render_and_record(&mut self, dt: Option<f32>) -> PyResult<()> {
-        if self.active_stream.is_none() {
-            return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
-                "no active recording — call start_recording() first",
-            ));
-        }
+        let stream = self.active_stream.as_mut().ok_or_else(|| {
+            PyRuntimeError::new_err("no active recording — call start_recording() first")
+        })?;
 
         // ---- update + render ----
         let now = std::time::Instant::now();
         let delta = dt.unwrap_or_else(|| now.duration_since(self.last_frame_time).as_secs_f32());
         self.last_frame_time = now;
 
-        let post_passes = self.post_passes.clone();
-        let engine = self.engine.as_deref_mut().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Renderer not initialized")
-        })?;
+        let engine = self
+            .engine
+            .as_deref_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("Renderer not initialized"))?;
         engine.update(delta);
-        advanced::render_engine_with_post_passes(engine, &post_passes);
+        let output = advanced::render_engine_with_post_passes(engine, &self.post_passes)
+            .ok_or_else(|| PyRuntimeError::new_err("no frame was submitted for recording"))?;
 
         // ---- submit ----
-        let device = engine.renderer.device().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("device not available")
-        })?;
-        let queue = engine.renderer.queue().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("queue not available")
-        })?;
-        let texture = engine.renderer.headless_texture().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("no headless texture")
-        })?;
-
-        self.active_stream
-            .as_mut()
-            .unwrap()
-            .submit_blocking(device, queue, texture)
-            .map_err(|e| {
-                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("submit failed: {e}"))
+        let texture = engine
+            .renderer
+            .headless_texture()
+            .filter(|_| engine.renderer.is_output_current(output))
+            .ok_or_else(|| {
+                PyRuntimeError::new_err("submitted frame is not the current headless output")
             })?;
+        if stream.dimensions() != (output.width, output.height)
+            || stream.format() != texture.format()
+        {
+            return Err(PyRuntimeError::new_err(
+                "submitted output does not match the recording dimensions or format",
+            ));
+        }
+        let device = engine
+            .renderer
+            .device()
+            .ok_or_else(|| PyRuntimeError::new_err("device not available"))?;
+        let queue = engine
+            .renderer
+            .queue()
+            .ok_or_else(|| PyRuntimeError::new_err("queue not available"))?;
+        stream
+            .submit_blocking(device, queue, texture)
+            .map_err(|e| PyRuntimeError::new_err(format!("submit failed: {e}")))?;
 
         // ---- poll ----
         engine.renderer.poll_device();
@@ -954,11 +964,12 @@ impl PyMythRenderer {
     // Context manager & cleanup
     // ----------------------------------------------------------------
 
-    /// Release all GPU resources.
+    /// End any recording session and release all GPU resources.
     fn dispose(&mut self) {
         if self.engine.is_some() {
             clear_engine_ptr();
         }
+        self.active_stream = None;
         self.engine = None;
         self.post_passes.clear();
     }

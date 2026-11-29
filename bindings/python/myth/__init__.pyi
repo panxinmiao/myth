@@ -322,14 +322,16 @@ class Renderer:
     def render_and_record(self, dt: Optional[float] = None) -> None:
         """Update, render, and record one frame — all in a single call.
 
-        Equivalent to ``update(dt) → render() → submit → poll_device``.
+        Only a frame submitted by this call is enqueued and assigned a recording index.
         Pull completed frames with :meth:`try_pull_frame`.
+        To record at a new size, flush this session and start another.
 
         Args:
             dt: Delta time in seconds. ``None`` = auto from wall clock.
 
         Raises:
-            RuntimeError: If no recording session is active.
+            RuntimeError: If no session is active, no frame was submitted, or the
+                output no longer matches the recording dimensions or format.
         """
         ...
 
@@ -355,7 +357,7 @@ class Renderer:
     # ---- Lifecycle ----
 
     def dispose(self) -> None:
-        """Release all GPU resources."""
+        """End any recording session and release all GPU resources."""
         ...
 
     def __enter__(self) -> Renderer: ...
