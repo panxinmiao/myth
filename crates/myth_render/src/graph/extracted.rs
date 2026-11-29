@@ -541,7 +541,6 @@ pub(crate) struct OwnedRenderScene {
     environment: Environment,
     shader_defines: ShaderDefines,
     origin: myth_scene::OriginToken,
-    topology_epoch: u64,
     #[cfg(feature = "rdg_bench_support")]
     pub(crate) preparation: super::core::RdgExtractPreparation,
 }
@@ -569,59 +568,18 @@ impl OwnedRenderSceneCursor {
     }
 }
 
-struct OwnedRenderSceneDelta {
+pub(super) struct OwnedRenderSceneDelta {
     base: OwnedRenderSceneCursor,
-    changes: Vec<RenderWorldChangedSource>,
-    membership: Option<Arc<RenderWorldMembership>>,
+    pub(super) changes: Vec<RenderWorldChangedSource>,
+    pub(super) membership: Option<Arc<RenderWorldMembership>>,
 }
 
-impl OwnedRenderSceneDelta {
-    fn old_index(
-        &self,
-        change: &RenderWorldChangedSource,
-        world: &PersistentRenderWorld,
-    ) -> Option<usize> {
-        if self.membership.is_some() {
-            world
-                .source_for_node(change.node)
-                .map(|source| source.index())
-        } else {
-            Some(change.source.index())
-        }
-    }
-
-    fn applies_to(&self, scene: &ExtractedScene, next: &PublishedRows) -> bool {
-        let current = &scene.render_items;
-        let layout_matches = match &self.membership {
-            None => current.len() == next.len(),
-            Some(layout) => {
-                layout.matches_lengths(current.len(), next.len())
-                    && layout
-                        .removed
-                        .iter()
-                        .all(|&(i, node)| current.get(i).is_some_and(|r| r.node_handle == node))
-                    && layout.added.iter().all(|source| {
-                        next.get(source.index()).is_some_and(|r| {
-                            scene.render_world.source_for_node(r.node_handle).is_none()
-                        })
-                    })
-            }
-        };
-        layout_matches
-            && self.changes.iter().all(|change| {
-                self.old_index(change, &scene.render_world)
-                    .and_then(|i| current.get(i))
-                    .zip(next.get(change.source.index()))
-                    .is_some_and(|(old, new)| {
-                        old.node_handle == change.node && new.node_handle == change.node
-                    })
-            })
-    }
-}
-
-struct OwnedRenderScenePublication {
-    source_index: RenderSourceIndex,
-    cursor: OwnedRenderSceneCursor,
+pub(super) struct OwnedRenderScenePublication {
+    pub(super) source_index: RenderSourceIndex,
+    pub(super) cursor: OwnedRenderSceneCursor,
+    pub(super) topology_epoch: u64,
+    pub(super) shadow_bounds: Option<BoundingBox>,
+    workload: GpuDrivenWorkloadSynopsis,
     delta: Option<OwnedRenderSceneDelta>,
     rows: PublishedRows,
 }
@@ -705,6 +663,9 @@ impl OwnedRenderScene {
         retained.retained_owned_capture = Some((cursor, items.clone()));
         let publication = OwnedRenderScenePublication {
             source_index: Arc::clone(retained.render_world.source_index()),
+            topology_epoch: frame.mutations().topology_epoch,
+            shadow_bounds: retained.render_world.shadow_caster_bounds_union(),
+            workload: retained.render_world.synopsis(),
             cursor,
             delta,
             rows: items,
@@ -738,7 +699,6 @@ impl OwnedRenderScene {
             environment: scene.environment.clone(),
             shader_defines: scene.shader_defines().clone(),
             origin: scene.origin_token(),
-            topology_epoch: frame.mutations().topology_epoch,
             #[cfg(feature = "rdg_bench_support")]
             preparation,
         }
@@ -754,14 +714,65 @@ struct OwnedWorldHistory {
 }
 
 impl OwnedRenderScenePublication {
-    fn apply_previous(&self, rows: &mut RenderRows, index: usize) {
-        let item = &rows[index];
-        if let Some(old) = self.source_index.get(&item.node_handle)
-            && let Some(previous) = self.rows.get(old.index())
-            && previous.world_matrix != item.world_matrix
-        {
-            rows[index].prev_world_matrix = previous.world_matrix;
+    /// Project the last successful submission onto this publication's source addresses.
+    fn rows_for_view(
+        &self,
+        previous: Option<&Self>,
+        delta: Option<&OwnedRenderSceneDelta>,
+        moving: &mut FxHashSet<NodeHandle>,
+        workload: &mut GpuDrivenWorkloadSynopsis,
+    ) -> (RenderRows, usize) {
+        let mut rows = RenderRows::published(&self.rows);
+        let Some(previous) = previous else {
+            moving.clear();
+            return (rows, 0);
+        };
+        let mut examined = 0;
+        let mut apply_previous = |index: usize| {
+            examined += 1;
+            let item = &rows[index];
+            let node = item.node_handle;
+            let old = previous.source_index.get(&node)?;
+            let pose = previous.rows.get(old.index())?.world_matrix;
+            if pose == item.world_matrix {
+                return None;
+            }
+            workload.account_previous_transform(item, pose);
+            rows[index].prev_world_matrix = pose;
+            Some(node)
+        };
+        if let Some(delta) = delta {
+            // Unsubmitted motion survives an unchanged or dropped view. Insertions
+            // can bring a previously submitted node back at a different address.
+            moving.extend(
+                delta
+                    .changes
+                    .iter()
+                    .filter(|c| c.flags.contains(RenderWorldChangeFlags::TRANSFORM))
+                    .map(|c| c.node),
+            );
+            if let Some(layout) = &delta.membership {
+                moving.extend(layout.added.iter().map(|source| {
+                    self.rows
+                        .get(source.index())
+                        .expect("published source")
+                        .node_handle
+                }));
+            }
+            moving.retain(|node| {
+                self.source_index
+                    .get(node)
+                    .is_some_and(|source| apply_previous(source.index()).is_some())
+            });
+        } else {
+            moving.clear();
+            moving.extend(
+                self.rows
+                    .different_rows(&previous.rows)
+                    .filter_map(apply_previous),
+            );
         }
+        (rows, examined)
     }
 }
 
@@ -1191,7 +1202,7 @@ impl ExtractedScene {
         match render_world_plan {
             RenderWorldSyncPlan::FullRebuild(reason) => {
                 self.submitted_previous_scratch.clear();
-                if self.render_world.owns_scene(scene_id) {
+                if view.is_some() && self.render_world.owns_scene(scene_id) {
                     self.submitted_previous_scratch.extend(
                         self.render_items
                             .iter()
@@ -1199,8 +1210,8 @@ impl ExtractedScene {
                     );
                 }
                 self.render_items.authored_mut().clear();
-                let known_node_upper_bound = self
-                    .submitted_previous_scratch
+                let previous_sources = self.render_world.source_index();
+                let known_node_upper_bound = previous_sources
                     .len()
                     .saturating_add(mutation_batch.entries.len());
                 let can_limit_to_known_nodes = reason == RenderWorldFullRebuildReason::TopologyChanged
@@ -1222,13 +1233,12 @@ impl ExtractedScene {
                     // journal entry to become visible. Re-extract all previous
                     // sources as well, including the ones with no own entry:
                     // topology can change their world transforms and skin bounds.
-                    let previous = &self.submitted_previous_scratch;
-                    let nodes = previous.keys().copied().chain(
+                    let nodes = previous_sources.keys().copied().chain(
                         mutation_batch
                             .entries
                             .iter()
                             .map(|entry| entry.node)
-                            .filter(|node| !previous.contains_key(node)),
+                            .filter(|node| !previous_sources.contains_key(node)),
                     );
                     Self::extract_render_item_candidates(
                         self.render_items.authored_mut(),
@@ -1236,7 +1246,7 @@ impl ExtractedScene {
                         capture_gpu_driven_facts,
                         scene,
                         assets,
-                        previous,
+                        &self.submitted_previous_scratch,
                         nodes.map(|node| (node, scene.meshes.get(node))),
                     )
                 } else {
@@ -1498,7 +1508,7 @@ impl ExtractedScene {
                         material,
                         material_facts,
                         capture_gpu_driven_facts,
-                        Some(previous_item.prev_world_matrix),
+                        view.map(|_| previous_item.prev_world_matrix),
                         previous_item.morph.as_ref(),
                     ) else {
                         if refresh_membership {
@@ -1592,11 +1602,13 @@ impl ExtractedScene {
 
                 if structural_fallback {
                     self.submitted_previous_scratch.clear();
-                    self.submitted_previous_scratch.extend(
-                        self.render_items
-                            .iter()
-                            .map(|item| (item.node_handle, item.prev_world_matrix)),
-                    );
+                    if view.is_some() {
+                        self.submitted_previous_scratch.extend(
+                            self.render_items
+                                .iter()
+                                .map(|item| (item.node_handle, item.prev_world_matrix)),
+                        );
+                    }
                     self.render_items.authored_mut().clear();
                     let extraction = Self::extract_render_items(
                         self.render_items.authored_mut(),
@@ -1643,7 +1655,6 @@ impl ExtractedScene {
                         &self.render_world_changed_sources,
                         self.render_world_ordered_changes.len(),
                         capture_gpu_driven_facts,
-                        None,
                     );
                 } else {
                     #[cfg(feature = "3dgs")]
@@ -1935,10 +1946,10 @@ impl ExtractedScene {
             && self.gpu_driven_facts_captured == gpu_driven
             && self.render_world.owns_scene(inputs.origin.scene_id);
         let repeat = compatible && installed == Some(publication.cursor);
-        let delta = publication.delta.as_ref().filter(|d| {
-            compatible && installed == Some(d.base) && d.applies_to(self, &publication.rows)
-        });
-
+        let delta = publication
+            .delta
+            .as_ref()
+            .filter(|d| compatible && installed == Some(d.base));
         self.clear();
         self.render_world.activate_scene(
             inputs.origin.scene_id,
@@ -1948,81 +1959,40 @@ impl ExtractedScene {
         #[cfg(feature = "3dgs")]
         self.render_world
             .install_gaussian_instances(Arc::clone(&inputs.gaussian_instances));
-        let previous = self
-            .owned_history
-            .submitted
-            .as_ref()
-            .filter(|(origin, _)| *origin == inputs.origin)
-            .map(|(_, rows)| rows);
         if repeat {
-            self.render_world.commit_owned_reuse(&self.render_items);
-        } else {
-            let mut next = RenderRows::published(&publication.rows);
-            if let Some(delta) = delta {
-                self.render_world_changed_sources.clear();
-                self.render_world_removed_indices.clear();
-                self.render_world_inserted_items.clear();
-                // Preserve unsubmitted motion across retries, including unchanged rows.
-                if let Some(previous) = previous {
-                    for node in self.render_world.history_nodes() {
-                        if let Some(source) = publication.source_index.get(node) {
-                            previous.apply_previous(&mut next, source.index());
-                        }
-                    }
-                }
-                if let Some(layout) = &delta.membership {
-                    self.render_world_removed_indices
-                        .extend(layout.removed.iter().map(|&(i, _)| i));
-                    for source in &layout.added {
-                        if let Some(previous) = previous {
-                            previous.apply_previous(&mut next, source.index());
-                        }
-                        self.render_world_inserted_items
-                            .push(next[source.index()].clone());
-                    }
-                }
-                for change in &delta.changes {
-                    let old = &self.render_items[delta
-                        .old_index(change, &self.render_world)
-                        .expect("validated source")];
-                    if let Some(previous) = previous {
-                        previous.apply_previous(&mut next, change.source.index());
-                    }
-                    self.render_world_changed_sources
-                        .push(RenderWorldSourceUpdate {
-                            node: change.node,
-                            flags: change.flags,
-                            previous_geometry: old.geometry,
-                            previous_material: old.material,
-                            gpu_facts_valid: gpu_driven,
-                        });
-                }
-                self.render_world.commit_owned_delta(
-                    &mut self.render_items,
-                    &self.render_world_changed_sources,
-                    &mut self.render_world_inserted_items,
-                    &mut self.render_world_removed_indices,
-                    inputs.topology_epoch,
-                    gpu_driven,
-                    &publication.source_index,
-                    next,
-                );
-            } else {
-                if let Some(previous) = previous {
-                    for index in publication.rows.different_rows(&previous.rows) {
-                        previous.apply_previous(&mut next, index);
-                    }
-                }
-                self.render_items = next;
-                self.render_world.commit_owned_snapshot(
-                    &self.render_items,
-                    inputs.origin.scene_id,
-                    inputs.topology_epoch,
-                    self.render_items.len(),
-                    gpu_driven,
-                    &publication.source_index,
-                );
+            let settled_workload =
+                previous_submission.and(gpu_driven.then_some(publication.workload));
+            if previous_submission.is_some_and(|count| count != 0) {
+                self.render_items = RenderRows::published(&publication.rows);
             }
+            self.render_world
+                .reuse_published_rows(&self.render_items, settled_workload);
+        } else {
+            let previous = self
+                .owned_history
+                .submitted
+                .as_ref()
+                .filter(|(origin, _)| *origin == inputs.origin)
+                .map(|(_, publication)| publication.as_ref());
+            let mut workload = publication.workload;
+            let (rows, examined) = publication.rows_for_view(
+                previous,
+                delta,
+                self.render_world.history_nodes_mut(),
+                &mut workload,
+            );
+            self.render_items = rows;
+            self.render_world.install_published_rows(
+                &self.render_items,
+                publication,
+                delta,
+                if gpu_driven {
+                    workload
+                } else {
+                    GpuDrivenWorkloadSynopsis::default()
+                },
+                examined,
+            );
         }
         self.owned_history.installed = Some(Arc::clone(publication));
         self.gpu_driven_facts_captured = gpu_driven;
@@ -3237,7 +3207,11 @@ mod tests {
         let (recovered, recovered_cursor) =
             capture(&mut producer, &mut scene, Some(dropped_cursor));
         let recovery = consumer.install_owned_inputs(&recovered, &camera, 0.0, 16, false);
-        assert_eq!(recovery.items_rebuilt, 1);
+        assert_eq!(recovery.items_rebuilt, 0);
+        assert_eq!(
+            recovery.full_rebuild_reason,
+            RenderWorldFullRebuildReason::SceneExplicit
+        );
         assert_pose(&consumer, 6.0, 0.0);
 
         scene.edit_node(node).set_position(8.0, 0.0, 0.0);
@@ -3284,8 +3258,8 @@ mod tests {
         };
         scene.edit_node(first).set_position(1.0, 0.0, 0.0);
         let first_frame = next(&mut scene);
-        consumer.install_owned_inputs(&first_frame, &camera, 0.0, 16, false);
-        slow_view.install_owned_inputs(&first_frame, &camera, 0.0, 16, false);
+        consumer.install_owned_inputs(&first_frame, &camera, 0.0, 16, true);
+        slow_view.install_owned_inputs(&first_frame, &camera, 0.0, 16, true);
         assert!(Arc::ptr_eq(
             consumer.render_world.source_index(),
             slow_view.render_world.source_index()
@@ -3295,7 +3269,7 @@ mod tests {
         // Hide the first row and move its surviving neighbor into that address.
         scene.edit_node(first).set_visible(false);
         scene.edit_node(other).set_position(3.0, 0.0, 0.0);
-        consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, false);
+        consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, true);
         assert!(consumer.row_for_node(first).is_none());
         assert_eq!(pose(&slow_view, first).0, 1.0);
         assert_eq!(pose(&slow_view, other).0, 0.0);
@@ -3307,14 +3281,26 @@ mod tests {
         scene.edit_node(first).set_visible(true);
         scene.edit_node(other).set_position(4.0, 0.0, 0.0);
         let restored = next(&mut scene);
-        let installed = consumer.install_owned_inputs(&restored, &camera, 0.0, 16, false);
-        slow_view.install_owned_inputs(&restored, &camera, 0.0, 16, false);
+        let installed = consumer.install_owned_inputs(&restored, &camera, 0.0, 16, true);
+        slow_view.install_owned_inputs(&restored, &camera, 0.0, 16, true);
         assert!(Arc::ptr_eq(
             consumer.render_world.source_index(),
             slow_view.render_world.source_index()
         ));
         assert_eq!(pose(&slow_view, first).0, 8.0);
-        assert_eq!(installed.items_rebuilt, 1);
+        assert_eq!(installed.items_rebuilt, 0);
+        assert_eq!(installed.items_added, 1);
+        assert_eq!(installed.shadow_casters_examined, 0);
+        let moving = consumer.gpu_driven_workload_synopsis();
+        let cold = slow_view.gpu_driven_workload_synopsis();
+        assert_eq!(moving.transform_changed_count, 2);
+        assert_eq!(cold.transform_changed_count, 0);
+        assert_eq!(moving.supported_opaque_count, 2);
+        assert_eq!(moving.topology_fingerprint, cold.topology_fingerprint);
+        assert_eq!(moving.indexed_primitive_count, cold.indexed_primitive_count);
+        let repeat = consumer.install_owned_inputs(&restored, &camera, 0.0, 16, true);
+        assert_eq!(repeat.items_examined, 0);
+        assert_eq!(consumer.gpu_driven_workload_synopsis(), moving);
         assert_eq!(pose(&consumer, first), (8.0, 1.0));
         assert_eq!(pose(&consumer, other), (4.0, 0.0));
 
@@ -3324,13 +3310,29 @@ mod tests {
         drop(next(&mut scene));
         scene.edit_node(first).set_position(9.0, 0.0, 0.0);
         scene.edit_node(first).set_visible(true);
-        consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, false);
+        consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, true);
         assert_eq!(pose(&consumer, first), (9.0, 1.0));
         consumer.mark_world_history_submitted();
         scene.edit_node(first).set_position(10.0, 0.0, 0.0);
-        consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, false);
+        let last = next(&mut scene);
+        consumer.install_owned_inputs(&last, &camera, 0.0, 16, true);
         assert_eq!(pose(&consumer, first), (10.0, 9.0));
         assert_eq!(pose(&consumer, other), (4.0, 4.0));
+        assert_eq!(
+            consumer
+                .gpu_driven_workload_synopsis()
+                .transform_changed_count,
+            1
+        );
+        consumer.mark_world_history_submitted();
+        consumer.install_owned_inputs(&last, &camera, 0.0, 16, true);
+        assert_eq!(pose(&consumer, first), (10.0, 10.0));
+        assert_eq!(
+            consumer
+                .gpu_driven_workload_synopsis()
+                .transform_changed_count,
+            0
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3385,7 +3387,13 @@ mod tests {
             (oldest, [0.0; 4]),
         ] {
             let mut cold = ExtractedScene::new();
-            cold.install_owned_inputs(&packet, &camera, 0.0, 16, false);
+            let stats = cold.install_owned_inputs(&packet, &camera, 0.0, 16, true);
+            assert_eq!(stats.items_examined, 0);
+            assert_eq!(stats.shadow_casters_examined, 0);
+            assert_eq!(
+                cold.gpu_driven_workload_synopsis().supported_opaque_count as usize,
+                nodes.len()
+            );
             assert_eq!(cold.render_items.len(), nodes.len());
             for (i, x) in [0, 1, 64, 128].into_iter().zip(expected) {
                 let item = &cold.render_items[i];

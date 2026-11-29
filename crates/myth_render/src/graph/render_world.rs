@@ -25,7 +25,10 @@ use std::sync::Arc;
 
 #[cfg(feature = "3dgs")]
 use super::extracted::ExtractedGaussianInstance;
-use super::extracted::{ExtractedRenderItem, RenderRows, capture_coherent_material_facts};
+use super::extracted::{
+    ExtractedRenderItem, OwnedRenderSceneDelta, OwnedRenderScenePublication, RenderRows,
+    capture_coherent_material_facts,
+};
 use super::frame::ExtractedSourceId;
 use super::gpu_driven_policy::{GpuDrivenWorkloadSynopsis, mix64};
 
@@ -286,6 +289,30 @@ pub(crate) struct RenderWorldDelta<'a> {
     pub(crate) membership: Option<&'a Arc<RenderWorldMembership>>,
 }
 
+impl GpuDrivenWorkloadSynopsis {
+    /// All eligibility facts except the last submitted pose are in the publication.
+    pub(super) fn account_previous_transform(
+        &mut self,
+        item: &ExtractedRenderItem,
+        previous: glam::Mat4,
+    ) {
+        if item.prev_world_matrix == item.world_matrix {
+            self.transform_changed_count = self.transform_changed_count.saturating_add(1);
+        }
+        if !previous.is_finite() && item.world_matrix.is_finite() {
+            let base = ItemSynopsisContribution::from_item(item);
+            self.supported_opaque_count =
+                self.supported_opaque_count.saturating_sub(base.supported);
+            self.supported_shadow_caster_count = self
+                .supported_shadow_caster_count
+                .saturating_sub(base.supported_shadow_caster);
+            self.indexed_primitive_count = self
+                .indexed_primitive_count
+                .saturating_sub(base.indexed_primitives);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RenderWorldSyncStats {
     #[cfg(feature = "rdg_bench_support")]
@@ -353,7 +380,6 @@ struct RenderWorldDomain {
     changes: Vec<RenderWorldChangedSource>,
     membership: Option<Arc<RenderWorldMembership>>,
     change_indices: FxHashMap<NodeHandle, usize>,
-    history_sources: Vec<ExtractedSourceId>,
     history_nodes: FxHashSet<NodeHandle>,
     acknowledged_revision: u64,
     full_rebuild_revision: Option<u64>,
@@ -398,7 +424,6 @@ impl RenderWorldDomain {
             changes: Vec::new(),
             membership: None,
             change_indices: FxHashMap::default(),
-            history_sources: Vec::new(),
             history_nodes: FxHashSet::default(),
             acknowledged_revision: 0,
             full_rebuild_revision: None,
@@ -744,13 +769,10 @@ impl RenderWorldDomain {
         has_unresolved_assets: bool,
         has_unstable_authority: bool,
         items_examined: usize,
-        published_index: Option<&RenderSourceIndex>,
     ) {
         let previous_item_count = self.node_to_source.len();
         let retained_item_count = if previous_item_count == 0 {
             0
-        } else if published_index.is_some_and(|index| Arc::ptr_eq(index, &self.node_to_source)) {
-            previous_item_count
         } else {
             records
                 .iter()
@@ -776,24 +798,23 @@ impl RenderWorldDomain {
             self.contributions.clear();
             self.synopsis = GpuDrivenWorkloadSynopsis::default();
         }
-        match published_index {
-            Some(index) => self.node_to_source = Arc::clone(index),
-            None => self.rebuild_indices(records),
-        }
-        // Only the extractor reconciles author registrations. Published rows already
-        // carry coherent versions and their assets are owned by RenderWorldFrame.
-        let conflicting_asset_stamps =
-            published_index.is_none() && self.rebuild_asset_stamps(records);
+        self.rebuild_indices(records);
+        let conflicting_asset_stamps = self.rebuild_asset_stamps(records);
         self.has_unstable_authority |= conflicting_asset_stamps;
         if conflicting_asset_stamps {
             self.last_stats.asset_epoch_fallback = true;
             self.last_stats.full_rebuild_reason = RenderWorldFullRebuildReason::AssetAuthorityDrift;
         }
         self.shadow_caster_facts.clear();
-        self.shadow_caster_facts
-            .extend(records.iter().map(ShadowCasterFact::from_item));
+        self.history_nodes.clear();
+        for row in records.iter() {
+            self.shadow_caster_facts
+                .push(ShadowCasterFact::from_item(row));
+            if row.world_matrix != row.prev_world_matrix {
+                self.history_nodes.insert(row.node_handle);
+            }
+        }
         let shadow_casters_examined = self.reduce_shadow_union();
-        self.rebuild_history_sources(records);
         self.advance_revision();
         self.mark_full_rebuild();
 
@@ -827,9 +848,8 @@ impl RenderWorldDomain {
                     if records
                         .get(source.index())
                         .is_some_and(|item| item.world_matrix != item.prev_world_matrix)
-                        && self.history_nodes.insert(node)
                     {
-                        self.history_sources.push(source);
+                        self.history_nodes.insert(node);
                     }
                 }
             }
@@ -844,9 +864,7 @@ impl RenderWorldDomain {
             let Some(item) = records.get(source.index()) else {
                 continue;
             };
-            if !records.has_published_base()
-                && update.flags.contains(RenderWorldChangeFlags::FIXED_STATE)
-            {
+            if update.flags.contains(RenderWorldChangeFlags::FIXED_STATE) {
                 self.refresh_record_asset_authority(update, item);
             }
             // A previously enriched domain stays enriched while Off is
@@ -900,28 +918,19 @@ impl RenderWorldDomain {
         cursor: RenderWorldConsumerCursor,
         records: &mut RenderRows,
     ) -> Option<usize> {
-        // The retained source list is not revision-partitioned: settling a
-        // newer authority for an older/stale submission would advance CPU
-        // history past work the GPU actually consumed. Until M8 introduces a
-        // revisioned history journal, accept only the exact active authority.
+        // Only the exact submitted revision may advance a view's motion history.
         if cursor != self.cursor() {
             return None;
         }
-        let has_changes = self.history_sources.iter().any(|source| {
-            records
-                .get(source.index())
-                .is_some_and(|item| item.prev_world_matrix != item.world_matrix)
-        });
-        if !has_changes {
-            self.history_sources.clear();
-            self.history_nodes.clear();
+        if self.history_nodes.is_empty() {
             return Some(0);
         }
-
-        self.advance_revision();
-        let mut settled = 0usize;
-        for index in 0..self.history_sources.len() {
-            let source = self.history_sources[index];
+        let mut moving = std::mem::take(&mut self.history_nodes);
+        let mut settled = 0;
+        for node in moving.drain() {
+            let Some(source) = self.source_for_node(node) else {
+                continue;
+            };
             let Some(item) = records.get_mut(source.index()) else {
                 continue;
             };
@@ -929,19 +938,19 @@ impl RenderWorldDomain {
                 continue;
             }
             item.prev_world_matrix = item.world_matrix;
-            let node = item.node_handle;
             let next_contribution = self
                 .gpu_facts_complete
                 .then(|| ItemSynopsisContribution::from_item(item));
-            let _ = item;
+            if settled == 0 {
+                self.advance_revision();
+            }
             if let Some(next_contribution) = next_contribution {
                 self.replace_contribution(source.index(), next_contribution);
             }
             self.record_change(node, source, RenderWorldChangeFlags::PREVIOUS_SETTLE);
             settled += 1;
         }
-        self.history_sources.clear();
-        self.history_nodes.clear();
+        self.history_nodes = moving;
         Some(settled)
     }
 
@@ -1193,18 +1202,6 @@ impl RenderWorldDomain {
         self.observe_record_asset_stamps(record);
     }
 
-    fn rebuild_history_sources(&mut self, records: &RenderRows) {
-        self.history_sources.clear();
-        self.history_nodes.clear();
-        for (index, record) in records.iter().enumerate() {
-            if record.world_matrix != record.prev_world_matrix {
-                self.history_sources
-                    .push(ExtractedSourceId::from_index(index));
-                self.history_nodes.insert(record.node_handle);
-            }
-        }
-    }
-
     // All membership and transform changes have already updated the per-source
     // facts, including their dense addresses. An extremum can be lost without
     // invalidating any surviving caster's conservative bounds.
@@ -1373,11 +1370,6 @@ impl RenderWorldDomain {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<ItemSynopsisContribution>()),
             )
-            .saturating_add(
-                self.history_sources
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<ExtractedSourceId>()),
-            )
             .saturating_add(map_retained_bytes(&self.node_to_source))
             .saturating_add(map_retained_bytes(&self.change_indices))
             .saturating_add(map_retained_bytes::<GeometryHandle, u32>(
@@ -1431,7 +1423,6 @@ impl RenderWorldDomain {
         // graph attempt's retained delta.
         self.changes.shrink_to_fit();
         self.change_indices.shrink_to_fit();
-        self.history_sources.shrink_to_fit();
         self.history_nodes.shrink_to_fit();
         self.shadow_caster_facts.shrink_to_fit();
     }
@@ -1451,7 +1442,6 @@ impl RenderWorldDomain {
             || vec_underutilized(&self.contributions)
             || vec_underutilized(&self.mutation_scratch)
             || vec_underutilized(&self.changes)
-            || vec_underutilized(&self.history_sources)
             || vec_underutilized(&self.shadow_caster_facts)
             || (Arc::strong_count(&self.node_to_source) == 1
                 && map_underutilized(&self.node_to_source))
@@ -1504,87 +1494,80 @@ impl PersistentRenderWorld {
         &self.active.node_to_source
     }
 
-    pub(crate) fn history_nodes(&self) -> impl Iterator<Item = &NodeHandle> {
-        self.active.history_nodes.iter()
+    pub(super) fn history_nodes_mut(&mut self) -> &mut FxHashSet<NodeHandle> {
+        &mut self.active.history_nodes
     }
 
-    pub(crate) fn commit_owned_reuse(&mut self, records: &RenderRows) {
+    pub(super) fn reuse_published_rows(
+        &mut self,
+        rows: &RenderRows,
+        settled_workload: Option<GpuDrivenWorkloadSynopsis>,
+    ) {
+        if let Some(workload) = settled_workload {
+            self.active.synopsis = workload;
+        }
         self.active.last_stats = Default::default();
-        self.active.commit_reuse(records);
+        self.active.commit_reuse(rows);
     }
 
-    pub(crate) fn commit_owned_snapshot(
+    /// Install extractor-owned facts. The view journals only the changes its own
+    /// GPU consumer still needs, at addresses in the published table.
+    pub(super) fn install_published_rows(
         &mut self,
-        records: &RenderRows,
-        scene_id: u32,
-        topology_epoch: u64,
-        items_examined: usize,
-        gpu_facts: bool,
-        published_index: &RenderSourceIndex,
+        rows: &RenderRows,
+        publication: &OwnedRenderScenePublication,
+        delta: Option<&OwnedRenderSceneDelta>,
+        workload: GpuDrivenWorkloadSynopsis,
+        history_examined: usize,
     ) {
-        self.active.last_stats = RenderWorldSyncStats::default();
-        self.active.invalidate_scene_authority();
-        self.active
-            .note_full_rebuild_reason(RenderWorldFullRebuildReason::SceneExplicit);
-        self.active.commit_full_rebuild(
-            records,
-            scene_id,
-            topology_epoch,
-            gpu_facts,
-            0,
-            0,
-            false,
-            false,
-            items_examined,
-            Some(published_index),
-        );
-    }
-
-    pub(crate) fn commit_owned_delta(
-        &mut self,
-        records: &mut RenderRows,
-        changes: &[RenderWorldSourceUpdate],
-        inserted: &mut Vec<ExtractedRenderItem>,
-        removed: &mut [usize],
-        topology_epoch: u64,
-        gpu_facts: bool,
-        published_index: &RenderSourceIndex,
-        next: RenderRows,
-    ) {
-        let items_examined = changes.len() + inserted.len() + removed.len();
-        self.active.last_stats = RenderWorldSyncStats {
-            items_examined: u32::try_from(items_examined).unwrap_or(u32::MAX),
+        let domain = &mut self.active;
+        let item_count = rows.len().try_into().unwrap_or(u32::MAX);
+        domain.last_stats = RenderWorldSyncStats {
+            scene_id: publication.cursor.frame_id().scene_id(),
+            item_count,
+            items_reused: item_count,
+            items_examined: history_examined.try_into().unwrap_or(u32::MAX),
             ..Default::default()
         };
-        self.active.topology_epoch = topology_epoch;
-        if !inserted.is_empty() || !removed.is_empty() {
-            let new_rows = inserted.len();
-            self.commit_membership(
-                records,
-                inserted,
-                removed,
-                changes,
-                items_examined,
-                gpu_facts,
-                Some((published_index, next)),
-            );
-            self.active.last_stats.items_rebuilt = new_rows.try_into().unwrap_or(u32::MAX);
-            return;
-        }
-        *records = next;
-        if changes.is_empty() {
-            #[cfg(feature = "3dgs")]
-            if self.active.gaussian_shadow_union_dirty {
-                let examined = self.active.reduce_shadow_union();
-                self.active.last_stats.shadow_union_rebuilt = true;
-                self.active.last_stats.shadow_casters_examined =
-                    examined.try_into().unwrap_or(u32::MAX);
+        domain.synopsis = workload;
+        domain.scene_id = Some(publication.cursor.frame_id().scene_id());
+        domain.topology_epoch = publication.topology_epoch;
+        domain.node_to_source = Arc::clone(&publication.source_index);
+        domain.shadow_caster_bounds_union = publication.shadow_bounds;
+        match delta {
+            None => {
+                domain.scene_cursor = None;
+                domain.pending_scene_cursor = None;
+                domain.gpu_facts_complete = false;
+                domain.advance_revision();
+                domain.last_stats.full_rebuild_reason = RenderWorldFullRebuildReason::SceneExplicit;
+                domain.mark_full_rebuild();
             }
-            self.active.commit_reuse(records);
-        } else {
-            self.active
-                .commit_transform_updates(records, changes, items_examined, gpu_facts);
+            Some(delta) if delta.membership.is_some() || !delta.changes.is_empty() => {
+                let caught_up = domain.acknowledged_revision == domain.revision;
+                domain.advance_revision();
+                if let Some(layout) = &delta.membership {
+                    domain.last_stats.items_added =
+                        layout.added.len().try_into().unwrap_or(u32::MAX);
+                    domain.last_stats.items_removed =
+                        layout.removed.len().try_into().unwrap_or(u32::MAX);
+                    if caught_up && domain.full_rebuild_revision.is_none() {
+                        domain.membership = Some(Arc::clone(layout));
+                    } else {
+                        domain.last_stats.full_rebuild_reason =
+                            RenderWorldFullRebuildReason::SourceLayoutChanged;
+                        domain.mark_full_rebuild();
+                    }
+                }
+                domain.last_stats.items_updated =
+                    delta.changes.len().try_into().unwrap_or(u32::MAX);
+                for change in &delta.changes {
+                    domain.record_change(change.node, change.source, change.flags);
+                }
+            }
+            Some(_) => {}
         }
+        domain.finish_stats(rows);
     }
 
     pub(crate) fn new() -> Self {
@@ -1769,15 +1752,7 @@ impl PersistentRenderWorld {
 
     #[cfg(feature = "3dgs")]
     pub(crate) fn install_gaussian_instances(&mut self, rows: Arc<Vec<ExtractedGaussianInstance>>) {
-        if !Arc::ptr_eq(&self.active.gaussian_instances, &rows) {
-            self.active.gaussian_shadow_union_dirty |= self
-                .active
-                .gaussian_instances
-                .iter()
-                .chain(rows.iter())
-                .any(|row| conservative_gaussian_shadow_bounds(row).is_some());
-            self.active.gaussian_instances = rows;
-        }
+        self.active.gaussian_instances = rows;
     }
 
     #[cfg(feature = "3dgs")]
@@ -1820,7 +1795,6 @@ impl PersistentRenderWorld {
             has_unresolved_assets,
             has_unstable_authority,
             items_examined,
-            None,
         );
     }
 
@@ -2581,18 +2555,7 @@ mod tests {
     fn fixed_state_replacement_releases_last_unique_asset_authority() {
         let mut domain = RenderWorldDomain::new();
         let mut records: RenderRows = vec![test_item(1), test_item(2)].into();
-        domain.commit_full_rebuild(
-            &records,
-            7,
-            1,
-            false,
-            0,
-            0,
-            false,
-            false,
-            records.len(),
-            None,
-        );
+        domain.commit_full_rebuild(&records, 7, 1, false, 0, 0, false, false, records.len());
 
         let old_material = records[0].material;
         let new_material = MaterialHandle::from(KeyData::from_ffi(401));
@@ -2639,7 +2602,7 @@ mod tests {
         domain.rebuild_indices(&old_records);
         let new_records: RenderRows = vec![test_item(2), test_item(3)].into();
 
-        domain.commit_full_rebuild(&new_records, 7, 1, false, 0, 0, false, false, 2, None);
+        domain.commit_full_rebuild(&new_records, 7, 1, false, 0, 0, false, false, 2);
 
         assert_eq!(domain.last_stats.items_added, 1);
         assert_eq!(domain.last_stats.items_removed, 1);
@@ -2677,7 +2640,7 @@ mod tests {
         let mut domain = RenderWorldDomain::new();
         let mut records: RenderRows = vec![test_item(1)].into();
         records[0].world_matrix = Mat4::from_translation(Vec3::X);
-        domain.commit_full_rebuild(&records, 7, 1, false, 0, 0, false, false, 1, None);
+        domain.commit_full_rebuild(&records, 7, 1, false, 0, 0, false, false, 1);
         let stale_submission = domain.cursor();
 
         let previous_geometry = records[0].geometry;

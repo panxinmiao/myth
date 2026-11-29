@@ -15,7 +15,7 @@ pub(super) struct PublishedRows(Arc<[Page]>);
 
 impl PublishedRows {
     pub(super) fn capture(rows: &[ExtractedRenderItem]) -> Self {
-        Self(rows.chunks(PAGE_ROWS).map(freeze_page).collect())
+        Self(rows.chunks(PAGE_ROWS).map(Page::from).collect())
     }
 
     pub(super) fn update(
@@ -64,7 +64,7 @@ impl PublishedRows {
             if Arc::ptr_eq(&pages[page], &self.0[page]) {
                 let start = page * PAGE_ROWS;
                 let length = self.0[page].len();
-                pages[page] = freeze_page(&rows[start..start + length]);
+                pages[page] = Page::from(&rows[start..start + length]);
             }
         }
         Some((next, same_assets))
@@ -112,7 +112,7 @@ impl PublishedRows {
                 {
                     Arc::clone(old)
                 } else {
-                    freeze_page(chunk)
+                    Page::from(chunk)
                 }
             })
             .collect();
@@ -152,17 +152,6 @@ impl PublishedRows {
     }
 }
 
-fn freeze_page(rows: &[ExtractedRenderItem]) -> Page {
-    rows.iter()
-        .cloned()
-        .map(|mut item| {
-            // Submission history belongs to the renderer that consumes this row.
-            item.prev_world_matrix = item.world_matrix;
-            item
-        })
-        .collect()
-}
-
 /// Author extraction writes the dense suffix. A view installs the published pages
 /// by reference and appends its procedural terrain to the same index space.
 #[derive(Default)]
@@ -198,9 +187,6 @@ impl RenderRows {
         &mut self.local
     }
 
-    pub(crate) fn has_published_base(&self) -> bool {
-        !self.base.0.is_empty()
-    }
     pub fn len(&self) -> usize {
         self.base.len() + self.local.len()
     }

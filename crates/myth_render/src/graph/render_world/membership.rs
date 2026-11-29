@@ -13,10 +13,8 @@ impl PersistentRenderWorld {
         updates: &[RenderWorldSourceUpdate],
         examined: usize,
         capture_gpu_facts: bool,
-        published: Option<(&RenderSourceIndex, RenderRows)>,
     ) {
         let domain = &mut self.active;
-        let authored = published.is_none();
         let adds = inserted.len();
         let removes = removed.len();
         removed.sort_unstable();
@@ -36,10 +34,10 @@ impl PersistentRenderWorld {
         for &index in removed.iter() {
             let row = &rows[index];
             domain.history_nodes.remove(&row.node_handle);
-            if authored && decrement_ref_count(&mut domain.geometry_ref_counts, row.geometry) {
+            if decrement_ref_count(&mut domain.geometry_ref_counts, row.geometry) {
                 domain.geometry_stamps.remove(&row.geometry);
             }
-            if authored && decrement_ref_count(&mut domain.material_ref_counts, row.material) {
+            if decrement_ref_count(&mut domain.material_ref_counts, row.material) {
                 domain.material_stamps.remove(&row.material);
             }
             if domain.gpu_facts_complete {
@@ -51,17 +49,15 @@ impl PersistentRenderWorld {
             }
         }
         for row in inserted.iter() {
-            if authored {
-                let first_geo = increment_ref_count(&mut domain.geometry_ref_counts, row.geometry);
-                let geometry = geometry_authority_stamp(row, capture_gpu_facts);
-                if first_geo {
-                    domain.geometry_stamps.insert(row.geometry, geometry);
-                }
-                let first_mat = increment_ref_count(&mut domain.material_ref_counts, row.material);
-                let material = material_authority_stamp(row, capture_gpu_facts);
-                if first_mat {
-                    domain.material_stamps.insert(row.material, material);
-                }
+            let first_geo = increment_ref_count(&mut domain.geometry_ref_counts, row.geometry);
+            let geometry = geometry_authority_stamp(row, capture_gpu_facts);
+            if first_geo {
+                domain.geometry_stamps.insert(row.geometry, geometry);
+            }
+            let first_mat = increment_ref_count(&mut domain.material_ref_counts, row.material);
+            let material = material_authority_stamp(row, capture_gpu_facts);
+            if first_mat {
+                domain.material_stamps.insert(row.material, material);
             }
             if row.prev_world_matrix != row.world_matrix {
                 domain.history_nodes.insert(row.node_handle);
@@ -80,11 +76,10 @@ impl PersistentRenderWorld {
         }
 
         let added = domain.remap_visible_rows(
-            rows,
+            rows.authored_mut(),
             inserted,
             removed,
             &mut self.membership_destinations,
-            published,
         );
 
         if updates.is_empty() {
@@ -105,14 +100,13 @@ impl PersistentRenderWorld {
             .saturating_sub(domain.last_stats.items_added);
         // Compare after all surviving users have refreshed. An inserted row
         // may share a material whose pipeline also changed in this transaction.
-        let conflicting = authored
-            && added.iter().any(|source| {
-                let row = &rows[source.index()];
-                !domain.geometry_stamps[&row.geometry]
-                    .agrees_with(&geometry_authority_stamp(row, capture_gpu_facts))
-                    || !domain.material_stamps[&row.material]
-                        .agrees_with(&material_authority_stamp(row, capture_gpu_facts))
-            });
+        let conflicting = added.iter().any(|source| {
+            let row = &rows[source.index()];
+            !domain.geometry_stamps[&row.geometry]
+                .agrees_with(&geometry_authority_stamp(row, capture_gpu_facts))
+                || !domain.material_stamps[&row.material]
+                    .agrees_with(&material_authority_stamp(row, capture_gpu_facts))
+        });
         if conflicting {
             domain.has_unstable_authority = true;
             domain.last_stats.asset_epoch_fallback = true;
@@ -140,11 +134,10 @@ impl PersistentRenderWorld {
 impl RenderWorldDomain {
     fn remap_visible_rows(
         &mut self,
-        rows: &mut RenderRows,
+        rows: &mut Vec<ExtractedRenderItem>,
         inserted: &mut Vec<ExtractedRenderItem>,
         removed: &[usize],
         destinations: &mut Vec<usize>,
-        published: Option<(&RenderSourceIndex, RenderRows)>,
     ) -> Vec<ExtractedSourceId> {
         let mut added_sources = Vec::with_capacity(inserted.len());
         let old_len = rows.len();
@@ -154,30 +147,15 @@ impl RenderWorldDomain {
             .copied()
             .unwrap_or(old_len)
             .min(inserted.first().map_or(old_len, |item| {
-                published.as_ref().map_or_else(
-                    || {
-                        rows.authored().partition_point(|row| {
-                            node_order(row.node_handle) < node_order(item.node_handle)
-                        })
-                    },
-                    |(index, _)| index[&item.node_handle].index(),
-                )
+                rows.partition_point(|row| {
+                    node_order(row.node_handle) < node_order(item.node_handle)
+                })
             }));
-        // The producer updates node addresses once. A consuming view only permutes its own rows.
-        let mut writable_index = match &published {
-            Some((index, _)) => {
-                self.node_to_source = Arc::clone(index);
-                None
-            }
-            None => {
-                let index = Arc::make_mut(&mut self.node_to_source);
-                for &row in removed {
-                    index.remove(&rows[row].node_handle);
-                }
-                Some(index)
-            }
-        };
-        rows.tail().append(inserted);
+        let index = Arc::make_mut(&mut self.node_to_source);
+        for &row in removed {
+            index.remove(&rows[row].node_handle);
+        }
+        rows.append(inserted);
         // Map each old address to its position in the ordered merge. Removed
         // records go to a disposable suffix. Each cycle moves only displaced rows.
         destinations.resize(rows.len() - start, 0);
@@ -203,12 +181,10 @@ impl RenderWorldDomain {
             };
             destinations[from - start] = target;
             if from >= old_len || from != target {
-                if let Some(index) = writable_index.as_deref_mut() {
-                    index.insert(
-                        rows[from].node_handle,
-                        ExtractedSourceId::from_index(target),
-                    );
-                }
+                index.insert(
+                    rows[from].node_handle,
+                    ExtractedSourceId::from_index(target),
+                );
                 self.last_stats.items_relocated += u32::from(from < old_len);
             }
         }
@@ -218,9 +194,7 @@ impl RenderWorldDomain {
         for slot in start..rows.len() {
             while destinations[slot - start] != slot {
                 let to = destinations[slot - start];
-                if published.is_none() {
-                    rows.authored_mut().swap(slot, to);
-                }
+                rows.swap(slot, to);
                 self.shadow_caster_facts.swap(slot, to);
                 if self.gpu_facts_complete {
                     self.contributions.swap(slot, to);
@@ -228,19 +202,9 @@ impl RenderWorldDomain {
                 destinations.swap(slot - start, to - start);
             }
         }
-        match published {
-            Some((_, next)) => *rows = next,
-            None => rows.authored_mut().truncate(new_len),
-        }
+        rows.truncate(new_len);
         self.shadow_caster_facts.truncate(new_len);
         self.contributions.truncate(new_len);
-        // Only nodes with outstanding submitted-frame history need new addresses.
-        self.history_sources.clear();
-        self.history_sources.extend(
-            self.history_nodes
-                .iter()
-                .map(|node| self.node_to_source[node]),
-        );
 
         destinations.clear();
         added_sources
