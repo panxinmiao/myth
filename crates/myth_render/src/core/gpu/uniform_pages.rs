@@ -79,6 +79,13 @@ impl UniformEntry {
 #[derive(Debug)]
 pub(super) struct StaleMaterialUniform;
 
+#[derive(Clone, Copy)]
+pub(super) enum UniformUpload<'a> {
+    ForwardOnly(&'a [u8]),
+    /// A published world owns these primary uniform bytes and can be replayed.
+    Replayable(&'a [u8]),
+}
+
 #[derive(Default)]
 pub(super) struct MaterialUniformPagePool {
     #[cfg(feature = "rdg_bench_support")]
@@ -167,17 +174,20 @@ impl MaterialUniformPagePool {
             .filter(|entry| entry.stamp == stamp && entry.region.as_ptr() == Arc::as_ptr(region))
     }
 
-    /// `Ok(None)` retains private-buffer fallback. A stale frozen version must
-    /// fail closed instead of overwriting a newer resident uniform generation.
+    /// `Ok(None)` retains private-buffer fallback. Published worlds may submit
+    /// in either order, so the entry tracks the bytes installed for this draw.
     pub(super) fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         owner: u64,
         stamp: CpuBufferStamp,
-        bytes: &[u8],
+        upload: UniformUpload<'_>,
         share_snapshot: bool,
     ) -> Result<Option<Arc<MaterialUniformRegion>>, StaleMaterialUniform> {
+        let bytes = match upload {
+            UniformUpload::ForwardOnly(bytes) | UniformUpload::Replayable(bytes) => bytes,
+        };
         let allowed = wgpu::BufferUsages::UNIFORM
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
@@ -213,7 +223,9 @@ impl MaterialUniformPagePool {
         if let Some(entry) = self.entries.get_mut(&key)
             && let Some(region) = entry.region.upgrade()
         {
-            if entry.stamp.version > stamp.version {
+            if entry.stamp.version > stamp.version
+                && matches!(upload, UniformUpload::ForwardOnly(_))
+            {
                 return Err(StaleMaterialUniform);
             }
             let promote = share_snapshot && entry.stamp == stamp && entry.promotion_due(self.frame);

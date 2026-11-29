@@ -1,11 +1,13 @@
-//! Exercise the clocks through the public compositor and the shader's actual global bindings.
-use glam::{Affine3A, Vec3};
+//! Observe world sample time and published assets through the public compositor's pixels.
+use glam::{Affine3A, Vec3, Vec4};
 use myth_assets::{AssetServer, SceneExt};
 use myth_render::renderer::FrameTime;
 use myth_render::{
     GpuDrivenMode, OwnedViewExtractor, RenderPath, Renderer, RendererSettings, ViewInstance,
 };
-use myth_resources::{AntiAliasingMode, Material, PixelFormat};
+use myth_resources::{
+    AntiAliasingMode, Image, ImageDimension, Material, PixelFormat, Texture, UnlitMaterial,
+};
 use myth_scene::{Camera, Scene};
 
 #[cfg(target_arch = "wasm32")]
@@ -56,14 +58,14 @@ async fn renderer() -> Renderer {
     renderer
 }
 
-async fn sample(renderer: &Renderer, tick: u64) -> [bool; 3] {
+async fn center_rgb(renderer: &Renderer, tick: u64) -> [u8; 3] {
     let diagnostics = renderer.latest_rdg_diagnostics().unwrap();
     assert!(diagnostics.queue_submitted());
     assert_eq!(diagnostics.renderer_frame(), Some(tick));
 
     let device = renderer.device().unwrap();
     let result = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("clock shader pixel"),
+        label: Some("published world pixel"),
         size: 4,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
@@ -92,7 +94,11 @@ async fn sample(renderer: &Renderer, tick: u64) -> [bool; 3] {
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     rx.recv_async().await.unwrap().unwrap();
     let pixel = result.slice(..).get_mapped_range();
-    [pixel[0] > 64, pixel[1] > 64, pixel[2] > 64]
+    [pixel[0], pixel[1], pixel[2]]
+}
+
+async fn sample(renderer: &Renderer, tick: u64) -> [bool; 3] {
+    center_rgb(renderer, tick).await.map(|channel| channel > 64)
 }
 
 const WORLD: FrameTime = FrameTime {
@@ -279,4 +285,95 @@ fn publication_owns_shader_time_across_views_and_worker() {
 #[wasm_bindgen_test::wasm_bindgen_test]
 async fn publication_owns_shader_time_across_views() {
     check_world_clock().await;
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn same_scene_frame_keeps_each_publishers_assets() {
+    let mut receiver = renderer().await;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let adapter = receiver.wgpu_ctx().unwrap().adapter_info().unwrap();
+        eprintln!(
+            "Publication replay on {} ({:?})",
+            adapter.name, adapter.backend
+        );
+    }
+    let assets = AssetServer::new();
+    let texture_for = |rgba: [u8; 4]| {
+        let image = assets.images.add(Image::new(
+            1,
+            1,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(rgba.to_vec()),
+        ));
+        Texture::new_2d(None, image)
+    };
+    let texture = assets.textures.add(texture_for([255, 255, 0, 255]));
+    let tint = UnlitMaterial::new(Vec4::new(1.0, 0.0, 1.0, 1.0));
+    tint.set_map(Some(texture));
+    let material = assets.materials.add(tint);
+    let mut scene = Scene::new();
+    scene.spawn_box(2.0, 2.0, 0.2, material, &assets);
+    let mut camera = Camera::new_perspective(45.0, 1.0, 0.1);
+    camera.set_viewport_size(64.0, 64.0);
+    camera.set_aa_mode(AntiAliasingMode::None);
+    let eye = camera
+        .sample_for_world(&Affine3A::from_translation(Vec3::Z * 5.0))
+        .unwrap();
+    let frame = scene.publish_frame();
+    let tick = FrameTime::default();
+    let mut producer_a = OwnedViewExtractor::default();
+    let red = producer_a.extract_world(&frame, &assets, tick).unwrap();
+
+    // Magenta × yellow is red. Change just the tint to cyan to produce green,
+    // then replace just the yellow texture at the same handle to produce blue.
+    assets
+        .materials
+        .get(material)
+        .unwrap()
+        .as_unlit()
+        .unwrap()
+        .set_color(Vec4::new(0.0, 1.0, 1.0, 1.0));
+    let green = OwnedViewExtractor::default()
+        .extract_world(&frame, &assets, tick)
+        .unwrap();
+    assets
+        .textures
+        .insert_ready(texture, texture_for([255, 0, 255, 255]));
+    let blue = OwnedViewExtractor::default()
+        .extract_world(&frame, &assets, tick)
+        .unwrap();
+    let cached_red = producer_a.extract_world(&frame, &assets, tick).unwrap();
+
+    let mut view = ViewInstance::new();
+    for (label, world, expected) in [
+        ("A", &red, [255, 0, 0]),
+        ("B", &green, [0, 255, 0]),
+        ("A cache hit", &cached_red, [255, 0, 0]),
+        ("C", &blue, [0, 0, 255]),
+        ("B replay", &green, [0, 255, 0]),
+        ("original A replay", &red, [255, 0, 0]),
+    ] {
+        assert_eq!(world.frame_id(), frame.id());
+        let output = receiver
+            .begin_view(world, &mut view, &eye, &assets, tick)
+            .unwrap()
+            .render_with_output()
+            .unwrap();
+        assert_eq!(output.scene_frame, frame.id());
+        assert_eq!(
+            center_rgb(&receiver, tick.frame_count).await,
+            expected,
+            "{label}"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "requires a native GPU adapter"]
+fn same_scene_frame_keeps_each_publishers_assets_native() {
+    pollster::block_on(same_scene_frame_keeps_each_publishers_assets());
 }

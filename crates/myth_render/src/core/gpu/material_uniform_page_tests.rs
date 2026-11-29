@@ -280,7 +280,7 @@ fn material_uniform_pages_preserve_binding_ranges_updates_and_retained_owners() 
             &resources.queue,
             11,
             resized,
-            &resized_bytes,
+            UniformUpload::ForwardOnly(&resized_bytes),
             false,
         )
         .unwrap()
@@ -302,7 +302,7 @@ fn material_uniform_pages_preserve_binding_ranges_updates_and_retained_owners() 
                 &resources.queue,
                 11,
                 stamp,
-                &before_resize,
+                UniformUpload::ForwardOnly(&before_resize),
                 false,
             )
             .is_err()
@@ -315,7 +315,7 @@ fn material_uniform_pages_preserve_binding_ranges_updates_and_retained_owners() 
             &resources.queue,
             91,
             resized,
-            &replacement_bytes,
+            UniformUpload::ForwardOnly(&replacement_bytes),
             false,
         )
         .unwrap()

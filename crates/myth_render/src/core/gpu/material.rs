@@ -34,7 +34,7 @@ use myth_resources::{
     WgslStructName,
 };
 
-use super::uniform_pages::MaterialUniformRegion;
+use super::uniform_pages::{MaterialUniformRegion, UniformUpload};
 use super::{ResourceIdSet, ResourceManager, hash_layout_entries};
 
 /// Ordered texture state captured for one graph-attempt material plan.
@@ -1349,6 +1349,7 @@ impl ResourceManager {
             material_version,
             (recipe, recipe.captured_storage()),
             textures,
+            UniformUpload::ForwardOnly(&recipe.uniform_bytes),
             proof.as_ref(),
         )))
     }
@@ -1371,17 +1372,11 @@ impl ResourceManager {
         (recipe, storage): (&PlannedMaterialRecipe, &[SharedBufferSnapshot]),
         textures: &[PlannedMaterialTexture],
     ) -> PlannedMaterialCandidateId {
-        if recipe.canonical_binding_stamp.is_none()
-            && recipe.shared_storage.is_none()
-            && let Some(primary) = &recipe.uniform_buffer
-        {
-            self.resources.restore_previous_private_uniform(
-                &self.device,
-                &self.queue,
-                primary,
-                &recipe.uniform_bytes,
-            );
-        }
+        let uniform = if recipe.shared_storage.is_none() {
+            UniformUpload::Replayable(&recipe.uniform_bytes)
+        } else {
+            UniformUpload::ForwardOnly(&recipe.uniform_bytes)
+        };
         self.prepare_planned_material_candidate_impl(
             batch,
             handle,
@@ -1390,6 +1385,7 @@ impl ResourceManager {
             material_version,
             (recipe, storage),
             textures,
+            uniform,
             None,
         )
     }
@@ -1404,6 +1400,7 @@ impl ResourceManager {
         material_version: u64,
         (recipe, storage): (&PlannedMaterialRecipe, &[SharedBufferSnapshot]),
         textures: &[PlannedMaterialTexture],
+        uniform: UniformUpload<'_>,
         proof: Option<&OwnedSharedMaterialProof>,
     ) -> PlannedMaterialCandidateId {
         let shared = recipe.shared_storage.as_ref().map(|snapshot| {
@@ -1437,6 +1434,7 @@ impl ResourceManager {
                 material_version,
                 (recipe, storage),
                 textures,
+                uniform,
             )
         };
         batch.candidates[candidate.index()].shared_storage_stamp = shared.map(|(_, stamp)| stamp);
@@ -1453,6 +1451,7 @@ impl ResourceManager {
         material_version: u64,
         (recipe, storage): (&PlannedMaterialRecipe, &[SharedBufferSnapshot]),
         textures: &[PlannedMaterialTexture],
+        uniform: UniformUpload<'_>,
     ) -> PlannedMaterialCandidateId {
         // Shared payload owners outlive capture; materialization belongs to this
         // phase, before physical-id fingerprints or bind groups. A stale frozen
@@ -1500,7 +1499,7 @@ impl ResourceManager {
                 &self.queue,
                 asset_identity,
                 stamp,
-                &recipe.uniform_bytes,
+                uniform,
                 recipe.share_binding_snapshot && recipe.shared_storage.is_some(),
             ) {
                 Ok(region) => region,
@@ -1517,6 +1516,14 @@ impl ResourceManager {
             None
         };
         if uniform_page.is_none() {
+            if let UniformUpload::Replayable(bytes) = uniform {
+                self.resources.restore_previous_private_uniform(
+                    &self.device,
+                    &self.queue,
+                    uniform_buffer,
+                    bytes,
+                );
+            }
             self.ensure_buffer_ref(uniform_buffer, &recipe.uniform_bytes);
         }
         // The primary is already uploaded into its exact page range. Do not
