@@ -9,6 +9,7 @@ impl ExtractedAssets {
         &self,
         check_registrations: Option<&AssetServer>,
     ) -> bool {
+        let mut checked_storage = FxHashSet::default();
         check_registrations.is_none_or(|source| {
             still_selected(&source.geometries, &self.geometries)
                 && still_selected(&source.materials, &self.materials)
@@ -17,8 +18,27 @@ impl ExtractedAssets {
                 .get(handle)
                 .and_then(AssetSnapshot::loaded)
                 .is_some_and(|loaded| {
-                    loaded.asset().publication_gate().idle_revision()
-                        == Some(entry.generation.publication_revision)
+                    let material = loaded.asset();
+                    if entry.storage_ids.is_empty() || !checked_storage.insert(&entry.storage_ids) {
+                        return material.publication_gate().idle_revision()
+                            == Some(entry.generation.publication_revision);
+                    }
+                    let Some(publication) = material.try_read_publication() else {
+                        return false;
+                    };
+                    let frozen = &self.storage[&entry.storage_ids];
+                    publication.revision() == entry.generation.publication_revision
+                        && material
+                            .data
+                            .shared_storage_sources()
+                            .is_some_and(|sources| {
+                                sources.storage.len() == frozen.len()
+                                    && sources
+                                        .storage
+                                        .iter()
+                                        .zip(frozen)
+                                        .all(|(owner, old)| owner.snapshot().same_snapshot(old))
+                            })
                 })
         })
     }
@@ -49,8 +69,13 @@ impl ExtractedAssets {
             })?;
             include_shared(&mut self.images, &pages.images, |a, b| stamp(a) == stamp(b))?;
             include_shared(&mut self.recipes, &pages.recipes, |a, b| {
-                a.generation == b.generation
+                a.generation == b.generation && a.storage_ids == b.storage_ids
             })?;
+            for (ids, storage) in &pages.storage {
+                self.storage
+                    .entry(ids.clone())
+                    .or_insert_with(|| storage.clone());
+            }
         }
         Ok(self)
     }
@@ -59,6 +84,9 @@ impl ExtractedAssets {
         &self,
         buffers: &mut ExtractedBufferGenerations,
     ) -> Result<(), String> {
+        for snapshot in self.storage.values().flatten() {
+            buffers.retain_storage(snapshot)?;
+        }
         for (handle, selected) in self.materials.iter() {
             if selected
                 .loaded()

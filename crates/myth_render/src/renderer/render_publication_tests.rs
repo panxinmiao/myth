@@ -1900,8 +1900,30 @@ mod render_publication {
             let source = scene.publish_frame();
             let id = source.id();
             let packet = extractor.capture(&source, &eye, &assets, time).unwrap();
-            if tick == 0 {
+            if tick == 1 {
                 stale = Some(extractor.capture(&source, &eye, &assets, time).unwrap());
+            }
+            #[cfg(feature = "terrain")]
+            if tick == 2 {
+                use crate::graph::asset_frame::RenderAssetSource;
+                let empty_view = || {
+                    ExtractedAssets::capture(&assets, &[], &[], None, &mut Default::default(), None)
+                        .unwrap()
+                };
+                let pages = packet.inputs.assets();
+                let joined = empty_view().include_ready([pages].into_iter()).unwrap();
+                let (_, storage) = RenderAssetSource::Extracted(&joined)
+                    .recipe(pair.material)
+                    .unwrap();
+                assert!(storage[0].same_snapshot(&color.snapshot()));
+                let older = stale.as_ref().unwrap().inputs.assets();
+                assert!(!older.ready_materials_current(None));
+                assert!(pages.ready_materials_current(None));
+                let error = empty_view()
+                    .include_ready([older, pages].into_iter())
+                    .err()
+                    .unwrap();
+                assert!(error.contains("conflicting shared storage generations"));
             }
             if tick == 3 {
                 assert!(
