@@ -34,6 +34,9 @@ const MAX_RETAINED_RENDER_WORLD_CHANGES: usize = 262_144;
 
 mod membership;
 
+/// Node addresses in one generation of the dense scene rows.
+pub(crate) type RenderSourceIndex = Arc<FxHashMap<NodeHandle, ExtractedSourceId>>;
+
 bitflags! {
     /// Render-world facts changed for one stable dense source.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -335,7 +338,7 @@ struct RenderWorldDomain {
     gaussian_instances: Arc<Vec<ExtractedGaussianInstance>>,
     #[cfg(feature = "3dgs")]
     gaussian_shadow_union_dirty: bool,
-    node_to_source: FxHashMap<NodeHandle, ExtractedSourceId>,
+    node_to_source: RenderSourceIndex,
     contributions: Vec<ItemSynopsisContribution>,
     geometry_ref_counts: FxHashMap<GeometryHandle, u32>,
     material_ref_counts: FxHashMap<MaterialHandle, u32>,
@@ -381,7 +384,7 @@ impl RenderWorldDomain {
             gaussian_instances: empty_gaussian_instances(),
             #[cfg(feature = "3dgs")]
             gaussian_shadow_union_dirty: false,
-            node_to_source: FxHashMap::default(),
+            node_to_source: Arc::default(),
             contributions: Vec::new(),
             geometry_ref_counts: FxHashMap::default(),
             material_ref_counts: FxHashMap::default(),
@@ -749,12 +752,19 @@ impl RenderWorldDomain {
         has_unresolved_assets: bool,
         has_unstable_authority: bool,
         items_examined: usize,
+        published_index: Option<&RenderSourceIndex>,
     ) {
         let previous_item_count = self.node_to_source.len();
-        let retained_item_count = records
-            .iter()
-            .filter(|record| self.node_to_source.contains_key(&record.node_handle))
-            .count();
+        let retained_item_count = if previous_item_count == 0 {
+            0
+        } else if published_index.is_some_and(|index| Arc::ptr_eq(index, &self.node_to_source)) {
+            previous_item_count
+        } else {
+            records
+                .iter()
+                .filter(|record| self.node_to_source.contains_key(&record.node_handle))
+                .count()
+        };
         self.scene_id = Some(scene_id);
         self.topology_epoch = topology_epoch;
         self.gpu_facts_complete = capture_gpu_facts;
@@ -774,7 +784,10 @@ impl RenderWorldDomain {
             self.contributions.clear();
             self.synopsis = GpuDrivenWorkloadSynopsis::default();
         }
-        self.rebuild_indices(records);
+        match published_index {
+            Some(index) => self.node_to_source = Arc::clone(index),
+            None => self.rebuild_indices(records),
+        }
         let conflicting_asset_stamps = self.rebuild_asset_stamps(records);
         self.has_unstable_authority |= conflicting_asset_stamps;
         if conflicting_asset_stamps {
@@ -1100,12 +1113,17 @@ impl RenderWorldDomain {
     }
 
     fn rebuild_indices(&mut self, records: &[ExtractedRenderItem]) {
-        self.node_to_source.clear();
-        self.node_to_source.reserve(records.len());
-        for (index, record) in records.iter().enumerate() {
-            self.node_to_source
-                .insert(record.node_handle, ExtractedSourceId::from_index(index));
+        if Arc::strong_count(&self.node_to_source) > 1 {
+            self.node_to_source = Arc::default();
         }
+        let index = Arc::make_mut(&mut self.node_to_source);
+        index.clear();
+        index.extend(
+            records
+                .iter()
+                .enumerate()
+                .map(|(row, item)| (item.node_handle, ExtractedSourceId::from_index(row))),
+        );
     }
 
     fn rebuild_asset_stamps(&mut self, records: &[ExtractedRenderItem]) -> bool {
@@ -1408,7 +1426,9 @@ impl RenderWorldDomain {
     }
 
     fn trim_retained_storage(&mut self) {
-        self.node_to_source.shrink_to_fit();
+        if let Some(index) = Arc::get_mut(&mut self.node_to_source) {
+            index.shrink_to_fit();
+        }
         self.contributions.shrink_to_fit();
         self.geometry_ref_counts.shrink_to_fit();
         self.material_ref_counts.shrink_to_fit();
@@ -1448,7 +1468,8 @@ impl RenderWorldDomain {
             || vec_underutilized(&self.changes)
             || vec_underutilized(&self.history_sources)
             || vec_underutilized(&self.shadow_caster_facts)
-            || map_underutilized(&self.node_to_source)
+            || (Arc::strong_count(&self.node_to_source) == 1
+                && map_underutilized(&self.node_to_source))
             || map_underutilized(&self.geometry_ref_counts)
             || map_underutilized(&self.material_ref_counts)
             || map_underutilized(&self.geometry_stamps)
@@ -1494,6 +1515,10 @@ pub(crate) struct PersistentRenderWorld {
 }
 
 impl PersistentRenderWorld {
+    pub(crate) fn source_index(&self) -> &RenderSourceIndex {
+        &self.active.node_to_source
+    }
+
     pub(crate) fn commit_owned_snapshot(
         &mut self,
         records: &Vec<ExtractedRenderItem>,
@@ -1501,6 +1526,7 @@ impl PersistentRenderWorld {
         topology_epoch: u64,
         items_examined: usize,
         gpu_facts: bool,
+        published_index: &RenderSourceIndex,
     ) {
         self.active.last_stats = RenderWorldSyncStats::default();
         self.active.invalidate_scene_authority();
@@ -1516,6 +1542,7 @@ impl PersistentRenderWorld {
             false,
             false,
             items_examined,
+            Some(published_index),
         );
     }
 
@@ -1528,6 +1555,7 @@ impl PersistentRenderWorld {
         topology_epoch: u64,
         items_examined: usize,
         gpu_facts: bool,
+        published_index: &RenderSourceIndex,
     ) {
         self.active.last_stats = RenderWorldSyncStats {
             items_examined: u32::try_from(items_examined).unwrap_or(u32::MAX),
@@ -1543,6 +1571,7 @@ impl PersistentRenderWorld {
                 changes,
                 items_examined,
                 gpu_facts,
+                Some(published_index),
             );
             self.active.last_stats.items_rebuilt = new_rows.try_into().unwrap_or(u32::MAX);
         } else if changes.is_empty() {
@@ -1839,6 +1868,7 @@ impl PersistentRenderWorld {
             has_unresolved_assets,
             has_unstable_authority,
             items_examined,
+            None,
         );
     }
 
@@ -2600,7 +2630,18 @@ mod tests {
     fn fixed_state_replacement_releases_last_unique_asset_authority() {
         let mut domain = RenderWorldDomain::new();
         let mut records = vec![test_item(1), test_item(2)];
-        domain.commit_full_rebuild(&records, 7, 1, false, 0, 0, false, false, records.len());
+        domain.commit_full_rebuild(
+            &records,
+            7,
+            1,
+            false,
+            0,
+            0,
+            false,
+            false,
+            records.len(),
+            None,
+        );
 
         let old_material = records[0].material;
         let new_material = MaterialHandle::from(KeyData::from_ffi(401));
@@ -2647,7 +2688,7 @@ mod tests {
         domain.rebuild_indices(&old_records);
         let new_records = vec![test_item(2), test_item(3)];
 
-        domain.commit_full_rebuild(&new_records, 7, 1, false, 0, 0, false, false, 2);
+        domain.commit_full_rebuild(&new_records, 7, 1, false, 0, 0, false, false, 2, None);
 
         assert_eq!(domain.last_stats.items_added, 1);
         assert_eq!(domain.last_stats.items_removed, 1);
@@ -2685,7 +2726,7 @@ mod tests {
         let mut domain = RenderWorldDomain::new();
         let mut records = vec![test_item(1)];
         records[0].world_matrix = Mat4::from_translation(Vec3::X);
-        domain.commit_full_rebuild(&records, 7, 1, false, 0, 0, false, false, 1);
+        domain.commit_full_rebuild(&records, 7, 1, false, 0, 0, false, false, 1, None);
         let stale_submission = domain.cursor();
 
         let previous_geometry = records[0].geometry;

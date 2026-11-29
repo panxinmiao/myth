@@ -25,7 +25,9 @@ use crate::graph::render_world::{
     RenderWorldFullRebuildReason, RenderWorldSourceUpdate, RenderWorldSyncPlan,
     RenderWorldSyncStats, node_order,
 };
-use crate::graph::render_world::{RenderWorldChangedSource, RenderWorldMembership};
+use crate::graph::render_world::{
+    RenderSourceIndex, RenderWorldChangedSource, RenderWorldMembership,
+};
 use crate::graph::view_pose::ExtractedMorph;
 use bitflags::{Flags, bitflags};
 use myth_assets::storage::AssetEntry;
@@ -593,6 +595,7 @@ impl OwnedRenderSceneDelta {
 }
 
 struct OwnedRenderScenePublication {
+    source_index: RenderSourceIndex,
     cursor: OwnedRenderSceneCursor,
     delta: Option<OwnedRenderSceneDelta>,
     rows: RecoveryRows,
@@ -674,6 +677,7 @@ impl OwnedRenderScene {
         debug_assert!(acknowledged);
         retained.retained_owned_capture = Some((cursor, items.clone()));
         let publication = OwnedRenderScenePublication {
+            source_index: Arc::clone(retained.render_world.source_index()),
             cursor,
             delta,
             rows: items,
@@ -1628,6 +1632,7 @@ impl ExtractedScene {
                         &self.render_world_changed_sources,
                         self.render_world_ordered_changes.len(),
                         capture_gpu_driven_facts,
+                        None,
                     );
                 } else {
                     #[cfg(feature = "3dgs")]
@@ -2011,6 +2016,7 @@ impl ExtractedScene {
                 inputs.topology_epoch,
                 inputs.items_examined,
                 gpu_assets.is_some(),
+                &publication.source_index,
             );
         } else {
             // Materialize independent recovery rows only on a cold or missed baseline.
@@ -2035,6 +2041,7 @@ impl ExtractedScene {
                 inputs.topology_epoch,
                 inputs.items_examined,
                 gpu_assets.is_some(),
+                &publication.source_index,
             );
         }
         self.owned_history.installed = Some(publication.cursor);
@@ -3271,12 +3278,14 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn retained_owned_reentry_uses_last_submitted_pose_after_dense_rows_shift() {
+        use std::sync::Arc;
         let (assets, mut scene, first) = loaded_mesh_fixture();
         let mesh = scene.mesh(first).unwrap();
         let other = scene.add_mesh(Mesh::new(mesh.geometry, mesh.material));
         let camera = test_camera();
         let mut producer = ExtractedScene::new();
         let mut consumer = ExtractedScene::new();
+        let mut slow_view = ExtractedScene::new();
         let mut cursor = None;
         let mut next = |scene: &mut Scene| {
             let frame = scene.publish_frame();
@@ -3296,7 +3305,13 @@ mod tests {
             (row.world_matrix.w_axis.x, row.prev_world_matrix.w_axis.x)
         };
         scene.edit_node(first).set_position(1.0, 0.0, 0.0);
-        consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, None);
+        let first_frame = next(&mut scene);
+        consumer.install_owned_inputs(&first_frame, &camera, 0.0, 16, None);
+        slow_view.install_owned_inputs(&first_frame, &camera, 0.0, 16, None);
+        assert!(Arc::ptr_eq(
+            consumer.render_world.source_index(),
+            slow_view.render_world.source_index()
+        ));
         consumer.mark_world_history_submitted();
 
         // Hide the first row and move its surviving neighbor into that address.
@@ -3304,6 +3319,8 @@ mod tests {
         scene.edit_node(other).set_position(3.0, 0.0, 0.0);
         consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, None);
         assert!(consumer.row_for_node(first).is_none());
+        assert_eq!(pose(&slow_view, first).0, 1.0);
+        assert_eq!(pose(&slow_view, other).0, 0.0);
         assert_eq!(pose(&consumer, other), (3.0, 0.0));
 
         // Neither the hide nor the move was submitted. Re-entry must recover
@@ -3311,7 +3328,14 @@ mod tests {
         scene.edit_node(first).set_position(8.0, 0.0, 0.0);
         scene.edit_node(first).set_visible(true);
         scene.edit_node(other).set_position(4.0, 0.0, 0.0);
-        let installed = consumer.install_owned_inputs(&next(&mut scene), &camera, 0.0, 16, None);
+        let restored = next(&mut scene);
+        let installed = consumer.install_owned_inputs(&restored, &camera, 0.0, 16, None);
+        slow_view.install_owned_inputs(&restored, &camera, 0.0, 16, None);
+        assert!(Arc::ptr_eq(
+            consumer.render_world.source_index(),
+            slow_view.render_world.source_index()
+        ));
+        assert_eq!(pose(&slow_view, first).0, 8.0);
         assert_eq!(installed.items_rebuilt, 1);
         assert_eq!(pose(&consumer, first), (8.0, 1.0));
         assert_eq!(pose(&consumer, other), (4.0, 0.0));

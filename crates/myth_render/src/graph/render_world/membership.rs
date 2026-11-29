@@ -13,6 +13,7 @@ impl PersistentRenderWorld {
         updates: &[RenderWorldSourceUpdate],
         examined: usize,
         capture_gpu_facts: bool,
+        published_index: Option<&RenderSourceIndex>,
     ) {
         let domain = &mut self.active;
         let adds = inserted.len();
@@ -33,7 +34,6 @@ impl PersistentRenderWorld {
         let mut shadows_examined = 0usize;
         for &index in removed.iter() {
             let row = &rows[index];
-            domain.node_to_source.remove(&row.node_handle);
             domain.history_nodes.remove(&row.node_handle);
             if decrement_ref_count(&mut domain.geometry_ref_counts, row.geometry) {
                 domain.geometry_stamps.remove(&row.geometry);
@@ -78,8 +78,13 @@ impl PersistentRenderWorld {
             }
         }
 
-        let added =
-            domain.remap_visible_rows(rows, inserted, removed, &mut self.membership_destinations);
+        let added = domain.remap_visible_rows(
+            rows,
+            inserted,
+            removed,
+            &mut self.membership_destinations,
+            published_index,
+        );
 
         if updates.is_empty() {
             domain.advance_revision();
@@ -137,6 +142,7 @@ impl RenderWorldDomain {
         inserted: &mut Vec<ExtractedRenderItem>,
         removed: &[usize],
         destinations: &mut Vec<usize>,
+        published_index: Option<&RenderSourceIndex>,
     ) -> Vec<ExtractedSourceId> {
         let mut added_sources = Vec::with_capacity(inserted.len());
         let old_len = rows.len();
@@ -150,6 +156,20 @@ impl RenderWorldDomain {
                     node_order(row.node_handle) < node_order(item.node_handle)
                 })
             }));
+        // The producer updates node addresses once. A consuming view only permutes its own rows.
+        let mut writable_index = match published_index {
+            Some(index) => {
+                self.node_to_source = Arc::clone(index);
+                None
+            }
+            None => {
+                let index = Arc::make_mut(&mut self.node_to_source);
+                for &row in removed {
+                    index.remove(&rows[row].node_handle);
+                }
+                Some(index)
+            }
+        };
         rows.append(inserted);
         // Map each old address to its position in the ordered merge. Removed
         // records go to a disposable suffix. Each cycle moves only displaced rows.
@@ -176,10 +196,12 @@ impl RenderWorldDomain {
             };
             destinations[from - start] = target;
             if from >= old_len || from != target {
-                self.node_to_source.insert(
-                    rows[from].node_handle,
-                    ExtractedSourceId::from_index(target),
-                );
+                if let Some(index) = writable_index.as_deref_mut() {
+                    index.insert(
+                        rows[from].node_handle,
+                        ExtractedSourceId::from_index(target),
+                    );
+                }
                 self.last_stats.items_relocated += u32::from(from < old_len);
             }
         }
