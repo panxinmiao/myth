@@ -2548,6 +2548,7 @@ impl ExtractedScene {
         textures
     }
 
+    #[cfg(test)]
     pub(crate) fn row_for_node(&self, node: NodeHandle) -> Option<&ExtractedRenderItem> {
         let source = self.render_world.source_for_node(node)?;
         self.render_items.get(source.index())

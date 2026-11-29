@@ -36,6 +36,40 @@ mod skin_publication {
         (skeleton, bones[1])
     }
 
+    #[test]
+    fn published_palettes_follow_mesh_rebinds_without_changing_mesh_assets() {
+        let assets = AssetServer::new();
+        let mut scene = Scene::new();
+        let (old, _) = skin(&mut scene, &assets);
+        let bones = scene.skeleton_pool[old].bones.clone();
+        let replacement = scene.add_skeleton(Skeleton::new(
+            "Rebound",
+            bones,
+            vec![Affine3A::IDENTITY; 2],
+            0,
+        ));
+        let mut extractor = OwnedViewExtractor::default();
+        let mut capture = |scene: &mut Scene| {
+            extractor
+                .extract_world(&scene.publish_frame(), &assets, FrameTime::default())
+                .unwrap()
+        };
+        let before = capture(&mut scene);
+        let meshes: Vec<_> = scene.skins.keys().collect();
+        for mesh in meshes {
+            scene.bind_skeleton(mesh, replacement, BindMode::Detached);
+        }
+        let after = capture(&mut scene);
+
+        let mut installed = ExtractedSkinPoses::default();
+        for (world, present, absent) in [(&after, replacement, old), (&before, old, replacement)] {
+            let live = installed.install_frozen(&world.0.skins);
+            assert!(live.contains(&old) && live.contains(&replacement));
+            assert!(installed.get(present).is_some());
+            assert!(installed.get(absent).is_none());
+        }
+    }
+
     // The palette buffers are vertex-readable storage without COPY_SRC.
     // Decode the moving joint from the actual GPU allocations used by prepare.
     // After submit, the CPU-side previous pose has already advanced.
@@ -251,11 +285,14 @@ mod skin_publication {
                     .capture(&source, &other_camera, &empty_namespace, time)
                     .unwrap();
                 let mut installed = ExtractedSkinPoses::default();
-                installed.install_frozen(id, empty.world.0.skins.clone());
+                installed.install_frozen(&first_camera.world.0.skins);
+                installed.install_frozen(&empty.world.0.skins);
                 assert!(
                     installed.get(key).is_none(),
                     "this namespace contains no drawable skin"
                 );
+                installed.install_frozen(&first_camera.world.0.skins);
+                assert_eq!(installed.get(key).unwrap().buffer.read()[1].w_axis.y, y);
             }
             let packet = extractor.capture(&source, &camera, &assets, time).unwrap();
             drop(first_camera);
@@ -335,6 +372,16 @@ mod skin_publication {
                 heights[tick],
                 "source animation did not reach the published joint"
             );
+            if tick == 0 {
+                // Four distinct cameras consume this publication, including the two below.
+                for x in [-0.4, 0.7] {
+                    let mut view = ViewInstance::new();
+                    extracted
+                        .begin_view(&publication, &mut view, &camera(x), &assets, time)
+                        .unwrap()
+                        .render();
+                }
+            }
             let mut reference = Vec::new();
             for &v in schedule {
                 ordinary
@@ -439,6 +486,17 @@ mod skin_publication {
                     pose_pair(v),
                 ));
             }
+            assert_eq!(
+                extracted
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .view_extraction_cache
+                    .skin_poses
+                    .table_installs,
+                tick + 1,
+                "each changed world palette is installed once across these cameras"
+            );
             let mut shared_current = None;
             for ((&v, expected), actual) in schedule.iter().zip(reference).zip(candidates) {
                 let prev = last[v].unwrap_or(tick);

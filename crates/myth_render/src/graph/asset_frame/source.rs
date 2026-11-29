@@ -14,6 +14,7 @@ use myth_resources::{
     material::{MaterialType, RenderableMaterialTrait},
     texture::TextureSource,
 };
+use myth_scene::SkeletonKey;
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::Key;
 use smallvec::SmallVec;
@@ -422,8 +423,16 @@ impl SceneAssetRequirements {
 
 #[derive(Default)]
 pub(crate) struct RetainedSceneAssets {
-    required: Option<(u64, SceneAssetRequirements)>,
+    required_shape: Option<u64>,
+    required: SceneAssetRequirements,
+    skeletons: FxHashSet<SkeletonKey>,
     selected: SceneAssetSelection,
+}
+
+impl RetainedSceneAssets {
+    pub(crate) fn skeletons(&self) -> &FxHashSet<SkeletonKey> {
+        &self.skeletons
+    }
 }
 
 #[derive(Default)]
@@ -669,21 +678,19 @@ impl ExtractedAssets {
         cached: &mut RetainedSceneAssets,
         asset_shape: u64,
     ) -> Result<Self, String> {
-        if cached
-            .required
-            .as_ref()
-            .is_none_or(|(previous, _)| *previous != asset_shape)
-        {
-            cached.required = Some((asset_shape, SceneAssetRequirements::collect(items.iter())?));
+        if cached.required_shape != Some(asset_shape) {
+            let mut skeletons = FxHashSet::default();
+            cached.required = SceneAssetRequirements::collect(items.iter().inspect(|item| {
+                if let Some(key) = item.skeleton {
+                    skeletons.insert(key);
+                }
+            }))?;
+            cached.skeletons = skeletons;
+            cached.required_shape = Some(asset_shape);
         }
-        let ordinary = &cached
-            .required
-            .as_ref()
-            .expect("mesh dependencies captured")
-            .1;
         Self::capture_required(
             source,
-            (ordinary, items),
+            (&cached.required, items),
             additional_draws,
             recipes,
             view_textures,

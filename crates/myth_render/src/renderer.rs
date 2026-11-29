@@ -1993,7 +1993,7 @@ impl Renderer {
         let live_skeletons = state
             .view_extraction_cache
             .skin_poses
-            .install_frozen(id, world.0.skins.clone());
+            .install_frozen(&world.0.skins);
         let size = state.wgpu_ctx.size();
         state
             .render_frame

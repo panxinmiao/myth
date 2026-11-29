@@ -13,7 +13,7 @@ use myth_resources::uniforms::MorphUniforms;
 use myth_resources::{GeometryHandle, MaterialHandle, Mesh};
 #[cfg(any(test, feature = "rdg_bench_support"))]
 use myth_scene::skeleton::Skeleton;
-use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SceneMutationCursor, SkeletonKey};
+use myth_scene::{NodeHandle, Scene, SceneFrame, SceneMutationCursor, SkeletonKey};
 use rustc_hash::FxHashMap;
 
 use rustc_hash::FxHashSet;
@@ -186,7 +186,6 @@ impl<'a> From<&'a Skeleton> for CurrentSkin<'a> {
 struct ExtractedSkin {
     buffer: CpuBuffer<Vec<Mat4>>,
     source_stamp: CpuBufferStamp,
-    last_seen: SceneFrameId,
 }
 
 #[derive(Clone)]
@@ -195,110 +194,116 @@ struct FrozenSkinPose {
     matrices: Arc<[Mat4]>,
 }
 
-/// Immutable palettes selected for one owned snapshot.
+/// Immutable current palettes and live skeleton membership for a world publication.
 #[derive(Clone, Default)]
 pub(crate) struct FrozenSkinPoses {
-    poses: Option<Arc<FxHashMap<SkeletonKey, FrozenSkinPose>>>,
-    membership: Option<(SceneMutationCursor, Arc<FxHashSet<SkeletonKey>>)>,
+    poses: Arc<FxHashMap<SkeletonKey, FrozenSkinPose>>,
+    membership: Arc<FxHashSet<SkeletonKey>>,
+    pool_cursor: Option<SceneMutationCursor>,
 }
 
 impl FrozenSkinPoses {
-    /// Capture the palettes selected by one world publication.
     pub(crate) fn capture(
         &mut self,
         frame: &SceneFrame<'_>,
-        keys: impl Iterator<Item = SkeletonKey>,
+        selected: &FxHashSet<SkeletonKey>,
     ) -> Self {
         let pool = &frame.scene().skeleton_pool;
         let cursor = frame.mutation_cursor();
         if self
-            .membership
-            .as_ref()
-            .is_none_or(|(previous, live)| {
-                !cursor.same_skeleton_storage_generation(*previous) || live.len() != pool.len()
-            })
+            .pool_cursor
+            .is_none_or(|old| !cursor.same_skeleton_storage_generation(old))
+            || self.membership.len() != pool.len()
         {
-            self.membership = Some((cursor, Arc::new(pool.keys().collect())));
+            self.membership = Arc::new(pool.keys().collect());
+            self.pool_cursor = Some(cursor);
         }
 
-        let mut poses = FxHashMap::default();
-        for key in keys {
-            let std::collections::hash_map::Entry::Vacant(entry) = poses.entry(key) else {
+        let mut live = 0;
+        for &key in selected {
+            let Some(skeleton) = pool.get(key) else {
                 continue;
             };
-            let skeleton = &pool[key];
+            live += 1;
             let (stamp, matrices) = skeleton.joint_matrices.read_stamped();
-            let retained = self.poses.as_ref().and_then(|poses| poses.get(&key));
-            let matrices = retained.filter(|pose| pose.stamp == stamp).map_or_else(
-                || Arc::from(matrices.as_slice()),
-                |pose| Arc::clone(&pose.matrices),
-            );
-            entry.insert(FrozenSkinPose { stamp, matrices });
+            if self.poses.get(&key).is_none_or(|old| old.stamp != stamp) {
+                Arc::make_mut(&mut self.poses).insert(
+                    key,
+                    FrozenSkinPose {
+                        stamp,
+                        matrices: Arc::from(matrices.as_slice()),
+                    },
+                );
+            }
         }
-        self.poses = (!poses.is_empty()).then(|| Arc::new(poses));
+        // All live selected keys are present now. Any surplus keys belonged to an older selection.
+        if self.poses.len() != live {
+            Arc::make_mut(&mut self.poses)
+                .retain(|key, _| selected.contains(key) && pool.contains_key(*key));
+        }
         self.clone()
     }
 }
 
-/// Current joint palettes shared by views of one renderer. A view borrowing
-/// these values prevents their replacement until its render attempt finishes.
+/// Stable upload buffers for the palette table currently installed on this renderer.
 #[derive(Default)]
 pub(crate) struct ExtractedSkinPoses {
-    publication: Option<SceneFrameId>,
+    installed: Weak<FxHashMap<SkeletonKey, FrozenSkinPose>>,
     skins: FxHashMap<SkeletonKey, ExtractedSkin>,
+    #[cfg(test)]
+    pub(crate) table_installs: usize,
 }
 
 impl ExtractedSkinPoses {
     #[cfg(test)]
     pub(crate) fn capture(&mut self, frame: &SceneFrame<'_>) {
-        let poses = FrozenSkinPoses::default().capture(
-            frame,
-            frame.scene().skins.values().map(|binding| binding.skeleton),
-        );
-        self.install_frozen(frame.id(), poses);
+        let selected = frame
+            .scene()
+            .skins
+            .values()
+            .map(|binding| binding.skeleton)
+            .collect();
+        let poses = FrozenSkinPoses::default().capture(frame, &selected);
+        self.install_frozen(&poses);
     }
 
     pub(crate) fn install_frozen(
         &mut self,
-        id: SceneFrameId,
-        frozen: FrozenSkinPoses,
+        frozen: &FrozenSkinPoses,
     ) -> Arc<FxHashSet<SkeletonKey>> {
-        if let Some(poses) = frozen.poses {
-            for (&key, pose) in poses.iter() {
-                self.install_palette(id, key, pose.stamp, &pose.matrices);
+        // Independent extractors can select different palettes at the same SceneFrameId.
+        if self.installed.as_ptr() != Arc::as_ptr(&frozen.poses) {
+            for (&key, pose) in frozen.poses.iter() {
+                self.install_palette(key, pose);
             }
-            self.skins.retain(|key, _| poses.contains_key(key));
-        } else {
-            self.skins.clear();
+            self.skins.retain(|key, _| frozen.poses.contains_key(key));
+            self.installed = Arc::downgrade(&frozen.poses);
+            #[cfg(test)]
+            {
+                self.table_installs += 1;
+            }
         }
-        // Owned snapshots may select a subset of the bindings in this scene.
-        // A subsequent borrowed capture still needs to visit the full set.
-        self.publication = None;
-        frozen.membership.expect("captured skeleton membership").1
+        Arc::clone(&frozen.membership)
     }
 
-    fn install_palette(
-        &mut self,
-        id: SceneFrameId,
-        key: SkeletonKey,
-        stamp: CpuBufferStamp,
-        matrices: &[Mat4],
-    ) {
+    fn install_palette(&mut self, key: SkeletonKey, pose: &FrozenSkinPose) {
         self.skins
             .entry(key)
             .and_modify(|skin| {
-                if skin.source_stamp != stamp {
+                if skin.source_stamp != pose.stamp {
                     let mut buffer = skin.buffer.write();
                     buffer.clear();
-                    buffer.extend_from_slice(matrices);
-                    skin.source_stamp = stamp;
+                    buffer.extend_from_slice(&pose.matrices);
+                    skin.source_stamp = pose.stamp;
                 }
-                skin.last_seen = id;
             })
             .or_insert_with(|| ExtractedSkin {
-                buffer: CpuBuffer::new(matrices.to_vec(), stamp.usage, Some("ExtractedJoints")),
-                source_stamp: stamp,
-                last_seen: id,
+                buffer: CpuBuffer::new(
+                    pose.matrices.to_vec(),
+                    pose.stamp.usage,
+                    Some("ExtractedJoints"),
+                ),
+                source_stamp: pose.stamp,
             });
     }
 
@@ -553,14 +558,14 @@ mod tests {
         let frame = scene.publish_frame();
         frame.scene().skeleton_pool[a].joint_matrices.write()[0] = initial;
         frame.scene().skeleton_pool[b].joint_matrices.write()[0] = initial;
-        let first = producer
-            .capture(&frame, [a, b, a].into_iter())
-            .poses
-            .unwrap();
+        let selected = [a, b].into_iter().collect();
+        let first = producer.capture(&frame, &selected).poses;
         drop(frame);
         let next = scene.publish_frame();
+        let unchanged = producer.capture(&next, &selected);
+        assert!(Arc::ptr_eq(&first, &unchanged.poses));
         next.scene().skeleton_pool[b].joint_matrices.write()[0] = edited;
-        let second = producer.capture(&next, [a, b].into_iter()).poses.unwrap();
+        let second = producer.capture(&next, &selected).poses;
         assert_eq!(first.len(), 2);
         assert!(!first.contains_key(&hidden));
         assert!(Arc::ptr_eq(&first[&a].matrices, &second[&a].matrices));
@@ -580,10 +585,11 @@ mod tests {
             0,
         ));
         let mut extractor = FrozenSkinPoses::default();
-        let initial = extractor.capture(&scene.publish_frame(), std::iter::empty());
-        let initial = initial.membership.unwrap().1;
-        let unchanged = extractor.capture(&scene.publish_frame(), std::iter::empty());
-        assert!(Arc::ptr_eq(&initial, &unchanged.membership.unwrap().1));
+        let empty = FxHashSet::default();
+        let initial = extractor.capture(&scene.publish_frame(), &empty);
+        let initial = initial.membership;
+        let unchanged = extractor.capture(&scene.publish_frame(), &empty);
+        assert!(Arc::ptr_eq(&initial, &unchanged.membership));
 
         let mut history = ViewPoseHistory::default();
         history.skins.insert(old, SkinPose::new());
@@ -598,8 +604,8 @@ mod tests {
         let replacement = scene.skeleton_pool.insert(skeleton);
         borrowed.retain_borrowed_skeletons(&scene, scene.render_mutations().cursor);
         assert!(!borrowed.skins.contains_key(&old));
-        let changed = extractor.capture(&scene.publish_frame(), std::iter::empty());
-        let changed = changed.membership.unwrap().1;
+        let changed = extractor.capture(&scene.publish_frame(), &empty);
+        let changed = changed.membership;
         assert!(initial.contains(&old));
         assert!(!changed.contains(&old));
         assert!(changed.contains(&replacement));

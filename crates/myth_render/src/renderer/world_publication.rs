@@ -237,14 +237,7 @@ impl ScenePublisher {
         )
         .map_err(myth_core::Error::General)?;
         let assets_done = profile.then(web_time::Instant::now);
-        let skins = source.skins.capture(
-            frame,
-            frame
-                .scene()
-                .skins
-                .keys()
-                .filter_map(|node| source.scene.row_for_node(node)?.skeleton),
-        );
+        let skins = source.skins.capture(frame, source.selection.skeletons());
         let measurement = profile.then(|| {
             let stats = source.scene.owned_capture_stats();
             OwnedViewCaptureProfile {
