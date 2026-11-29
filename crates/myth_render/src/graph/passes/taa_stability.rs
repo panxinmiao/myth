@@ -523,15 +523,15 @@ mod tests {
             .set_alpha_mode(myth_resources::AlphaMode::Blend);
         let material = fixture.assets.materials.add(material);
         let before = fixture.evidence();
-        fixture.extracted.transparent_companions =
-            fixture.extracted.capture_transparent_companions(
-                &fixture.assets,
-                &[crate::TransparentCompanion {
-                    source: fixture.mesh,
-                    material,
-                }],
-                None,
-            );
+        let selected = fixture.selection().unwrap();
+        fixture.extracted.register_transparent_companions(
+            &fixture.assets,
+            &selected,
+            &[crate::TransparentCompanion {
+                source: fixture.mesh,
+                material,
+            }],
+        );
         assert_eq!(fixture.extracted.transparent_companions.len(), 1);
         assert!(
             fixture

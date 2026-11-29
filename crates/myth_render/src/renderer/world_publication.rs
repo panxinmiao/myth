@@ -73,6 +73,50 @@ impl RenderWorldFrame {
             ),
         }
     }
+
+    /// Extensions may request additional draws at extraction. Existing scene
+    /// generations remain immutable and incompatible joins are rejected.
+    pub(super) fn view_assets(
+        &self,
+        requests: &[crate::TransparentCompanion],
+        extra: &[ExtractedRenderItem],
+        first: bool,
+    ) -> Result<(Arc<ExtractedAssets>, Vec<ExtractedRenderItem>)> {
+        let known = requests == self.0.requests || requests.is_empty();
+        let companions = if requests.is_empty() {
+            Vec::new()
+        } else if known {
+            self.0.companions.clone()
+        } else {
+            self.0.scene.capture_transparent_companions(
+                &self.0.namespace,
+                requests,
+                Some(&self.0.assets),
+            )
+        };
+        if first
+            || (extra.is_empty()
+                && (known
+                    || companions
+                        .iter()
+                        .all(|row| self.0.assets.companion_material(row.material).is_some())))
+        {
+            return Ok((Arc::clone(&self.0.assets), companions));
+        }
+        let additional = ExtractedAssets::capture(
+            &self.0.namespace,
+            extra,
+            &[&companions],
+            std::iter::empty(),
+            &mut Default::default(),
+        )
+        .map_err(myth_core::Error::General)?;
+        let assets = (*self.0.assets)
+            .clone()
+            .include_ready(std::iter::once(&additional))
+            .map_err(myth_core::Error::General)?;
+        Ok((Arc::new(assets), companions))
+    }
 }
 
 #[derive(Default)]
@@ -179,12 +223,7 @@ impl ScenePublisher {
         )
         .map_err(myth_core::Error::General)?;
         let rows_done = profile.then(web_time::Instant::now);
-        let mut companions = source
-            .scene
-            .capture_transparent_companions(assets, requests, None);
-        for item in &mut companions {
-            item.prev_world_matrix = item.world_matrix;
-        }
+        let companions = scene.capture_transparent_companions(assets, requests, None);
         let companions_done = profile.then(web_time::Instant::now);
         let settings = ScenePassSettings::capture(frame.scene(), assets, RenderPath::HighFidelity);
         let selected = ExtractedAssets::capture_retained(
@@ -247,62 +286,5 @@ impl ScenePublisher {
         }));
         source.world = Some(world.clone());
         Ok((world, measurement, true))
-    }
-
-    /// Extensions may request additional draws at extraction. Existing scene
-    /// generations remain immutable and incompatible joins are rejected.
-    pub(super) fn view_assets(
-        &self,
-        world: &RenderWorldFrame,
-        requests: &[crate::TransparentCompanion],
-        extra: &[ExtractedRenderItem],
-        first: bool,
-    ) -> Result<(Arc<ExtractedAssets>, Vec<ExtractedRenderItem>)> {
-        let known = requests == world.0.requests || requests.is_empty();
-        let companions = if requests.is_empty() {
-            Vec::new()
-        } else if known {
-            world.0.companions.clone()
-        } else {
-            let source = self
-                .sources
-                .iter()
-                .find(|s| {
-                    s.scene_id == world.frame_id().scene_id()
-                        && s.namespace.same_namespace(&world.0.namespace)
-                })
-                .expect("published scene");
-            let mut rows = source.scene.capture_transparent_companions(
-                &world.0.namespace,
-                requests,
-                Some(&world.0.assets),
-            );
-            for item in &mut rows {
-                item.prev_world_matrix = item.world_matrix;
-            }
-            rows
-        };
-        if first
-            || (extra.is_empty()
-                && (known
-                    || companions
-                        .iter()
-                        .all(|row| world.0.assets.companion_material(row.material).is_some())))
-        {
-            return Ok((Arc::clone(&world.0.assets), companions));
-        }
-        let additional = ExtractedAssets::capture(
-            &world.0.namespace,
-            extra,
-            &[&companions],
-            std::iter::empty(),
-            &mut Default::default(),
-        )
-        .map_err(myth_core::Error::General)?;
-        let assets = (*world.0.assets)
-            .clone()
-            .include_ready(std::iter::once(&additional))
-            .map_err(myth_core::Error::General)?;
-        Ok((Arc::new(assets), companions))
     }
 }

@@ -686,9 +686,7 @@ impl OwnedViewExtractor {
             self.profile_capture,
         )?;
         self.last_profile = profile;
-        let (selected, companions) = self
-            .scene_publication
-            .view_assets(&world, companions, extra, first)?;
+        let (selected, companions) = world.view_assets(companions, extra, first)?;
         #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
         let selected = if let Some(view) = &terrain {
             std::sync::Arc::new(
@@ -1776,10 +1774,12 @@ impl Renderer {
         #[cfg(not(feature = "terrain"))]
         let extra = &[];
         let state = self.context.as_mut().expect("validated target");
-        let mut publisher = state.view_extraction_cache.scene_publication.lock();
-        let (world, _, first) =
-            publisher.extract(frame, assets, frame_time, companions, extra, false)?;
-        let (selected, companions) = publisher.view_assets(&world, companions, extra, first)?;
+        let (world, _, first) = state
+            .view_extraction_cache
+            .scene_publication
+            .lock()
+            .extract(frame, assets, frame_time, companions, extra, false)?;
+        let (selected, companions) = world.view_assets(companions, extra, first)?;
         #[cfg(feature = "terrain")]
         selected
             .require_resident_surfaces(&extra[..surface_rows], &state.resource_manager)

@@ -523,25 +523,37 @@ mod morph_publication {
         let updated = draw(&mut scene, &one, &unchanged, &alias_draw, 4);
         assert!(diff(&original, &updated) > 64);
 
-        // Replacing an owner that was already selected by an ordinary mesh
-        // invalidates both uses, even if the new owner's revision is identical.
+        // A companion sharing an ordinary mesh's selected material draws with
+        // that publication. The next publication observes replacements and edits.
         scene.meshes.get_mut(stable).unwrap().material = other_handle;
         let shared_with_mesh = [crate::TransparentCompanion {
             source,
             material: other_handle,
         }];
-        let replace_owner = || {
+        let prior = draw(&mut scene, &[], &unchanged, &shared_with_mesh, 3);
+        let replace_owner = || assets.materials.insert_ready(other_handle, blend(red));
+        assert_eq!(
+            draw(&mut scene, &[], &replace_owner, &shared_with_mesh, 3),
+            prior
+        );
+        let replaced = draw(&mut scene, &[], &unchanged, &shared_with_mesh, 3);
+        assert!(diff(&prior, &replaced) > 64);
+
+        let edit_shared = || {
             assets
                 .materials
-                .insert_ready(other_handle, alias_material())
+                .get(other_handle)
+                .unwrap()
+                .as_unlit()
+                .unwrap()
+                .set_color(green);
         };
-        draw(&mut scene, &[], &replace_owner, &shared_with_mesh, 1);
-        draw(&mut scene, &[], &unchanged, &shared_with_mesh, 3);
-        let edit_shared = || {
-            assets.materials.get(other_handle).unwrap().as_unlit().unwrap().set_color(green);
-        };
-        draw(&mut scene, &[], &edit_shared, &shared_with_mesh, 1);
-        draw(&mut scene, &[], &unchanged, &shared_with_mesh, 3);
+        assert_eq!(
+            draw(&mut scene, &[], &edit_shared, &shared_with_mesh, 3),
+            replaced
+        );
+        let edited = draw(&mut scene, &[], &unchanged, &shared_with_mesh, 3);
+        assert!(diff(&replaced, &edited) > 64);
     }
 
     #[test]

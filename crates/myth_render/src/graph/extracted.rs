@@ -591,6 +591,26 @@ impl OwnedRenderScene {
         self.items.cursor
     }
 
+    pub(crate) fn capture_transparent_companions(
+        &self,
+        assets: &AssetServer,
+        requests: &[crate::TransparentCompanion],
+        published: Option<&super::asset_frame::ExtractedAssets>,
+    ) -> Vec<ExtractedRenderItem> {
+        capture_transparent_companions(
+            assets,
+            published,
+            requests,
+            &mut FxHashSet::default(),
+            |node| {
+                self.items
+                    .rows
+                    .get(self.items.source_index.get(&node)?.index())
+            },
+            |_, _, _| true,
+        )
+    }
+
     /// Retain the rendered source table against the author journal. The
     /// published pages can also serve a fresh view or one that missed a frame.
     pub(crate) fn capture_retained(
@@ -2464,22 +2484,6 @@ impl ExtractedScene {
         }
     }
 
-    pub(crate) fn capture_transparent_companions(
-        &self,
-        assets: &AssetServer,
-        requests: &[crate::TransparentCompanion],
-        published: Option<&super::asset_frame::ExtractedAssets>,
-    ) -> Vec<ExtractedRenderItem> {
-        capture_transparent_companions(
-            assets,
-            published,
-            requests,
-            &mut FxHashSet::default(),
-            |node| self.row_for_node(node),
-            |_, _, _| true,
-        )
-    }
-
     pub(crate) fn register_transparent_companions(
         &mut self,
         assets: &AssetServer,
@@ -4237,22 +4241,66 @@ mod tests {
         let opaque = assets.materials.add(Material::new_unlit(Vec4::ONE));
         let missing = assets.materials.reserve();
 
+        let mut producer = ExtractedScene::new();
+        let (world, cursor) = super::OwnedRenderScene::capture_retained(
+            &scene.publish_frame(),
+            &mut producer,
+            &assets,
+            0.0,
+            None,
+        )
+        .unwrap();
+        let camera = test_camera();
         let mut extracted = ExtractedScene::new();
-        extract(&mut extracted, &mut scene, &assets);
+        extracted.install_owned_inputs(&world, &camera, 0.0, 16, false);
         let old = extracted.current_test_render_world_cursor();
         let requests = [
-            TransparentCompanion { source: stale, material: blend },
-            TransparentCompanion { source: hidden, material: blend },
-            TransparentCompanion { source: node, material: missing },
-            TransparentCompanion { source: node, material: opaque },
-            TransparentCompanion { source: node, material: source_material },
-            TransparentCompanion { source: node, material: blend },
-            TransparentCompanion { source: node, material: blend },
+            TransparentCompanion {
+                source: stale,
+                material: blend,
+            },
+            TransparentCompanion {
+                source: hidden,
+                material: blend,
+            },
+            TransparentCompanion {
+                source: node,
+                material: missing,
+            },
+            TransparentCompanion {
+                source: node,
+                material: opaque,
+            },
+            TransparentCompanion {
+                source: node,
+                material: source_material,
+            },
+            TransparentCompanion {
+                source: node,
+                material: blend,
+            },
+            TransparentCompanion {
+                source: node,
+                material: blend,
+            },
         ];
-        let camera = test_camera();
+        // Additional draws can be chosen after the extractor has moved on.
+        scene.edit_node(node).set_position(3.0, 0.0, 0.0);
+        let (next, _) = super::OwnedRenderScene::capture_retained(
+            &scene.publish_frame(),
+            &mut producer,
+            &assets,
+            1.0,
+            Some(cursor),
+        )
+        .unwrap();
+        drop(producer);
+        let next_rows = next.capture_transparent_companions(&assets, &requests, None);
+        assert_eq!(next_rows[0].world_matrix.w_axis.x, 3.0);
         let mut lists = RenderLists::new();
-        extracted.transparent_companions =
-            extracted.capture_transparent_companions(&assets, &requests, None);
+        extracted.install_captured_transparent_companions(
+            world.capture_transparent_companions(&assets, &requests, None),
+        );
         collect_transparent_companion_intents(&extracted, &mut lists, &camera);
         let [draw] = lists.transparent.as_slice() else {
             panic!("expected exactly one admitted companion");
@@ -4262,9 +4310,12 @@ mod tests {
         let companion_index = lists.extracted_source(draw.source).unwrap().index();
         let companion = extracted.render_item(companion_index).unwrap();
         assert_eq!(companion.node_handle, node);
-        assert_eq!(companion.world_matrix, extracted.render_items[0].world_matrix);
+        assert_eq!(
+            companion.world_matrix,
+            extracted.render_items[0].world_matrix
+        );
 
-        let warm = extract(&mut extracted, &mut scene, &assets);
+        let warm = extracted.install_owned_inputs(&world, &camera, 1.0, 16, false);
         assert_eq!(warm.items_rebuilt, 0);
         assert_eq!(warm.items_reused, 1);
         assert_eq!(extracted.current_test_render_world_cursor(), old);
