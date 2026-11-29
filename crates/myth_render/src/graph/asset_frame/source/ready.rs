@@ -1,5 +1,6 @@
 //! Join immutable render-side page selections with the producer's view selection.
 use super::*;
+use std::collections::hash_map::Entry;
 
 impl ExtractedAssets {
     /// A storage epoch change requires exact registration checks. Material edits
@@ -71,11 +72,21 @@ impl ExtractedAssets {
 }
 
 fn include_registrations<H: Key, T>(
-    view: &mut Arc<Selection<H, T>>,
-    pages: &Arc<Selection<H, T>>,
+    view: &mut Selection<H, T>,
+    pages: &Selection<H, T>,
 ) -> Result<(), String> {
-    include_shared(view, pages, |a, b| stamp(a) == stamp(b))
-        .map_err(|_| "conflicting asset registrations in ready terrain and view".into())
+    for (&handle, page) in pages {
+        match view.entry(handle) {
+            Entry::Vacant(slot) => {
+                slot.insert(page.clone());
+            }
+            Entry::Occupied(slot) if stamp(slot.get()) != stamp(page) => {
+                return Err("conflicting asset registrations in ready terrain and view".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn include_shared<H: Key, T: Clone>(

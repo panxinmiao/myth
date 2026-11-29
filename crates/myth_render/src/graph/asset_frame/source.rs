@@ -257,8 +257,8 @@ impl ExtractedMaterialRecipes {
 /// allocations are retained, while mutable pixels and uniform data are read
 /// during extraction. No asset handles are allocated by the renderer.
 pub(crate) struct ExtractedAssets {
-    geometries: Arc<Selection<GeometryHandle, Geometry>>,
-    materials: Arc<Selection<MaterialHandle, Material>>,
+    geometries: Selection<GeometryHandle, Geometry>,
+    materials: Selection<MaterialHandle, Material>,
     textures: Arc<Selection<TextureHandle, Texture>>,
     images: Arc<ExtractedImages>,
     recipes: MaterialRecipes,
@@ -298,20 +298,7 @@ impl SceneAssetRequirements {
 #[derive(Default)]
 pub(crate) struct RetainedSceneAssets {
     required: Option<(u64, SceneAssetRequirements)>,
-    registrations: Option<MeshRegistrations>,
     textures: RetainedTextureSelection,
-}
-
-/// Ordinary mesh handles are fixed for one retained scene asset shape. A
-/// view can also request independent draws, including depth companions.
-/// The material Arcs pin registrations; their mutable contents are sealed
-/// separately on every capture.
-struct MeshRegistrations {
-    namespace: AssetServer,
-    epochs: [u64; 2],
-    extra: Vec<(GeometryHandle, MaterialHandle)>,
-    geometries: Arc<Selection<GeometryHandle, Geometry>>,
-    materials: Arc<Selection<MaterialHandle, Material>>,
 }
 
 #[derive(Default)]
@@ -529,7 +516,6 @@ impl ExtractedAssets {
             .is_none_or(|(previous, _)| *previous != asset_shape)
         {
             cached.required = Some((asset_shape, SceneAssetRequirements::collect(items.iter())?));
-            cached.registrations = None;
         }
         let ordinary = &cached
             .required
@@ -543,7 +529,7 @@ impl ExtractedAssets {
             recipes,
             view_textures,
             None,
-            Some((&mut cached.registrations, &mut cached.textures)),
+            Some(&mut cached.textures),
         )
     }
 
@@ -554,7 +540,7 @@ impl ExtractedAssets {
         recipes: &mut ExtractedMaterialRecipes,
         view_textures: impl IntoIterator<Item = TextureHandle>,
         mut batch: Option<&mut ExtractedAssetBatch>,
-        retained: Option<(&mut Option<MeshRegistrations>, &mut RetainedTextureSelection)>,
+        retained_textures: Option<&mut RetainedTextureSelection>,
     ) -> Result<Self, String> {
         let additional = additional_draws
             .iter()
@@ -573,55 +559,26 @@ impl ExtractedAssets {
             ]
         };
         let before = epochs();
-        let (registration_cache, retained_textures) = retained.unzip();
-        let mesh_epochs = [before[0], before[1]];
-        let extra = || {
-            additional_draws.iter().flat_map(|rows| {
-                rows.iter().map(|row| (row.geometry, row.material))
-            })
-        };
-        let previous = registration_cache
-            .as_deref()
-            .and_then(Option::as_ref)
-            .filter(|cached| {
-                cached.epochs == mesh_epochs
-                    && source.same_namespace(&cached.namespace)
-                    && cached.extra.iter().copied().eq(extra())
-            });
-        let (geometries, materials) = if let Some(cached) = previous {
-            (Arc::clone(&cached.geometries), Arc::clone(&cached.materials))
-        } else {
-            let geometries = Arc::new(select(
-                &source.geometries,
-                required().flat_map(|(set, _)| set.geometries.keys().copied()),
-            ));
-            for geometry in geometries.values() {
-                let geometry = geometry
-                    .loaded()
-                    .ok_or("geometry is unavailable during extraction")?
-                    .asset();
-                if !cpu_backed_geometry_streams(geometry) {
-                    return Err("extracted meshes require CPU-backed vertex and index data covering their draw layout".into());
-                }
-                if geometry.morph_target_count() != 0 && !cpu_backed_morph_targets(geometry) {
-                    return Err("extracted morph targets require complete CPU storage data".into());
-                }
+        let geometries = select(
+            &source.geometries,
+            required().flat_map(|(set, _)| set.geometries.keys().copied()),
+        );
+        let materials = select(
+            &source.materials,
+            required().flat_map(|(set, _)| set.materials.keys().copied()),
+        );
+        for geometry in geometries.values() {
+            let geometry = geometry
+                .loaded()
+                .ok_or("geometry is unavailable during extraction")?
+                .asset();
+            if !cpu_backed_geometry_streams(geometry) {
+                return Err("extracted meshes require CPU-backed vertex and index data covering their draw layout".into());
             }
-            let materials = Arc::new(select(
-                &source.materials,
-                required().flat_map(|(set, _)| set.materials.keys().copied()),
-            ));
-            if let Some(cache) = registration_cache {
-                *cache = Some(MeshRegistrations {
-                    namespace: source.clone(),
-                    epochs: mesh_epochs,
-                    extra: extra().collect(),
-                    geometries: Arc::clone(&geometries),
-                    materials: Arc::clone(&materials),
-                });
+            if geometry.morph_target_count() != 0 && !cpu_backed_morph_targets(geometry) {
+                return Err("extracted morph targets require complete CPU storage data".into());
             }
-            (geometries, materials)
-        };
+        }
 
         recipes.select(&materials)?;
         for (set, items) in required() {
@@ -1174,53 +1131,6 @@ mod tests {
         indices.buffer.size = 6;
         indices.buffer.usage = wgpu::BufferUsages::STORAGE;
         assert!(!cpu_backed_geometry_streams(&geometry));
-    }
-
-    #[test]
-    #[cfg(not(target_arch = "wasm32"))]
-    fn retained_registrations_follow_extra_draws_and_keep_pending_material_contents() {
-        let assets = AssetServer::new();
-        let geometry = assets.geometries.add(Geometry::new_box(1., 1., 1.));
-        let mut scene = myth_scene::Scene::new();
-        for _ in 0..2 {
-            let material = assets.materials.add(UnlitMaterial::new(glam::Vec4::ONE));
-            scene.add_mesh(myth_resources::Mesh::new(geometry, material));
-        }
-        let mut world = crate::graph::ExtractedScene::new();
-        let frame = scene.publish_frame();
-        let camera =
-            myth_scene::camera::Camera::new_perspective(45., 1., 0.1).extract_render_camera();
-        world.extract_published(
-            frame.scene(), &frame.mutations(), &camera, &assets, 0., 1, false,
-        );
-        let (base, extra) = world.render_items.split_at(1);
-        let handle = base[0].material;
-        let mut cache = RetainedSceneAssets::default();
-        let mut recipes = ExtractedMaterialRecipes::default();
-        let mut capture = |draws: &[&[ExtractedRenderItem]]| {
-            ExtractedAssets::capture_retained(
-                &assets, base, draws, None, &mut recipes, &mut cache, 1,
-            )
-        };
-        let first = capture(&[extra]).unwrap();
-        let material = assets.materials.get(handle).unwrap();
-        material.as_unlit().unwrap().set_color(glam::Vec4::ZERO);
-        let next = capture(&[extra]).unwrap();
-        assert!(Arc::ptr_eq(&first.geometries, &next.geometries));
-        assert!(Arc::ptr_eq(&first.materials, &next.materials));
-        let uniform = |view: &ExtractedAssets| {
-            view.recipes[&handle]
-                .recipe
-                .extracted_primary_uniform()
-                .unwrap()
-                .version
-        };
-        assert!(uniform(&next) > uniform(&first));
-        let without = capture(&[]).unwrap();
-        assert!(!without.materials.contains_key(&extra[0].material));
-        assert!(first.materials.contains_key(&extra[0].material));
-        assets.geometries.update(geometry, Geometry::new_box(2., 2., 2.)).unwrap();
-        assert!(capture(&[]).err().unwrap().contains("geometry changed"));
     }
 
     #[test]
