@@ -1335,7 +1335,9 @@ mod render_publication {
                 .begin_view(&frame, &mut view, &camera, &assets, FrameTime::default())
                 .unwrap();
             let composer = if custom_order {
-                composer.with_transparent_order_provider(|view| order(view.scene.id(), view.draws))
+                composer.with_transparent_order_provider(|view| {
+                    order(view.frame.scene_id(), view.draws)
+                })
             } else {
                 composer
             };

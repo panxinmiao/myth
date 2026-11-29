@@ -48,6 +48,7 @@ use myth_render::{Renderer, ViewInstance};
 #[cfg(feature = "3dgs")]
 use myth_render::{VisualPickError, VisualPickOptions, VisualPickRequestId, VisualPickStatus};
 use myth_resources::input::Input;
+use myth_scene::SceneFrame;
 
 #[cfg(feature = "3dgs")]
 use crate::gaussian_runtime::GaussianRuntimePreset;
@@ -571,6 +572,15 @@ impl Engine {
     ///
     /// Returns a `FrameComposer` if a frame could be prepared, or `None` if no active scene or camera is available.
     pub fn compose_frame(&mut self) -> Option<FrameComposer<'_>> {
+        self.compose_frame_with(|_| ())
+            .map(|(composer, ())| composer)
+    }
+
+    /// Extract application-owned render data from the same publication as the default view.
+    pub fn compose_frame_with<T>(
+        &mut self,
+        extract: impl FnOnce(&SceneFrame<'_>) -> T,
+    ) -> Option<(FrameComposer<'_>, T)> {
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let keys = FrameKeys::tick(self.frame_time.frame_count);
         let Some(scene) = self.scene_manager.active_scene_mut() else {
@@ -596,13 +606,15 @@ impl Engine {
             );
             return None;
         };
-        self.renderer.begin_owned_view(
+        let extracted = extract(&frame);
+        let composer = self.renderer.begin_owned_view(
             frame,
             &mut self.default_view,
             &sample,
             &self.assets,
             self.frame_time,
-        )
+        )?;
+        Some((composer, extracted))
     }
 
     /// Renders the active scene using the active camera.

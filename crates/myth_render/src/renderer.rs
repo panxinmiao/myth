@@ -817,7 +817,7 @@ impl<'r> ExtractedView<'r> {
             ) -> crate::TransparentOrderCohort
             + 'r,
     {
-        Self(self.0.with_extracted_transparent_order_provider(provider))
+        Self(self.0.with_transparent_order_provider(provider))
     }
 
     /// Builds the ordinary render graph, prepares its live resources, and submits it.
@@ -1636,13 +1636,12 @@ impl Renderer {
     /// or `None` if rendering should be skipped (e.g., window size is 0).
     pub fn begin_frame<'a>(
         &'a mut self,
-        scene: &'a mut Scene,
+        scene: &mut Scene,
         camera: RenderCamera,
-        assets: &'a AssetServer,
+        assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        let input = SceneInput::owned(scene.publish_frame(), assets, self.settings.path);
-        self.begin_published_frame(input, None, camera, assets, frame_time)
+        self.begin_published_frame(&scene.publish_frame(), None, camera, assets, frame_time)
     }
 
     /// Render a persistent view from a publication shared with other views.
@@ -1656,10 +1655,10 @@ impl Renderer {
     /// the selected sources still exist. Dropping the composer skips this work.
     pub fn begin_view<'a>(
         &'a mut self,
-        frame: &'a myth_scene::SceneFrame<'_>,
+        frame: &myth_scene::SceneFrame<'_>,
         view: &'a mut ViewInstance,
         sample: &myth_scene::CameraSample,
-        assets: &'a AssetServer,
+        assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
         let Some(camera) = self.prepare_view_camera(view, sample, frame.scene().id(), self.size)
@@ -2028,16 +2027,11 @@ impl Renderer {
             .rdg_diagnostics
             .record_deferred_extract_elapsed(packet.extract_elapsed_ns);
         frame_attempt.hand_off();
-        let Ok(composer) = self.compose_view(
+        let composer = self.compose_view(
             attempt,
             camera,
             frame_time,
-            |_, namespace, _, _| {
-                Ok::<_, std::convert::Infallible>((
-                    inputs.with_owned_skeleton_membership(live_skeletons),
-                    namespace,
-                ))
-            },
+            inputs.with_owned_skeleton_membership(live_skeletons),
         );
         ExtractedView(composer)
     }
@@ -2127,10 +2121,10 @@ impl Renderer {
     /// older token preserves any newer pending preparation on the same view.
     pub fn begin_prepared_view<'a>(
         &'a mut self,
-        frame: &'a myth_scene::SceneFrame<'_>,
+        frame: &myth_scene::SceneFrame<'_>,
         view: &'a mut ViewInstance,
         camera: PreparedViewCamera,
-        assets: &'a AssetServer,
+        assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
         let Some(camera) = view.accept_prepared(
@@ -2147,13 +2141,7 @@ impl Renderer {
             );
             return None;
         };
-        self.begin_published_frame(
-            SceneInput::borrowed(frame, assets, self.settings.path),
-            Some(view),
-            camera,
-            assets,
-            frame_time,
-        )
+        self.begin_published_frame(frame, Some(view), camera, assets, frame_time)
     }
 
     /// Whether a retained output descriptor still identifies this backend's
@@ -2167,46 +2155,28 @@ impl Renderer {
             && output.target_generation == self.target_generation
     }
 
-    /// Single-view convenience form which retains its publication through
-    /// composition. Use `begin_view` to share one publication across views.
+    /// Publishes the scene and captures the inputs required by one view.
     pub fn begin_view_frame<'a>(
         &'a mut self,
-        scene: &'a mut Scene,
+        scene: &mut Scene,
         view: &'a mut ViewInstance,
         sample: &myth_scene::CameraSample,
-        assets: &'a AssetServer,
+        assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
         self.begin_owned_view(scene.publish_frame(), view, sample, assets, frame_time)
     }
 
-    /// Transfers a publication into a single view's composition. This lets a
-    /// caller sample the already-published scene before returning its composer,
-    /// without flushing the scene again or borrowing a local publication guard.
+    /// Consumes a publication, releases the authoring borrow and returns the view's composer.
     pub fn begin_owned_view<'a>(
         &'a mut self,
-        frame: myth_scene::SceneFrame<'a>,
+        frame: myth_scene::SceneFrame<'_>,
         view: &'a mut ViewInstance,
         sample: &myth_scene::CameraSample,
-        assets: &'a AssetServer,
+        assets: &AssetServer,
         frame_time: FrameTime,
     ) -> Option<FrameComposer<'a>> {
-        let Ok(camera) = self.resolve_view_camera(view, sample, frame.id().scene_id()) else {
-            #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
-            myth_core::frame_timeline::mark(
-                self.timeline_keys(frame.id(), view.id().as_u128(), frame_time),
-                "skip",
-                "ViewCameraUnavailable",
-            );
-            return None;
-        };
-        self.begin_published_frame(
-            SceneInput::owned(frame, assets, self.settings.path),
-            Some(view),
-            camera,
-            assets,
-            frame_time,
-        )
+        self.begin_view(&frame, view, sample, assets, frame_time)
     }
 
     #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
@@ -2228,62 +2198,26 @@ impl Renderer {
     }
 
     #[allow(clippy::large_types_passed_by_value)] // Own the adjustable snapshot through frame composition.
-    fn begin_published_frame<'a>(
-        &'a mut self,
-        scene: SceneInput<'a>,
-        view_instance: Option<&'a mut ViewInstance>,
-        camera: RenderCamera,
-        assets: &'a AssetServer,
-        frame_time: FrameTime,
-    ) -> Option<FrameComposer<'a>> {
-        let Ok(attempt) = self.start_view(
-            scene,
-            view_instance,
-            camera,
-            assets,
-            frame_time,
-            #[cfg(feature = "terrain")]
-            None,
-            |mut scene, extracted, _, cache, _| {
-                scene.freeze_view_textures(
-                    assets,
-                    extracted.material_texture_handles(assets),
-                    &mut cache.view_textures,
-                );
-                Ok::<_, std::convert::Infallible>((scene, assets))
-            },
-        );
-        attempt
-    }
-
-    #[allow(clippy::large_types_passed_by_value)]
-    fn start_view<'r, 'scene, S: ComposerScene, E>(
+    fn begin_published_frame<'r>(
         &'r mut self,
-        scene: SceneInput<'scene>,
+        frame: &myth_scene::SceneFrame<'_>,
         view_instance: Option<&'r mut ViewInstance>,
         camera: RenderCamera,
         assets: &AssetServer,
         frame_time: FrameTime,
-        #[cfg(feature = "terrain")] terrain: Option<crate::terrain::TerrainFrameSnapshot>,
-        finish_extract: impl FnOnce(
-            SceneInput<'scene>,
-            &mut crate::graph::extracted::ExtractedScene,
-            &'r AssetServer,
-            &mut ViewExtractionCache,
-            &ResourceManager,
-        ) -> std::result::Result<(S, &'r AssetServer), E>,
-    ) -> std::result::Result<Option<FrameComposer<'r, S>>, E> {
+    ) -> Option<FrameComposer<'r>> {
+        let scene = frame.scene();
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let view_key = view_instance.as_ref().map_or(0, |view| view.id().as_u128());
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
-        let trace_keys = self.timeline_keys(scene.frame_id(), view_key, frame_time);
+        let trace_keys = self.timeline_keys(frame.id(), view_key, frame_time);
         // Own cancellation before any fallible target/backend preparation.
         // The guard moves into the composer only after construction succeeds.
         let view_attempt = crate::graph::composer::ViewAttempt(view_instance);
         if self.size.0 == 0 || self.size.1 == 0 {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(trace_keys, "skip", "ZeroSize");
-            return Ok(None);
+            return None;
         }
 
         #[cfg(feature = "debug_view")]
@@ -2291,7 +2225,7 @@ impl Renderer {
         let Some(state) = self.context.as_mut() else {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             myth_core::frame_timeline::mark(trace_keys, "skip", "NoContext");
-            return Ok(None);
+            return None;
         };
         #[cfg(feature = "terrain")]
         let camera = state
@@ -2343,11 +2277,11 @@ impl Renderer {
             render_path: state.wgpu_ctx.render_path,
             msaa_samples: state.wgpu_ctx.msaa_samples,
         };
-        state.view_extraction_cache.skin_poses.capture(scene.frame());
+        state.view_extraction_cache.skin_poses.capture(frame);
         state.render_frame.extract_published(
             &mut state.resource_manager,
-            &scene,
-            &scene.mutations(),
+            scene,
+            &frame.mutations(),
             &camera,
             assets,
             frame_time,
@@ -2355,10 +2289,6 @@ impl Renderer {
             max_extracted_lights,
             feature_config,
         );
-        #[cfg(feature = "terrain")]
-        if let Some(terrain) = terrain {
-            state.render_frame.extracted_scene.append_terrain(terrain);
-        }
         // New/retired namespace or view caches have no committed frame. Keep
         // the cut asserted through failed attempts, regardless of camera age.
         if state.render_frame.render_state.temporal_serial() == 1 {
@@ -2379,30 +2309,30 @@ impl Renderer {
                 render_world_stats,
             ));
 
+        let textures = state
+            .render_frame
+            .extracted_scene
+            .material_texture_handles(assets);
+        let inputs = SceneInput::capture(
+            frame,
+            assets,
+            self.settings.path,
+            textures,
+            &mut state.view_extraction_cache.view_textures,
+            #[cfg(feature = "terrain")]
+            self.terrain_config.enabled,
+        );
         frame_attempt.hand_off();
-        self.compose_view(
-            view_attempt,
-            camera,
-            frame_time,
-            |items, namespace, cache, resources| {
-                finish_extract(scene, items, namespace, cache, resources)
-            },
-        )
-        .map(Some)
+        Some(self.compose_view(view_attempt, camera, frame_time, inputs))
     }
 
-    fn compose_view<'r, S: ComposerScene, E>(
+    fn compose_view<'r, S: ComposerScene>(
         &'r mut self,
         view_attempt: crate::graph::composer::ViewAttempt<'r>,
         camera: RenderCamera,
         frame_time: FrameTime,
-        inputs: impl FnOnce(
-            &mut crate::graph::extracted::ExtractedScene,
-            &'r AssetServer,
-            &mut ViewExtractionCache,
-            &ResourceManager,
-        ) -> std::result::Result<(S, &'r AssetServer), E>,
-    ) -> std::result::Result<FrameComposer<'r, S>, E> {
+        mut scene: S,
+    ) -> FrameComposer<'r, S> {
         let state = self
             .context
             .as_mut()
@@ -2436,16 +2366,11 @@ impl Renderer {
                 .maintain(&mut state.history_registry, environment_cache_frame);
         }
 
-        let (mut scene, assets) = inputs(
-            &mut state.render_frame.extracted_scene,
-            state
-                .render_frame
-                .asset_namespace
-                .as_ref()
-                .expect("view has an asset namespace"),
-            &mut state.view_extraction_cache,
-            &state.resource_manager,
-        )?;
+        let assets = state
+            .render_frame
+            .asset_namespace
+            .as_ref()
+            .expect("view has an asset namespace");
         state.render_frame.pass_settings = scene
             .take_pass_settings()
             .for_view(state.wgpu_ctx.render_path, state.wgpu_ctx.msaa_samples);
@@ -2476,7 +2401,7 @@ impl Renderer {
             resource_manager: &mut state.resource_manager,
             #[cfg(feature = "terrain")]
             terrain: crate::terrain::TerrainView {
-                demand: scene.capture_terrain_owners(assets, &self.terrain_config),
+                demand: scene.take_terrain_owners(),
                 publication: scene.frame_id(),
                 origin_epoch: state.render_frame.pass_settings.origin_epoch,
                 config: &self.terrain_config,
@@ -2572,7 +2497,7 @@ impl Renderer {
         // Return FrameComposer, defer Surface acquisition to render() call
         let composer = FrameComposer::new(ctx, self.size);
         frame_attempt.hand_off();
-        Ok(composer)
+        composer
     }
 
     /// Performs periodic resource cleanup.
@@ -9364,7 +9289,7 @@ mod tests {
                         assert_eq!(view.draws[0].alpha_mode, AlphaMode::Blend,
                             "provider facts remain the accepted sealed recipe after a live owner changes");
                     }
-                    crate::TransparentOrderCohort::new(view.scene.id(), Vec::new()).unwrap()
+                    crate::TransparentOrderCohort::new(view.frame.scene_id(), Vec::new()).unwrap()
                 })
                 .render();
             assert_eq!(

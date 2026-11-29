@@ -1,4 +1,4 @@
-//! Read-only scene publication retained for the lifetime of a render attempt.
+//! Render inputs captured before the authoring publication is released.
 
 use crate::graph::asset_frame::{
     ExtractedAssets, RenderAssetSource, RetainedTextureSelection, ViewTextureSelection,
@@ -15,69 +15,53 @@ use myth_resources::texture::TextureSource;
 use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
 use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
 use myth_scene::world_marker::WorldMarkerBatch;
-use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SceneMutationBatch};
-use myth_scene::SkeletonKey;
+use myth_scene::{NodeHandle, Scene, SceneFrame, SceneFrameId, SkeletonKey};
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
 
-use std::ops::Deref;
-
-enum Publication<'a> {
-    Owned(SceneFrame<'a>),
-    Borrowed(&'a SceneFrame<'a>),
-}
-
-impl Publication<'_> {
-    fn frame(&self) -> &SceneFrame<'_> {
-        match self {
-            Self::Owned(frame) => frame,
-            Self::Borrowed(frame) => frame,
-        }
-    }
-}
-
-/// Immutable scene input visible to render extensions. Scene edits, simulation
-/// and behavior execution belong before publication, never inside a view hook.
-/// The ordinary `Renderer::begin_frame` convenience API owns its publication;
-/// multi-view callers lend the same published frame to every render attempt.
-pub struct SceneInput<'a> {
-    publication: Publication<'a>,
-    pub(crate) settings: ScenePassSettings,
+/// CPU inputs captured for a renderer-local view. The composer owns these
+/// values and can outlive the SceneFrame used to select them.
+pub struct SceneInput {
+    id: SceneFrameId,
+    settings: ScenePassSettings,
     view_textures: Option<ViewTextureSelection>,
+    #[cfg(feature = "terrain")]
+    terrain: crate::terrain::TerrainOwners,
 }
 
-impl<'a> SceneInput<'a> {
-    fn new(publication: Publication<'a>, assets: &AssetServer, path: RenderPath) -> Self {
-        Self {
-            view_textures: None,
-            settings: ScenePassSettings::capture(publication.frame().scene(), assets, path),
-            publication,
-        }
-    }
-
-    pub(crate) fn owned(frame: SceneFrame<'a>, assets: &AssetServer, path: RenderPath) -> Self {
-        Self::new(Publication::Owned(frame), assets, path)
-    }
-
-    pub(crate) fn borrowed(
-        frame: &'a SceneFrame<'_>,
+impl SceneInput {
+    pub(crate) fn capture(
+        frame: &SceneFrame<'_>,
         assets: &AssetServer,
         path: RenderPath,
+        mesh_textures: Arc<[TextureHandle]>,
+        cache: &mut RetainedTextureSelection,
+        #[cfg(feature = "terrain")] terrain_enabled: bool,
     ) -> Self {
-        Self::new(Publication::Borrowed(frame), assets, path)
+        let scene = frame.scene();
+        let settings = ScenePassSettings::capture(scene, assets, path);
+        let view_textures = ViewTextureSelection::capture(
+            assets,
+            settings.view_textures(scene),
+            mesh_textures,
+            cache,
+        );
+        Self {
+            id: frame.id(),
+            settings,
+            view_textures,
+            #[cfg(feature = "terrain")]
+            terrain: if terrain_enabled {
+                crate::terrain::TerrainOwners::capture(scene, assets)
+            } else {
+                Default::default()
+            },
+        }
     }
 
     #[must_use]
     pub fn frame_id(&self) -> SceneFrameId {
-        self.publication.frame().id()
-    }
-
-    pub(crate) fn frame(&self) -> &SceneFrame<'_> {
-        self.publication.frame()
-    }
-
-    pub(crate) fn mutations(&self) -> SceneMutationBatch<'_> {
-        self.publication.frame().mutations()
+        self.id
     }
 
     pub(crate) fn freeze_additional_textures(&mut self, assets: &AssetServer, handles: &[TextureHandle]) {
@@ -88,26 +72,6 @@ impl<'a> SceneInput<'a> {
         }
     }
 
-    pub(crate) fn freeze_view_textures(
-        &mut self,
-        assets: &AssetServer,
-        mesh_textures: Arc<[TextureHandle]>,
-        cache: &mut RetainedTextureSelection,
-    ) {
-        self.view_textures = ViewTextureSelection::capture(
-            assets,
-            environment_sources(self).into_iter().flatten().filter_map(asset_handle),
-            mesh_textures,
-            cache,
-        );
-    }
-}
-
-impl Deref for SceneInput<'_> {
-    type Target = Scene;
-    fn deref(&self) -> &Scene {
-        self.publication.frame().scene()
-    }
 }
 
 /// Scene-authored pass inputs captured before handing the view to the renderer.
@@ -276,11 +240,7 @@ fn asset_handle(source: TextureSource) -> Option<TextureHandle> {
 pub(crate) trait ComposerScene {
     fn frame_id(&self) -> SceneFrameId;
     #[cfg(feature = "terrain")]
-    fn capture_terrain_owners(
-        &self,
-        _assets: &AssetServer,
-        _config: &crate::terrain::TerrainRenderConfig,
-    ) -> Option<crate::terrain::TerrainOwners> {
+    fn take_terrain_owners(&mut self) -> Option<crate::terrain::TerrainOwners> {
         None
     }
     fn frame_assets<'a>(&'a self, assets: &'a AssetServer) -> RenderAssetSource<'a> {
@@ -303,18 +263,10 @@ pub(crate) trait ComposerScene {
     }
 }
 
-impl ComposerScene for SceneInput<'_> {
+impl ComposerScene for SceneInput {
     #[cfg(feature = "terrain")]
-    fn capture_terrain_owners(
-        &self,
-        assets: &AssetServer,
-        config: &crate::terrain::TerrainRenderConfig,
-    ) -> Option<crate::terrain::TerrainOwners> {
-        Some(if config.enabled {
-            crate::terrain::TerrainOwners::capture(self, assets)
-        } else {
-            crate::terrain::TerrainOwners::default()
-        })
+    fn take_terrain_owners(&mut self) -> Option<crate::terrain::TerrainOwners> {
+        Some(std::mem::take(&mut self.terrain))
     }
     fn frame_assets<'a>(&'a self, assets: &'a AssetServer) -> RenderAssetSource<'a> {
         RenderAssetSource::Live(assets, self.view_textures.as_ref())

@@ -1097,7 +1097,7 @@ impl DrawPlanStore {
         lists: &RenderLists,
         extracted: &ExtractedScene,
         materials: MaterialPlanResolver<'_>,
-        mut accepted_sources: Option<&mut Vec<ExtractedSourceId>>,
+        accepted_sources: &mut Vec<ExtractedSourceId>,
     ) -> Vec<crate::TransparentOrderDraw> {
         let Some(&plan_id) = self.plan_lookup.get(&DrawPlanKey::Transparent) else {
             return Vec::new();
@@ -1121,9 +1121,7 @@ impl DrawPlanStore {
                 if !seen.insert(draw) {
                     return None;
                 }
-                if let Some(sources) = &mut accepted_sources {
-                    sources.push(source);
-                }
+                accepted_sources.push(source);
                 Some(crate::TransparentOrderDraw {
                     draw,
                     alpha_mode: pipeline.settings().alpha_mode,

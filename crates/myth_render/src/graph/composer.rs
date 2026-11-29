@@ -220,7 +220,7 @@ impl Drop for ViewAttempt<'_> {
     }
 }
 
-pub struct ComposerContext<'a, S = crate::scene_input::SceneInput<'a>> {
+pub struct ComposerContext<'a, S = crate::scene_input::SceneInput> {
     pub wgpu_ctx: &'a mut WgpuContext,
     pub(crate) frame_readback: &'a mut FrameReadbackQueue,
     pub resource_manager: &'a mut ResourceManager,
@@ -463,22 +463,17 @@ fn import_scene_lighting(
     }
 }
 
-struct TransparentOrderProvider<'a, S> {
-    index_sources: bool,
-    order: Box<
-        dyn for<'v> FnOnce(&S, crate::ExtractedTransparentOrderView<'v>) -> crate::TransparentOrderCohort
-            + 'a,
-    >,
-}
+type TransparentOrderProvider<'a> =
+    Box<dyn for<'v> FnOnce(crate::TransparentOrderView<'v>) -> crate::TransparentOrderCohort + 'a>;
 
 /// Frame Composer
 ///
 /// Holds all context references needed to render a single frame and provides
 /// a fluent API for injecting custom RDG passes via hooks.
 ///
-pub struct FrameComposer<'a, S = crate::scene_input::SceneInput<'a>> {
+pub struct FrameComposer<'a, S = crate::scene_input::SceneInput> {
     transparent_order: Option<crate::TransparentOrderCohort>,
-    transparent_order_provider: Option<TransparentOrderProvider<'a, S>>,
+    transparent_order_provider: Option<TransparentOrderProvider<'a>>,
     opaque_replacements: Vec<crate::OpaqueDrawReplacementCohort>,
     ctx: ComposerContext<'a, S>,
     frame_config: FrameConfig,
@@ -1164,32 +1159,23 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
         self
     }
 
-    /// Generate a cohort once, after this view's ordinary Cull and physical
-    /// preparation have accepted its transparent commands. The provider sees
-    /// the published Scene and sealed material ordering facts; it cannot make
-    /// a hidden, stale or unavailable draw live. It runs at most once after
-    /// target acquisition and draw preparation; encoding/submission may still
-    /// fail afterward. Mutually exclusive with an eagerly supplied cohort.
+    /// Orders the physically accepted transparent draws against this view's publication.
+    /// The provider runs at most once after target acquisition and draw preparation.
     #[must_use]
-    pub fn with_transparent_order_provider<F>(self, provider: F) -> Self
+    pub fn with_transparent_order_provider<F>(mut self, provider: F) -> Self
     where
-        S: std::ops::Deref<Target = myth_scene::Scene>,
         F: for<'view> FnOnce(crate::TransparentOrderView<'view>) -> crate::TransparentOrderCohort
             + 'a,
     {
-        self.set_transparent_order_provider(TransparentOrderProvider {
-            index_sources: false,
-            order: Box::new(move |scene, view| {
-                provider(crate::TransparentOrderView {
-                    scene,
-                    camera: view.camera,
-                    draws: view.draws,
-                })
-            }),
-        })
+        assert!(
+            self.transparent_order.is_none() && self.transparent_order_provider.is_none(),
+            "transparent ordering already configured"
+        );
+        self.transparent_order_provider = Some(Box::new(provider));
+        self
     }
 
-    /// Orders the accepted transparent draws using only the selected frame and view.
+    /// Registers the same extracted-input provider as [`Self::with_transparent_order_provider`].
     #[must_use]
     pub fn with_extracted_transparent_order_provider<F>(self, provider: F) -> Self
     where
@@ -1198,19 +1184,7 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
             ) -> crate::TransparentOrderCohort
             + 'a,
     {
-        self.set_transparent_order_provider(TransparentOrderProvider {
-            index_sources: true,
-            order: Box::new(move |_, view| provider(view)),
-        })
-    }
-
-    fn set_transparent_order_provider(mut self, provider: TransparentOrderProvider<'a, S>) -> Self {
-        assert!(
-            self.transparent_order.is_none() && self.transparent_order_provider.is_none(),
-            "transparent ordering already configured"
-        );
-        self.transparent_order_provider = Some(provider);
-        self
+        self.with_transparent_order_provider(provider)
     }
 
     /// Register a view-local opaque color replacement. The custom pass must
@@ -5002,18 +4976,15 @@ impl<'a, S: crate::scene_input::ComposerScene> FrameComposer<'a, S> {
                     self.ctx.render_lists,
                     self.ctx.extracted_scene,
                     graph.storage.material_plans.resolver(),
-                    provider.index_sources.then_some(&mut sources),
+                    &mut sources,
                 );
-                let cohort = (provider.order)(
-                    &self.ctx.scene,
-                    crate::ExtractedTransparentOrderView {
-                        frame: self.ctx.scene.frame_id(),
-                        camera: &self.ctx.camera,
-                        draws: &draws,
-                        sources: &sources,
-                        extracted: self.ctx.extracted_scene,
-                    },
-                );
+                let cohort = provider(crate::TransparentOrderView {
+                    frame: self.ctx.scene.frame_id(),
+                    camera: &self.ctx.camera,
+                    draws: &draws,
+                    sources: &sources,
+                    extracted: self.ctx.extracted_scene,
+                });
                 assert_eq!(
                     cohort.scene_id,
                     self.ctx.scene.id(),

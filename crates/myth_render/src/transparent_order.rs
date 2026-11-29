@@ -4,7 +4,7 @@
 use crate::graph::{extracted::ExtractedScene, frame::ExtractedSourceId};
 use glam::Affine3A;
 use myth_resources::{AlphaMode, GeometryHandle, MaterialHandle};
-use myth_scene::{NodeHandle, Scene, SceneFrameId, camera::RenderCamera};
+use myth_scene::{NodeHandle, SceneFrameId, camera::RenderCamera};
 use rustc_hash::FxHashSet;
 
 /// An additional transparent draw of a published scene mesh using a distinct material.
@@ -39,19 +39,8 @@ pub struct TransparentOrderDraw {
     pub transparent_sort_bias: Option<f32>,
 }
 
-/// Read-only input for a view-local transparent ordering provider. The scene
-/// remains published; the provider can reorder accepted draws but cannot
-/// create draws or change scene, material or view eligibility.
+/// Physically accepted transparent draws and their extracted transforms for one view.
 pub struct TransparentOrderView<'a> {
-    pub scene: &'a Scene,
-    pub camera: &'a RenderCamera,
-    /// Unique logical identities, in first accepted-command order. This is a
-    /// membership/fact view, not the application's requested sorting order.
-    pub draws: &'a [TransparentOrderDraw],
-}
-
-/// Sealed transparent ordering inputs for a view detached from its scene.
-pub struct ExtractedTransparentOrderView<'a> {
     pub frame: SceneFrameId,
     pub camera: &'a RenderCamera,
     /// Unique logical identities in first accepted-command order.
@@ -60,7 +49,10 @@ pub struct ExtractedTransparentOrderView<'a> {
     pub(crate) extracted: &'a ExtractedScene,
 }
 
-impl ExtractedTransparentOrderView<'_> {
+/// The same provider input is used by local and detached views.
+pub type ExtractedTransparentOrderView<'a> = TransparentOrderView<'a>;
+
+impl TransparentOrderView<'_> {
     /// The current world transform of the accepted draw at this ordinal in
     /// `draws`, from the same publication as the final material recipe.
     #[must_use]

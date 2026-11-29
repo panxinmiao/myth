@@ -236,47 +236,53 @@ fn same_scene_camera_supports_two_extents_aa_modes_and_either_render_order() {
     let frame = scene.publish_frame();
     let cursor = frame.mutation_cursor();
     let pending = frame.scene().render_mutation_journal_stats();
-    // Both orders consume precisely one publication and one source sample.
+    let generation = frame.id();
     let observed_views = std::cell::RefCell::new(Vec::new());
-    let ordered = |backend: &mut Renderer, view: &mut ViewInstance, frame_count: u64| {
-        let calls = std::cell::Cell::new(0);
-        backend
-            .begin_view(
-                &frame,
-                view,
-                &sample,
-                &assets,
-                FrameTime {
-                    frame_count,
-                    ..FrameTime::default()
-                },
-            )
-            .unwrap()
-            .with_transparent_order_provider(|input| {
-                calls.set(calls.get() + 1);
-                assert_eq!(input.scene.id(), frame.scene().id());
-                assert!(input.draws.iter().any(|draw| draw.draw.node == transparent));
-                observed_views.borrow_mut().push(matches!(
-                    &input.camera.aa_mode,
-                    AntiAliasingMode::TAA { .. }
-                ));
-                crate::TransparentOrderCohort::new(input.scene.id(), Vec::new()).unwrap()
-            })
-            .render();
-        assert_eq!(calls.get(), 1);
-        assert!(backend.latest_rdg_diagnostics().unwrap().queue_submitted());
+    let order = |input: crate::TransparentOrderView<'_>| {
+        assert_eq!(input.frame, generation);
+        let leaf = input
+            .draws
+            .iter()
+            .position(|draw| draw.draw.node == transparent)
+            .unwrap();
+        assert_eq!(input.world_transform(leaf).unwrap().translation.x, -0.75);
+        observed_views.borrow_mut().push(matches!(
+            &input.camera.aa_mode,
+            AntiAliasingMode::TAA { .. }
+        ));
+        crate::TransparentOrderCohort::new(input.frame.scene_id(), Vec::new()).unwrap()
     };
-    ordered(&mut main, &mut main_view, 0);
-    ordered(&mut inset, &mut inset_view, 0);
-    ordered(&mut inset, &mut inset_view, 1);
-    ordered(&mut main, &mut main_view, 1);
-    assert_eq!(*observed_views.borrow(), [true, false, false, true]);
+    for (renderer, view) in [(&mut main, &mut main_view), (&mut inset, &mut inset_view)] {
+        renderer
+            .begin_view(&frame, view, &sample, &assets, FrameTime::default())
+            .unwrap()
+            .with_transparent_order_provider(&order)
+            .render();
+        assert!(renderer.latest_rdg_diagnostics().unwrap().queue_submitted());
+    }
 
+    let time = FrameTime {
+        frame_count: 1,
+        ..FrameTime::default()
+    };
+    let inset_attempt = inset
+        .begin_view(&frame, &mut inset_view, &sample, &assets, time)
+        .unwrap();
+    let main_attempt = main
+        .begin_view(&frame, &mut main_view, &sample, &assets, time)
+        .unwrap();
     assert_eq!(frame.mutations().cursor, cursor);
     assert_eq!(frame.scene().render_mutation_journal_stats(), pending);
     assert_eq!(updates.load(Ordering::Relaxed), 1);
     assert!((frame.scene().animation_mixers[node].time - 0.25).abs() < f32::EPSILON);
     assert!((frame.scene().node(node).unwrap().transform.position.x - 0.25).abs() < f32::EPSILON);
+    drop(frame);
+    scene.edit_node(transparent).set_position(12., 0., 0.);
+    inset_attempt
+        .with_transparent_order_provider(&order)
+        .render();
+    main_attempt.with_transparent_order_provider(order).render();
+    assert_eq!(*observed_views.borrow(), [true, false, false, true]);
     assert_eq!(
         object_matrices(&main, node).0,
         object_matrices(&inset, node).0
@@ -294,7 +300,6 @@ fn same_scene_camera_supports_two_extents_aa_modes_and_either_render_order() {
     assert_eq!(source.sample().world_matrix(), sample.world_matrix());
     assert_eq!(source.sample().aspect.to_bits(), sample.aspect.to_bits());
     assert_eq!(source.sample().cut_epoch, sample.cut_epoch);
-    drop(frame);
     assert!(!scene.render_mutations().requires_full_rebuild);
 }
 
@@ -423,7 +428,7 @@ fn abandoned_and_failed_views_do_not_advance_camera_or_output_submission() {
             .unwrap()
             .with_transparent_order_provider(|input| {
                 order_calls.set(order_calls.get() + 1);
-                crate::TransparentOrderCohort::new(input.scene.id(), Vec::new()).unwrap()
+                crate::TransparentOrderCohort::new(input.frame.scene_id(), Vec::new()).unwrap()
             }),
     );
     let attempted_jitter = jitter(&backend);
@@ -443,7 +448,7 @@ fn abandoned_and_failed_views_do_not_advance_camera_or_output_submission() {
         .with_forced_surface_acquisition_failure(RdgSurfaceAcquireFailure::Timeout)
         .with_transparent_order_provider(|input| {
             order_calls.set(order_calls.get() + 1);
-            crate::TransparentOrderCohort::new(input.scene.id(), Vec::new()).unwrap()
+            crate::TransparentOrderCohort::new(input.frame.scene_id(), Vec::new()).unwrap()
         })
         .render();
     assert!(!backend.latest_rdg_diagnostics().unwrap().queue_submitted());
@@ -462,7 +467,7 @@ fn abandoned_and_failed_views_do_not_advance_camera_or_output_submission() {
         .unwrap()
         .with_transparent_order_provider(|input| {
             order_calls.set(order_calls.get() + 1);
-            crate::TransparentOrderCohort::new(input.scene.id(), Vec::new()).unwrap()
+            crate::TransparentOrderCohort::new(input.frame.scene_id(), Vec::new()).unwrap()
         })
         .render();
     assert_eq!(order_calls.get(), 1);
