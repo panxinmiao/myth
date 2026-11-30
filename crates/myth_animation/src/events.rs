@@ -9,12 +9,19 @@
 // adjacent samples. Epsilon comparisons would change that contract.
 #![allow(clippy::float_cmp)]
 
+use std::{cmp::Ordering, collections::BinaryHeap};
+
 use crate::{ActionHandle, FrameCrossingStep, LoopMode};
+use smallvec::SmallVec;
+
+/// Maximum number of markers delivered by an animation sampler call or mixer update.
+pub const MAX_ANIMATION_EVENTS_PER_UPDATE: usize = 256;
 
 /// Sample a `FrameCrossings` action's real update. Boundaries are left-closed
 /// for forward playback and right-closed for reverse playback. A crossing emits
 /// at most one tail/head pair, even when a long update traversed several cycles.
-/// On the completion update all remaining markers fire; later updates fire none.
+/// The completion update includes remaining markers. Later updates fire none.
+/// At most [`MAX_ANIMATION_EVENTS_PER_UPDATE`] markers are appended per call.
 /// Callers consume each step once (using its update index and playback instance).
 pub fn sample_frame_crossing_events(
     events: &[AnimationEvent],
@@ -23,48 +30,85 @@ pub fn sample_frame_crossing_events(
     context: EventContext,
     out: &mut Vec<FiredEvent>,
 ) {
+    sample_frame_crossing_events_with_status(events, clip_name, step, context, out);
+}
+
+/// Like [`sample_frame_crossing_events`], returning `true` if markers were dropped.
+pub fn sample_frame_crossing_events_with_status(
+    events: &[AnimationEvent],
+    clip_name: &str,
+    step: FrameCrossingStep,
+    context: EventContext,
+    out: &mut Vec<FiredEvent>,
+) -> bool {
+    sample_frame_crossing_events_with_limit(
+        events,
+        clip_name,
+        step,
+        context,
+        out,
+        MAX_ANIMATION_EVENTS_PER_UPDATE,
+    )
+}
+
+pub(crate) fn sample_frame_crossing_events_with_limit(
+    events: &[AnimationEvent],
+    clip_name: &str,
+    step: FrameCrossingStep,
+    context: EventContext,
+    out: &mut Vec<FiredEvent>,
+    limit: usize,
+) -> bool {
     if !step.previous.is_finite()
         || !step.current.is_finite()
         || (step.finished && !step.just_completed)
     {
-        return;
+        return false;
     }
-    let mut ordered: Vec<_> = events
+    let looping = step.just_completed && !step.finished;
+    let in_tail = |t: f32| {
+        if step.reverse {
+            t <= step.previous && (looping || step.finished || t > step.current)
+        } else {
+            t >= step.previous && (looping || step.finished || t < step.current)
+        }
+    };
+    let in_head = |t: f32| {
+        looping
+            && (if step.reverse {
+                t > step.current
+            } else {
+                t < step.current
+            })
+    };
+    let mut eligible = events
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.time.is_finite())
-        .collect();
-    ordered.sort_by(|a, b| a.1.time.total_cmp(&b.1.time).then(a.0.cmp(&b.0)));
+        .filter(|(_, e)| e.time.is_finite() && (in_tail(e.time) || in_head(e.time)));
+    if limit == 0 {
+        return eligible.next().is_some();
+    }
+    let mut ordered: SmallVec<[_; 8]> = eligible.collect();
+    ordered.sort_unstable_by(|a, b| a.1.time.total_cmp(&b.1.time).then(a.0.cmp(&b.0)));
     if step.reverse {
         ordered.reverse();
     }
-    let looping = step.just_completed && !step.finished;
-    let mut emit = |predicate: &dyn Fn(f32) -> bool| {
-        for &(event_index, event) in &ordered {
-            if predicate(event.time) {
-                out.push(FiredEvent {
-                    name: event.name.clone(),
-                    clip_name: clip_name.to_owned(),
-                    event_index,
-                    time: event.time,
-                    playback_time: f64::from(event.time),
-                    context,
-                });
-            }
+    let tail = ordered.iter().filter(|(_, event)| in_tail(event.time));
+    let head = ordered.iter().filter(|(_, event)| in_head(event.time));
+    for (count, &(event_index, event)) in tail.chain(head).enumerate() {
+        if count == limit {
+            return true;
         }
-    };
-    match (step.reverse, looping) {
-        (false, false) => emit(&|t| t >= step.previous && (step.finished || t < step.current)),
-        (true, false) => emit(&|t| t <= step.previous && (step.finished || t > step.current)),
-        (false, true) => {
-            emit(&|t| t >= step.previous);
-            emit(&|t| t < step.current);
-        }
-        (true, true) => {
-            emit(&|t| t <= step.previous);
-            emit(&|t| t > step.current);
-        }
+        out.push(FiredEvent {
+            name: event.name.clone(),
+            clip_name: clip_name.to_owned(),
+            event_index,
+            time: event.time,
+            playback_time: f64::from(event.time),
+            context,
+        });
     }
+    false
 }
 
 /// A single animation event defined at a specific time within a clip.
@@ -129,7 +173,8 @@ pub struct FiredEvent {
     pub context: EventContext,
 }
 
-/// Appends every crossed marker, in playback order (including repeated loops).
+/// Appends crossed markers in playback order, including repeated loops, up to
+/// [`MAX_ANIMATION_EVENTS_PER_UPDATE`]. Excess markers are dropped.
 /// Invalid times and markers outside the clip are ignored. This function does
 /// not advance animation, choose a blend layer, or decide whether a muted layer
 /// should emit; the evaluator supplies only intervals it intends to expose.
@@ -140,6 +185,35 @@ pub fn sample_animation_events(
     context: EventContext,
     out: &mut Vec<FiredEvent>,
 ) {
+    sample_animation_events_with_status(events, clip_name, interval, context, out);
+}
+
+/// Like [`sample_animation_events`], returning `true` if markers were dropped.
+pub fn sample_animation_events_with_status(
+    events: &[AnimationEvent],
+    clip_name: &str,
+    interval: EventInterval,
+    context: EventContext,
+    out: &mut Vec<FiredEvent>,
+) -> bool {
+    sample_animation_events_with_limit(
+        events,
+        clip_name,
+        interval,
+        context,
+        out,
+        MAX_ANIMATION_EVENTS_PER_UPDATE,
+    )
+}
+
+pub(crate) fn sample_animation_events_with_limit(
+    events: &[AnimationEvent],
+    clip_name: &str,
+    interval: EventInterval,
+    context: EventContext,
+    out: &mut Vec<FiredEvent>,
+    limit: usize,
+) -> bool {
     let EventInterval {
         previous,
         current,
@@ -153,7 +227,7 @@ pub fn sample_animation_events(
         || duration <= 0.0
         || previous == current
     {
-        return;
+        return false;
     }
     let duration = f64::from(duration);
     let forward = current > previous;
@@ -176,62 +250,233 @@ pub fn sample_animation_events(
             (at < previous || (include_start && at == previous)) && at >= current
         }
     };
-    let first = out.len();
-    for (event_index, event) in events.iter().enumerate() {
-        let at = f64::from(event.time);
-        if !at.is_finite() || !(0.0..=duration).contains(&at) {
-            continue;
-        }
-        let mut emit = |playback_time: f64| {
-            // A newly started loop at zero has no preceding cycle's end.
-            if playback_time == previous && at != start_pose {
-                return;
-            }
-            if crosses(playback_time) {
-                out.push(FiredEvent {
-                    name: event.name.clone(),
-                    clip_name: clip_name.to_owned(),
-                    event_index,
-                    time: event.time,
-                    playback_time,
-                    context,
-                });
-            }
-        };
-        if loop_mode == LoopMode::Once {
-            emit(at);
-            continue;
-        }
-        let period = if loop_mode == LoopMode::PingPong {
-            2.0 * duration
+    let period = if loop_mode == LoopMode::PingPong {
+        2.0 * duration
+    } else {
+        duration
+    };
+    let mut pending = SmallVec::<[Occurrence; 8]>::new();
+    let mut truncated = false;
+    let mut repeated = |event_index: usize, at: f64, offset: f64| {
+        let previous_cycle = (previous - offset) / period;
+        let current_cycle = (current - offset) / period;
+        let (cycle, end, increment) = if forward {
+            (previous_cycle.ceil(), current_cycle.floor(), 1.0)
         } else {
-            duration
+            (previous_cycle.floor(), current_cycle.ceil(), -1.0)
         };
-        let low = previous.min(current);
-        let high = previous.max(current);
-        let mut repeated = |offset: f64| {
-            let mut cycle = ((low - offset) / period).ceil();
-            let last = ((high - offset) / period).floor();
-            while cycle <= last {
-                emit(cycle * period + offset);
-                let next = cycle + 1.0;
-                // Avoid an infinite loop beyond the integer precision of f64.
-                if next == cycle {
-                    break;
-                }
-                cycle = next;
+        if (end - cycle) * increment < 0.0 {
+            return None;
+        }
+        if !cycle.is_finite() || !end.is_finite() {
+            // The interval traverses more cycles than f64 can index.
+            truncated = true;
+            if !cycle.is_finite() {
+                return None;
             }
+        }
+        let mut cycles = RepeatedCycles {
+            cycle,
+            end,
+            increment,
+            period,
+            offset,
         };
-        repeated(at);
-        if loop_mode == LoopMode::PingPong && at > 0.0 && at < duration {
-            repeated(period - at);
+        let eligible = |time| crosses(time) && (time != previous || at == start_pose);
+        let mut playback_time = cycles.playback_time();
+        if !eligible(playback_time) {
+            if !cycles.advance(&mut truncated) {
+                return None;
+            }
+            playback_time = cycles.playback_time();
+            if !eligible(playback_time) {
+                truncated |= playback_time == previous && cycles.has_next();
+                return None;
+            }
+        }
+        Some(Occurrence::new(
+            event_index,
+            playback_time,
+            forward,
+            Some(cycles),
+        ))
+    };
+    if loop_mode == LoopMode::Once {
+        for (event_index, event) in events.iter().enumerate() {
+            let at = f64::from(event.time);
+            if (0.0..=duration).contains(&at) && crosses(at) {
+                if limit == 0 {
+                    return true;
+                }
+                pending.push(Occurrence::new(event_index, at, forward, None));
+            }
+        }
+    } else {
+        for (event_index, event) in events.iter().enumerate() {
+            let at = f64::from(event.time);
+            if !(0.0..=duration).contains(&at) {
+                continue;
+            }
+            if let Some(occurrence) = repeated(event_index, at, at) {
+                if limit == 0 {
+                    return true;
+                }
+                pending.push(occurrence);
+            }
+            if loop_mode == LoopMode::PingPong
+                && at > 0.0
+                && at < duration
+                && let Some(occurrence) = repeated(event_index, at, period - at)
+            {
+                if limit == 0 {
+                    return true;
+                }
+                pending.push(occurrence);
+            }
         }
     }
-    out[first..].sort_by(|a, b| {
-        let order = a.playback_time.total_cmp(&b.playback_time);
-        (if forward { order } else { order.reverse() })
-            .then_with(|| a.event_index.cmp(&b.event_index))
-    });
+    let mut emit = |occurrence: &Occurrence| {
+        let event = &events[occurrence.event_index];
+        out.push(FiredEvent {
+            name: event.name.clone(),
+            clip_name: clip_name.to_owned(),
+            event_index: occurrence.event_index,
+            time: event.time,
+            playback_time: occurrence.playback_time,
+            context,
+        });
+    };
+
+    // Ordinary updates without repeats sort only the marker occurrences they crossed.
+    if !pending.iter().any(Occurrence::can_advance) {
+        pending.sort_unstable_by(|a, b| b.cmp(a));
+        pending.iter().take(limit).for_each(emit);
+        return truncated || pending.len() > limit;
+    }
+
+    // Merge the ordered occurrence streams lazily, regardless of how many
+    // cycles elapsed. Only the markers to deliver are cloned.
+    let mut pending = BinaryHeap::from(pending.into_vec());
+    for _ in 0..limit {
+        let Some(mut occurrence) = pending.pop() else {
+            return truncated;
+        };
+        emit(&occurrence);
+        if occurrence.advance(&mut truncated, &crosses) {
+            pending.push(occurrence);
+        }
+    }
+    truncated || !pending.is_empty()
+}
+
+#[derive(Clone, Copy)]
+struct RepeatedCycles {
+    cycle: f64,
+    end: f64,
+    increment: f64,
+    period: f64,
+    offset: f64,
+}
+
+impl RepeatedCycles {
+    fn playback_time(&self) -> f64 {
+        // Preserve the zero sign from ascending cycle enumeration for marker ordering.
+        let cycle = if self.increment < 0.0 && self.cycle == 0.0 {
+            if self.end == 0.0 { self.end } else { 0.0 }
+        } else {
+            self.cycle
+        };
+        cycle * self.period + self.offset
+    }
+
+    fn has_next(&self) -> bool {
+        self.cycle != self.end
+    }
+
+    fn advance(&mut self, truncated: &mut bool) -> bool {
+        if !self.has_next() {
+            return false;
+        }
+        let next = self.cycle + self.increment;
+        if next == self.cycle {
+            // At extreme clocks adjacent cycle indices can alias in f64.
+            *truncated = true;
+            return false;
+        }
+        if (self.end - next) * self.increment < 0.0 {
+            return false;
+        }
+        self.cycle = next;
+        true
+    }
+}
+
+struct Occurrence {
+    event_index: usize,
+    playback_time: f64,
+    // The heap pops the greatest element, so negate the phase going forward.
+    priority: f64,
+    cycles: Option<RepeatedCycles>,
+}
+
+impl Occurrence {
+    fn new(
+        event_index: usize,
+        playback_time: f64,
+        forward: bool,
+        cycles: Option<RepeatedCycles>,
+    ) -> Self {
+        Self {
+            event_index,
+            playback_time,
+            priority: if forward {
+                -playback_time
+            } else {
+                playback_time
+            },
+            cycles,
+        }
+    }
+
+    fn can_advance(&self) -> bool {
+        self.cycles.is_some_and(|cycles| cycles.has_next())
+    }
+
+    fn advance(&mut self, truncated: &mut bool, crosses: &impl Fn(f64) -> bool) -> bool {
+        if let Some(cycles) = &mut self.cycles
+            && cycles.advance(truncated)
+        {
+            let time = cycles.playback_time();
+            if crosses(time) {
+                self.playback_time = time;
+                self.priority = if cycles.increment > 0.0 { -time } else { time };
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Eq for Occurrence {}
+
+impl PartialEq for Occurrence {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl PartialOrd for Occurrence {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Occurrence {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.priority
+            .total_cmp(&other.priority)
+            .then_with(|| other.event_index.cmp(&self.event_index))
+    }
 }
 
 /// Optional cursor for evaluators that expose an absolute playback clock.
@@ -243,6 +488,7 @@ pub fn sample_animation_events(
 pub struct EventCursor {
     last: Option<(EventContext, f64)>,
     include_start: bool,
+    events_truncated: bool,
 }
 
 impl EventCursor {
@@ -253,11 +499,18 @@ impl EventCursor {
     pub fn seek(&mut self, context: EventContext, time: f64) {
         self.last = Some((context, time));
         self.include_start = false;
+        self.events_truncated = false;
     }
 
     pub fn begin(&mut self, context: EventContext, time: f64) {
         self.seek(context, time);
         self.include_start = true;
+    }
+
+    /// Whether the last sample dropped markers. The cursor still advanced to the sample time.
+    #[must_use]
+    pub fn events_truncated(&self) -> bool {
+        self.events_truncated
     }
 
     pub fn sample(
@@ -273,7 +526,7 @@ impl EventCursor {
         if let Some((last_context, previous)) = self.last
             && last_context == context
         {
-            sample_animation_events(
+            self.events_truncated = sample_animation_events_with_status(
                 events,
                 clip_name,
                 EventInterval {
@@ -291,6 +544,7 @@ impl EventCursor {
             }
         } else {
             self.include_start = false;
+            self.events_truncated = false;
         }
         self.last = Some((context, time));
     }

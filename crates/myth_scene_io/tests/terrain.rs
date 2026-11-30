@@ -552,5 +552,31 @@ mod enabled {
                 .to_string()
                 .contains("translation")
         );
+
+        let parent = authored.nodes.last_mut().unwrap();
+        parent.transform.scale = [1.0; 3];
+        let mut affine = glam::Affine3A::from_translation(glam::Vec3::X).to_cols_array();
+        affine[3] = 0.25;
+        parent.local_affine_override = Some(affine);
+        assert!(
+            authored
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("terrain placement requires the local affine override")
+        );
+
+        affine[3] = 0.0;
+        authored.nodes.last_mut().unwrap().local_affine_override = Some(affine);
+        assert!(
+            authored
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("to match its authored translation")
+        );
+
+        authored.nodes.last_mut().unwrap().transform.translation = [1.0, 0.0, 0.0];
+        authored.validate().unwrap();
     }
 }

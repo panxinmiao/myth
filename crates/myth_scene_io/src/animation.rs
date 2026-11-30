@@ -10,8 +10,8 @@ use std::sync::Arc;
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use myth_animation::{
     AnimationAction, AnimationClip, AnimationEvent, AnimationMixer, ClipBinding, InterpolationMode,
-    KeyframeTrack, LoopMode, MorphWeightData, Rig, TargetPath, Track, TrackBinding, TrackData,
-    TrackMeta,
+    KeyframeTrack, LoopMode, MorphWeightData, PlaybackPolicy, Rig, TargetPath, Track, TrackBinding,
+    TrackData, TrackMeta,
 };
 use myth_assets::AssetServer;
 use myth_core::{NodeHandle, SkeletonKey};
@@ -184,6 +184,39 @@ impl From<AnimationLoopMode> for LoopMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationPlaybackPolicy {
+    #[default]
+    CyclePhase,
+    FrameCrossings,
+}
+impl AnimationPlaybackPolicy {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+impl From<PlaybackPolicy> for AnimationPlaybackPolicy {
+    fn from(value: PlaybackPolicy) -> Self {
+        match value {
+            PlaybackPolicy::CyclePhase => Self::CyclePhase,
+            PlaybackPolicy::FrameCrossings => Self::FrameCrossings,
+        }
+    }
+}
+impl From<AnimationPlaybackPolicy> for PlaybackPolicy {
+    fn from(value: AnimationPlaybackPolicy) -> Self {
+        match value {
+            AnimationPlaybackPolicy::CyclePhase => Self::CyclePhase,
+            AnimationPlaybackPolicy::FrameCrossings => Self::FrameCrossings,
+        }
+    }
+}
+
+fn is_zero_event_layer(layer: &u32) -> bool {
+    *layer == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnimationActionDocument {
@@ -195,6 +228,12 @@ pub struct AnimationActionDocument {
     pub time_scale: f32,
     pub weight: f32,
     pub loop_mode: AnimationLoopMode,
+    #[serde(default, skip_serializing_if = "AnimationPlaybackPolicy::is_default")]
+    pub playback_policy: AnimationPlaybackPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_zero_event_layer")]
+    pub event_layer: u32,
     pub enabled: bool,
     pub paused: bool,
 }
@@ -209,6 +248,9 @@ impl AnimationActionDocument {
             time_scale: 1.0,
             weight: 1.0,
             loop_mode: AnimationLoopMode::Loop,
+            playback_policy: AnimationPlaybackPolicy::default(),
+            loop_limit: None,
+            event_layer: 0,
             enabled: true,
             paused: false,
         }
@@ -617,6 +659,7 @@ impl AnimationDocument {
                 bone_paths: Vec::new(),
             };
             let mut indices = HashMap::new();
+            let mut pause_after_initial_pose = Vec::new();
             for (name, data) in &player.actions {
                 let mut clip = self.clips[&data.clip].to_runtime()?;
                 // An action's explicit name is independent of the shared clip's label.
@@ -648,26 +691,47 @@ impl AnimationDocument {
                 action.time = data.start_time;
                 action.time_scale = data.time_scale;
                 action.loop_mode = data.loop_mode.into();
+                let playback_policy = data.playback_policy.into();
+                let sample_paused = data.enabled
+                    && playback_policy == PlaybackPolicy::FrameCrossings
+                    && action.loop_mode != LoopMode::PingPong;
+                action.set_playback_policy(playback_policy);
+                // The runtime can keep a zero limit when switching policies.
+                if playback_policy == PlaybackPolicy::CyclePhase && data.loop_limit == Some(0) {
+                    action.set_playback_policy(PlaybackPolicy::FrameCrossings);
+                    action.set_loop_limit(Some(0));
+                    action.set_playback_policy(playback_policy);
+                } else {
+                    action.set_loop_limit(data.loop_limit);
+                }
+                action.event_layer = data.event_layer;
                 let handle = mixer.add_action(action);
                 if data.enabled {
                     mixer.play(name);
-                    mixer
+                    let control = mixer
                         .get_control(handle)
                         .expect("new action")
                         .set_time(data.start_time)
                         .set_time_scale(data.time_scale)
                         .set_weight(data.weight)
                         .set_loop_mode(data.loop_mode.into());
+                    if sample_paused {
+                        // Sample the authored pose without counting its end as a crossing.
+                        control.pause();
+                    }
+                }
+                if sample_paused != data.paused {
+                    pause_after_initial_pose.push((handle, data.paused));
                 }
             }
             mixer.set_rig(rig);
             mixer.update(0.0, scene);
-            // Paused startup keeps the evaluated start pose, rather than the rest pose.
-            for (name, data) in &player.actions {
-                if data.paused
-                    && let Some(control) = mixer.action(name)
-                {
+            for (handle, paused) in pause_after_initial_pose {
+                let control = mixer.get_control(handle).expect("new action");
+                if paused {
                     control.pause();
+                } else {
+                    control.resume();
                 }
             }
             scene.animation_mixers.insert(nodes[root], mixer);
@@ -851,6 +915,9 @@ impl AnimationDocument {
                         time_scale: action.time_scale,
                         weight: action.weight,
                         loop_mode: action.loop_mode.into(),
+                        playback_policy: action.playback_policy().into(),
+                        loop_limit: action.loop_limit(),
+                        event_layer: action.event_layer,
                         enabled: prior_action.map_or(action.enabled, |a| a.enabled),
                         paused: prior_action.map_or(action.paused, |a| a.paused),
                     },

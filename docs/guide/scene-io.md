@@ -276,9 +276,9 @@ File APIs are for native filesystems. Document parsing and instantiation can als
 
 ### Upgrading older scenes
 
-The current writer saves **scene v11**. Supported v1–v10 documents are upgraded when read. This preserves logical IDs and keeps the existing native animation references available to the file reader. Terrain instances first appeared in v9, explicit world origins in v10, and terrain prototype `content_bindings` in v11. Both parsing entry points check the incoming version against its allowed fields before upgrading. Native resources such as `.myth-geometry`, `.myth-image`, `.myth-animation` and `.myth-gaussian` have separate format versions.
+The current writer saves **scene v12**. Supported v1–v11 documents are upgraded when read. This preserves logical IDs and keeps the existing native animation references available to the file reader. Terrain instances first appeared in v9, explicit world origins in v10, and terrain prototype `content_bindings` in v11. Version 12 adds exact local affine transforms and action playback settings. Both parsing entry points check the incoming version against its allowed fields before upgrading. Native resources such as `.myth-geometry`, `.myth-image`, `.myth-animation` and `.myth-gaussian` have separate format versions.
 
-1. Copy the original scene or project, including each `<scene filename>.assets/` directory and any external sources it references. Keep the original for readers that only support v10 or earlier.
+1. Copy the original scene or project, including each `<scene filename>.assets/` directory and any external sources it references. Keep the original for readers that support scene v11 or earlier.
 2. Open the copy with the required loader features and registered material/behavior codecs. Load through `read_from_file` or `load_from_file` when the scene references native animation samples.
 3. Save the migrated copy and reopen it with fresh resource storage. Compare the active camera, logical IDs, material references, animation startup and terrain origin/bindings used by the scene.
 
@@ -288,7 +288,9 @@ Ordinary saves preserve editable rest poses, default morph weights, curves and s
 
 Animated nodes save their rest pose. Capture records an action's speed, weight and `LoopMode`. To change its next load's initial time, enabled or paused settings, edit startup configuration in `LoadedScene.bindings.animation`. An automatic pause after a one-shot animation ends does not change the intended startup behavior.
 
-Scene v11 represents local transforms as translation, rotation and scale. Applications using `set_node_local_affine_override` must rebuild that correction after load. Likewise, apply a runtime `PlaybackPolicy`, a finite `set_loop_limit` or an event layer to the restored action before its first update. Scene IO currently writes the underlying TRS and loop mode when these runtime overrides are present.
+Scene v12 preserves an exact local affine transform in the optional `nodes[].local_affine_override` field. The array contains 12 numbers in column-major order, with three basis columns followed by the translation column. The document keeps the underlying translation, rotation and scale separately. Clearing the override exposes the node's underlying transform, including any sampled animation pose.
+
+Each action can store a `playback_policy` (`cycle_phase` or `frame_crossings`), a `loop_limit` and an `event_layer`. If the fields are absent, the action uses `cycle_phase`, unlimited repeats for looped playback and event layer 0.
 
 GPU history, event queues, streaming page residency, renderer device configuration, GUI layout, selection and undo history are outside ordinary scene files. Application state explicitly saved by a behavior codec is restored separately.
 

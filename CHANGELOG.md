@@ -43,7 +43,7 @@ checklist for Rust, Python, and authored assets.
 - Added versioned Scene IO and project support, plus a native Editor preview.
   The Editor supports source asset import and reimport, recovery, scene
   editing, materials, behaviours, animation sequences, cameras and preview
-  outputs. Scene IO writes version 11. A reader, validation step and examples
+  outputs. Scene IO writes version 12. A reader, validation step and examples
   are available independently of the Editor through the `scene-io` feature.
 
 - Added native Terrain preview behind the `terrain` feature. It includes an
@@ -271,6 +271,11 @@ checklist for Rust, Python, and authored assets.
   in-memory GLB/glTF payloads without reopening a filesystem path.
 
 ### Fixed
+
+- Bounded animation event dispatch per mixer update when playback crosses
+  large numbers of markers or loops.
+- Preserved exact local affine overrides and per-action playback policy, loop
+  limit and event layer across Scene IO saves and reloads.
 
 - Fixed a Streamed SOG regression affecting large regions that multiplied
   physical page dispatches by logical region ownership. Physical pages are

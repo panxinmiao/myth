@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use glam::{Quat, Vec3};
+use glam::{Affine3A, Quat, Vec3};
 use myth_core::Transform;
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub const SCENE_FORMAT: &str = "myth-scene";
-pub const SCENE_VERSION: u32 = 11;
+pub const SCENE_VERSION: u32 = 12;
 
 /// Check wire-format feature introductions before an old document's version is
 /// upgraded. Both inline and file-description readers use the same contract.
@@ -19,6 +19,38 @@ pub(crate) fn validate_asset_source_versions(
     value: &serde_json::Value,
     original_version: u64,
 ) -> Result<()> {
+    if original_version < 12 {
+        let has_affine_override = value
+            .get("nodes")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|node| node.get("local_affine_override").is_some())
+            });
+        if has_affine_override {
+            return Err(SceneIoError::Invalid(
+                "local affine overrides require scene version 12".into(),
+            ));
+        }
+        let mut actions = value
+            .get("animation")
+            .and_then(|animation| animation.get("players"))
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flat_map(serde_json::Map::values)
+            .filter_map(|player| player.get("actions").and_then(serde_json::Value::as_object))
+            .flat_map(serde_json::Map::values);
+        if actions.any(|action| {
+            ["playback_policy", "loop_limit", "event_layer"]
+                .into_iter()
+                .any(|field| action.get(field).is_some())
+        }) {
+            return Err(SceneIoError::Invalid(
+                "animation playback settings require scene version 12".into(),
+            ));
+        }
+    }
     if original_version < 11
         && value
             .get("nodes")
@@ -227,6 +259,10 @@ pub struct NodeDocument {
     pub id: NodeId,
     pub name: Option<String>,
     pub transform: TransformDocument,
+    /// Exact local affine override in column-major order (three basis columns
+    /// followed by translation). The authored TRS remains available when cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_affine_override: Option<[f32; 12]>,
     pub visible: bool,
     /// Ordered children. A node has exactly one parent or appears in `roots`.
     pub children: Vec<NodeId>,
@@ -249,6 +285,7 @@ impl NodeDocument {
             id: id.into(),
             name: None,
             transform: TransformDocument::default(),
+            local_affine_override: None,
             visible: true,
             children: Vec::new(),
             mesh: None,
@@ -258,6 +295,19 @@ impl NodeDocument {
             terrain: None,
             split_primitive: false,
         }
+    }
+
+    pub(crate) fn capture_transform(&mut self, transform: &Transform) -> Result<()> {
+        self.transform = TransformDocument::from_runtime(transform)?;
+        self.local_affine_override = transform.local_affine_override().and_then(|_| {
+            // Resolve any pending TRS edit without mutating the running scene.
+            let mut evaluated = *transform;
+            evaluated.update_local_matrix();
+            evaluated
+                .local_affine_override()
+                .map(|affine| affine.to_cols_array())
+        });
+        Ok(())
     }
 }
 
@@ -370,7 +420,7 @@ impl SceneDocument {
             }
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
-        if matches!(original_version, Some(2..=10)) {
+        if matches!(original_version, Some(2..=11)) {
             value["version"] = serde_json::json!(SCENE_VERSION);
         }
         if matches!(original_version, Some(1..=5)) {
@@ -409,6 +459,17 @@ impl SceneDocument {
                 )));
             }
             node.transform.validate()?;
+            if node
+                .local_affine_override
+                .iter()
+                .flatten()
+                .any(|value| !value.is_finite())
+            {
+                return Err(SceneIoError::Invalid(format!(
+                    "non-finite local affine override on node '{}'",
+                    node.id
+                )));
+            }
             if let Some(terrain) = &node.terrain {
                 if !cfg!(feature = "terrain") {
                     return Err(SceneIoError::Unsupported(
@@ -496,7 +557,8 @@ impl SceneDocument {
             }
             let mut ancestor = Some(node.id.as_str());
             while let Some(id) = ancestor {
-                let transform = &index[id].transform;
+                let ancestor_node = index[id];
+                let transform = &ancestor_node.transform;
                 if transform.scale != [1.0; 3]
                     || transform.rotation[..3] != [0.0; 3]
                     || transform.rotation[3].abs() != 1.0
@@ -504,6 +566,16 @@ impl SceneDocument {
                     return Err(SceneIoError::Unsupported(
                         "terrain instances require translation-only ancestor transforms".into(),
                     ));
+                }
+                // Terrain placement and queries accumulate the authored TRS
+                // translation directly, before world matrix propagation.
+                if ancestor_node.local_affine_override.is_some_and(|matrix| {
+                    Affine3A::from_cols_array(&matrix)
+                        != Affine3A::from_translation(Vec3::from_array(transform.translation))
+                }) {
+                    return Err(SceneIoError::Unsupported(format!(
+                        "terrain placement requires the local affine override on '{id}' to match its authored translation"
+                    )));
                 }
                 ancestor = parents.get(id).copied();
             }

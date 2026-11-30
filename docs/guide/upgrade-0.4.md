@@ -45,7 +45,7 @@ history ownership with the actual output configuration.
 
 1. Copy the entire project, including relative source assets and import inputs.
    Open the copy in 0.4. Save, reopen and audit the references before updating
-   the working copy. Scene IO writes version 11. Older editors may reject a
+   the working copy. Scene IO writes version 12. Older editors may reject a
    document saved in the new format.
 2. For Terrain previews, retain the authored source separately from the cooked
    dataset and revalidate it after migrating the scene. Runtime-resident pages

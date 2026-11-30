@@ -66,7 +66,9 @@ The mixer supports both skeletal (skinning) and morph-target animation. The engi
 
 Give a clip timestamped `AnimationEvent` markers and consume the current update's results through `AnimationMixer::events()` or `drain_events()`. A fired event includes its authored timestamp, source index and a context containing the action, layer and playback instance. Use `EventCursor::seek` after an external time discontinuity if the skipped interval should emit no markers.
 
-`CyclePhase`, the default playback policy, retains full elapsed cycles and emits each crossed marker. An update spanning many loops does work proportional to the number of occurrences. Bound the elapsed interval passed to the mixer when resuming from a long gap, or explicitly seek. Choose `PlaybackPolicy::FrameCrossings` before playback for a source that counts at most one boundary per update. A finite `set_loop_limit` controls how many cycles or crossings a `Loop` action completes under the selected policy. When reloading from Scene IO, reapply application-owned playback policy, limit and event layer before updating the action. [Scene IO runtime settings](scene-io.md#scene-files-and-runtime-checkpoints)
+`CyclePhase`, the default playback policy, retains full elapsed cycles. Choose `PlaybackPolicy::FrameCrossings` before playback for a source that counts at most one boundary per update. A finite `set_loop_limit` controls how many cycles or crossings a `Loop` action completes under the selected policy. Scene IO v12 restores the playback policy, loop limit and event layer. [Scene IO runtime settings](scene-io.md#scene-files-and-runtime-checkpoints)
+
+A mixer delivers at most `MAX_ANIMATION_EVENTS_PER_UPDATE` (256) markers in one update, in action dispatch order and in playback order within each action. Excess markers are dropped for that update. Check `AnimationMixer::events_truncated()` to detect a drop, including after draining the events. Playback time, pose evaluation and loop completion advance normally.
 
 ## 4. Textures & Environment Maps
 

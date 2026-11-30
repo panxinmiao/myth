@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use glam::Vec3;
+use glam::{Affine3A, Vec3};
 use myth_resources::Input;
 use myth_scene_io::*;
 
@@ -70,6 +70,56 @@ fn native_scene() -> SceneDocument {
         },
     );
     document
+}
+
+#[tokio::test]
+async fn exact_local_affine_is_restored_after_sampling_the_authored_start_pose() {
+    let mut document = native_scene();
+    document
+        .animation
+        .players
+        .get_mut("root")
+        .unwrap()
+        .actions
+        .get_mut("Move")
+        .unwrap()
+        .start_time = 0.5;
+    let path =
+        std::env::temp_dir().join(format!("myth-scene-rig-{}.myth.json", uuid::Uuid::new_v4()));
+    let mut loaded = document.instantiate(std::env::temp_dir()).await.unwrap();
+    let joint = loaded.node("joint").unwrap();
+    let affine =
+        Affine3A::from_cols_array(&[1.0, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 5.0, 0.0]);
+    assert!(
+        loaded
+            .scene
+            .set_node_local_affine_override(joint, Some(affine))
+    );
+    loaded.save_to_file(&path).unwrap();
+    drop(loaded);
+
+    let mut reopened = SceneDocument::load_from_file(&path).await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let joint = reopened.node("joint").unwrap();
+    let restored = reopened.scene.node(joint).unwrap();
+    assert_eq!(restored.transform.position, Vec3::new(0.0, 2.0, 0.0));
+    assert_eq!(restored.transform.local_affine_override(), Some(affine));
+    assert_eq!(*restored.world_matrix(), affine);
+    assert_eq!(reopened.scene.rest_transforms[joint].position, Vec3::ZERO);
+    let binding = &reopened.scene.skins[reopened.node("root").unwrap()];
+    assert_eq!(
+        reopened.scene.skeleton_pool[binding.skeleton]
+            .joint_matrices
+            .read()[0],
+        glam::Mat4::from(binding.bind_matrix_inv * affine),
+    );
+
+    assert!(reopened.scene.set_node_local_affine_override(joint, None));
+    reopened.scene.update_matrix_world();
+    assert_eq!(
+        *reopened.scene.node(joint).unwrap().world_matrix(),
+        Affine3A::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+    );
 }
 
 #[tokio::test]

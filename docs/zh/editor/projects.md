@@ -138,7 +138,7 @@ myth_preview = { path = "D:/myth-engine/demo_apps/editor/crates/preview" }
 cargo run -p myth_editor --release -- "D:/OldProjects/portrait.myth-project.json"
 ```
 
-显式旧清单路径继续打开对应项目。Save 写回原清单路径，场景、源代码和文件名保持原位。项目清单仍使用 schema 1，场景格式独立演进。当前编辑器会把下一次保存的场景写成 v11。
+显式旧清单路径继续打开对应项目。Save 写回原清单路径，场景、源代码和文件名保持原位。项目清单仍使用 schema 1，场景格式独立演进。当前编辑器会把下一次保存的场景写成 v12。
 
 升级已在旧编辑器中使用的项目时，先复制整个项目、外部源资源和仍需保留的本地恢复快照。打开副本后，在 **Project Tools > Dependencies** 核对源文件，打开实际使用的每个场景再分别保存。关闭后从副本目录重开，核对清单的 SceneId 与启动项，以及保存后的动画、材质和地形绑定。给只支持 v10 或更早场景的编辑器保留升级前的备份。 [Scene IO 升级步骤](../guide/scene-io.md#升级旧场景)
 

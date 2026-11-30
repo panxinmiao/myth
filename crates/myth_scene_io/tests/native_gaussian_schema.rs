@@ -42,6 +42,43 @@ fn both_readers_upgrade_all_previous_versions_to_current() {
 }
 
 #[test]
+fn affine_overrides_and_playback_settings_require_scene_v12() {
+    let mut affine = versioned(&scene(), 11);
+    affine["nodes"][0]["local_affine_override"] =
+        serde_json::json!([1.0, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0, 12.0, 0.0, 0.0]);
+    let mut playback = versioned(&scene(), 11);
+    playback["animation"]["players"] = serde_json::json!({
+        "root": {
+            "time_scale": 1.0,
+            "enabled": true,
+            "actions": {
+                "walk": {
+                    "clip": "walk", "targets": [], "start_time": 0.0, "time_scale": 1.0,
+                    "weight": 1.0, "loop_mode": "loop", "enabled": true, "paused": false,
+                    "playback_policy": "frame_crossings", "loop_limit": 2, "event_layer": 7
+                }
+            }
+        }
+    });
+    for (value, field) in [
+        (affine, "local affine overrides"),
+        (playback, "animation playback settings"),
+    ] {
+        let json = value.to_string();
+        for error in [
+            SceneDocument::from_json(&json).unwrap_err(),
+            SceneFileDocument::from_json(&json).unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(
+                message.contains(field) && message.contains("version 12"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_gaussian_sources_cannot_claim_an_older_scene_version() {
     let document = scene();
     for version in 1..=6 {

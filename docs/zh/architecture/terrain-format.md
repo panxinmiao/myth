@@ -573,6 +573,6 @@ P9 修正 WGHT 的语义规范化：计算此摘要前移除页内全零的权�
 
 草石树页名为 `<sha256>.myth-content-cell`，manifest 为 `<sha256>.myth-content`；线性页为 `<sha256>.myth-linear-region`，manifest 为 `<sha256>.myth-linear-content`。runtime 页面真实独立读取和释放，不通过读取完整世界后筛选实例来实现流式接口。
 
-Scene IO v11 负责 terrain 实例 UUID 和内容资源绑定；应用状态文件为独立 `myth-terrain-content-state` version 1。采集/禁用集合按持久 terrain instance UUID 和内容 namespace 隔离。P6 键使用 recipe.version/hash；线性作者状态使用 manifest.version/source_sha256，ObjectId 由 namespace 和 author UUID 的固定域 SHA-256 生成。一座桥的所有 Region 片段共享一个禁用身份。来源升级不兼容时明确拒绝旧状态，应用必须显式迁移，不能静默删除记录。
+从 Scene IO v11 起，场景文件同时保存 terrain 实例 UUID 和内容资源绑定。应用状态文件为独立 `myth-terrain-content-state` version 1。采集/禁用集合按持久 terrain instance UUID 和内容 namespace 隔离。P6 键使用 recipe.version/hash；线性作者状态使用 manifest.version/source_sha256，ObjectId 由 namespace 和 author UUID 的固定域 SHA-256 生成。一座桥的所有 Region 片段共享一个禁用身份。来源升级不兼容时明确拒绝旧状态，应用必须显式迁移，不能静默删除记录。
 
 这些记录不是 HGHT 的运行时编辑层，也不会写入不可变内容页。运行快照、origin epoch、GPU handle、取消 generation、碰撞 pins 均不属于作者文件或游戏持久身份。

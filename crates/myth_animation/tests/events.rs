@@ -6,7 +6,9 @@ use glam::{Quat, Vec3};
 use myth_animation::{
     AnimationAction, AnimationClip, AnimationEvent, AnimationMixer, AnimationTarget, ClipBinding,
     EventContext, EventCursor, EventInterval, FiredEvent, InterpolationMode, KeyframeTrack,
-    LoopMode, Rig, TargetPath, Track, TrackBinding, TrackData, TrackMeta, sample_animation_events,
+    LoopMode, MAX_ANIMATION_EVENTS_PER_UPDATE, PlaybackPolicy, Rig, TargetPath, Track,
+    TrackBinding, TrackData, TrackMeta, sample_animation_events,
+    sample_animation_events_with_status,
 };
 use myth_core::{NodeHandle, Transform};
 
@@ -88,6 +90,30 @@ fn reverse_playback_keeps_traversal_order_across_loops() {
 }
 
 #[test]
+fn reverse_loop_keeps_signed_zero_marker_order() {
+    let mut out = Vec::new();
+    sample_animation_events(
+        &[
+            AnimationEvent::new(-0.0, "start"),
+            AnimationEvent::new(1.0, "end"),
+        ],
+        "attack",
+        EventInterval {
+            previous: 0.1,
+            current: -0.1,
+            duration: 1.0,
+            loop_mode: LoopMode::Loop,
+            include_start: false,
+        },
+        EventContext::default(),
+        &mut out,
+    );
+    assert_eq!(names(&out), ["end", "start"]);
+    assert!(out[0].playback_time.is_sign_positive());
+    assert!(out[1].playback_time.is_sign_negative());
+}
+
+#[test]
 fn ping_pong_samples_both_sides_and_turnaround_once() {
     assert_eq!(
         names(&sample(0.75, 2.75, LoopMode::PingPong, false)),
@@ -102,6 +128,81 @@ fn ping_pong_samples_both_sides_and_turnaround_once() {
         ["start", "hit", "end"]
     );
     assert_eq!(names(&sample(1.0, 1.5, LoopMode::PingPong, false)), ["hit"]);
+}
+
+#[test]
+fn huge_intervals_deliver_only_the_first_crossings_in_playback_order() {
+    let events = markers();
+    for mode in [LoopMode::Loop, LoopMode::PingPong] {
+        for (current, include_start) in [(1_000_000_000_000.0, true), (-1_000_000_000_000.0, false)]
+        {
+            let mut out = Vec::new();
+            let truncated = sample_animation_events_with_status(
+                &events,
+                "attack",
+                EventInterval {
+                    previous: 0.0,
+                    current,
+                    duration: 1.0,
+                    loop_mode: mode,
+                    include_start,
+                },
+                EventContext::default(),
+                &mut out,
+            );
+            assert!(truncated);
+            assert_eq!(out.len(), MAX_ANIMATION_EVENTS_PER_UPDATE);
+            let short = sample(0.0, current.signum() * 2.0, mode, include_start);
+            for (actual, expected) in out.iter().zip(&short) {
+                assert_eq!(actual.event_index, expected.event_index);
+                assert_eq!(actual.playback_time, expected.playback_time);
+            }
+            assert!(out.last().unwrap().playback_time.abs() < 256.0);
+        }
+    }
+}
+
+#[test]
+fn filling_the_budget_exactly_is_not_truncation() {
+    let mut cursor = EventCursor::default();
+    let events = [AnimationEvent::new(0.5, "hit")];
+    let context = EventContext::default();
+    let mut out = Vec::new();
+    cursor.begin(context, 0.0);
+    cursor.sample(
+        &events,
+        "attack",
+        256.0,
+        1.0,
+        LoopMode::Loop,
+        context,
+        &mut out,
+    );
+    assert_eq!(out.len(), MAX_ANIMATION_EVENTS_PER_UPDATE);
+    assert!(!cursor.events_truncated());
+    cursor.sample(
+        &events,
+        "attack",
+        513.0,
+        1.0,
+        LoopMode::Loop,
+        context,
+        &mut out,
+    );
+    assert_eq!(out.len(), 2 * MAX_ANIMATION_EVENTS_PER_UPDATE);
+    assert!(cursor.events_truncated());
+    cursor.sample(
+        &events,
+        "attack",
+        513.5,
+        1.0,
+        LoopMode::Loop,
+        context,
+        &mut out,
+    );
+    assert_eq!(out.len(), 2 * MAX_ANIMATION_EVENTS_PER_UPDATE + 1);
+    assert_eq!(out.last().unwrap().playback_time, 513.5);
+    assert!(!cursor.events_truncated());
 }
 
 #[test]
@@ -249,6 +350,71 @@ fn frame_crossing_policy_uses_single_wrap_and_half_open_event_boundaries() {
     assert_eq!(names(mixer.events()), ["end"]);
     mixer.update(0.1, &mut target);
     assert!(mixer.events().is_empty());
+}
+
+#[test]
+fn mixer_shares_the_budget_between_actions_and_playback_policies() {
+    let mut mixer = mixer();
+    let dense = mixer.add_action(AnimationAction::new(Arc::new(AnimationClip {
+        name: "dense".into(),
+        duration: 1.0,
+        tracks: vec![],
+        events: vec![AnimationEvent::new(0.25, "dense"); MAX_ANIMATION_EVENTS_PER_UPDATE],
+    })));
+    mixer
+        .get_control(dense)
+        .unwrap()
+        .set_playback_policy(PlaybackPolicy::FrameCrossings)
+        .play();
+    let trailing = mixer.add_action(AnimationAction::new(Arc::new(AnimationClip {
+        name: "trailing".into(),
+        duration: 1.0,
+        tracks: vec![],
+        events: markers(),
+    })));
+    mixer.get_control(trailing).unwrap().play();
+
+    let mut target = NoPose::default();
+    mixer.update(0.5, &mut target);
+    let events = mixer.drain_events();
+    assert_eq!(events.len(), MAX_ANIMATION_EVENTS_PER_UPDATE);
+    assert!(mixer.events_truncated());
+    assert_eq!(names(&events[..2]), ["start", "hit"]);
+    for (index, event) in events[2..].iter().enumerate() {
+        assert_eq!(event.context.action, Some(dense));
+        assert_eq!(event.event_index, index);
+    }
+    assert_eq!(mixer.get_action_by_handle(trailing).unwrap().time, 0.5);
+
+    mixer.update(0.125, &mut target);
+    assert!(mixer.events().is_empty());
+    assert!(!mixer.events_truncated());
+    assert_eq!(mixer.get_action_by_handle(dense).unwrap().time, 0.625);
+}
+
+#[test]
+fn an_extreme_action_clock_does_not_use_the_remaining_budget() {
+    let mut mixer = mixer();
+    let mut target = NoPose::default();
+    // At 2^56 seconds, an f64 clock cannot distinguish adjacent one-second cycles.
+    mixer.update(2_f32.powi(56), &mut target);
+    let trailing = mixer.add_action(AnimationAction::new(Arc::new(AnimationClip {
+        name: "trailing".into(),
+        duration: 1.0,
+        tracks: vec![],
+        events: markers(),
+    })));
+    mixer.get_control(trailing).unwrap().play();
+
+    mixer.update(16.0, &mut target);
+    assert!(mixer.events_truncated());
+    assert_eq!(mixer.events().len(), 49);
+    assert!(
+        mixer
+            .events()
+            .iter()
+            .all(|event| event.context.action == Some(trailing))
+    );
 }
 
 #[test]

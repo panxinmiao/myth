@@ -6,7 +6,8 @@ use crate::binding::{Rig, TargetPath};
 use crate::blending::{BlendEntry, FrameBlendState};
 use crate::clip::TrackData;
 use crate::events::{
-    EventContext, EventInterval, FiredEvent, sample_animation_events, sample_frame_crossing_events,
+    EventContext, EventInterval, FiredEvent, MAX_ANIMATION_EVENTS_PER_UPDATE,
+    sample_animation_events_with_limit, sample_frame_crossing_events_with_limit,
 };
 use crate::target::AnimationTarget;
 use myth_core::NodeHandle;
@@ -45,6 +46,8 @@ new_key_type! {
 ///
 /// Animation events fired during the frame are collected and can be
 /// consumed via [`drain_events`](Self::drain_events).
+/// The mixer delivers up to [`MAX_ANIMATION_EVENTS_PER_UPDATE`] markers in
+/// active action order. See [`events_truncated`](Self::events_truncated).
 pub struct AnimationMixer {
     actions: SlotMap<ActionHandle, AnimationAction>,
     name_map: FxHashMap<String, ActionHandle>,
@@ -62,6 +65,7 @@ pub struct AnimationMixer {
     blend_state: FrameBlendState,
     /// Events fired during the most recent update.
     fired_events: Vec<FiredEvent>,
+    events_truncated: bool,
     /// Node handles and transform properties animated in the previous frame.
     /// Used for exact rest-pose restoration when one influence is lost.
     animated_last_frame: Vec<(NodeHandle, u8)>,
@@ -94,6 +98,7 @@ impl AnimationMixer {
             time_scale: 1.0,
             blend_state: FrameBlendState::new(),
             fired_events: Vec::new(),
+            events_truncated: false,
             animated_last_frame: Vec::new(),
             morph_buffer: crate::values::MorphWeightData::default(),
             enabled: true,
@@ -260,6 +265,13 @@ impl AnimationMixer {
         &self.fired_events
     }
 
+    /// Whether markers were dropped during the most recent update.
+    /// This flag survives draining. Dropped markers are never replayed.
+    #[must_use]
+    pub fn events_truncated(&self) -> bool {
+        self.events_truncated
+    }
+
     /// Advances all active actions and applies blended results to the target.
     ///
     /// This is the core per-frame entry point. The update proceeds in four phases:
@@ -308,6 +320,7 @@ impl AnimationMixer {
     // An early exit must leave its last applied pose and restoration set intact.
     pub(crate) fn sample(&mut self, dt: f32, excluded: &AnimationMask) -> bool {
         self.fired_events.clear();
+        self.events_truncated = false;
         if !self.enabled {
             return false;
         }
@@ -330,7 +343,8 @@ impl AnimationMixer {
                     action.event_start_pending = false;
                 }
 
-                if !emit {
+                let remaining = MAX_ANIMATION_EVENTS_PER_UPDATE - self.fired_events.len();
+                if !emit || (remaining == 0 && self.events_truncated) {
                     continue;
                 }
 
@@ -346,21 +360,23 @@ impl AnimationMixer {
                 }
 
                 let clip = action.clip();
+                let context = EventContext {
+                    action: Some(handle),
+                    layer: action.event_layer,
+                    instance: action.playback_instance,
+                };
                 if let Some(step) = action.frame_crossing_step() {
-                    sample_frame_crossing_events(
+                    self.events_truncated |= sample_frame_crossing_events_with_limit(
                         &clip.events,
                         &clip.name,
                         step,
-                        EventContext {
-                            action: Some(handle),
-                            layer: action.event_layer,
-                            instance: action.playback_instance,
-                        },
+                        context,
                         &mut self.fired_events,
+                        remaining,
                     );
                     continue;
                 }
-                sample_animation_events(
+                self.events_truncated |= sample_animation_events_with_limit(
                     &clip.events,
                     &clip.name,
                     EventInterval {
@@ -370,12 +386,9 @@ impl AnimationMixer {
                         loop_mode: action.loop_mode,
                         include_start,
                     },
-                    EventContext {
-                        action: Some(handle),
-                        layer: action.event_layer,
-                        instance: action.playback_instance,
-                    },
+                    context,
                     &mut self.fired_events,
+                    remaining,
                 );
             }
         }

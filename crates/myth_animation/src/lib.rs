@@ -24,8 +24,9 @@ pub use binder::Binder;
 pub use binding::{ClipBinding, Rig, TargetPath, TrackBinding};
 pub use clip::{AnimationClip, Track, TrackData, TrackMeta};
 pub use events::{
-    AnimationEvent, EventContext, EventCursor, EventInterval, FiredEvent, sample_animation_events,
-    sample_frame_crossing_events,
+    AnimationEvent, EventContext, EventCursor, EventInterval, FiredEvent,
+    MAX_ANIMATION_EVENTS_PER_UPDATE, sample_animation_events, sample_animation_events_with_status,
+    sample_frame_crossing_events, sample_frame_crossing_events_with_status,
 };
 pub use mixer::{ActionHandle, AnimationMask, AnimationMixer};
 pub use system::AnimationSystem;

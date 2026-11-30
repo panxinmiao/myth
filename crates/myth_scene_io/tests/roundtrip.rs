@@ -1,6 +1,6 @@
 //! End-to-end persistence checks with fresh CPU asset servers; no GPU is created.
 
-use glam::{Vec3, Vec4};
+use glam::{Affine3A, Vec3, Vec4};
 use myth_resources::Material;
 use myth_scene::{CallbackLogic, Camera, Light, Node, Scene};
 use myth_scene_io::{
@@ -95,6 +95,91 @@ fn static_scene() -> SceneDocument {
 
 fn node<'a>(document: &'a SceneDocument, id: &str) -> &'a NodeDocument {
     document.nodes.iter().find(|node| node.id == id).unwrap()
+}
+
+#[tokio::test]
+async fn exact_local_affine_survives_save_reopen_with_authored_trs() {
+    let path = std::env::temp_dir().join(format!("myth-scene-{}.myth.json", uuid::Uuid::new_v4()));
+    let mut loaded = static_scene()
+        .instantiate(std::env::temp_dir())
+        .await
+        .unwrap();
+    let handle = loaded.node("mesh-a").unwrap();
+    let authored = loaded.scene.node(handle).unwrap().transform;
+    loaded.scene.rest_transforms.insert(handle, authored);
+    loaded.scene.edit_node_transform(handle, |transform| {
+        transform.position = Vec3::splat(4.0);
+    });
+    let affine =
+        Affine3A::from_cols_array(&[1.0, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0, 12.0, 2.0, 3.0]);
+    assert!(
+        loaded
+            .scene
+            .set_node_local_affine_override(handle, Some(affine))
+    );
+    loaded.save_to_file(&path).unwrap();
+    drop(loaded);
+
+    let mut reopened = SceneDocument::load_from_file(&path).await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let snapshot = reopened.snapshot().unwrap();
+    let saved_node = node(&snapshot, "mesh-a");
+    assert_eq!(
+        saved_node.local_affine_override,
+        Some(affine.to_cols_array())
+    );
+    assert_eq!(saved_node.transform.translation, [1.0, 2.0, 3.0]);
+
+    let handle = reopened.node("mesh-a").unwrap();
+    let restored = reopened.scene.node(handle).unwrap();
+    assert_eq!(restored.transform.local_affine_override(), Some(affine));
+    assert_eq!(
+        *restored.world_matrix(),
+        Affine3A::from_translation(Vec3::new(10.0, 0.0, 0.0)) * affine,
+    );
+
+    assert!(reopened.scene.set_node_local_affine_override(handle, None));
+    reopened.scene.update_matrix_world();
+    assert_eq!(
+        *reopened.scene.node(handle).unwrap().world_matrix(),
+        Affine3A::from_translation(Vec3::new(11.0, 2.0, 3.0)),
+    );
+    assert_eq!(
+        node(&reopened.snapshot().unwrap(), "mesh-a").local_affine_override,
+        None
+    );
+
+    assert!(
+        reopened
+            .scene
+            .set_node_local_affine_override(handle, Some(affine))
+    );
+    reopened.scene.edit_node_transform(handle, |transform| {
+        transform.position += Vec3::X;
+    });
+    assert_eq!(
+        node(&reopened.snapshot().unwrap(), "mesh-a").local_affine_override,
+        None
+    );
+}
+
+#[test]
+fn scene_document_rejects_non_finite_local_affine() {
+    let mut document = SceneDocument::new();
+    document.nodes.push(NodeDocument::new("node"));
+    document.roots.push("node".into());
+    for component in 0..12 {
+        let mut affine = Affine3A::IDENTITY.to_cols_array();
+        affine[component] = f32::INFINITY;
+        document.nodes[0].local_affine_override = Some(affine);
+        assert!(
+            document
+                .to_json()
+                .unwrap_err()
+                .to_string()
+                .contains("non-finite local affine override")
+        );
+    }
 }
 
 #[tokio::test]

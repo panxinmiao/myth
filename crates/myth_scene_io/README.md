@@ -1,6 +1,6 @@
 # Myth scene persistence
 
-`myth_scene_io` implements version 11 of Myth's authored scene document and upgrades supported v1–v10 files on read. The crate provides a CPU-side save/load boundary shared by applications and Myth Editor. Terrain sources and instances first appeared in v9, world origins in v10, and terrain prototype geometry/material bindings in v11.
+`myth_scene_io` implements version 12 of Myth's authored scene document and upgrades supported v1–v11 files on read. The crate provides a CPU-side save/load boundary shared by applications and Myth Editor. Terrain sources and instances first appeared in v9, world origins in v10, and terrain prototype geometry/material bindings in v11.
 
 The umbrella crate exposes it as `myth::scene_io` when `scene-io` is enabled. The existing `gltf`, `3dgs`, `terrain`, `http` and `debug_view` features forward to the optional crate without enabling `scene-io` themselves. Direct users of `myth_scene_io` select those features on this crate; its default feature set is empty.
 
@@ -8,7 +8,7 @@ For source-file references, creating scenes from scratch and the difference betw
 
 ## Document and runtime
 
-`SceneDocument` contains `format: "myth-scene"`, `version: 11`, ordered nodes and roots, an active-camera ID, scene settings, `world_origin`, animation, behaviors, world markers and a typed map of logical asset IDs. Nodes store local TRS, names, visibility, ordered children and supported components. Rotations are unit XYZW quaternions. Angles use radians unless explicitly named otherwise. Loading rebuilds runtime node/resource handles and transient component UUIDs and preserves authored terrain instance UUIDs.
+`SceneDocument` contains `format: "myth-scene"`, `version: 12`, ordered nodes and roots, an active-camera ID, scene settings, `world_origin`, animation, behaviors, world markers and a typed map of logical asset IDs. Nodes store local TRS, optional exact local affine overrides, names, visibility, ordered children and supported components. Rotations are unit XYZW quaternions. Angles use radians unless explicitly named otherwise. Loading rebuilds runtime node/resource handles and transient component UUIDs and preserves authored terrain instance UUIDs.
 
 `document.instantiate(asset_base).await` validates the document and returns an isolated `LoadedScene` containing `scene`, `assets` and `bindings`. Failure does not replace an application's active scene. Keep the returned scene, asset server and bindings together: handles belong to that resource storage, and bindings retain the source provenance needed for later saves.
 
@@ -154,7 +154,7 @@ Save As materializes native resources beside the new scene, keeps remaining refe
 
 Unknown document versions or fields, invalid references, malformed hierarchies and nonfinite authored values fail explicitly. Both document readers check feature introduction versions before upgrading. `SceneDocument::from_json` accepts inline animation. Disk files containing native animation references use `SceneFileDocument` with hydration, `read_from_file` or `load_from_file`.
 
-Scene capture saves local TRS and the authored animation startup settings. If an application installs an exact affine override, a finite action limit, a runtime playback policy or an animation event layer, it must reapply those settings when reconstructing the runtime.
+Scene capture saves local TRS, optional exact local affine overrides, and authored animation startup settings. In v12, action settings include playback policy, loop limit and event layer. Loading starts actions from their authored startup state.
 
 `TextureDocument::Lut { uri }` loads external `.cube` or engine baked `.bin` color grading tables as linear 3D textures. Bind its logical ID to `settings.tone_mapping.lut_texture`; contribution remains an independent authored value. Snapshot/Save As preserve and rebase the source URI without rewriting the LUT. Built-in material slots and marker atlases require 2D textures, environment/star sources accept 2D or cube views, and tone mapping requires a 3D LUT; mismatched bindings fail before source loading. Custom material codecs keep their own shader binding contract.
 

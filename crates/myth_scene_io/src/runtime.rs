@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use glam::Affine3A;
 use myth_assets::AssetServer;
 use myth_core::NodeHandle;
 use myth_resources::Mesh;
@@ -8,7 +9,7 @@ use myth_scene::Scene;
 
 use crate::{
     AssetDocument, AssetId, CameraDocument, LightDocument, MeshDocument, NodeDocument, NodeId,
-    ResolvedAssets, Result, SceneDocument, SceneIoError, SceneSettingsDocument, TransformDocument,
+    ResolvedAssets, Result, SceneDocument, SceneIoError, SceneSettingsDocument,
     resolve_assets_with_codecs, snapshot_assets_with_codecs,
 };
 
@@ -120,6 +121,7 @@ impl LoadedScene {
             .set_initial_world_origin(origin)
             .map_err(|error| SceneIoError::Invalid(error.to_string()))?;
         let mut nodes = BTreeMap::new();
+        let mut affine_overrides = Vec::new();
         // Allocate every identity before resolving hierarchy/component references.
         for item in &document.nodes {
             let handle = scene.create_node();
@@ -128,6 +130,9 @@ impl LoadedScene {
             }
             let authored = item.transform.to_runtime()?;
             scene.edit_node_transform(handle, |transform| *transform = authored);
+            if let Some(matrix) = &item.local_affine_override {
+                affine_overrides.push((handle, matrix, &item.id));
+            }
             scene.edit_node(handle).set_visible(item.visible);
             nodes.insert(item.id.clone(), handle);
         }
@@ -215,6 +220,21 @@ impl LoadedScene {
         document
             .animation
             .instantiate(&mut scene, &assets, &nodes)?;
+        if !affine_overrides.is_empty() {
+            // Sampling the initial animation pose may edit TRS. Apply the exact
+            // corrections afterward so their fallback is the initialized pose.
+            for (handle, matrix, id) in affine_overrides {
+                if !scene
+                    .set_node_local_affine_override(handle, Some(Affine3A::from_cols_array(matrix)))
+                {
+                    return Err(SceneIoError::Invalid(format!(
+                        "failed to restore local affine override on node '{id}'"
+                    )));
+                }
+            }
+            scene.update_matrix_world();
+            scene.update_skeletons();
+        }
         scene.replace_world_marker_batches(
             document
                 .world_markers
@@ -443,7 +463,7 @@ pub fn capture_scene(
         }
         let mut item = NodeDocument::new(id_for(handle)?);
         item.name = scene.name(handle).map(str::to_owned);
-        item.transform = TransformDocument::from_runtime(&node.transform)?;
+        item.capture_transform(&node.transform)?;
         if let Some(authored) = document.animation.authored_transform(&item.id) {
             item.transform.clone_from(authored);
         }

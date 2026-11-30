@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use myth_animation::PlaybackPolicy;
 use myth_resources::Input;
 use myth_scene_io::*;
 
@@ -279,6 +280,77 @@ async fn loaded_save_defaults_to_native_and_save_as_is_independently_loadable() 
         reopened.snapshot().unwrap().animation.players,
         document.animation.players
     );
+}
+
+#[tokio::test]
+async fn loaded_save_preserves_action_settings_without_playback_progress() {
+    let directory = Directory::new();
+    let mut document = scene();
+    document
+        .animation
+        .players
+        .get_mut("root")
+        .unwrap()
+        .actions
+        .get_mut("Move")
+        .unwrap()
+        .start_time = 1.0;
+    let mut loaded = document.instantiate(&directory.0).await.unwrap();
+    let root = loaded.node("root").unwrap();
+    let mixer = loaded.scene.animation_mixers.get_mut(root).unwrap();
+    mixer
+        .action("Move")
+        .unwrap()
+        .set_time(0.5)
+        .set_playback_policy(PlaybackPolicy::FrameCrossings)
+        .set_loop_limit(Some(2))
+        .set_event_layer(7);
+    mixer
+        .action("Alias")
+        .unwrap()
+        .set_playback_policy(PlaybackPolicy::FrameCrossings)
+        .set_loop_limit(Some(0))
+        .set_event_layer(9);
+    let input = Input::default();
+    loaded.scene.update(&input, 0.875);
+    let mixer = &loaded.scene.animation_mixers[root];
+    assert_eq!(mixer.get_action("Move").unwrap().completed_crossings(), 1);
+    assert_eq!(mixer.events().len(), 1);
+
+    let path = directory.0.join("playback.mythscene");
+    loaded.save_to_file(&path).unwrap();
+    let mut reopened = SceneDocument::load_from_file(&path).await.unwrap();
+    let root = reopened.node("root").unwrap();
+    let mixer = &reopened.scene.animation_mixers[root];
+    let action = mixer.get_action("Move").unwrap();
+    assert_eq!(action.playback_policy(), PlaybackPolicy::FrameCrossings);
+    assert_eq!(action.loop_limit(), Some(2));
+    assert_eq!(action.event_layer, 7);
+    assert_eq!(action.completed_crossings(), 0);
+    assert!((action.time - 1.0).abs() < f32::EPSILON);
+    assert!(mixer.events().is_empty());
+    let alias = mixer.get_action("Alias").unwrap();
+    assert_eq!(alias.playback_policy(), PlaybackPolicy::FrameCrossings);
+    assert_eq!(alias.loop_limit(), Some(0));
+    assert_eq!(alias.event_layer, 9);
+    assert!(!alias.enabled && alias.is_finished());
+
+    reopened.scene.update(&input, 0.125);
+    let mixer = &reopened.scene.animation_mixers[root];
+    let action = mixer.get_action("Move").unwrap();
+    assert_eq!(action.completed_crossings(), 1);
+    assert!(!action.is_finished());
+    reopened.scene.update(&input, 0.25);
+    let events = reopened.scene.animation_mixers[root].events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].name, "quarter");
+    assert_eq!(events[0].context.layer, 7);
+    reopened.scene.update(&input, 0.625);
+    let action = reopened.scene.animation_mixers[root]
+        .get_action("Move")
+        .unwrap();
+    assert_eq!(action.completed_crossings(), 2);
+    assert!(action.is_finished());
 }
 
 #[test]

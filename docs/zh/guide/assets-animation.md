@@ -66,7 +66,9 @@ if let Some(mixer) = scene.animation_mixers.get_mut(root) {
 
 给片段添加带时间戳的 `AnimationEvent`，用 `AnimationMixer::events()` 查看本次更新的事件，或用 `drain_events()` 取出它们。事件含作者时间、原始索引和播放上下文。应用可用上下文中的动作、层和播放实例区分来源。外部时钟发生跳转时，若不想补发跳过的事件，可用 `EventCursor::seek` 建立新起点。
 
-默认 `CyclePhase` 保留完整周期并发出经过的每次事件。一次更新跨越大量周期时，工作量随事件次数增长。长时间挂起后应限定传给混合器的时间跨度，或显式跳转。源播放器若规定每次更新最多计一次越界，可在播放前选择 `PlaybackPolicy::FrameCrossings`。`set_loop_limit` 按所选策略限制 `Loop` 动作的周期数或越界次数。从 Scene IO 重载后，应用应在动作首次更新前重新设置运行时策略、次数上限和事件层。 [Scene IO 保存范围](scene-io.md#场景文件与运行时检查点)
+默认 `CyclePhase` 保留完整周期。源播放器若规定每次更新最多计一次越界，可在播放前选择 `PlaybackPolicy::FrameCrossings`。`set_loop_limit` 按所选策略限制 `Loop` 动作的周期数或越界次数。Scene IO v12 会恢复播放策略、循环上限和事件层。 [Scene IO 保存范围](scene-io.md#场景文件与运行时检查点)
+
+每个混合器单次更新最多发出 `MAX_ANIMATION_EVENTS_PER_UPDATE`（256）个标记。事件按动作派发顺序发出，同一动作内按播放方向排序。超出的标记在当次更新丢弃，播放时间、姿态求值和循环完成状态照常推进。可用 `AnimationMixer::events_truncated()` 检查是否丢弃了标记，取走事件后仍可查询。
 
 ## 4. 纹理与环境贴图
 

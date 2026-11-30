@@ -142,7 +142,7 @@ impl SceneFileDocument {
                     .map(|(id, clip)| (id.clone(), StoredClip::Inline(clip.clone())))
                     .collect(),
             )
-        } else if matches!(version, 4..=10) {
+        } else if matches!(version, 4..=11) {
             let mut value: serde_json::Value = serde_json::from_str(json)?;
             crate::document::validate_asset_source_versions(&value, u64::from(version))?;
             if version <= 5 {

@@ -99,7 +99,7 @@ impl SceneDocument {
             }
             let mut node = NodeDocument::new(node_id(index));
             node.name.clone_from(&source.name);
-            node.transform = TransformDocument::from_runtime(&source.transform)?;
+            node.capture_transform(&source.transform)?;
             node.children = source
                 .children_indices
                 .iter()
