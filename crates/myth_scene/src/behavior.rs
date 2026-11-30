@@ -539,11 +539,11 @@ impl Scene {
                     self.stop_behavior(instance, input);
                     continue;
                 }
-            }
-            if self.behaviors.suppresses(&instance.metadata.id)
-                || !self.behavior_owner_exists(instance.metadata.owner)
-            {
-                continue;
+                if self.behaviors.suppresses(&instance.metadata.id)
+                    || !self.behavior_owner_exists(instance.metadata.owner)
+                {
+                    continue;
+                }
             }
             // Refresh once before Update; Start may itself have edited transforms.
             self.refresh_behavior_world_matrices();

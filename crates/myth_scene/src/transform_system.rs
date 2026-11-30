@@ -276,32 +276,19 @@ fn update_from_stack(
     let mut stats = TransformUpdateStats::default();
     while let Some((node_handle, parent_world_matrix, parent_changed)) = stack.pop() {
         stats.visited_nodes += 1;
-        // --- Phase 1: Mutable borrow, handle update logic ---
-        let (current_world, world_needs_update) = {
-            let Some(node) = nodes.get_mut(node_handle) else {
-                continue;
-            };
-
-            let world_needs_update =
-                update_node(node, parent_world_matrix, parent_changed, &mut stats);
-            if world_needs_update {
-                on_propagated(node_handle);
-                if let Some(camera) = cameras.get_mut(node_handle) {
-                    camera.update_view_projection(&node.transform.world_matrix);
-                }
-            }
-
-            (node.transform.world_matrix, world_needs_update)
+        let Some(node) = nodes.get_mut(node_handle) else {
+            continue;
         };
-        // Closure/scope ends here, `node`'s mutable borrow lifetime ends
-
-        // --- Phase 2: Immutable borrow, efficiently collect child nodes ---
-        // [Fix] Move lookup outside the loop, only perform one SlotMap lookup
-        if let Some(node) = nodes.get(node_handle) {
-            // Directly iterate over slice, no need for repeated get
-            for &child_handle in node.children.iter().rev() {
-                stack.push((child_handle, current_world, world_needs_update));
+        let world_needs_update = update_node(node, parent_world_matrix, parent_changed, &mut stats);
+        let current_world = node.transform.world_matrix;
+        if world_needs_update {
+            on_propagated(node_handle);
+            if let Some(camera) = cameras.get_mut(node_handle) {
+                camera.update_view_projection(&current_world);
             }
+        }
+        for &child in node.children.iter().rev() {
+            stack.push((child, current_world, world_needs_update));
         }
     }
     stats
@@ -380,19 +367,15 @@ pub(crate) fn settle_previous_subtrees_with_scratch(
     let mut stats = TransformUpdateStats::default();
 
     while let Some(handle) = stack.pop() {
-        {
-            let Some(node) = nodes.get_mut(handle) else {
-                continue;
-            };
-            stats.visited_nodes += 1;
-            if node.transform.previous_world_matrix != node.transform.world_matrix {
-                node.transform.previous_world_matrix = node.transform.world_matrix;
-                stats.settled_previous_matrices += 1;
-            }
+        let Some(node) = nodes.get_mut(handle) else {
+            continue;
+        };
+        stats.visited_nodes += 1;
+        if node.transform.previous_world_matrix != node.transform.world_matrix {
+            node.transform.previous_world_matrix = node.transform.world_matrix;
+            stats.settled_previous_matrices += 1;
         }
-        if let Some(node) = nodes.get(handle) {
-            stack.extend(node.children.iter().rev().copied());
-        }
+        stack.extend(node.children.iter().rev().copied());
     }
 
     stats

@@ -341,9 +341,9 @@ impl TransformUpdateState {
             return (examined, parent_links_examined);
         }
         self.dirty_roots.truncate(write);
-
-        self.dirty_root_set.clear();
-        self.dirty_root_set.extend(self.dirty_roots.iter().copied());
+        // Settlement tests subtree coverage. Every discarded candidate still
+        // belongs to a retained root, so the original index answers it exactly.
+        // Both collections are cleared after propagation.
         (examined, parent_links_examined)
     }
 
@@ -2392,6 +2392,15 @@ impl Scene {
         {
             self.transform_update_state.full_traversal_required = true;
         }
+        if !settle_previous
+            && !self.transform_update_state.full_traversal_required
+            && self.transform_update_state.dirty_roots.is_empty()
+        {
+            return transform_system::TransformUpdateStats {
+                retained_bytes: self.transform_update_state.estimated_retained_bytes(),
+                ..Default::default()
+            };
+        }
 
         let mut untracked_hierarchy = false;
         for &handle in &self.transform_update_state.dirty_roots {
@@ -2426,13 +2435,6 @@ impl Scene {
             dirty_root_parent_links_examined,
             ..Default::default()
         };
-        if !settle_previous
-            && !self.transform_update_state.full_traversal_required
-            && self.transform_update_state.dirty_roots.is_empty()
-        {
-            stats.retained_bytes = self.transform_update_state.estimated_retained_bytes();
-            return stats;
-        }
         let preparation = &mut self.render_preparation;
         let has_skin_dependencies = !preparation.skin_layout.palettes_by_node.is_empty();
         let mut on_propagated = |node| {
