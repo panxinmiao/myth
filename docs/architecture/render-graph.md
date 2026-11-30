@@ -157,6 +157,34 @@ a new identity while retaining `GraphStorage` capacities. `FrameArena` does not
 run destructors for pass payloads, so a `PassNode` may contain frame borrows and
 `Copy`/no-`Drop` data, but not values that require destruction.
 
+### Diagnose missing work and measure frame cost
+
+After a render attempt, inspect `Renderer::latest_rdg_diagnostics()`. Record
+`attempt_id()`, `outcome()`, `phase()`, `live_passes()`, and
+`queue_submitted()` together. Zero-sized and uninitialized renderer calls
+leave the previous snapshot in place. For a window, `presented()` records a
+separate surface operation. GPU completion requires separate GPU timing or
+readback evidence.
+
+- A declared pass that was removed by DPE needs a consumer of its output or
+  a real externally observable effect declared with `mark_side_effect`.
+  `prepare` and `execute` run only for live passes.
+- An application hook that depends on submitted work can use
+  `after_submit`. Queue acceptance is irreversible. When the outcome is
+  `PostSubmitPublicationFailed`, GPU work already ran or is queued while the
+  affected logical history or cache may need recovery.
+- When comparing GPU-driven variants, log which submission family actually
+  used which backend. `GpuDrivenMode::Off` is the default CPU-direct path.
+  `Auto` can choose different backends for different cohorts and views, and
+  `Required` reports unsupported cases as failed attempts.
+
+For profiling builds, enable `rdg_bench_support`. Compare CPU phase times
+from `phase_elapsed_ns()` separately from the asynchronous device timestamp
+samples in `latest_rdg_gpu_timings()`. GPU sampling is disabled by default
+and depends on adapter support. Match samples by their frame identity and
+record skipped attempts separately from completed frames. Keep settings,
+scene, resolution, and device fixed when comparing revisions.
+
 ## 3. Dynamic Topology Visualization
 
 Myth can dump the current render graph topology at runtime. The diagram below

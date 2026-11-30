@@ -7,6 +7,9 @@ experimental. MGS `0.13` is the wire schema for the MGS 1.0 Freeze Candidate.
 Gaussian Package `0.17` and Myth Collision Stream (MCS) `0.1` are also pre-release
 formats.
 
+See the [0.3 → 0.4 upgrade guide](docs/guide/upgrade-0.4.md) for a migration
+checklist for Rust, Python, and authored assets.
+
 ### Major Changes
 
 - Added a temporary Safari/WebKit WebGPU upload compatibility path. Affected
@@ -29,6 +32,24 @@ formats.
     Gaussian-instance changes incrementally; materials use asset epochs and
     snapshots, while cameras and lights remain per-frame extracted. Transform
     settlement is now linear in the affected scene work.
+
+- Added a three-stage frame pipeline that publishes a SceneFrame and a
+  renderer-owned RenderWorldFrame before submitting a view. Multiple views
+  can share published scene inputs and retain their own camera, output,
+  sorting and temporal history. Synchronous frame scheduling remains the
+  default. Native frame pipelining, parallel scene work, optional background
+  pipeline creation and the driver pipeline cache have explicit controls.
+
+- Added versioned Scene IO and project support, plus a native Editor preview.
+  The Editor supports source asset import and reimport, recovery, scene
+  editing, materials, behaviours, animation sequences, cameras and preview
+  outputs. Scene IO writes version 11. A reader, validation step and examples
+  are available independently of the Editor through the `scene-io` feature.
+
+- Added native Terrain preview behind the `terrain` feature. It includes an
+  offline cooker, validated paged runtime assets, streaming and LOD, collision
+  and origin shifting, PBR layers, and terrain-authored vegetation, roads and
+  water. The Editor can validate and cook candidate edits before applying them.
 
 - Added experimental, opt-in GPU-driven mesh submission through
   `GpuDrivenMode::{Off, Auto, Required}`. `Off` remains the default; `Auto`
@@ -171,6 +192,15 @@ formats.
   and regenerate their digests from the source inputs.
 - `AssetStorage::global_version()` now returns `u64` instead of `u32`; update
   explicit type annotations that store this mutation epoch.
+- Manual consumers of `ExtractedScene` use `RenderRows` and
+  `previous_world_matrix(index)`. Keep a stable `ViewId` per output that
+  owns temporal history. `Prefab::animations` uses shared
+  `Arc<AnimationClip>` values.
+- `MaterialSettings` adds `blend_state`. Update exhaustive struct literals
+  or start from `Default::default()` before overriding relevant fields.
+- Python `render_and_record` uses only the output submitted by the current
+  call. A missing recordable frame or an output-size mismatch produces
+  `RuntimeError` instead of reusing a previous frame.
 
 ### Feature Flags
 
@@ -182,6 +212,10 @@ formats.
   deadlock detector; it is no longer enabled implicitly.
 - `rdg_bench_support` enables benchmark-only RenderGraph/Gaussian diagnostics
   and validation readbacks without adding them to shipping builds.
+- `scene-io` and `terrain` opt into their respective SDK components.
+- `parallel_animation` and `parallel_transforms` expose optional native
+  parallel scene stages. `driver_pipeline_cache` exposes the driver cache
+  path. Use the runtime controls to enable them.
 
 ### Refactored / Changed
 
@@ -204,6 +238,12 @@ formats.
 
 ### Added
 
+- Added LTC rectangular area lights and optional area-light shadows, and
+  introduced PCSS soft shadows for supported light types. Added Bistro as a
+  desktop lighting and temporal-quality scene with external assets.
+- Added animation frame-crossing events, action phase and finite-loop
+  controls, exact affine node transforms, shared material buffers, explicit
+  blend state, and custom depth, shadow and transparency controls.
 - Added `Camera::screen_ray` and `Scene::raycast` for scene-authoritative CPU
   picking of CPU-readable static triangle meshes, including exact or
   bounds-only results and explicit limitation flags. Gaussian content has a

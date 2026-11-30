@@ -77,7 +77,33 @@ def on_update(ctx: myth.Engine, frame: myth.FrameState):
 app.run()
 ```
 
-## 4. Use Cases
+## 4. Record headless output
+
+Use one recording session per output size and pixel format. Create a scene and set its active camera before the first capture. If you have installed a fullscreen post pass on the renderer, the recorded image includes the effect.
+
+```python
+import myth
+
+with myth.Renderer() as renderer:
+    renderer.init_headless(320, 180)
+    scene = renderer.create_scene()
+    scene.active_camera = scene.add_camera(myth.PerspectiveCamera(fov=45, near=0.1))
+    renderer.start_recording()
+
+    for _ in range(60):
+        renderer.render_and_record(dt=1 / 60)
+        while (frame := renderer.try_pull_frame()) is not None:
+            consume(frame["frame_index"], frame["pixels"])
+
+    for frame in renderer.flush_recording():
+        consume(frame["frame_index"], frame["pixels"])
+```
+
+Supply `consume` to write or encode the packed pixels. Each successful capture gets a zero-based index. In 0.4, `render_and_record()` raises `RuntimeError` when the current call submits no output, for example if the scene has no active camera or the target size is zero. A skipped output adds no recording index. The simulation can still advance before the error, so keep your simulation clock and recording index separate.
+
+Drain frames regularly to limit completed-frame memory and backpressure. Call `flush_recording()` before resizing or changing format, and start a new session at the new size. Flush before disposing if you need pending pixels.
+
+## 5. Use Cases
 
 - **Science & data visualization:** Embed high-performance 3D rendering inside the Python ecosystem (NumPy / data pipelines).
 - **Rapid prototyping:** Iterate on scene layout, camera, and lighting without compilation.

@@ -1,6 +1,6 @@
 # Myth scene persistence
 
-`myth_scene_io` implements version 10 of Myth's authored scene document, with version 1–9 file migration. Version 3 introduced native geometry/image files; version 4 added native animation sample files, version 5 external 3D LUT references, version 6 explicit behavior identities and execution settings, version 7 native Gaussian sources, version 8 animation sequences, version 9 terrain sources and instances, and version 10 world origins. It provides a CPU-side save/load boundary shared by applications and the editor, without requiring a window, renderer or GPU.
+`myth_scene_io` implements version 11 of Myth's authored scene document and upgrades supported v1–v10 files on read. The crate provides a CPU-side save/load boundary shared by applications and Myth Editor. Terrain sources and instances first appeared in v9, world origins in v10, and terrain prototype geometry/material bindings in v11.
 
 The umbrella crate exposes it as `myth::scene_io` when `scene-io` is enabled. The existing `gltf`, `3dgs`, `terrain`, `http` and `debug_view` features forward to the optional crate without enabling `scene-io` themselves. Direct users of `myth_scene_io` select those features on this crate; its default feature set is empty.
 
@@ -8,7 +8,7 @@ For source-file references, creating scenes from scratch and the difference betw
 
 ## Document and runtime
 
-`SceneDocument` contains `format: "myth-scene"`, `version: 10`, ordered nodes and roots, an active-camera ID, scene settings, `world_origin`, animation, behaviors, world markers and a typed map of logical asset IDs. Nodes store local TRS, names, visibility, ordered children and supported components. Rotations are unit XYZW quaternions; angles use radians unless explicitly named otherwise. Runtime node/resource handles and transient component UUIDs are reconstructed; authored terrain instance UUIDs are preserved.
+`SceneDocument` contains `format: "myth-scene"`, `version: 11`, ordered nodes and roots, an active-camera ID, scene settings, `world_origin`, animation, behaviors, world markers and a typed map of logical asset IDs. Nodes store local TRS, names, visibility, ordered children and supported components. Rotations are unit XYZW quaternions. Angles use radians unless explicitly named otherwise. Loading rebuilds runtime node/resource handles and transient component UUIDs and preserves authored terrain instance UUIDs.
 
 `document.instantiate(asset_base).await` validates the document and returns an isolated `LoadedScene` containing `scene`, `assets` and `bindings`. Failure does not replace an application's active scene. Keep the returned scene, asset server and bindings together: handles belong to that resource storage, and bindings retain the source provenance needed for later saves.
 
@@ -75,7 +75,7 @@ The last load creates fresh scene/resource storage; equality compares authored d
 | Materials | Unlit, Phong and Physical values, settings, supported feature flags, texture slots and UV transforms; complete overrides for imported glTF materials |
 | Textures | Image/HDR URI, checkerboard recipe, glTF texture subresource; native CPU image URI, independent image identity and complete texture settings |
 | Gaussian instances (`3dgs`) | PLY or MGS source, presentation/reveal values, clip bounds, LOD constraint, native surface/material settings and casting flag |
-| Terrain (`terrain`) | Root URI and expected revision, stable instance UUID, integer tile anchor, f64 offsets, material-slot bindings and shadow flags |
+| Terrain (`terrain`) | Root URI and expected revision, stable instance UUID, integer tile anchor, f64 offsets, material-slot bindings, content prototype geometry/material bindings and shadow flags |
 | World origin | Integer base cells, common grid spacing and vertical origin; no runtime epoch |
 | Animation, skinning and morphs | Native curves, explicit stable target bindings, startup settings, rest poses, ordered bones, inverse bind matrices, bind modes and default morph weights |
 | Extended materials | Logical SSS profiles/references, SSR flags and registered custom Rust materials with verified shader contracts |
@@ -152,7 +152,9 @@ Save As materializes native resources beside the new scene, keeps remaining refe
 
 ## Explicit boundaries
 
-Unknown document versions/fields, invalid references, malformed hierarchies, nonfinite authored values and unsupported content fail explicitly. Supported readers upgrade version 1–9 documents to version 10 while preserving authored IDs, values and native animation references. Terrain sources/instances require version 9; explicit world origins require version 10. Both document readers check feature introduction versions before upgrading. Pure `from_json` accepts inline animation; disk files containing native animation references use `SceneFileDocument` and hydration, or `read_from_file` / `load_from_file`.
+Unknown document versions or fields, invalid references, malformed hierarchies and nonfinite authored values fail explicitly. Both document readers check feature introduction versions before upgrading. `SceneDocument::from_json` accepts inline animation. Disk files containing native animation references use `SceneFileDocument` with hydration, `read_from_file` or `load_from_file`.
+
+Scene capture saves local TRS and the authored animation startup settings. If an application installs an exact affine override, a finite action limit, a runtime playback policy or an animation event layer, it must reapply those settings when reconstructing the runtime.
 
 `TextureDocument::Lut { uri }` loads external `.cube` or engine baked `.bin` color grading tables as linear 3D textures. Bind its logical ID to `settings.tone_mapping.lut_texture`; contribution remains an independent authored value. Snapshot/Save As preserve and rebase the source URI without rewriting the LUT. Built-in material slots and marker atlases require 2D textures, environment/star sources accept 2D or cube views, and tone mapping requires a 3D LUT; mismatched bindings fail before source loading. Custom material codecs keep their own shader binding contract.
 

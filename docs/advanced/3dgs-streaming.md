@@ -81,6 +81,13 @@ let package = engine
 let node = scene.add_gaussian_asset("packaged_city", package.visual());
 ```
 
+Store `GaussianPackageAsset` in application state while the scene uses any
+visual or collision binding from it. The node stores a handle. The package
+value and its clones own anonymous visual and voxel resources and keep the MCS
+source generation active. When swapping packages, wait for the replacement to
+load, detach the old bindings, and finish their pending consumers before
+releasing the last old package clone.
+
 Package loading performs a bounded manifest read and resolves only catalog-declared resources. Loose resources are checked against their declared length and digest. Packed MGS authenticates its index before fetching individually verified ranges, so the first render does not require a complete-container download.
 
 The runtime requires MGS schema `0.13` for both transports. That schema is
@@ -234,6 +241,24 @@ MGS and Streamed SOG have independent CPU caches and eviction semantics. Their b
 ## Serve Packed MGS with HTTP Range
 
 Packed `.mgs` expects a server that honors exact HTTP Range requests. The default `MgsResourcePolicy` rejects a `200 OK` complete-object response to a range request instead of silently downloading the whole asset. This preserves bounded out-of-core behavior.
+
+Check the final CDN URL with a small range such as `Range: bytes=0-63`.
+Expect `206 Partial Content`, `Content-Range: bytes 0-63/<object length>`,
+`Content-Length: 64`, and identity bytes. Disable compression or other
+content transformations on the Packed route. For cross-origin Web loads,
+allow the Viewer origin and expose `Content-Range` and `Content-Encoding`
+to Fetch. Verify those headers in the browser as well as at the origin.
+
+| Symptom | What to check |
+| --- | --- |
+| `200 OK` for a Range request | Verify that the intermediary forwards Range and serves the original Packed object. |
+| `206` fails validation | Check the exact returned span, length and encoding. A header hidden by CORS can look like a missing header. |
+| `416` or an integrity error | Confirm the index and returned bytes come from the same immutable asset revision. |
+| Temporary `503`, `429` or a transport interruption | Inspect the retry count in the source snapshot. The runtime retries transient Range failures with a bounded backoff. |
+
+Packed MCS reports collision transport failures directly to the caller.
+If a bootstrap read fails, keep the current Package active and retry the
+replacement load once the source is available again.
 
 For a development server that cannot return ranges, an application can explicitly permit one complete response with a physical size limit. Set the policy before loading the source:
 

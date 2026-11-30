@@ -36,6 +36,20 @@ myth-engine = { path = "../myth-engine", features = ["3dgs-full"] }
 3DGS 依赖高精度深度与正确的后处理合成。请使用 `RenderPath::HighFidelity` 初始化 `App`。
 :::
 
+## 从 Myth 0.3 升级
+
+| 0.3 | 0.4 |
+| --- | --- |
+| Cargo feature `gaussian-npz`、`gaussian-spz` | `3dgs-npz`、`3dgs-spz`，均会启用 `3dgs` |
+| `GaussianCloudHandle`、`AssetServer::gaussian_clouds` | `GaussianAssetHandle`、`AssetServer::gaussian_assets` |
+| `Scene::add_gaussian_cloud`、`Scene::set_gaussian_cloud` | `Scene::add_gaussian_asset`、`Scene::set_gaussian_asset` |
+| `Scene::gaussian_clouds` 组件表 | `Scene::gaussian_asset(node)` 读取资产句柄，`Scene::gaussian_instance(node)` 读取实例设置 |
+
+PLY、NPZ 和 SPZ 的加载方法名称沿用旧版。应用自行构建的 `GaussianCloud`
+需先通过 `try_pack_myth_packed_v1()` 转换，再加入 `gaussian_assets`。
+验证升级时可先复用相同的常驻扫描资产和相机。使用未标记坐标系的 SPZ 时，
+先核对[坐标系设置](/zh/advanced/3dgs-streaming#未标记的-spz-坐标系)，再决定是否调整场景变换。
+
 ## 选择资产模型
 
 文件扩展名只是选择的一部分。首先应确定完整源数据是否需要常驻，还是应由 Runtime 按相机需求获取相关空间区域。

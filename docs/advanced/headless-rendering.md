@@ -75,14 +75,42 @@ cargo run --example headless_export --no-default-features
 ```
 :::
 
-## 4. High-Throughput Readback Stream
+## 4. Capture a single submitted frame
 
-For scenarios that **continuously export many frames** (e.g. offline video generation), the engine has a built-in **non-blocking asynchronous GPU→CPU readback pipeline**:
+In Myth 0.4, windowed and headless renderers can request a one-shot capture
+of the next successfully submitted final-LDR frame. The engine captures
+that frame before surface-only hooks and native editing helpers are composited.
 
-- A **ring-buffer** architecture pipelines multi-frame readback, preventing the GPU from stalling while it waits for the CPU to read.
-- Built-in **automatic back-pressure** self-regulates when CPU consumption can't keep up, preventing unbounded memory growth.
+```rust
+let request = engine.request_frame_readback()?;
 
-This design lets Myth sustain near-realtime throughput while continuously producing frame sequences — ideal for server-side batch rendering and video pipelines.
+// Render normally. Poll from a later application tick until it returns a frame.
+if let Some(frame) = engine.try_take_frame_readback(request)? {
+    // Use frame.width, frame.height, frame.pixel_format, and frame.color_space
+    // to encode frame.pixels, then remove the completed request from app state.
+}
+```
+
+Keep the request paired with the renderer that created it. Each renderer
+allows one outstanding request. A skipped frame leaves it pending.
+`frame_readback_was_submitted()` can tell you when temporary capture settings
+are safe to restore. `try_take_frame_readback()` polls without blocking and
+consumes the result when ready. If the capture is no longer needed, use
+`cancel_frame_readback()` on the issuing renderer.
+
+The returned pixels are tightly packed in rows from top to bottom.
+The format reports RGBA8 or BGRA8 and the color space reports linear or
+sRGB. Preserve that metadata when passing the bytes to an encoder.
+
+## 5. High-Throughput Readback Stream
+
+Use the headless `ReadbackStream` for continuous frame export. As in 0.3,
+first render the headless target successfully and then submit it to the
+stream. `submit_to_stream()` returns a ring-full error when all slots are
+in use. Real-time callers can drop that frame or drain the stream and retry.
+`submit_to_stream_blocking()` waits for capacity and keeps completed frames
+in a bounded stash. Call `poll_device()` in the non-blocking loop and drain
+completed frames regularly.
 
 ## Use Cases
 

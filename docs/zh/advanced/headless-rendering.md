@@ -75,14 +75,35 @@ cargo run --example headless_export --no-default-features
 ```
 :::
 
-## 4. 高吞吐回读流
+## 4. 捕获一次已提交的帧
 
-对于需要**连续导出大量帧**（如离线视频生成）的场景，引擎内置了**非阻塞的异步 GPU→CPU 回读管线**：
+Myth 0.4 支持窗口和无头渲染器一次性捕获下一个成功提交的最终 LDR 帧。
+引擎在合成写入窗口 surface 的后续 hook 和原生编辑辅助图元前捕获该帧。
 
-- 采用**环形缓冲 (ring-buffer)** 架构，多帧回读可流水线化进行，避免 GPU 因等待 CPU 读取而停顿。
-- 内置**自动背压 (back-pressure)** 机制，当 CPU 消费速度跟不上时自动调节，防止内存无限增长。
+```rust
+let request = engine.request_frame_readback()?;
 
-这套设计让 Myth 能以接近实时的吞吐率持续产出帧序列，非常适合服务端批量渲染与视频管线。
+// 按正常流程渲染，随后在应用更新时轮询，直到拿到一帧。
+if let Some(frame) = engine.try_take_frame_readback(request)? {
+    // 根据 frame.width、frame.height、frame.pixel_format 和 frame.color_space
+    // 编码 frame.pixels，并从应用状态中移除本次请求。
+}
+```
+
+请求应与发出它的渲染器成对保存。每个渲染器允许一个待处理请求，跳过渲染帧时请求会继续等待。
+`frame_readback_was_submitted()` 可用于确认何时可以恢复捕获时临时修改的设置。
+`try_take_frame_readback()` 在不阻塞的情况下轮询，就绪时一次性取走结果。
+无需继续捕获时，在原渲染器上调用 `cancel_frame_readback()`。
+
+像素按从上到下的顺序紧凑排列。编码时根据返回元数据处理 RGBA8 或 BGRA8
+通道顺序，以及线性或 sRGB 色彩空间。
+
+## 5. 高吞吐回读流
+
+连续导出时使用无头 `ReadbackStream`。和 0.3 一样，先成功渲染无头目标，再将它提交给回读流。
+`submit_to_stream()` 在环形缓冲槽位占满时返回错误，实时应用可丢弃该帧，或先排空回读结果再重试。
+`submit_to_stream_blocking()` 会等待空闲槽位，并将已完成的帧放入有上限的暂存区。
+在非阻塞循环中调用 `poll_device()` 并定期消费已完成帧。
 
 ## 适用场景
 

@@ -4,16 +4,16 @@ In this section we'll render a spinning, checkerboard-textured 3D cube on screen
 
 ## 1. Installation & Dependencies
 
-First, create a new Rust project and add the Myth engine dependency. In your `Cargo.toml`:
+This guide uses the Myth 0.4 API. Create a Rust project beside a Myth 0.4
+checkout and use the checkout as your dependency.
 
 ```toml
 [dependencies]
-# Stable release from crates.io
-myth-engine = "0.3.0"
-
-# Or the latest from GitHub
-# myth-engine = { git = "https://github.com/panxinmiao/myth", branch = "main" }
+myth-engine = { path = "../myth" }
 ```
+
+For the published 0.3 API, use the examples at the [0.3.0 tag](https://github.com/panxinmiao/myth/tree/0.3.0/examples).
+See the [0.4 upgrade guide](/guide/upgrade-0.4) when moving an existing project.
 
 ::: info Feature Flags
 Myth is modular, and many heavyweight capabilities are hidden behind feature flags by default to keep the engine lean. In practice you may need to enable:
@@ -25,7 +25,10 @@ Myth is modular, and many heavyweight capabilities are hidden behind feature fla
 * `3dgs-spz`: Load SPZ v4 Gaussian point clouds
 * `3dgs-sog`: Load static SOG v2 assets and streamed `lod-meta.json` scenes from PlayCanvas / SuperSplat
 * `3dgs-voxel`: Load voxel sidecars used by Walk and collision queries
-* `debug_view`: Enable debug views and the render-graph inspector tooling
+* `scene-io`: Read and write versioned scene documents
+* `terrain`: Load and render cooked terrain datasets
+* `debug_view`: Enable rendering debug views
+* `rdg_inspector`: Enable RenderGraph inspection
 :::
 
 ## 2. Your First App (Hello World)

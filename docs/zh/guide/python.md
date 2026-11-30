@@ -77,7 +77,33 @@ def on_update(ctx: myth.Engine, frame: myth.FrameState):
 app.run()
 ```
 
-## 4. 适用场景
+## 4. 录制离屏输出
+
+每个录制会话对应一种输出尺寸和像素格式。首次录制前创建场景并指定活动相机。若渲染器安装了全屏后期 pass，录制的图像包含该效果。
+
+```python
+import myth
+
+with myth.Renderer() as renderer:
+    renderer.init_headless(320, 180)
+    scene = renderer.create_scene()
+    scene.active_camera = scene.add_camera(myth.PerspectiveCamera(fov=45, near=0.1))
+    renderer.start_recording()
+
+    for _ in range(60):
+        renderer.render_and_record(dt=1 / 60)
+        while (frame := renderer.try_pull_frame()) is not None:
+            consume(frame["frame_index"], frame["pixels"])
+
+    for frame in renderer.flush_recording():
+        consume(frame["frame_index"], frame["pixels"])
+```
+
+请用自己的 `consume` 保存或编码紧凑排列的像素。录制索引从 0 开始，仅在成功接收本次提交的输出后分配。0.4 中，缺少活动相机或目标尺寸为 0 等情况会让 `render_and_record()` 抛出 `RuntimeError`。跳过的输出不占录制索引。出错前模拟仍可能已经更新，应用应分别维护模拟时间和录制索引。
+
+定期取出已经完成的帧，以限制已完成帧的内存和反压。更改尺寸或格式前先调用 `flush_recording()`，随后按新配置开启会话。需要保存待取的像素时，应在释放渲染器之前 flush。
+
+## 5. 适用场景
 
 - **科研与数据可视化：** 在 Python 生态（NumPy / 数据管线）中嵌入高性能的 3D 渲染。
 - **快速原型：** 无需编译即可迭代场景布局、相机与光照。

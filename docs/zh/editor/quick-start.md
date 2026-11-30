@@ -1,13 +1,13 @@
 # 编辑器快速开始
 
-Myth Editor 当前面向原生桌面，尚未支持 Web/WASM。需要先安装 Rust 工具链并取得引擎仓库；视频导出另需 PATH 中的 ffmpeg（libx264）和 ffprobe。
+Myth Editor 当前面向原生桌面。先取得引擎源码并安装 Rust 1.92 或更新版本。视频导出另需 PATH 中的 ffmpeg（libx264）和 ffprobe。首次打开旧项目时，从项目副本开始验证场景升级。 [项目升级步骤](projects.md#旧项目兼容)
 
 ## 启动
 
 在仓库根目录执行：
 
 ```powershell
-cargo run -p myth_editor --release
+cargo run --locked -p myth_editor --release
 ```
 
 应用优先恢复记住的工程；没有可恢复项目时显示 **Projects** 欢迎窗口，可新建、打开或选择最近项目，也可继续编辑独立示例场景。**File > Projects...** 随时打开该窗口；从最近列表移除记录不会删除项目文件。也可以指定项目目录或已有场景：

@@ -81,6 +81,12 @@ let package = engine
 let node = scene.add_gaussian_asset("packaged_city", package.visual());
 ```
 
+只要场景仍在使用 Package 的视觉或碰撞绑定，就应在应用状态中保留
+`GaussianPackageAsset`。场景节点保存的是句柄。Package 值及其克隆共同持有
+匿名视觉资产、体素碰撞资源，并维持 MCS 源代的有效性。切换 Package 时，先等
+新 Package 加载成功，再解绑旧资源并完成可能仍在使用它们的工作，最后释放
+旧 Package 的最后一个克隆。
+
 Package 加载会执行有界 manifest 读取，并且只解析 catalog 声明的资源。Loose resource 会校验声明长度和摘要；Packed MGS 会先认证 index，再按需获取并验证各个 range，因此首帧不需要下载完整 container。
 
 Runtime 对 Loose 和 Packed 均要求 MGS `0.13`。这是 MGS 1.0 Freeze Candidate 使用的
@@ -225,6 +231,22 @@ MGS 与 Streamed SOG 具有独立的 CPU cache 与淘汰语义；它们的预算
 ## 使用 HTTP Range 托管 Packed MGS
 
 Packed `.mgs` 要求服务器正确响应精确 HTTP Range request。默认 `MgsResourcePolicy` 会拒绝服务器对 Range request 返回的 `200 OK` 完整对象，而不是静默下载全部资产，从而保持有界 out-of-core 行为。
+
+用 `Range: bytes=0-63` 之类的小范围检查最终 CDN URL。正常响应应为
+`206 Partial Content`，携带 `Content-Range: bytes 0-63/<对象大小>` 和
+`Content-Length: 64`，正文为原始字节。请关闭 Packed 路径的压缩和其他内容转换。
+Web 跨域加载时，允许 Viewer 的源访问，并向 Fetch 暴露 `Content-Range` 和
+`Content-Encoding`。源站和浏览器内都应核对实际看到的响应头。
+
+| 表现 | 排查方法 |
+| --- | --- |
+| Range 请求返回 `200 OK` | 确认中间层转发 Range 请求并提供原始 Packed 对象。 |
+| `206` 校验失败 | 核对返回范围、长度与编码。浏览器中的缺失响应头也可能是 CORS 限制所致。 |
+| `416` 或完整性校验失败 | 确认索引与实际返回的字节来自同一份不可变资产版本。 |
+| 临时 `503`、`429` 或传输中断 | 从源快照查看重试次数。暂时性的 Range 失败会按有界退避策略重试。 |
+
+Packed MCS 会将碰撞数据的传输错误直接交给调用方。若引导读取失败，保留当前 Package，
+等数据源恢复后重新发起替换加载。
 
 如果开发服务器暂时不能返回 Range，应用可以显式允许一次带物理大小上限的完整响应。该策略必须在加载 source 前设置：
 

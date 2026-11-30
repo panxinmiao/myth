@@ -4,16 +4,14 @@
 
 ## 1. 安装与依赖
 
-首先，创建一个新的 Rust 项目并添加 Myth 引擎依赖。在你的 `Cargo.toml` 中加入：
+本页使用 Myth 0.4 API。将 Rust 项目放在 Myth 0.4 源码目录旁边，在 `Cargo.toml` 中引用该源码目录。
 
 ```toml
 [dependencies]
-# 从 crates.io 获取稳定版本
-myth-engine = "0.3.0"
-
-# 或从 GitHub 获取最新主分支
-# myth-engine = { git = "https://github.com/panxinmiao/myth", branch = "main" }
+myth-engine = { path = "../myth" }
 ```
+
+使用已发布的 0.3 API 时，请参照 [0.3.0 标签下的示例](https://github.com/panxinmiao/myth/tree/0.3.0/examples)。已有项目可按 [0.4 升级指南](/zh/guide/upgrade-0.4) 迁移。
 
 ::: info Feature Flags (特性开关)
 Myth 采用模块化设计，许多重型能力默认隐藏在 Feature Flag 之后以保持极致轻量。在实际开发中，你可能需要根据需求启用以下特性：
@@ -25,7 +23,10 @@ Myth 采用模块化设计，许多重型能力默认隐藏在 Feature Flag 之�
 * `3dgs-spz`: 支持加载 SPZ v4 格式高斯点云
 * `3dgs-sog`: 支持 PlayCanvas / SuperSplat 静态 SOG v2 与 `lod-meta.json` 流式场景
 * `3dgs-voxel`: 支持用于 Walk 和碰撞查询的 voxel sidecar
-* `debug_view`: 开启调试视图和渲染图检查器辅助工具
+* `scene-io`：读写带版本的场景文档
+* `terrain`：加载和渲染已烘焙的地形数据集
+* `debug_view`：启用渲染调试视图
+* `rdg_inspector`：启用 RenderGraph 检查
 :::
 
 ## 2. 你的第一个 App (Hello World)

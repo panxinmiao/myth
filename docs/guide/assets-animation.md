@@ -62,6 +62,12 @@ if let Some(mixer) = scene.animation_mixers.get_mut(root) {
 
 The mixer supports both skeletal (skinning) and morph-target animation. The engine advances the timeline and updates bone matrices / morph weights every frame automatically — no manual driving required.
 
+### Markers, finite loops and seeking
+
+Give a clip timestamped `AnimationEvent` markers and consume the current update's results through `AnimationMixer::events()` or `drain_events()`. A fired event includes its authored timestamp, source index and a context containing the action, layer and playback instance. Use `EventCursor::seek` after an external time discontinuity if the skipped interval should emit no markers.
+
+`CyclePhase`, the default playback policy, retains full elapsed cycles and emits each crossed marker. An update spanning many loops does work proportional to the number of occurrences. Bound the elapsed interval passed to the mixer when resuming from a long gap, or explicitly seek. Choose `PlaybackPolicy::FrameCrossings` before playback for a source that counts at most one boundary per update. A finite `set_loop_limit` controls how many cycles or crossings a `Loop` action completes under the selected policy. When reloading from Scene IO, reapply application-owned playback policy, limit and event layer before updating the action. [Scene IO runtime settings](scene-io.md#scene-files-and-runtime-checkpoints)
+
 ## 4. Textures & Environment Maps
 
 Besides models, common asset-loading patterns include:

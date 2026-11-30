@@ -36,6 +36,22 @@ Applications that need a smaller dependency surface can select formats individua
 3DGS depends on high-precision depth and correct post-processing composition. Initialize the `App` with `RenderPath::HighFidelity`.
 :::
 
+## Upgrade from Myth 0.3
+
+| In 0.3 | In 0.4 |
+| --- | --- |
+| Cargo features `gaussian-npz` and `gaussian-spz` | `3dgs-npz` and `3dgs-spz`, which both enable `3dgs` |
+| `GaussianCloudHandle` and `AssetServer::gaussian_clouds` | `GaussianAssetHandle` and `AssetServer::gaussian_assets` |
+| `Scene::add_gaussian_cloud` and `Scene::set_gaussian_cloud` | `Scene::add_gaussian_asset` and `Scene::set_gaussian_asset` |
+| `Scene::gaussian_clouds` component map | `Scene::gaussian_asset(node)` for the asset handle or `Scene::gaussian_instance(node)` for instance settings |
+
+The loader names for PLY, NPZ, and SPZ are unchanged. If you construct a
+`GaussianCloud` yourself, convert it with `try_pack_myth_packed_v1()` before
+adding it to `gaussian_assets`. Start with the same resident capture and
+camera when checking the upgrade. For untagged SPZ files, verify the
+[coordinate-frame setting](/advanced/3dgs-streaming#untagged-spz-coordinate-frames)
+before applying a compensating scene transform.
+
 ## Choose an asset model
 
 The file extension is only one part of the choice. Decide first whether the complete source should remain resident or whether the runtime should fetch camera-relevant regions on demand.

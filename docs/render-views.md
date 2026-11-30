@@ -18,6 +18,8 @@ Myth 将场景求值、相机采样、视图渲染和画面展示分开。一个
 
 `ViewInstance` 必须跨帧保存。每帧新建会获得新的 `ViewId`，历史无法积累。每个视图拥有独立相机提交状态，后端按 ViewId 保留对象、骨骼、Morph 和效果历史。当前 backend 不是通用并行渲染调度器；同一个 `Renderer` 的构图和提交按顺序执行。
 
+原生后台渲染使用 `OwnedViewExtractor` 提取可传送的视图，并在接收端以 `begin_snapshot_view` 或 `begin_snapshot_surface_view` 准备。窗口包必须对应当前 `SnapshotSurfaceTarget`。窗口重建或尺寸变化后，应重新读取目标并生成请求。附件提供的天空与环境图仍使用其拥有者的普通合成入口。
+
 ## 同一发布结果、两个视图
 
 以下片段假定 `main_renderer` 已初始化，场景有 `camera_a`、`camera_b` 两个相机节点，`assets` 属于该场景，`time` 是调用方当前的 `FrameTime`。backend 和 view 的初始化放在应用状态构造处，不放进帧循环：
@@ -168,21 +170,26 @@ for _ in 0..8 {
 
 循环内不再执行 Scene 更新或场景级 GPU 模拟。`restart_sequence` 清除相机连续性并使下一帧拒绝历史，适用于重复离线截图；普通实时帧不要每次重启。`invalidate()` 用于拒绝当前历史而保持 jitter 序列。View 移动到另一个 backend 时，也会拒绝后者并不存在的 GPU 历史；改变 UI 展示位置则不需要换 backend 或 ViewId。
 
+同一后端上的同一个视图可重绘同一发布代，用于离线采样，但会拒绝早于其最后成功提交的同场景发布代。时间倒放或切换离线序列时，先重启视图序列，或为该序列创建独立的 `ViewInstance`。
+
 ## 高级扩展迁移
 
 普通 `Engine::compose_frame`、`render_active_scene` 和传统 `Renderer::begin_frame` 入口仍可使用。传统 RenderCamera 入口保留旧相机来源身份的兼容语义；需要同源相机多个独立历史时，应迁移到 ViewInstance 路径。
 
 高级扩展需要调整以下边界：
 
-- `ComposerContext.scene` 改为只读 `SceneInput`，可以解引用为 `&Scene` 并读取 `frame_id()`。场景编辑、Behavior、动画和相机姿态修改放到发布之前，不在视图 hook 内执行。
+- `ComposerContext.scene` 是已发布的 `SceneInput`，通过 `frame_id()` 读取发布标识。自定义 pass 所需的作者场景数据应在发布时采样，例如通过 `Engine::compose_frame_with` 传入。场景编辑、Behavior、动画和相机姿态修改放到发布之前。
 - `Skeleton::prev_joint_matrices` 和 `latch_previous_matrices` 不再提供共享的渲染 previous。Skeleton 保留当前关节求值；需要 previous 的自定义渲染扩展，应按自己的 View 成功提交保存，而不是在模拟 tick 中推进。
 - 现有 Mesh Morph 兼容打包接口仍存在；内置新路径从逐视图 previous 生成 GPU 数据，不再依赖主视图修改作者 Mesh 历史。自定义代码不能把 Mesh 上的兼容 previous 当作所有视图的上次成功画面。
+- `ExtractedScene::render_items` 使用 `RenderRows`，用 `iter()` 或 `get(index)` 读取。共享发布行不可原位改写，`get_mut(index)` 只接受本视图新增的行。要改写基础网格，应在发布前编辑场景。按同一个绘制索引调用 `ExtractedScene::previous_world_matrix(index)` 获取上一成功提交的模型矩阵。透明附加绘制与来源网格共享历史。新出现的绘制使用当前矩阵。
 - `RenderCamera.camera_id` 在新路径代表有效 ViewId。来源身份在 `CameraSample::source_id` 和 `ViewInstance::camera_source_id()`；依赖旧字段识别场景相机的集成需要改用来源身份。
 - GPU 模拟的 scene prepare 与 view render 要分开。多镜头不会自动去重用户扩展中任意重复 dispatch；模拟只推进一次，每个镜头分别做必要的剔除、排序和投影。
 
 ## 实现与性能边界
 
-当前发布共享同一个作者 Scene、当前求值 pose 和 mutation batch，无全场景快照复制。每个视图后端仍维护自己的增量 RenderWorld/current-item 派生缓存；这些 CPU 渲染事实尚未集中去重。多个 backend 共享 device/queue，ResourceManager 和部分 GPU 缓存仍独立，因此启用另一个实际渲染视图会增加准备、资源与渲染成本。
+同一个提取器为每个场景发布代和资源命名空间复用一份 `RenderWorldFrame`。父渲染器与通过 `create_offscreen_view` 创建的后端共享提取器。基础网格行、选定的资产版本、阴影范围和关节姿势可以复用。两台独立创建的渲染器有各自的提取器，需显式传入同一世界发布才能共用这份数据。
+
+每个视图仍会计算投影、剔除、透明排序和上一成功输出，并占用相应的渲染目标与历史。不同后端即使共享 GPU 设备和队列，也分别维护其资源准备状态和部分 GPU 缓存。增加实际渲染的视图会增加工作量。按视图冻结的世界时间与默认帧循环的更新次数详见[世界更新、提取与渲染](./zh/architecture/three-stage-frame.md)。
 
 仓库内 GPU 灯光扩展的时间由场景更新推进一次，但不同 backend 仍分别执行 `GPU_Field_Generate` / `Lumen_Tide_Light_Generate`，用相同时间重新生成各自的缓冲。这不会重复推进模拟；共享当次 GPU 计算结果仍属于后续扩展资源共享工作，当前 SceneFrame 不提供任意 dispatch 的自动去重。
 

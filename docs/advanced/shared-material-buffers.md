@@ -76,18 +76,22 @@ ranges, so applications should opt in based on measured reuse. The existing
 
 ## Coherence and lifecycle
 
-1. Publish once before rendering a frame, then keep that generation fixed while its views prepare and submit. Every material in the sharing domain must use the same snapshot generation. A background worker may prepare a new vector, but its owner swap belongs at the application's frame boundary.
+1. Publish the owner before the frame's first extraction. Materials in the same publication must agree on the owner's generation. A background task can prepare the next vector and install it before the next extraction.
 2. A generic material recipe retains the immutable snapshot instead of appending its payload to the per-material byte arena. Metadata and ordinary uniform/inline-buffer copies still exist. This is payload sharing, not a claim of zero allocations or zero copies anywhere in the renderer.
 3. Live material preparation first checks for an obsolete snapshot, then ensures the shared resource before computing its physical fingerprint or building its bind group. The resource store deduplicates writes by logical id and version. Separate materials reading the same generation share one GPU allocation.
 4. Growing beyond GPU capacity replaces the allocation and its physical id; dependent material bind groups are rebuilt. A same-size content update retains the allocation and bind groups. Shrinking binds the new logical byte length explicitly and includes that length in the fingerprint, so `arrayLength` cannot observe the unused old allocation tail.
 5. Within a live-material preparation attempt, incompatible snapshots of one logical id reject every affected candidate, including ones staged earlier in the attempt. A snapshot older than an already uploaded GPU generation is also rejected. Rejected candidates export no frame-local material interface; an older cached bind group is not permission to draw.
-6. Candidate preparation may already have uploaded bytes before a later conflict, material mutation or publication failure rejects it. Uploads are not rolled back. Unpublished bind-group owners are released outside the publication guard; the persistent resource cache can retain allocations and older material entries for subsequent validation. A fresh coherent attempt can recover, while an obsolete frozen snapshot remains unavailable.
+6. Candidate preparation can upload bytes before a later conflict, material mutation or publication failure rejects it. Those uploads can remain in the persistent cache. A later coherent preparation revalidates the cached allocations and bindings.
 
 These rules preserve the existing render-graph phases. Material preparation still precedes custom pass preparation. `SharedBuffer` does not move upload responsibility into a custom pass or expose mutable access to the renderer's resource manager.
 
 Do not bind this owner's exposed `BufferRef` through the legacy raw-buffer API, forge an alias with its id, or queue-write its GPU allocation. Such aliases bypass snapshot conflict detection and versioned reconstruction. The accessor is useful for identity and diagnostics; every material consumer must use `add_shared_storage_buffer`.
 
-An owner is a publication domain, not a per-view buffer ring. Use separate owners when pending views need different contents. Publishing midway through rendering, GPU writes without explicit ordering, device-loss recovery and cross-view rescheduling are not made safe merely by wrapping a vector in this type. The normal missing-resource path can recreate an allocation from a retained snapshot; forced device-loss/eviction recovery has not yet been exercised by the focused tests below.
+### Retained view replay
+
+A custom material participating in detached extraction opts in with `supports_extracted_rendering()` and exposes the shared inputs that its bindings use. A retained view holds the selected primary uniform and storage generations. The receiving renderer can restore those bytes even after it has used a newer generation, then restore the latest version when that view is submitted again. Replaying old generations can require extra uploads or change the physical binding when the required size changes.
+
+An owner represents a single content generation within one publication. Use distinct owners for different contents needed by materials in the same attempt. Older publications can be replayed on an independent view or after restarting the view's sequence, subject to the view's submission frontier. Use explicit resource ownership and ordering for external GPU writes and device replacement.
 
 ## Persistence boundary
 
@@ -95,12 +99,13 @@ The generic `myth_scene_io::ShaderMaterialContract` capture currently rejects a 
 
 ## Verification and implementation pointers
 
-The initial six focused engine tests passed on 2026-10-29: two resource-owner tests, three material-plan tests and one attempt-registry test. They cover retained payload identity, immutable old generations, first-frame initialization, physical reallocation, same-size updates, shrink ranges, conflicts and recovery. A further warm-cache conflict test was added during review; its execution is recorded separately from that initial six-test result.
+The initial six focused engine tests passed on 2026-10-29. They cover retained payload identity, immutable old generations, first-frame initialization, physical reallocation, same-size updates, shrink ranges, conflicts and recovery. The retained replay test also checks alternating old and new material generations, explicit binding lengths, and recovery of the latest bytes.
 
 ```powershell
 cargo test -p myth_resources --lib shared_buffer
 cargo test -p myth_render --lib shared_storage
 cargo test -p myth_render --lib shared_buffers
+cargo test -p myth_render --lib retained_shared_material_replays_both_uniform_and_storage_then_restores_latest
 ```
 
 The consumer repository's `shared_light_buffer_repro` example also passed real native headless draws with two distinct materials. Its `owned` mode has zero prewarm frames and zero upload-pass preparations. Both halves produced 1,394 expected-color pixels in each stage: red on frame zero, green after same-size publication, blue after growth from 917,840 to 1,835,680 bytes, and yellow after shrink to 112 bytes. The shader checks the first and last rows and runtime array length. Growth changed the physical id; shrink retained GPU capacity while changing both bind groups. The report is `myth_survivors/artifacts/shared-light-buffer/owned-api/report.json` in the sibling consumer repository. Its `cpu_recipe_copies_measured=false` field is intentional: pointer retention and recipe-size assertions establish sharing, while the example is not allocation instrumentation.

@@ -31,6 +31,17 @@ Benilla 所用的 Bevy 0.18.1 在主线程执行提取，将 RenderApp 交给渲
 
 世界提取从已发布的网格依赖中取得去重的骨骼集合。每代只核对这些骨骼的关节矩阵版本，成员和版本都相同时复用整张姿态表。渲染端按姿态表本身识别已安装的当前姿态，多个相机读取同一张表只安装一次。交错使用其他发布代时按需切换，上一提交的运动历史仍由各相机维护。
 
+## 原生调度与可选优化
+
+普通 `App` 和 `Renderer` 同步调度。两种原生流水线都由应用主动创建：
+
+- `NativeFramePipeline` 使用 `NativeFrameMode::Pipelined` 将下一次世界更新交给工作线程。当前视图的合成及窗口呈现仍在调用线程。下一次 `world_mut()` 等待更新返回，`finish()` 等待线程退出并返回最终世界。`NativeFrameMode::Synchronous` 在调用线程依次绘制和更新，便于做同入口对照。
+- `myth::renderer::native_pipeline::NativeRenderWorker` 在另一个线程创建并持有渲染器。应用先提取 `OwnedViewSnapshot`，再把自有数据入队。队列可让一个包等待当前绘制。事件循环可用 `try_submit` 保留被拒绝的包，再根据应用的丢帧和反压策略处理。`submit` 可能等待队列。`NativeRenderReceipt` 表示回调返回，GPU 完成与物理显示需要分别观测。
+- `parallel_animation` 和 `parallel_transforms` 分别编译原生并行路径。运行时还需在场景上启用 `parallel_animation_sampling` 与 `parallel_world_transforms`，两项默认关闭。多动画混合器在调用线程按原顺序写回姿势，小批量或稀疏变换沿用串行路径。
+- 后台管线编译从 `Renderer::set_pipeline_compilation_mode` 显式选择，默认同步。管线待编译时，本次提交可能先跳过相关绘制。加载遮罩和单次截图可用 `pipeline_compilation_status()` 检查准备状态。驱动管线缓存由 `driver_pipeline_cache` feature 请求，仅在适配器支持时启用。
+- 窗口呈现默认使用 `vsync` 选择的 Auto 模式。通过 `set_surface_present_mode_override` 强制选择具体模式之前，宿主需确认当前 Surface 支持该模式。需要在不同窗口后端间移植时可保留 Auto 模式。
+- 诊断使用 `frame_timeline` feature，并设置 `MYTH_FRAME_TIMELINE` 输出路径。测发布版帧耗时宜另跑关闭诊断的同配置构建。`App::with_max_frame_delta` 限制传给更新的单帧 dt，默认 100 ms，并不控制呈现帧率。生命周期恢复后的首次更新仍用零 dt。
+
 ## 性能验证
 
-影响单相机持续负载的改动，在同一北郡路线核对提取、交帧等待、渲染准备和实际呈现间隔。
+对比同步调度与流水线时应固定引擎和应用提交、窗口尺寸、图形后端、质量、帧率限制、预热以及输入路线。单独记录世界更新、提取、等待队列、提交和 GPU 完成，才能看出两段是否真正重叠。长帧、排队深度和第一次响应会影响手感，即使平均提交间隔下降也应复查。相机采样至 `Present` 返回可以定位 CPU 路径上的延迟。测量输入到屏幕发光需要独立的观测手段。

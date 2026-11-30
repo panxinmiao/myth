@@ -2,7 +2,7 @@
 
 `myth_scene_io` saves editable scenes and rebuilds them in a later run. Enable the umbrella crate's `scene-io` feature to use `myth::scene_io`. Loading glTF/GLB, Gaussian, terrain or HTTP sources also requires the corresponding `gltf`, `3dgs`, `terrain` or `http` feature.
 
-Scenes use `.myth-scene.json` files. A scene document records authored content and resource relationships; whether moving that file is enough to reopen the scene depends on the availability of its resources.
+Myth Editor uses `.mythscene` files and also opens the older `.myth-scene.json` filenames. Both contain the same JSON document. Moving the scene also requires its sidecar resources and any referenced external files.
 
 ## Does saving modify the original files?
 
@@ -24,7 +24,7 @@ For example, import `assets/chair.glb`, move the chair and change its material r
 | Edited imported nodes and materials | Hierarchy, local transforms, visibility, material values, texture slots and UV transforms |
 | Imported animation | Editable curves; native binary sample files on save, with track descriptions, node bindings and startup policy in JSON |
 | Gaussian content | PLY/MGS URI and instance reveal, clipping, LOD, surface and shadow settings |
-| Terrain | Root URI and expected revision, stable instance UUID, integer tile anchor, metre offsets, material-slot bindings and shadow flags |
+| Terrain | Root URI and expected revision, stable instance UUID, integer tile anchor, metre offsets, material-slot bindings, content prototype geometry/material bindings and shadow flags |
 
 Prefiltered environment maps, GPU allocations and temporal history are derived data and are rebuilt at runtime. Support for HDR/environment sources does not imply support for every application's proprietary `.env` format.
 
@@ -272,13 +272,23 @@ Resource filenames use SHA-256 content hashes, allowing identical encodings to r
 
 Saving finishes encoding and validation, writes resources, then atomically replaces the scene JSON last. A failure preserves the previous scene file and bindings, but successfully written unreferenced files may remain. Later saves do not delete old resources, and there is no automatic garbage collection. A resource unreferenced by one scene may still be used by another.
 
-File APIs are for native filesystems; document parsing and instantiation can also be used on other supported platforms. The destination directory must already exist; the adjacent resource directory is created as needed. New scenes use format v10; v1–v9 documents are upgraded when read, retaining existing native animation references. Version 3 introduced native geometry/images, version 4 added animation sample references, version 5 added external LUT sources, version 6 added explicit behavior identities, owners, enabled states and execution phases, version 7 added native Gaussian sources, version 8 action-referencing animation sequences, version 9 terrain sources and instances, and version 10 world origins. Upgrading v6 preserves its explicit behavior identities and settings; legacy identity generation only applies to older behavior documents. Both document readers reject native Gaussian sources labeled as v1–v6, terrain as v1–v8, and explicit world origins as v1–v9. `.myth-geometry`, `.myth-image`, `.myth-animation`, `.myth-gaussian` and terrain resources each have independent resource format versions.
+File APIs are for native filesystems. Document parsing and instantiation can also be used on other supported platforms. The destination directory must already exist, and the saver creates the adjacent resource directory as needed.
+
+### Upgrading older scenes
+
+The current writer saves **scene v11**. Supported v1–v10 documents are upgraded when read. This preserves logical IDs and keeps the existing native animation references available to the file reader. Terrain instances first appeared in v9, explicit world origins in v10, and terrain prototype `content_bindings` in v11. Both parsing entry points check the incoming version against its allowed fields before upgrading. Native resources such as `.myth-geometry`, `.myth-image`, `.myth-animation` and `.myth-gaussian` have separate format versions.
+
+1. Copy the original scene or project, including each `<scene filename>.assets/` directory and any external sources it references. Keep the original for readers that only support v10 or earlier.
+2. Open the copy with the required loader features and registered material/behavior codecs. Load through `read_from_file` or `load_from_file` when the scene references native animation samples.
+3. Save the migrated copy and reopen it with fresh resource storage. Compare the active camera, logical IDs, material references, animation startup and terrain origin/bindings used by the scene.
 
 ## Scene files and runtime checkpoints
 
 Ordinary saves preserve editable rest poses, default morph weights, curves and startup policy. They are not complete checkpoints of an arbitrary paused frame.
 
-Animated nodes save their rest pose. Editable runtime speed, weight and loop settings are captured. To change the next load's initial time, enabled or paused settings, edit startup configuration in `LoadedScene.bindings.animation`. An automatic pause after a one-shot animation ends does not change the intended startup behavior.
+Animated nodes save their rest pose. Capture records an action's speed, weight and `LoopMode`. To change its next load's initial time, enabled or paused settings, edit startup configuration in `LoadedScene.bindings.animation`. An automatic pause after a one-shot animation ends does not change the intended startup behavior.
+
+Scene v11 represents local transforms as translation, rotation and scale. Applications using `set_node_local_affine_override` must rebuild that correction after load. Likewise, apply a runtime `PlaybackPolicy`, a finite `set_loop_limit` or an event layer to the restored action before its first update. Scene IO currently writes the underlying TRS and loop mode when these runtime overrides are present.
 
 GPU history, event queues, streaming page residency, renderer device configuration, GUI layout, selection and undo history are outside ordinary scene files. Application state explicitly saved by a behavior codec is restored separately.
 

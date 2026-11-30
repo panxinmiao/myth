@@ -82,6 +82,11 @@ cargo run -p showcase --bin bistro --release -- --headless --width 960 --height 
 
 Offscreen metadata is labeled `headless-final-ldr`; native-window captures use
 `native-window-final-ldr`. A capture is rendering evidence, not a runtime FPS result.
+For a render comparison between revisions, keep the external asset checksums,
+GPU backend, resolution, camera, lighting preset and effect switches identical.
+Compare native-window and headless captures separately. Keep FXAA and TAA as
+separate test cases because the latter updates temporal history. The 48-frame
+warmup and capture time include work done to produce the comparison images.
 For a deterministic moving-camera sequence, use:
 
 ```powershell

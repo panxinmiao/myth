@@ -104,9 +104,11 @@ producer，并在解析物理 backing 前校验逻辑 `COPY_DST`、alignment 与
 仍是只能在 owner thread 使用的事务性 escape hatch，但仅用于 unmanaged 物理 buffer，
 且只校验物理 destination。prepare 阶段对 RDG buffer 的 raw resolution 已限制为
 crate-private，因此公开的自定义 Pass 无法把该 escape hatch 与池化 graph memory 组合。
-两条路径的 staging copy 都属于 graph command buffer，并会随未提交 attempt 一起
-丢弃。`BufferUploadContext` 是独立的 persistent-cache warming 路径，其写入可能在
-graph 中止后仍然生效；同一次 attempt 不得通过两种路径写入同一物理资源。
+默认情况下，两条路径的 staging copy 都属于 graph command buffer，会随未提交
+attempt 一起丢弃。WebKit 兼容路径先保留有序的 CPU 数据，通过提交前检查后才将
+这些写入交给 Queue。
+`BufferUploadContext` 是独立的 persistent-cache warming 路径，其写入可能在
+graph 中止后仍然生效。同一次 attempt 不得通过两种路径写入同一物理资源。
 
 ### 死节点剔除 (Dead Pass Elimination, DPE)
 
@@ -132,6 +134,29 @@ present。这个数字属于设计历史，而不是当前 release guarantee。
 `GraphStorage` 会清理上一次 attempt 并分配新 identity，但保留内部 capacity。
 `FrameArena` 不会为 Pass payload 执行析构，因此 `PassNode` 可以持有 frame borrow、
 `Copy` / no-`Drop` 数据，但不能持有需要析构的值。
+
+### 排查未执行的 Pass 与帧耗时
+
+执行渲染后，通过 `Renderer::latest_rdg_diagnostics()` 一起读取 `attempt_id()`、
+`outcome()`、`phase()`、`live_passes()` 和 `queue_submitted()`。
+Renderer 尚未初始化或尺寸为零时，诊断仍保留上一次 attempt 的结果。
+窗口使用 `presented()` 另行记录提交后的 surface 操作。确认 GPU 已完成工作时，
+需要 GPU 时间戳或读回证据。
+
+- 已声明的 Pass 被 DPE 剔除时，检查输出是否有消费者，或者是否应通过
+  `mark_side_effect` 声明真实的对外副作用。只有存活的 Pass 会执行
+  `prepare` 和 `execute`。
+- 应用需要在工作提交后执行回调时，可以使用 `after_submit`。Queue 接受命令后
+  无法撤回。如果结果是 `PostSubmitPublicationFailed`，GPU 工作已经进入队列，
+  受影响的逻辑历史或缓存可能仍需恢复。
+- 对比 GPU-driven 变体时，记录每个提交族实际采用的 backend。
+  `GpuDrivenMode::Off` 是默认的 CPU 直接提交路径。`Auto` 会对不同视图和
+  绘制组选择 backend，`Required` 会将不支持的情况报告为失败的 attempt。
+
+构建性能探针时启用 `rdg_bench_support`。从 `phase_elapsed_ns()` 读取 CPU 阶段耗时，
+从 `latest_rdg_gpu_timings()` 读取异步的设备时间戳，两者分别统计。
+GPU 采样默认关闭，并依赖适配器支持。按帧身份匹配采样，并单独记录跳过的 attempt。
+比较版本时固定设置、场景、分辨率和设备。
 
 ## 3. 动态拓扑可视化
 
