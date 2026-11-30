@@ -110,6 +110,45 @@ struct ExtractedMaterial {
 
 type MaterialRecipes = Arc<FxHashMap<MaterialHandle, Arc<ExtractedMaterial>>>;
 
+/// Texture selection depends on the union of material bindings. Adding another
+/// draw that uses an already-selected texture keeps the frozen selection valid.
+#[derive(Default)]
+struct MaterialTextures {
+    users: FxHashMap<TextureHandle, usize>,
+    revision: u64,
+}
+
+impl MaterialTextures {
+    fn replace(&mut self, old: &[TextureSource], new: &[TextureSource]) {
+        if old == new {
+            return;
+        }
+        // Add first so a texture that moved between binding slots stays selected.
+        for source in new {
+            if let TextureSource::Asset(handle) = source {
+                let count = self.users.entry(*handle).or_default();
+                if *count == 0 {
+                    self.revision += 1;
+                }
+                *count += 1;
+            }
+        }
+        for source in old {
+            if let TextureSource::Asset(handle) = source {
+                let count = self
+                    .users
+                    .get_mut(handle)
+                    .expect("registered material texture");
+                *count -= 1;
+                if *count == 0 {
+                    self.users.remove(handle);
+                    self.revision += 1;
+                }
+            }
+        }
+    }
+}
+
 /// Only the extractor holds live owners. A detached view gets immutable
 /// generations grouped in the binding order expected by its material recipes.
 #[derive(Default)]
@@ -174,7 +213,7 @@ pub(crate) struct ExtractedMaterialRecipes {
     pub(crate) examined_recipes: u32,
     pub(crate) registrations_read: u32,
     sources: MaterialStorageSources,
-    topology_revision: u64,
+    textures: MaterialTextures,
     pub(crate) shared_refreshes: u32,
     pub(crate) frozen_storage_owners: u32,
     pub(crate) rebuilt_recipes: u32,
@@ -186,16 +225,6 @@ impl ExtractedMaterialRecipes {
     #[cfg(test)]
     pub(crate) fn captures(&self) -> usize {
         self.captures
-    }
-
-    fn textures(&self) -> impl Iterator<Item = TextureHandle> + '_ {
-        self.entries
-            .values()
-            .flat_map(|entry| entry.recipe.topology_sources())
-            .filter_map(|source| match source {
-                TextureSource::Asset(handle) => Some(*handle),
-                TextureSource::Attachment(..) => None,
-            })
     }
 
     fn select(&mut self, materials: &Selection<MaterialHandle, Material>) -> Result<(), String> {
@@ -220,7 +249,8 @@ impl ExtractedMaterialRecipes {
                 self.externally_polled.remove(handle);
                 self.custom_materials.remove(handle);
                 self.local_materials.remove(handle);
-                self.topology_revision += 1;
+                self.textures
+                    .replace(previous.recipe.topology_sources(), &[]);
             }
         }
     }
@@ -319,13 +349,12 @@ impl ExtractedMaterialRecipes {
         if material.publication_gate().idle_revision() != Some(generation.publication_revision) {
             return Err("material content changed during extraction".into());
         }
-        if self
-            .entries
-            .get(&handle)
-            .is_none_or(|previous| previous.recipe.topology_sources() != recipe.topology_sources())
-        {
-            self.topology_revision += 1;
-        }
+        self.textures.replace(
+            self.entries
+                .get(&handle)
+                .map_or(&[], |old| old.recipe.topology_sources()),
+            recipe.topology_sources(),
+        );
         let mut storage_ids = StorageIds::new();
         if sources.is_some() && !recipe.captured_storage().is_empty() {
             storage_ids.extend(recipe.captured_storage().iter().map(|s| s.buffer().id));
@@ -468,8 +497,8 @@ impl RetainedTextureSelection {
     ) -> (Arc<Selection<TextureHandle, Texture>>, Arc<ExtractedImages>) {
         self.select(
             source,
-            recipes.topology_revision,
-            recipes.textures(),
+            recipes.textures.revision,
+            recipes.textures.users.keys().copied(),
             view_textures,
             epochs,
         )
@@ -798,7 +827,10 @@ impl ExtractedAssets {
                 .textures
                 .select_recipes(source, recipes, view_textures, [before[2], before[3]])
         } else {
-            let textures = select(&source.textures, recipes.textures().chain(view_textures));
+            let textures = select(
+                &source.textures,
+                recipes.textures.users.keys().copied().chain(view_textures),
+            );
             let images =
                 select_texture_images(&textures, |handle| source.images.snapshot_image(handle));
             (Arc::new(textures), Arc::new(images))
@@ -1501,6 +1533,16 @@ mod tests {
 
         recipes.select(&selected).unwrap();
         let (first, first_images) = cache.select_recipes(&assets, &recipes, None, epochs());
+        let companion = assets
+            .materials
+            .add(PhysicalMaterial::new(glam::Vec4::ONE).with_map(texture));
+        let both = select(&assets.materials, [material, companion].into_iter());
+        recipes.select(&both).unwrap();
+        let (shared, shared_images) = cache.select_recipes(&assets, &recipes, None, epochs());
+        assert!(Arc::ptr_eq(&first, &shared) && Arc::ptr_eq(&first_images, &shared_images));
+        recipes.select(&selected).unwrap();
+        let (remaining, _) = cache.select_recipes(&assets, &recipes, None, epochs());
+        assert!(Arc::ptr_eq(&first, &remaining));
         assets
             .images
             .update_dynamic_data(image, &[4, 5, 6, 255])
