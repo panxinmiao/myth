@@ -11,8 +11,10 @@
 //! - Single source of truth: one `render_items` list consumed by all `RenderView`s
 
 mod owned_rows;
+mod render_branches;
 pub use owned_rows::RenderRows;
 use owned_rows::PublishedRows;
+use render_branches::RenderBranches;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -481,6 +483,7 @@ pub struct ExtractedScene {
     /// transactions; abandoned graph attempts therefore cannot lose deltas.
     render_world: PersistentRenderWorld,
     render_world_pending: FxHashMap<NodeHandle, myth_scene::SceneMutationFlags>,
+    render_branches: RenderBranches,
     render_world_hierarchy_stack: Vec<NodeHandle>,
     render_world_ordered_changes: Vec<(NodeHandle, myth_scene::SceneMutationFlags)>,
     render_world_changed_sources: Vec<RenderWorldSourceUpdate>,
@@ -917,6 +920,7 @@ impl ExtractedScene {
             terrain_caster_bounds: None,
             render_world: PersistentRenderWorld::new(),
             render_world_pending: FxHashMap::default(),
+            render_branches: RenderBranches::default(),
             render_world_hierarchy_stack: Vec::new(),
             render_world_ordered_changes: Vec::new(),
             render_world_changed_sources: Vec::new(),
@@ -978,6 +982,7 @@ impl ExtractedScene {
             terrain_caster_bounds: None,
             render_world: PersistentRenderWorld::new(),
             render_world_pending: FxHashMap::default(),
+            render_branches: RenderBranches::default(),
             render_world_hierarchy_stack: Vec::new(),
             render_world_ordered_changes: Vec::new(),
             render_world_changed_sources: Vec::new(),
@@ -1198,6 +1203,7 @@ impl ExtractedScene {
 
         match render_world_plan {
             RenderWorldSyncPlan::FullRebuild(reason) => {
+                self.render_branches.invalidate();
                 self.clear_rows_for_rebuild(
                     scene,
                     view.is_some() && self.render_world.owns_scene(scene_id),
@@ -1288,8 +1294,15 @@ impl ExtractedScene {
                     }
                 }
                 let mut has_transform_mutations = false;
+                let prune = self.render_branches.prepare(scene, mutation_batch);
                 for &mutation in self.render_world.mutations() {
                     let mut flags = mutation.flags;
+                    if prune
+                        && flags == myth_scene::SceneMutationFlags::TRANSFORM
+                        && !self.render_branches.contains(mutation.node)
+                    {
+                        continue;
+                    }
                     if reconcile_tracked_topology
                         && flags.intersects(
                             myth_scene::SceneMutationFlags::TOPOLOGY
@@ -1319,6 +1332,9 @@ impl ExtractedScene {
                             #[cfg(feature = "rdg_bench_support")]
                             {
                                 preparation.propagated_children += 1;
+                            }
+                            if prune && !self.render_branches.contains(child) {
+                                continue;
                             }
                             let child_flags = self.render_world_pending.entry(child).or_default();
                             if !child_flags.contains(myth_scene::SceneMutationFlags::TRANSFORM) {
@@ -1729,7 +1745,8 @@ impl ExtractedScene {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<RenderWorldSourceUpdate>()),
             )
-            .saturating_add(self.material_fact_scratch.retained_bytes());
+            .saturating_add(self.material_fact_scratch.retained_bytes())
+            .saturating_add(self.render_branches.retained_bytes());
         stats
     }
 
@@ -2288,6 +2305,7 @@ impl ExtractedScene {
     }
 
     fn trim_render_world_scratch(&mut self) {
+        self.render_branches.shrink_to_fit();
         self.render_world_pending.shrink_to_fit();
         self.render_world_hierarchy_stack.shrink_to_fit();
         self.render_world_ordered_changes.shrink_to_fit();
@@ -4169,6 +4187,98 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn empty_transform_branches_stop_until_a_leaf_acquires_a_mesh() {
+        let (assets, mut scene, reference) = loaded_mesh_fixture();
+        let reference_mesh = scene.mesh(reference).unwrap();
+        let late_mesh = Mesh::new(reference_mesh.geometry, reference_mesh.material);
+        let root = scene.add_node(myth_scene::Node::new());
+        let attachment = scene.add_to_parent(myth_scene::Node::new(), root);
+        let mut tip = root;
+        for _ in 0..128 {
+            tip = scene.add_to_parent(myth_scene::Node::new(), tip);
+        }
+        scene.edit_node(root).set_visible(false);
+        let mut extracted = ExtractedScene::new();
+        extract(&mut extracted, &mut scene, &assets);
+
+        // The escaping Node borrow selects the conservative traversal of this same tree.
+        scene.node_mut(root).unwrap().transform.position.x = -1.;
+        let conservative = extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(conservative.items_examined, 130);
+        #[cfg(feature = "rdg_bench_support")]
+        assert_eq!(conservative.preparation.propagated_children, 129);
+        // Rebuild the branch index once, then measure the next ordinary publication.
+        scene.edit_node(root).set_position(0.5, 0., 0.);
+        extract(&mut extracted, &mut scene, &assets);
+        scene.edit_node(root).set_position(1., 0., 0.);
+        let empty = extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(empty.items_examined, 0);
+        #[cfg(feature = "rdg_bench_support")]
+        assert_eq!(empty.preparation.propagated_children, 0);
+
+        // The ancestor was edited before a previously empty leaf received its mesh.
+        scene.edit_node(root).set_position(2., 0., 0.);
+        scene.set_mesh(attachment, late_mesh);
+        let added = extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(added.items_added, 1);
+        let position = |scene: &ExtractedScene| {
+            scene.row_for_node(attachment).unwrap().world_matrix.w_axis.truncate()
+        };
+        assert_eq!(position(&extracted), Vec3::new(2., 0., 0.));
+        scene.edit_node(root).set_position(3., 0., 0.);
+        let moved = extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(moved.items_updated, 1);
+        #[cfg(feature = "rdg_bench_support")]
+        {
+            assert_eq!(moved.preparation.propagated_children, 2);
+            assert_eq!(moved.preparation.ordered_candidates, 2);
+        }
+        assert_eq!(position(&extracted), Vec3::new(3., 0., 0.));
+        assert_eq!(scene.world_transform(tip).unwrap().translation.x, 3.);
+
+        scene.attach(attachment, tip);
+        extract(&mut extracted, &mut scene, &assets);
+        scene.edit_node(tip).set_position(0., 4., 0.);
+        extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(position(&extracted), Vec3::new(3., 4., 0.));
+    }
+
+    #[test]
+    fn one_sided_child_links_keep_the_original_transform_traversal() {
+        let (assets, mut scene, mesh) = loaded_mesh_fixture();
+        let mut parent = myth_scene::Node::new();
+        parent.push_child(mesh);
+        let parent = scene.add_node(parent);
+        let mut extracted = ExtractedScene::new();
+        extract(&mut extracted, &mut scene, &assets);
+        scene.edit_node(parent).set_position(5., 0., 0.);
+        extract(&mut extracted, &mut scene, &assets);
+        assert_eq!(extracted.row_for_node(mesh).unwrap().world_matrix.w_axis.x, 5.);
+    }
+
+    #[cfg(feature = "3dgs")]
+    #[test]
+    fn an_existing_empty_branch_can_acquire_a_gaussian_instance() {
+        let assets = AssetServer::new();
+        let cloud = assets.gaussian_assets.reserve();
+        let mut scene = Scene::new();
+        let root = scene.add_node(myth_scene::Node::new());
+        let leaf = scene.add_to_parent(myth_scene::Node::new(), root);
+        let mut extracted = ExtractedScene::new();
+        extract(&mut extracted, &mut scene, &assets);
+        scene.edit_node(root).set_position(1., 0., 0.);
+        assert_eq!(extract(&mut extracted, &mut scene, &assets).items_examined, 0);
+        scene.edit_node(root).set_position(2., 0., 0.);
+        scene.set_gaussian_asset(leaf, cloud);
+        extract(&mut extracted, &mut scene, &assets);
+        scene.edit_node(root).set_position(3., 0., 0.);
+        extract(&mut extracted, &mut scene, &assets);
+        let instance = &extracted.gaussian_instances()[0];
+        assert_eq!(instance.node_handle, leaf);
+        assert_eq!(instance.world_matrix.w_axis.x, 3.);
     }
 
     #[test]
