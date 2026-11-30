@@ -166,6 +166,15 @@ impl AnimationMixer {
         self.actions.iter()
     }
 
+    /// Actions in the playback set, including paused or completed members.
+    /// Registration alone does not make an action part of this set.
+    pub fn playing_actions(&self) -> impl Iterator<Item = (ActionHandle, &AnimationAction)> {
+        self.active_handles.iter().filter_map(|&handle| {
+            let action = self.actions.get(handle)?;
+            action.enabled.then_some((handle, action))
+        })
+    }
+
     /// Returns a chainable control wrapper for the named action.
     pub fn action(&mut self, name: &str) -> Option<ActionControl<'_>> {
         let handle = *self.name_map.get(name)?;
