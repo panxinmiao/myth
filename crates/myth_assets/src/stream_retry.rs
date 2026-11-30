@@ -20,9 +20,10 @@ pub(crate) const STREAM_TRANSPORT_RETRY_BASE_DELAY: Duration = Duration::from_mi
 /// Returns whether a failed operation can plausibly succeed without changing
 /// its immutable input bytes or decode contract.
 ///
-/// Cancellation, range-contract violations, integrity failures and format or
-/// codec errors are deliberately terminal. Keep this predicate shared so MGS
-/// and Streamed SOG cannot silently diverge as new error variants are added.
+/// A Range response can carry a temporary HTTP status instead of asset bytes.
+/// Cancellation, invalid ranges or headers on successful responses, integrity
+/// failures, and format or codec errors are terminal. MGS and Streamed SOG
+/// share this classification.
 #[inline]
 pub(crate) fn is_transient_stream_transport_error(error: &Error) -> bool {
     matches!(
@@ -31,6 +32,10 @@ pub(crate) fn is_transient_stream_transport_error(error: &Error) -> bool {
             AssetError::Io(_)
                 | AssetError::Network(_)
                 | AssetError::HttpResponse { .. }
+                | AssetError::HttpRangeResponse {
+                    status: 408 | 429 | 500 | 502..=504,
+                    ..
+                }
                 | AssetError::TaskJoin(_)
         )
     )
@@ -93,6 +98,14 @@ mod tests {
             AssetError::HttpRangeResponse {
                 status: 200,
                 reason: "Range ignored".to_owned(),
+            },
+            AssetError::HttpRangeResponse {
+                status: 206,
+                reason: "Content-Range mismatch".to_owned(),
+            },
+            AssetError::HttpRangeResponse {
+                status: 416,
+                reason: "Range is not satisfiable".to_owned(),
             },
         ] {
             assert!(!is_transient_stream_transport_error(&Error::Asset(error)));

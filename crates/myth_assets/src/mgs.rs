@@ -5780,6 +5780,7 @@ mod tests {
 
         struct Request {
             path: String,
+            range: Option<(usize, usize)>,
             stream: TcpStream,
         }
 
@@ -5792,6 +5793,25 @@ mod tests {
                 )
                 .unwrap();
                 self.stream.write_all(bytes).unwrap();
+            }
+
+            fn reply_range(mut self, bytes: &[u8]) {
+                let (start, end) = self.range.expect("expected a Range request");
+                let payload = &bytes[start..=end];
+                write!(
+                    self.stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len(),
+                    payload.len()
+                )
+                .unwrap();
+                self.stream.write_all(payload).unwrap();
+            }
+
+            fn reply_unavailable(mut self) {
+                self.stream
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
             }
         }
 
@@ -5835,7 +5855,24 @@ mod tests {
                         let mut request_line = header.lines().next().unwrap().split_whitespace();
                         assert_eq!(request_line.next(), Some("GET"));
                         let path = request_line.next().unwrap().to_owned();
-                        if sender.send(Request { path, stream }).is_err() {
+                        let range = header
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find_map(|(name, value)| {
+                                name.eq_ignore_ascii_case("range").then(|| {
+                                    let range = value.trim().strip_prefix("bytes=").unwrap();
+                                    let (start, end) = range.split_once('-').unwrap();
+                                    (start.parse().unwrap(), end.parse().unwrap())
+                                })
+                            });
+                        if sender
+                            .send(Request {
+                                path,
+                                range,
+                                stream,
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -5937,6 +5974,43 @@ mod tests {
             let snapshot = assets.myth_gaussian_stream_snapshot(handle).unwrap();
             assert!(snapshot.page(GaussianStreamPageId::new(1)).is_some());
             assert!(!snapshot.has_pending_work());
+        }
+
+        #[test]
+        fn packed_http_bootstrap_retries_service_unavailable() {
+            let root = test_directory();
+            let packed = fs::read(write_packed(&root, &adaptive_fixture())).unwrap();
+            fs::remove_dir_all(root).unwrap();
+            let server = Server::start();
+            let path = "/scene.mgs";
+            let uri = server.uri(path);
+            crate::server::get_asset_runtime().block_on(async {
+                let assets = crate::AssetServer::new();
+                let load = begin_load(&assets, &uri);
+                let first = server.next(path);
+                let range = first.range.expect("expected an initial Range request");
+                first.reply_unavailable();
+
+                let retry = server.next(path);
+                assert_eq!(retry.range, Some(range));
+                retry.reply_range(&packed);
+                tokio::time::timeout(DEADLINE, async {
+                    while !load.is_finished() {
+                        while let Ok(request) = server.requests.try_recv() {
+                            assert_eq!(request.path, path);
+                            request.reply_range(&packed);
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("Packed MGS did not finish loading after the retry");
+
+                let handle = completed(load).await.unwrap();
+                let snapshot = assets.myth_gaussian_stream_snapshot(handle).unwrap();
+                assert_eq!(snapshot.stats().transient_retries, 1);
+                assert!(!snapshot.ready_pages().is_empty());
+            });
         }
 
         #[test]

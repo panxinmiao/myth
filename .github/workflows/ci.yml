@@ -158,6 +158,7 @@ jobs:
           cargo test --locked -p myth_gaussian --test codebook_q16_table_rans_target_matrix
           cargo test --locked -p myth_gaussian --test mgs_1_0_fc_target_matrix
           cargo test --locked -p myth_assets --no-default-features --features 3dgs --lib mgs::tests::
+          cargo test --locked -p myth_assets --no-default-features --features 3dgs,http --lib packed_http_bootstrap_retries_service_unavailable
         shell: bash
 
       - name: Run Gaussian runtime policy test

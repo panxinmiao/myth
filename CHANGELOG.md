@@ -241,6 +241,9 @@ formats.
   failures remain terminal. Active representations are retained through
   recovery, and progressive LOD visibility and atomic-transition reporting no
   longer produce partial or stale presentation state.
+- Packed Gaussian HTTP range reads now use the bounded retry policy for
+  transient server responses such as HTTP 503. Invalid partial responses
+  and unsatisfiable ranges remain terminal.
 - Fixed consumed, interrupted, focus-lost, cursor-leave, and late physical
   pointer-release boundaries across scene input and egui, preventing stuck
   buttons, drags, selections, and duplicate release events.
