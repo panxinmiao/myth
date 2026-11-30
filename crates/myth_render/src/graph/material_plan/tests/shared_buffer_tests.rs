@@ -1,5 +1,8 @@
 use super::*;
-use myth_resources::material::{MaterialPublicationGate, MaterialSettings, MaterialTrait};
+use myth_resources::material::{
+    MaterialPublicationGate, MaterialSettings, MaterialTrait, SharedStorageMaterialBindingSnapshot,
+    SharedStorageMaterialSources,
+};
 use myth_resources::shader_defines::ShaderDefines;
 use myth_resources::{
     BufferRef, ResourceBuilder, SharedBuffer, SharedBufferSnapshot, WgslStructName,
@@ -16,6 +19,7 @@ enum Payload {
 struct SharedMaterial {
     base: UnlitMaterial,
     payload: Payload,
+    portable: bool,
 }
 
 impl MaterialTrait for SharedMaterial {
@@ -28,6 +32,29 @@ impl MaterialTrait for SharedMaterial {
 }
 
 impl RenderableMaterialTrait for SharedMaterial {
+    fn supports_extracted_rendering(&self) -> bool {
+        self.portable
+    }
+    fn shared_storage_sources(&self) -> Option<SharedStorageMaterialSources<'_>> {
+        match &self.payload {
+            Payload::Live(owner) if self.portable => Some(SharedStorageMaterialSources::new(
+                self.base.canonical_binding_stamp()?,
+                [owner.as_ref()],
+            )),
+            _ => None,
+        }
+    }
+    fn shared_storage_binding_snapshot(&self) -> Option<SharedStorageMaterialBindingSnapshot> {
+        match &self.payload {
+            Payload::Frozen(snapshot) if self.portable => {
+                Some(SharedStorageMaterialBindingSnapshot::new(
+                    self.base.canonical_binding_stamp()?,
+                    [snapshot.clone()],
+                ))
+            }
+            _ => self.shared_storage_sources().map(|sources| sources.snapshot()),
+        }
+    }
     fn shader_name(&self) -> &'static str {
         "test/shared-storage"
     }
@@ -72,7 +99,55 @@ fn material(payload: Payload) -> Material {
     Material::new_custom(SharedMaterial {
         base: UnlitMaterial::new(glam::Vec4::ONE),
         payload,
+        portable: false,
     })
+}
+
+#[test]
+fn detached_capture_checks_embedded_storage_against_owners_after_a_failed_attempt() {
+    use crate::graph::asset_frame::{ExtractedAssets, ExtractedMaterialRecipes, RenderAssetSource};
+    let assets = AssetServer::new();
+    let owner = Arc::new(SharedBuffer::new(Arc::new(vec![1u32; 4]), None));
+    let first = owner.snapshot();
+    let portable = |payload| {
+        Material::new_custom(SharedMaterial {
+            base: UnlitMaterial::new(glam::Vec4::ONE),
+            payload,
+            portable: true,
+        })
+    };
+    let live = assets.materials.add(portable(Payload::Live(owner.clone())));
+    let fixed = assets.materials.add(portable(Payload::Frozen(first.clone())));
+    let geometry = assets.geometries.add(Geometry::new_box(1.0, 1.0, 1.0));
+    let (_, gv, gi) = assets.geometries.get_entry_with_identity(geometry).unwrap();
+    let mut recipes = ExtractedMaterialRecipes::default();
+    let mut capture = |handles: &[MaterialHandle]| {
+        let rows: Vec<_> = handles
+            .iter()
+            .map(|&handle| {
+                let (material, av, ai) = assets.materials.get_entry_with_identity(handle).unwrap();
+                extracted_item(geometry, gv, gi, handle, av, ai, material.data.version())
+            })
+            .collect();
+        ExtractedAssets::capture(&assets, &rows, &[], None, &mut recipes)
+    };
+    let old = capture(&[live, fixed]).unwrap();
+    owner.publish(Arc::new(vec![2u32; 8]));
+    for _ in 0..2 {
+        assert!(capture(&[live, fixed]).err().unwrap().contains("conflicting shared storage"));
+    }
+    capture(&[live]).unwrap();
+    let next = owner.snapshot();
+    assets.materials.insert_ready(fixed, portable(Payload::Frozen(next.clone())));
+    let current = capture(&[live, fixed]).unwrap();
+    for handle in [live, fixed] {
+        let (_, old_storage) = RenderAssetSource::Extracted(&old).recipe(handle).unwrap();
+        let (_, new_storage) = RenderAssetSource::Extracted(&current).recipe(handle).unwrap();
+        assert!(old_storage[0].same_snapshot(&first));
+        assert!(new_storage[0].same_snapshot(&next));
+    }
+    assets.materials.insert_ready(fixed, material(Payload::Frozen(first)));
+    assert!(capture(&[live, fixed]).err().unwrap().contains("publication contract"));
 }
 
 fn prepare(

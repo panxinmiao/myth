@@ -165,6 +165,10 @@ mod tests {
         let mesh = assets.materials.add_shared(Arc::clone(&material));
         let ready = capture_material(&assets, page);
         let a = capture_material(&assets, mesh);
+        let selected = select(&assets.materials, [page, mesh].into_iter());
+        let mut recipes = ExtractedMaterialRecipes::default();
+        recipes.select(&selected).unwrap();
+        recipes.uniforms.validate().unwrap();
         let version = a.recipes[&mesh]
             .recipe
             .extracted_primary_uniform()
@@ -184,6 +188,15 @@ mod tests {
         let terrain = material.as_custom::<TerrainMaterial>().unwrap();
         terrain.set_morph_phase(0.5, 0.0);
         assert!(!ready.ready_materials_current(None));
+        // Two registrations may reconcile one at a time. Until both agree,
+        // the scratch selection must reject the mixed generations on every retry.
+        let mut topology = Vec::new();
+        recipes.select_one(mesh, &selected[&mesh], &mut topology).unwrap();
+        assert!(recipes.uniforms.validate().is_err());
+        recipes.select_one(mesh, &selected[&mesh], &mut topology).unwrap();
+        assert!(recipes.uniforms.validate().is_err());
+        recipes.select_one(page, &selected[&page], &mut topology).unwrap();
+        recipes.uniforms.validate().unwrap();
         // Same logical buffer, different version under a different material handle.
         assert!(
             capture_material(&assets, mesh)
@@ -194,6 +207,11 @@ mod tests {
         );
 
         terrain.fork_morph_phase(1.0, 0.5);
+        recipes.select_one(mesh, &selected[&mesh], &mut topology).unwrap();
+        recipes.uniforms.validate().unwrap();
+        recipes.remove(&[page, mesh]);
+        assert!(recipes.uniforms.users_by_id.is_empty());
+        assert!(recipes.uniforms.users_by_descriptor.is_empty());
         // A new buffer ID resolves the buffer alias but one material handle
         // still cannot resolve two different recipes in the same view.
         assert!(

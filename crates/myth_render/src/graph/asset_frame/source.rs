@@ -106,9 +106,65 @@ struct ExtractedMaterial {
     generation: MaterialGeneration,
     recipe: PlannedMaterialRecipe,
     storage_ids: StorageIds,
+    portable_custom: bool,
+}
+
+impl ExtractedMaterial {
+    fn portable_uniform(&self) -> Option<&BufferRef> {
+        self.recipe
+            .primary_uniform()
+            .filter(|_| self.portable_custom)
+    }
 }
 
 type MaterialRecipes = Arc<FxHashMap<MaterialHandle, Arc<ExtractedMaterial>>>;
+
+/// A unique buffer id can have only one complete descriptor in a publication.
+/// Track the selected multiset so changing one recipe need not revisit all others.
+#[derive(Default)]
+struct MaterialUniforms {
+    users_by_id: FxHashMap<u64, usize>,
+    users_by_descriptor: FxHashMap<BufferRef, usize>,
+}
+
+impl MaterialUniforms {
+    fn replace(&mut self, old: Option<&BufferRef>, new: Option<&BufferRef>) {
+        fn replace_key<K: Clone + Eq + std::hash::Hash>(
+            users: &mut FxHashMap<K, usize>,
+            old: Option<&K>,
+            new: Option<&K>,
+        ) {
+            if old == new {
+                return;
+            }
+            if let Some(old) = old {
+                let count = users.get_mut(old).expect("registered material uniform");
+                *count -= 1;
+                if *count == 0 {
+                    users.remove(old);
+                }
+            }
+            if let Some(new) = new {
+                *users.entry(new.clone()).or_default() += 1;
+            }
+        }
+        replace_key(
+            &mut self.users_by_id,
+            old.map(|uniform| &uniform.id),
+            new.map(|uniform| &uniform.id),
+        );
+        replace_key(&mut self.users_by_descriptor, old, new);
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        // Every descriptor has exactly one id. Equal cardinalities prove that
+        // all aliases agree after the entire selection has been updated.
+        if self.users_by_id.len() != self.users_by_descriptor.len() {
+            return Err("conflicting material uniform generations in extracted views".into());
+        }
+        Ok(())
+    }
+}
 
 /// Texture selection depends on the union of material bindings. Adding another
 /// draw that uses an already-selected texture keeps the frozen selection valid.
@@ -207,7 +263,8 @@ impl MaterialStorageSources {
 pub(crate) struct ExtractedMaterialRecipes {
     entries: MaterialRecipes,
     cursor: myth_resources::asset_changes::AssetChangeCursor,
-    custom_materials: FxHashSet<MaterialHandle>,
+    uniforms: MaterialUniforms,
+    embedded_storage: FxHashSet<MaterialHandle>,
     local_materials: FxHashMap<MaterialHandle, &'static str>,
     externally_polled: FxHashSet<MaterialHandle>,
     pub(crate) examined_recipes: u32,
@@ -247,7 +304,8 @@ impl ExtractedMaterialRecipes {
             if let Some(previous) = Arc::make_mut(&mut self.entries).remove(handle) {
                 self.sources.remove(&previous.storage_ids);
                 self.externally_polled.remove(handle);
-                self.custom_materials.remove(handle);
+                self.uniforms.replace(previous.portable_uniform(), None);
+                self.embedded_storage.remove(handle);
                 self.local_materials.remove(handle);
                 self.textures
                     .replace(previous.recipe.topology_sources(), &[]);
@@ -368,10 +426,11 @@ impl ExtractedMaterialRecipes {
         } else {
             self.local_materials.remove(&handle);
         }
-        if custom && local_reason.is_none() {
-            self.custom_materials.insert(handle);
+        let portable_custom = custom && local_reason.is_none();
+        if portable_custom && !recipe.captured_storage().is_empty() {
+            self.embedded_storage.insert(handle);
         } else {
-            self.custom_materials.remove(&handle);
+            self.embedded_storage.remove(&handle);
         }
         if custom && storage_ids.is_empty() {
             self.externally_polled.insert(handle);
@@ -387,6 +446,10 @@ impl ExtractedMaterialRecipes {
                 self.sources.insert(&storage_ids, &sources.storage);
             }
         }
+        self.uniforms.replace(
+            previous.and_then(|entry| entry.portable_uniform()),
+            recipe.primary_uniform().filter(|_| portable_custom),
+        );
         Arc::make_mut(&mut self.entries).insert(
             handle,
             Arc::new(ExtractedMaterial {
@@ -394,6 +457,7 @@ impl ExtractedMaterialRecipes {
                 generation,
                 recipe,
                 storage_ids,
+                portable_custom,
             }),
         );
         self.rebuilt_recipes += 1;
@@ -856,8 +920,11 @@ impl ExtractedAssets {
                 }
             }
         }
-        for handle in &recipes.custom_materials {
-            buffers.retain(&recipes.entries[handle].recipe)?;
+        recipes.uniforms.validate()?;
+        for handle in &recipes.embedded_storage {
+            for snapshot in recipes.entries[handle].recipe.captured_storage() {
+                buffers.retain_storage(snapshot)?;
+            }
         }
         let after = epochs();
         if (before[0] != after[0] && !still_selected(&source.geometries, geometries))
