@@ -19,7 +19,7 @@ use myth_resources::uniforms::{
 use crate::core::binding::define_geometry_bindings;
 use crate::graph::view_pose::SkinBuffers;
 use myth_resources::builder::{Binding, BindingDesc};
-use myth_resources::{BindingResource, ResourceBuilder, WgslStructName};
+use myth_resources::{BindingResource, ResourceBuilder, SharedBufferSnapshot, WgslStructName};
 
 use super::bind_group_store::{GlobalBindingInterface, SharedBindingWgsl};
 use super::uniform_pages::MaterialUniformRegion;
@@ -458,40 +458,40 @@ impl ResourceManager {
     /// enqueue a late legacy mip request after graph compilation.
     pub(crate) fn prepare_binding_buffers(&mut self, bindings: &[Binding<'_>]) {
         for binding in bindings {
-            if let BindingResource::SharedBuffer(snapshot) = &binding.resource {
-                assert!(
-                    self.get_gpu_buffer_by_cpu_id(snapshot.buffer().id())
-                        .is_none_or(|gpu| gpu.last_uploaded_version <= snapshot.buffer().version),
-                    "cannot bind a stale shared buffer snapshot"
-                );
-                self.ensure_buffer_ref(snapshot.buffer(), snapshot.bytes());
-                continue;
+            match &binding.resource {
+                BindingResource::SharedBuffer(snapshot) => {
+                    self.prepare_shared_binding_buffer(snapshot)
+                }
+                BindingResource::Buffer { buffer, data, .. } => {
+                    self.prepare_binding_buffer(buffer, *data)
+                }
+                _ => {}
             }
-            let BindingResource::Buffer {
-                buffer: buffer_ref,
-                offset: _,
-                size: _,
-                data,
-            } = &binding.resource
-            else {
-                continue;
-            };
-            let id = buffer_ref.id();
-            if let Some(bytes) = data {
-                self.resources.write_buffer(
-                    &self.device,
-                    &self.queue,
-                    self.frame_index,
-                    buffer_ref,
-                    bytes,
-                );
-            } else if !self.resources.touch_buffer_by_cpu_id(id, self.frame_index) {
-                panic!(
-                    "ResourceManager: Trying to bind buffer {:?} (ID: {}) but it is not initialized!",
-                    buffer_ref.label(),
-                    id
-                );
-            }
+        }
+    }
+
+    pub(super) fn prepare_shared_binding_buffer(&mut self, snapshot: &SharedBufferSnapshot) {
+        assert!(
+            self.get_gpu_buffer_by_cpu_id(snapshot.buffer().id())
+                .is_none_or(|gpu| gpu.last_uploaded_version <= snapshot.buffer().version),
+            "cannot bind a stale shared buffer snapshot"
+        );
+        self.ensure_buffer_ref(snapshot.buffer(), snapshot.bytes());
+    }
+
+    pub(super) fn prepare_binding_buffer(&mut self, buffer: &BufferRef, data: Option<&[u8]>) {
+        if let Some(bytes) = data {
+            self.resources
+                .write_buffer(&self.device, &self.queue, self.frame_index, buffer, bytes);
+        } else if !self
+            .resources
+            .touch_buffer_by_cpu_id(buffer.id(), self.frame_index)
+        {
+            panic!(
+                "ResourceManager: Trying to bind buffer {:?} (ID: {}) but it is not initialized!",
+                buffer.label(),
+                buffer.id()
+            );
         }
     }
 

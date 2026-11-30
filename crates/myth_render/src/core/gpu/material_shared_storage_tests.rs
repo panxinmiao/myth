@@ -198,6 +198,7 @@ fn detached_private_uniform_replays_previous_versions_and_restores_live_contents
         draw_primary(resources, gpu)
     };
     assert_eq!(pixel(&resources), [0, 0, 255, 255]);
+    BUILDER_MATERIALIZATIONS.with(|n| n.set(0));
     for (recipe, expected) in [
         (&green, [0, 255, 0, 255]),
         (&red, [255, 0, 0, 255]),
@@ -217,6 +218,11 @@ fn detached_private_uniform_replays_previous_versions_and_restores_live_contents
         assert!(candidates.result(candidate));
         assert_eq!(pixel(&resources), expected);
     }
+    assert_eq!(
+        BUILDER_MATERIALIZATIONS.with(|n| n.get()),
+        0,
+        "resident A/B/A replay rebuilt the binding recipe"
+    );
     prepare_shared_tail(&mut resources, &mat, handle);
     assert_eq!(pixel(&resources), [0, 0, 255, 255]);
 }

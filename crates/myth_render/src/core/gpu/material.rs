@@ -194,6 +194,23 @@ enum PlannedMaterialBindingResource {
     Texture(Option<TextureSource>),
 }
 
+#[cfg(test)]
+thread_local! {
+    static BUILDER_MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Both residency checks and bind group creation resolve the same frozen declaration.
+enum FrozenBindingResource<'a> {
+    Buffer {
+        buffer: &'a BufferRef,
+        offset: u64,
+        size: Option<u64>,
+        data: Option<&'a [u8]>,
+    },
+    SharedBuffer(&'a SharedBufferSnapshot),
+    Texture(&'a Option<TextureSource>),
+}
+
 struct PlannedMaterialBinding {
     resource: PlannedMaterialBindingResource,
     visibility: wgpu::ShaderStages,
@@ -565,19 +582,18 @@ impl PlannedMaterialRecipe {
             .expect("captured Material recipe lost its pipeline snapshot")
     }
 
-    fn borrowed_builder(
-        &self,
-        full_metadata: bool,
-        storage: &[SharedBufferSnapshot],
-    ) -> ResourceBuilder<'_> {
-        let mut builder = ResourceBuilder::new();
-        for binding in &self.layout.bindings {
+    fn bindings<'a>(
+        &'a self,
+        storage: &'a [SharedBufferSnapshot],
+    ) -> impl ExactSizeIterator<Item = (&'a PlannedMaterialBinding, FrozenBindingResource<'a>)>
+    {
+        self.layout.bindings.iter().map(move |binding| {
             let resource = match &binding.resource {
                 PlannedMaterialBindingResource::PrimaryUniform { size } => {
-                    BindingResource::Buffer {
+                    FrozenBindingResource::Buffer {
                         buffer: self
                             .uniform_buffer
-                            .clone()
+                            .as_ref()
                             .expect("captured primary uniform"),
                         offset: 0,
                         size: *size,
@@ -589,8 +605,8 @@ impl PlannedMaterialRecipe {
                     offset,
                     size,
                     data,
-                } => BindingResource::Buffer {
-                    buffer: buffer.clone(),
+                } => FrozenBindingResource::Buffer {
+                    buffer,
                     offset: *offset,
                     size: *size,
                     data: data
@@ -598,29 +614,53 @@ impl PlannedMaterialRecipe {
                         .map(|range| &self.layout.binding_bytes[range.clone()]),
                 },
                 PlannedMaterialBindingResource::Texture(source) => {
-                    BindingResource::Texture(*source)
+                    FrozenBindingResource::Texture(source)
                 }
                 PlannedMaterialBindingResource::SharedBuffer(snapshot) => {
-                    BindingResource::SharedBuffer(snapshot.clone())
+                    FrozenBindingResource::SharedBuffer(snapshot)
                 }
                 PlannedMaterialBindingResource::StorageSlot(slot) => {
-                    BindingResource::SharedBuffer(storage[*slot].clone())
+                    FrozenBindingResource::SharedBuffer(&storage[*slot])
                 }
             };
-            let (name, struct_name) = if full_metadata {
-                let name = &self.layout.binding_strings[binding.name.clone()];
-                let struct_name = binding.struct_name.as_ref().map(|name| match name {
-                    PlannedMaterialStructName::Generator(generator) => {
-                        WgslStructName::Generator(*generator)
-                    }
-                    PlannedMaterialStructName::Name(range) => {
-                        WgslStructName::Name(self.layout.binding_strings[range.clone()].to_owned())
-                    }
-                });
-                (name, struct_name)
-            } else {
-                ("captured_material_binding", None)
+            (binding, resource)
+        })
+    }
+
+    fn materialize_builder<'a>(
+        &'a self,
+        storage: &'a [SharedBufferSnapshot],
+    ) -> ResourceBuilder<'a> {
+        #[cfg(test)]
+        BUILDER_MATERIALIZATIONS.with(|n| n.set(n.get() + 1));
+        let mut builder = ResourceBuilder::new();
+        for (binding, resource) in self.bindings(storage) {
+            let resource = match resource {
+                FrozenBindingResource::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                    data,
+                } => BindingResource::Buffer {
+                    buffer: buffer.clone(),
+                    offset,
+                    size,
+                    data,
+                },
+                FrozenBindingResource::Texture(source) => BindingResource::Texture(*source),
+                FrozenBindingResource::SharedBuffer(snapshot) => {
+                    BindingResource::SharedBuffer(snapshot.clone())
+                }
             };
+            let name = &self.layout.binding_strings[binding.name.clone()];
+            let struct_name = binding.struct_name.as_ref().map(|name| match name {
+                PlannedMaterialStructName::Generator(generator) => {
+                    WgslStructName::Generator(*generator)
+                }
+                PlannedMaterialStructName::Name(range) => {
+                    WgslStructName::Name(self.layout.binding_strings[range.clone()].to_owned())
+                }
+            });
             builder.bindings.push(Binding {
                 resource,
                 visibility: binding.visibility,
@@ -632,7 +672,7 @@ impl PlannedMaterialRecipe {
         builder
     }
 
-    fn paged_uniform_stamp(&self, builder: &ResourceBuilder<'_>) -> Option<CpuBufferStamp> {
+    fn paged_uniform_stamp(&self, storage: &[SharedBufferSnapshot]) -> Option<CpuBufferStamp> {
         let stamp = self
             .canonical_binding_stamp
             .or_else(|| {
@@ -641,13 +681,13 @@ impl PlannedMaterialRecipe {
                     .map(|snapshot| snapshot.primary)
             })?
             .uniform;
-        let primary = builder.bindings.first()?;
-        let BindingResource::Buffer {
+        let (primary, resource) = self.bindings(storage).next()?;
+        let FrozenBindingResource::Buffer {
             buffer,
             offset,
             size,
             data: None,
-        } = &primary.resource
+        } = resource
         else {
             return None;
         };
@@ -655,7 +695,7 @@ impl PlannedMaterialRecipe {
             && buffer.size == stamp.size
             && buffer.version == stamp.version
             && buffer.usage == stamp.usage
-            && *offset == 0
+            && offset == 0
             && size.is_none_or(|size| size == stamp.size as u64)
             && matches!(
                 &primary.desc,
@@ -1584,7 +1624,6 @@ impl ResourceManager {
         if recipe.canonical_fast_path {
             return batch.push_unavailable(handle, asset_version, asset_identity, material_version);
         }
-        let builder = recipe.borrowed_builder(false, storage);
 
         // Upload the canonical material uniform before the buffer-only recipe
         // preparation below. Both the primary uniform and custom inline bytes
@@ -1593,7 +1632,7 @@ impl ResourceManager {
             .uniform_buffer
             .as_ref()
             .expect("generic Material recipe lost its uniform buffer");
-        let uniform_page = if let Some(stamp) = recipe.paged_uniform_stamp(&builder) {
+        let uniform_page = if let Some(stamp) = recipe.paged_uniform_stamp(storage) {
             match self.material_uniform_pages.prepare(
                 &self.device,
                 &self.queue,
@@ -1628,7 +1667,20 @@ impl ResourceManager {
         }
         // The primary is already uploaded into its exact page range. Do not
         // also create the legacy private uniform for this logical producer.
-        self.prepare_binding_buffers(&builder.bindings[usize::from(uniform_page.is_some())..]);
+        for (_, resource) in recipe
+            .bindings(storage)
+            .skip(usize::from(uniform_page.is_some()))
+        {
+            match resource {
+                FrozenBindingResource::Buffer { buffer, data, .. } => {
+                    self.prepare_binding_buffer(buffer, data)
+                }
+                FrozenBindingResource::SharedBuffer(snapshot) => {
+                    self.prepare_shared_binding_buffer(snapshot)
+                }
+                FrozenBindingResource::Texture(_) => {}
+            }
+        }
 
         let has_pending_textures = self.planned_material_has_pending(textures);
         if has_pending_textures
@@ -1658,8 +1710,12 @@ impl ResourceManager {
             );
         }
 
-        let Some((current_resource_ids, fingerprint_has_pending)) =
-            self.planned_binding_resource_ids(&builder, textures, uniform_page.as_deref())
+        let Some((current_resource_ids, fingerprint_has_pending)) = self
+            .planned_binding_resource_ids(
+                recipe.bindings(storage),
+                textures,
+                uniform_page.as_deref(),
+            )
         else {
             // A ready plan without its exact TextureBinding indicates that a
             // producer drifted or the required post-DPE materialization order
@@ -1715,7 +1771,7 @@ impl ResourceManager {
             .resources
             .material(handle)
             .map(|material| material.bind_group_id);
-        let full_builder = recipe.borrowed_builder(true, storage);
+        let full_builder = recipe.materialize_builder(storage);
         let mut candidate = Box::new(self.build_material_from_builder(
             &full_builder,
             current_resource_ids,
@@ -2244,19 +2300,19 @@ impl ResourceManager {
     /// Fingerprint the exact physical resources selected by a planned binding
     /// recipe. This follows the actual builder order and therefore includes
     /// custom material buffers as well as texture/sampler pairs.
-    fn planned_binding_resource_ids(
+    fn planned_binding_resource_ids<'a>(
         &self,
-        builder: &ResourceBuilder<'_>,
+        bindings: impl ExactSizeIterator<Item = (&'a PlannedMaterialBinding, FrozenBindingResource<'a>)>,
         textures: &[PlannedMaterialTexture],
         primary_uniform: Option<&MaterialUniformRegion>,
     ) -> Option<(ResourceIdSet, bool)> {
-        let mut ids = ResourceIdSet::with_capacity(builder.bindings.len() * 2);
+        let mut ids = ResourceIdSet::with_capacity(bindings.len() * 2);
         let mut texture_index = 0usize;
         let mut has_pending = false;
 
-        for (index, binding) in builder.bindings.iter().enumerate() {
-            match &binding.resource {
-                BindingResource::Buffer { buffer, .. } => {
+        for (index, (binding, resource)) in bindings.enumerate() {
+            match resource {
+                FrozenBindingResource::Buffer { buffer, .. } => {
                     ids.push(
                         if index == 0
                             && let Some(primary) = primary_uniform
@@ -2267,13 +2323,13 @@ impl ResourceManager {
                         },
                     );
                 }
-                BindingResource::SharedBuffer(snapshot) => {
+                FrozenBindingResource::SharedBuffer(snapshot) => {
                     ids.push(self.get_gpu_buffer_by_cpu_id(snapshot.buffer().id())?.id);
                     // Shrink retains GPU capacity but changes the bound runtime
                     // array length. Rebuild the BG even if physical id is stable.
                     ids.push(snapshot.buffer().size as u64);
                 }
-                BindingResource::Texture(source) => {
+                FrozenBindingResource::Texture(source) => {
                     let planned = source.as_ref().map(|source| {
                         let planned = textures.get(texture_index)?;
                         texture_index += 1;
@@ -2339,7 +2395,6 @@ impl ResourceManager {
                     });
                     ids.push(sampler_id);
                 }
-                BindingResource::_Phantom(_) => unreachable!(),
             }
         }
         (texture_index == textures.len()).then_some((ids, has_pending))
