@@ -1372,11 +1372,6 @@ impl ResourceManager {
         (recipe, storage): (&PlannedMaterialRecipe, &[SharedBufferSnapshot]),
         textures: &[PlannedMaterialTexture],
     ) -> PlannedMaterialCandidateId {
-        let uniform = if recipe.shared_storage.is_none() {
-            UniformUpload::Replayable(&recipe.uniform_bytes)
-        } else {
-            UniformUpload::ForwardOnly(&recipe.uniform_bytes)
-        };
         self.prepare_planned_material_candidate_impl(
             batch,
             handle,
@@ -1385,7 +1380,7 @@ impl ResourceManager {
             material_version,
             (recipe, storage),
             textures,
-            uniform,
+            UniformUpload::Replayable(&recipe.uniform_bytes),
             None,
         )
     }
@@ -1453,14 +1448,26 @@ impl ResourceManager {
         textures: &[PlannedMaterialTexture],
         uniform: UniformUpload<'_>,
     ) -> PlannedMaterialCandidateId {
-        // Shared payload owners outlive capture; materialization belongs to this
-        // phase, before physical-id fingerprints or bind groups. A stale frozen
-        // generation must not silently read newer resident GPU contents.
-        if recipe.buffers_with_storage(storage).any(|snapshot| {
-            self.get_gpu_buffer_by_cpu_id(snapshot.buffer().id)
-                .is_some_and(|gpu| gpu.last_uploaded_version > snapshot.buffer().version)
-        }) {
-            return batch.push_unavailable(handle, asset_version, asset_identity, material_version);
+        // A retained publication owns the selected payload. Live capture retains
+        // its forward-only contract; neither path can draw newer bytes as the old generation.
+        for snapshot in recipe.buffers_with_storage(storage) {
+            match uniform {
+                UniformUpload::Replayable(_) => self.resources.restore_previous_material_buffer(
+                    &self.device,
+                    &self.queue,
+                    snapshot.buffer(),
+                    snapshot.bytes(),
+                ),
+                UniformUpload::ForwardOnly(_)
+                    if self.get_gpu_buffer_by_cpu_id(snapshot.buffer().id)
+                        .is_some_and(|gpu| gpu.last_uploaded_version > snapshot.buffer().version) =>
+                {
+                    return batch.push_unavailable(
+                        handle, asset_version, asset_identity, material_version,
+                    );
+                }
+                UniformUpload::ForwardOnly(_) => {}
+            }
         }
         let has_shared_buffers = recipe.buffers_with_storage(storage).next().is_some();
         let canonical_binding_stamp = recipe.canonical_binding_stamp;
@@ -1517,7 +1524,7 @@ impl ResourceManager {
         };
         if uniform_page.is_none() {
             if let UniformUpload::Replayable(bytes) = uniform {
-                self.resources.restore_previous_private_uniform(
+                self.resources.restore_previous_material_buffer(
                     &self.device,
                     &self.queue,
                     uniform_buffer,

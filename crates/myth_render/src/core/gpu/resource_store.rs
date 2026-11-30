@@ -1548,11 +1548,10 @@ impl GpuResourceStore {
         )
     }
 
-    /// Detached views submit serially, and a batch forbids conflicting primary
-    /// generations. Reuse the existing private allocation for an older view.
-    /// Recording its actual content version also lets the next live preparation
-    /// restore its newer bytes without rebuilding the bind group.
-    pub(super) fn restore_previous_private_uniform(
+    /// Published views submit serially. Selection disallows conflicting generations
+    /// of one logical buffer in the same frame. Retain the selected version so the
+    /// next frame can upload newer content again through the normal buffer path.
+    pub(super) fn restore_previous_material_buffer(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,

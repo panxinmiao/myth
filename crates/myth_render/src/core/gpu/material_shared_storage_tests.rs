@@ -401,6 +401,70 @@ fn private_animated_material_joins_a_shared_range_after_settling() {
 }
 
 #[test]
+fn retained_shared_material_replays_both_uniform_and_storage_then_restores_latest() {
+    use super::uniform_page_tests::draw_primary;
+    let mut resources = shared_tail_resources();
+    let handle = MaterialHandle::from(KeyData::from_ffi((1u64 << 32) | 730));
+    let storage = Arc::new(SharedBuffer::new(Arc::new(vec![1u32; 512]), None));
+    let material = Material::new_custom(SharedTailMaterial {
+        base: UnlitMaterial::new(glam::Vec4::new(1., 0., 0., 1.)),
+        storage: [Arc::clone(&storage)],
+        define_calls: Default::default(),
+    });
+    let capture = || {
+        let mut recipe = PlannedMaterialRecipe::new();
+        recipe
+            .capture(&material, material.data.version(), &[], None, None, None)
+            .unwrap();
+        recipe
+    };
+    let a = capture();
+    material
+        .as_custom::<SharedTailMaterial<1>>()
+        .unwrap()
+        .base
+        .set_color(glam::Vec4::new(0., 1., 0., 1.));
+    storage.publish(Arc::new(vec![2u32; 4]));
+    let b = capture();
+    let mut last = None;
+    for (recipe, color) in [
+        (&b, [0, 255, 0, 255]),
+        (&a, [255, 0, 0, 255]),
+        (&b, [0, 255, 0, 255]),
+        (&b, [0, 255, 0, 255]),
+    ] {
+        let mut batch = PlannedMaterialCandidateBatch::new();
+        let candidate = resources.prepare_planned_material_candidate(
+            &mut batch,
+            handle,
+            ASSET_VERSION,
+            ASSET_IDENTITY,
+            material.data.version(),
+            (recipe, recipe.captured_storage()),
+            &[],
+        );
+        resources.publish_planned_material_candidates(&mut batch, &[true]);
+        assert!(batch.result(candidate));
+        let material = resources.get_material(handle).unwrap();
+        assert_eq!(draw_primary(&resources, material), color);
+        let selected = recipe.captured_storage()[0].buffer();
+        let gpu = resources.get_gpu_buffer_by_cpu_id(selected.id).unwrap();
+        assert_eq!(gpu.last_uploaded_version, selected.version);
+        assert!(gpu.size >= selected.size as u64);
+        assert_eq!(
+            material.resource_ids.as_slice()[1..],
+            [gpu.id, selected.size as u64]
+        );
+        if let Some((previous, physical)) = last
+            && previous == selected.version
+        {
+            assert_eq!(material.physical_bind_group_id(), physical);
+        }
+        last = Some((selected.version, material.physical_bind_group_id()));
+    }
+}
+
+#[test]
 fn shared_storage_cache_reuses_content_and_recovers_binding_lifecycle() {
     let mut resources = shared_tail_resources();
     resources.frame_index = 1;
