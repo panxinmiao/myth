@@ -4,6 +4,11 @@ on:
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_candidate:
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -65,6 +70,40 @@ jobs:
       - name: Check generated links and locale topology
         run: node scripts/check-doc-site.mjs dist /myth/
 
+      - name: Install Rust for the Gallery
+        if: inputs.release_candidate
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Gallery dependencies
+        if: inputs.release_candidate
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen CLI
+        if: inputs.release_candidate
+        uses: jetli/wasm-bindgen-action@v0.2.0
+        with:
+          version: 0.2.121
+
+      - name: Install LLVM toolchain
+        if: inputs.release_candidate
+        run: sudo apt-get update && sudo apt-get install -y llvm clang
+
+      - name: Build and validate the combined site
+        if: inputs.release_candidate
+        run: |
+          cargo xtask build-gallery --release
+          node scripts/check-doc-site.mjs dist /myth/ --require-gallery
+
+      - name: Upload candidate site
+        if: inputs.release_candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-docs-and-gallery
+          path: dist/
+          if-no-files-found: error
+
   # 2. Run tests across multiple platforms
   test-matrix:
     name: Test on ${{ matrix.os }}
@@ -111,7 +150,7 @@ jobs:
       # The Python bindings have their own workspace and are not covered by
       # checks or tests run against the root Cargo workspace.
       - name: Check Python bindings
-        run: cargo check --manifest-path bindings/python/Cargo.toml --target-dir target --all-targets --all-features
+        run: cargo check --locked --manifest-path bindings/python/Cargo.toml --target-dir target --all-targets --all-features
 
       - name: Run MGS codec and runtime conformance
         run: |
@@ -126,6 +165,26 @@ jobs:
 
       - name: Run MGS-only Gaussian runtime policy test
         run: cargo test --locked -p myth_app --no-default-features --features 3dgs --lib gaussian_runtime::tests
+
+      - name: Check candidate SDK, Terrain, and Scene IO
+        if: inputs.release_candidate
+        shell: bash
+        run: |
+          cargo check --locked -p myth-engine --all-features
+          cargo test --locked -p myth_terrain --tests
+          cargo test --locked -p myth_scene_io --features gltf,terrain,3dgs
+
+      - name: Build candidate Windows Editor
+        if: inputs.release_candidate && runner.os == 'Windows'
+        run: cargo build --locked --release -p myth_editor
+
+      - name: Upload candidate Windows Editor executable
+        if: inputs.release_candidate && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-editor-windows-x64
+          path: target/release/myth_editor.exe
+          if-no-files-found: error
 
   # 3. WASM Environment Check
   check-wasm:

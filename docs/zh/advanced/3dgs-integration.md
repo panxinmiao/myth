@@ -12,14 +12,13 @@ MGS 制作、格式验证与规范性格式契约由独立的 [Myth Gaussian 文
 
 ## 启用 Gaussian 渲染
 
-`3dgs` feature 启用核心数据模型、PLY 加载、渲染、MGS，以及实验性 MCS Schema/range/Package bootstrap。多数应用可以从 `3dgs-full` 开始，它还包含全部受支持的 Gaussian 源格式 adapter 与 resident voxel 碰撞 companion。通用 glTF/meshopt 加载仍可通过独立的 `gltf-meshopt` feature 启用：
+`3dgs` feature 启用核心数据模型、PLY 加载、渲染、MGS，以及实验性 MCS Schema/range/Package bootstrap。多数应用可以从 `3dgs-full` 开始，它还包含全部受支持的 Gaussian 源格式 adapter 与 resident voxel 碰撞 companion。通用 glTF/meshopt 加载仍可通过独立的 `gltf-meshopt` feature 启用。
+
+使用引擎源码进行验证时，将引擎添加为本地依赖，并将路径指向对应的检出目录。
 
 ```toml
-myth-engine = {
-    git = "...",
-    branch = "main",
-    features = ["3dgs-full"]
-}
+[dependencies]
+myth-engine = { path = "../myth-engine", features = ["3dgs-full"] }
 ```
 
 需要缩小依赖面的应用可以按格式选择：
@@ -46,19 +45,21 @@ myth-engine = {
 | 常驻源资产 | `.ply`、`.npz`、`.spz`、`.sog`、`meta.json` | 加载完整 CPU source，再在 residency budget 内上传 GPU Page | 物体、小型场景、交换格式与对比测试 |
 | Streamed SOG 兼容 | `lod-meta.json` | 先建立粗层级画面，再随相机获取完整 SOG chunk | 已有 PlayCanvas/SuperSplat 部署 |
 | 原生 MGS | `.mgs`、`.myth-gaussian-stream.json` | 选择 Region 与 Representation，只获取需要的资源并原子细化 | 新的 Myth 应用与大型空间场景 |
-| Gaussian Package | `.myth-gaussian.json` | 将 MGS 画面与有序场景导览、companion、provenance 和法律元数据一同解析 | 可部署的完整体验，而不只是视觉资产 |
+| Gaussian Package | `.myth-gaussian.json` | 按声明的格式解析 Gaussian 视觉资产，并加载有序场景导览、companion、来源及授权信息 | 带场景导览的可部署体验 |
 | Voxel companion | `.voxel.json` + `.voxel.bin`、`.voxel.zip` | 独立于视觉流式过程提供碰撞查询 | First Person 与 Point-and-Go |
 | 实验性 MCS companion | Package 0.17 中的 `.mcs` | 认证有界 index，再为 coverage-driven Walk 按需解析并 pin 碰撞 Page | 需要空间流式 CPU 碰撞的大型场景 |
 
 对于新的流式发布管线，MGS 是原生选择。Streamed SOG 继续作为兼容路径；chunk 解码后，它与 MGS 共用 GPU residency、preprocess、排序和合成阶段。
 
-当前 MGS 契约仍处于预发布阶段，并且只支持当前 Schema。Runtime 会有意拒绝较早的实验产物；应使用匹配的 Toolchain 重新 cook，而不是依赖遗留 decoder 路径。
+Myth 读取 MGS `0.13`，这是 MGS 1.0 Freeze Candidate 使用的线格式版本。按
+[流式加载指南](/zh/advanced/3dgs-streaming)使用匹配的 Toolchain 重新烘焙较早的实验资产。
 
 ## 可移植的 Package 场景导览
 
-Gaussian Package `0.17` 使用 MGS `0.13`，并定义一套严格、可移植的场景导览契约。
-Package `0.15` 只为原有 PlayCanvas collision companion contract 保留读取兼容；新文档
-均发出 `0.17`。每个 Package 都必须声明 `defaultLocale` 与 `localizations` 数组。创作内容的 locale tag
+Gaussian Package `0.17` 定义了可移植的场景导览契约，可绑定常驻 Gaussian 源、
+Streamed SOG 源或 MGS `0.13` 视觉资产。读取 Package `0.15` 时，仍适用原有的
+PlayCanvas 碰撞伴随资源契约。新文档和 Packed MCS 碰撞伴随资源要求 `0.17`。
+每个 Package 都必须声明 `defaultLocale` 与 `localizations` 数组。创作内容的 locale tag
 采用 `myth.portable-locale-v1`：最长 35 个 ASCII 字节，由 canonical 小写 language、
 可选 Title-Case script、可选大写或数字 region，以及有界的小写 variant 构成。
 extension、private-use、alias、重复 variant、非 canonical 大小写和下划线都会被拒绝。
@@ -78,8 +79,8 @@ thumbnail、anchor、reveal View、Tour repeat/stop/pacing/transition、companio
 或 `loop` repeat 策略；每个 stop 必须声明 `1000..=60000` 范围内的整数
 `dwellMilliseconds`，以及封闭的 `smooth` 或 `instant` transition。重复 stop 仍严格保留
 创作顺序。这些字段是可移植的播放输入，不授权 Runtime 绕过用户显式 Play 自动开始播放。
-Package 发布 identity 使用独立的 `v0.7` domain，因此 Package 0.14 文档与 v0.6 Package
-build key 必须重新 Package，不能被静默重解释。未知字段、重复 id、不完整 overlay、
+Package 发布标识使用独立的 `v0.7` 域。对不支持的旧版 Package，从原始输入重新打包以生成
+新的构建标识和摘要。未知字段、重复 id、不完整 overlay、
 缺失引用、孤立 media、非 HTTPS 链接和 media 别名都会被拒绝。
 
 可移植 media descriptor 记录 `image/webp`、解码尺寸与 resource catalog id。默认和

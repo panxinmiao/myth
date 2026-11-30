@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "gltf_shower"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "log",
  "myth-engine",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "gltf_viewer"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "egui",
  "ehttp",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "myth-engine"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "myth_animation"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "glam",
  "log",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "myth_app"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bitflags 2.11.1",
  "console_error_panic_hook",
@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "myth_assets"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "base64",
  "bytemuck",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "myth_core"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "glam",
  "lasso",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "myth_dev_utils"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytemuck",
  "egui",
@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "myth_editor"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "base64",
  "egui",
@@ -2385,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "myth_editor_gpu_lights"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytemuck",
  "myth-engine",
@@ -2398,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "myth_egui"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytemuck",
  "egui",
@@ -2414,7 +2414,7 @@ dependencies = [
 
 [[package]]
 name = "myth_gaussian"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "glam",
  "half",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "myth_gizmos"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "myth_macros"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "myth_preview"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "log",
  "myth-engine",
@@ -2460,7 +2460,7 @@ dependencies = [
 
 [[package]]
 name = "myth_project"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "same-file",
  "serde",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "myth_render"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bitflags 2.11.1",
  "bumpalo",
@@ -2513,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "myth_resources"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bitflags 2.11.1",
  "bytemuck",
@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "myth_scene"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bitflags 2.11.1",
  "bytemuck",
@@ -2559,7 +2559,7 @@ dependencies = [
 
 [[package]]
 name = "myth_scene_io"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2583,7 +2583,7 @@ dependencies = [
 
 [[package]]
 name = "myth_terrain"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3864,7 +3864,7 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "showcase"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytemuck",
  "half",

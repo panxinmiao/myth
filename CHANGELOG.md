@@ -3,8 +3,9 @@
 ## Unreleased
 
 This section covers changes since v0.3.0. The 3D Gaussian Splatting APIs remain
-experimental. The MGS and Gaussian Package formats remain pre-release, and
-their readers support only the current schemas. MGS 1.0 has not been released.
+experimental. MGS `0.13` is the wire schema for the MGS 1.0 Freeze Candidate.
+Gaussian Package `0.17` and Myth Collision Stream (MCS) `0.1` are also pre-release
+formats.
 
 ### Major Changes
 
@@ -44,10 +45,9 @@ their readers support only the current schemas. MGS 1.0 has not been released.
     a single global splat sort per view, and read-only residency/workset
     snapshots are shared across resident and streamed sources.
   - Added true out-of-core Streamed SOG compatibility and the pre-release MGS
-    runtime (schema `0.11`, the current candidate for a future MGS 1.0). MGS
-    supports Loose resources and Packed `.mgs` HTTP Range transport,
-    integrity-verified indexes and resource byte ranges, and bounded
-    request/decode caches.
+    runtime (schema `0.13`). MGS supports Loose resources and Packed `.mgs`
+    transport over HTTP Range, with integrity-verified indexes and resource
+    byte ranges plus bounded request and decode caches.
   - LOD state is tracked independently per view and per instance.
     `GaussianLodConstraint::{Progressive, Adaptive, CoarsestOnly}` uses authored
     screen-space error, hysteresis, scene/device budgets, visibility grace, and
@@ -78,17 +78,17 @@ their readers support only the current schemas. MGS 1.0 has not been released.
     fitted radiance. Gaussian shadows use opaque alpha-cut depth; colored,
     transmissive, and continuous-density shadows are not yet supported.
 
-- Added pre-release Gaussian Package schema `0.13` for portable scene guides.
+- Added pre-release Gaussian Package schema `0.17` for portable scene guides.
   Packages can bind a visual asset and collision companion while defining
   ordered Views and Tours, Package-space structured Markers, and WebP
   thumbnails/media. Parsing and loading enforce strict URI, digest,
   cross-reference, and media quotas, while runtime media bindings stay lazy.
-  Camera-view handoffs use schema `0.2`, Package build identity uses `v0.5`,
-  and the embedded MGS contract remains schema `0.11`. `GaussianPackageAsset`
-  clones share ownership of anonymous visual/collision resources; releasing
-  the final owner releases those resources, while cached streamed visuals
-  remain AssetServer-owned and failed or cancelled loads roll back
-  transactionally.
+  A Package with an MGS visual can authenticate a Packed MCS `0.1` companion
+  and stream collision coverage independently of the visual. Camera-view
+  handoffs use schema `0.2` and Package build identity uses `v0.7`.
+  `GaussianPackageAsset` clones own anonymous visual and collision resources
+  until the last clone is released. Cached streamed visuals remain owned by
+  `AssetServer`. Failed or cancelled loads roll back transactionally.
 
 ### Breaking Changes / Upgrade Notes
 
@@ -163,10 +163,12 @@ their readers support only the current schemas. MGS 1.0 has not been released.
   ResourceManager BRDF APIs, the `entry/utility/brdf_lut` shader, and generated
   `t_brdf_lut` / `s_brdf_lut` bindings. Built-in physical materials continue
   to use the analytic `DFGApprox` path.
-- MGS and Gaussian Package readers intentionally accept only their current
-  pre-release schemas (`0.11` and `0.13`). Recook older experimental assets
-  with the matching Myth Gaussian Toolchain; no legacy migration reader is
-  provided.
+- The MGS reader requires schema `0.13` for Loose and Packed assets. Recook
+  earlier MGS assets from the original source with a matching Myth Gaussian
+  Toolchain. New Packages use `0.17`, and the reader also accepts `0.15` within
+  its original PlayCanvas companion contract. Packed MCS and its
+  `packedIndexDigest` require Package `0.17`. Rebuild other Package generations
+  and regenerate their digests from the source inputs.
 - `AssetStorage::global_version()` now returns `u64` instead of `u32`; update
   explicit type annotations that store this mutation epoch.
 

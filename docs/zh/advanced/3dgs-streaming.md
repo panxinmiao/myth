@@ -83,7 +83,15 @@ let node = scene.add_gaussian_asset("packaged_city", package.visual());
 
 Package 加载会执行有界 manifest 读取，并且只解析 catalog 声明的资源。Loose resource 会校验声明长度和摘要；Packed MGS 会先认证 index，再按需获取并验证各个 range，因此首帧不需要下载完整 container。
 
-Runtime 只接受当前预发布 MGS Schema。较早实验产物没有兼容路径，必须使用匹配的 Toolchain 重新 cook。发布长期资产前请查看 [MGS 格式状态](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/releases/status)。
+Runtime 对 Loose 和 Packed 均要求 MGS `0.13`。这是 MGS 1.0 Freeze Candidate 使用的
+线格式版本，仍处于预发布阶段。新建 Gaussian Package 使用 `0.17`，可为 MGS 视觉资产
+绑定一个 Packed MCS `0.1` 碰撞伴随资源。[Package 指南](/zh/advanced/3dgs-integration)说明了
+如何读取旧版 `0.15` 及其适用范围。
+
+旧 MGS 资产应从原始输入重新烘焙，并重新打包引用该产物的 Package，使声明的资源长度和
+摘要与新产物一致。固定相互匹配的引擎与 Toolchain 提交，记录源资产摘要和烘焙选项以便复现。
+在引擎中加载之前，对新产物运行 `myth-3dgs mgs validate <asset> --decode`。
+完整流程见 [Toolchain 制作指南](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/guide/author-mgs)。
 
 ## 理解三种源生命周期
 

@@ -1,0 +1,86 @@
+name: Build Python Distributions
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Wheel (${{ matrix.platform }}, ${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux, os: ubuntu-latest, target: x86_64 }
+          - { platform: linux, os: ubuntu-latest, target: aarch64 }
+          - { platform: windows, os: windows-latest, target: x64 }
+          - { platform: windows, os: windows-latest, target: aarch64 }
+          - { platform: macos, os: macos-14, target: x86_64 }
+          - { platform: macos, os: macos-14, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --locked --out dist -m bindings/python/Cargo.toml
+          sccache: 'true'
+          manylinux: auto
+        env:
+          CFLAGS_aarch64_unknown_linux_gnu: '-march=armv8-a -D__ARM_ARCH=8'
+
+      - name: Install and import wheel on a matching runner
+        if: >-
+          (runner.arch == 'X64' && (matrix.target == 'x64' || matrix.target == 'x86_64')) ||
+          (runner.arch == 'ARM64' && matrix.target == 'aarch64')
+        run: >-
+          python -c "from pathlib import Path; import subprocess, sys;
+          wheels = sorted(Path('dist').glob('*.whl'));
+          assert len(wheels) == 1, wheels;
+          subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-index', str(wheels[0])]);
+          subprocess.check_call([sys.executable, '-I', '-c', 'import myth; assert myth.Renderer'])"
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.platform }}-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check that the binding lockfile resolves
+        run: cargo metadata --locked --manifest-path bindings/python/Cargo.toml --format-version 1 > /dev/null
+
+      - name: Build source distribution
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist -m bindings/python/Cargo.toml
+
+      - name: Check the lockfiles were preserved
+        run: git diff --exit-code -- Cargo.lock bindings/python/Cargo.lock
+
+      - name: Upload source distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error

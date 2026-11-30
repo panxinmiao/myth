@@ -1,0 +1,54 @@
+name: Release Candidate Builds
+
+on:
+  push:
+    branches: [release/0.4.0]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    if: github.ref == 'refs/heads/release/0.4.0'
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_candidate: true
+
+  crates:
+    if: github.ref == 'refs/heads/release/0.4.0'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install minimum supported Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.92.0'
+
+      - name: Check SDK with the minimum supported Rust
+        run: cargo check --locked -p myth-engine --all-features
+
+      - name: Build local crate archives together
+        run: >-
+          cargo package --locked --workspace --no-verify
+          --exclude showcase --exclude gltf_viewer --exclude gltf_shower
+          --exclude myth_editor --exclude myth_editor_gpu_lights --exclude myth_preview
+          --exclude xtask
+
+      - name: Upload candidate crates
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-crates
+          path: target/package/*.crate
+          if-no-files-found: error
+
+  python:
+    if: github.ref == 'refs/heads/release/0.4.0'
+    uses: ./.github/workflows/python-build.yml

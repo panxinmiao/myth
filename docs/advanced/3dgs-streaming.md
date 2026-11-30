@@ -83,7 +83,19 @@ let node = scene.add_gaussian_asset("packaged_city", package.visual());
 
 Package loading performs a bounded manifest read and resolves only catalog-declared resources. Loose resources are checked against their declared length and digest. Packed MGS authenticates its index before fetching individually verified ranges, so the first render does not require a complete-container download.
 
-The runtime accepts only the current pre-release MGS schema. Earlier experimental assets have no compatibility path and must be recooked with the matching Toolchain. Consult the [MGS format status](https://panxinmiao.github.io/myth-gaussian-toolchain/releases/status) before publishing long-lived assets.
+The runtime requires MGS schema `0.13` for both transports. That schema is
+the MGS 1.0 Freeze Candidate wire contract and remains pre-release. New
+Gaussian Packages use schema `0.17` and can bind a Packed MCS `0.1` companion
+to an MGS visual. The [Package guide](/advanced/3dgs-integration#portable-package-scene-guides)
+describes the legacy `0.15` reader and its limits.
+
+For older MGS assets, recook from the original source and rebuild any Package
+that references the output so its resource lengths and digests match. Pin the
+matching Engine and Toolchain revisions and record the source digest and cook
+options for reproducibility. Run `myth-3dgs mgs validate <asset> --decode` on the
+new output before loading it in the Engine. See the
+[Toolchain's authoring guide](https://panxinmiao.github.io/myth-gaussian-toolchain/guide/author-mgs)
+for the full workflow.
 
 ## Understand the three source lifecycles
 

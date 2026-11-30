@@ -12,14 +12,13 @@ MGS authoring, format validation, and the normative format contract live in the 
 
 ## Enable Gaussian rendering
 
-The `3dgs` feature enables the core data model, PLY loading, rendering, MGS, and the experimental MCS schema/range/Package bootstrap. Most applications can start with `3dgs-full`, which adds every supported Gaussian source adapter and resident voxel collision companions. General glTF/meshopt loading remains available independently through `gltf-meshopt`:
+The `3dgs` feature enables the core data model, PLY loading, rendering, MGS, and the experimental MCS schema/range/Package bootstrap. Most applications can start with `3dgs-full`, which adds every supported Gaussian source adapter and resident voxel collision companions. General glTF/meshopt loading remains available independently through `gltf-meshopt`.
+
+To evaluate an Engine source checkout, add it as a dependency and adjust the path to that checkout.
 
 ```toml
-myth-engine = {
-    git = "...",
-    branch = "main",
-    features = ["3dgs-full"]
-}
+[dependencies]
+myth-engine = { path = "../myth-engine", features = ["3dgs-full"] }
 ```
 
 Applications that need a smaller dependency surface can select formats individually:
@@ -46,19 +45,22 @@ The file extension is only one part of the choice. Decide first whether the comp
 | Resident source | `.ply`, `.npz`, `.spz`, `.sog`, `meta.json` | Loads the complete CPU source, then uploads GPU pages under a residency budget | Objects, compact scenes, interchange, and comparison |
 | Streamed SOG compatibility | `lod-meta.json` | Bootstraps a coarse view and fetches complete SOG chunks as the camera moves | Existing PlayCanvas/SuperSplat deployments |
 | Native MGS | `.mgs`, `.myth-gaussian-stream.json` | Selects Regions and Representations, fetches only required resources, and refines atomically | New Myth applications and large spatial scenes |
-| Gaussian Package | `.myth-gaussian.json` | Resolves an MGS visual together with an ordered scene guide, companions, provenance, and legal metadata | Deployable experiences rather than a visual alone |
+| Gaussian Package | `.myth-gaussian.json` | Resolves a typed Gaussian visual with an ordered scene guide, companions, provenance, and legal metadata | Deployable experiences with a scene guide |
 | Voxel companion | `.voxel.json` + `.voxel.bin`, `.voxel.zip` | Provides collision queries independently of visual streaming | First Person navigation and Point-and-Go |
 | Experimental MCS companion | `.mcs` in Package 0.17 | Authenticates a bounded index, then resolves pinned collision Pages for coverage-driven Walk | Large scenes that need spatially streamed CPU collision |
 
 MGS is the native choice for new streaming pipelines. Streamed SOG remains a supported compatibility path and enters the same GPU residency, preprocess, sort, and composite stages after its chunks have been decoded.
 
-The current MGS contract is pre-release and current-schema-only. The runtime intentionally rejects older experimental assets; recook them with the matching Toolchain instead of relying on a legacy decoder path.
+Myth reads MGS `0.13`, the wire schema for the MGS 1.0 Freeze Candidate. Use
+the [streaming guide](/advanced/3dgs-streaming#load-mgs-and-gaussian-packages)
+to recook older experimental assets with a matching Toolchain.
 
 ## Portable Package scene guides
 
-Gaussian Package `0.17` keeps MGS content at `0.13` and defines one strict,
-portable scene-guide contract. Package `0.15` remains readable only for its
-original PlayCanvas collision companion contract; new documents emit `0.17`.
+Gaussian Package `0.17` defines a portable scene-guide contract. It can bind a
+resident Gaussian source, a Streamed SOG source, or an MGS `0.13` visual. The
+reader also accepts Package `0.15` within its original PlayCanvas collision
+companion contract. New documents and Packed MCS companions require `0.17`.
 Every Package requires `defaultLocale` and a
 `localizations` array. Authored locale tags use `myth.portable-locale-v1`: at
 most 35 ASCII bytes, a canonical lower-case language, optional Title-Case
@@ -85,10 +87,10 @@ policy. Every stop requires an integer `dwellMilliseconds` in `1000..=60000`
 and a closed `smooth` or `instant` transition; repeats preserve their authored
 order. These are portable playback inputs, not permission to start playback
 without an explicit user Play action. Package publication identities use the
-independent `v0.7` domain, so Package 0.14 documents and v0.6 Package build keys
-must be repackaged rather than reinterpreted. Unknown fields, duplicate ids,
-incomplete overlays, missing references, orphan media, non-HTTPS links, and
-media aliases are rejected.
+independent `v0.7` domain. Rebuild unsupported Package generations from their
+source inputs to generate new build keys and digests. Unknown fields, duplicate
+ids, incomplete overlays, missing references, orphan media, non-HTTPS links,
+and media aliases are rejected.
 
 Portable media descriptors carry `image/webp`, decoded dimensions, and a
 resource-catalog id. Default and localized Marker references share one closed
