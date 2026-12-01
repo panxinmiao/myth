@@ -4,7 +4,7 @@
 
 支持 glTF 动画和 PBR 材质，可嵌入应用或离屏渲染。
 
-[0.4 有什么新变化](docs/zh/guide/whats-new-0.4.md) · [中文文档](https://panxinmiao.github.io/myth/zh/) · [WebGPU 在线演示](https://panxinmiao.github.io/myth/gallery/) · [Rust 示例源码](examples/) · [English](README.md)
+[0.4 有什么新变化](https://panxinmiao.github.io/myth/zh/guide/whats-new-0.4) · [中文文档](https://panxinmiao.github.io/myth/zh/) · [WebGPU 在线演示](https://panxinmiao.github.io/myth/gallery/) · [Rust 示例源码](examples/) · [English](README.md)
 
 [![三圈弯曲的金属叶片上交错着冷蓝与铜色高光](docs/public/images/aperture-study-macro.webp)](bindings/python/examples/aperture_study.py)
 
@@ -28,7 +28,7 @@ cargo run --locked --release --example hello_triangle
 | --- | --- |
 | ![青绿色高斯树冠覆盖在网格树干上](docs/public/images/showcase-memory-grove.webp) | ![石桥横跨林间山谷的河流](docs/public/images/showcase-cedar-crossing.webp) |
 
-[运行示例](docs/zh/guide/examples.md)
+[运行示例](https://panxinmiao.github.io/myth/zh/guide/examples)
 
 Bistro 场景来自 NVIDIA ORCA 分发的 Amazon Lumberyard Bistro（2017）。[署名与 CC BY 4.0 许可](examples/assets/bistro/ATTRIBUTION.md)
 

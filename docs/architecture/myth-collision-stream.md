@@ -8,9 +8,16 @@ binding are experimental. Use a matching Toolchain to cook collision data.
 
 | Source | Loading and queries |
 | --- | --- |
-| PlayCanvas voxel 1.1 JSON/BIN or ZIP | Loads fully as a resident `VoxelCollisionAsset`. The loader applies the PlayCanvas Y-axis adapter. |
+| PlayCanvas voxel 1.1 JSON/BIN or ZIP | Loads fully as a resident `VoxelCollisionAsset` in PlayCanvas voxel-local coordinates. |
 | Packed MCS 0.1 | Loads an authenticated index, then reads and decodes pages on demand. Query snapshots support point, ray, sphere and capsule queries. |
 | Gaussian Package | Version 0.17 can bind a typed Packed MCS companion. Version 0.15 is readable with its legacy PlayCanvas companion. |
+
+For a standalone PlayCanvas voxel asset attached to a Gaussian node, construct the
+collision query with `node_to_world * playcanvas_voxel_to_gaussian_render_local_transform()`.
+The helper rotates the voxel grid 180° around Y into Gaussian render-local space.
+For a PlayCanvas companion loaded through a Gaussian Package, the collision
+binding’s `resource_to_package()` already includes this rotation. Compose that
+binding with the Package’s world transform.
 
 Serve remote Packed assets over HTTP with byte-range support. A Package
 bootstrap verifies the source and its index. The application requests

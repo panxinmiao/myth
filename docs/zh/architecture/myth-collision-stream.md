@@ -8,9 +8,15 @@ Toolchain 烘焙碰撞数据。
 
 | 来源 | 加载与查询 |
 | --- | --- |
-| PlayCanvas voxel 1.1 JSON/BIN 或 ZIP | 完整读取为常驻的 `VoxelCollisionAsset`，并应用 PlayCanvas 的 Y 轴坐标转换。 |
+| PlayCanvas voxel 1.1 JSON/BIN 或 ZIP | 完整读取为常驻的 `VoxelCollisionAsset`，保留 PlayCanvas 体素局部坐标。 |
 | Packed MCS 0.1 | 验证索引后按需读取和解码页面。查询快照支持点、射线、球体和胶囊体查询。 |
 | Gaussian Package | 0.17 可绑定明确标记类型的 Packed MCS 配套资源。0.15 可读取旧版 PlayCanvas 配套资源。 |
+
+将独立的 PlayCanvas 体素资源挂到高斯节点时，使用
+`node_to_world * playcanvas_voxel_to_gaussian_render_local_transform()` 构建碰撞查询。
+该函数绕 Y 轴旋转 180°，将体素对齐到高斯渲染局部坐标系。通过 Gaussian Package
+加载 PlayCanvas 配套资源时，碰撞绑定的 `resource_to_package()` 已包含这次旋转，
+再与 Package 的世界变换组合即可。
 
 通过 HTTP 部署 Packed 资源时，服务器需支持字节范围请求。Package 初始化会验证
 来源和索引。应用按查询区域请求覆盖，并决定如何处理传输失败和覆盖暂不可用的情况。

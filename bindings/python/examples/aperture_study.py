@@ -116,21 +116,24 @@ def add_sculpture(scene):
     disk.rotate_x(math.pi / 2)
     disk.position = [0, 0, -0.32]
 
+    major_tick = myth.BoxGeometry(0.009, 0.07, 0.009), copper
+    minor_tick = myth.BoxGeometry(0.009, 0.038, 0.009), graphite
     for index in range(160):
         angle = math.tau * index / 160
-        major = index % 5 == 0
-        geometry = myth.BoxGeometry(0.009, 0.07 if major else 0.038, 0.009)
-        tick = scene.add_mesh(geometry, copper if major else graphite)
+        geometry, material = major_tick if index % 5 == 0 else minor_tick
+        tick = scene.add_mesh(geometry, material)
         tick.rotate_z(angle - math.pi / 2)
         tick.position = [3.09 * math.cos(angle), 3.09 * math.sin(angle), -0.07]
 
+    bolt_geometry = myth.CylinderGeometry(0.045, 0.025, 8)
+    socket_geometry = myth.CylinderGeometry(0.019, 0.026, 6)
     for index in range(8):
         angle = math.tau * (index + 0.5) / 8
         x, y = 3.19 * math.cos(angle), 3.19 * math.sin(angle)
-        bolt = scene.add_mesh(myth.CylinderGeometry(0.045, 0.025, 8), silver)
+        bolt = scene.add_mesh(bolt_geometry, silver)
         bolt.rotate_x(math.pi / 2)
         bolt.position = [x, y, -0.12]
-        socket = scene.add_mesh(myth.CylinderGeometry(0.019, 0.026, 6), ceramic)
+        socket = scene.add_mesh(socket_geometry, ceramic)
         socket.rotate_x(math.pi / 2)
         socket.position = [x, y, -0.118]
 

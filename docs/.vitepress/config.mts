@@ -470,13 +470,19 @@ export default defineConfig({
 
   markdown: {
     config(md) {
-      // Links to unpublished editor docs render as plain text.
-      md.core.ruler.push('hide-editor-links', (state) => {
+      md.core.ruler.push('myth-document-links', (state) => {
         for (const block of state.tokens) {
           let hiddenLink = false
           for (const token of block.children ?? []) {
             if (token.type === 'link_open') {
-              hiddenLink = isEditorLink(token.attrGet('href') ?? '')
+              const href = token.attrGet('href') ?? ''
+              // Gallery is a separate app. VitePress skips its base rewrite for targeted links.
+              if (/^\/gallery(?:[/?#]|$)/.test(href)) {
+                token.attrSet('href', publicPath(href))
+                token.attrSet('target', token.attrGet('target') ?? '_self')
+              }
+              // Links to unpublished editor docs render as plain text.
+              hiddenLink = isEditorLink(href)
             } else if (token.type !== 'link_close') {
               continue
             }

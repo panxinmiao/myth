@@ -4,7 +4,7 @@
 
 Myth supports glTF animation and PBR materials, and can render inside a host application or offscreen.
 
-[What's new in 0.4](docs/guide/whats-new-0.4.md) · [Documentation](https://panxinmiao.github.io/myth/) · [WebGPU gallery](https://panxinmiao.github.io/myth/gallery/) · [Rust examples](examples/) · [简体中文](README_zh.md)
+[What's new in 0.4](https://panxinmiao.github.io/myth/guide/whats-new-0.4) · [Documentation](https://panxinmiao.github.io/myth/) · [WebGPU gallery](https://panxinmiao.github.io/myth/gallery/) · [Rust examples](examples/) · [简体中文](README_zh.md)
 
 [![Three concentric rows of curved metal vanes catch blue and copper highlights](docs/public/images/aperture-study-macro.webp)](bindings/python/examples/aperture_study.py)
 
@@ -28,7 +28,7 @@ To explore the editor preview, run `cargo run --locked --release -p myth_editor`
 | --- | --- |
 | ![A teal Gaussian canopy over a sculpted mesh trunk](docs/public/images/showcase-memory-grove.webp) | ![A stone bridge over the river in a wooded valley](docs/public/images/showcase-cedar-crossing.webp) |
 
-[Run the examples](docs/guide/examples.md)
+[Run the examples](https://panxinmiao.github.io/myth/guide/examples)
 
 Bistro uses Amazon Lumberyard Bistro (2017), distributed by NVIDIA ORCA. [Credits and CC BY 4.0 license](examples/assets/bistro/ATTRIBUTION.md)
 
