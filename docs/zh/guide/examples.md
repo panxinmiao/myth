@@ -1,5 +1,5 @@
 ---
-description: 复现 Aperture Study 封面，体验光潮穹廊和 Bistro 街角的灯光，并运行 Myth 高斯和地形示例。
+description: 运行 Myth 的角色肖像、玻璃折射、灯光、高斯和地形示例，或用 Python 复现光阑习作封面。
 ---
 
 # 运行示例
@@ -19,6 +19,24 @@ python bindings/python/examples/aperture_study.py --view macro --output aperture
 ```
 
 [Python 绑定](./python.md) · [矩形面光源](../advanced/area-lights.md)
+
+## Cute Girl 角色肖像 {#cute-girl}
+
+[打开角色演示](/gallery/?example=showcase)。在 **Cinematic**、**Studio** 和 **Daylight** 之间切换，观察同一张动态面孔在不同灯光与 HDR 环境下的变化。脸颊上的明暗过渡柔和，发丝边缘则会出现更细、更亮的高光。
+
+```sh
+cargo run --locked --release -p showcase --bin showcase
+```
+
+海岸肖像取自 0.3.0 README，由 Myth 渲染，本次为网页重新裁切并编码。模型为 [tcube 的 CuteGirl G1](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b)，肖像沿用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)。HDR 环境采用 [Greg Zaal 的 Blouberg Sunrise 2，来自 Poly Haven（CC0）](https://polyhaven.com/a/blouberg_sunrise_2)。
+
+## Prism Folio 玻璃书页 {#prism-folio}
+
+[打开 Prism Folio](/gallery/?example=prism_folio)。转动视角，沿着背景的一条线看它穿过三片玻璃时如何偏折。在原生窗口按 **F** 改变书页折叠姿态，按 **D** 比较琥珀色玻璃开启和关闭色散的差异。网页版的 **Inside the glass** 也可以切换色散。
+
+```sh
+cargo run --locked --release -p showcase --bin prism_folio
+```
 
 ## 光潮穹廊 {#lumen-tides}
 

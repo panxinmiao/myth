@@ -6,7 +6,9 @@
 
 [0.4 有什么新变化](https://panxinmiao.github.io/myth/zh/guide/whats-new-0.4) · [中文文档](https://panxinmiao.github.io/myth/zh/) · [WebGPU 在线演示](https://panxinmiao.github.io/myth/gallery/) · [Rust 示例源码](examples/) · [English](README.md)
 
-[![三圈弯曲的金属叶片上交错着冷蓝与铜色高光](docs/public/images/aperture-study-macro.webp)](bindings/python/examples/aperture_study.py)
+[![海岸的光线落在 Cute Girl 的脸颊和黑发上](docs/public/images/cute-girl-coast.webp)](https://panxinmiao.github.io/myth/gallery/?example=showcase)
+
+[打开角色演示](https://panxinmiao.github.io/myth/gallery/?example=showcase)，切换三组灯光，比较皮肤的明暗变化。画面由 Myth 渲染，模型为 [tcube 的 CuteGirl G1](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b)，采用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)，HDR 环境来自 [Greg Zaal / Poly Haven](https://polyhaven.com/a/blouberg_sunrise_2)。
 
 ## 运行 0.4 候选版
 
@@ -19,6 +21,10 @@ cargo run --locked --release --example hello_triangle
 运行 `cargo run --locked --release -p myth_editor` 可打开原生编辑器预览版。创建自己的 Rust 应用，请从[快速开始](docs/zh/guide/quick-start.md)入手。已有 0.3 项目可参阅[升级指南](docs/zh/guide/upgrade-0.4.md)。
 
 ## Myth 实时渲染示例
+
+| [光阑习作 · 金属与面光源](bindings/python/examples/aperture_study.py) | [Prism Folio · 玻璃折射](https://panxinmiao.github.io/myth/gallery/?example=prism_folio) |
+| --- | --- |
+| ![蓝色与铜色高光勾勒出三圈弧形金属叶片](docs/public/images/aperture-study-macro.webp) | ![背景线条透过三片玻璃产生弯折](docs/public/images/prism-folio-glass.webp) |
 
 | [光潮穹廊](demo_apps/showcase/scenes/lumen_tides/) | [Bistro 夜景](demo_apps/showcase/scenes/bistro/) |
 | --- | --- |

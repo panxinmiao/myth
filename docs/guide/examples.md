@@ -1,5 +1,5 @@
 ---
-description: Recreate the Aperture Study cover, explore the lights of Lumen Tides and Bistro, and run Myth’s Gaussian and terrain showcases.
+description: Run Myth’s portrait, glass, lighting, Gaussian and terrain scenes, or recreate the Aperture Study cover in Python.
 ---
 
 # Run the examples
@@ -19,6 +19,24 @@ python bindings/python/examples/aperture_study.py --view macro --output aperture
 ```
 
 [Python bindings](./python.md) · [Rectangular area lights](../advanced/area-lights.md)
+
+## Cute Girl {#cute-girl}
+
+[Open the character showcase](/gallery/?example=showcase). Switch between **Cinematic**, **Studio** and **Daylight** to see how the same animated face responds to different lights and HDR environments. Look at the soft transition from light to shadow across the cheeks and the sharper highlights along the hair.
+
+```sh
+cargo run --locked --release -p showcase --bin showcase
+```
+
+The coastal portrait is a Myth render of [CuteGirl G1 by tcube](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b) from the 0.3.0 README, cropped and re-encoded for the site. The model and portrait use [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The HDRI is [Blouberg Sunrise 2 by Greg Zaal, Poly Haven (CC0)](https://polyhaven.com/a/blouberg_sunrise_2).
+
+## Prism Folio {#prism-folio}
+
+[Open Prism Folio](/gallery/?example=prism_folio). Follow a line on the backdrop through the three glass pages as you orbit. In the native viewer, press **F** to change the fold and **D** to toggle dispersion on the amber page. The web controls offer the same comparison under **Inside the glass**.
+
+```sh
+cargo run --locked --release -p showcase --bin prism_folio
+```
 
 ## Lumen Tides {#lumen-tides}
 

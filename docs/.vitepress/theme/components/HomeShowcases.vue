@@ -66,6 +66,29 @@ const cards = computed(() => demos.map(demo => ({
         <h2 id="showcases-heading">{{ isChinese ? '示例' : 'Showcase' }}</h2>
         <a :href="examples">{{ isChinese ? '运行示例' : 'Run the examples' }}</a>
       </header>
+      <div class="material-studies">
+        <figure class="study">
+          <a :href="withBase('/gallery/?example=showcase')" target="_self">
+            <img :src="withBase('/images/cute-girl-coast.webp')" width="1600" height="900" loading="lazy" decoding="async"
+              :alt="isChinese ? '海岸光照下的角色特写，黑发边缘和脸颊映着暖光' : 'A dark-haired character by the coast, with warm light along her cheek and hair'">
+            <h3>Cute Girl</h3>
+          </a>
+          <figcaption>
+            {{ isChinese ? '切换三组灯光，观察皮肤次表面散射与发丝高光。' : 'Compare skin subsurface scattering and hair highlights under three lighting rigs.' }}
+            <a :href="examples + '#cute-girl'">tcube · CC BY-NC-SA 4.0</a>
+          </figcaption>
+        </figure>
+        <figure class="study">
+          <a :href="withBase('/gallery/?example=prism_folio')" target="_self">
+            <img :src="withBase('/images/prism-folio-glass.webp')" width="1056" height="594" loading="lazy" decoding="async"
+              :alt="isChinese ? '三片淡紫色和琥珀色玻璃立在石墨色底座上，背景线条穿过玻璃时发生偏折' : 'Three glass pages bend a line pattern above a graphite base, tinting it violet and amber'">
+            <h3>Prism Folio</h3>
+          </a>
+          <figcaption>
+            {{ isChinese ? '转动玻璃书页，看背景线条如何折射，再切换色散观察琥珀色玻璃的边缘。' : 'Turn the glass pages to see the pattern refract, then toggle dispersion along the amber edges.' }}
+          </figcaption>
+        </figure>
+      </div>
       <figure class="lumen-spotlight">
         <div id="lumen-comparison" class="lumen-frame">
           <img
@@ -119,6 +142,14 @@ const cards = computed(() => demos.map(demo => ({
 .showcases-heading { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 10px 24px; margin-bottom: 22px; }
 .showcases-heading h2 { font-size: clamp(2rem, 3.85vw, 3.8rem); line-height: 1.1; font-weight: 600; letter-spacing: -.05em; }
 .showcases-heading a { color: var(--accent); text-decoration: underline; text-underline-offset: 4px; font-weight: 600; }
+.material-studies { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(16px, 2vw, 30px); margin-bottom: clamp(28px, 4vw, 56px); }
+.study { min-width: 0; margin: 0; }
+.study > a { display: block; }
+.study img { width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; }
+.study h3 { margin: 12px 0 4px; font-size: clamp(1.45rem, 2.4vw, 2.2rem); line-height: 1.15; letter-spacing: -.035em; }
+.study figcaption { color: var(--vp-c-text-2); line-height: 1.55; }
+.study figcaption a { color: var(--accent); white-space: nowrap; text-decoration: underline; text-underline-offset: 3px; }
+.study > a:hover h3 { text-decoration: underline; text-underline-offset: 4px; }
 .lumen-spotlight { margin: 0 0 clamp(24px, 3vw, 44px); }
 .lumen-frame { aspect-ratio: 2 / 1; overflow: hidden; border-radius: 6px; background: #141620; }
 .lumen-frame img { display: block; width: 100%; height: 100%; object-fit: cover; }
@@ -139,6 +170,7 @@ const cards = computed(() => demos.map(demo => ({
 .showcase-card:hover h3 { text-decoration: underline; text-underline-offset: 4px; color: var(--accent); }
 .showcases a:focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
 @media (max-width: 680px) {
+  .material-studies { grid-template-columns: 1fr; gap: 24px; }
   .lumen-caption { display: grid; gap: 14px; }
   .light-switch { justify-self: start; }
   .showcase-grid { grid-template-columns: 1fr; gap: 26px; }

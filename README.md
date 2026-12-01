@@ -6,7 +6,9 @@ Myth supports glTF animation and PBR materials, and can render inside a host app
 
 [What's new in 0.4](https://panxinmiao.github.io/myth/guide/whats-new-0.4) · [Documentation](https://panxinmiao.github.io/myth/) · [WebGPU gallery](https://panxinmiao.github.io/myth/gallery/) · [Rust examples](examples/) · [简体中文](README_zh.md)
 
-[![Three concentric rows of curved metal vanes catch blue and copper highlights](docs/public/images/aperture-study-macro.webp)](bindings/python/examples/aperture_study.py)
+[![Coastal light catches the cheek and dark hair of the Cute Girl portrait](docs/public/images/cute-girl-coast.webp)](https://panxinmiao.github.io/myth/gallery/?example=showcase)
+
+[Open the portrait](https://panxinmiao.github.io/myth/gallery/?example=showcase) to compare skin shading under three lighting presets. Myth render of [CuteGirl G1 by tcube](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b) · [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) · [HDRI by Greg Zaal, Poly Haven](https://polyhaven.com/a/blouberg_sunrise_2).
 
 ## Run the 0.4 release candidate
 
@@ -19,6 +21,10 @@ cargo run --locked --release --example hello_triangle
 To explore the editor preview, run `cargo run --locked --release -p myth_editor`. To start your own Rust application, follow the [quick start](docs/guide/quick-start.md). For an existing 0.3 project, use the [upgrade guide](docs/guide/upgrade-0.4.md).
 
 ## Scenes rendered with Myth
+
+| [Aperture Study · area lights on metal](bindings/python/examples/aperture_study.py) | [Prism Folio · glass refraction](https://panxinmiao.github.io/myth/gallery/?example=prism_folio) |
+| --- | --- |
+| ![Blue and copper highlights trace three rows of curved metal vanes](docs/public/images/aperture-study-macro.webp) | ![Three glass pages bend the lines of a patterned backdrop](docs/public/images/prism-folio-glass.webp) |
 
 | [Lumen Tides](demo_apps/showcase/scenes/lumen_tides/) | [Bistro Night](demo_apps/showcase/scenes/bistro/) |
 | --- | --- |
