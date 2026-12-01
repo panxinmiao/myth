@@ -909,9 +909,10 @@ impl AtomicPeak for AtomicU32 {
     type Value = u32;
 
     fn update_peak(&self, value: Self::Value) {
-        let _ = self.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            (value > current).then_some(value)
-        });
+        let _ =
+            myth_core::atomic_try_update!(self, Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (value > current).then_some(value)
+            });
     }
 }
 
@@ -919,9 +920,10 @@ impl AtomicPeak for AtomicU64 {
     type Value = u64;
 
     fn update_peak(&self, value: Self::Value) {
-        let _ = self.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            (value > current).then_some(value)
-        });
+        let _ =
+            myth_core::atomic_try_update!(self, Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (value > current).then_some(value)
+            });
     }
 }
 
@@ -1090,11 +1092,12 @@ impl<'a> MgsWallTimeObservation<'a> {
 impl Drop for MgsWallTimeObservation<'_> {
     fn drop(&mut self) {
         let elapsed = duration_ns(self.started.elapsed());
-        let _ = self
-            .counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
-                Some(total.saturating_add(elapsed))
-            });
+        let _ = myth_core::atomic_try_update!(
+            self.counter,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |total| Some(total.saturating_add(elapsed))
+        );
     }
 }
 
@@ -3801,11 +3804,10 @@ impl MgsSource {
 }
 
 fn next_access_tick(clock: &AtomicU64) -> u64 {
-    clock
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tick| {
-            tick.checked_add(1)
-        })
-        .expect("MGS cache access clock exhausted")
+    myth_core::atomic_try_update!(clock, Ordering::Relaxed, Ordering::Relaxed, |tick| {
+        tick.checked_add(1)
+    })
+    .expect("MGS cache access clock exhausted")
 }
 
 /// Runtime registry keyed by the same public handle rendered by the engine.

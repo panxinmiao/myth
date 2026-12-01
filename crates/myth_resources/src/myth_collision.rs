@@ -275,12 +275,13 @@ impl MythCollisionSourceGeneration {
     /// Exhaustion is reported instead of wrapping, because wrapping could
     /// make an ancient snapshot appear current again.
     pub fn invalidate(&self) -> Result<u64, MythCollisionSnapshotError> {
-        let previous = self
-            .current
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| MythCollisionSnapshotError::GenerationExhausted)?;
+        let previous = myth_core::atomic_try_update!(
+            self.current,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |value| value.checked_add(1)
+        )
+        .map_err(|_| MythCollisionSnapshotError::GenerationExhausted)?;
         let next = previous + 1;
         if next == u64::MAX {
             // `u64::MAX` is a terminal poison generation. Existing snapshots

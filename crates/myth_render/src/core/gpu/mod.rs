@@ -103,11 +103,13 @@ pub use tracked::Tracked;
 static NEXT_GPU_RESOURCE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn generate_gpu_resource_id() -> u64 {
-    NEXT_GPU_RESOURCE_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-            value.checked_add(1)
-        })
-        .expect("GPU resource ID space exhausted")
+    myth_core::atomic_try_update!(
+        NEXT_GPU_RESOURCE_ID,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |value| value.checked_add(1)
+    )
+    .expect("GPU resource ID space exhausted")
 }
 
 // ============================================================================

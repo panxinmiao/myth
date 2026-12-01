@@ -16,9 +16,9 @@ mod terrain_views;
 fn next_backend_identity() -> u64 {
     static NEXT_BACKEND: AtomicU32 = AtomicU32::new(1);
     u64::from(
-        NEXT_BACKEND
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("renderer backend identity exhausted"),
+        myth_core::atomic_try_update!(NEXT_BACKEND, Ordering::Relaxed, Ordering::Relaxed, |id| id
+            .checked_add(1))
+        .expect("renderer backend identity exhausted"),
     )
 }
 

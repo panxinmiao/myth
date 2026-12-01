@@ -33,11 +33,13 @@ use super::types::{BufferNodeId, ErasedResourceNodeId, TextureNodeId};
 static NEXT_SCENE_SUBMISSION_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 fn next_attempt_token() -> u64 {
-    NEXT_SCENE_SUBMISSION_ATTEMPT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            current.checked_add(1)
-        })
-        .expect("scene-submission attempt token space exhausted")
+    myth_core::atomic_try_update!(
+        NEXT_SCENE_SUBMISSION_ATTEMPT,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |current| current.checked_add(1)
+    )
+    .expect("scene-submission attempt token space exhausted")
 }
 
 /// Opaque graph-build/DPE identity for one scene-submission plan.

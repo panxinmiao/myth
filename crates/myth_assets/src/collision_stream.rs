@@ -803,16 +803,18 @@ impl MythCollisionRangeManager {
             &limits,
         )
         .map_err(|error| MythCollisionRangeError::wire("MCS authenticated bootstrap", &error))?;
-        let source_id = NEXT_COLLISION_SOURCE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                (value != u64::MAX).then_some(value + 1)
-            })
-            .map_err(|_| {
-                MythCollisionRangeError::new(
-                    MythCollisionRangeErrorCode::IdentityExhausted,
-                    "process-local MCS source identity space is exhausted",
-                )
-            })?;
+        let source_id = myth_core::atomic_try_update!(
+            NEXT_COLLISION_SOURCE_ID,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |value| value.checked_add(1)
+        )
+        .map_err(|_| {
+            MythCollisionRangeError::new(
+                MythCollisionRangeErrorCode::IdentityExhausted,
+                "process-local MCS source identity space is exhausted",
+            )
+        })?;
         let source_generation = MythCollisionSourceGeneration::new(trusted_index_digest, 1)?;
         let published_budget = PublishedSnapshotBudget::new(config);
         Ok(Self {

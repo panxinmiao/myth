@@ -98,20 +98,24 @@ static NEXT_GAUSSIAN_TABLE_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 fn allocate_gaussian_source_identity() -> u64 {
-    NEXT_GAUSSIAN_SOURCE_IDENTITY
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |identity| {
-            identity.checked_add(1)
-        })
-        .expect("Gaussian source identity space exhausted")
+    myth_core::atomic_try_update!(
+        NEXT_GAUSSIAN_SOURCE_IDENTITY,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |identity| identity.checked_add(1)
+    )
+    .expect("Gaussian source identity space exhausted")
 }
 
 #[inline]
 fn allocate_gaussian_table_identity() -> u64 {
-    NEXT_GAUSSIAN_TABLE_IDENTITY
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |identity| {
-            identity.checked_add(1)
-        })
-        .expect("Gaussian table identity space exhausted")
+    myth_core::atomic_try_update!(
+        NEXT_GAUSSIAN_TABLE_IDENTITY,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |identity| identity.checked_add(1)
+    )
+    .expect("Gaussian table identity space exhausted")
 }
 
 // ─── Reference and GPU Structures ──────────────────────────────────────────

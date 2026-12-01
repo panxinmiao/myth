@@ -10675,9 +10675,13 @@ struct GaussianVisualPicker {
 
 impl Default for GaussianVisualPicker {
     fn default() -> Self {
-        let identity = NEXT_GAUSSIAN_PICKER_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("Gaussian visual-picker identity space exhausted");
+        let identity = myth_core::atomic_try_update!(
+            NEXT_GAUSSIAN_PICKER_ID,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |id| id.checked_add(1)
+        )
+        .expect("Gaussian visual-picker identity space exhausted");
         Self {
             identity,
             resources: GaussianPickResources {

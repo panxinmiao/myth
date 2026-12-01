@@ -58,9 +58,9 @@ impl OpaqueDrawReplacementCohort {
         if draws.iter().any(|draw| !seen.insert(*draw)) {
             return Err(OpaqueDrawReplacementError::DuplicateDraw);
         }
-        let id = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .expect("opaque replacement ticket exhausted");
+        let id = myth_core::atomic_try_update!(NEXT, Ordering::Relaxed, Ordering::Relaxed, |n| n
+            .checked_add(1))
+        .expect("opaque replacement ticket exhausted");
         Ok(Self {
             scene_id,
             id: OpaqueDrawReplacementId(id),

@@ -85,9 +85,13 @@ impl GaussianStreamDemandProducer {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            namespace: NEXT_DEMAND_PRODUCER_ID
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .expect("Streamed SOG demand producer identity exhausted"),
+            namespace: myth_core::atomic_try_update!(
+                NEXT_DEMAND_PRODUCER_ID,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |id| id.checked_add(1)
+            )
+            .expect("Streamed SOG demand producer identity exhausted"),
             view: 0,
         }
     }
@@ -1030,11 +1034,13 @@ impl GaussianStreamManager {
         compatibility: GaussianStreamCompatibilityPolicy,
     ) -> ManifestJob {
         let identity = GaussianStreamSourceIdentity(
-            NEXT_STREAM_SOURCE_IDENTITY
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |identity| {
-                    identity.checked_add(1)
-                })
-                .expect("Gaussian stream source identity exhausted"),
+            myth_core::atomic_try_update!(
+                NEXT_STREAM_SOURCE_IDENTITY,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |identity| identity.checked_add(1)
+            )
+            .expect("Gaussian stream source identity exhausted"),
         );
         let cancellation = AssetReadCancellation::default();
         let state_source = SourceState {

@@ -125,11 +125,13 @@ const BIND_GROUP_GC_INTERVAL_FRAMES: u64 = 16;
 static NEXT_PREPARED_BIND_GROUP_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 fn next_prepared_bind_group_attempt() -> u64 {
-    NEXT_PREPARED_BIND_GROUP_ATTEMPT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-            value.checked_add(1)
-        })
-        .expect("prepared bind-group graph-attempt token space exhausted")
+    myth_core::atomic_try_update!(
+        NEXT_PREPARED_BIND_GROUP_ATTEMPT,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |value| value.checked_add(1)
+    )
+    .expect("prepared bind-group graph-attempt token space exhausted")
 }
 
 /// A cached bind group entry with TTL (Time-To-Live) tracking.

@@ -359,11 +359,13 @@ pub struct SceneStorage<S> {
 impl<S> SceneStorage<S> {
     #[inline]
     pub(crate) fn new(inner: S, owner_scene_id: u32) -> Self {
-        let lineage = NEXT_SCENE_STORAGE_LINEAGE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .expect("SceneStorage lineage exhausted");
+        let lineage = myth_core::atomic_try_update!(
+            NEXT_SCENE_STORAGE_LINEAGE,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| current.checked_add(1)
+        )
+        .expect("SceneStorage lineage exhausted");
         Self {
             inner,
             lineage,

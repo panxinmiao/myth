@@ -704,9 +704,13 @@ impl Default for Scene {
 
 impl Scene {
     pub fn new() -> Self {
-        let id = NEXT_SCENE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("Scene identity space exhausted");
+        let id = myth_core::atomic_try_update!(
+            NEXT_SCENE_ID,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |id| id.checked_add(1)
+        )
+        .expect("Scene identity space exhausted");
         Self {
             id,
             lifetime: Arc::new(()),

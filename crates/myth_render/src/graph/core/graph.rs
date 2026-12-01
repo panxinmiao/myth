@@ -420,13 +420,13 @@ fn allocate_resource_graph_attempt_identity() -> GraphAttemptId {
 }
 
 fn allocate_persistent_buffer_attempt_identity() -> PersistentBufferAttemptIdentity {
-    let id = NEXT_PERSISTENT_BUFFER_ATTEMPT_ID
-        .fetch_update(
-            AtomicOrdering::Relaxed,
-            AtomicOrdering::Relaxed,
-            |current| current.checked_add(1),
-        )
-        .expect("persistent Buffer process attempt identity overflowed");
+    let id = myth_core::atomic_try_update!(
+        NEXT_PERSISTENT_BUFFER_ATTEMPT_ID,
+        AtomicOrdering::Relaxed,
+        AtomicOrdering::Relaxed,
+        |current| current.checked_add(1),
+    )
+    .expect("persistent Buffer process attempt identity overflowed");
     PersistentBufferAttemptIdentity(id)
 }
 

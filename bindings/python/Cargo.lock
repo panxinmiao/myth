@@ -1710,6 +1710,7 @@ dependencies = [
  "glam",
  "lasso",
  "log",
+ "rustversion",
  "slotmap",
  "thiserror 2.0.19",
 ]

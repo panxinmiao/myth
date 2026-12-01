@@ -1502,11 +1502,13 @@ impl<'a> DrawPlanResolver<'a> {
 static NEXT_DRAW_PLAN_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 fn next_draw_plan_attempt() -> u64 {
-    NEXT_DRAW_PLAN_ATTEMPT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            current.checked_add(1)
-        })
-        .expect("draw-plan attempt token space exhausted")
+    myth_core::atomic_try_update!(
+        NEXT_DRAW_PLAN_ATTEMPT,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |current| current.checked_add(1)
+    )
+    .expect("draw-plan attempt token space exhausted")
 }
 
 #[derive(Clone, Copy)]

@@ -189,11 +189,13 @@ impl SceneBufferImportStore {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
-            store_id: NEXT_SCENE_BUFFER_STORE_ID
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_add(1)
-                })
-                .expect("scene buffer store identity space exhausted"),
+            store_id: myth_core::atomic_try_update!(
+                NEXT_SCENE_BUFFER_STORE_ID,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |value| value.checked_add(1)
+            )
+            .expect("scene buffer store identity space exhausted"),
             attempt: 1,
             entries: Vec::new(),
             lookup: FxHashMap::default(),

@@ -371,11 +371,13 @@ impl<H: Key, T> AssetStorage<H, T> {
     /// snapshot will fail closed as soon as a writer starts.
     #[inline]
     fn begin_mutation(&self) -> u64 {
-        self.global_version
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
-                epoch.checked_add(1)
-            })
-            .expect("AssetStorage mutation epoch exhausted")
+        myth_core::atomic_try_update!(
+            self.global_version,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |epoch| epoch.checked_add(1)
+        )
+        .expect("AssetStorage mutation epoch exhausted")
             + 1
     }
 

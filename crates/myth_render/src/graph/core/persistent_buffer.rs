@@ -37,11 +37,13 @@ pub struct PersistentBufferId(u64);
 
 impl PersistentBufferId {
     fn new() -> Self {
-        let value = NEXT_PERSISTENT_BUFFER_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .expect("persistent-buffer ID space exhausted");
+        let value = myth_core::atomic_try_update!(
+            NEXT_PERSISTENT_BUFFER_ID,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| current.checked_add(1)
+        )
+        .expect("persistent-buffer ID space exhausted");
         Self(value)
     }
 
