@@ -8,7 +8,7 @@ types. `myth_scene` owns transient helper batches; `myth_render` draws them
 with the current unjittered camera in a terminal overlay. No DOM/CSS camera
 polling is involved.
 
-The initial deliverable includes thick line/point helpers, filled quads, axes, oriented
+Available helpers include thick lines and points, filled quads, axes, oriented
 bounds, circles, grids and camera frusta, plus translation (axes and planes),
 rotation rings, positive uniform scale and six-face box editing. Selection
 IDs, node hierarchy, undo history and serialization stay with the host.
@@ -59,7 +59,7 @@ per primitive; no unbounded clipped-polygon expansion or new upload path is
 introduced. Generic callers order transparent fills back-to-front, then submit
 their outlines and handles. Quad fills alone never create a gizmo hit region.
 
-The Bounds tool now draws all six transformed faces with a subdued common tint.
+The Bounds tool draws all six transformed faces with a subdued common tint.
 `GizmoStyle::bounds_face_opacity` defaults to `[0.04, 0.12, 0.18]` for idle,
 hovered and dragged faces. Values must be finite within `[0,1]`; zero can disable
 a fill without changing its handle. Hovering a center handle highlights that

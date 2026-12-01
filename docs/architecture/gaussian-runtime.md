@@ -159,12 +159,11 @@ The Gaussian pass reads the depth buffer produced by opaque geometry and composi
 
 `GaussianColorSpace::{SrgbRec709Display, LinRec709Display}` mirrors the KHR asset colour-space vocabulary. A view independently selects its blend semantics through `GaussianCompositingDomain`. The default `ReferenceEncoded` converts every instance to the sRGB/Rec.709 display domain with the exact piecewise transfer function, blends one globally sorted Gaussian layer, and resolves that complete layer to linear premultiplied HDR. `LinearLight` instead converts each splat to scene-linear light during preprocess for HDR, fog, and native lighting.
 
-The compositing domain is a view contract, not a per-asset workset category. Both modes therefore retain one workset, one point-global sort, and one indirect draw; the old split that lost ordering across colour spaces is not restored. `ReferenceEncoded` guarantees the training-style blend within the Gaussian layer. Exact display-referred composition against an arbitrary HDR background would require a later background-aware resolve.
+The compositing domain is selected per view. Both modes use one workset, one global splat sort and one indirect draw, preserving draw order across asset color spaces. `ReferenceEncoded` applies the training-style blend within the Gaussian layer. When the layer is combined with the rest of the scene, it is already in linear HDR.
 
 ## 6. Independent Voxel and Walk Boundary
 
-Walk collision is not another Gaussian page encoding. The implemented path
-loads a complete PlayCanvas/SplatTransform voxel 1.1 companion as an independent
+Walk collision uses a separate resource. The resident loader reads a complete PlayCanvas/SplatTransform voxel 1.1 companion as an independent
 `VoxelCollisionAsset`, retains its compressed sparse voxel octree, and consumes
 it through `CollisionQuery`, `CharacterCollisionQuery`, and `WalkControls`.
 The resident legacy path keeps its complete-load and automatic lattice-spawn
@@ -179,10 +178,8 @@ uniform scale and no shear. A world-vertical capsule becomes an oriented
 source-local capsule for analytic queries, preserving world-Y gravity without
 rebaking the collision asset. Non-uniform scale remains unsupported.
 
-The experimental, pre-release Myth Collision Stream (MCS) extends this
-independent boundary rather than the Gaussian page model. Its schema, decoded
-snapshot queries, authenticated range manager, cloneable RAII region demands,
-and Package 0.17 bootstrap are implemented. A ready demand pins a complete
+The experimental Myth Collision Stream (MCS) loads collision pages on demand.
+A ready demand pins a complete
 spatial page closure; queries remain synchronous and operate only on immutable,
 fully covered snapshots. `Pending` is explicitly unavailable coverage, never
 empty space, and missing pages must not become false-negative collision
@@ -199,7 +196,7 @@ complete movement frame until the required immutable snapshot is ready. MCS
 spawn uses a finite explicit candidate list rather than an unbounded lattice
 search. See
 [Myth Collision Stream Architecture](/architecture/myth-collision-stream) for
-the current/target split and validation gates.
+supported formats, query readiness and Walk integration.
 
 This separation gives visual assets, camera-dependent Gaussian worksets, and
 navigation collision independent lifecycles. It also lets applications replace
@@ -225,22 +222,10 @@ This is a rendering/edit-preview capability only. It does not mutate MGS,
 change a Package manifest, remove Marker records, or crop collision resources.
 Publishing/exporting edited geometry requires an explicit authoring operation.
 
-## 8. Extension Principles
-
-Future capabilities should build on the current stable boundaries:
-
-- A new file format can introduce a new page encoding without changing the scene API.
-- Offline tooling can package the implemented PlayCanvas voxel companions. The
-  pre-release MCS schema, pages, and Package 0.17 binding extend the independent
-  collision lifecycle rather than Gaussian runtime selection semantics. Authoring
-  providers and quality policy belong to the independent
-  [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/).
-- A second neural representation should first be integrated as a real implementation; only then should shared residency, camera preparation, temporal-state, and composition interfaces be promoted into general abstractions.
-
 ## Related Documentation
 
 - Load and configure Gaussian assets → [3DGS Hybrid Rendering](/advanced/3dgs-integration)
 - Build and deploy MGS and Gaussian Packages → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/)
-- Understand native streaming collision status and remaining Walk boundary → [Myth Collision Stream Architecture](/architecture/myth-collision-stream)
+- Use streamed collision and Walk → [Myth Collision Stream Architecture](/architecture/myth-collision-stream)
 - Understand persistent scenes and frame composition → [Render Paths & Frame Composer](/architecture/rendering-pipeline)
 - Understand per-frame resource dependencies → [Render Graph](/architecture/render-graph)

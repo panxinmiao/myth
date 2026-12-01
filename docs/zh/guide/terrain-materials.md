@@ -1,6 +1,6 @@
 # 地形材质配置与边界
 
-P5 的作者输入继续使用 `TerrainInstance.material_bindings`：根文件 `layers[].material_slot` 映射到可保存的 `PhysicalMaterial`。运行时生成的 `TerrainMaterial`、权重纹理和局部层数组属于页缓存，不能写回作者场景。
+使用 `TerrainInstance.material_bindings` 将根文件 `layers[].material_slot` 绑定到可保存的 `PhysicalMaterial`。运行时从这些绑定生成权重纹理和局部层数组。
 
 ## 材质与权重
 
@@ -26,7 +26,7 @@ WGHT 的 `W` 与高度网格的 `N` 独立。运行时把各层平面数据重�
 
 默认宏观变化的周期为 128 m，幅度为 0.12。近景使用层法线；48–192 m 之间连续淡出细节法线。这些值由 `TerrainMaterialProfile` 配置。几何法线、法线图与宏观颜色属于外观，不改变高度查询、碰撞或地形孔洞。
 
-地形复用现有 Physical 的 GGX、直接光、IBL 与阴影路径。opaque 与 normal prepass 调用同一 `evaluate_terrain_surface`；深度、阴影与 velocity 使用同一地形几何 LOD morph。BasicForward 和 HighFidelity 的实际验证结果以阶段验收记录为准，代码入口可编译不等于画面已验收。
+地形复用现有 Physical 的 GGX、直接光、IBL 与阴影路径。opaque 与 normal prepass 调用同一 `evaluate_terrain_surface`；深度、阴影与 velocity 使用同一地形几何 LOD morph。BasicForward 和 HighFidelity 均使用此地形绘制路径。
 
 ## 预算与生命周期
 
@@ -40,4 +40,4 @@ WGHT 的 `W` 与高度网格的 `N` 独立。运行时把各层平面数据重�
 
 `compose_surface_weights` 固定制作顺序：先归一化程序化基础权重，再按 paint opacity 混合归一化的手绘覆盖，最后执行一次确定性的整数分配，使总和为 255。相同余数按输入层顺序分配；作者应以稳定 layer ID 排序后调用。运行包只保存最终 WGHT，运行时不重新执行坡度、海拔或噪声规则。
 
-程序化规则编辑器、纹理虚拟化与任意高层数材料属于后续扩展。该工具函数用于制作流程的明确合成规则，不代表已提供交互绘制编辑器。
+可在离线工具中调用该函数，将合成后的权重写入作者源。

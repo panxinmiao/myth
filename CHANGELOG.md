@@ -17,7 +17,7 @@ checklist for Rust, Python, and authored assets.
   flush them with Queue writes immediately before submission, avoiding the
   WebKit 315186 unified-command-encoder regression while native and other web
   engines retain the staging-belt path. Web builds now log uncaptured GPU errors
-  and device loss; removal criteria are recorded in the architecture guide.
+  and device loss.
 
 - Reworked the RenderGraph frontend around demand-driven preparation and a
   renderer-owned persistent Render World.

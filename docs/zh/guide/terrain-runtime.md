@@ -1,6 +1,6 @@
 # 地形运行、角色通行与原点迁移
 
-本页说明 P3–P5 的运行接口。设计与文件契约见[地形系统](/zh/architecture/terrain-system)、[文件格式](/zh/architecture/terrain-format)；材质支持范围见[地形材质](/zh/guide/terrain-materials)。
+在原生应用中加载地形、查询地表、移动角色和迁移世界原点。 [地形系统](/zh/architecture/terrain-system) · [文件格式](/zh/architecture/terrain-format) · [地形材质](/zh/guide/terrain-materials)
 
 ## 创建与绘制
 
@@ -24,7 +24,7 @@ let owner = scene.add_terrain_instance("Ground", instance);
 
 其中 `runtime` 的 CPU／索引／页／在途上限按实例计费，`max_instances` 同时限制活跃实例和仍在排空的取消任务；多个实例的最坏 CPU 预留需要据此相乘规划。GPU 几何、纹理、材质及材质准备工作区采用 Renderer 总量限制。它们不是整个引擎的统一内存预算。
 
-`max_request_bytes` 与 `read_bytes` 统计成功返回的 Range，断连前的部分传输不计入，不能当作网络流量硬限额。初始显示需要完整最粗覆盖及 MIXED 细化闭包；闭包超过 `max_pages` 等预算时会明确失败。生产世界的容量与冷启动能力需按 P9 的规模矩阵另行验收。
+`max_request_bytes` 与 `read_bytes` 统计成功返回的 Range，断连前的部分传输不计入，不能当作网络流量硬限额。初始显示需要完整最粗覆盖及 MIXED 细化闭包；闭包超过 `max_pages` 等预算时会明确失败。
 
 `runtime.material_lod_bias` 默认为 0，可设为 1，让权重在可用时比几何细一级。新增需求只读取 WGHT，不拉取对应精细 HGHT/COVR；`max_material_pages` 和 CPU／在途预算约束这些独立材质页。当前 profile 明确拒绝更大的 bias。`terrain_world` 使用 bias 1 展示这条路径。
 
@@ -34,7 +34,7 @@ let owner = scene.add_terrain_instance("Ground", instance);
 
 移除实例会释放其页和生成的绘制资源；仍由 AssetServer 持有的 TerrainAsset 根描述与已访问索引缓存属于源资产生命周期。实例页数归零不能解释为整个资产服务器的地形元数据也已清空。
 
-正式路径使用同一几何参与颜色、深度、法线与阴影。BasicForward 和 HighFidelity 都使用该路径；GPU-driven `Auto` 会为包含地形的场景使用支持的直接绘制，`Required` 会明确拒绝不支持的组合。`terrain_streaming` 保留为 P2 适配器示例，显式关闭正式路径；新项目参考 `terrain_world`。
+正式路径使用同一几何参与颜色、深度、法线与阴影。BasicForward 和 HighFidelity 都使用该路径；GPU-driven `Auto` 会为包含地形的场景使用支持的直接绘制，`Required` 会明确拒绝不支持的组合。可用 `terrain_world` 查看从资源加载到渲染的完整用法。
 
 ## 在独立线程提取地形视图
 
@@ -78,7 +78,7 @@ CPU 的 `TerrainQuerySnapshot` 保留不可变页与 revision，可做高度、�
 
 Scene 的水平原点使用整数 base-cell 地址，位移先做整数相减再转换为局部米坐标。一个 Scene 的地形共享格距。首次创建或加载时设置初始原点；发布第一帧后只能通过迁移接口改变坐标帧。
 
-当前 profile 限制原点地址绝对值不超过 `2^50` 个 base cells，单次局部位移分量不超过 `2^20` 米，且转换到 f32 的误差不超过 0.1 mm。跨越更远距离的传送应重新建立局部场景，并预热目标覆盖。应用事务会检查碰撞 session 的旧原点和格距是否与 Scene 一致；使用 P3 旧式显式坐标帧的应用，需要先建立一致的 Scene 初始原点才能迁移。
+当前 profile 限制原点地址绝对值不超过 `2^50` 个 base cells，单次局部位移分量不超过 `2^20` 米，且转换到 f32 的误差不超过 0.1 mm。跨越更远距离的传送应重新建立局部场景，并预热目标覆盖。迁移前，碰撞 session 的原点和格距需与 Scene 的当前值一致。
 
 ```rust,ignore
 rebase_terrain_world(
@@ -108,4 +108,4 @@ cargo run --example terrain_world --features terrain -- --headless --high-addres
 cargo run --example terrain_world --features terrain -- --output output/terrain-world-native
 ```
 
-示例保留规范化源、cooked 数据、固定阶段截图和 JSON 统计，覆盖近中远景、四块交点通行、原点迁移与卸载。自动验证结果和画面审阅属于不同证据层；具体通过项、设备和限制以该版本的验证记录为准。
+示例会生成规范化源、运行包、截图和 JSON 统计。可用 `--basic` 切换渲染路径，或用 `--high-address` 观察大地址下的局部原点放置。

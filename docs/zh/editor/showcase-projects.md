@@ -4,7 +4,7 @@
 
 ## 演示内容
 
-| 工程 | 场景 | 可验证的能力 |
+| 工程 | 场景 | 展示内容 |
 | --- | --- | --- |
 | Portrait | Cinematic、Studio、Daylight | 导入角色、骨骼动画、皮肤 SSS 注册表、LUT、环境与相机设置 |
 | Myth Orrery | Cinematic、Studio、Daylight | 导入动画、玻璃和金属材质、三种灯光环境 |
@@ -13,7 +13,7 @@
 | Memory Grove | Awaken、Formed、Points | 39,600 个定向 Gaussian surfel、四秒单次显现、移动主灯、点与叶片、四种阴影对照 |
 | Lumen Tides | Tide、Afterglow、Local lights off、Bloom off | 自定义材质及 WGSL、GPU 生成局部光源、光点动画、照明与 Bloom 独立对照 |
 
-共六个工程模板、十七个场景。四个新增工程沿用对应 Showcase 的共享 rig、资源和着色器；动态控制由可序列化的 SceneLogic/Behavior 组件提供。工程中的各场景拥有自己的相机、灯光、材质参数与行为数据。
+六个工程模板共包含十七个场景。每个场景保存自己的相机、灯光、材质和行为配置。可以在 SceneLogic 中编辑动态效果。
 
 ## 使用与预览
 
@@ -29,20 +29,20 @@
 
 ## 重点对照
 
-**Prism Folio**：在同一灯光、相机和时间下比较色散开关，再暂停并调整玻璃页姿态。保存后重开应保持配置。折射仍遵循引擎现有的屏幕空间实现，视野外物体、投射焦散和多次折射不属于本示例新增能力。
+**Prism Folio** 在同一灯光、相机和时间下比较色散开关。暂停后可以调整玻璃页姿态。示例使用屏幕空间折射。
 
-**Lantern Court**：检查 Night/Dawn 的光照和阴影设置。单次 Follow the light 在六秒处停留；暂停应同时冻结灯光强度与灯罩材质。庭院开关只影响对应壁灯，不应改变整个场景的环境、曝光或其它灯具。
+**Lantern Court** 可比较 Night 和 Dawn 的光照与阴影。单次 Follow the light 在六秒处结束。暂停可固定灯光强度和灯罩效果，切换庭院开关可单独调整对应壁灯。
 
-**Memory Grove**：Awaken 在播放时执行一次四秒显现，然后保持完整叶片；Formed 和 Points 的编辑态也应分别显示完整叶片与点。行为参数可以启用移动主灯，并选择 Natural、Off、Mesh to leaves、Leaves to mesh。阴影角色仅应用到行为引用的模型，不应修改其它实例。保存运行快照会保留独立的显现和光照时钟。
+**Memory Grove** 的 Awaken 场景在播放时用四秒展开叶片。Formed 和 Points 分别展示完整叶片与点。可在行为参数中启用移动主灯，并为行为绑定的模型选择 Natural、Off、Mesh to leaves 或 Leaves to mesh。
 
-**Lumen Tides**：比较局部光源开关时光点仍应存在；比较 Bloom 时真实局部照明仍应存在。运行宿主通过 GPU 渲染扩展生成光源，而不是用发光材质或少量 CPU 灯光替代。自定义渲染宿主必须同时安装注册表和该渲染扩展。
+**Lumen Tides** 可分别切换局部照明和 Bloom。将 Local lights off 与 Tide 对照可观察照明对周围物体的影响，Bloom off 可单独观察发光后处理。自定义宿主需要注册行为和 GPU 渲染扩展。
 
 ## 资源与持久化
 
 - 原始 GLB、HDR 等外部文件仍按来源引用，不会因保存演示场景而改写。移动工程到其它机器时仍需提供这些外部依赖；生成演示工程并非自动制作完全独立的资源发布包。
 - 新生成的 CPU 几何、纹理和原生 Gaussian 数据通过普通 Save 写入 `<场景文件名>.assets/`，场景内采用相对路径和按内容命名的文件。保存完成后的生成资产不依赖模板构建时的临时缓存。
 - Memory Grove 使用 `.myth-gaussian` 二进制保存几何 packed words、共享 SH 表和索引、页面边界、坐标基底、颜色空间及抗锯齿相关设置。39,600 个 surfel 的密集数据不会嵌入 JSON。
-- 原生 Gaussian 格式第一版支持完整驻留的 `MythPackedV1` 页面。流式 MGS 和其它编码继续引用其原始可移植来源；不会静默降级为 PLY，也不会隐式转码改变精度。
+- 原生 Gaussian 可保存完整驻留的 `MythPackedV1` 页面。移动使用流式 MGS 或其他编码的工程时，请携带源资源。
 - 行为文件只保存类型 ID、版本、参数、状态和声明的节点/资产引用。运行时句柄、GPU 缓冲区和外部可执行代码不写进场景文档。
 
 ## 从命令行生成示例工程

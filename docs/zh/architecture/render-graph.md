@@ -105,10 +105,13 @@ producer，并在解析物理 backing 前校验逻辑 `COPY_DST`、alignment 与
 且只校验物理 destination。prepare 阶段对 RDG buffer 的 raw resolution 已限制为
 crate-private，因此公开的自定义 Pass 无法把该 escape hatch 与池化 graph memory 组合。
 默认情况下，两条路径的 staging copy 都属于 graph command buffer，会随未提交
-attempt 一起丢弃。WebKit 兼容路径先保留有序的 CPU 数据，通过提交前检查后才将
-这些写入交给 Queue。
-`BufferUploadContext` 是独立的 persistent-cache warming 路径，其写入可能在
-graph 中止后仍然生效。同一次 attempt 不得通过两种路径写入同一物理资源。
+的渲染尝试一起丢弃。WebKit 上的 WebGPU 应用将上传数据暂存在 CPU 内存中，
+通过提交前检查后，再在提交前按顺序写入 Queue。排查浏览器的 WebGPU 上传问题时，
+可将应用 URL 的 `myth_upload_backend` 参数设为 `queue`、`staging` 或 `auto`。
+渲染器在初始化上传后端时读取该设置。
+
+`BufferUploadContext` 用于预热持久缓存，其写入可能在渲染尝试中止后继续生效。
+同一次渲染尝试中，每个物理资源使用一条上传路径。
 
 ### 死节点剔除 (Dead Pass Elimination, DPE)
 
@@ -124,10 +127,7 @@ Myth 选择了**每帧重建 (per-frame rebuild)** 图的策略。
 稳态帧的 allocator 流量。`compile_topology` 负责 DPE、基于 priority queue 的
 拓扑排序、demand 收集和生命周期分析；物理 pool 获取在之后的 materialization
 阶段完成。更大的帧仍可能扩容保留存储，而保守拓扑上界也包含
-$O(V \log V)$ 的 priority-queue 项。历史 source commit `db254f49` 记录了
-i9-9900K 上一个 synthetic 20-Pass `MockNode` 图的 build + `compile_topology`，
-耗时约 1.6 µs；它不包含 materialization、prepare、command recording、submit 或
-present。这个数字属于设计历史，而不是当前 release guarantee。
+$O(V \log V)$ 的 priority-queue 项。
 
 每个 `RenderGraph<'frame>` 都只是一次 frame attempt 的借用视图。每个
 `ResourceNodeId` 都携带该 attempt 的 identity，绝不能缓存到下一帧。开始下一张图时，
@@ -158,150 +158,18 @@ Renderer 尚未初始化或尺寸为零时，诊断仍保留上一次 attempt �
 GPU 采样默认关闭，并依赖适配器支持。按帧身份匹配采样，并单独记录跳过的 attempt。
 比较版本时固定设置、场景、分辨率和设备。
 
-## 3. 动态拓扑可视化
+## 3. 查看当前渲染图
 
-Myth 引擎支持在运行时 Dump 当前渲染图拓扑。下图是早期 High-Fidelity 管线的
-历史截取，并非文档构建时实时生成；其中的 Pass 名称与序号也不代表当前 renderer
-的权威结构。排查当前帧时应以运行时 Mermaid dump 为准。
+渲染后调用 `Renderer::dump_graph_mermaid()` 可获得该帧的 Mermaid 简图。
+简图按使用 Pass 汇总延迟导入的资源纹理。使用
+`dump_graph_mermaid_with_mode(MermaidDumpMode::Full)` 可以查看每一条逻辑资源边。
 
-*(注：单箭头 `-->` 代表逻辑数据依赖；双箭头 `==>` 只代表显式就地 SSA alias edge；
-独立 transient root 之间的机会式 pool 复用不会显示在图中。)*
+下图中，色调映射先写入表面的第一个版本，叠加层读取它，并在同一个物理资源上生成
+新版本。单箭头表示数据依赖，双箭头表示显式就地别名。图中展示的是逻辑版本及其依赖。
 
 ```mermaid
-flowchart TD
-    classDef alive fill:#2b3c5a,stroke:#4a6f9f,stroke-width:2px,color:#fff,rx:5,ry:5;
-    classDef dead fill:#222,stroke:#555,stroke-width:2px,stroke-dasharray: 5 5,color:#777,rx:5,ry:5;
-    classDef external_out fill:#5a2b3c,stroke:#9f4a6f,stroke-width:2px,color:#fff;
-    classDef external_in fill:#3c5a2b,stroke:#6f9f4a,stroke-width:2px,color:#fff;
-    P29(["UI_Pass"]):::alive
-    subgraph Shadow ["Shadow"]
-        direction TB
-        P0(["Shadow_Pass"]):::alive
-    end
-    style Shadow fill:#ec489914,stroke:#ec4899,stroke-width:2px,stroke-dasharray: 5 5,color:#fff,rx:10,ry:10
-    subgraph Scene ["Scene"]
-        direction TB
-        P1(["Pre_Pass"]):::alive
-        P4(["Opaque_Pass"]):::alive
-        P7(["Skybox_Pass"]):::alive
-        P14(["Transparent_Pass"]):::alive
-        subgraph SSAO_System ["SSAO_System"]
-            direction TB
-            P2(["SSAO_Raw"]):::alive
-            P3(["SSAO_Blur"]):::alive
-        end
-        style SSAO_System fill:#3b82f614,stroke:#3b82f6,stroke-width:2px,stroke-dasharray: 5 5,color:#fff,rx:10,ry:10
-        subgraph SSSS_System ["SSSS_System"]
-            direction TB
-            P5(["SSSS_Blur_H"]):::alive
-            P6(["SSSS_Blur_V"]):::alive
-        end
-        style SSSS_System fill:#10b98114,stroke:#10b981,stroke-width:2px,stroke-dasharray: 5 5,color:#fff,rx:10,ry:10
-        subgraph TAA_System ["TAA_System"]
-            direction TB
-            P8(["TAA_Resolve"]):::alive
-            P9(["TAA_Save_History_Color"]):::alive
-            P10(["TAA_Save_History_Depth"]):::alive
-            P11(["CAS_Pass"]):::alive
-        end
-        style TAA_System fill:#8b5cf614,stroke:#8b5cf6,stroke-width:2px,stroke-dasharray: 5 5,color:#fff,rx:10,ry:10
-        subgraph Transmission_Map ["Transmission_Map"]
-            direction TB
-            P12(["Copy_Texture_Pass"]):::alive
-            P13(["Generate_Mipmap_Pass"]):::alive
-        end
-        style Transmission_Map fill:#ec489914,stroke:#ec4899,stroke-width:2px,stroke-dasharray: 5 5,color:#fff,rx:10,ry:10
-    end
-    style Scene fill:#ef444414,stroke:#ef4444,stroke-width:2px,stroke-dasharray: 5 5,color:#fff,rx:10,ry:10
-    subgraph PostProcess ["PostProcess"]
-        direction TB
-        P27(["ToneMap_Pass"]):::alive
-        P28(["FXAA_Pass"]):::alive
-        subgraph Bloom_System ["Bloom_System"]
-            direction TB
-            P15(["Bloom_Extract"]):::alive
-            P16(["Bloom_Downsample_1"]):::alive
-            P17(["Bloom_Downsample_2"]):::alive
-            P18(["Bloom_Downsample_3"]):::alive
-            P19(["Bloom_Downsample_4"]):::alive
-            P20(["Bloom_Downsample_5"]):::alive
-            P21(["Bloom_Upsample_4"]):::alive
-            P22(["Bloom_Upsample_3"]):::alive
-            P23(["Bloom_Upsample_2"]):::alive
-            P24(["Bloom_Upsample_1"]):::alive
-            P25(["Bloom_Upsample_0"]):::alive
-            P26(["Bloom_Composite"]):::alive
-        end
-        style Bloom_System fill:#06b6d414,stroke:#06b6d4,stroke-width:2px,stroke-dasharray: 5 5,color:#fff,rx:10,ry:10
-    end
-    style PostProcess fill:#8b5cf614,stroke:#8b5cf6,stroke-width:2px,stroke-dasharray: 5 5,color:#fff,rx:10,ry:10
-
-    %% --- Data Flow (Edges) ---
-    IN_13[\"TAA_History_Color_Read"\]:::external_in
-    IN_14[\"TAA_History_Depth_Read"\]:::external_in
-    OUT_16[/"TAA_History_Color_Write"/]:::external_out
-    OUT_17[/"TAA_History_Depth_Write"/]:::external_out
-    OUT_35[/"Surface_With_UI"/]:::external_out
-    P0 -->|"Shadow_Array_Map"| P4;
-    P0 -->|"Shadow_Array_Map"| P14;
-    P1 -->|"Scene_Depth"| P2;
-    P1 -->|"Scene_Depth"| P3;
-    P1 -->|"Scene_Depth"| P4;
-    P1 -->|"Scene_Depth"| P5;
-    P1 -->|"Scene_Depth"| P6;
-    P1 -->|"Scene_Depth"| P7;
-    P1 -->|"Scene_Depth"| P8;
-    P1 -->|"Scene_Depth"| P10;
-    P1 -->|"Scene_Depth"| P14;
-    P1 -->|"Scene_Normals"| P2;
-    P1 -->|"Scene_Normals"| P3;
-    P1 -->|"Scene_Normals"| P5;
-    P1 -->|"Scene_Normals"| P6;
-    P1 -->|"Feature_ID"| P5;
-    P1 -->|"Feature_ID"| P6;
-    P1 -->|"Velocity_Buffer"| P8;
-    P2 -->|"SSAO_Raw_Tex"| P3;
-    P3 -->|"SSAO_Output"| P4;
-    P3 -->|"SSAO_Output"| P14;
-    P4 -->|"Scene_Color_HDR"| P5;
-    P4 -->|"Scene_Color_HDR"| P6;
-    P4 -->|"Specular_MRT"| P6;
-    P5 -->|"SSSS_Temp"| P6;
-    P6 ==>|"Scene_Color_SSSS"| P7;
-    P7 ==>|"Scene_Color_Skybox"| P8;
-    IN_13 -.-> P8;
-    IN_14 -.-> P8;
-    P8 -->|"TAA_Resolved"| P9;
-    P8 -->|"TAA_Resolved"| P11;
-    P9 --> OUT_16;
-    P10 --> OUT_17;
-    P11 -->|"CAS_Output"| P12;
-    P11 -->|"CAS_Output"| P14;
-    P12 -->|"Transmission_Tex"| P13;
-    P13 ==>|"Transmission_Tex_Mipmapped"| P14;
-    P14 ==>|"Scene_Color_Transparent"| P15;
-    P14 ==>|"Scene_Color_Transparent"| P26;
-    P15 -->|"Bloom_Mip_0"| P16;
-    P15 -->|"Bloom_Mip_0"| P25;
-    P16 -->|"Bloom_Mip_1"| P17;
-    P16 -->|"Bloom_Mip_1"| P24;
-    P17 -->|"Bloom_Mip_2"| P18;
-    P17 -->|"Bloom_Mip_2"| P23;
-    P18 -->|"Bloom_Mip_3"| P19;
-    P18 -->|"Bloom_Mip_3"| P22;
-    P19 -->|"Bloom_Mip_4"| P20;
-    P19 -->|"Bloom_Mip_4"| P21;
-    P20 -->|"Bloom_Mip_5"| P21;
-    P21 ==>|"Bloom_Up_4"| P22;
-    P22 ==>|"Bloom_Up_3"| P23;
-    P23 ==>|"Bloom_Up_2"| P24;
-    P24 ==>|"Bloom_Up_1"| P25;
-    P25 ==>|"Bloom_Up_0"| P26;
-    P26 -->|"Scene_Color_Bloom"| P27;
-    P27 -->|"LDR_Intermediate"| P28;
-    P28 -->|"Surface_View"| P29;
-    P29 --> OUT_35;
+flowchart LR
+    Shade["不透明着色"] -->|"HDR 场景颜色"| ToneMap["色调映射"]
+    ToneMap ==>|"表面版本"| Overlay["叠加层"]
+    Overlay -->|"最新表面版本"| Output["窗口输出"]
 ```
-
-将复杂性交给编译器，把创造力还给渲染工程师。这就是 Myth RDG 的力量。
-

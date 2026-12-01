@@ -1,114 +1,54 @@
-[English](README.md)
+# Myth Engine
 
----
-<div align="center">
+**用 Rust 和 wgpu 构建的实时 3D 渲染引擎，支持原生应用与 WebGPU 浏览器。**
 
-# Myth
+支持 glTF 动画和 PBR 材质，可嵌入应用或离屏渲染。
 
-**基于 wgpu 的高性能 Rust 渲染引擎。**
+[0.4 有什么新变化](docs/zh/guide/whats-new-0.4.md) · [中文文档](https://panxinmiao.github.io/myth/zh/) · [WebGPU 在线演示](https://panxinmiao.github.io/myth/gallery/) · [Rust 示例源码](examples/) · [English](README.md)
 
-[![CI](https://github.com/panxinmiao/myth/actions/workflows/ci.yml/badge.svg)](https://github.com/panxinmiao/myth/actions/workflows/ci.yml)
-[![GitHub Pages](https://github.com/panxinmiao/myth/actions/workflows/deploy.yml/badge.svg)](https://github.com/panxinmiao/myth/actions/workflows/deploy.yml)
-[![License](https://img.shields.io/badge/license-MIT%2FApache-blue.svg)](LICENSE)
-[![WebGPU Ready](https://img.shields.io/badge/WebGPU-Ready-green.svg)](https://gpuweb.github.io/gpuweb/)
+[![三圈弯曲的金属叶片上交错着冷蓝与铜色高光](docs/public/images/aperture-study-macro.webp)](bindings/python/examples/aperture_study.py)
 
-[![Myth Engine Hero](https://raw.githubusercontent.com/panxinmiao/myth/main/docs/public/images/hero.jpg)](https://panxinmiao.github.io/myth/zh/)
+## 运行 0.4 候选版
 
-[**主页**](https://panxinmiao.github.io/myth/zh/) | [**在线体验**](https://panxinmiao.github.io/myth/gallery/) | [**示例代码**](examples/)
+当前源码版本为 **`0.4.0-rc.1`**，需要 **Rust 1.92 或更新版本**。在仓库根目录运行以下命令，即可在原生窗口中看到一个带纹理的三角形。
 
-</div>
-
----
-
-## 简介
-
-**Myth** 是一个基于 Rust 和 wgpu 构建的高性能、跨平台 3D 渲染引擎。它旨在提供极致的渲染表现与极简的 API 设计，为开发者带来流畅的编程体验。
-
-> 获取完整的快速入门教程、API 指南、进阶渲染特性以及底层架构设计，请访问 **[Myth Engine 主页](https://panxinmiao.github.io/myth/zh/)**。
-
-> 无需配置环境，**[直接在浏览器中体验 Myth 引擎的渲染能力](https://panxinmiao.github.io/myth/gallery/)**。
-
-
-## 核心特性
-
-* **一处编写，多端运行：** 借助 `wgpu` 的强大能力，Myth 一次编码即可原生运行于 Windows, macOS, Linux，并无缝编译为 WASM 运行于现代浏览器 (WebGPU)。
-* **次世代图形管线：**
-    * 完整支持基于物理的渲染 (PBR)。
-    * 高效的前向集群光照 (Clustered Forward Lighting)。
-    * 包含屏幕空间全局光照 (SSGI)、屏幕空间反射 (SSR) 与 SSAO 等高级后处理矩阵。
-    * **内置 3D 高斯溅射 (3DGS) 渲染支持**，实现高保真的前沿视图合成。
-* **现代渲染图架构：** 严格的 SSA [渲染图](https://panxinmiao.github.io/myth/zh/architecture/render-graph) 推导逻辑依赖、确定性顺序、transient 生命周期与兼容显存复用；`wgpu` 校验资源 usage 并执行后端状态转换。
-* **丰富的生产力生态：** 完整的 glTF 支持，提供异步资产加载，并原生支持 Python 绑定，满足多种开发流需求。
-
-> 查看完整的特性列表，请访问文档的 [Features 页面](https://panxinmiao.github.io/myth/zh/guide/features)。
-
-## 快速开始
-
-### 安装依赖
-
-在你的 Rust 项目中，通过 Cargo 引入 Myth：
-
-```bash
-cargo add myth-engine
+```sh
+cargo run --locked --release --example hello_triangle
 ```
 
-### "Hello World"
+运行 `cargo run --locked --release -p myth_editor` 可打开原生编辑器预览版。创建自己的 Rust 应用，请从[快速开始](docs/zh/guide/quick-start.md)入手。已有 0.3 项目可参阅[升级指南](docs/zh/guide/upgrade-0.4.md)。
 
-用不到 50 行代码，实现一个带有棋盘格纹理的旋转立方体：
+## Myth 实时渲染示例
 
-```rust
-use myth::prelude::*;
+| [光潮穹廊](demo_apps/showcase/scenes/lumen_tides/) | [Bistro 夜景](demo_apps/showcase/scenes/bistro/) |
+| --- | --- |
+| ![青色光带掠过白瓷拱肋，暖光沿着下方的曲桥延伸](docs/public/images/lumen-tides-current.webp) | ![蓝色踏板车停在街角咖啡馆前，橱窗和架空灯串照亮路面](docs/public/images/bistro-corner.webp) |
 
-struct MyApp;
+| [Memory Grove](demo_apps/showcase/scenes/memory_grove/) | [杉林河谷](examples/terrain_showcase.rs) |
+| --- | --- |
+| ![青绿色高斯树冠覆盖在网格树干上](docs/public/images/showcase-memory-grove.webp) | ![石桥横跨林间山谷的河流](docs/public/images/showcase-cedar-crossing.webp) |
 
-impl AppHandler for MyApp {
-    fn init(engine: &mut Engine, _: &dyn Window) -> Self {
-        // 0. 创建场景
-        let scene = engine.scene_manager.create_active();
+[运行示例](docs/zh/guide/examples.md)
 
-        // 1. 创建带有棋盘格纹理的立方体网格
-        let tex_handle = engine.assets.checkerboard(512, 64);
-        let mesh_handle = scene.spawn_box(
-            1.0, 1.0, 1.0, 
-            PhongMaterial::new(Vec4::new(1.0, 0.76, 0.33, 1.0)).with_map(tex_handle),
-            &engine.assets,
-        );
-        // 2. 设置相机
-        let cam_node_id = scene.add_camera(Camera::new_perspective(45.0, 1280.0 / 720.0, 0.1));
-        scene.edit_node(cam_node_id).set_position(0.0, 0.0, 5.0).look_at(Vec3::ZERO);
-        scene.active_camera = Some(cam_node_id);
-        // 3. 添加光源
-        scene.add_light(Light::new_directional(Vec3::ONE, 5.0));
+Bistro 场景来自 NVIDIA ORCA 分发的 Amazon Lumberyard Bistro（2017）。[署名与 CC BY 4.0 许可](examples/assets/bistro/ATTRIBUTION.md)
 
-        // 4. 设置更新回调以旋转立方体
-        scene.on_update(move |scene, _input, _dt| {
-            if let Some(node) = scene.node_mut(mesh_handle) {
-                let rot_y = Quat::from_rotation_y(0.02);
-                let rot_x = Quat::from_rotation_x(0.01);
-                node.transform.rotation = node.transform.rotation * rot_y * rot_x;
-            }
-        });
-        Self {}
-    }
-}
+## 0.4 新增能力
 
-fn main() -> myth::Result<()> {
-    App::new().with_title("Myth-Engine Demo").run::<MyApp>()
-}
-```
+- **一个场景，多个视图。** 场景变更只需发布一次，各视图可以使用独立的相机、输出和时域历史。渲染图先剔除无用的 Pass，再为保留的 Pass 准备资源。[渲染图](docs/zh/architecture/render-graph.md) · [渲染视图](docs/render-views.md)
+- **可编辑的场景工程。** 在原生编辑器预览版中导入模型、调整材质、为相机设置关键帧，再在自己的应用中启用 `scene-io` 加载保存的场景。[编辑器手册](docs/zh/editor/index.md) · [场景读写](docs/zh/guide/scene-io.md)
+- **分页地形。** 将高程数据烘焙为分级资产，运行时按需载入，并向游戏逻辑提供地表查询。原生 `terrain` 预览还支持分层 PBR 地表、植被、道路和水体。[地形系统](docs/zh/architecture/terrain-system.md)
+- **网格与高斯混合渲染。** 启用实验性 `3dgs`，在同一视图里绘制网格和高斯。打包的 MGS 资源支持 HTTP 分段流式加载。开启高斯光照与阴影后，两类物体可以相互投影。[3DGS 集成](docs/zh/advanced/3dgs-integration.md)
 
-### 运行环境与示例
+MGS、Gaussian Package 和 Myth Collision Stream 格式仍处于预发布阶段。资产制作与校验可使用独立的 [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)。其余渲染、API 和资产变更见[更新日志](CHANGELOG.md)。
 
-Myth 提供了丰富的 Example 供开发者参考。无论你是想在本地 Native 环境运行，还是编译到 Web 端，或者使用 Python 绑定，我们都准备了详尽的指南。
+## 在项目中使用 Myth
 
-> **[查阅完整的 Quick Start 指南](https://panxinmiao.github.io/myth/zh/guide/quick-start)** 获取详细的构建说明。
+| 开发方式 | 入口 |
+| --- | --- |
+| 从 crates.io 安装 Myth 0.3.0 | 运行 `cargo add myth-engine@=0.3.0`，在代码中使用 `myth` 导入。[0.3.0 示例](https://github.com/panxinmiao/myth/tree/0.3.0/examples) · [0.3.0 API](https://docs.rs/myth-engine/0.3.0/myth/index.html) · [发布记录](https://github.com/panxinmiao/myth/releases/tag/0.3.0) |
+| 扩展渲染 | 选择渲染路径、编写 WGSL 材质，或向一帧中插入自己的 Pass。[渲染路径](docs/zh/architecture/rendering-pipeline.md) · [自定义着色器](docs/zh/advanced/custom-shader.md) |
+| Python 与离屏渲染 | 用 Python 搭建场景，并读取渲染后的图像。[Python 绑定](bindings/python/) · [Python 指南](docs/zh/guide/python.md) |
 
-### Python 绑定
+## 开源许可
 
-Myth 引擎还提供了 Python 绑定，用于快速原型设计和科学可视化。
-有关安装方法和示例，请参阅 [Python Bindings](https://panxinmiao.github.io/myth/zh/guide/python)。
-
-
-## 开源协议 (License)
-
-本项目采用 **MIT License** 或 **Apache-2.0 License** 双重授权。
+Myth Engine 采用双重许可，可选择 [MIT](LICENSE-MIT) 或 [Apache 2.0](LICENSE-APACHE)。

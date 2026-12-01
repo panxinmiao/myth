@@ -66,16 +66,6 @@ The transparent queue contains both explicit and default policies. It does not p
 
 The existing `Mesh.render_order` field is not changed by this API. Applications that require authored view-Z ordering should set the material policy explicitly.
 
-## Persistence and evidence boundary
+## Scene persistence
 
 The optional fields returned by `pipeline_overrides()` live on the runtime material. Reapply them after Scene IO loads the material. `MaterialSettings::blend_state` is a separate field represented by `MaterialBlendStateDocument` in Scene IO.
-
-Focused test entry points (added in this change; execution is delegated to the parent build sequence):
-
-```powershell
-cargo test -p myth_resources --test material_pipeline_overrides
-cargo test -p myth_render transparent_sort_override_tests --lib
-cargo test -p myth_render raster_policy_is_frozen_with_the_material_pipeline_snapshot --lib
-```
-
-They cover default and explicit depth policy, prepass eligibility, publication/clone behavior, frozen snapshots, signed layers mixed with ordinary world draws, preserved default radial ties, per-batch epsilon, and invalid-value handling. Actual sky pixels and end-to-end render-path acceptance require the application's renderer/GPU validation; these CPU assertions alone do not establish that result.

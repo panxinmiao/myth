@@ -144,11 +144,11 @@ Gaussian pass 读取不透明几何阶段的深度缓冲，并在 Bloom、Tone M
 
 资产的 `GaussianColorSpace::{SrgbRec709Display, LinRec709Display}` 与 KHR 的颜色空间词汇一致；视图通过 `GaussianCompositingDomain` 独立选择混合语义。默认 `ReferenceEncoded` 使用精确的分段传递函数把所有实例转换到 sRGB/Rec.709 display 域，在一次全局排序中混合，再将完整 Gaussian 层解析为 linear premultiplied HDR。`LinearLight` 则在 preprocess 中逐 splat 转为 scene-linear，供 HDR、雾和原生光照使用。
 
-混合域是逐视图契约，而不是逐资产 workset 分类。因此两种模式都保持一个工作集、一次点级全局排序和一次间接绘制；不会恢复按颜色空间拆分、丢失跨资产顺序的旧路径。`ReferenceEncoded` 的保证限定在 Gaussian 层内，任意 HDR 背景下的严格 display-referred 合成需要更晚的背景感知 resolve。
+混合域按视图选择。两种模式都使用一个工作集、一次点级全局排序和一次间接绘制，保留跨资产颜色空间的绘制顺序。`ReferenceEncoded` 在 Gaussian 层内使用训练所用的混合方式。该层转换为线性 HDR 后再与场景合成。
 
 ## 6. Voxel 与 Walk 的独立边界
 
-Walk 碰撞不是另一种 Gaussian Page encoding。当前已实现的路径会完整加载
+Walk 碰撞使用独立资源。常驻加载器会完整读取
 PlayCanvas/SplatTransform voxel 1.1 companion，将其作为独立的
 `VoxelCollisionAsset`，保留压缩 sparse voxel octree，并通过 `CollisionQuery`、
 `CharacterCollisionQuery` 和 `WalkControls` 使用。resident legacy 路径继续保留完整
@@ -162,9 +162,7 @@ uniform scale 且无 shear 的变换。world-vertical capsule 逆变换成 sourc
 oriented capsule 后执行解析查询，无需重新生成碰撞资产，并保持 world-Y 重力。
 non-uniform scale 仍不受支持。
 
-实验性的预发布 Myth Collision Stream（MCS）扩展这条独立边界，而不是 Gaussian Page
-model。它的 Schema、decoded snapshot query、authenticated range manager、可 clone
-的 RAII region demand 与 Package 0.17 bootstrap 已实现。ready demand 会 pin 住完整
+实验性的 Myth Collision Stream（MCS）按需加载碰撞页面。就绪的区域请求会固定完整
 空间 Page closure；query 保持同步，并且只对 immutable、完整覆盖的 snapshot 执行。
 `Pending` 明确表示 coverage unavailable，绝不表示 empty space；缺失 Page 不得转化成
 false-negative collision answer。
@@ -176,7 +174,7 @@ source digest 绑定到 Package 的 MGS visual root。这个有界 bootstrap 不
 readiness。`AssetServer` 为每个 Package source 调度一个有界 worker，
 `MythCollisionWalkSession` 规划 current/swept capsule coverage，并在所需 immutable
 snapshot ready 前保持整个 movement frame 不变。MCS spawn 使用有限显式 candidate，
-而不是无界 lattice 搜索。当前边界与验收门槛见
+而不是无界 lattice 搜索。支持的来源、查询就绪条件和 Walk 集成见
 [Myth Collision Stream 架构](/zh/architecture/myth-collision-stream)。
 
 这种分离使视觉资产、相机相关 Gaussian 工作集和导航碰撞拥有各自的生命周期，也允许
@@ -197,21 +195,10 @@ snapshot ready 前保持整个 movement frame 不变。MCS spawn 使用有限显
 此能力只改变渲染/编辑预览，不会重写 MGS、修改 Package 清单、删除标记或裁剪碰撞体。
 发布或导出真正修改后的几何内容，仍需要明确的离线 authoring 操作。
 
-## 8. 扩展原则
-
-未来能力应建立在当前稳定边界上：
-
-- 新文件格式可以提供新的页面编码，而不必改变场景 API。
-- 离线工具可以打包当前已实现的 PlayCanvas voxel companion。预发布 MCS Schema、
-  Page 与 Package 0.17 binding 会扩展独立 collision lifecycle，而不是 Gaussian Runtime selection
-  语义；authoring provider 与质量策略属于独立的
-  [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)。
-- 第二种神经表示应先作为真实实现接入，再判断哪些 residency、相机准备、时域状态和合成接口值得上升为通用抽象。
-
 ## 相关文档
 
 - 加载和配置 Gaussian 资产 → [3DGS 融合渲染](/zh/advanced/3dgs-integration)
 - 构建和部署 MGS 与 Gaussian Package → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)
-- 了解原生流式碰撞现状与仍缺少的 Walk 边界 → [Myth Collision Stream 架构](/zh/architecture/myth-collision-stream)
+- 接入流式碰撞与 Walk → [Myth Collision Stream 架构](/zh/architecture/myth-collision-stream)
 - 了解持久场景与帧合成 → [渲染路径与帧合成](/zh/architecture/rendering-pipeline)
 - 了解逐帧资源依赖 → [Render Graph 渲染图](/zh/architecture/render-graph)

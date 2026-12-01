@@ -42,7 +42,7 @@ v10 的 `world_origin` 保存 `base_cells`、`cell_size_m` 和 `height_m`，与�
 
 显式 `world_origin` 对象，以及 Rust 的 `WorldOriginDocument::new` / `From<WorldOrigin>`，要求间距严格匹配地形；显式零原点 `[1, 1]` 不会被自动改为其他间距。只有隐式且未修改的零原点可以省略，运行时 capture 会写出显式原点，固定已解析的坐标系。epoch 属于运行时，不保存。两个文档读取入口都拒绝 v1–v9 携带 `world_origin`。
 
-原点迁移需使用完整事务，支持范围见[地形运行时](terrain-runtime.md)；实现证据见 [P3–P5 验证记录](../architecture/terrain-p3-p5-validation.md)。
+运行时原点迁移的步骤与支持范围见[地形运行时](terrain-runtime.md)。
 
 ## 从空场景开始
 

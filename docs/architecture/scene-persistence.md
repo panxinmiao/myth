@@ -1,12 +1,12 @@
 # Scene persistence
 
-`myth_scene_io` is an independent CPU-side document layer for applications and a future visual editor. Enable the umbrella crate's optional `scene-io` feature to use `myth::scene_io`. Existing `gltf`, `3dgs`, `terrain`, `http` and `debug_view` features forward to it when enabled; they do not enable scene persistence by themselves.
+`myth_scene_io` is an independent CPU-side document layer for applications and Myth Editor. Enable the umbrella crate's optional `scene-io` feature to use `myth::scene_io`. Existing `gltf`, `3dgs`, `terrain`, `http` and `debug_view` features forward to it when enabled; they do not enable scene persistence by themselves.
 
 Start with [Saving scenes and managing resources](/guide/scene-io) for source references, creating scenes from scratch, Save As and packaging. This page describes document structure, runtime bindings, validation and extension contracts.
 
 ## Authoring document and runtime
 
-`SceneDocument` stores `format: "myth-scene"`, `version: 12`, a typed asset map, ordered node hierarchies, the active-camera ID, scene settings, the world origin, animation, behaviors and world markers. Logical node and asset IDs belong to the document. Loading rebuilds runtime handles, transient component UUIDs and derived render data while preserving authored terrain UUIDs. Supported readers upgrade v1–v11 documents to v12 while retaining logical IDs and supported authored values. Native geometry and images first appeared in v3, native animation samples in v4, external LUT sources in v5, explicit behavior identities and execution settings in v6, native Gaussian sources in v7, animation sequences in v8, terrain instances in v9, world origins in v10, terrain content prototype bindings in v11, and exact local affine overrides and action playback settings in v12.
+`SceneDocument` stores `format: "myth-scene"`, `version: 12`, a typed asset map, ordered node hierarchies, the active-camera ID, scene settings, the world origin, animation, behaviors and world markers. Logical node and asset IDs belong to the document. Loading rebuilds runtime handles, transient component UUIDs and derived render data while preserving authored terrain UUIDs. Supported readers upgrade v1–v11 documents to v12 while retaining logical IDs and supported authored values.
 
 ```text
 SceneDocument + external source assets
@@ -69,7 +69,7 @@ This compares authored state after rebuilding all runtime storage. It does not d
 
 | Content | Persisted state |
 | --- | --- |
-| Hierarchy and meshes | Local TRS, names, visibility, ordered children/roots, shared geometry/material references, mesh render/shadow flags |
+| Hierarchy and meshes | Local TRS and optional exact local affine overrides, names, visibility, ordered children/roots, shared geometry/material references, mesh render/shadow flags |
 | Cameras and lights | Projection, AA payload, optional debug views; all four light kinds and shadow settings |
 | Environment and effects | IBL source/configuration, color/gradient/texture/procedural sky, tone mapping/LUT, bloom, SSAO, SSGI, SSR and SSSS switch |
 | Geometry and materials | Box/sphere/plane recipes, glTF primitive locators, native CPU geometry files; Unlit/Phong/Physical values, texture slots, UV transforms and imported material overrides |
@@ -103,7 +103,7 @@ Version 10's `world_origin` stores integer `base_cells`, the common `cell_size_m
 
 An omitted `world_origin` means an implicit zero origin. Loading infers its common spacing from terrain roots referenced by actual scene nodes; scenes without terrain use `[1, 1]`. This allows valid v9 terrain scenes with nonunit spacing to migrate. Conflicting referenced terrain metrics fail explicitly. An explicit JSON object, `WorldOriginDocument::new`, or `From<WorldOrigin>` supplies a strict metric: even an explicit zero origin with `[1, 1]` cannot be silently replaced by a nonunit terrain metric. Only an implicit, unchanged zero origin may be omitted during serialization. Runtime capture always writes an explicit origin, fixing the resolved spacing.
 
-Inline and file-description readers follow the same rules; v1–v9 files cannot contain `world_origin`. See the [terrain runtime guide](../zh/guide/terrain-runtime.md) for supported rebase participants and limits, and the [P3–P5 validation record](../zh/architecture/terrain-p3-p5-validation.md) for evidence (Chinese).
+Inline and file-description readers follow the same rules; v1–v9 files cannot contain `world_origin`. See the [terrain runtime guide](../zh/guide/terrain-runtime.md) for supported rebase participants and limits.
 
 ## Native resources and crate boundaries
 
@@ -155,7 +155,7 @@ Native file operations enforce a 64 MiB JSON limit. Saving encodes and validates
 
 Destination directories must exist; the adjacent resource directory is created as needed. Save As retains relative references where possible, uses absolute paths for other volumes and keeps HTTP URLs unchanged. Already native resources are also materialized at the new destination; unmodified external sources are not copied. Native persistence is not project packaging: a native-only scene needs its resource directory, and a mixed scene also needs its external dependencies.
 
-## Boundaries and acceptance
+## Format compatibility and limits
 
 Unknown versions or fields, malformed hierarchies and missing or wrong-kind references are errors. Both readers check feature introduction versions before upgrading a supported file, including v9 for terrain sources and instances, v10 for explicit world origins, v11 for terrain content bindings, and v12 for exact local affine overrides and action playback settings. Version 6 behavior IDs, ownership, enabled states and phases are preserved. Older behavior entries receive deterministic identities when upgraded.
 
@@ -163,7 +163,7 @@ Custom material and behavior implementations are provided by the application; sc
 
 GPU allocations, derived world matrices, processed environment maps, mutation/dirty journals, temporal histories, frame counters, streaming residency and GUI helper batches are transient and excluded.
 
-The acceptance path is construct/import → instantiate → edit → save → release → reload with fresh storage → compare authored values, hierarchy and sharing. CPU tests cover persistence; they make no GPU image-equivalence claim. See the [asset pipeline](/architecture/asset-pipeline) for runtime loading and [Gaussian runtime](/architecture/gaussian-runtime) for streaming ownership.
+Scene source reimport and asset packaging belong to the application or Editor workflow. Save runtime-generated assets through their native formats. Streaming Gaussian data stays an external resource reference. Scene IO rejects animation players that would drive the same property on the same node.
 
 ## Animation authoring and application registries
 
@@ -176,8 +176,6 @@ SSS profiles are independent logical assets shared by Physical materials. Fresh 
 For the engine's built-in day/night logic, explicitly register `DayNightCycleCodec` as `"myth.day-night-cycle"`, version `1`. It persists configuration, clock state and sun/moon node references, validates directional lights and restores without advancing the clock. Default registries remain empty.
 
 `MaterialCodec::validate_parameters` is an optional application schema preflight hook (default: accept). Strict codecs should validate typed payloads with unknown-field rejection and use checked JSON conversion such as `behavior_json_value` for nonfinite floats. Generic codec/version/contract/reference checks always run. See the crate's `material_codecs` and `behavior_roundtrip` integration tests for complete codecs.
-
-The original implementation stages were static scene persistence (M1), dynamic glTF/native animation and deformation (M2), material/behavior registries plus world markers (M3), and native CPU geometry/image persistence with registration, edited-source copies, sharing and file deduplication (M4). Scene format version 4 added lossless binary animation and a separate disk-description/hydration layer; version 7 adds lossless resident Gaussian persistence. Source reimport merging is an application/editor workflow; streaming Gaussian export, interchange export, project packaging, automatic GPU readback and exact runtime checkpoints remain separate work. Multiple animation players driving the same node property are rejected until explicit evaluation ordering is supported.
 
 ## Sequence persistence and evaluation
 

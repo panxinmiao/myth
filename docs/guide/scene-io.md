@@ -42,7 +42,7 @@ Version 10's `world_origin` stores `base_cells`, `cell_size_m` and `height_m`, w
 
 An explicit `world_origin` object, `WorldOriginDocument::new`, or `From<WorldOrigin>` requires an exact terrain metric match. An explicit zero origin with `[1, 1]` is never silently changed to another spacing. Only an implicit, unchanged zero origin may be omitted. Runtime capture writes an explicit origin to fix the resolved frame; the runtime epoch is not saved. Both document readers reject `world_origin` in v1–v9 files.
 
-Origin rebasing requires a complete transaction. See the [terrain runtime guide](../zh/guide/terrain-runtime.md) for supported participants and the [P3–P5 validation record](../zh/architecture/terrain-p3-p5-validation.md) for evidence (Chinese).
+See the [terrain runtime guide](../zh/guide/terrain-runtime.md) (Chinese) for the steps and supported participants in an origin-rebase transaction.
 
 ## Starting from an empty scene
 

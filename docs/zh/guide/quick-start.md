@@ -4,7 +4,14 @@
 
 ## 1. 安装与依赖
 
-本页使用 Myth 0.4 API。将 Rust 项目放在 Myth 0.4 源码目录旁边，在 `Cargo.toml` 中引用该源码目录。
+本页使用 Myth 0.4 API，需要 Rust 1.92 或更新版本。在 Myth 0.4 源码所在的父目录中运行以下命令。
+
+```bash
+cargo new myth-hello
+cd myth-hello
+```
+
+在新项目的 `Cargo.toml` 中添加 Myth 依赖，并将 `path` 指向引擎 `Cargo.toml` 所在的源码目录。
 
 ```toml
 [dependencies]
@@ -31,7 +38,7 @@ Myth 采用模块化设计，许多重型能力默认隐藏在 Feature Flag 之�
 
 ## 2. 你的第一个 App (Hello World)
 
-Myth 使用了极其直观的 API 设计。创建 `src/main.rs` 并填入以下代码：
+用以下示例替换 `src/main.rs` 的内容。
 
 ```rust
 use myth::prelude::*;

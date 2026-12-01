@@ -1,6 +1,6 @@
 # 地表内容、道路河流与应用状态
 
-本页对应 P6–P8 的实现接口。高度、覆盖和材质仍使用核心地形格式；草石树分布以及道路、河流、桥面、洞壁使用独立版本的外部资产。完整字段和限额见[地形文件格式](/zh/architecture/terrain-format)，阶段验收范围见[实施计划](/zh/architecture/terrain-roadmap)。
+将草石树、道路、河流、桥面和洞壁作为独立资源接入地形，并在应用存档中保存采集和禁用状态。高度、覆盖和材质沿用核心地形格式。 [字段与限额](/zh/architecture/terrain-format)
 
 ## 资源与作者身份
 
@@ -90,7 +90,7 @@ if captured.interactive && captured.is_current(scene, assets) {
 }
 ```
 
-重启后先加载状态文件，再 `bind_manifest` 并把 snapshot 交给 Renderer。配方不兼容时保留旧存档并报错，由应用决定迁移或创建新世界。`restore` 可移除一个压制记录。文件 API 使用有界读取和原子保存；浏览器宿主可以接入 `to_bytes` / `from_bytes`，但这些字节 API 存在本身不代表完整 WASM 场景已通过验收。
+重启后先加载状态文件，再 `bind_manifest` 并把 snapshot 交给 Renderer。配方不兼容时保留旧存档并报错，由应用决定迁移或创建新世界。`restore` 可移除一个压制记录。文件 API 使用有界读取和原子保存；自定义存储后端可使用 `to_bytes` / `from_bytes`。
 
 可见对象的 `is_current` 检查 Scene、owner、持久实例、作者平移、origin epoch、TerrainSource allocation、当前内容快照和可见帧。每次重新提取、设置或清除 suppression state 后，之前取得的对象立即失效，交互需重新读取当前可见对象。即使相同 URI 和相同 manifest 字节被重新绑定，旧交互结果也不能继续提交。应用仍应在提交前复核自己的玩法条件和存档兼容键，并仅在 `suppress` 返回 `true` 时发放一次性奖励。
 
@@ -114,7 +114,7 @@ let manifest_path = publish_linear_content(&composition, &output.join("linear-co
 // 先对 modified_source 烘焙草石树，再发布最终 terrain root 引用。
 ```
 
-从完整作者基础输入重新构建，不能对已经带肩带混合的结果反复施加同一配方。`TerrainEditSnapshot` 保存原始 SampleInput、CookRecipe、所有 ContentSource 和可选 composition；P7 候选构建执行此顺序，并保存可恢复快照。
+从完整作者基础输入重新构建，不能对已经带肩带混合的结果反复施加同一配方。`TerrainEditSnapshot` 保存原始 SampleInput、CookRecipe、所有 ContentSource 和可选 composition。编辑器候选构建按此顺序执行，并保存可恢复快照。
 
 运行页按 terrain Region 裁分。每个片段保留 `author_id` 和 `source_segment`，共享边界由同一个作者三角形插值得到；Region 不各自重新生成样条或随机端点。页内顶点相对 `origin_base_cell` 和 `origin_height_m`，不会把绝对大地址直接压成 f32。每个页独立摘要和读取，单个作者编辑只改变受影响的几何页及地形依赖；未变页保留相同字节和 URI。
 
@@ -130,12 +130,10 @@ let manifest_path = publish_linear_content(&composition, &output.join("linear-co
 
 桥面等作者对象也可接入同一应用状态存储。`state.bind_linear_manifest(instance_id, manifest, limits)` 使用 manifest.version/source_sha256 作为严格兼容键；`linear_object_id(namespace, author_id)` 将一名作者的所有 Region 片段映射到同一个稳定 ObjectId。压制后把 snapshot 交给 `renderer.set_terrain_linear_state`，并通过 `TerrainLinearCollisionSnapshot::with_state` 交给碰撞适配，避免出现桥已经消失却仍有隐藏地板的情况。重启和卸载后恢复同一个应用存档即可继续保持禁用状态。任意线性作者源升级会改变兼容摘要，需要明确迁移；这是可用的静态启用/禁用状态路径，不是完整机关脚本系统。
 
-## 验证入口与边界
+## 查看完整示例
 
 ```powershell
-cargo test -p myth_terrain --test content
-cargo test -p myth_terrain --test linear_content
 cargo run --example terrain_ecosystem --features terrain -- --headless --output output/terrain-ecosystem
 ```
 
-基础 CPU 检查覆盖身份确定性、洞口/三角面放置、局部依赖失效、跨 Region 端点、道路/河床实际烘焙、独立桥墙和摘要损坏。应用存档、真实 Range、Renderer/GPU、窗口与制作流程由本轮验证记录分别给出证据，不从实例数量推断草 overdraw 或树木阴影成本。当前不承诺跨平台逐位随机生成、GPU 散布、通用世界分区或生产规模性能。
+`terrain_ecosystem` 组合高度场、地表对象、线性几何和独立碰撞。需要在原生窗口飞行或控制角色时，使用 [Cedar Crossing](./terrain-showcase)。

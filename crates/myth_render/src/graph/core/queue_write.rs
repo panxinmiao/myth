@@ -8,9 +8,8 @@ const STAGING_BELT_CHUNK_SIZE: wgpu::BufferAddress = 1024 * 1024;
 /// CPU-to-GPU upload implementation used by an RDG frame attempt.
 ///
 /// `DeferredQueueWrites` is a temporary WebKit compatibility path. Keep the
-/// selection centralized here so it can be deleted once the WebKit fix tracked
-/// in `docs/architecture/webkit-webgpu-upload-workaround.md` has shipped across
-/// Myth's supported Safari baseline.
+/// selection centralized so this path can be removed once the fix for WebKit
+/// bug 315186 has shipped across Myth's supported Safari baseline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RdgQueueWriteBackend {
     #[default]

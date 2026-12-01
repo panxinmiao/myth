@@ -1,13 +1,11 @@
 # Showcase 制作能力与参数参考
 
-本文列出六个 Showcase 的源资源与场景参数，并区分当前通用编辑器能制作的内容和需要项目代码的内容。**File → New empty scene** 可用于资源导入、材质、普通灯光、相机、动画及渲染设置；原始模型仍由 DCC 工具制作。从空场景复刻示例用于发现通用能力缺口，当前不承诺所有代码示例都能仅通过 UI 完整重建。
-
-普通 Add 菜单不提供 GPU 固定模式或 Prism/Lantern 对象配方，Object 不提供专用 GPU 制作面板。对应工厂、codec 与渲染兼容集中在 [`myth_editor::demo_support`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/demo_support/mod.rs)，作为代码和演示支持；工厂分别位于 [`demo_support::showcase_authoring`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/demo_support/showcase_authoring.rs) 和 [`demo_support::gpu_fields`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/demo_support/gpu_fields.rs)。File 的演示模板可以打开参考内容，但不等同于从空场景完成制作。
+用这六个 Showcase 的源资源和参数练习场景制作。通过 **File → New empty scene** 从导入模型开始，或生成[演示工程](showcase-projects.md)后检查已有场景和 Rust 代码。表中列出了可以直接在编辑器中制作的内容，以及需要由项目宿主运行的效果。
 
 | 示例 | 通用 UI 可制作的部分 | 代码或演示适配要求 |
 | --- | --- | --- |
 | Portrait | 导入、蒙皮动画、SSS 材质、镜头、灯光、HDR、LUT | 原始模型资源 |
-| Orrery | 导入机械动画、材质、镜头、普通灯光和环境 | 原 Viewer 快捷键逻辑 |
+| Orrery | 导入机械动画、材质、镜头、普通灯光和环境 | 示例的快捷键逻辑 |
 | Prism | 导入翻页动画，手工制作和应用玻璃材质 | 动态光学对照行为及专用批量配方 |
 | Lantern | 手工添加 CPU 灯光、发光材质、镜头和环境 | 灯组批量配方与引导时序行为 |
 | Grove | 导入 Gaussian，编辑静态表面、灯光、阴影与镜头 | 叶片展开和运动光源行为 |
@@ -28,7 +26,7 @@
 
 项目使用根目录中的固定 `project.myth-project.json`，Save project 自动管理该文件；场景默认位于 `scenes/`，原生资源保存在各场景旁的 `.assets/`。统一导入会复制素材及受支持的依赖；使用本地库素材时也会把所选版本复制入项目。普通项目首次创建 Rust Behavior 或初始化 Run settings 模板时生成 `code/`。目录及代码开发说明见[项目目录指南](projects.md)。
 
-SceneLogic 默认新建目录仅包含标准通用类型。已有演示和旧 GPU 组件通过兼容层及通用 schema 表单继续查看、编辑、保存；要在普通项目中创建相应类型，应在项目代码中注册它，再 **Build / refresh behaviors** 导入类型目录。需要渲染扩展的组件还须接入宿主适配器，类型目录本身不包含可执行代码。演示项目模板显式接入这些依赖，编辑器不会重写已有用户项目。
+可在 SceneLogic 编辑演示项目中的行为。要在自己的项目中使用相同类型，在 Rust 宿主中注册对应行为，再点击 **Build / refresh behaviors**。带 GPU 扩展的行为还需要配置渲染宿主。 [Rust 行为与项目运行](behavior-components.md)
 
 | 场景 | 原始模型 | 额外源资源 |
 | --- | --- | --- |
@@ -47,7 +45,7 @@ SceneLogic 默认新建目录仅包含标准通用类型。已有演示和旧 GP
 - **Project Resources → Source files** 按真实目录显示项目源文件。选择模型、Gaussian、图片或 HDR 后，可在 Inspector 使用 **Import to project**；场景文件可以双击打开。托管素材载荷及原生侧车默认隐藏，需要时开启 Show support files。LUT 通过 File 或 Render 面板应用，几何体、原生图片、原生动画等支持文件通过包含它们的场景使用。
 - Models 的 **Place in scene** 是“重新实例化原始源模型”。它不会复制某个已编辑实例的所有覆盖项，也不是带继承、覆盖合并和变体传播的完整 Prefab 系统。节点 **Duplicate** 用于符合复制条件的静态子树；动画、蒙皮及外部行为引用的限制仍适用，不能用它代替完整 Prefab 复制。
 - 同一 Gaussian 源的多次放置共享资源，但 Transform、可见性、原生表面设置和显示效果属于各个实例。改变后重新导入的 `.surfels` 会产生新的不可变资源，不会悄悄替换旧实例。
-- 保留的模型来源会出现在 **Project Tools → Dependencies**；删除全部实例后仍可以用 **Replace path...** 修复缺失来源。库 URI 随 Save As、撤销历史和 Recovery 一起重定位。移动工程时需保持相对路径关系并携带外部文件；跨盘来源仍可能使用绝对路径。File 直接导入场景不会自动归档外部资源；项目素材导入则在项目内保存副本。
+- 保留的模型来源会出现在 **Project Tools → Dependencies**；删除全部实例后仍可以用 **Replace path...** 修复缺失来源。库 URI 随 Save As、撤销历史和 Recovery 一起重定位。移动工程时需保持相对路径关系并携带外部文件；跨盘来源仍可能使用绝对路径。使用项目素材导入可以把支持的源文件及依赖复制到项目库。
 
 ### 相机与构图
 
@@ -147,7 +145,7 @@ Orrery 的机械运动来自 GLB 中的 **Orrery_Cycle**，无需再编写旋转
 | Violet | 1.48 | 0.240 | 0.50 | 1.3 | `(0.62,0.38,0.95)` | `0 / 0` |
 | Amber | 1.65 | 0.025 | 0.85 | 2 | `(1,0.72,0.38)` | `2.5 / 0` |
 
-项目已提供 Optical comparison 类型时，`clear / violet / amber` 引用三个网格；六个材质引用分别绑定 `clear_on/off`、`violet_on/off`、`amber_on/off`。这六个引用是普通材质资产，不是 shader 源文件。`demo_support` 保留按这些特定节点名生成组件的代码工厂，但普通 Add 菜单不提供该配方。
+项目已提供 Optical comparison 类型时，`clear / violet / amber` 引用三个网格；六个材质引用分别绑定 `clear_on/off`、`violet_on/off`、`amber_on/off`。在行为表单中为这六个字段分别选择材质资产。
 
 | 灯 | Position | XYZ Rotation（度） | Day RGB / intensity | Dusk RGB / intensity |
 | --- | --- | --- | --- | --- |
@@ -171,11 +169,11 @@ Orrery 的机械运动来自 GLB 中的 **Orrery_Cycle**，无需再编写旋转
 1. 导入 `lantern_court.glb`，选中导入根节点。
 2. 静态灯光可使用普通 Add 菜单逐盏创建，按下表配置。`LampAnchor_00` 至 `LampAnchor_27` 是模型的灯具定位节点，`LampLens_00` 至 `LampLens_27` 是对应的发光网格。
 3. 将每盏灯作为对应 Anchor 的子节点，局部位置为零，使模型或 Locator 移动时灯光跟随；Spot 的朝向见下文。静态场景可以为 Lens 绑定完全点亮的发光材质。
-4. 原始动态效果需要 **Lantern Court · Lighting sequence** 代码组件及完整引用：28 盏灯、28 个 Lens、24 个发光等级材质。项目注册并 Build 后可以在通用 SceneLogic 表单创建和绑定；大量灯具及引用也可以直接由项目代码构造。`demo_support` 中保留专用批量工厂，不提供普通 Add 配方。
+4. 原始动态效果需要 **Lantern Court · Lighting sequence** 代码组件及完整引用：28 盏灯、28 个 Lens、24 个发光等级材质。项目注册并 Build 后可以在通用 SceneLogic 表单创建和绑定；也可在项目 Rust 代码中批量构造灯具及引用。
 5. 已有 Lighting sequence 实例默认 Start time `6`，呈现稳定点亮状态。设为 `0` 可以从最早的导光过程开始；Loop the full sequence 开启后循环完整的 12 秒。其代码支持 `G` 重新开始导光、`L` 切换四盏 courtyard lamps。
 6. 创建主相机、独立 Directional sun 和 HDR 环境。Night / Dawn 需要同时切换下表中的场景参数和行为的 **Night lamp levels**；只改行为不会改变环境、Sun 或背景。
 
-以下是该示例的规格，来自共享 `fixture_light` 和 `animate_bound`，不是编辑器内置灯光模式：
+下表给出 Lantern Court 的局部灯光参数。
 
 | 索引 | 类型 | Range | 完全点亮时 Night intensity |
 | --- | --- | ---: | ---: |
@@ -204,8 +202,8 @@ Sun 位置 `(7,12,5)`、目标 `(0,2,0)`、Rotation `(-63.435,32.051,46.704)`；
 
 ## 6. Memory Grove：独立 Gaussian 源与行为
 
-1. 导入并放置 `memory_grove.glb`。再通过 **File → Import asset…** 选择 **3D Gaussian**，导入 `memory_grove/canopy.surfels` 入库。这是第二个独立资产，不包含在 GLB 中。
-2. `.surfels` 是具有 `MGROVE1` 文件头的专用叶片表面格式。编辑器使用原始解码器生成39,600个 surfel，转为无损 `.myth-gaussian`，不经 PLY 转换。入库时保留 `.surfels` 后缀；普通 `.bin` 不会被猜测为 Gaussian。
+1. 导入并放置 `memory_grove.glb`。再通过 **File → Import asset…** 选择 **3D Gaussian**，导入 `memory_grove/canopy.surfels` 入库。在素材库中分别选择模型和 Gaussian。
+2. `.surfels` 是具有 `MGROVE1` 文件头的专用叶片表面格式。导入会无损转换 39,600 个 surfel，保存为 `.myth-gaussian`。入库时保留 `.surfels` 后缀；普通 `.bin` 不会被猜测为 Gaussian。
 3. 对该库条目点击 **Add to scene** 创建 Gaussian 节点。Native lighting 自动使用 Max density plane；材质 Roughness `0.68`、Metalness `0`、Baked radiance `0`、Direct strength `1`、IBL strength `0.55`、Ambient strength `1`，Cast / Receive shadows 开启。源数据是已知线性反照率，因此不能当作已经烘焙光照的扫描照片。
 4. 创建相机、Key、Rim 和环境，按下列参数配置。Gaussian 与模型均保持原始坐标，先完成同一构图再调整整体布局。
 5. 若需原始动态效果，项目代码应注册 **Memory Grove / Canopy and light** 并 Build 导入类型目录，再到 SceneLogic 创建实例，Owner 为 Scene、阶段为 After animation。绑定下列引用，再 Add instance。普通项目默认目录不提供此演示类型；已有演示实例可通过通用表单编辑。
@@ -239,10 +237,10 @@ Key 的完整位置公式是 `(sin(-0.55) × 7.5, 8, cos(-0.55) × 7.5)`。环�
 ## 7. Lumen Tides：代码 GPU 光场与场景布置
 
 1. 导入 `lumen_tides.glb`。
-2. GPU 灯场由项目代码创建：构造发光几何、自定义材质、节点和行为，注册对应 codec，并在宿主中显式接入 Lumen 渲染适配器。可以参考共享 Lumen 实现及 `myth_editor::demo_support` 的代码工厂；普通 Add 和 Object 不提供 Lumen/Grid/Volume 创作入口。直接打开 File 演示模板可以查看效果，但不能作为此步骤已经由用户从零完成的证明。
+2. 在项目 Rust 代码中构造发光几何、自定义材质、节点和行为。注册对应 codec，并在宿主中接入 Lumen 渲染适配器。生成 Lumen Tides 演示工程后可查看已有的宿主配置。
 3. 原始桌面代码参数为 Preset `Tide`、Count `2048`、Loop time `0`、Speed `1`、Pause motion 关闭、Local illumination 开启。Count `512` 是移动端档位。已有组件可通过通用 SceneLogic schema 查看和修改暴露的参数；新的生成逻辑和渲染行为仍由代码定义。
 4. 在 Inspector 中修改已有光场节点的 Transform，可同时移动、旋转、缩放该实现的 GPU 灯与可见发光标记。若先移动了建筑，应对光场采用匹配的坐标变换。
-5. 创建相机、Sun、HDR 和渲染设置，按下面配置。编辑器私有的 [`myth_editor_gpu_lights`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/gpu_lights/README.md) 提供 Grid/Volume 代码示例，不是编辑器的固定 GPU 模式或引擎 SDK；如何显式接入这类组件可参考 [GPU 代码宿主示例](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/examples/gpu_field_host.rs)。Lumen 的河流与拱顶编排使用自己的实现。
+5. 创建相机、Sun 和 HDR 环境，按下方参数配置画面。其他 GPU 灯场可参考 [Grid/Volume 宿主示例](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/examples/gpu_field_host.rs)。
 
 Sun 位置 `(5,13,8)`、目标 `(0,2,-3)`、Rotation `(-45,17.818,17.014)`。阴影开启，map size `2048`、cascade `1`、normal bias `0.008`、max distance `75`。
 
@@ -260,12 +258,8 @@ Sun 位置 `(5,13,8)`、目标 `(0,2,-3)`、Rotation `(-45,17.818,17.014)`。阴
 
 “Local lights off”保留发光几何体并关闭 Local illumination；“Bloom off”只关闭场景 Bloom。可以将四种状态保存为同一工程的不同场景。
 
-## 8. 当前制作边界
+## 8. 复用工程与运行交互
 
-仍需明确区分以下边界：
-
-1. **源模型实例与完整 Prefab 系统不同。** 当前已有可复用源条目和独立实例；尚未提供 Prefab 变体、覆盖继承、嵌套及更新传播。
-2. **GPU 内容暂由代码制作。** 编辑器不提供固定布局菜单或任意 GPU 行为的可视化创作。当前兼容的 Grid/Volume/Lumen 实现仍受单个 GPU producer 的限制，不生成逐灯阴影；它们可与普通 CPU 灯光共存。这是这些代码实现的边界，不是编辑器组件类型体系。
-3. **Showcase 的所有快捷键和前端控件尚未变成通用输入事件图。** Orbit、导入动画、已登记行为和场景配置可以组合；原 Viewer 的数字键切换整套灯光、Prism 的 D/V/F、Grove 的 A/P 等仍不能仅靠通用可视化事件映射完整重建。需要这种运行时交互时，应编写项目 Rust 行为并启动独立 Preview。Lantern 行为已包含 G/L，不代表其他 Viewer 快捷键自动存在。独立预览窗口目前仍可在镜头黑边区域触发鼠标导航，操作速度也按窗口尺寸计算；后续应统一为编辑器视口已经使用的镜头画面输入范围。
-4. **相机镜头切换与场景资源预设不是同一件事。** 可以创建多个相机与多个场景；通用运行时快捷键调度、相机过渡和按场景包围盒自动拟合裁剪范围仍需继续抽象。
-5. **素材导入不等于完整项目打包。** File、素材库和文件拖放都通过统一流程复制选定素材及支持的依赖，本地生成的原生资源在 Save 时落 sidecar。旧场景、演示模板或自定义代码仍可能引用其他外部文件。移动项目时还需检查这些依赖，必要时修复引用；编辑器当前没有一键项目打包入口。
+- 在 **Place in scene** 中可复用源模型。每次放置都会从源模型创建独立实例。
+- 在项目 Rust 代码中定义快捷键、镜头切换和 GPU 灯场，使用 **Play project** 检查运行效果。Grid、Volume 和 Lumen 可分别与普通灯光组合。使用这些示例时，每个场景选择一个 GPU 灯光生成器，每盏灯的阴影由普通灯光提供。
+- 移动工程前，通过 **Project Tools > Dependencies** 检查外部引用，再携带场景、配套资源和仍被引用的源文件。 [项目迁移](projects.md#资源位置与项目迁移)

@@ -1,13 +1,13 @@
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig } from 'vitepress'
+import { version } from '../../package.json'
 
 const GITHUB_REPO = 'https://github.com/panxinmiao/myth'
 const SITE_URL = process.env.DOCS_SITE_URL ?? 'https://panxinmiao.github.io/myth/'
-const SOCIAL_IMAGE_URL = new URL('images/hero.jpg', SITE_URL).href
+const SOCIAL_IMAGE_URL = new URL('images/myth-040-social.jpg', SITE_URL).href
 // Temporary presentation builds do not change the published engine version.
 const SHOWCASE = process.env.DOCS_SHOWCASE === '1'
-const SHOWCASE_VERSION = '0.4.0 beta'
 
 function normalizeBase(base: string) {
   if (!base || base === '/') return '/'
@@ -38,47 +38,72 @@ function isEditorLink(url: string) {
 function sidebarEn() {
   return [
     {
-      text: 'Guide',
+      text: 'Get started',
       collapsed: false,
       items: [
-        { text: 'Introduction & Vision', link: '/guide/introduction' },
+        { text: 'Documentation overview', link: '/guide/' },
+        { text: 'Introduction', link: '/guide/introduction' },
+        { text: 'What’s new in 0.4', link: '/guide/whats-new-0.4' },
         { text: 'Quick Start', link: '/guide/quick-start' },
         { text: 'Upgrade from 0.3 to 0.4', link: '/guide/upgrade-0.4' },
-        { text: 'Feature Overview', link: '/guide/features' },
-        { text: 'Scene & Node System', link: '/guide/scene-graph' },
-        { text: 'Assets, glTF & Animation', link: '/guide/assets-animation' },
-        { text: 'Saving Scenes & Resources', link: '/guide/scene-io' },
-        { text: 'Python Bindings', link: '/guide/python' },
+        { text: 'Feature overview', link: '/guide/features' },
+        { text: 'Run the examples', link: '/guide/examples' },
+        { text: 'Python bindings', link: '/guide/python' },
       ]
     },
     {
-      text: 'Architecture',
+      text: 'Scenes and assets',
+      collapsed: false,
+      items: [
+        { text: 'Scene graph', link: '/guide/scene-graph' },
+        { text: 'Assets, glTF and animation', link: '/guide/assets-animation' },
+        { text: 'Saving scenes and resources', link: '/guide/scene-io' },
+        { text: 'Native helpers and gizmos', link: '/gizmos' },
+      ]
+    },
+    {
+      text: 'Rendering',
       collapsed: true,
       items: [
-        { text: 'Render Paths & Frame Composer', link: '/architecture/rendering-pipeline' },
+        { text: 'Render paths and frame composition', link: '/architecture/rendering-pipeline' },
+        { text: 'PBR materials', link: '/advanced/pbr-materials' },
+        { text: 'Material blending, depth and sorting', link: '/advanced/material-pipeline-overrides' },
+        { text: 'Clustered lighting', link: '/advanced/clustered-shading' },
+        { text: 'Rectangular area lights', link: '/advanced/area-lights' },
+        { text: 'PCF and PCSS shadows', link: '/advanced/soft-shadows' },
+        { text: 'Post-processing', link: '/advanced/post-processing' },
+        { text: 'Procedural sky and atmosphere', link: '/advanced/procedural-sky' },
+        { text: 'Custom shaders and post-processing', link: '/advanced/custom-shader' },
+        { text: 'Shared material buffers', link: '/advanced/shared-material-buffers' },
+        { text: 'Headless and offscreen rendering', link: '/advanced/headless-rendering' },
+      ]
+    },
+    {
+      text: '3D Gaussian Splatting',
+      collapsed: true,
+      items: [
+        { text: 'Gaussian integration', link: '/advanced/3dgs-integration' },
+        { text: 'Loading and streaming', link: '/advanced/3dgs-streaming' },
+        { text: 'Viewer and navigation', link: '/advanced/3dgs-viewer-navigation' },
+        { text: 'Gaussian runtime', link: '/architecture/gaussian-runtime' },
+        { text: 'Myth Collision Stream', link: '/architecture/myth-collision-stream' },
+      ]
+    },
+    {
+      text: 'Terrain',
+      collapsed: true,
+      items: [
+        { text: 'Terrain system', link: '/architecture/terrain-system' },
+      ]
+    },
+    {
+      text: 'Architecture reference',
+      collapsed: true,
+      items: [
         { text: 'Render Graph', link: '/architecture/render-graph' },
-        { text: 'Async Asset Pipeline', link: '/architecture/asset-pipeline' },
-        { text: 'Scene Persistence', link: '/architecture/scene-persistence' },
-        { text: 'Material System', link: '/architecture/material-system' },
-        { text: 'Gaussian Runtime', link: '/architecture/gaussian-runtime' },
-        { text: 'Terrain System Proposal', link: '/architecture/terrain-system' }
-      ]
-    },
-    {
-      text: 'Advanced Rendering',
-      collapsed: true,
-      items: [
-        { text: 'PBR Materials', link: '/advanced/pbr-materials' },
-        { text: 'GPU-Driven Clustered Lighting', link: '/advanced/clustered-shading' },
-        { text: 'Rectangular Area Lights', link: '/advanced/area-lights' },
-        { text: 'PCF & PCSS Shadows', link: '/advanced/soft-shadows' },
-        { text: 'Post-Processing & Screen-Space FX', link: '/advanced/post-processing' },
-        { text: 'Procedural Sky & Atmosphere', link: '/advanced/procedural-sky' },
-        { text: '3DGS Overview', link: '/advanced/3dgs-integration' },
-        { text: 'Gaussian Loading & Streaming', link: '/advanced/3dgs-streaming' },
-        { text: 'Gaussian Viewer & Navigation', link: '/advanced/3dgs-viewer-navigation' },
-        { text: 'Custom Shaders & Post FX', link: '/advanced/custom-shader' },
-        { text: 'Headless & Offscreen Rendering', link: '/advanced/headless-rendering' }
+        { text: 'Async asset pipeline', link: '/architecture/asset-pipeline' },
+        { text: 'Scene persistence', link: '/architecture/scene-persistence' },
+        { text: 'Material system', link: '/architecture/material-system' },
       ]
     },
   ]
@@ -87,60 +112,79 @@ function sidebarEn() {
 function sidebarZh() {
   return [
     {
-      text: '基础指南',
+      text: '开始使用',
       collapsed: false,
       items: [
-        { text: '简介与愿景', link: '/zh/guide/introduction' },
+        { text: '文档总览', link: '/zh/guide/' },
+        { text: '引擎简介', link: '/zh/guide/introduction' },
+        { text: '0.4 新特性', link: '/zh/guide/whats-new-0.4' },
         { text: '快速开始', link: '/zh/guide/quick-start' },
         { text: '从 0.3 升级到 0.4', link: '/zh/guide/upgrade-0.4' },
-        { text: '核心特性总览', link: '/zh/guide/features' },
-        { text: '场景与节点系统', link: '/zh/guide/scene-graph' },
-        { text: '资产、glTF 与动画', link: '/zh/guide/assets-animation' },
-        { text: '场景保存与资源管理', link: '/zh/guide/scene-io' },
+        { text: '特性总览', link: '/zh/guide/features' },
+        { text: '运行示例', link: '/zh/guide/examples' },
         { text: 'Python 绑定', link: '/zh/guide/python' },
       ]
     },
     {
-      text: '引擎架构',
-      collapsed: true,
+      text: '场景与资源',
+      collapsed: false,
       items: [
-        { text: '渲染路径与帧合成', link: '/zh/architecture/rendering-pipeline' },
-        { text: '多视图渲染与迁移', link: '/render-views' },
-        { text: 'Render Graph 渲染图', link: '/zh/architecture/render-graph' },
-        { text: '异步资源与加载管线', link: '/zh/architecture/asset-pipeline' },
-        { text: '场景保存与加载', link: '/zh/architecture/scene-persistence' },
-        { text: '高性能材质系统', link: '/zh/architecture/material-system' },
-        { text: 'Gaussian Runtime 架构', link: '/zh/architecture/gaussian-runtime' },
-        { text: '地形系统设计（草案）', link: '/zh/architecture/terrain-system' },
-        { text: '地形文件格式（草案）', link: '/zh/architecture/terrain-format' },
-        { text: '地形实施计划', link: '/zh/architecture/terrain-roadmap' },
-        { text: '地形 P0–P2 验证', link: '/zh/architecture/terrain-p0-p2-validation' },
-        { text: '地形 P3–P5 验证', link: '/zh/architecture/terrain-p3-p5-validation' },
-        { text: '地形 P6–P8 验证', link: '/zh/architecture/terrain-p6-p8-validation' },
-        { text: '地形 P9 规模验证', link: '/zh/architecture/terrain-p9-validation' },
-        { text: '地形离线工具', link: '/zh/guide/terrain-tools' },
-        { text: '地形运行与原点迁移', link: '/zh/guide/terrain-runtime' },
-        { text: '地形材质', link: '/zh/guide/terrain-materials' },
-        { text: '地表内容、道路与河流', link: '/zh/guide/terrain-content' },
-        { text: '地形编辑与恢复', link: '/zh/guide/terrain-editing' },
-        { text: '杉林河谷 Showcase', link: '/zh/guide/terrain-showcase' }
+        { text: '场景与节点', link: '/zh/guide/scene-graph' },
+        { text: '资产、glTF 与动画', link: '/zh/guide/assets-animation' },
+        { text: '场景保存与资源管理', link: '/zh/guide/scene-io' },
       ]
     },
     {
-      text: '进阶渲染特性',
+      text: '渲染',
       collapsed: true,
       items: [
-        { text: 'PBR 物理材质', link: '/zh/advanced/pbr-materials' },
-        { text: 'GPU-Driven 与聚类光照', link: '/zh/advanced/clustered-shading' },
+        { text: '渲染路径与帧合成', link: '/zh/architecture/rendering-pipeline' },
+        { text: '多视图渲染', link: '/render-views' },
+        { text: 'PBR 材质', link: '/zh/advanced/pbr-materials' },
+        { text: '材质混合、深度与排序', link: '/zh/advanced/material-pipeline-overrides' },
+        { text: '聚类光照', link: '/zh/advanced/clustered-shading' },
         { text: '矩形区域光', link: '/zh/advanced/area-lights' },
         { text: 'PCF 与 PCSS 阴影', link: '/zh/advanced/soft-shadows' },
-        { text: '后处理与屏幕空间特效', link: '/zh/advanced/post-processing' },
+        { text: '后处理', link: '/zh/advanced/post-processing' },
         { text: '程序化天空与大气', link: '/zh/advanced/procedural-sky' },
-        { text: '3DGS 概览', link: '/zh/advanced/3dgs-integration' },
-        { text: 'Gaussian 加载与流式传输', link: '/zh/advanced/3dgs-streaming' },
-        { text: 'Gaussian Viewer 与导航', link: '/zh/advanced/3dgs-viewer-navigation' },
-        { text: '自定义 Shader 与后处理', link: '/zh/advanced/custom-shader' },
-        { text: '离屏与无头渲染', link: '/zh/advanced/headless-rendering' }
+        { text: '自定义着色器与后处理', link: '/zh/advanced/custom-shader' },
+        { text: '无头与离屏渲染', link: '/zh/advanced/headless-rendering' },
+      ]
+    },
+    {
+      text: '3D 高斯溅射',
+      collapsed: true,
+      items: [
+        { text: 'Gaussian 集成', link: '/zh/advanced/3dgs-integration' },
+        { text: '加载与流式传输', link: '/zh/advanced/3dgs-streaming' },
+        { text: '查看器与导航', link: '/zh/advanced/3dgs-viewer-navigation' },
+        { text: 'Gaussian 运行时', link: '/zh/architecture/gaussian-runtime' },
+        { text: 'Myth Collision Stream', link: '/zh/architecture/myth-collision-stream' },
+      ]
+    },
+    {
+      text: '地形',
+      collapsed: true,
+      items: [
+        { text: '地形系统', link: '/zh/architecture/terrain-system' },
+        { text: '地形离线工具', link: '/zh/guide/terrain-tools' },
+        { text: '运行时与原点迁移', link: '/zh/guide/terrain-runtime' },
+        { text: '地形材质', link: '/zh/guide/terrain-materials' },
+        { text: '地表内容、道路与河流', link: '/zh/guide/terrain-content' },
+        { text: '地形编辑与恢复', link: '/zh/guide/terrain-editing' },
+        { text: '杉林河谷示例', link: '/zh/guide/terrain-showcase' },
+        { text: '地形文件格式参考', link: '/zh/architecture/terrain-format' },
+      ]
+    },
+    {
+      text: '架构参考',
+      collapsed: true,
+      items: [
+        { text: '世界更新、提取与渲染', link: '/zh/architecture/three-stage-frame' },
+        { text: 'Render Graph 渲染图', link: '/zh/architecture/render-graph' },
+        { text: '异步资源管线', link: '/zh/architecture/asset-pipeline' },
+        { text: '场景持久化', link: '/zh/architecture/scene-persistence' },
+        { text: '材质系统', link: '/zh/architecture/material-system' },
       ]
     },
   ]
@@ -233,18 +277,16 @@ const searchZh = {
 function getEnThemeConfig() {
   return {
     nav: [
-      { text: 'Guide', link: '/guide/introduction', activeMatch: '/guide/' },
-      { text: 'Architecture', link: '/architecture/rendering-pipeline', activeMatch: '/architecture/' },
-      { text: 'Advanced', link: '/advanced/pbr-materials', activeMatch: '/advanced/' },
-      { text: 'Articles', link: '/articles/', activeMatch: '/articles/' },
-      { text: 'Myth Gaussian', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/' },
+      { text: 'Documentation', link: '/guide/', activeMatch: '^/(?:(?:guide|advanced|architecture)(?:/|$)|gizmos$)' },
       { text: 'Gallery', link: '/gallery/', target: '_self' },
+      { text: 'Articles', link: '/articles/', activeMatch: '^/articles/' },
+      { text: 'Myth Gaussian', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/' },
       {
         text: 'More',
         items: [
           { text: 'Examples on GitHub', link: `${GITHUB_REPO}/tree/main/examples` },
-          { text: 'Python Bindings', link: `${GITHUB_REPO}/tree/main/bindings/python` },
-          { text: 'Changelog', link: `${GITHUB_REPO}/blob/main/CHANGELOG.md` }
+          { text: 'Python bindings', link: '/guide/python' },
+          { text: 'GitHub releases', link: `${GITHUB_REPO}/releases` },
         ]
       }
     ],
@@ -289,18 +331,16 @@ function getEnThemeConfig() {
 function getZhThemeConfig() {
   return {
     nav: [
-      { text: '指南', link: '/zh/guide/introduction', activeMatch: '/zh/guide/' },
-      { text: '架构', link: '/zh/architecture/rendering-pipeline', activeMatch: '/zh/architecture/' },
-      { text: '进阶', link: '/zh/advanced/pbr-materials', activeMatch: '/zh/advanced/' },
-      { text: '文章', link: '/zh/articles/', activeMatch: '/zh/articles/' },
+      { text: '文档', link: '/zh/guide/', activeMatch: '^(?:/zh/(?:guide|advanced|architecture)(?:/|$)|/render-views$)' },
+      { text: '在线演示', link: '/gallery/', target: '_self' },
+      { text: '技术文章', link: '/zh/articles/', activeMatch: '^/zh/articles/' },
       { text: 'Myth Gaussian', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/zh/' },
-      { text: 'Gallery', link: '/gallery/', target: '_self' },
       {
         text: '更多',
         items: [
           { text: 'GitHub 示例', link: `${GITHUB_REPO}/tree/main/examples` },
-          { text: 'Python 绑定', link: `${GITHUB_REPO}/tree/main/bindings/python` },
-          { text: '更新日志', link: `${GITHUB_REPO}/blob/main/CHANGELOG.md` }
+          { text: 'Python 绑定', link: '/zh/guide/python' },
+          { text: 'GitHub 版本发布', link: `${GITHUB_REPO}/releases` },
         ]
       }
     ],
@@ -378,7 +418,7 @@ export default defineConfig({
     const page = pageData.relativePath.replace(/\\/g, '/')
     const counterpart = page.startsWith('zh/') ? page.slice('zh/'.length) : `zh/${page}`
     pageData.frontmatter.hasTranslation = existsSync(resolve(siteConfig.srcDir, counterpart))
-    if (SHOWCASE) pageData.frontmatter.showcaseVersion = SHOWCASE_VERSION
+    if (SHOWCASE) pageData.frontmatter.showcaseVersion = version
   },
 
   transformHead({ page, siteConfig, pageData, title, description }) {
@@ -405,16 +445,16 @@ export default defineConfig({
       ['meta', { property: 'og:url', content: canonicalUrl }],
       ['meta', { property: 'og:image', content: SOCIAL_IMAGE_URL }],
       ['meta', { property: 'og:image:type', content: 'image/jpeg' }],
-      ['meta', { property: 'og:image:width', content: '1728' }],
-      ['meta', { property: 'og:image:height', content: '972' }],
-      ['meta', { property: 'og:image:alt', content: 'Myth Engine real-time rendering showcase' }],
+      ['meta', { property: 'og:image:width', content: '1200' }],
+      ['meta', { property: 'og:image:height', content: '630' }],
+      ['meta', { property: 'og:image:alt', content: isZh ? 'Myth Engine 0.4 星仪概念封面' : 'Myth Engine 0.4 orbital key art' }],
       ['meta', { property: 'og:locale', content: isZh ? 'zh_CN' : 'en_US' }],
       ['meta', { property: 'og:locale:alternate', content: isZh ? 'en_US' : 'zh_CN' }],
       ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
       ['meta', { name: 'twitter:title', content: title }],
       ['meta', { name: 'twitter:description', content: description }],
       ['meta', { name: 'twitter:image', content: SOCIAL_IMAGE_URL }],
-      ['meta', { name: 'twitter:image:alt', content: 'Myth Engine real-time rendering showcase' }]
+      ['meta', { name: 'twitter:image:alt', content: isZh ? 'Myth Engine 0.4 星仪概念封面' : 'Myth Engine 0.4 orbital key art' }]
     ]
 
     if (hasEnglish) {

@@ -1,31 +1,21 @@
 # Myth Collision Stream 架构
 
-> 状态：实验性预发布实现。MCS 0.1 wire/query core、Toolchain writer、经过认证的
-> file/HTTP range manager、Gaussian Package 0.17 binding 与 coverage-driven Walk
-> 路径均已实现。格式尚不是稳定 release contract；应用仍需明确选择 cache、retry
-> 与 fallback policy。
+Myth Collision Stream（MCS）按空间区域加载导航碰撞数据，独立于 Gaussian
+渲染分页。MCS 0.1 和 Gaussian Package 0.17 的配套绑定为实验功能，请使用匹配的
+Toolchain 烘焙碰撞数据。
 
-Myth Collision Stream 用于空间流式导航碰撞，同时不把碰撞数据耦合到 Gaussian
-渲染 Page。本记录描述当前预发布实现与仍缺少的应用边界。它不是规范性 byte-format
-说明；Package bootstrap 本身也不表示任意 query 或 Walk 已经 ready。
+## 支持的来源
 
-## 1. 当前边界与目标边界
+| 来源 | 加载与查询 |
+| --- | --- |
+| PlayCanvas voxel 1.1 JSON/BIN 或 ZIP | 完整读取为常驻的 `VoxelCollisionAsset`，并应用 PlayCanvas 的 Y 轴坐标转换。 |
+| Packed MCS 0.1 | 验证索引后按需读取和解码页面。查询快照支持点、射线、球体和胶囊体查询。 |
+| Gaussian Package | 0.17 可绑定明确标记类型的 Packed MCS 配套资源。0.15 可读取旧版 PlayCanvas 配套资源。 |
 
-| 领域 | 当前已实现 | 标记 Walk 支持前仍需完成 |
-| --- | --- | --- |
-| 物理格式 | PlayCanvas voxel 1.1，以及由 Toolchain 制作的预发布 authenticated MCS 0.1 packed Page | 稳定 release/version policy |
-| CPU 驻留 | Resident PlayCanvas SVO，或 authenticated MCS index 加每 source 有界 decoded Page cache | 应用级 memory-pressure policy 与聚合 diagnostics |
-| 查询 | Resident query，以及完整 pinned `MythCollisionSnapshot` 的 point、ray、sphere 与 capsule query | Walk contract 之外应用 query 的专用 planner |
-| I/O | Legacy 完整加载；有界 file/HTTP MCS Range read；每个 Package source 一个排队 worker | 可选 retry 与跨 source 调度 policy |
-| Package | Toolchain 输出的 Package 0.17 typed MCS companion；严格读取 legacy 0.15 PlayCanvas Package | 不支持 Range 的服务器部署 policy |
-| 坐标 | Legacy PlayCanvas Y adapter；MCS 直接保留 authored transform；Walk 共用经过验证的 transform | tilted gravity 或非 uniform capsule transform（若产品需要） |
-| Walk | coverage planning、后台 demand resolve、整帧 rollback/hold、显式 streamed spawn 与 Viewer 集成 | straight-line Point-and-Go 之外的产品导航 policy |
+通过 HTTP 部署 Packed 资源时，服务器需支持字节范围请求。Package 初始化会验证
+来源和索引。应用按查询区域请求覆盖，并决定如何处理传输失败和覆盖暂不可用的情况。
 
-当前 `VoxelCollisionAsset` 路径仍是有效的 resident backend。MCS 不会重新定义
-PlayCanvas voxel 1.1；首个 MCS 实现也不得静默改变现有 companion transform 或
-查询结果。
-
-## 2. Ownership 与执行模型
+## Ownership 与执行模型
 
 MCS 将异步 transport 与同步碰撞权威分开：
 
@@ -58,7 +48,7 @@ Package binding 通过 clone-shared `GaussianPackageAssetLease` 持有一个 man
 并令保留的 token/snapshot stale。目前尚无全局 AssetServer collision-handle registry 或
 replacement API。
 
-## 3. Readiness 是碰撞正确性的一部分
+## Readiness 是碰撞正确性的一部分
 
 MCS 会区分 asset bootstrap 与 query readiness。经过认证的有界 header/index 发布后，
 应用可以创建空间 demand，但这不表示所有碰撞查询已经 ready。
@@ -84,7 +74,7 @@ publication-budget receipt 与 source-generation guard；它不保留 demand 对
 存活期间会 pin cache entry。只有完整 shape 或 swept-shape bounds 位于 snapshot coverage
 内时，才能执行 capsule overlap 与 cast。Page 边界不能制造碰撞空洞或改变 contact 结果。
 
-## 4. 预发布格式与坐标契约
+## 预发布格式与坐标契约
 
 MCS wire contract 属于 target-independent schema code，而不是 renderer 或
 AssetServer。它已实现在 `crates/myth_gaussian/src/collision/`，使 Toolchain 与 Runtime
@@ -114,84 +104,25 @@ MCS 数据直接制作在 Myth Gaussian render-local 坐标中。Package compani
 canonicalization。scene/node transform 会像其他 package-local resource 一样，在
 companion transform 之后应用。
 
-角色查询支持任意资源旋转，以及有限、非零的 uniform scale，仍不接受 shear。
-世界重力保持沿负 Y：world-vertical 角色 capsule 通过逆变换成为 source-local 的
-oriented capsule，使用解析 overlap 和连续 sweep 查询。完整的闭合 capsule bounds
-参与认证 Page coverage，缺页仍会暂停整个移动事务。non-uniform scale 和 tilted
-gravity 仍属于独立的 query-model 变更，不是 MCS transport 能力。
+角色查询支持任意资源旋转和有限、非零的均匀缩放。世界重力沿负 Y，竖直角色胶囊体
+经逆变换得到资源局部空间中的定向胶囊体，用于解析重叠和连续扫掠查询。经过验证的
+页面覆盖必须包含胶囊体的完整闭合边界。缺少覆盖时会暂停本次移动。
 
-## 5. Engine 边界
+## 接入 Walk
 
-最小实现会继续分离 Schema、decoded query data 与 transport ownership：
+`MythCollisionWalkSession` 为角色当前胶囊体和本次移动扫掠的区域计算覆盖范围，
+在后台请求页面，并在预取下一区域时继续使用当前可用的碰撞快照。必要覆盖暂不可用时，
+控制器保持在上一次安全状态。应用可以决定如何提示终止性错误或切换到备用模式。
 
-| Crate/path | 职责 | 状态 |
-| --- | --- | --- |
-| `crates/myth_resources/src/voxel_collision.rs` | Resident PlayCanvas voxel asset 与 query | 已实现；保留为 legacy backend |
-| `crates/myth_gaussian/src/collision/` | MCS Schema、packed layout、limit、integrity 与 canonical validation | 已实现，预发布 |
-| `crates/myth_resources/src/myth_collision.rs` | decoded Page 表示与 immutable synchronous query snapshot | 已实现，预发布 |
-| `crates/myth_assets/src/collision_stream.rs` | 异步读取、排队 demand 合并、pin、source generation、cache admission 与 retirement | 单 source 已实现；设计上没有 global registry |
-| `crates/myth_assets/src/server.rs` | range config、Package-owned source bootstrap 与每 source 后台 worker 启动 | 已实现，预发布 |
-| `crates/myth_gaussian/src/package.rs` | Package 0.17 typed MCS companion 与严格 legacy 0.15 reader | 已实现，预发布 |
-| `crates/myth_assets/src/package.rs` | bootstrap transaction、source binding、clone-shared retirement lease 与直接 MCS transform | 已实现，预发布 |
-| `crates/myth_app/src/walk_controls.rs` | 格式无关运动、有界 recovery、streamed rollback 与显式 spawn-query 边界 | 已实现 |
-| `crates/myth_app/src/walk_streaming.rs` | Package MCS coverage planning、active/pending working set 与同步 Walk transaction | 已实现，预发布 |
-
-collision manager 应复用现有 `AssetReader` 的 range/cancellation 能力，以及 MGS 已验证的
-source-generation/RAII lifecycle 模式，但仍保持独立 manager 与 cache：collision 是具有
-fail-closed coverage 语义的 CPU query authority，不是 renderer-owned Gaussian
-Representation。
-
-## 6. Package 与 Walk 迁移
-
-迁移会分阶段进行，使 legacy deployment 全程保持可用：
-
-1. **Resident baseline（已实现）。** 继续接受 PlayCanvas voxel 1.1 JSON/BIN 与 ZIP，
-   保留既有 Y-rotation adapter 和完整加载后再发布的行为。
-2. **MCS core（已实现，预发布）。** 已有共享 Schema validation、decoded Page query、
-   独立 range manager、RAII region demand、immutable snapshot，以及明确的
-   Pending/Ready/Failed/Stale 状态。
-3. **Package binding（已实现，预发布）。** Package 0.17 在不下载全部 Page 的前提下
-   认证并发布 MCS index/bootstrap，把它绑定到准确的 MGS visual source，并通过 clone
-   共享 terminal retirement。Package 0.15 只保留 legacy PlayCanvas companion 读取；
-   authored MCS `resourceToPackage` 直接使用，不经过 PlayCanvas adapter。
-4. **Walk integration（已实现，预发布）。** `MythCollisionWalkSession` 会规划 current
-   与 swept capsule coverage，排队后台 demand，在预取下一区域时保留已覆盖的 active
-   snapshot；必要 coverage 未 ready 时会保持整个 controller frame 不变。streamed spawn
-   消费一组有限且显式的 world-space eye candidate。
-5. **Viewer 集成（已实现，预发布）。** Viewer 只把 Gaussian rendered pick 当作显式
-   candidate；spawn 与运动的权威仍是 authenticated MCS collision。界面会提供
-   pending/failure feedback 并显式 fallback，切换或移除 collision 时释放 session lease。
-   详细 cache statistics 目前由 session API 提供，尚未显示在 Viewer UI 中。
-
-resident PlayCanvas 路径继续保留 `spawn_near_voxel` convenience API。MCS 路径刻意不推断
-全 lattice 搜索：应用或 Viewer 提供有界 candidate，再由同一个格式无关 movement core
-在完整 authenticated coverage 上验证。
-
-## 7. 验收门槛
-
-在完成以下边界验证前，MCS 不能标记为 supported：
-
-- canonical header/index/Page validation 能拒绝 overflow、range overlap、超限 decode
-  声明、未知版本与 digest mismatch；
-- canonical Toolchain fixture 包含两个独立认证的 Page；resident/dense expectation 与 MCS
-  在 point、ray、sphere、capsule overlap 与 capsule cast 上一致，包括 Page 边界；
-- missing Page、stale generation 与已释放 demand 永远不会报告 clean space；
-- 并发且重叠的 demand 共享 read 与 pin；配置 CPU budget 或 memory pressure 只回收
-  unpinned Page；
-- file 与真实 HTTP range transport 只加载有界 bootstrap，不会在首次 region query 前
-  获取完整 companion；
-- Package rollback、clone/drop ownership、collision replacement 与失败 bootstrap 不会
-  发布或保留 stale resource；
-- coverage pending 时 Walk byte-for-byte 保持整帧不变，terminal stream failure 会显式
-  fallback。closed Page-boundary query 在两侧 Page 都 pinned 前保持 unavailable；完整
-  closure ready 后，authenticated cast 与 Walk contact 不会 tunnelling；
-- legacy PlayCanvas file、transform、Package companion 与 Walk test 保持既有结果。
+流式场景的出生需要提供有限组世界空间视点。Viewer 可将 Gaussian 绘制拾取结果作为
+候选。碰撞快照会在完整覆盖范围内校验候选位置。常驻 PlayCanvas 资源仍可使用
+`spawn_near_voxel`。
 
 ## 相关文档
 
 - Gaussian 渲染 ownership 与独立碰撞边界 →
   [Gaussian Runtime 架构](/zh/architecture/gaussian-runtime)
-- 当前 resident collision 与 Walk 用法 →
+- Viewer 碰撞加载与 Walk 用法 →
   [3DGS Viewer 导航](/zh/advanced/3dgs-viewer-navigation)
 - MGS 视觉流式生命周期 →
   [3DGS 流式加载](/zh/advanced/3dgs-streaming)

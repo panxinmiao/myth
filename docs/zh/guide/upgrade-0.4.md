@@ -16,7 +16,7 @@
 | 并行场景更新 | `parallel_animation` 和 `parallel_transforms` 提供相应的原生并行模式。分别显式配置运行模式。 |
 
 帧调度默认同步。GPU-driven 网格提交默认是 `GpuDrivenMode::Off`。
-原生 render worker 和驱动管线缓存需要显式启用，并按实际平台和负载验收。
+原生 render worker 和驱动管线缓存需要显式启用。可按目标平台和应用负载比较开启前后的表现。
 
 ## 迁移场景和渲染代码
 

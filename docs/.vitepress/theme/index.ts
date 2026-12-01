@@ -1,7 +1,6 @@
 import DefaultTheme from 'vitepress/theme'
 import { useData } from 'vitepress'
 import { defineComponent, h, watchEffect } from 'vue'
-import HeroVideo from './components/HeroVideo.vue'
 import LazyMermaid from './components/LazyMermaid.vue'
 import './custom.css'
 
@@ -21,9 +20,7 @@ export default {
       return () => h(DefaultTheme.Layout, null, {
         'nav-bar-title-after': () => frontmatter.value.showcaseVersion
           ? h('span', { class: 'myth-showcase-version' }, frontmatter.value.showcaseVersion)
-          : null,
-        // An engine-rendered demo video in the hero image area (right side).
-        'home-hero-image': () => h(HeroVideo)
+          : null
       })
     }
   })

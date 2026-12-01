@@ -18,8 +18,4 @@ Myth Editor 是 Myth Engine 的原生桌面场景编辑器。它提供项目和�
 | 编写自己的运行逻辑 | [Rust 行为与项目运行](behavior-components.md) |
 | 研究完整演示项目 | [演示工程](showcase-projects.md)、[Showcase 制作参考](showcase-authoring.md) |
 
-## 文档归属
-
-场景作者的操作说明和项目扩展教程集中维护在本站。编辑器内部架构、创作 API 实现约束、测试与验收命令位于应用源码旁的[开发文档](https://github.com/panxinmiao/myth/tree/main/demo_apps/editor/docs)。
-
 场景文件和引擎资源的通用规则见[场景保存与资源管理](../guide/scene-io.md)。

@@ -90,7 +90,7 @@ Enable `terrain` to load `TerrainSourceDocument { uri, expected_revision }` asse
 
 `world_origin` stores integer `base_cells`, common `cell_size_m` and vertical `height_m`. Omitting it means an implicit zero origin: loading infers a common metric from terrain roots referenced by actual scene nodes, or uses `[1, 1]` when there is no terrain. This preserves valid v9 scenes with nonunit terrain spacing. Conflicting referenced metrics fail during loading. An explicit JSON origin or `WorldOriginDocument::new` / `From<WorldOrigin>` supplies a strict metric; even explicit zero with `[1, 1]` cannot be silently changed to match nonunit terrain.
 
-Only an implicit, unchanged zero origin is omitted during serialization. Runtime capture always writes an explicit origin with the resolved metric, so rebased local positions reload in the same global frame. Runtime epochs are not saved. Inline and file-description readers apply the same rules and reject `world_origin` in v1–v9 files. See the [terrain runtime guide](../../docs/zh/guide/terrain-runtime.md) and [P3–P5 validation record](../../docs/zh/architecture/terrain-p3-p5-validation.md) for supported rebase participants and evidence (Chinese).
+Only an implicit, unchanged zero origin is omitted during serialization. Runtime capture always writes an explicit origin with the resolved metric, so rebased local positions reload in the same global frame. Runtime epochs are not saved. Inline and file-description readers apply the same rules and reject `world_origin` in v1–v9 files. See the [terrain runtime guide](../../docs/zh/guide/terrain-runtime.md) (Chinese) for supported rebase participants.
 
 ## Created and edited CPU resources
 

@@ -95,11 +95,9 @@ cargo run -p myth_editor --release -- "D:/Projects/MyProject/scenes/main.mythsce
 
 **Viewport preview** 继续用于编辑器内已注册行为和动画的快速预览，缺失的项目实现会明确提示并跳过。启动项目前决定打开项目时的默认场景；两个预览入口都使用当前编辑场景，尚未实现项目级运行时场景调度。
 
-### 预览 SDK 的归属与旧代码升级
+### 预览 SDK 依赖
 
-[`myth_preview`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/preview/README.md) 由编辑器工具链维护，源码位于 `demo_apps/editor/crates/preview`。它供用户 Rust 应用链接，crate 名、`myth_preview::run(...)` 和预览协议保持不变；普通引擎应用无需依赖它。`myth_project` 仍是独立的项目格式与工具库，不依赖编辑器 UI 或 GPU。
-
-旧项目若仍引用已迁走的 `crates/myth_preview`，应修改自己的 `code/Cargo.toml`：
+项目宿主使用 [`myth_preview`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/preview/README.md) 与编辑器通信。若已有项目引用 `crates/myth_preview`，请在声明该依赖的 Cargo 清单中更新路径，通常是 `code/Cargo.toml`。
 
 ```toml
 [dependencies]
@@ -138,20 +136,18 @@ myth_preview = { path = "D:/myth-engine/demo_apps/editor/crates/preview" }
 cargo run -p myth_editor --release -- "D:/OldProjects/portrait.myth-project.json"
 ```
 
-显式旧清单路径继续打开对应项目。Save 写回原清单路径，场景、源代码和文件名保持原位。项目清单仍使用 schema 1，场景格式独立演进。当前编辑器会把下一次保存的场景写成 v12。
+从清单文件打开项目后，**Save project** 写回所打开的清单。场景按 [Scene IO 指南](../guide/scene-io.md#升级旧场景) 的版本独立保存。
 
-升级已在旧编辑器中使用的项目时，先复制整个项目、外部源资源和仍需保留的本地恢复快照。打开副本后，在 **Project Tools > Dependencies** 核对源文件，打开实际使用的每个场景再分别保存。关闭后从副本目录重开，核对清单的 SceneId 与启动项，以及保存后的动画、材质和地形绑定。给只支持 v10 或更早场景的编辑器保留升级前的备份。 [Scene IO 升级步骤](../guide/scene-io.md#升级旧场景)
-
-工作目录中的 `.myth-editor/workspace.json` 分别记录资源浏览目录与正式项目目录。旧 `last_manifest` 记录继续可读；显式选择非标准旧清单时保留定位提示，因此多个旧项目共用目录也能恢复正确项目。新标准项目记住目录。`ProjectId` 用于区分最近场景，项目显示名相同也不会混淆记录。
+升级已在旧编辑器中使用的项目时，先复制整个项目、外部源资源和仍需保留的本地恢复快照。打开副本后，在 **Project Tools > Dependencies** 核对源文件，打开实际使用的每个场景再分别保存。关闭后从副本目录重开，核对清单的 SceneId 与启动项，以及保存后的动画、材质和地形绑定。若还要在旧编辑器中打开，保留升级前的副本。
 
 ## 生成示例工程
 
 在仓库根目录执行：
 
 ```powershell
-cargo run -j 1 -p myth_editor --example behavior_project
-cargo run -j 1 -p myth_editor --example project_portrait
-cargo run -j 1 -p myth_editor --example showcase_projects
+cargo run -p myth_editor --example behavior_project
+cargo run -p myth_editor --example project_portrait
+cargo run -p myth_editor --example showcase_projects
 ```
 
 | 示例 | 默认项目目录 |
@@ -160,6 +156,6 @@ cargo run -j 1 -p myth_editor --example showcase_projects
 | Portrait 三种光照 | `target/m6a-portrait-project/` |
 | 六个 Showcase | `target/showcase-demo-projects/<slug>/`，每个 slug 是独立项目 |
 
-新生成项目均使用 `project.myth-project.json`。示例遇到已有可识别项目时打开验证，不覆盖修改；可以通过命令后附加 `-- "D:/MyProjects/Example"` 更换输出位置，其中 `showcase_projects` 将该位置作为六个项目的父目录。
+新生成项目均使用 `project.myth-project.json`。示例发现已有项目时会打开该项目。命令末尾添加 `-- "D:/MyProjects/Example"` 可更换输出位置。`showcase_projects` 将该位置作为六个项目的父目录。
 
 编辑器内 **File > Create demo project** 使用同样标准目录，自动提供场景与 `code/` 宿主。演示资源仍来自仓库中的 GLB/HDR 等源文件，项目生成不自动把它们归档至 `assets/`。效果与参数见[Showcase 对照](showcase-projects.md)和[制作参考](showcase-authoring.md)。

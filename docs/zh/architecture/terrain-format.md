@@ -1,10 +1,6 @@
-# 地形文件格式草案 v0.1
+# 地形文件格式 v0.1
 
-状态：**草案 v0.1，已有 P0/P1 CPU 实现，尚无已发布兼容承诺**。日期：2026-10-18。配套：[系统设计](/zh/architecture/terrain-system) · [实施计划](/zh/architecture/terrain-roadmap) · [实现与验证记录](/zh/architecture/terrain-p0-p2-validation)。
-
-当前 `myth_terrain` 提供根/目录/页 codec、规范化 JSON 样本导入、source→cooked 构建、完整网格检查和原子根发布工具。具体命令见[地形工具](/zh/guide/terrain-tools)。P3–P5 运行层继续使用本契约，见[联合验证记录](/zh/architecture/terrain-p3-p5-validation)。规范中的后续地表内容、运行调度和画面要求不因 CPU 工具存在而自动成立；运行时接入与验收以验证记录为准。
-
-本规范的 MUST（必须）、MUST NOT（禁止）、SHOULD（建议）用于约束 reader、writer 和 cooker。当前实现已通过核心夹具与独立审查，冻结的是未发布的 draft v0.1 契约。本文字段示例不代替完整有效资产；可加载夹具由 `myth-terrain fixture` 生成。
+本参考面向读取、写入或验证 Myth 地形包的工具开发者。`myth_terrain` 提供编解码、规范化数据导入、多级运行包构建、完整检查和根发布。可加载的示例资产由 `myth-terrain fixture` 生成。 [地形工具](/zh/guide/terrain-tools) · [地形系统](/zh/architecture/terrain-system)
 
 ## 1. 文件族与设计边界
 
@@ -23,7 +19,7 @@
 
 同一份 source 的导入来源与高精度原文件可以保留，不能把一次整数量化描述为无损导入。源码工程、运行包、游戏存档各自独立。
 
-v0.1 支持有限矩形基础 Tile 地址域；域内目录完整，实际不覆盖的区域用 `OUTSIDE` 明确表达。**缺失页不表示稀疏空地。** 不引入隐式区域、省略常量页、共享压缩字典或依赖前页才能解码的差分链。未来物理稀疏索引需要另行定义。
+v0.1 支持有限矩形基础 Tile 地址域；域内目录完整，实际不覆盖的区域用 `OUTSIDE` 明确表达。**缺失页不表示稀疏空地。** 不引入隐式区域、省略常量页、共享压缩字典或依赖前页才能解码的差分链。
 
 ## 2. 通用数据规则
 
@@ -127,7 +123,7 @@ recipe_sha256: 本次规范化配方文件原始字节的 SHA-256
 
 `content_refs` 条目为 `{id, kind, version, required, uri, sha256, bounds_base_cells}`。id 为 UUID；kind 为命名空间字符串；version 为正 u32；required 为 bool。bounds_base_cells 为具名对象 `{min_x, min_z, max_x_exclusive, max_z_exclusive}`，各值为 i64 字符串，表示使用本地基础 cell 地址的非空、数值域有效的半开矩形。该范围仅用于依赖与候选筛选，不证明资源内部所有物体都严格限制在地表高度范围。
 
-未知且 required 的内容类型阻止完整资产激活；未知 optional 内容可在明确报告后跳过。已知但暂未加载的内容不等于不存在。核心 v0.1 的三个 payload codec 保持不变；P6–P8 实现另行版本化的 `myth.surface-content` version 1 和 `myth.linear-content` version 1，两者均允许 `required: true`。其他 kind/version 组合不会因为名称相似而获准。两个 sidecar 的具体合同见本文第 13 节；原有 reader 若不支持它们，应按 required 规则拒绝，而不是假装已经加载草木或桥梁。
+未知且 required 的内容类型阻止完整资产激活；未知 optional 内容可在明确报告后跳过。已知但暂未加载的内容不等于不存在。核心 v0.1 的三个 payload codec 保持不变；地表内容使用独立版本的 `myth.surface-content` version 1 和 `myth.linear-content` version 1，两者均允许 `required: true`。其他 kind/version 组合不会因为名称相似而获准。两个 sidecar 的具体合同见本文第 13 节；原有 reader 若不支持它们，应按 required 规则拒绝，而不是假装已经加载草木或桥梁。
 
 ### 3.5 根结构示意
 
@@ -435,11 +431,11 @@ SHA-256 覆盖完整解码 payload，包括其内部头和 palette，不包含�
 
 REQUIRED 的含义是“解释这个资产必须支持该数据”，不是立即把所有必需页加载到内存。
 
-v0.1 reader 只接受明确实现的 `(major,minor)`；未来次版本也不能自动当兼容。核心缺失、核心被标 optional、未知 flags 位、未知 required kind/schema/compression 都拒绝。未知 optional 项可以在检查通用范围和预算后跳过；不因它不可解码而假称已验证其 payload 语义。
+读取器只接受明确支持的 `(major,minor)`。核心缺失、核心被标 optional、未知 flags 位、未知 required kind/schema/compression 都拒绝。未知 optional 项可以在检查通用范围和预算后跳过；不因它不可解码而假称已验证其 payload 语义。
 
 `extensions` 中每项为 `{version: u32, required: bool, data: object}`，名称必须有命名空间。未知 required 扩展拒绝，未知 optional 扩展可跳过。writer/editor 遇到未知扩展时只能原样保留未修改资产，或拒绝需要理解其依赖的重写；不能编辑高度后默默保留可能已失效的未知派生数据，更不能静默丢弃。
 
-### 10.2 建议的 v0.1 硬上限
+### 10.2 输入上限
 
 这些是输入处理上限；设备/应用可以配置更低值并明确报告 Unsupported/BudgetExceeded。
 
@@ -478,28 +474,15 @@ v0.1 的 source→cooked 转换必须保留 dataset_id、grid_id、基础域、N
 4. 活动加载器继续持有旧快照，直到候选新快照达到激活条件；不得混用两份根的页。
 5. 旧容器回收需要考虑活动读者、存档、撤销和恢复引用，作为独立操作执行。
 
-运行时游戏状态只引用稳定 dataset/实例身份，不写入这个容器。未来地形 delta 修改层必须定义 base revision、重放/冲突语义、碰撞同步和持久化；当前 v0.1 不承诺该能力。
+应用按稳定数据集和实例身份持久化游戏状态，并将状态存放在独立的应用文件中。
 
-## 12. 完整性检查清单与格式演进
+## 12. 检查并发布地形包
 
-发布前检查器必须覆盖以下行为，而非仅验证 Header 常量：
+发布前运行 [`myth-terrain check`](/zh/guide/terrain-tools#完整检查与来源证明)。需要验证 cooked 与作者源一致时传入 `--source`。检查覆盖可寻址页面、编码和大小、重建高度与公共样本、覆盖归约、权重、包围范围和几何误差。发布依赖内容变化时应重跑检查。
 
-- 所有有效页坐标存在三个核心条目，路由唯一、域外部分明确。
-- 目录及 payload 大小、范围、压缩边界和摘要一致；恶意长度不能造成无界分配。
-- 重建整数高度不溢出；共享边、四页交点、跨 Region 和跨 LOD 公共样本一致。
-- LOD0 无 MIXED；粗覆盖严格归约，SOLID 不跨越基础 holes/OUTSIDE。
-- palette 身份正确、所有权重和为 255；边界按 LayerId 对齐一致。
-- bounds 包含基础数据，height_error 与 coverage_error 有独立计算依据。
-- source 与 cooked 单向关联，所有派生数据对应同一源快照和配方。
-- 更新失败保留旧根；局部读取可验证且不会隐式下载全容器。
+## 13. 外部内容
 
-未来可增加压缩 codec、过滤权重、精细洞边界几何、物理稀疏索引及内容页类型，但必须明确版本和旧 reader 行为。虚拟纹理、具体 GPU buffer 布局、渲染算法和业务存档不应成为此格式的隐含依赖。
-
-实施顺序和测试证据要求见[分阶段计划](/zh/architecture/terrain-roadmap)。
-
-## 13. 已实现的外部内容合同
-
-P6/P8 sidecar 为独立 UTF-8 JSON，使用严格字段校验和独立整数 `version: 1`。它们不使用 Region 的 FourCC/HGHT/COVR/WGHT 布局，不改变核心容器版本。所有摘要均为原始文件字节的 SHA-256，编码为 64 个小写十六进制字符。UUID 必须非空且为规范小写带连字符形式；整数地址使用规范十进制字符串，避免 JSON 使用者先将大地址转换为浮点。
+地表对象和线性几何的附属文件采用独立 UTF-8 JSON，使用严格字段校验和独立整数 `version: 1`。它们不使用 Region 的 FourCC/HGHT/COVR/WGHT 布局，不改变核心容器版本。所有摘要均为原始文件字节的 SHA-256，编码为 64 个小写十六进制字符。UUID 必须非空且为规范小写带连字符形式；整数地址使用规范十进制字符串，避免 JSON 使用者先将大地址转换为浮点。
 
 每份 manifest 对应 root 中一个 ContentRef。`id` 等于 manifest 的 namespace；`uri` 指向 manifest；`sha256` 绑定其字节；`bounds_base_cells` 等于所有内容页半开范围的包围矩形。`dataset_id`、`terrain_grid_id` 和 `cell_size_m` 必须匹配所绑定地形。独立几何可以有桥面/洞壁等垂直范围，root 的水平关联范围不声明其高度。
 
@@ -559,11 +542,11 @@ binding_slot: Scene 材质槽
 
 vertices/normals 为 f32 三元组，indices 为 u32 三角索引。顶点 XZ 相对 Region 的整数 origin_base_cell，Y 相对独立 f64 origin_height_m。顶点必须处于所属 Region 闭边界，只有共享边界可重合，三角形面积不能通过重复所有权产生重叠复制。`collidable` 只允许 Bridge/CaveWall 为 true；Road 使用 terrain 权威地面，River 水面恒为 false。
 
-v1 线性文件不保存作者展开 UV。当前 renderer 为全部线性网格生成 `uv`：Road/Bridge/River 使用数据集局部 XZ 投影，每 4 米重复；CaveWall 按面法线主轴使用 ZY 或 XY 垂直投影，同样每 4 米重复，主轴切换处允许投影接缝。XZ 相位先对整数 cell 地址做周期约减，再叠加 Region 内顶点；Y 从独立高度锚点取周期相位。跨 Region 与 origin rebase 不改变采样，远距离正负地址不会先转为绝对 f32。材质使用 Repeat 采样和保留整数重复周期的 UV 变换；任意非整数缩放、旋转或 Clamp 采样不在此无缝 profile 内。该 profile 支持已有带贴图 PhysicalMaterial，但不承诺沿曲线连续的弧长 UV 或艺术家专用展开；这些需要另行版本化的作者属性。
+v1 线性文件不保存作者展开 UV。当前 renderer 为全部线性网格生成 `uv`：Road/Bridge/River 使用数据集局部 XZ 投影，每 4 米重复；CaveWall 按面法线主轴使用 ZY 或 XY 垂直投影，同样每 4 米重复，主轴切换处允许投影接缝。XZ 相位先对整数 cell 地址做周期约减，再叠加 Region 内顶点；Y 从独立高度锚点取周期相位。跨 Region 与 origin rebase 不改变采样，远距离正负地址不会先转为绝对 f32。材质使用 Repeat 采样和保留整数重复周期的 UV 变换；任意非整数缩放、旋转或 Clamp 采样不在此无缝 profile 内。该 profile 支持已有带贴图 PhysicalMaterial，但不承诺沿曲线连续的弧长 UV 或艺术家专用展开；这些需要独立版本的作者属性。
 
 `terrain_digest` 绑定 Region 的 LOD0 HGHT/COVR/WGHT 及 tile/weight 分辨率、格距、量化。它不包含 publication revision、压缩或 max_lod。地形局部编辑后，旧 composition 不能凭原始页 SHA 正确就继续发布，必须重新验证这份地表依赖。
 
-P9 修正 WGHT 的语义规范化：计算此摘要前移除页内全零的权重 plane，保留剩余层的稳定 ID 与权重字节。Source 保留的空层与 Cooked 压缩后的 palette 因此产生相同摘要，实际重绘仍会失效。无空层的旧 v1 摘要保持不变；验证器也接受旧 sidecar 对原始 payload 的精确摘要。旧 sidecar 若包含空层，在首次 Source→Cooked 转换前从原始未烘焙作者快照重新 bake composition 即可迁移，无需修改作者身份或 Region 几何。
+计算此摘要前移除页内全零的权重 plane，保留剩余层的稳定 ID 与权重字节。Source 保留的空层与 Cooked 压缩后的 palette 因此产生相同摘要，实际重绘仍会失效。无空层的旧 v1 摘要保持不变；验证器也接受旧 sidecar 对原始 payload 的精确摘要。旧 sidecar 若包含空层，在首次 Source→Cooked 转换前从原始未烘焙作者快照重新 bake composition 即可迁移，无需修改作者身份或 Region 几何。
 
 线性 source 与 manifest 各最多 16 MiB；source 最多 1024 features、每 feature 2–4096 点、总点数 16,384。水平作者范围相对首点不超过 1000 km，Region 每轴物理范围不超过 16,384 m。单 Region 页最多 16 MiB、262,144 顶点及 262,144 三角形；离线输出最多 512 MiB，总采样/裁分工作量预算为 32M。当前是有界折线 ribbon/壁面 profile，没有水动力、道路导航或通用体积格式。
 
@@ -573,6 +556,6 @@ P9 修正 WGHT 的语义规范化：计算此摘要前移除页内全零的权�
 
 草石树页名为 `<sha256>.myth-content-cell`，manifest 为 `<sha256>.myth-content`；线性页为 `<sha256>.myth-linear-region`，manifest 为 `<sha256>.myth-linear-content`。runtime 页面真实独立读取和释放，不通过读取完整世界后筛选实例来实现流式接口。
 
-从 Scene IO v11 起，场景文件同时保存 terrain 实例 UUID 和内容资源绑定。应用状态文件为独立 `myth-terrain-content-state` version 1。采集/禁用集合按持久 terrain instance UUID 和内容 namespace 隔离。P6 键使用 recipe.version/hash；线性作者状态使用 manifest.version/source_sha256，ObjectId 由 namespace 和 author UUID 的固定域 SHA-256 生成。一座桥的所有 Region 片段共享一个禁用身份。来源升级不兼容时明确拒绝旧状态，应用必须显式迁移，不能静默删除记录。
+从 Scene IO v11 起，场景文件同时保存 terrain 实例 UUID 和内容资源绑定。应用状态文件为独立 `myth-terrain-content-state` version 1。采集/禁用集合按持久 terrain instance UUID 和内容 namespace 隔离。分布对象的键使用 recipe.version/hash；线性作者状态使用 manifest.version/source_sha256，ObjectId 由 namespace 和 author UUID 的固定域 SHA-256 生成。一座桥的所有 Region 片段共享一个禁用身份。来源升级不兼容时明确拒绝旧状态，应用必须显式迁移，不能静默删除记录。
 
 这些记录不是 HGHT 的运行时编辑层，也不会写入不可变内容页。运行快照、origin epoch、GPU handle、取消 generation、碰撞 pins 均不属于作者文件或游戏持久身份。

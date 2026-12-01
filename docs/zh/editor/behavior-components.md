@@ -1,6 +1,6 @@
 # 行为组件与项目 Rust 运行指南
 
-Myth 的行为现在可以附着在场景或节点上，在动画前后选择执行阶段，并通过场景文件保存。自定义逻辑写在工程的 Rust 文件中，由独立项目宿主编译和运行；编辑器负责制作数据与控制宿主。
+Myth 行为可以附着在场景或节点上，并在动画前或动画后执行。场景文件保存行为的配置。自定义逻辑写在项目的 Rust 文件中，通过独立项目宿主编译和运行。
 
 ## 三种预览用途
 
@@ -15,22 +15,15 @@ Play project 运行**当前正在编辑的场景**，包括已 Apply、但还没
 ## 从空工程到可编程行为
 
 1. 新建或打开工程，在场景中准备 Box 和活动场景相机。
-2. 打开顶栏 **Run settings**。创建新代码时核对 **Myth SDK root**，它仍是引擎仓库根目录，应包含 `demo_apps/editor/crates/preview/Cargo.toml`。
+2. 打开顶栏 **Run settings**。创建新代码时核对 **Myth SDK root**，请选择包含 `demo_apps/editor/crates/preview/Cargo.toml` 的引擎仓库根目录。
 3. 点击 **Create Rust project template**。它生成 `code/Cargo.toml`、`code/src/main.rs` 和 `code/src/behaviors.rs`；若 `code/` 已存在则拒绝覆盖。配置加入当前工程后，保存工程清单以保留设置。
 4. 点击 **Build / refresh behaviors**，等待构建成功与目录刷新。在 SceneLogic 的 **Add behavior instance** 中选择 **Project Spinner**，指定 Box 为 owner，然后 **Add instance**。
 5. 编辑 Speed、Enabled、执行阶段等属性，点击 **Apply**。模板的 Speed 使用弧度/秒；内置 Rotator 使用角度/秒，两者标签不同。
 6. 点击 **Play project**。在独立窗口观察 Box 旋转，使用 **Pause project**、**Step project**、**Resume project**、**Stop project**。Step 仅在暂停时推进 `1/60 s`。
 7. 在实例类型旁点击 **View source**，用 **Open externally** 打开源码并修改，停止旧宿主，再 Build / Play。内置源码窗口提供只读查看和 **Reload from disk**；只需重建项目程序，无需重启 Myth Editor，目前没有运行中热重载。
-8. 保存场景和工程，重新打开。行为的 id、owner、参数和阶段应保留。首次打开不会自动编译或执行项目代码；需要再次 Build 刷新项目类型目录，再运行。
+8. 保存场景和工程。重开后，点击 **Build / refresh behaviors** 刷新项目类型目录，再运行场景。
 
-可生成带 `project.spinner` 的验收工程：
-
-```powershell
-$env:CARGO_INCREMENTAL = '0'
-cargo run -j 1 -p myth_editor --example behavior_project
-```
-
-默认输出项目目录 `target/behavior-project/`，内部清单为 `project.myth-project.json`；参数 `-- "D:/MyBehaviorProject"` 可指定目录。在 **Open project folder...** 中选择这个目录，再按上述 Build / Play 流程验证。已有项目只会打开，不会被模板覆盖；旧清单文件仍可兼容读取。目录职责、资源移动和版本控制约定见[项目目录指南](projects.md)。
+也可以从[示例工程](projects.md#生成示例工程)打开包含 `project.spinner` 的 Rust Behavior Workshop，再按上述步骤构建和运行。
 
 ### 绑定已有 Rust 工程
 
@@ -46,7 +39,7 @@ cargo run -j 1 -p myth_editor --example behavior_project
 
 manifest 相对工程清单目录，必须留在工程内；程序需实现 `myth_preview::run(registries)` 的协议。Package / Binary 是 Cargo 目标名称，不能填整段命令。
 
-`myth_preview` 由 editor 工具链维护，目录位于 `demo_apps/editor/crates/preview`，包名与公共 API 保持不变。它是面向用户 Rust 项目的预览 SDK，不属于引擎核心库，也不依赖整个 editor 应用。若旧项目的 `code/Cargo.toml` 仍指向 `<sdk-root>/crates/myth_preview`，请只将该依赖的 `path` 改为 `<sdk-root>/demo_apps/editor/crates/preview`，然后重新 Build；自定义 Cargo 工作区则修改实际声明该依赖的清单。保留原有 `src` 和注册代码。编辑器会提示直接依赖的旧路径失效，但不会覆盖已有 Cargo 清单或用户源码。目录迁移不改变协议版本与场景格式，详见 [Preview SDK 迁移说明](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/preview/README.md)。
+项目使用的 `myth_preview` SDK 位于 `demo_apps/editor/crates/preview`。如需更新已有项目的 SDK 路径，见[预览 SDK 依赖](projects.md#预览-sdk-依赖)。
 
 模板使用 Myth SDK 的本地 `path` 依赖，并生成独立 Cargo workspace。更换 SDK 或把工程移到另一台机器后，应修改 `code/Cargo.toml` 中的依赖路径。普通场景保存不会复制 SDK、Rust 源码或外部资源。
 
@@ -97,13 +90,14 @@ SceneLogic 可显示全部实例，或过滤与所选节点关联的实例。列
 - 类型描述生成常见参数和引用表单；Day / Night Cycle 还保留时钟、天空与方向光的专用编辑。
 - 表单和 JSON 草稿需要 **Apply**；验证失败保留原场景与草稿。面板切换不会隐式提交。
 
-编辑器明确注册三种内置类型：
+编辑器提供以下内置类型。
 
 | 类型 ID | 默认 owner / 阶段 | 用途 |
 | --- | --- | --- |
 | `myth.day-night-cycle` | Scene / BeforeAnimation | 昼夜时钟、程序化天空、可选太阳和月亮方向光 |
 | `myth.rotator` | Node / BeforeAnimation | 按局部轴与角度/秒旋转节点 |
 | `myth.follow-camera` | Node / AfterAnimation | 相机跟随指定目标，设置世界偏移和朝向目标 |
+| `myth.orbit-camera` | Node / AfterAnimation | 使用鼠标环绕、平移和缩放场景相机 |
 
 Follow Camera 的 owner 必须具有 Camera 组件，target 必须是另一个节点，不能是该相机的后代。它尊重父节点变换。对已播放动画的对象进行跟随时，保持 AfterAnimation；在动画制作区只拖动时间轴不会执行此行为，应通过场景模拟检查最终镜头。
 
@@ -151,26 +145,24 @@ Follow Camera 的 owner 必须具有 Camera 组件，target 必须是另一个�
 
 Runtime snapshot 可通过 codec 捕获活实例的当前参数/状态；Editor 普通保存使用作者文档重建的实例，不读取 Play 子进程的对象。`state` 不是 SaveGame 系统，不保存 Rust 堆、闭包、指针或协程栈。
 
-### v6 迁移与缺失实现
+### 加载缺失实现的行为
 
-Scene IO 当前格式为 v7，行为身份契约自 v6 引入。读取 v2–v5 时，旧行为按数组位置获得确定性的 `legacy/behavior/{index}`，默认 owner 为 Scene、enabled 为 true、阶段为 BeforeAnimation；同内容多个实例仍有独立 ID。保存为当前版本后这些 ID 显式写入文件，后续重排不改变身份。读取 v6 时保留已有身份及执行设置；v1 原本没有行为数据。
-
-原生动画侧文件的 URI、内容摘要和数据在升级时保留。格式版本和 codec 版本是两件事：codec 版本变化需应用显式提供迁移，`BehaviorRegistry::migrate_document` 默认拒绝未实现的迁移。
+升级场景文件的步骤见 [Scene IO 指南](../guide/scene-io.md#升级旧场景)。项目升级行为 codec 时，使用 `BehaviorRegistry::migrate_document` 并提供对应版本迁移。
 
 编辑加载 `SceneDocument::instantiate_for_editing` 可以保留未知类型或未知版本，诊断位于 `LoadedScene::behavior_diagnostics`。缺失实现不会构造运行实例；其原始数据仍按 id 保存，禁用实例也不会被遗漏。仅安装一份新目录或稍后注册一个 codec，不会把尚未实例化的数据从快照里删除。
 
-`instantiate_with_registries` 和项目宿主保持严格：缺少实际注册实现时拒绝启动。自定义材质 codec 的加载规则没有随这一行为机制改为宽松。
+`instantiate_with_registries` 和项目宿主要求所有使用的行为类型及版本都已注册。自定义材质同样需要已注册的 codec。
 
 ## Rust 扩展接口
 
 项目模板提供完整可编译的 `ProjectSpinner` 与 `SpinnerCodec`。添加新类型时主要实现：
 
-1. `SceneLogic`：运行逻辑。保留旧 `update(&mut Scene, &Input, dt)`，或使用返回 `BehaviorResult` 的 `update_context(&mut BehaviorContext)`。
+1. `SceneLogic`：运行逻辑。可实现 `update(&mut Scene, &Input, dt)`，也可实现返回 `BehaviorResult` 的 `update_context(&mut BehaviorContext)`。
 2. `BehaviorCodec`：关联具体 `Logic`，validate 检查业务语义，restore 从参数和声明引用构造实例，capture 从当前实例生成 `BehaviorPayload`。
 3. `BehaviorTypeDescriptor`：稳定类型身份、显示名、owner 策略、默认阶段/参数/状态、参数表单和引用描述。
 4. 在 `registries()` 注册 codec，最后由 main 调用 `myth_preview::run(registries)`。
 
-可用 `BehaviorCodec::descriptor()` 为常规 register 提供描述，或使用 `register_with_descriptor` 显式注册。旧 register 仍支持无描述 codec，其目录保留通用 JSON 编辑入口；一份目录本身不能注册或执行代码。默认 SceneRegistries 为空，可按需调用 `register_standard_behaviors`，也可只注册 DayNightCycleCodec。
+可用 `BehaviorCodec::descriptor()` 为常规 register 提供描述，或使用 `register_with_descriptor` 显式注册。只有 codec 的类型仍可在编辑器中使用通用 JSON 表单。默认 SceneRegistries 为空，可按需调用 `register_standard_behaviors`，也可只注册 DayNightCycleCodec。
 
 手写类型可以在注册后附加源码位置，让编辑器的 View source 精确定位文件：
 
@@ -197,15 +189,10 @@ registries.behaviors.set_source(
 
 返回错误或可展开的 panic 会停用该实例并记录 id、类型、回调阶段和消息，其他实例继续。错误前的修改和排队请求不回滚。原生 abort、死循环或资源耗尽无法靠 callback 错误边界恢复；项目宿主与编辑器分进程，Stop 会先请求退出，超时终止宿主。运行日志在 Run settings 中查看。
 
-
-## 验收清单与边界
-
-编辑器维护者的回归步骤见[行为组件验收](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/docs/testing.md#行为组件验收)。当前未提供运行中热重载、宿主画面嵌入编辑器、项目全局脚本、跨场景切换、脚本语言 VM、SaveGame 或执行时间预算。
-
 ## 带 GPU 扩展的项目
 
 需要计算着色器或自定义渲染 pass 的行为，仍把可编辑参数、节点与资产引用保存在普通 Behavior 中；GPU buffer、pipeline 和逐帧资源由预览宿主管理。`myth_preview::PreviewRenderExtension` 提供 `prepare(renderer, scene, assets)` 与 `inject(FrameComposer)`，通过 `run_with_extension` 接入宿主，保留相机、黑边和最终输出链。类型目录导出与 `--simulate` 不初始化 GPU，也不调用这两个渲染方法。
 
 编辑器生成的演示工程在 `code/src/behaviors.rs` 中示范这一模式：注册共享 Showcase codec，用 `LumenRenderer` 为 Lumen Tides 注入 GPU 灯光。main 调用 `behaviors::run`；新增 Rust Behavior 会保留这个入口。手工修改入口时也应保留 adapter，否则 CPU 行为虽能运行，GPU 专有效果却不会渲染。GPU 扩展目前需要宿主显式编译接入，不通过场景 JSON 加载可执行模块。
 
-普通项目和演示项目分别使用 [`project/templates/project_behaviors.rs`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/project/templates/project_behaviors.rs) 与 [`demo_support/templates/showcase_behaviors.rs`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/demo_support/templates/showcase_behaviors.rs)。这些是编辑器内部模板的位置，用户项目的 `code/src` 路径保持不变。Grid/Volume 的显式接线见 [GPU 宿主示例](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/examples/gpu_field_host.rs)；它使用未发布的编辑器私有 crate [`myth_editor_gpu_lights`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/gpu_lights/README.md)，普通项目不会自动依赖它。编辑器公开模块可从 [`src/lib.rs`](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/lib.rs) 查看，宿主使用方式见 [`myth_preview` 指南](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/preview/README.md)。
+参考 [GPU 宿主示例](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/examples/gpu_field_host.rs) 和 [`myth_preview` 指南](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/crates/preview/README.md)。

@@ -1,15 +1,22 @@
-# Terrain system design
+# Terrain system
 
-Status: **implementation in stages**. Design date: 2026-10-18. Original design baseline: `945a9295480a69a410e88957a07702bda08004df`. See the [P0–P2 implementation and validation record](/zh/architecture/terrain-p0-p2-validation) and [terrain tools](/zh/guide/terrain-tools).
+Enable the `terrain` feature to load, stream and query heightfield terrains in native applications. The `myth-terrain` CLI imports height samples and cooks immutable runtime packages. Enable `scene-io` to save terrain references and resource bindings in a scene.
 
-The authoritative design is currently maintained in Chinese:
+A terrain combines a regular XZ grid with independently readable height, coverage and material-weight pages. The renderer streams multi-resolution pages according to the camera and configured budgets. It keeps the last complete visible coverage while preparing replacements. Collision and precise terrain queries use separate LOD0 coverage. Character movement waits when the required collision coverage is unavailable.
 
-- [System architecture](/zh/architecture/terrain-system): ownership, large-world coordinates, streaming, rendering, collision, materials, surface content and authoring.
-- [File format proposal](/zh/architecture/terrain-format): root manifest, region containers, independently readable LOD pages, encodings, validation and publication.
-- [Implementation roadmap](/zh/architecture/terrain-roadmap): ordered milestones, dependencies, measurable acceptance and deferred work.
+Terrain origins are integer cell addresses. The runtime subtracts the shared origin before converting positions to local floating-point coordinates. Terrain instances support translated placement. World rebasing updates supported scene objects, character controllers and collision frames in one transaction.
 
-The proposed system combines a regular heightfield with independently streamed height, coverage and material-weight pages. Region containers are separate from the logical terrain asset. Coarse representations are cooked ahead of time and can be decoded without loading full-resolution terrain. Vegetation, roads, water and other surface content retain their own resource identities and loading granularity.
+Editable source snapshots, cooked pages and gameplay state have separate lifecycles. Scene files retain resource references, material and prototype bindings, instance identity and the world origin. Vegetation and linear content such as bridge surfaces stream separately. Applications store harvested or disabled object state in their own saves.
 
-Existing Myth asset I/O, scene mutation tracking, resource identities and render-graph integration provide foundations. P0–P2 introduces the CPU codec/cooker, Terrain assets and instances, scene persistence, range loading and a Mesh adapter. P3–P5 adds authoritative collision queries, renderer-owned residency, budgeted streaming, mixed LOD transitions, world-origin transactions for supported participants, and four-layer PBR materials.
+## Terrain references
 
-See the [P3–P5 validation record](/zh/architecture/terrain-p3-p5-validation), [runtime guide](/zh/guide/terrain-runtime) and [material profile](/zh/guide/terrain-materials) for supported behavior and measured boundaries. Surface objects, interactive authoring and production-scale acceptance remain P6–P9 work. Source data, immutable cooked assets, runtime caches and gameplay persistence have separate ownership.
+The detailed terrain documentation is available in Chinese.
+
+- [Terrain architecture](/zh/architecture/terrain-system)
+- [Terrain file format](/zh/architecture/terrain-format)
+- [Import and cook terrain](/zh/guide/terrain-tools)
+- [Rendering, movement and world rebasing](/zh/guide/terrain-runtime)
+- [Material profiles and limits](/zh/guide/terrain-materials)
+- [Vegetation, roads, rivers and gameplay state](/zh/guide/terrain-content)
+- [Edit and recover terrain in Myth Editor](/zh/guide/terrain-editing)
+- [Run the Cedar Crossing example](/zh/guide/terrain-showcase)

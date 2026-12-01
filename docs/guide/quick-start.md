@@ -4,8 +4,17 @@ In this section we'll render a spinning, checkerboard-textured 3D cube on screen
 
 ## 1. Installation & Dependencies
 
-This guide uses the Myth 0.4 API. Create a Rust project beside a Myth 0.4
-checkout and use the checkout as your dependency.
+This guide uses the Myth 0.4 API and requires Rust 1.92 or newer. In the
+directory containing your Myth 0.4 source checkout, create a project alongside
+the checkout.
+
+```bash
+cargo new myth-hello
+cd myth-hello
+```
+
+Add Myth to the project's `Cargo.toml`. Set `path` to the directory containing
+the engine's `Cargo.toml`.
 
 ```toml
 [dependencies]
@@ -33,7 +42,7 @@ Myth is modular, and many heavyweight capabilities are hidden behind feature fla
 
 ## 2. Your First App (Hello World)
 
-Myth uses an extremely intuitive API. Create `src/main.rs` and fill in:
+Replace the contents of `src/main.rs` with this example.
 
 ```rust
 use myth::prelude::*;
