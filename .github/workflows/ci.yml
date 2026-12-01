@@ -135,6 +135,33 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y llvm clang libvulkan1 xvfb mesa-vulkan-drivers
 
+      - name: Install WARP for Windows DX12 tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'microsoft.direct3d.warp.1.0.22.zip'
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/1.0.22/microsoft.direct3d.warp.1.0.22.nupkg' -OutFile $package -MaximumRetryCount 3
+          if ((Get-FileHash -LiteralPath $package).Hash -ne 'AFC058F4D1066EDC4231A38F3AB3592B1930F7287D4AC700E6A056E0874BB0BE') {
+            throw 'Unexpected Microsoft.Direct3D.WARP 1.0.22 package hash'
+          }
+          $member = 'build/native/bin/x64/d3d10warp.dll'
+          tar.exe -xf $package -C $env:RUNNER_TEMP $member
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $warp = Get-Item -LiteralPath (Join-Path $env:RUNNER_TEMP $member) -ErrorAction Stop
+
+          # DX12 loads app-local WARP beside the executable. Cargo reports the
+          # actual binary paths even when the target directory layout changes.
+          $dirs = cargo test --locked --no-run --message-format=json-render-diagnostics |
+            ConvertFrom-Json | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
+            ForEach-Object { Split-Path -LiteralPath $_.executable } | Sort-Object -Unique
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not $dirs) { throw 'Cargo reported no test executables' }
+          foreach ($dir in $dirs) {
+            Copy-Item -LiteralPath $warp.FullName -Destination $dir -Force
+            Write-Host "Installed WARP 1.0.22 ($($warp.VersionInfo.FileVersion)) in $dir"
+          }
+          'WGPU_BACKEND=dx12' >> $env:GITHUB_ENV
+
       # Run tests: wrap with xvfb-run on Linux for headless environment, direct run on other platforms
       - name: Run tests
         env:

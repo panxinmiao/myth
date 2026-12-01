@@ -238,6 +238,7 @@ fn mean_rgb_abs_delta(a: &[u8], b: &[u8]) -> f32 {
 }
 
 fn render_and_observe_rdg(engine: &mut Engine, stage: &str) -> RdgFrameDiagnostics {
+    eprintln!("Rendering {stage}");
     engine.update(1.0 / 60.0);
     assert!(engine.render_active_scene(), "{stage}: render failed");
     let diagnostics = engine
@@ -462,6 +463,16 @@ fn gpu_driven_runtime_switches_are_publicly_observable_and_raster_equivalent() {
         .renderer
         .gpu_driven_capabilities()
         .is_some_and(myth::GpuDrivenCapabilities::supports_indirect_primitives);
+    if let Some(info) = engine
+        .renderer
+        .wgpu_ctx()
+        .and_then(|ctx| ctx.adapter_info())
+    {
+        eprintln!(
+            "GPU policy test on {:?} ({}), indirect primitives: {supports_gpu_driven}",
+            info.backend, info.name
+        );
+    }
     if !supports_gpu_driven {
         let unsupported = render_and_observe_rdg(&mut engine, "dense-auto-unsupported");
         assert_main_submission_backend(
@@ -552,6 +563,11 @@ fn gpu_driven_runtime_switches_are_publicly_observable_and_raster_equivalent() {
             }
         }
     }
+    // Complete the final reentry submission before dropping the headless device.
+    let pixels = engine
+        .readback_pixels()
+        .expect("CSM reentry readback failed");
+    assert_eq!(pixels.len(), expected_bytes);
 }
 
 // ── Physical Material Tests ──────────────────────────────────────────────
