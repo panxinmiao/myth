@@ -105,7 +105,7 @@ impl AppHandler for CustomPostFxDemo {
             )
             .color_target(wgpu::ColorTargetState {
                 format: HDR_TEXTURE_FORMAT,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })
             .build(&mut engine.renderer);

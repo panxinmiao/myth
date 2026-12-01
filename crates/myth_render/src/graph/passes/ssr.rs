@@ -852,7 +852,7 @@ fn register_global_and_local_layouts(
 fn color_target(format: wgpu::TextureFormat) -> ColorTargetKey {
     ColorTargetKey::from(wgpu::ColorTargetState {
         format,
-        blend: Some(wgpu::BlendState::REPLACE),
+        blend: None,
         write_mask: wgpu::ColorWrites::ALL,
     })
 }

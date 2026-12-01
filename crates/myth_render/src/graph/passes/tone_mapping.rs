@@ -226,7 +226,7 @@ impl ToneMappingFeature {
             });
         let color_target = ColorTargetKey::from(wgpu::ColorTargetState {
             format: snapshot.output_format,
-            blend: Some(wgpu::BlendState::REPLACE),
+            blend: None,
             write_mask: wgpu::ColorWrites::ALL,
         });
         let key =

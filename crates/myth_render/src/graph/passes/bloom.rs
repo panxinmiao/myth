@@ -337,7 +337,7 @@ fn create_upsample_resources(ctx: &mut PrepareContext<'_>) -> BloomPipelineResou
         "Bloom US Textures Layout (G1)",
         1,
         &options,
-        additive_blend(),
+        Some(additive_blend()),
     )
 }
 
@@ -356,7 +356,7 @@ fn create_composite_resources(ctx: &mut PrepareContext<'_>) -> BloomPipelineReso
         "Bloom Comp Textures Layout (G1)",
         2,
         &options,
-        wgpu::BlendState::REPLACE,
+        None,
     )
 }
 
@@ -367,7 +367,7 @@ impl BloomDownsampleResources {
             ShaderSource::File("entry/post_process/bloom/downsample"),
             &ShaderCompilationOptions::default(),
         );
-        let target = color_target(wgpu::BlendState::REPLACE);
+        let target = color_target(None);
 
         let karis_off_constants = [("USE_KARIS_AVERAGE", 0.0)];
         let karis_off_options = wgpu::PipelineCompilationOptions {
@@ -482,7 +482,7 @@ fn prepare_uniform_pipeline(
     textures_layout_label: &'static str,
     texture_count: usize,
     options: &ShaderCompilationOptions,
-    blend: wgpu::BlendState,
+    blend: Option<wgpu::BlendState>,
 ) -> BloomPipelineResources {
     let (module, shader_hash) =
         ctx.shader_manager
@@ -535,10 +535,10 @@ fn prepare_uniform_pipeline(
     }
 }
 
-fn color_target(blend: wgpu::BlendState) -> ColorTargetKey {
+fn color_target(blend: Option<wgpu::BlendState>) -> ColorTargetKey {
     ColorTargetKey::from(wgpu::ColorTargetState {
         format: HDR_TEXTURE_FORMAT,
-        blend: Some(blend),
+        blend,
         write_mask: wgpu::ColorWrites::ALL,
     })
 }

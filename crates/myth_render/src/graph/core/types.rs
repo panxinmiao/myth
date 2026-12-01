@@ -207,7 +207,8 @@ pub enum RenderTargetOps {
     /// `mutate_texture`. The RDG panics if this is used on a freshly created
     /// transient resource that has never been written.
     Load,
-    /// Content is irrelevant — the shader will overwrite every pixel.
+    /// Fully initialize every pixel and channel before any read or blend.
+    /// A fullscreen overwrite should use `ColorTargetState::blend = None`.
     ///
     /// Maps to `LoadOp::DontCare` to avoid TBDR read-back overhead
     /// while conveying the semantic that initial content does not matter.

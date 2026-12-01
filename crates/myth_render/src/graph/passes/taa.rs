@@ -434,7 +434,7 @@ impl TaaPipelineResources {
         );
         let target = ColorTargetKey::from(wgpu::ColorTargetState {
             format: HDR_TEXTURE_FORMAT,
-            blend: Some(wgpu::BlendState::REPLACE),
+            blend: None,
             write_mask: wgpu::ColorWrites::ALL,
         });
         let key = FullscreenPipelineKey::fullscreen(shader_hash, smallvec::smallvec![target], None);

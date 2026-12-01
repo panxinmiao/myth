@@ -113,7 +113,7 @@ impl Atmosphere {
             .bind_uniform_buffer(0, 3, wgpu::ShaderStages::FRAGMENT)
             .color_target(wgpu::ColorTargetState {
                 format: HDR_TEXTURE_FORMAT,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })
             .build(&mut engine.renderer);

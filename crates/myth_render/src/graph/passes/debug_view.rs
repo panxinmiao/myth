@@ -309,7 +309,7 @@ impl DebugViewFeature {
 
             let color_target = ColorTargetKey::from(wgpu::ColorTargetState {
                 format: output_format,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             });
 

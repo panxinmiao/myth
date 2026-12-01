@@ -827,7 +827,7 @@ impl FullscreenPostPassState {
             )
             .color_target(wgpu::ColorTargetState {
                 format: HDR_TEXTURE_FORMAT,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             });
 
@@ -980,7 +980,8 @@ pub(crate) fn render_engine_with_post_passes(
                         builder,
                         pass_label,
                         out,
-                        RenderTargetOps::DontCare,
+                        // User shaders may discard fragments or draw a smaller triangle.
+                        RenderTargetOps::Clear(wgpu::Color::TRANSPARENT),
                         Some(bind_group_label),
                         |bindings| {
                             bindings.bind_texture(0, 0, scene_color);

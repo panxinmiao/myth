@@ -865,7 +865,7 @@ impl OceanRenderer {
             )
             .color_target(wgpu::ColorTargetState {
                 format: HDR_TEXTURE_FORMAT,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })
             .build(renderer);
@@ -893,7 +893,7 @@ impl OceanRenderer {
                 .bind_depth_texture_2d(0, 4, wgpu::ShaderStages::FRAGMENT)
                 .color_target(wgpu::ColorTargetState {
                     format: HDR_TEXTURE_FORMAT,
-                    blend: Some(wgpu::BlendState::REPLACE),
+                    blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })
                 .build(renderer);
@@ -1432,7 +1432,7 @@ impl OceanRenderer {
         builder
             .color_target(wgpu::ColorTargetState {
                 format: HDR_TEXTURE_FORMAT,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })
             .build(renderer)

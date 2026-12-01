@@ -54,7 +54,7 @@ pub fn create(engine: &mut Engine, near: f32) -> TemplateFullscreenPass {
         .bind_depth_texture_2d(0, 2, wgpu::ShaderStages::FRAGMENT)
         .color_target(wgpu::ColorTargetState {
             format: HDR_TEXTURE_FORMAT,
-            blend: Some(wgpu::BlendState::REPLACE),
+            blend: None,
             write_mask: wgpu::ColorWrites::ALL,
         })
         .build(&mut engine.renderer)
