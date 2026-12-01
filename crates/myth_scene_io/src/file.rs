@@ -83,7 +83,10 @@ impl SceneDocument {
                 }
                 match resolve_asset_uri(&old_base, uri) {
                     Ok(source) => {
-                        let source = normalize_path(Path::new(&source));
+                        let mut source = normalize_path(Path::new(&source));
+                        if Path::new(uri).is_absolute() {
+                            source = anchor_to_asset_base(source, &old_base);
+                        }
                         *uri = relative_path(&source, &new_base)
                             .to_string_lossy()
                             .replace('\\', "/");
@@ -196,6 +199,27 @@ fn normalize_path(path: &Path) -> PathBuf {
         }
     }
     result
+}
+
+// An absolute URI may spell the scene directory through an alias, such as
+// /var rather than /private/var. Keep the authored suffix, including links
+// and assets which do not yet exist, relative to that directory.
+fn anchor_to_asset_base(source: PathBuf, base: &Path) -> PathBuf {
+    if source.starts_with(base) {
+        return source;
+    }
+    let mut prefix = PathBuf::new();
+    let mut suffix = source.components();
+    while let Some(component) = suffix.next() {
+        prefix.push(component.as_os_str());
+        if !suffix.as_path().as_os_str().is_empty()
+            && same_file::is_same_file(&prefix, base).unwrap_or(false)
+            && fs::symlink_metadata(&prefix).is_ok_and(|meta| meta.is_dir())
+        {
+            return base.join(suffix.as_path());
+        }
+    }
+    source
 }
 
 fn relative_path(source: &Path, base: &Path) -> PathBuf {

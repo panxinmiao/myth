@@ -70,6 +70,50 @@ fn rebasing_absolute_sources_respects_directory_spelling_and_identity() {
 }
 
 #[test]
+#[cfg(unix)]
+fn rebasing_through_an_alias_keeps_links_below_the_scene_directory() {
+    use myth_scene_io::{AssetDocument, TextureDocument};
+    use std::os::unix::fs::symlink;
+
+    let dir = Directory::new();
+    let physical = dir.0.join("volume/private");
+    let project = physical.join("project");
+    let destination = project.join("scenes");
+    std::fs::create_dir_all(&destination).unwrap();
+    let assets = project.join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    symlink(&assets, project.join("current")).unwrap();
+    let alias = dir.0.join("workspace");
+    symlink(&physical, &alias).unwrap();
+
+    let mut document = SceneDocument::new();
+    document.assets.insert(
+        "lut".into(),
+        AssetDocument::Texture(TextureDocument::Lut {
+            uri: alias
+                .join("project/current/missing.cube")
+                .to_string_lossy()
+                .into_owned(),
+        }),
+    );
+    document.assets.insert(
+        "relative".into(),
+        AssetDocument::Texture(TextureDocument::Lut {
+            uri: "../../../workspace/project/current/second.cube".into(),
+        }),
+    );
+    document.rebase_assets(&project, &destination).unwrap();
+    let AssetDocument::Texture(TextureDocument::Lut { uri }) = &document.assets["lut"] else {
+        unreachable!()
+    };
+    assert_eq!(uri, "../current/missing.cube");
+    let AssetDocument::Texture(TextureDocument::Lut { uri }) = &document.assets["relative"] else {
+        unreachable!()
+    };
+    assert_eq!(uri, "../../../../workspace/project/current/second.cube");
+}
+
+#[test]
 fn duplicate_json_keys_are_rejected_before_map_entries_can_be_lost() {
     let original = SceneDocument::new().to_json().unwrap();
     let version = format!("\"version\": {SCENE_VERSION}");
