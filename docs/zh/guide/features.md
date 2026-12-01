@@ -1,43 +1,40 @@
 # 核心特性总览
 
-Myth 在保持**轻量级**的同时，提供了媲美重型商业引擎的现代渲染能力。本页对引擎的核心能力做一个鸟瞰式梳理，帮助你快速判断它是否契合你的项目。
+Myth 0.4 是一个 Rust 渲染引擎，可用于交互式场景和无窗口渲染。默认构建启用 `winit`、`gltf`、`http` 和 `advanced_noise`。场景文档、流式地形和高斯渲染分别通过独立的 Cargo 特性启用。
 
 ## 能力矩阵
 
 | 领域 | 能力 |
 | :--- | :--- |
-| **核心架构** | 基于 SSA 的声明式 RenderGraph 编译器、复用已保留容量的每帧重建、自动内存别名、死节点剔除 |
-| **跨平台** | Windows / macOS / Linux / iOS / Android · WebGPU/WASM · Python 绑定 |
-| **后端** | 基于 wgpu，支持 Vulkan / Metal / DX12 / WebGPU |
-| **光照** | 聚类前向光照 (Clustered Forward)、IBL 基于图像的光照、CSM 级联阴影、聚光灯阴影 |
-| **材质** | 完整 PBR（Clearcoat / Iridescence / Transmission / Sheen / Anisotropy）、Phong、Unlit、自定义材质宏 |
+| **核心架构** | 基于 SSA 的 RenderGraph 会剔除无用通道并复用兼容的临时资源。多个相机可共享提取后的场景数据，每个视图独立保存历史帧。 |
+| **平台与后端** | Windows、macOS 和 Linux 桌面端通过 wgpu 使用 Vulkan、Metal 或 DX12。支持 WebGPU 的浏览器可运行 WebAssembly 版本。脚本也可通过 [Python 绑定](./python)调用引擎。 |
+| **光照** | 支持聚类前向光照、基于图像的光照、矩形面光源和方向光级联阴影。支持 PCSS 的光源可呈现接触处清晰、远处渐软的阴影。[软阴影](../advanced/soft-shadows) |
+| **材质** | 金属度与粗糙度 PBR 材质支持清漆、虹彩、透射、绒光和各向异性，也可使用 Phong、无光照材质和自定义材质。 |
 | **屏幕空间特效** | SSAO、SSR、SSGI、SSSS（次表面散射） |
 | **后处理** | HDR 管线、Bloom、色彩分级、TAA / FXAA / MSAA、CAS 锐化 |
 | **环境** | 程序化天空（Hillaire 2020 大气散射）、日月星辰、昼夜循环、Skybox、HDR 环境贴图 |
-| **3DGS** | GPU-Driven 3D 高斯溅射，与 PBR 管线统一融合 |
-| **资产** | 完整 glTF 2.0（PBR、动画、Morph Target）、异步资产系统 |
-| **工具** | 内嵌 egui Inspector、运行时 RenderGraph 拓扑导出 |
-| **离屏** | 无头渲染、非阻塞 GPU→CPU 回读环形缓冲 |
+| **3D 高斯溅射** | 启用 `3dgs` 后，可在同一视图中绘制网格和高斯点，并按高斯实例开启光照和阴影。该渲染器处于实验阶段。[高斯渲染集成](../advanced/3dgs-integration) |
+| **地形** | 原生地形预览功能（`terrain`）按相机位置加载烘焙后的地形页，并提供地表和碰撞查询。[地形系统](../architecture/terrain-system) |
+| **资产与场景** | glTF 2.0 资源可异步加载，支持 PBR 材质、动画和变形目标。启用 `scene-io` 后可读写 `.mythscene` 文档。[场景读写](./scene-io) |
+| **工具** | 原生编辑器预览版可导入模型、编辑材质并为相机设置关键帧。启用 `egui` 可集成界面，启用 `rdg_inspector` 可检查渲染图。 |
+| **离屏** | 无窗口渲染支持同步读取像素，也可用环形缓冲区进行非阻塞回读。[无头渲染](../advanced/headless-rendering) |
 
 ## 设计取舍
 
-Myth 的目标不是成为又一个 "全家桶" 引擎，而是做一个**专注、可嵌入、可定制**的高性能渲染核心。
-
-- **专注渲染：** 我们把精力集中在图形管线本身。物理、音频、网络等系统留给你自由选择，引擎不强加架构。
-- **可嵌入：** 引擎可以无窗口运行，也可以嵌入到既有的 winit / egui / 自定义事件循环中，便于做编辑器、可视化工具或服务端渲染。
-- **编译器思维：** 渲染过程被建模为图编译问题。你声明逻辑资源访问；图负责推导依赖顺序、transient 生命周期与兼容复用，后端状态转换由 `wgpu` 完成。
+- Myth 提供场景、动画和渲染系统，物理、音频和网络库由应用选择。
+- 渲染器可在无窗口模式下运行，也可接入已有事件循环。帧调度默认同步执行。GPU 驱动的网格提交属于实验功能，默认关闭。在支持的设备上，`GpuDrivenMode::Auto` 可为符合条件的网格绘制组选择间接绘制。[0.4 新增功能](./whats-new-0.4)
+- 渲染通道声明要读写的资源，渲染图据此推导执行顺序和资源生命周期，由 wgpu 完成后端状态转换。[RenderGraph 渲染图](../architecture/render-graph)
 
 ## 渲染路径一览
 
-引擎提供两条主要的渲染路径，可在创建 `App` 时通过 `RendererSettings` 指定：
+可通过 `RendererSettings` 选择渲染路径。
 
-- **`RenderPath::HighFidelity`（高保真）：** 完整的 PBR + 后处理 + 屏幕空间特效 + 3DGS 管线。绝大多数特性（Bloom、SSAO、SSR、SSGI、TAA、3DGS 等）都依赖该路径。
-- **`RenderPath::BasicForward`（基础前向）：** 极简前向渲染，适合低端设备或仅需基础着色的场景。
+- **`RenderPath::HighFidelity`（高保真）** 是默认路径。它采用 HDR 管线，支持色调映射、泛光、屏幕空间效果、TAA 和可选的高斯渲染。场景和视图设置决定哪些通道实际运行。
+- **`RenderPath::BasicForward`（基础前向）** 直接绘制 LDR 场景，支持 PBR 材质、光照、阴影和硬件 MSAA，适合只需前向着色的场景。
 
 详见 [渲染路径与帧合成](/zh/architecture/rendering-pipeline)。
 
 ## 下一步
 
-- 想立刻上手？ → [快速开始](/zh/guide/quick-start)
-- 想理解引擎心智模型？ → [场景与节点系统](/zh/guide/scene-graph)
-- 想深入底层架构？ → [Render Graph 渲染图](/zh/architecture/render-graph)
+- 从[快速开始](./quick-start)和[场景与节点指南](./scene-graph)搭建第一个场景。
+- 运行 [0.4 示例](./examples)，或查阅[从 0.3 升级的步骤](./upgrade-0.4)。

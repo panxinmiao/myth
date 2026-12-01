@@ -8,6 +8,8 @@ description: 运行 Myth 的角色肖像、玻璃折射、灯光、高斯和地�
 
 ## Aperture Study · 光阑习作 {#aperture-study}
 
+![《光阑习作》：用 Myth Python 绑定渲染的蓝铜双色螺旋叶片。](/images/aperture-study-cover.webp)
+
 使用 Python 3.10 或更新版本。`cover` 和 `macro` 机位分别输出 2400 × 1000 和 1920 × 1080 的 PNG。
 
 ```sh

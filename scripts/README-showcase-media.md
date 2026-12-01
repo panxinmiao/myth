@@ -46,6 +46,17 @@ The scene-package consolidation moved adapters and rigs and changed the capture 
 
 Transparent output uses VP9 WebM alpha with a PNG fallback for reduced motion and browsers without suitable alpha playback. Opaque mode keeps the same container and file naming. No HEVC alpha encoding or external service is required. The scripts do not recursively delete capture directories; a failed capture removes its success manifest so a later encode cannot silently use a partial render.
 
+## Rebuild the website's Orrery
+
+The homepage uses a 480-pixel transparent loop at 20 FPS. Its still image uses the first frame so that playback starts in the same pose.
+
+```powershell
+$bundle = 'target/orrery-home'
+.\scripts\build-hero-video.ps1 -Scene myth_orrery -Preset cinematic -Size 768 -OutputSize 480 -Fps 20 -PosterTime 0 -CaptureDirectory target/orrery-home-capture -OutputDirectory $bundle
+Copy-Item "$bundle/loop.webm" docs/public/media/myth-orrery.webm
+ffmpeg -y -i "$bundle/poster.png" -frames:v 1 -c:v libwebp -compression_level 6 -quality 84 docs/public/images/myth-orrery.webp
+```
+
 ## Add a scene adapter
 
 1. Add `demo_apps/showcase/scenes/<scene>/capture.rs`, following [Myth Orrery's adapter](../demo_apps/showcase/scenes/myth_orrery/capture.rs). Reuse the adjacent `rig.rs` and list every additional source file under its current repository path in `SOURCE_FILES`; list runtime assets relative to `examples/assets/` in `ASSET_FILES`.

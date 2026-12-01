@@ -1,6 +1,7 @@
 import DefaultTheme from 'vitepress/theme'
 import { useData } from 'vitepress'
 import { defineComponent, h, watchEffect } from 'vue'
+import HomeHeroImage from './components/HomeHeroImage.vue'
 import LazyMermaid from './components/LazyMermaid.vue'
 import './custom.css'
 
@@ -18,6 +19,9 @@ export default {
         theme.value.i18nRouting = frontmatter.value.hasTranslation !== false
       })
       return () => h(DefaultTheme.Layout, null, {
+        ...(frontmatter.value.hero?.motion && {
+          'home-hero-image': () => h(HomeHeroImage)
+        }),
         'nav-bar-title-after': () => frontmatter.value.showcaseVersion
           ? h('span', { class: 'myth-showcase-version' }, frontmatter.value.showcaseVersion)
           : null

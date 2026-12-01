@@ -1,51 +1,90 @@
-# Myth Engine
+[简体中文](README_zh.md)
 
-**A real-time 3D rendering engine for native apps and WebGPU-enabled browsers, built with Rust and wgpu.**
+---
 
-Myth supports glTF animation and PBR materials, and can render inside a host application or offscreen.
+<div align="center">
 
-[What's new in 0.4](https://panxinmiao.github.io/myth/guide/whats-new-0.4) · [Documentation](https://panxinmiao.github.io/myth/) · [WebGPU gallery](https://panxinmiao.github.io/myth/gallery/) · [Rust examples](examples/) · [简体中文](README_zh.md)
+# Myth
 
-[![Aperture Study rendered with Myth](docs/public/images/aperture-study-cover.webp)](bindings/python/examples/aperture_study.py)
+**A real-time 3D rendering engine built with Rust and wgpu.**
 
-## Run the 0.4 release candidate
+[![CI](https://github.com/panxinmiao/myth/actions/workflows/ci.yml/badge.svg)](https://github.com/panxinmiao/myth/actions/workflows/ci.yml)
+[![GitHub Pages](https://github.com/panxinmiao/myth/actions/workflows/deploy.yml/badge.svg)](https://github.com/panxinmiao/myth/actions/workflows/deploy.yml)
+[![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue.svg)](#license)
+[![WebGPU](https://img.shields.io/badge/WebGPU-Ready-green.svg)](https://gpuweb.github.io/gpuweb/)
 
-This checkout targets **`0.4.0-rc.1`** and requires **Rust 1.92+**. From the repository root, render a textured triangle in a native window.
+[![Bistro Night rendered by Myth, with strings of colored lights above a cobbled street](docs/public/images/bistro-night.webp)](demo_apps/showcase/scenes/bistro/)
+
+[**Homepage**](https://panxinmiao.github.io/myth/) | [**Live gallery**](https://panxinmiao.github.io/myth/gallery/) | [**Examples**](examples/)
+
+</div>
+
+---
+
+## Introduction
+
+Myth renders animated 3D scenes in native applications and WebGPU browsers. Use Rust to build a viewer or embed the renderer in an existing application. The Python bindings can build the same scenes and render them to images offscreen.
+
+## Core Features
+
+- **Materials and lighting.** Light a scene with clustered point and spot lights, rectangular area lights, or an HDR environment. PBR materials support clearcoat and transmission. The HighFidelity path adds screen-space reflections, indirect lighting and temporal anti-aliasing. [PBR materials](docs/advanced/pbr-materials.md) · [Render paths](docs/architecture/rendering-pipeline.md)
+- **Scenes and animation.** Load glTF and GLB assets asynchronously, play skeletal animations and animate morph targets. [Assets and animation](docs/guide/assets-animation.md)
+- **Render graph and camera views.** Cameras share extracted scene data while keeping their own output and frame history. Add a custom render pass or WGSL material. The graph prunes passes whose outputs are unused. [Render graph](docs/architecture/render-graph.md) · [Custom shaders](docs/advanced/custom-shader.md)
+- **Editor and scene files.** Import a model, edit materials and keyframe a camera in the native editor preview. Enable `scene-io` to load the saved scene in a Rust application. [Scene IO](docs/guide/scene-io.md)
+- **Streamed terrain.** The native `terrain` preview streams cooked heightfield pages as the camera moves and exposes ground queries for gameplay. [Terrain system](docs/architecture/terrain-system.md)
+- **Gaussian splats.** The experimental `3dgs` renderer draws splats and meshes in the same view. Packed MGS assets support HTTP range streaming. [3DGS integration](docs/advanced/3dgs-integration.md)
+
+[Feature overview](docs/guide/features.md) · [What’s new in 0.4](docs/guide/whats-new-0.4.md) · [Migrating from 0.3](docs/guide/upgrade-0.4.md)
+
+## Quick Start
+
+This checkout targets **0.4.0-rc.1** and requires **Rust 1.92 or newer**. To render a first frame from the repository root, run `cargo run --locked --release --example hello_triangle`.
+
+### Installation
+
+Create an application alongside the engine checkout. These commands assume the engine directory is named `myth`.
 
 ```sh
-cargo run --locked --release --example hello_triangle
+cargo new myth-hello
+cd myth-hello
+cargo add --path ../myth
 ```
 
-To explore the editor preview, run `cargo run --locked --release -p myth_editor`. To start your own Rust application, follow the [quick start](docs/guide/quick-start.md). For an existing 0.3 project, use the [upgrade guide](docs/guide/upgrade-0.4.md).
+### Hello World
 
-## Scenes rendered with Myth
+Put the following in `src/main.rs` and run `cargo run --release` to see a rotating checkerboard cube.
 
-- [Aperture Study · area lights on metal](bindings/python/examples/aperture_study.py) · [Prism Folio · glass refraction](https://panxinmiao.github.io/myth/gallery/?example=prism_folio)
-- [Lumen Tides](demo_apps/showcase/scenes/lumen_tides/) · [Bistro Night](demo_apps/showcase/scenes/bistro/)
-- [Memory Grove](demo_apps/showcase/scenes/memory_grove/) · [Cedar Crossing](examples/terrain_showcase.rs)
+```rust
+use myth::prelude::*;
 
-[Open the portrait](https://panxinmiao.github.io/myth/gallery/?example=showcase) to compare skin shading under three lighting presets. The scene uses [CuteGirl G1 by tcube](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b) · [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) · [HDRI by Greg Zaal, Poly Haven](https://polyhaven.com/a/blouberg_sunrise_2).
+struct Cube;
 
-[Run the examples](https://panxinmiao.github.io/myth/guide/examples)
+impl AppHandler for Cube {
+    fn init(engine: &mut Engine, _: &dyn Window) -> Self {
+        let checker = engine.assets.checkerboard(512, 64);
+        let material = PhongMaterial::new(Vec4::new(1.0, 0.76, 0.33, 1.0)).with_map(checker);
+        let scene = engine.scene_manager.create_active();
+        let cube = scene.spawn_box(1.0, 1.0, 1.0, material, &engine.assets);
+        scene.add_light(Light::new_directional(Vec3::ONE, 5.0));
 
-Bistro uses Amazon Lumberyard Bistro (2017), distributed by NVIDIA ORCA. [Credits and CC BY 4.0 license](examples/assets/bistro/ATTRIBUTION.md)
+        let camera = scene.add_camera(Camera::new_perspective(45.0, 16.0 / 9.0, 0.1));
+        scene.edit_node(camera).set_position(2.0, 1.5, 4.0).look_at(Vec3::ZERO);
+        scene.active_camera = Some(camera);
 
-## What changed in 0.4
+        scene.on_update(move |scene, _, dt| {
+            scene.edit_node(cube).rotate_y(dt);
+        });
+        Self
+    }
+}
 
-- **Multiple views of one scene.** Publish scene changes once, then give each view its own camera, output and temporal history. The render graph eliminates unused passes before preparing their resources. [Render graph](docs/architecture/render-graph.md) · [Render views (Chinese)](docs/render-views.md)
-- **Editable projects.** Import a model, adjust materials and keyframe a camera in the native editor preview. Enable `scene-io` to load the saved scene in your application. [Editor manual (Chinese)](docs/zh/editor/index.md) · [Scene IO](docs/guide/scene-io.md)
-- **Paged terrain.** Cook a heightfield, stream its levels of detail and query the ground for gameplay. The native `terrain` preview also supports layered PBR materials, vegetation, roads and water. [Terrain system](docs/architecture/terrain-system.md)
-- **Gaussian splats alongside meshes.** Enable the experimental `3dgs` renderer to draw both in the same view. Packed MGS assets support HTTP range streaming. Meshes and splats can cast shadows on each other with opt-in Gaussian lighting and shadows. [3DGS integration](docs/advanced/3dgs-integration.md)
+#[myth::main]
+fn main() -> myth::Result<()> {
+    App::new().with_title("Myth — Hello Cube").run::<Cube>()
+}
+```
 
-MGS, Gaussian Package and Myth Collision Stream are pre-release formats. Use the [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/) to author and validate assets. Additional rendering, API and asset changes are in the [changelog](CHANGELOG.md).
-
-## Use Myth in your project
-
-| Workflow | Entry point |
-| --- | --- |
-| Rust with the published 0.3.0 crate | Run `cargo add myth-engine@=0.3.0`, then import `myth`. [0.3.0 examples](https://github.com/panxinmiao/myth/tree/0.3.0/examples) · [0.3.0 API](https://docs.rs/myth-engine/0.3.0/myth/index.html) · [Release](https://github.com/panxinmiao/myth/releases/tag/0.3.0) |
-| Custom rendering | Choose a render path, write a WGSL material, or insert a pass into the frame. [Render paths](docs/architecture/rendering-pipeline.md) · [Custom shaders](docs/advanced/custom-shader.md) |
-| Python and offscreen capture | Build a scene in Python and read back the rendered image. [Python bindings](bindings/python/) · [Python guide](docs/guide/python.md) |
+[Quick-start guide](docs/guide/quick-start.md) · [Run Bistro Night](demo_apps/showcase/scenes/bistro/) · [Python and offscreen rendering](docs/guide/python.md)
 
 ## License
 

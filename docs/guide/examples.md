@@ -8,6 +8,8 @@ description: Run Myth’s portrait, glass, lighting, Gaussian and terrain scenes
 
 ## Aperture Study {#aperture-study}
 
+![Aperture Study, a blue and copper spiral rendered with Myth’s Python bindings.](/images/aperture-study-cover.webp)
+
 Use Python 3.10 or newer. The `cover` and `macro` views export PNGs at 2400 × 1000 and 1920 × 1080 respectively.
 
 ```sh

@@ -1,43 +1,40 @@
 # Feature Overview
 
-Myth delivers modern rendering capabilities rivaling heavyweight commercial engines while staying **lightweight**. This page gives a bird's-eye view of the engine's core capabilities to help you quickly decide whether it fits your project.
+Myth 0.4 is a Rust rendering engine for interactive scenes and headless rendering. The default build enables `winit`, `gltf`, `http` and `advanced_noise`. Scene documents, streamed terrain and Gaussian rendering each have a separate Cargo feature.
 
 ## Capability Matrix
 
 | Domain | Capabilities |
 | :--- | :--- |
-| **Core Architecture** | SSA-based declarative RenderGraph compiler, retained-capacity per-frame rebuild, automatic memory aliasing, dead-pass elimination |
-| **Cross-platform** | Windows / macOS / Linux / iOS / Android · WebGPU/WASM · Python bindings |
-| **Backend** | Built on wgpu — Vulkan / Metal / DX12 / WebGPU |
-| **Lighting** | Clustered forward lighting, Image-Based Lighting (IBL), Cascaded Shadow Maps (CSM), spot-light shadows |
-| **Materials** | Full PBR (Clearcoat / Iridescence / Transmission / Sheen / Anisotropy), Phong, Unlit, custom material macro |
+| **Core architecture** | The SSA-based RenderGraph removes unused passes and reuses compatible transient resources. Multiple cameras share extracted scene data and keep separate view histories. |
+| **Platforms and backends** | Desktop rendering on Windows, macOS and Linux through wgpu (Vulkan, Metal or DX12), and WebAssembly in WebGPU browsers. [Python bindings](./python) also expose the engine to scripts. |
+| **Lighting** | Clustered forward lighting, image-based lighting, rectangular area lights and cascaded directional shadows. Supported lights can use PCSS for contact-hardening shadows. [Soft shadows](../advanced/soft-shadows) |
+| **Materials** | Metallic-roughness PBR with clearcoat, iridescence, transmission, sheen and anisotropy, plus Phong, unlit and custom materials. |
 | **Screen-Space FX** | SSAO, SSR, SSGI, SSSS (subsurface scattering) |
 | **Post-Processing** | HDR pipeline, Bloom, color grading, TAA / FXAA / MSAA, CAS sharpening |
 | **Environment** | Procedural sky (Hillaire 2020 atmospheric scattering), sun/moon/stars, day-night cycle, skybox, HDR environment maps |
-| **3DGS** | GPU-driven 3D Gaussian Splatting, unified with the PBR pipeline |
-| **Assets** | Full glTF 2.0 (PBR, animation, morph targets), asynchronous asset system |
-| **Tooling** | Embedded egui inspector, runtime RenderGraph topology dump |
-| **Offscreen** | Headless rendering, non-blocking GPU→CPU readback ring buffer |
+| **3D Gaussian splatting** | Enable `3dgs` for the experimental renderer. Meshes and splats share a view, with lighting and shadows enabled per Gaussian instance. [Gaussian integration](../advanced/3dgs-integration) |
+| **Terrain** | The native terrain preview (`terrain`) streams cooked pages around the camera and exposes surface and collision queries. [Terrain system](../architecture/terrain-system) |
+| **Assets and scenes** | Asynchronous glTF 2.0 loading supports PBR materials, animation and morph targets. Enable `scene-io` to load and save `.mythscene` documents. [Scene I/O](./scene-io) |
+| **Tooling** | The native editor preview imports models, edits materials and keyframes cameras. Enable `egui` for UI integration or `rdg_inspector` for RenderGraph inspection. |
+| **Offscreen** | Headless rendering offers synchronous pixel readback and a ring buffer for non-blocking readback. [Headless rendering](../advanced/headless-rendering) |
 
 ## Design Trade-offs
 
-Myth's goal is not to be yet another "batteries-included" engine, but a **focused, embeddable, customizable** high-performance rendering core.
-
-- **Focused on rendering:** We concentrate on the graphics pipeline itself. Physics, audio, and networking are left to your choice — the engine imposes no architecture on you.
-- **Embeddable:** The engine can run windowless, or embed into existing winit / egui / custom event loops, making it ideal for editors, visualization tools, or server-side rendering.
-- **Compiler mindset:** Rendering is modeled as a graph-compilation problem. You declare logical resource access; the graph derives dependency order, transient lifetimes, and compatible reuse, while `wgpu` performs backend state transitions.
+- Applications choose their own physics, audio and networking libraries. Myth supplies the scene, animation and rendering systems.
+- The renderer can run without a window or use an existing event loop. Frame scheduling is synchronous by default. GPU-driven mesh submission is experimental and off by default. On a supported adapter, `GpuDrivenMode::Auto` can select indirect draws for eligible groups of meshes. [What's new in 0.4](./whats-new-0.4)
+- Render passes declare which resources they read and write. The graph derives execution order and resource lifetimes, and wgpu performs backend state transitions. [RenderGraph](../architecture/render-graph)
 
 ## Render Paths at a Glance
 
-The engine offers two main render paths, selectable via `RendererSettings` when creating an `App`:
+Choose a render path with `RendererSettings`.
 
-- **`RenderPath::HighFidelity`:** The full PBR + post-processing + screen-space FX + 3DGS pipeline. Most features (Bloom, SSAO, SSR, SSGI, TAA, 3DGS, etc.) depend on this path.
-- **`RenderPath::BasicForward`:** Minimal forward rendering, suited to low-end devices or scenes that only need basic shading.
+- **`RenderPath::HighFidelity`** is the default. Its HDR pipeline supports tone mapping, Bloom, screen-space effects, TAA and the optional Gaussian renderer. Scene and view settings determine which passes run.
+- **`RenderPath::BasicForward`** renders in LDR and supports PBR materials, lighting, shadows and hardware MSAA. Choose it when the scene only needs forward shading.
 
 See [Render Paths & Frame Composer](/architecture/rendering-pipeline) for details.
 
 ## Next Steps
 
-- Ready to dive in? → [Quick Start](/guide/quick-start)
-- Want the engine's mental model? → [Scene & Node System](/guide/scene-graph)
-- Want to go deep on the architecture? → [Render Graph](/architecture/render-graph)
+- Build a first scene with the [quick start](./quick-start) and [scene and node guide](./scene-graph).
+- Explore the [0.4 examples](./examples) or [upgrade a 0.3 project](./upgrade-0.4).

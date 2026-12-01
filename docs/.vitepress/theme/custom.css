@@ -10,8 +10,58 @@
   --vp-c-brand-2: #e99570;
   --vp-c-brand-3: #924327;
 }
-.VPHome:has(.release-home) { margin-bottom: 0; }
-.VPNavBar.home { background-color: var(--vp-nav-bg-color, var(--vp-c-bg)); }
+.Layout:has(.VPHome) {
+  --vp-c-brand-1: #315fae;
+  --vp-c-brand-2: #3568bd;
+  --vp-c-brand-3: #3a6fd0;
+  --vp-c-brand-soft: rgba(74, 140, 255, .14);
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, var(--vp-c-brand-1) 30%, #8b5cf6 70%, #c0267a);
+  --vp-button-brand-bg: var(--vp-c-brand-3);
+  --vp-button-brand-hover-bg: var(--vp-c-brand-2);
+  --vp-button-brand-active-bg: var(--vp-c-brand-1);
+}
+.dark .Layout:has(.VPHome) {
+  --vp-c-brand-1: #6ea8ff;
+  --vp-c-brand-2: #568fdf;
+}
+.VPHomeHero.has-image .image-container {
+  width: 100%;
+  max-width: 560px;
+  height: auto;
+  padding: 0;
+  transform: none;
+}
+.VPHomeHero.has-image .image-bg { display: none; }
+@media (max-width: 959px) {
+  .VPHomeHero.has-image .image { margin-bottom: -12px; }
+}
+@media (max-width: 639px) {
+  .VPHomeHero.has-image .image-container { max-width: 360px; }
+}
+@media (min-width: 768px) and (max-width: 959px) {
+  .VPNavBar.home .DocSearch-Button {
+    width: 36px;
+    min-width: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+  .VPNavBar.home .DocSearch-Search-Icon { margin: 0; }
+  .VPNavBar.home :is(.DocSearch-Button-Placeholder, .DocSearch-Button-Keys) { display: none; }
+}
+@media (min-width: 960px) {
+  .VPHomeHero.has-image {
+    padding-top: calc(var(--vp-nav-height) + var(--vp-layout-top-height, 0px) + 24px);
+    padding-bottom: 48px;
+  }
+  .VPHomeHero.has-image .container { align-items: center; }
+  .VPHomeHero.has-image .main { width: 52%; }
+  .VPHomeHero.has-image .image {
+    width: 48%;
+    max-width: 480px;
+    margin: 0 0 0 auto;
+  }
+}
 
 /* Only temporary showcase builds add this badge through page frontmatter. */
 .myth-showcase-version {

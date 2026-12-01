@@ -436,6 +436,7 @@ export default defineConfig({
     const hasEnglish = existsSync(resolve(siteConfig.srcDir, englishPage))
     const hasChinese = existsSync(resolve(siteConfig.srcDir, chinesePage))
     const pageType = /(^|\/)(articles|releases)\//.test(normalizedPage) ? 'article' : 'website'
+    const imageAlt = isZh ? 'Myth Engine 0.4 星仪概念封面' : 'Myth Engine 0.4 orbital key art'
 
     const tags: Array<[string, Record<string, string>]> = [
       ['link', { rel: 'canonical', href: canonicalUrl }],
@@ -447,14 +448,14 @@ export default defineConfig({
       ['meta', { property: 'og:image:type', content: 'image/jpeg' }],
       ['meta', { property: 'og:image:width', content: '1200' }],
       ['meta', { property: 'og:image:height', content: '630' }],
-      ['meta', { property: 'og:image:alt', content: isZh ? 'Myth Engine 0.4 星仪概念封面' : 'Myth Engine 0.4 orbital key art' }],
+      ['meta', { property: 'og:image:alt', content: imageAlt }],
       ['meta', { property: 'og:locale', content: isZh ? 'zh_CN' : 'en_US' }],
       ['meta', { property: 'og:locale:alternate', content: isZh ? 'en_US' : 'zh_CN' }],
       ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
       ['meta', { name: 'twitter:title', content: title }],
       ['meta', { name: 'twitter:description', content: description }],
       ['meta', { name: 'twitter:image', content: SOCIAL_IMAGE_URL }],
-      ['meta', { name: 'twitter:image:alt', content: isZh ? 'Myth Engine 0.4 星仪概念封面' : 'Myth Engine 0.4 orbital key art' }]
+      ['meta', { name: 'twitter:image:alt', content: imageAlt }]
     ]
 
     if (hasEnglish) {
