@@ -301,7 +301,7 @@ impl GaussianStreamPayloadSnapshot {
     }
 
     /// Iterates ready pages with a stable renderer key and range-local index.
-    #[must_use]
+    #[must_use = "iterate to read the ready pages"]
     pub fn pages(&self) -> impl ExactSizeIterator<Item = GaussianStreamPageSnapshot<'_>> {
         self.segments
             .iter()
@@ -469,7 +469,7 @@ impl GaussianStreamSnapshot {
         self.cache.payloads.get(index)
     }
 
-    #[must_use]
+    #[must_use = "iterate to read the cached payloads"]
     pub fn payloads(&self) -> impl ExactSizeIterator<Item = &GaussianStreamPayloadSnapshot> {
         self.cache.payloads.iter()
     }

@@ -353,7 +353,7 @@ impl ExtractedMaterialRecipes {
         let sources = material.data.shared_storage_sources();
         let storage = sources
             .as_ref()
-            .map(|s| s.snapshot())
+            .map(myth_resources::material::SharedStorageMaterialSources::snapshot)
             .or_else(|| material.data.shared_storage_binding_snapshot());
         if cached.is_some_and(|entry| entry.recipe.matches_extracted_storage(storage.as_ref())) {
             return Ok(());
@@ -402,23 +402,22 @@ impl ExtractedMaterialRecipes {
         });
         drop(publication);
         let built_layout = revised.is_none();
-        let mut recipe = match revised {
-            Some(recipe) => recipe,
-            None => {
-                let pipeline = previous.map(|entry| Arc::clone(entry.recipe.pipeline_snapshot()));
-                let mut recipe = PlannedMaterialRecipe::new();
-                recipe
-                    .capture(
-                        material,
-                        generation.pipeline_version,
-                        topology,
-                        pipeline,
-                        None,
-                        None,
-                    )
-                    .map_err(|err| format!("material changed during extraction: {err:?}"))?;
-                recipe
-            }
+        let mut recipe = if let Some(recipe) = revised {
+            recipe
+        } else {
+            let pipeline = previous.map(|entry| Arc::clone(entry.recipe.pipeline_snapshot()));
+            let mut recipe = PlannedMaterialRecipe::new();
+            recipe
+                .capture(
+                    material,
+                    generation.pipeline_version,
+                    topology,
+                    pipeline,
+                    None,
+                    None,
+                )
+                .map_err(|err| format!("material changed during extraction: {err:?}"))?;
+            recipe
         };
         if custom && !recipe.matches_extracted_storage(storage.as_ref()) {
             local_reason.get_or_insert(
@@ -960,7 +959,7 @@ impl ExtractedAssets {
         recipes.cursor = capture_start;
         cached.complete_shape = shape;
         Ok(Self {
-            static_mesh_signature: Default::default(),
+            static_mesh_signature: std::sync::OnceLock::new(),
             local_reason: cached
                 .local_geometries
                 .values()

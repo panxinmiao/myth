@@ -2501,7 +2501,7 @@ impl<'a> GaussianPackageResolvedLocalization<'a> {
     }
 
     /// Canonical id-ordered resolved Views.
-    #[must_use]
+    #[must_use = "iterating is required to resolve the views"]
     pub fn views(&self) -> impl ExactSizeIterator<Item = GaussianPackageResolvedView<'a>> + '_ {
         self.package.views.iter().map(|view| {
             self.view(view.id())
@@ -2510,7 +2510,7 @@ impl<'a> GaussianPackageResolvedLocalization<'a> {
     }
 
     /// Canonical id-ordered resolved Markers.
-    #[must_use]
+    #[must_use = "iterating is required to resolve the markers"]
     pub fn markers(&self) -> impl ExactSizeIterator<Item = GaussianPackageResolvedMarker<'a>> + '_ {
         self.package.markers.iter().map(|marker| {
             self.marker(marker.id())
@@ -2519,7 +2519,7 @@ impl<'a> GaussianPackageResolvedLocalization<'a> {
     }
 
     /// Canonical id-ordered resolved Tours.
-    #[must_use]
+    #[must_use = "iterating is required to resolve the tours"]
     pub fn tours(&self) -> impl ExactSizeIterator<Item = GaussianPackageResolvedTour<'a>> + '_ {
         self.package.tours.iter().map(|tour| {
             self.tour(tour.id())

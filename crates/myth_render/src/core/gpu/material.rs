@@ -865,8 +865,7 @@ impl PlannedMaterialRecipe {
                     && size.is_none_or(|size| size == primary.size as u64)
                     && self.uniform_bytes.len() == primary.size => {}
                 (PlannedMaterialBindingResource::Texture(_), BindingDesc::Texture { .. })
-                    if index > 0 => {}
-                (
+                | (
                     PlannedMaterialBindingResource::StorageSlot(_),
                     BindingDesc::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -1673,10 +1672,10 @@ impl ResourceManager {
         {
             match resource {
                 FrozenBindingResource::Buffer { buffer, data, .. } => {
-                    self.prepare_binding_buffer(buffer, data)
+                    self.prepare_binding_buffer(buffer, data);
                 }
                 FrozenBindingResource::SharedBuffer(snapshot) => {
-                    self.prepare_shared_binding_buffer(snapshot)
+                    self.prepare_shared_binding_buffer(snapshot);
                 }
                 FrozenBindingResource::Texture(_) => {}
             }

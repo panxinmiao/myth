@@ -91,8 +91,8 @@ impl OpaqueFeature {
             (
                 InitializeOpaqueColor {
                     color,
-                    clear,
                     depth,
+                    clear,
                 },
                 color,
             )

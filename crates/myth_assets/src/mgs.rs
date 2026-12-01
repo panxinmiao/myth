@@ -3093,10 +3093,10 @@ impl MgsSource {
                             geometry.len()
                         )));
                     }
-                    for record in geometry.chunks_exact(24) {
+                    for record in geometry.as_chunks::<24>().0 {
                         let mut words = [0_u32; 6];
-                        for (word, bytes) in words.iter_mut().zip(record.chunks_exact(4)) {
-                            *word = u32::from_le_bytes(bytes.try_into().expect("four-byte word"));
+                        for (word, &bytes) in words.iter_mut().zip(record.as_chunks::<4>().0) {
+                            *word = u32::from_le_bytes(bytes);
                         }
                         splats.push(GaussianPackedV1Splat { words });
                     }
@@ -3197,8 +3197,11 @@ impl MgsSource {
                 )));
             }
             bytes
-                .chunks_exact(4)
-                .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four-byte index")))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
                 .collect::<Vec<_>>()
         } else {
             let first = page.first_sh_entry();
@@ -3434,8 +3437,11 @@ impl MgsSource {
             )));
         }
         let words = bytes
-            .chunks_exact(4)
-            .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four-byte word")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
             .collect::<Vec<_>>();
         let table = Arc::new(
             GaussianShTable::new(u32::from(self.manifest.profile().sh_degree()), words)
@@ -6009,7 +6015,7 @@ mod tests {
                 let handle = completed(load).await.unwrap();
                 let snapshot = assets.myth_gaussian_stream_snapshot(handle).unwrap();
                 assert_eq!(snapshot.stats().transient_retries, 1);
-                assert!(!snapshot.ready_pages().is_empty());
+                assert_ne!(snapshot.ready_pages(), []);
             });
         }
 

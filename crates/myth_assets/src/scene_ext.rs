@@ -10,8 +10,8 @@ use myth_animation::{AnimationAction, Binder, ClipBinding, TrackBinding};
 use myth_core::{NodeHandle, SkeletonKey};
 use myth_resources::geometry::Geometry;
 use myth_resources::mesh::Mesh;
-use myth_scene::Scene;
 use myth_scene::skeleton::{BindMode, Skeleton};
+use myth_scene::{Node, Scene};
 use rustc_hash::FxHashMap;
 
 use crate::AssetServer;
@@ -233,7 +233,7 @@ impl SceneExt for Scene {
                                 // The name binder skips anonymous subtrees. Exact source
                                 // indices still address their descendants in this instance.
                                 let mut ancestors = std::iter::successors(Some(node), |handle| {
-                                    self.node(*handle).and_then(|node| node.parent())
+                                    self.node(*handle).and_then(Node::parent)
                                 });
                                 if !ancestors.any(|handle| handle == root_handle) {
                                     continue;
@@ -598,13 +598,8 @@ mod tests {
             let live = scene.node(root).unwrap().children()[0];
             tick(&mut scene, root, "pose", 0.5);
             assert_eq!(scene.node(live).unwrap().transform.position, Vec3::X);
-            assert_eq!(
-                scene.animation_mixers[root]
-                    .get_action("pose")
-                    .unwrap()
-                    .time,
-                0.5
-            );
+            let action = scene.animation_mixers[root].get_action("pose").unwrap();
+            assert_eq!(action.time.to_bits(), 0.5_f32.to_bits());
         }
     }
 
@@ -620,13 +615,10 @@ mod tests {
         let mut scene = Scene::new();
         let root = scene.instantiate(&prefab);
         tick(&mut scene, root, "clock-only", 0.5);
-        assert_eq!(
-            scene.animation_mixers[root]
-                .get_action("clock-only")
-                .unwrap()
-                .time,
-            0.5
-        );
+        let action = scene.animation_mixers[root]
+            .get_action("clock-only")
+            .unwrap();
+        assert_eq!(action.time.to_bits(), 0.5_f32.to_bits());
         let source = scene.node(root).unwrap().children()[0];
         assert_eq!(scene.node(source).unwrap().transform.position, Vec3::X);
     }
@@ -690,8 +682,14 @@ mod tests {
         right.play("pose");
         left.update(0.25, &mut scene);
         right.update(0.75, &mut scene);
-        assert_eq!(left.get_action("pose").unwrap().time, 0.25);
-        assert_eq!(right.get_action("pose").unwrap().time, 0.75);
+        assert_eq!(
+            left.get_action("pose").unwrap().time.to_bits(),
+            0.25_f32.to_bits()
+        );
+        assert_eq!(
+            right.get_action("pose").unwrap().time.to_bits(),
+            0.75_f32.to_bits()
+        );
         assert_eq!(
             scene.node(left_node).unwrap().transform.position,
             Vec3::new(3., 0., 0.)
@@ -741,7 +739,10 @@ mod tests {
             "the other instance retains its immutable clip"
         );
         right.update(0.125, &mut scene);
-        assert_eq!(right.get_action("pose").unwrap().time, 0.875);
+        assert_eq!(
+            right.get_action("pose").unwrap().time.to_bits(),
+            0.875_f32.to_bits()
+        );
         assert_eq!(
             scene.node(right_node).unwrap().transform.position,
             Vec3::new(8., 0., 0.)

@@ -855,22 +855,14 @@ impl Geometry {
                 match index_attr.format {
                     IndexFormat::Uint16 => {
                         let u16s: &[u16] = bytemuck::cast_slice(index_bytes);
-                        for chunk in u16s.chunks_exact(3) {
-                            accumulate_triangle(
-                                chunk[0] as usize,
-                                chunk[1] as usize,
-                                chunk[2] as usize,
-                            );
+                        for &[i0, i1, i2] in u16s.as_chunks::<3>().0 {
+                            accumulate_triangle(usize::from(i0), usize::from(i1), usize::from(i2));
                         }
                     }
                     IndexFormat::Uint32 => {
                         let u32s: &[u32] = bytemuck::cast_slice(index_bytes);
-                        for chunk in u32s.chunks_exact(3) {
-                            accumulate_triangle(
-                                chunk[0] as usize,
-                                chunk[1] as usize,
-                                chunk[2] as usize,
-                            );
+                        for &[i0, i1, i2] in u32s.as_chunks::<3>().0 {
+                            accumulate_triangle(i0 as usize, i1 as usize, i2 as usize);
                         }
                     }
                 }

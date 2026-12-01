@@ -1,5 +1,19 @@
 //! Join immutable render-side page selections with the producer's view selection.
-use super::*;
+use std::sync::Arc;
+
+#[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+use myth_assets::{AssetServer, AssetSnapshot};
+use myth_resources::material::MaterialType;
+#[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+use myth_resources::material::RenderableMaterialTrait;
+use rustc_hash::FxHashMap;
+#[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+use rustc_hash::FxHashSet;
+use slotmap::Key;
+
+#[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+use super::still_selected;
+use super::{ExtractedAssets, ExtractedBufferGenerations, stamp};
 
 impl ExtractedAssets {
     /// A storage epoch change requires exact registration checks. Material edits
@@ -53,13 +67,12 @@ impl ExtractedAssets {
         for pages in ready {
             self.static_mesh_signature.take();
             if !self.recipes.is_empty() && !pages.recipes.is_empty() {
-                let generations = match &mut buffers {
-                    Some(known) => known,
-                    None => {
-                        let mut initial = ExtractedBufferGenerations::default();
-                        self.retain_custom_buffers(&mut initial)?;
-                        buffers.insert(initial)
-                    }
+                let generations = if let Some(known) = &mut buffers {
+                    known
+                } else {
+                    let mut initial = ExtractedBufferGenerations::default();
+                    self.retain_custom_buffers(&mut initial)?;
+                    buffers.insert(initial)
                 };
                 pages.retain_custom_buffers(generations)?;
             }
@@ -129,9 +142,23 @@ fn include_shared<H: Key, T: Clone>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use myth_resources::material::{TerrainMaterial, TerrainMaterialTextures};
+    use myth_assets::AssetServer;
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    use myth_assets::MaterialHandle;
+    use myth_resources::{Image, Texture};
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    use myth_resources::{
+        Material,
+        material::{TerrainMaterial, TerrainMaterialTextures},
+    };
 
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    use super::RenderableMaterialTrait;
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    use super::super::{ExtractedMaterialRecipes, SceneAssetRequirements, select};
+    use super::{Arc, ExtractedAssets};
+
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
     fn capture_material(assets: &AssetServer, handle: MaterialHandle) -> ExtractedAssets {
         let (material, version, identity) =
             assets.materials.get_entry_with_identity(handle).unwrap();
@@ -149,6 +176,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
     #[test]
     fn joined_views_respect_material_edits_and_uniform_aliases_across_handles() {
         let assets = AssetServer::new();

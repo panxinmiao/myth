@@ -1,4 +1,4 @@
-use myth_scene::{NodeHandle, Scene, SceneMutationBatch, SceneMutationFlags as Flags};
+use myth_scene::{Node, NodeHandle, Scene, SceneMutationBatch, SceneMutationFlags as Flags};
 use rustc_hash::FxHashSet;
 
 /// Paths that can carry a world-transform change to a retained render input.
@@ -90,7 +90,7 @@ impl RenderBranches {
 
     fn include(&mut self, scene: &Scene, mut node: NodeHandle) {
         while self.nodes.insert(node) {
-            let Some(parent) = scene.nodes.get(node).and_then(|node| node.parent()) else {
+            let Some(parent) = scene.nodes.get(node).and_then(Node::parent) else {
                 break;
             };
             node = parent;

@@ -2165,7 +2165,7 @@ impl RenderFrame {
         Self {
             render_state: RenderState::new(),
             extracted_scene: ExtractedScene::with_capacity(1024),
-            pass_settings: Default::default(),
+            pass_settings: crate::scene_input::ScenePassSettings::default(),
             view_poses: super::view_pose::ViewPoseHistory::default(),
             asset_namespace: None,
             last_render_world_sync_stats: RenderWorldSyncStats::default(),

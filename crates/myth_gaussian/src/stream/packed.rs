@@ -399,7 +399,9 @@ pub fn parse_gaussian_stream_packed_layout(
     }
     let mut bindings = Vec::with_capacity(header.binding_count as usize);
     for (index, bytes) in binding_bytes
-        .chunks_exact(GAUSSIAN_STREAM_PACKED_BINDING_BYTES)
+        .as_chunks::<GAUSSIAN_STREAM_PACKED_BINDING_BYTES>()
+        .0
+        .iter()
         .enumerate()
     {
         if get_u32(bytes, 4) != 0 || get_u64(bytes, 24) != 0 {

@@ -2614,7 +2614,7 @@ impl<'a> RenderGraph<'a> {
         );
         debug_assert!(storage.passes.is_empty());
         debug_assert!(storage.resources.is_empty());
-        debug_assert!(storage.execution_queue.is_empty());
+        debug_assert_eq!(storage.execution_queue.len(), 0);
         debug_assert_eq!(storage.compile_phase, GraphCompilePhase::Building);
         diagnostics.enter_phase(RdgFramePhase::BuildGraph);
         Self {
@@ -5309,7 +5309,7 @@ impl<'a> RenderGraph<'a> {
             src_res.is_external = dst_root_external;
             src_res.is_output_root = dst_root_output;
         }
-        debug_assert!(self.storage.compile_in_degrees.is_empty());
+        debug_assert_eq!(self.storage.compile_in_degrees.len(), 0);
         needs_live_contract_validation
     }
 

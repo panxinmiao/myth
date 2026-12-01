@@ -343,6 +343,8 @@ impl TaaFeature {
     /// result with a transient copy (or the following CAS output). The same
     /// node archives scene depth, so later in-place transparent/composite
     /// passes cannot pollute history and color/depth publish atomically.
+    // Preserve the public by-value snapshot interface.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn add_to_graph<'a>(
         &'a mut self,
         ctx: &mut GraphBuilderContext<'a, '_>,

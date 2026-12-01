@@ -54,7 +54,7 @@ fn separation(center: DVec3, half_axis: DVec3, min: DVec3, max: DVec3) -> DVec3 
         let [lo, hi] = [interval[0], interval[1]];
         consider(lo);
         consider(hi);
-        let middle = center + half_axis * (0.5 * (lo + hi));
+        let middle = center + half_axis * lo.midpoint(hi);
         let mut a = 0.0;
         let mut b = 0.0;
         for axis in 0..3 {
@@ -174,7 +174,7 @@ impl Sweep {
         for interval in times[..count].windows(2) {
             let start = interval[0];
             let end = interval[1];
-            let middle = origin + velocity * (0.5 * (start + end));
+            let middle = origin + velocity * start.midpoint(end);
             // Shift the polynomial origin to this interval, reducing large
             // world-coordinate and long-sweep cancellation in the root solve.
             let at_start = origin + velocity * start;

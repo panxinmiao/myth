@@ -61,11 +61,11 @@ impl AssetTextureRead {
     pub fn version_key(self) -> AssetTextureVersionKey {
         [
             self.snapshot.texture_identity,
-            self.snapshot.texture_version as u64,
+            u64::from(self.snapshot.texture_version),
             self.snapshot.image_identity,
-            self.snapshot.image_version as u64,
+            u64::from(self.snapshot.image_version),
             self.snapshot.logical_version,
-            self.snapshot.usage.bits() as u64,
+            u64::from(self.snapshot.usage.bits()),
             u64::from(self.snapshot.mip_count),
         ]
     }
@@ -529,11 +529,11 @@ impl AssetTextureImportStore {
         after_materialize: impl FnOnce(&ResourceManager),
     ) {
         let assets = assets.into();
-        debug_assert!(self.live_imports.is_empty());
-        debug_assert!(self.live_owner_plans.is_empty());
+        debug_assert_eq!(self.live_imports.len(), 0);
+        debug_assert_eq!(self.live_owner_plans.len(), 0);
         debug_assert!(self.live_paths.is_empty());
-        debug_assert!(self.live_current.is_empty());
-        debug_assert!(self.candidate_current.is_empty());
+        debug_assert_eq!(self.live_current.len(), 0);
+        debug_assert_eq!(self.candidate_current.len(), 0);
         debug_assert!(self.candidates.is_empty());
         #[cfg(feature = "rdg_bench_support")]
         let mut bench = RdgAssetTextureSnapshot::default();

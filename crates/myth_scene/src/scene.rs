@@ -1188,7 +1188,7 @@ impl Scene {
                     self.remove_node(node);
                 }
             }
-            self.remove_collected_nodes(to_remove, removed);
+            self.remove_collected_nodes(&to_remove, &removed);
         }
     }
 
@@ -1226,13 +1226,13 @@ impl Scene {
                 pending.extend(owned.into_iter().rev());
             }
         }
-        self.remove_collected_nodes(to_remove, removed);
+        self.remove_collected_nodes(&to_remove, &removed);
     }
 
     fn remove_collected_nodes(
         &mut self,
-        to_remove: Vec<NodeHandle>,
-        removed: FxHashSet<NodeHandle>,
+        to_remove: &[NodeHandle],
+        removed: &FxHashSet<NodeHandle>,
     ) {
         let parents: FxHashSet<_> = to_remove
             .iter()
@@ -1250,7 +1250,7 @@ impl Scene {
         }
         self.root_nodes.retain(|handle| !removed.contains(handle));
 
-        for &node_handle in &to_remove {
+        for &node_handle in to_remove {
             #[cfg(feature = "terrain")]
             {
                 self.terrain_instances
@@ -1289,7 +1289,7 @@ impl Scene {
                     | SceneMutationFlags::REMOVED,
             );
         }
-        self.remove_owned_behaviors(&removed);
+        self.remove_owned_behaviors(removed);
     }
 
     /// Attaches a node as a child of another (establishes parent-child relationship).
@@ -2508,9 +2508,7 @@ impl Scene {
             } else {
                 None
             };
-            #[cfg(not(all(feature = "parallel_transforms", not(target_arch = "wasm32"))))]
-            let parallel = None;
-            let update = parallel.unwrap_or_else(|| {
+            let mut update_sequential = || {
                 transform_system::update_subtrees_iterative_with_scratch(
                     self.nodes.inner_mut_for(self.id),
                     &mut self.cameras,
@@ -2518,7 +2516,11 @@ impl Scene {
                     &mut self.transform_update_state.update_stack,
                     &mut on_propagated,
                 )
-            });
+            };
+            #[cfg(all(feature = "parallel_transforms", not(target_arch = "wasm32")))]
+            let update = parallel.unwrap_or_else(&mut update_sequential);
+            #[cfg(not(all(feature = "parallel_transforms", not(target_arch = "wasm32"))))]
+            let update = update_sequential();
             stats.merge(update);
             if settle_previous {
                 self.transform_update_state

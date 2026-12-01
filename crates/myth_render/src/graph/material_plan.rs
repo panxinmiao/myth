@@ -502,33 +502,33 @@ impl MaterialPlanStore {
             !self.captured && !self.initialized,
             "material plans may be captured only once per graph attempt"
         );
-        debug_assert!(self.asset_handles.is_empty());
+        debug_assert_eq!(self.asset_handles.len(), 0);
         debug_assert!(self.asset_handle_lookup.is_empty());
         debug_assert!(self.asset_snapshots.is_empty());
-        debug_assert!(self.asset_current.is_empty());
+        debug_assert_eq!(self.asset_current.len(), 0);
         debug_assert!(self.plans.is_empty());
-        debug_assert!(self.texture_sources.is_empty());
-        debug_assert!(self.texture_plan_ids.is_empty());
-        debug_assert!(self.plan_snapshots.is_empty());
-        debug_assert!(self.snapshot_plans.is_empty());
-        debug_assert!(self.failed_snapshots.is_empty());
+        debug_assert_eq!(self.texture_sources.len(), 0);
+        debug_assert_eq!(self.texture_plan_ids.len(), 0);
+        debug_assert_eq!(self.plan_snapshots.len(), 0);
+        debug_assert_eq!(self.snapshot_plans.len(), 0);
+        debug_assert_eq!(self.failed_snapshots.len(), 0);
         debug_assert!(self.source_snapshots.is_empty());
         debug_assert!(self.source_plans.is_empty());
-        debug_assert!(self.selected_snapshot_indices.is_empty());
-        debug_assert!(self.selected_current.is_empty());
-        debug_assert!(self.live_plans.is_empty());
-        debug_assert!(self.selected_texture_plan_ids.is_empty());
-        debug_assert!(self.selected_texture_current.is_empty());
+        debug_assert_eq!(self.selected_snapshot_indices.len(), 0);
+        debug_assert_eq!(self.selected_current.len(), 0);
+        debug_assert_eq!(self.live_plans.len(), 0);
+        debug_assert_eq!(self.selected_texture_plan_ids.len(), 0);
+        debug_assert_eq!(self.selected_texture_current.len(), 0);
         debug_assert!(self.selected_texture_lookup.slots.is_empty());
-        debug_assert!(self.candidate_textures.is_empty());
+        debug_assert_eq!(self.candidate_textures.len(), 0);
         debug_assert_eq!(self.candidate_recipe.active_bytes(), 0);
         debug_assert!(self.candidates.is_empty());
-        debug_assert!(self.live_candidates.is_empty());
-        debug_assert!(self.candidate_current.is_empty());
+        debug_assert_eq!(self.live_candidates.len(), 0);
+        debug_assert_eq!(self.candidate_current.len(), 0);
         debug_assert!(self.interfaces.is_empty());
         debug_assert!(self.recipes.is_empty());
-        debug_assert!(self.recipe_textures.is_empty());
-        debug_assert!(self.shadow_keys.is_empty());
+        debug_assert_eq!(self.recipe_textures.len(), 0);
+        debug_assert_eq!(self.shadow_keys.len(), 0);
         debug_assert_eq!(self.recipe_material_active_len, 0);
         debug_assert_eq!(self.recipe_texture_active_len, 0);
 
@@ -1118,18 +1118,15 @@ impl MaterialPlanStore {
                     },
                 )
             };
-            let candidate = match captured {
-                Ok(candidate) => candidate,
-                Err(_) => {
-                    #[cfg(feature = "rdg_bench_support")]
-                    {
-                        self.preparation.recipe_failed += 1;
-                        self.preparation.resource_builder_capture_calls +=
-                            self.candidate_recipe.benchmark_builder_capture_calls();
-                    }
-                    self.selected_current[live_index] = false;
-                    continue;
+            let Ok(candidate) = captured else {
+                #[cfg(feature = "rdg_bench_support")]
+                {
+                    self.preparation.recipe_failed += 1;
+                    self.preparation.resource_builder_capture_calls +=
+                        self.candidate_recipe.benchmark_builder_capture_calls();
                 }
+                self.selected_current[live_index] = false;
+                continue;
             };
             #[cfg(feature = "rdg_bench_support")]
             {

@@ -610,8 +610,8 @@ fn validate(document: &Document, data: &[&[u8]], payload_length: u64) -> Result<
         if expected == 0 || bytes.len() as u64 != expected {
             return Err(invalid("invalid morph storage byte length"));
         }
-        for bytes in bytes.chunks_exact(4) {
-            if !f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).is_finite() {
+        for &raw in bytes.as_chunks::<4>().0 {
+            if !f32::from_le_bytes(raw).is_finite() {
                 return Err(invalid("non-finite morph displacement"));
             }
         }
@@ -761,8 +761,11 @@ pub fn decode_geometry(bytes: &[u8]) -> Result<Geometry> {
     let restore_morph = |index: Option<usize>| {
         index.map(|index| {
             blobs[document.buffers[index].blob]
-                .chunks_exact(4)
-                .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
                 .collect()
         })
     };

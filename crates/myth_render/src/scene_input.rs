@@ -205,6 +205,7 @@ impl SceneInput {
         &self.assets
     }
 
+    #[must_use]
     pub fn frame_id(&self) -> SceneFrameId {
         self.id
     }

@@ -304,13 +304,17 @@ pub fn decode_animation(bytes: &[u8]) -> Result<Vec<NativeAnimationTrack>> {
         let rows = &bytes[values_start..end];
         let values = match layout.kind {
             1 => NativeAnimationValues::Vector3(
-                rows.chunks_exact(12)
-                    .map(float_array::<3>)
+                rows.as_chunks::<12>()
+                    .0
+                    .iter()
+                    .map(|row| float_array::<3>(row))
                     .collect::<Result<_>>()?,
             ),
             2 => NativeAnimationValues::Quaternion(
-                rows.chunks_exact(16)
-                    .map(float_array::<4>)
+                rows.as_chunks::<16>()
+                    .0
+                    .iter()
+                    .map(|row| float_array::<4>(row))
                     .collect::<Result<_>>()?,
             ),
             3 => NativeAnimationValues::MorphWeights(
@@ -327,8 +331,8 @@ pub fn decode_animation(bytes: &[u8]) -> Result<Vec<NativeAnimationTrack>> {
 
 fn float_array<const N: usize>(bytes: &[u8]) -> Result<[f32; N]> {
     let mut values = [0.0; N];
-    for (value, raw) in values.iter_mut().zip(bytes.chunks_exact(4)) {
-        *value = f32::from_le_bytes(raw.try_into().expect("four bytes"));
+    for (value, &raw) in values.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *value = f32::from_le_bytes(raw);
         if !value.is_finite() {
             return Err(invalid("nonfinite sample"));
         }
@@ -337,7 +341,9 @@ fn float_array<const N: usize>(bytes: &[u8]) -> Result<[f32; N]> {
 }
 fn floats(bytes: &[u8]) -> Result<Vec<f32>> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|raw| float_array::<1>(raw).map(|value| value[0]))
         .collect()
 }

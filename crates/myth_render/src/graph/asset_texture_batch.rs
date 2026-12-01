@@ -293,12 +293,12 @@ impl AssetTextureBatch {
             "asset texture batch may be captured only once per graph attempt"
         );
         debug_assert!(self.texture_snapshots.is_empty());
-        debug_assert!(self.texture_current_before_images.is_empty());
-        debug_assert!(self.texture_current.is_empty());
-        debug_assert!(self.image_handles.is_empty());
+        debug_assert_eq!(self.texture_current_before_images.len(), 0);
+        debug_assert_eq!(self.texture_current.len(), 0);
+        debug_assert_eq!(self.image_handles.len(), 0);
         debug_assert!(self.image_lookup.is_empty());
         debug_assert!(self.image_snapshots.is_empty());
-        debug_assert!(self.image_current.is_empty());
+        debug_assert_eq!(self.image_current.len(), 0);
         debug_assert!(self.records.is_empty());
 
         assets

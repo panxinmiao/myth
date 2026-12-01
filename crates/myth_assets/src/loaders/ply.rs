@@ -1734,8 +1734,10 @@ mod tests {
             1.0, 2.0, 3.0, 10.0, 13.0, 16.0, 11.0, 14.0, 17.0, 12.0, 15.0, 18.0,
         ];
         let expected_words: Vec<u32> = coefficient_order
-            .chunks_exact(2)
-            .map(|pair| pack2x16float(pair[0], pair[1]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[first, second]| pack2x16float(first, second))
             .collect();
         assert_eq!(page.sh_table().words(), expected_words);
     }

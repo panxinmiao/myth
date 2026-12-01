@@ -202,7 +202,7 @@ impl SceneSourcePrepareStore {
             SceneSourcePreparePhase::Empty,
             "DPE-live sources may be selected only once per graph attempt"
         );
-        debug_assert!(self.live_sources.is_empty());
+        debug_assert_eq!(self.live_sources.len(), 0);
         debug_assert_eq!(self.live_source_active_domain_len, 0);
 
         self.source_domain_len = render_lists.frame_source_count();
@@ -262,7 +262,7 @@ impl SceneSourcePrepareStore {
             "scene-source Gather must follow DPE-live source selection"
         );
         debug_assert!(self.recipes.is_empty());
-        debug_assert!(self.skeleton_plan.is_empty());
+        debug_assert_eq!(self.skeleton_plan.len(), 0);
         debug_assert!(self.allocations.is_empty());
         debug_assert!(self.materialized.is_empty());
         debug_assert!(self.model_uniform_lookup.is_empty());
@@ -338,7 +338,7 @@ impl SceneSourcePrepareStore {
             "scene-source planning must follow Gather"
         );
         debug_assert!(self.skeleton_lookup.is_empty());
-        debug_assert!(self.skeleton_plan.is_empty());
+        debug_assert_eq!(self.skeleton_plan.len(), 0);
 
         self.skeleton_lookup.reserve(self.recipes.len().min(64));
         for recipe in &self.recipes {

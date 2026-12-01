@@ -202,7 +202,7 @@ impl ResourceManager {
             index_pages: index_pages::IndexPagePool::default(),
             vertex_pages: vertex_pages::VertexPagePool::default(),
             material_uniform_pages: uniform_pages::MaterialUniformPagePool::default(),
-            material_groups: Default::default(),
+            material_groups: rustc_hash::FxHashMap::default(),
             #[cfg(any(test, feature = "rdg_bench_support"))]
             global_state_cold_buffer_clones: 0,
             system_textures,
@@ -215,7 +215,7 @@ impl ResourceManager {
         self.index_pages.prune_empty();
         self.vertex_pages.prune_empty();
         self.material_uniform_pages.begin_frame(self.frame_index);
-        if self.frame_index % 64 == 0 {
+        if self.frame_index.is_multiple_of(64) {
             self.material_groups
                 .retain(|_, group| group.strong_count() > 0);
         }

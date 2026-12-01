@@ -1957,7 +1957,7 @@ fn sweep_vertical_capsule_aabb(
     for interval in 0..unique - 1 {
         let start = times[interval];
         let end = times[interval + 1];
-        let middle = 0.5 * (start + end);
+        let middle = start.midpoint(end);
         let mut quadratic = 0.0;
         let mut linear = 0.0;
         let mut constant = -radius_squared;

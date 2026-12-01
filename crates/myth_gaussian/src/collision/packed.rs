@@ -649,7 +649,7 @@ pub fn encode_canonical_myth_collision_local_svo_page_words_v01(
             "local-SVO mixed-leaf count exceeds its schema bound",
         ));
     }
-    for words in mixed_leaf_words.chunks_exact(2) {
+    for words in mixed_leaf_words.as_chunks::<2>().0 {
         let mask = u64::from(words[0]) | (u64::from(words[1]) << 32);
         if mask == 0 || mask == u64::MAX {
             return Err(noncanonical(
@@ -2354,10 +2354,11 @@ fn parse_decoded_myth_collision_local_svo_page_with_budget(
     if let Some(budget) = budget.as_deref_mut() {
         budget.charge_work_entries(node_count, "reader/pass2/pageNodeMaterialize")?;
     }
-    for bytes in decoded_bytes[LOCAL_SVO_HEADER_BYTES..nodes_end].chunks_exact(4) {
-        nodes.push(u32::from_le_bytes(
-            bytes.try_into().expect("four-byte node"),
-        ));
+    for &bytes in decoded_bytes[LOCAL_SVO_HEADER_BYTES..nodes_end]
+        .as_chunks::<4>()
+        .0
+    {
+        nodes.push(u32::from_le_bytes(bytes));
     }
     let mixed_leaf_count = mixed_leaf_count as usize;
     let mut mixed_leaves = if let Some(budget) = budget.as_deref_mut() {
@@ -2368,10 +2369,8 @@ fn parse_decoded_myth_collision_local_svo_page_with_budget(
     if let Some(budget) = budget.as_deref_mut() {
         budget.charge_work_entries(mixed_leaf_count, "reader/pass2/pageMixedLeafMaterialize")?;
     }
-    for bytes in decoded_bytes[nodes_end..leaves_end].chunks_exact(8) {
-        mixed_leaves.push(u64::from_le_bytes(
-            bytes.try_into().expect("eight-byte leaf"),
-        ));
+    for &bytes in decoded_bytes[nodes_end..leaves_end].as_chunks::<8>().0 {
+        mixed_leaves.push(u64::from_le_bytes(bytes));
     }
     if let Some(budget) = budget.as_deref_mut() {
         budget.charge_work_entries(mixed_leaves.len(), "reader/pass2/pageMixedLeafCheck")?;
@@ -2890,7 +2889,9 @@ fn parse_root_into(
     let mut previous_last = None;
     let mut expected_offset = align_up(header.root_range.end())?;
     for (index, record) in bytes
-        .chunks_exact(MYTH_COLLISION_PACKED_ROOT_RECORD_BYTES)
+        .as_chunks::<MYTH_COLLISION_PACKED_ROOT_RECORD_BYTES>()
+        .0
+        .iter()
         .enumerate()
     {
         let field = |suffix: &str| format!("root/{index}/{suffix}");
@@ -3078,7 +3079,9 @@ fn parse_decoded_directory_into(
     let mut previous_key = None;
     let mut previous_page_end = None;
     for (record_index, record) in bytes
-        .chunks_exact(MYTH_COLLISION_PACKED_DIRECTORY_RECORD_BYTES)
+        .as_chunks::<MYTH_COLLISION_PACKED_DIRECTORY_RECORD_BYTES>()
+        .0
+        .iter()
         .enumerate()
     {
         let field = |suffix: &str| format!("directory/{record_index}/{suffix}");
@@ -3299,8 +3302,8 @@ fn parse_hex_digest(value: &str, field: &str) -> Result<MythCollisionDigest, Myt
         ));
     }
     let mut bytes = [0_u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        bytes[index] = (hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]);
+    for (byte, pair) in bytes.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
+        *byte = (hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]);
     }
     Ok(MythCollisionDigest::new(bytes))
 }

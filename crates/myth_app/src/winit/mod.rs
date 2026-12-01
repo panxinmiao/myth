@@ -597,6 +597,10 @@ impl Default for App {
 // ============================================================================
 
 /// Internal application runner that implements winit's `ApplicationHandler`.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent window and frame lifecycle flags"
+)]
 struct AppRunner<H: AppHandler> {
     title: String,
     init_config: RendererInitConfig,

@@ -459,7 +459,7 @@ impl StreamedSogManifest {
     /// [`Self::environment`] because it is not an entry in `filenames` and
     /// therefore has no [`StreamedSogChunkId`].
     #[inline]
-    #[must_use]
+    #[must_use = "iterate to read the chunks needed for bootstrap"]
     pub fn bootstrap_chunks(
         &self,
     ) -> impl ExactSizeIterator<Item = StreamedSogChunkId> + DoubleEndedIterator + '_ {

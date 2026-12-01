@@ -50,6 +50,7 @@ impl OpaqueDrawReplacementCohort {
         scene_id: u32,
         draws: Vec<OpaqueDrawIdentity>,
     ) -> Result<Self, OpaqueDrawReplacementError> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         if draws.is_empty() {
             return Err(OpaqueDrawReplacementError::Empty);
         }
@@ -57,7 +58,6 @@ impl OpaqueDrawReplacementCohort {
         if draws.iter().any(|draw| !seen.insert(*draw)) {
             return Err(OpaqueDrawReplacementError::DuplicateDraw);
         }
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .expect("opaque replacement ticket exhausted");

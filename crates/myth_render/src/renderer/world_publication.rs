@@ -1,5 +1,9 @@
 //! The extraction boundary shared by local batches and the native render worker.
-use super::*;
+use super::{
+    AssetServer, ExtractedAssets, ExtractedMaterialRecipes, ExtractedScene, FrameTime,
+    FrozenSkinPoses, OwnedRenderScene, OwnedViewCaptureProfile, OwnedViewSnapshot, RenderPath,
+    Result, RetainedSceneAssets, SceneInput, ScenePassSettings, rdg_render_world_rebuild_reason,
+};
 use crate::graph::extracted::ExtractedRenderItem;
 use std::sync::Arc;
 
@@ -34,6 +38,7 @@ impl<'a> From<&'a RenderWorldFrame> for ViewWorld<'a> {
 impl<'a> ViewWorld<'a> {
     /// Declare the complete set of additional transparent draws at the first extraction.
     /// Later views inherit it. A different nonempty declaration requires a new publication.
+    #[must_use]
     pub fn with_transparent_companions(
         frame: &'a myth_scene::SceneFrame<'_>,
         companions: &'a [crate::TransparentCompanion],
@@ -66,11 +71,13 @@ pub(super) struct WorldInputs {
 }
 
 impl RenderWorldFrame {
+    #[must_use]
     pub fn frame_id(&self) -> myth_scene::SceneFrameId {
         self.0.scene.cursor().frame_id()
     }
 
     /// World sample time sealed by the publisher for this scene generation.
+    #[must_use]
     pub fn sample_time(&self) -> FrameTime {
         self.0.sample_time
     }
@@ -108,7 +115,7 @@ impl RenderWorldFrame {
             extra,
             &[],
             std::iter::empty(),
-            &mut Default::default(),
+            &mut ExtractedMaterialRecipes::default(),
         )
         .map_err(myth_core::Error::General)?;
         let assets = (*self.0.assets)
@@ -199,9 +206,9 @@ impl ScenePublisher {
                     lifetime: frame.scene().lifetime(),
                     namespace: assets.clone(),
                     scene: ExtractedScene::new(),
-                    selection: Default::default(),
-                    recipes: Default::default(),
-                    skins: Default::default(),
+                    selection: RetainedSceneAssets::default(),
+                    recipes: ExtractedMaterialRecipes::default(),
+                    skins: FrozenSkinPoses::default(),
                     world: None,
                 });
                 self.sources.len() - 1

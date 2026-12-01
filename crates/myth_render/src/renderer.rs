@@ -632,6 +632,7 @@ impl OwnedViewExtractor {
         self.last_profile = None;
     }
 
+    #[must_use]
     pub fn last_capture_profile(&self) -> Option<&OwnedViewCaptureProfile> {
         self.last_profile.as_ref()
     }
@@ -825,7 +826,6 @@ impl<'r> ExtractedView<'r> {
     /// Supplies a custom order using the sealed publication and accepted
     /// transparent draws. The provider runs at most once before encoding.
     /// It can reorder submitted draws using owned application data.
-    #[must_use]
     pub fn with_transparent_order_provider<F>(self, provider: F) -> Self
     where
         F: for<'view> FnOnce(
@@ -891,7 +891,6 @@ impl<'r> ExtractedView<'r> {
 
     /// Registers opaque color replacement for an extracted view using the
     /// ordinary composer's submission and depth rules.
-    #[must_use]
     pub fn with_opaque_draw_replacement(self, cohort: crate::OpaqueDrawReplacementCohort) -> Self {
         Self(self.0.with_opaque_draw_replacement(cohort))
     }
@@ -1170,13 +1169,12 @@ impl Renderer {
         }
         self.surface_present_mode_override = mode;
         if let Some(state) = &mut self.context {
-            state.wgpu_ctx.set_present_mode(mode.unwrap_or_else(|| {
-                if self.settings.vsync {
-                    wgpu::PresentMode::AutoVsync
-                } else {
-                    wgpu::PresentMode::AutoNoVsync
-                }
-            }));
+            let fallback = if self.settings.vsync {
+                wgpu::PresentMode::AutoVsync
+            } else {
+                wgpu::PresentMode::AutoNoVsync
+            };
+            state.wgpu_ctx.set_present_mode(mode.unwrap_or(fallback));
         }
     }
 
@@ -2227,6 +2225,10 @@ impl Renderer {
     }
 
     /// Consumes a publication, releases the authoring borrow and returns the view's composer.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "The API consumes the publication and releases its authoring borrow"
+    )]
     pub fn begin_owned_view<'a>(
         &'a mut self,
         frame: myth_scene::SceneFrame<'_>,
@@ -2343,6 +2345,10 @@ impl Renderer {
         ))
     }
 
+    #[allow(
+        clippy::large_types_passed_by_value,
+        reason = "FrameComposer owns the camera snapshot"
+    )]
     fn compose_view<'r>(
         &'r mut self,
         view_attempt: crate::graph::composer::ViewAttempt<'r>,

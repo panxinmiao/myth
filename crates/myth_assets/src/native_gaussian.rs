@@ -193,11 +193,13 @@ pub fn decode_gaussian(bytes: &[u8]) -> Result<GaussianAsset> {
                 .ok_or_else(|| invalid("page length overflow"))?,
         )?;
         let splats = raw
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .map(|record| {
                 let mut words = [0; 6];
-                for (word, bytes) in words.iter_mut().zip(record.chunks_exact(4)) {
-                    *word = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
+                for (word, &bytes) in words.iter_mut().zip(record.as_chunks::<4>().0) {
+                    *word = u32::from_le_bytes(bytes);
                 }
                 GaussianPackedV1Splat { words }
             })
@@ -273,8 +275,11 @@ impl<'a> Reader<'a> {
                 .ok_or_else(|| invalid("word count overflow"))?,
         )?;
         Ok(raw
-            .chunks_exact(4)
-            .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four bytes")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
             .collect())
     }
 }

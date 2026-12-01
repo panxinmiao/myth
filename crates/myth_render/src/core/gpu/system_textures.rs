@@ -444,10 +444,9 @@ fn ltc_texels(dds: &[u8]) -> &[u8] {
 
 fn packed_ltc_table() -> Vec<u8> {
     let mut packed = Vec::with_capacity(65536);
-    for (matrix, amplitude) in ltc_texels(LTC_MATRIX_BYTES)
-        .chunks_exact(8)
-        .zip(ltc_texels(LTC_AMPLITUDE_BYTES).chunks_exact(8))
-    {
+    let (matrix_texels, _) = ltc_texels(LTC_MATRIX_BYTES).as_chunks::<8>();
+    let (amplitude_texels, _) = ltc_texels(LTC_AMPLITUDE_BYTES).as_chunks::<8>();
+    for (matrix, amplitude) in matrix_texels.iter().zip(amplitude_texels) {
         packed.extend_from_slice(matrix);
         packed.extend_from_slice(amplitude);
     }

@@ -196,8 +196,8 @@ impl MaterialUniformPagePool {
         let page_bytes =
             UNIFORM_PAGE_BYTES.min(device.limits().max_buffer_size) / alignment * alignment;
         if size == 0
-            || size % 4 != 0
-            || size > u64::from(device.limits().max_uniform_buffer_binding_size)
+            || !size.is_multiple_of(4)
+            || size > device.limits().max_uniform_buffer_binding_size
             || bytes.len() != stamp.size
             || !stamp.usage.contains(wgpu::BufferUsages::UNIFORM)
             || !(stamp.usage - allowed).is_empty()

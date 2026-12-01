@@ -250,12 +250,12 @@ impl BehaviorStorage {
         let Some(registered) = self.registered.remove(id) else {
             return;
         };
-        if let BehaviorOwner::Node(node) = registered.owner {
-            if let Some(ids) = self.owned.get_mut(&node) {
-                ids.remove(id);
-                if ids.is_empty() {
-                    self.owned.remove(&node);
-                }
+        if let BehaviorOwner::Node(node) = registered.owner
+            && let Some(ids) = self.owned.get_mut(&node)
+        {
+            ids.remove(id);
+            if ids.is_empty() {
+                self.owned.remove(&node);
             }
         }
         self.membership_changed();

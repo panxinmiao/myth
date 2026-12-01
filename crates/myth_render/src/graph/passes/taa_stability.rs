@@ -22,26 +22,19 @@ use crate::settings::RendererSettings;
 
 pub(crate) fn static_candidate(scene: &Scene) -> bool {
     let mutations = scene.render_mutations();
-    if mutations.requires_full_rebuild
+    let is_static = !(mutations.requires_full_rebuild
         || mutations.untracked_storage_mutation
         || !scene.skins.is_empty()
         || !scene.skeleton_pool.is_empty()
         || !scene.morph_weights.is_empty()
         || !scene.animation_mixers.is_empty()
         || !scene.world_marker_batches().is_empty()
-        || !scene.helper_batches().is_empty()
-    {
-        return false;
-    }
+        || !scene.helper_batches().is_empty());
     #[cfg(feature = "3dgs")]
-    if !scene.gaussian_instances.is_empty() {
-        return false;
-    }
+    let is_static = is_static && scene.gaussian_instances.is_empty();
     #[cfg(feature = "terrain")]
-    if !scene.terrain_instances.is_empty() {
-        return false;
-    }
-    true
+    let is_static = is_static && scene.terrain_instances.is_empty();
+    is_static
 }
 
 /// Fingerprints the effective renderer settings and frozen input generations of a TAA view.
@@ -173,7 +166,7 @@ fn mesh_signature(assets: &ExtractedAssets, extracted: &ExtractedScene) -> Optio
         geometry.layout_version().hash(&mut hash);
         geometry.draw_range.hash(&mut hash);
         let mut attributes: Vec<_> = geometry.attributes().iter().collect();
-        attributes.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        attributes.sort_unstable_by_key(|(name, _)| *name);
         attributes.len().hash(&mut hash);
         for (name, attribute) in attributes {
             if attribute.step_mode != wgpu::VertexStepMode::Vertex

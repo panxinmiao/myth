@@ -238,7 +238,7 @@ impl GaussianPackageAsset {
     }
 
     /// Canonical id-ordered lazy guide-media bindings.
-    #[must_use]
+    #[must_use = "iterate to resolve guide media bindings"]
     pub fn media_bindings(
         &self,
     ) -> impl ExactSizeIterator<Item = GaussianPackageMediaBinding<'_>> + '_ {
@@ -273,7 +273,7 @@ impl GaussianPackageAsset {
 
     /// Explicit public View order resolved against the canonical View table.
     /// This does not infer or append the Package default View.
-    #[must_use]
+    #[must_use = "iterate to resolve the package views in authored order"]
     pub fn listed_views(&self) -> impl ExactSizeIterator<Item = &GaussianPackageView> + '_ {
         self.document.listed_view_ids().iter().map(|id| {
             self.document

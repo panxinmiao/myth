@@ -41,7 +41,10 @@ impl WorldOrigin {
     ) -> Result<[f64; 3], WorldOriginError> {
         self.validate()?;
         target.validate()?;
-        if self.cell_size_m != target.cell_size_m || !point.iter().all(|v| v.is_finite()) {
+        // Validation guarantees positive finite cell sizes, so bit equality is exact.
+        if self.cell_size_m.map(f64::to_bits) != target.cell_size_m.map(f64::to_bits)
+            || !point.iter().all(|v| v.is_finite())
+        {
             return Err(WorldOriginError::InvalidFrame);
         }
         let result = [
@@ -261,7 +264,7 @@ impl Scene {
         self.update_matrix_world();
         // A coordinate-frame change is not object motion. Reset every node's
         // history, including descendants and Gaussian owners, at this boundary.
-        for (_, node) in self.nodes.iter_mut() {
+        for (_, node) in &mut self.nodes {
             node.transform.previous_world_matrix = node.transform.world_matrix;
         }
         Ok(shift)

@@ -413,7 +413,7 @@ impl<'a> GaussianSogV2SourcePage<'a> {
     }
 
     /// Iterates semantic records in source order.
-    #[must_use]
+    #[must_use = "iterate to decode the source splats"]
     pub fn splats(self) -> impl ExactSizeIterator<Item = GaussianSogV2SourceSplat> + 'a {
         let source = self.source;
         (self.start..self.end).map(move |index| {

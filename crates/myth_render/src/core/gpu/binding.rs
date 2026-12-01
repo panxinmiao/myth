@@ -460,10 +460,10 @@ impl ResourceManager {
         for binding in bindings {
             match &binding.resource {
                 BindingResource::SharedBuffer(snapshot) => {
-                    self.prepare_shared_binding_buffer(snapshot)
+                    self.prepare_shared_binding_buffer(snapshot);
                 }
                 BindingResource::Buffer { buffer, data, .. } => {
-                    self.prepare_binding_buffer(buffer, *data)
+                    self.prepare_binding_buffer(buffer, *data);
                 }
                 _ => {}
             }

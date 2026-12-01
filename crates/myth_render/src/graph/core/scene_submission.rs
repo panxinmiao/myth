@@ -577,7 +577,7 @@ impl SceneSubmissionStore {
     pub(super) fn new() -> Self {
         Self {
             attempt_token: next_attempt_token(),
-            opaque_replacements: Default::default(),
+            opaque_replacements: crate::opaque_replacement::OpaqueReplacementStore::default(),
             forward_opaque_depth: false,
             plans: Vec::with_capacity(16),
             lookup: FxHashMap::default(),

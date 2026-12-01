@@ -237,18 +237,18 @@ impl GeometryFrameStore {
             !self.initialized,
             "geometry frame store may be captured only once per graph attempt"
         );
-        debug_assert!(self.asset_handles.is_empty());
+        debug_assert_eq!(self.asset_handles.len(), 0);
         debug_assert!(self.asset_handle_lookup.is_empty());
         debug_assert!(self.asset_snapshots.is_empty());
-        debug_assert!(self.asset_current.is_empty());
-        debug_assert!(self.live_snapshot_indices.is_empty());
+        debug_assert_eq!(self.asset_current.len(), 0);
+        debug_assert_eq!(self.live_snapshot_indices.len(), 0);
         debug_assert!(self.live_snapshot_lookup.is_empty());
-        debug_assert!(self.live_current.is_empty());
+        debug_assert_eq!(self.live_current.len(), 0);
         debug_assert!(self.records.is_empty());
-        debug_assert!(self.record_snapshots.is_empty());
-        debug_assert!(self.snapshot_records.is_empty());
-        debug_assert!(self.failed_snapshots.is_empty());
-        debug_assert!(self.source_geometry_joins.is_empty());
+        debug_assert_eq!(self.record_snapshots.len(), 0);
+        debug_assert_eq!(self.snapshot_records.len(), 0);
+        debug_assert_eq!(self.failed_snapshots.len(), 0);
+        debug_assert_eq!(self.source_geometry_joins.len(), 0);
 
         for source in render_lists.frame_source_ids() {
             let Some(extracted_source) = render_lists.extracted_source(source) else {
@@ -312,13 +312,13 @@ impl GeometryFrameStore {
             "live geometry state may be captured only once per graph attempt"
         );
         debug_assert!(self.records.is_empty());
-        debug_assert!(self.live_snapshot_indices.is_empty());
+        debug_assert_eq!(self.live_snapshot_indices.len(), 0);
         debug_assert!(self.live_snapshot_lookup.is_empty());
-        debug_assert!(self.live_current.is_empty());
-        debug_assert!(self.record_snapshots.is_empty());
-        debug_assert!(self.snapshot_records.is_empty());
-        debug_assert!(self.failed_snapshots.is_empty());
-        debug_assert!(self.source_geometry_joins.is_empty());
+        debug_assert_eq!(self.live_current.len(), 0);
+        debug_assert_eq!(self.record_snapshots.len(), 0);
+        debug_assert_eq!(self.snapshot_records.len(), 0);
+        debug_assert_eq!(self.failed_snapshots.len(), 0);
+        debug_assert_eq!(self.source_geometry_joins.len(), 0);
 
         debug_assert!(
             live_sources.windows(2).all(|pair| pair[0] < pair[1]),

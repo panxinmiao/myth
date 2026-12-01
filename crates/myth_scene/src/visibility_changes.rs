@@ -31,6 +31,7 @@ impl NodeVisibilityChanges<'_> {
     /// Potentially changed nodes in event order, including repeated handles.
     /// Empty on a required full scan. Later scene writes require another query.
     #[inline]
+    #[must_use = "iterating is required to read the changed node handles"]
     pub fn changed_nodes(&self) -> impl ExactSizeIterator<Item = NodeHandle> + '_ {
         self.events.clone().copied()
     }

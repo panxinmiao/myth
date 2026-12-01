@@ -1136,7 +1136,9 @@ fn verify_fc_page_contracts(
                     return Err(invalid("FC Packed Page length is invalid"));
                 }
                 bytes
-                    .chunks_exact(24)
+                    .as_chunks::<24>()
+                    .0
+                    .iter()
                     .map(|record| {
                         let quaternion_word =
                             u32::from_le_bytes(record[12..16].try_into().unwrap());

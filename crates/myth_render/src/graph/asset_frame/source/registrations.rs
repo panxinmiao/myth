@@ -1,4 +1,10 @@
-use super::*;
+use std::sync::Arc;
+
+use myth_assets::storage::AssetStorage;
+use rustc_hash::{FxHashMap, FxHashSet};
+use slotmap::Key;
+
+use super::{Selection, stamp};
 
 /// A view owns its selected registrations. Source-row requirements and storage
 /// edits determine when a registration needs reading or certifying again.

@@ -418,33 +418,26 @@ impl AssetServer {
         {
             return false;
         }
-        if !Arc::ptr_eq(&self.geometries, &other.geometries)
-            || !Arc::ptr_eq(&self.materials, &other.materials)
-            || !Arc::ptr_eq(&self.images, &other.images)
-            || !Arc::ptr_eq(&self.textures, &other.textures)
-            || !Arc::ptr_eq(&self.prefabs, &other.prefabs)
-            || !Arc::ptr_eq(&self.sss_registry, &other.sss_registry)
-            || self.default_white_texture != other.default_white_texture
-            || self.default_black_texture != other.default_black_texture
-            || self.default_normal_texture != other.default_normal_texture
-        {
-            return false;
-        }
+        let same_namespace = Arc::ptr_eq(&self.geometries, &other.geometries)
+            && Arc::ptr_eq(&self.materials, &other.materials)
+            && Arc::ptr_eq(&self.images, &other.images)
+            && Arc::ptr_eq(&self.textures, &other.textures)
+            && Arc::ptr_eq(&self.prefabs, &other.prefabs)
+            && Arc::ptr_eq(&self.sss_registry, &other.sss_registry)
+            && self.default_white_texture == other.default_white_texture
+            && self.default_black_texture == other.default_black_texture
+            && self.default_normal_texture == other.default_normal_texture;
         #[cfg(feature = "3dgs")]
-        if !Arc::ptr_eq(&self.gaussian_assets, &other.gaussian_assets)
-            || !Arc::ptr_eq(&self.myth_gaussian_streams, &other.myth_gaussian_streams)
-        {
-            return false;
-        }
+        let same_namespace = same_namespace
+            && Arc::ptr_eq(&self.gaussian_assets, &other.gaussian_assets)
+            && Arc::ptr_eq(&self.myth_gaussian_streams, &other.myth_gaussian_streams);
         #[cfg(feature = "3dgs-sog")]
-        if !Arc::ptr_eq(&self.gaussian_streams, &other.gaussian_streams) {
-            return false;
-        }
+        let same_namespace =
+            same_namespace && Arc::ptr_eq(&self.gaussian_streams, &other.gaussian_streams);
         #[cfg(feature = "3dgs-voxel")]
-        if !Arc::ptr_eq(&self.voxel_collisions, &other.voxel_collisions) {
-            return false;
-        }
-        true
+        let same_namespace =
+            same_namespace && Arc::ptr_eq(&self.voxel_collisions, &other.voxel_collisions);
+        same_namespace
     }
 
     #[must_use]
@@ -2687,10 +2680,10 @@ impl AssetServer {
 
         // Convert RGB32F to RGBA16F (half float) for GPU usage
         let mut rgba_f16_data = Vec::with_capacity((size * size * size * 4) as usize * 2);
-        for chunk in lut_3d_data.chunks_exact(3) {
-            let r = half::f16::from_f32(chunk[0]);
-            let g = half::f16::from_f32(chunk[1]);
-            let b = half::f16::from_f32(chunk[2]);
+        for &[red, green, blue] in lut_3d_data.as_chunks::<3>().0 {
+            let r = half::f16::from_f32(red);
+            let g = half::f16::from_f32(green);
+            let b = half::f16::from_f32(blue);
             let a = half::f16::from_f32(1.0); // Alpha is fully opaque
 
             rgba_f16_data.extend_from_slice(&r.to_le_bytes());

@@ -21,14 +21,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install minimum supported Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.92.0'
+          components: clippy
         
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
 
       - name: Clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --locked -- -D warnings
 
       - name: Clippy Gaussian SOG feature path
         run: cargo clippy --locked -p myth_assets --no-default-features --features 3dgs-sog,http --tests -- -D warnings
@@ -37,7 +40,7 @@ jobs:
         run: pwsh -NoProfile -File scripts/compare-gaussian-runtime.ps1 -ParserSelfTest
 
       - name: Doc Check
-        run: cargo doc --no-deps
+        run: cargo doc --locked --no-deps
 
   # Build the public site with its production base path and verify every
   # generated internal route. This also guards the English-root + /zh locale

@@ -1,5 +1,7 @@
 //! Explicit composition of collision providers with conservative availability.
 
+use std::cmp::Ordering;
+
 use crate::{
     CapsuleCastHit, CapsuleOverlap, CharacterCollisionQuery, CharacterCollisionQueryError,
     OrientedCapsule, VerticalCapsule,
@@ -167,9 +169,13 @@ impl CharacterCollisionQuery for CompositeCollision<'_> {
                     {
                         retain_error(&mut error, QueryError::InvalidInput);
                     } else if earliest.is_none_or(|old| {
-                        hit.fraction < old.fraction
-                            || (hit.fraction == old.fraction
-                                && displacement.dot(hit.normal) < displacement.dot(old.normal))
+                        match hit.fraction.partial_cmp(&old.fraction) {
+                            Some(Ordering::Less) => true,
+                            Some(Ordering::Equal) => {
+                                displacement.dot(hit.normal) < displacement.dot(old.normal)
+                            }
+                            _ => false,
+                        }
                     }) {
                         earliest = Some(hit);
                     }

@@ -1458,7 +1458,7 @@ impl<'a> FrameComposer<'a> {
             && self
                 .opaque_replacements
                 .iter()
-                .all(|cohort| cohort.owns_depth())
+                .all(crate::OpaqueDrawReplacementCohort::owns_depth)
             && !self.hooks.iter().any(|(stage, requirement, _)| {
                 *stage == HookStage::BeforeOpaque
                     && *requirement == HookDepthRequirement::OutputGrid

@@ -7,6 +7,8 @@
 //! interval and solving the squared-distance quadratic gives continuous
 //! contact, including edge and vertex hits, without temporal sampling.
 
+use std::cmp::Ordering;
+
 use glam::{DVec3, Vec3};
 
 use crate::{
@@ -123,15 +125,14 @@ impl CharacterCollisionQuery for TriangleMeshCollider {
                     f64::from(capsule.radius),
                     displacement.as_dvec3(),
                     best.map_or(1.0, |hit| hit.0),
-                ) {
-                    if best.is_none_or(|old| {
-                        hit.0 < old.0
-                            || (hit.0 == old.0
-                                && hit.1.dot(displacement.as_dvec3())
-                                    < old.1.dot(displacement.as_dvec3()))
-                    }) {
-                        best = Some(hit);
+                ) && best.is_none_or(|old| match hit.0.partial_cmp(&old.0) {
+                    Some(Ordering::Less) => true,
+                    Some(Ordering::Equal) => {
+                        hit.1.dot(displacement.as_dvec3()) < old.1.dot(displacement.as_dvec3())
                     }
+                    _ => false,
+                }) {
+                    best = Some(hit);
                 }
             }
         }
@@ -182,10 +183,10 @@ impl Feature {
             let normal = separation / length;
             (movement.dot(normal) < 0.0).then_some((time, normal))
         };
-        if c <= 64.0 * f64::EPSILON * radius.max(1.0).powi(2) {
-            if let Some(hit) = contact(lo) {
-                return Some(hit);
-            }
+        if c <= 64.0 * f64::EPSILON * radius.max(1.0).powi(2)
+            && let Some(hit) = contact(lo)
+        {
+            return Some(hit);
         }
         if a == 0.0 {
             return None;
@@ -201,14 +202,10 @@ impl Feature {
             [q / a, c / q]
         };
         roots.sort_by(f64::total_cmp);
-        for root in roots {
-            if root >= 0.0 && root <= hi - lo {
-                if let Some(hit) = contact(lo + root) {
-                    return Some(hit);
-                }
-            }
-        }
-        None
+        roots
+            .into_iter()
+            .filter(|&root| root >= 0.0 && root <= hi - lo)
+            .find_map(|root| contact(lo + root))
     }
 }
 
@@ -364,16 +361,20 @@ fn project(
         }
         matrix.swap(column, pivot);
         let divisor = matrix[column][column];
-        for j in column..count + 2 {
-            matrix[column][j] /= divisor;
+        for value in &mut matrix[column][column..count + 2] {
+            *value /= divisor;
         }
-        for row in 0..count {
-            if row == column {
+        let pivot_row = matrix[column];
+        for (row_index, row) in matrix[..count].iter_mut().enumerate() {
+            if row_index == column {
                 continue;
             }
-            let factor = matrix[row][column];
-            for j in column..count + 2 {
-                matrix[row][j] -= factor * matrix[column][j];
+            let factor = row[column];
+            for (value, pivot) in row[column..count + 2]
+                .iter_mut()
+                .zip(&pivot_row[column..count + 2])
+            {
+                *value -= factor * pivot;
             }
         }
     }

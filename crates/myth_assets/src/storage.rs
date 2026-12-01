@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
 use myth_resources::asset_changes::{AssetChangeHistory, AssetPublications, AssetRegistration};
-use myth_resources::{ImageHandle, MaterialHandle};
-use myth_resources::material::Material;
 use myth_resources::image::{DynamicImageError, Image};
+use myth_resources::material::Material;
+use myth_resources::{ImageHandle, MaterialHandle};
 
 /// Maximum number of asset slots inspected while holding one storage read lock.
 ///
@@ -1144,7 +1144,7 @@ mod tests {
 
         let left = AssetStorage::<MaterialHandle, Material>::new();
         let right = AssetStorage::<MaterialHandle, Material>::new();
-        let first = left.add(UnlitMaterial::new(Default::default()));
+        let first = left.add(UnlitMaterial::new(glam::Vec4::default()));
         let material = left.get(first).unwrap();
         let second = left.add_shared(Arc::clone(&material));
         let other = right.add_shared(Arc::clone(&material));
@@ -1158,13 +1158,13 @@ mod tests {
         assert_eq!(edits, [first, second]);
 
         left.remove(first);
-        right.insert_ready(other, UnlitMaterial::new(Default::default()));
+        right.insert_ready(other, UnlitMaterial::new(glam::Vec4::default()));
         let replaced = b.cursor();
         drop(writer);
         a.changes_since(active, &mut edits).unwrap();
         assert_eq!(edits, [first, second]); // Removal, followed by the surviving writer.
         b.changes_since(replaced, &mut edits).unwrap();
-        assert!(edits.is_empty());
+        assert_eq!(edits, []);
         b.changes_since(before_b, &mut edits).unwrap();
         assert_eq!(edits, [other, other]); // Start of the old edit and replacement.
     }

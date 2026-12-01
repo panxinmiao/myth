@@ -2,7 +2,15 @@
 //! permutation is also the address change for the two parallel arrays. Retained
 //! rows are moved with their facts, without looking up their assets again.
 
-use super::*;
+use std::sync::Arc;
+
+use super::{
+    ExtractedRenderItem, ExtractedSourceId, ItemSynopsisContribution,
+    MAX_RETAINED_RENDER_WORLD_CHANGES, PersistentRenderWorld, RenderRows, RenderWorldDomain,
+    RenderWorldFullRebuildReason, RenderWorldMembership, RenderWorldSourceUpdate, ShadowCasterFact,
+    add_contribution, decrement_ref_count, geometry_authority_stamp, increment_ref_count,
+    material_authority_stamp, node_order, remove_contribution,
+};
 
 impl PersistentRenderWorld {
     pub(crate) fn commit_membership(
@@ -16,7 +24,7 @@ impl PersistentRenderWorld {
     ) {
         let domain = &mut self.active;
         let adds = inserted.len();
-        let removes = removed.len();
+        let removal_count = removed.len();
         removed.sort_unstable();
         // Both streams come from the single node-ordered journal walk.
         debug_assert!(
@@ -27,7 +35,7 @@ impl PersistentRenderWorld {
         let previous_len = rows.len();
         let can_publish = domain.revision == domain.acknowledged_revision
             && domain.full_rebuild_revision.is_none()
-            && adds.saturating_add(removes) <= MAX_RETAINED_RENDER_WORLD_CHANGES;
+            && adds.saturating_add(removal_count) <= MAX_RETAINED_RENDER_WORLD_CHANGES;
         let removed_nodes =
             can_publish.then(|| removed.iter().map(|&i| (i, rows[i].node_handle)).collect());
         let mut shadows_examined = 0usize;
@@ -90,7 +98,7 @@ impl PersistentRenderWorld {
                 .saturating_add(shadows_examined.try_into().unwrap_or(u32::MAX));
         }
         domain.last_stats.items_added = adds.try_into().unwrap_or(u32::MAX);
-        domain.last_stats.items_removed = removes.try_into().unwrap_or(u32::MAX);
+        domain.last_stats.items_removed = removal_count.try_into().unwrap_or(u32::MAX);
         domain.last_stats.items_reused = domain
             .last_stats
             .items_reused

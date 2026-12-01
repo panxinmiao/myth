@@ -338,11 +338,10 @@ pub fn encode_gaussian_block_position_q16_page(
                 decoded_position,
             )?);
 
-            for tail_word in 0..3 {
+            for (tail_word, &word) in record.packed_tail.iter().enumerate() {
                 for byte in 0..4 {
                     let plane = POSITION_PLANES + tail_word * 4 + byte;
-                    bytes[payload_start + plane * count + index] =
-                        (record.packed_tail[tail_word] >> (byte * 8)) as u8;
+                    bytes[payload_start + plane * count + index] = (word >> (byte * 8)) as u8;
                 }
             }
         }

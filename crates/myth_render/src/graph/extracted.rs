@@ -2085,17 +2085,17 @@ impl ExtractedScene {
 
     #[must_use]
     pub fn has_shadow_casters(&self) -> bool {
-        if self.scene_variants.contains(SceneFeatures::HAS_SHADOWS) {
-            return true;
-        }
+        let mesh_casters = self.scene_variants.contains(SceneFeatures::HAS_SHADOWS);
         #[cfg(feature = "3dgs")]
         {
-            self.gaussian_instances()
-                .iter()
-                .any(|instance| instance.visible && instance.cast_shadows)
+            mesh_casters
+                || self
+                    .gaussian_instances()
+                    .iter()
+                    .any(|instance| instance.visible && instance.cast_shadows)
         }
         #[cfg(not(feature = "3dgs"))]
-        false
+        mesh_casters
     }
 
     #[inline]

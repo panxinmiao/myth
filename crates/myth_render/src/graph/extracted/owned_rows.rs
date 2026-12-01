@@ -163,7 +163,7 @@ pub struct RenderRows {
 impl From<Vec<ExtractedRenderItem>> for RenderRows {
     fn from(local: Vec<ExtractedRenderItem>) -> Self {
         Self {
-            base: Default::default(),
+            base: PublishedRows::default(),
             local,
         }
     }
@@ -187,12 +187,15 @@ impl RenderRows {
         &mut self.local
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.base.len() + self.local.len()
     }
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.base.0.is_empty() && self.local.is_empty()
     }
+    #[must_use = "iterate to read the extracted render rows"]
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &ExtractedRenderItem> + Clone {
         self.base
             .0
@@ -200,9 +203,11 @@ impl RenderRows {
             .flat_map(|page| page.iter())
             .chain(self.local.iter())
     }
+    #[must_use]
     pub fn last(&self) -> Option<&ExtractedRenderItem> {
         self.iter().next_back()
     }
+    #[must_use]
     pub fn get(&self, index: usize) -> Option<&ExtractedRenderItem> {
         if index < self.base.len() {
             self.base.get(index)

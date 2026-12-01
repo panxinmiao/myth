@@ -9,10 +9,10 @@
 use bitflags::bitflags;
 use myth_assets::storage::AssetEntry;
 use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
-use myth_resources::BoundingBox;
 #[cfg(feature = "3dgs")]
 use myth_resources::gaussian_splat::GaussianAsset;
 use myth_resources::material::Material;
+use myth_resources::{BoundingBox, asset_changes::AssetChangeCursor};
 #[cfg(feature = "3dgs")]
 use myth_scene::{GaussianInstance, Scene};
 use myth_scene::{
@@ -217,7 +217,7 @@ impl ItemSynopsisContribution {
             && item.geometry_has_vertex_attributes
             && item.geometry_topology == wgpu::PrimitiveTopology::TriangleList
             && item.world_matrix.is_finite()
-            && previous.is_none_or(|pose| pose.is_finite())
+            && previous.is_none_or(Mat4::is_finite)
             && determinant.is_finite()
             && determinant.abs() > f32::EPSILON
             && item.world_aabb.is_finite()
@@ -362,7 +362,7 @@ struct RenderWorldDomain {
     geometry_stamps: FxHashMap<GeometryHandle, GeometryAuthorityStamp>,
     material_stamps: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
     material_refreshes: FxHashMap<MaterialHandle, MaterialAuthorityStamp>,
-    material_cursor: myth_resources::asset_changes::AssetChangeCursor,
+    material_cursor: AssetChangeCursor,
     changed_materials: Vec<MaterialHandle>,
     has_unresolved_assets: bool,
     has_unstable_authority: bool,
@@ -407,7 +407,7 @@ impl RenderWorldDomain {
             geometry_stamps: FxHashMap::default(),
             material_stamps: FxHashMap::default(),
             material_refreshes: FxHashMap::default(),
-            material_cursor: Default::default(),
+            material_cursor: AssetChangeCursor::default(),
             changed_materials: Vec::new(),
             has_unresolved_assets: false,
             has_unstable_authority: false,
@@ -1503,7 +1503,7 @@ impl PersistentRenderWorld {
         if let Some(workload) = settled_workload {
             self.active.synopsis = workload;
         }
-        self.active.last_stats = Default::default();
+        self.active.last_stats = RenderWorldSyncStats::default();
         self.active.commit_reuse(rows);
     }
 
