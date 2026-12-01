@@ -2572,6 +2572,7 @@ dependencies = [
  "myth_scene",
  "myth_terrain",
  "parking_lot",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

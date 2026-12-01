@@ -1838,6 +1838,7 @@ dependencies = [
  "myth_gaussian",
  "myth_resources",
  "myth_scene",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.10.9",

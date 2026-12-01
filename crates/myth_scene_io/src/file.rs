@@ -204,7 +204,21 @@ fn relative_path(source: &Path, base: &Path) -> PathBuf {
     if source.first() != base.first() {
         return source.iter().collect();
     }
-    let shared = source.iter().zip(&base).take_while(|(a, b)| a == b).count();
+    let mut shared = 0;
+    for (left, right) in source.iter().zip(&base) {
+        if left != right {
+            // Preserve authored symlinks. Plain directory names can refer to the
+            // same directory through different capitalization or a short name.
+            let source_prefix = source[..=shared].iter().collect::<PathBuf>();
+            let base_prefix = base[..=shared].iter().collect::<PathBuf>();
+            if !same_file::is_same_file(&source_prefix, &base_prefix).unwrap_or(false)
+                || !fs::symlink_metadata(source_prefix).is_ok_and(|meta| meta.is_dir())
+            {
+                break;
+            }
+        }
+        shared += 1;
+    }
     let mut result = PathBuf::new();
     for _ in &base[shared..] {
         result.push("..");

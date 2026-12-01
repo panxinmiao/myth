@@ -35,6 +35,41 @@ impl Drop for Directory {
 }
 
 #[test]
+fn rebasing_absolute_sources_respects_directory_spelling_and_identity() {
+    use myth_scene_io::{AssetDocument, TextureDocument};
+
+    let dir = Directory::new();
+    let upper = dir.0.join("Content");
+    let lower = dir.0.join("content");
+    std::fs::create_dir(&upper).unwrap();
+    let distinct = !lower.exists();
+    if distinct {
+        std::fs::create_dir(&lower).unwrap();
+    }
+    let destination = upper.join("saved");
+    std::fs::create_dir(&destination).unwrap();
+    let mut document = SceneDocument::new();
+    document.assets.insert(
+        "lut".into(),
+        AssetDocument::Texture(TextureDocument::Lut {
+            uri: lower.join("identity.cube").to_string_lossy().into_owned(),
+        }),
+    );
+    document.rebase_assets(&dir.0, &destination).unwrap();
+    let AssetDocument::Texture(TextureDocument::Lut { uri }) = &document.assets["lut"] else {
+        unreachable!()
+    };
+    assert_eq!(
+        uri,
+        if distinct {
+            "../../content/identity.cube"
+        } else {
+            "../identity.cube"
+        }
+    );
+}
+
+#[test]
 fn duplicate_json_keys_are_rejected_before_map_entries_can_be_lost() {
     let original = SceneDocument::new().to_json().unwrap();
     let version = format!("\"version\": {SCENE_VERSION}");
