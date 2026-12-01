@@ -4,6 +4,8 @@ mod pointer_input;
 mod renderer;
 mod texture_registry;
 
+use std::sync::Mutex;
+
 use myth_assets::TextureHandle;
 use myth_render::core::ResourceManager;
 use myth_render::graph::core::{
@@ -101,7 +103,9 @@ pub struct UiFrameOutput {
 /// Egui-based UI render pass integrated with Myth's render graph.
 pub struct UiPass {
     egui_ctx: egui::Context,
-    state: egui_winit::State,
+    // UiPassNode must be Sync even when Wayland's clipboard state is only Send.
+    // Window handlers already have exclusive access and never take a lock.
+    state: Mutex<egui_winit::State>,
     renderer: Renderer,
     clipped_primitives: Vec<egui::ClippedPrimitive>,
     textures_delta: PendingTexturesDelta,
@@ -121,7 +125,7 @@ impl UiPass {
 
         Self {
             egui_ctx,
-            state,
+            state: Mutex::new(state),
             renderer,
             clipped_primitives: Vec::new(),
             textures_delta: PendingTexturesDelta::default(),
@@ -137,9 +141,10 @@ impl UiPass {
     pub fn handle_input(&mut self, window: &Window, event: &WindowEvent) -> bool {
         use winit::event::ElementState;
 
-        let event_start = self.state.egui_input().events.len();
-        let response = self.state.on_window_event(window, event);
-        let forwarded_events = &self.state.egui_input().events[event_start..];
+        let winit_state = self.state.get_mut().expect("exclusive window state");
+        let event_start = winit_state.egui_input().events.len();
+        let response = winit_state.on_window_event(window, event);
+        let forwarded_events = &winit_state.egui_input().events[event_start..];
         let pointer_gone_forwarded = forwarded_events
             .iter()
             .any(|event| matches!(event, egui::Event::PointerGone));
@@ -163,7 +168,7 @@ impl UiPass {
                 if let Some(button) = translate_mouse_button(*button) {
                     let pressed = *state == ElementState::Pressed;
                     let forwarded_at = forwarded_button_position(forwarded_events, button, pressed);
-                    let modifiers = self.state.egui_input().modifiers;
+                    let modifiers = winit_state.egui_input().modifiers;
                     let max_click_dist = self
                         .egui_ctx
                         .options(|options| options.input_options.max_click_dist);
@@ -173,7 +178,7 @@ impl UiPass {
                         forwarded_at,
                         modifiers,
                         max_click_dist,
-                        &mut self.state.egui_input_mut().events,
+                        &mut winit_state.egui_input_mut().events,
                     );
                     if recovered {
                         self.egui_ctx.request_repaint();
@@ -190,7 +195,7 @@ impl UiPass {
                     if let Some(position) =
                         forwarded_button_position(forwarded_events, button, pressed)
                     {
-                        let modifiers = self.state.egui_input().modifiers;
+                        let modifiers = winit_state.egui_input().modifiers;
                         let max_click_dist = self
                             .egui_ctx
                             .options(|options| options.input_options.max_click_dist);
@@ -200,7 +205,7 @@ impl UiPass {
                             Some(position),
                             modifiers,
                             max_click_dist,
-                            &mut self.state.egui_input_mut().events,
+                            &mut winit_state.egui_input_mut().events,
                         );
                         debug_assert!(!recovered, "a forwarded touch button needs no recovery");
                     }
@@ -235,14 +240,15 @@ impl UiPass {
     /// lifecycle integrations may call it before suspending input delivery;
     /// repeated calls do not enqueue duplicate releases.
     pub fn cancel_pointer_input(&mut self) {
-        let modifiers = self.state.egui_input().modifiers;
+        let winit_state = self.state.get_mut().expect("exclusive window state");
+        let modifiers = winit_state.egui_input().modifiers;
         let max_click_dist = self
             .egui_ctx
             .options(|options| options.input_options.max_click_dist);
         let queued = self.pointer_continuity.cancel(
             modifiers,
             max_click_dist,
-            &mut self.state.egui_input_mut().events,
+            &mut winit_state.egui_input_mut().events,
         );
         if queued {
             self.egui_ctx.request_repaint();
@@ -336,7 +342,11 @@ impl UiPass {
     /// actual UI inside [`UiFrameInput::run`] is required for egui's built-in
     /// plugin lifecycle, including selectable-label and drag-and-drop cleanup.
     pub fn begin_frame(&mut self, window: &Window) -> UiFrameInput {
-        let raw_input = self.state.take_egui_input(window);
+        let raw_input = self
+            .state
+            .get_mut()
+            .expect("exclusive window state")
+            .take_egui_input(window);
         #[cfg(target_arch = "wasm32")]
         let mut raw_input = raw_input;
         #[cfg(target_arch = "wasm32")]
@@ -377,7 +387,10 @@ impl UiPass {
             ..
         } = frame_output.full_output;
 
-        self.state.handle_platform_output(window, platform_output);
+        self.state
+            .get_mut()
+            .expect("exclusive window state")
+            .handle_platform_output(window, platform_output);
         self.textures_delta.append(textures_delta);
         self.screen_descriptor.pixels_per_point = self.egui_ctx.pixels_per_point();
         self.clipped_primitives = self
