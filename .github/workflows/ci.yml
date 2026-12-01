@@ -112,6 +112,11 @@ jobs:
     name: Test on ${{ matrix.os }}
     needs: lint
     runs-on: ${{ matrix.os }}
+    env:
+      # The default Cargo test build links the integration tests and examples.
+      # Keep those binaries small enough for the hosted runners.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     strategy:
       fail-fast: false
       matrix:
@@ -132,11 +137,16 @@ jobs:
 
       # Run tests: wrap with xvfb-run on Linux for headless environment, direct run on other platforms
       - name: Run tests
+        env:
+          # The headless tests create independent devices on the same adapter.
+          RUST_TEST_THREADS: '1'
+          RUST_BACKTRACE: '1'
+          RUST_TEST_NOCAPTURE: '1'
         run: |
           if [ "$RUNNER_OS" == "Linux" ]; then
-            xvfb-run --auto-servernum cargo test --verbose
+            xvfb-run --auto-servernum cargo test --locked
           else
-            cargo test --verbose
+            cargo test --locked
           fi
         shell: bash
 
