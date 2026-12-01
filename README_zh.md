@@ -6,9 +6,7 @@
 
 [0.4 有什么新变化](https://panxinmiao.github.io/myth/zh/guide/whats-new-0.4) · [中文文档](https://panxinmiao.github.io/myth/zh/) · [WebGPU 在线演示](https://panxinmiao.github.io/myth/gallery/) · [Rust 示例源码](examples/) · [English](README.md)
 
-[![海岸的光线落在 Cute Girl 的脸颊和黑发上](docs/public/images/cute-girl-coast.webp)](https://panxinmiao.github.io/myth/gallery/?example=showcase)
-
-[打开角色演示](https://panxinmiao.github.io/myth/gallery/?example=showcase)，切换三组灯光，比较皮肤的明暗变化。画面由 Myth 渲染，模型为 [tcube 的 CuteGirl G1](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b)，采用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)，HDR 环境来自 [Greg Zaal / Poly Haven](https://polyhaven.com/a/blouberg_sunrise_2)。
+[![Myth 渲染的光阑习作](docs/public/images/aperture-study-cover.webp)](bindings/python/examples/aperture_study.py)
 
 ## 运行 0.4 候选版
 
@@ -22,17 +20,11 @@ cargo run --locked --release --example hello_triangle
 
 ## Myth 实时渲染示例
 
-| [光阑习作 · 金属与面光源](bindings/python/examples/aperture_study.py) | [Prism Folio · 玻璃折射](https://panxinmiao.github.io/myth/gallery/?example=prism_folio) |
-| --- | --- |
-| ![蓝色与铜色高光勾勒出三圈弧形金属叶片](docs/public/images/aperture-study-macro.webp) | ![背景线条透过三片玻璃产生弯折](docs/public/images/prism-folio-glass.webp) |
+- [光阑习作 · 金属与面光源](bindings/python/examples/aperture_study.py) · [Prism Folio · 玻璃折射](https://panxinmiao.github.io/myth/gallery/?example=prism_folio)
+- [光潮穹廊](demo_apps/showcase/scenes/lumen_tides/) · [Bistro 夜景](demo_apps/showcase/scenes/bistro/)
+- [Memory Grove](demo_apps/showcase/scenes/memory_grove/) · [杉林河谷](examples/terrain_showcase.rs)
 
-| [光潮穹廊](demo_apps/showcase/scenes/lumen_tides/) | [Bistro 夜景](demo_apps/showcase/scenes/bistro/) |
-| --- | --- |
-| ![青色光带掠过白瓷拱肋，暖光沿着下方的曲桥延伸](docs/public/images/lumen-tides-current.webp) | ![蓝色踏板车停在街角咖啡馆前，橱窗和架空灯串照亮路面](docs/public/images/bistro-corner.webp) |
-
-| [Memory Grove](demo_apps/showcase/scenes/memory_grove/) | [杉林河谷](examples/terrain_showcase.rs) |
-| --- | --- |
-| ![青绿色高斯树冠覆盖在网格树干上](docs/public/images/showcase-memory-grove.webp) | ![石桥横跨林间山谷的河流](docs/public/images/showcase-cedar-crossing.webp) |
+[打开角色演示](https://panxinmiao.github.io/myth/gallery/?example=showcase)，切换三组灯光，比较皮肤的明暗变化。模型为 [tcube 的 CuteGirl G1](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b)，采用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)，HDR 环境来自 [Greg Zaal / Poly Haven](https://polyhaven.com/a/blouberg_sunrise_2)。
 
 [运行示例](https://panxinmiao.github.io/myth/zh/guide/examples)
 

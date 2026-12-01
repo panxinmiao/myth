@@ -2,7 +2,6 @@
 import { computed } from 'vue'
 import { useData, withBase } from 'vitepress'
 import HomeShowcases from './HomeShowcases.vue'
-import HeroVideo from './HeroVideo.vue'
 import { version } from '../../../../package.json'
 
 const { lang, frontmatter } = useData()
@@ -18,12 +17,9 @@ const versionLabel = computed(() => {
 <template>
   <main class="release-home">
     <header class="cover">
-      <picture>
-        <source media="(max-width: 740px)" :srcset="withBase('/images/aperture-study-mobile.webp')" width="1040" height="800">
-        <img class="cover-art" :src="withBase('/images/aperture-study-cover.webp')"
-          :alt="zh ? '三层弯曲金属叶片围绕轴心，分别反射冷蓝与铜色的面光源。' : 'Three layers of curved metal vanes reflecting blue and copper light around a central hub.'"
-          width="2400" height="1000" fetchpriority="high">
-      </picture>
+      <img class="cover-art" :src="withBase('/images/aperture-study-cover.webp')"
+        :alt="zh ? '三层弯曲金属叶片围绕轴心，分别反射冷蓝与铜色的面光源。' : 'Three layers of curved metal vanes reflecting blue and copper light around a central hub.'"
+        width="2400" height="1000" fetchpriority="high">
       <div class="cover-inner measure">
         <a class="version" :href="local('/guide/whats-new-0.4')">
           <span class="version-mark" aria-hidden="true"></span>
@@ -41,8 +37,6 @@ const versionLabel = computed(() => {
       </a>
     </header>
 
-    <HomeShowcases />
-
     <section class="inside measure" aria-labelledby="inside-title">
       <div class="inside-lead">
         <h2 id="inside-title">{{ zh ? '0.4 新特性' : 'What’s new in 0.4' }}</h2>
@@ -56,6 +50,8 @@ const versionLabel = computed(() => {
       </div>
     </section>
 
+    <HomeShowcases />
+
     <section class="start measure" aria-labelledby="start-title">
       <div class="start-copy">
         <h2 id="start-title">{{ zh ? '渲染第一帧' : 'Render your first frame' }}</h2>
@@ -67,10 +63,6 @@ const versionLabel = computed(() => {
           <a class="text-link" :href="local('/guide/python')">{{ zh ? 'Python 绑定' : 'Python bindings' }}</a>
         </div>
       </div>
-      <a class="orrery" :href="gallery + '?example=myth_orrery'" target="_self">
-        <HeroVideo />
-        <span>{{ zh ? '体验 Myth Orrery' : 'Play Myth Orrery' }}</span>
-      </a>
     </section>
   </main>
 </template>
@@ -107,7 +99,7 @@ const versionLabel = computed(() => {
   background: linear-gradient(90deg, #101118ba, #10111838 45%, transparent 67%);
 }
 .cover-inner { padding-block: clamp(48px, 4.8vw, 84px) clamp(54px, 5vw, 88px); }
-.version, .art-credit, .topic-feature, .orrery span {
+.version, .art-credit, .topic-feature {
   font-family: var(--vp-font-family-mono);
   font-size: .8rem;
   font-weight: 550;
@@ -134,7 +126,7 @@ const versionLabel = computed(() => {
 .secondary:hover { background: #34343c; }
 .art-credit { position: absolute; right: 2.5%; bottom: 16px; padding: 2px 8px; color: #ede7eb; background: #101118bd; font-size: .75rem; }
 .art-credit:hover { text-decoration: underline; text-underline-offset: 3px; }
-.inside { display: grid; grid-template-columns: .82fr 1.18fr; gap: 7%; padding: clamp(48px, 6vw, 88px) 0; border-top: 1px solid var(--vp-c-divider); }
+.inside { display: grid; grid-template-columns: .82fr 1.18fr; gap: 7%; padding: clamp(40px, 5vw, 76px) 0; }
 .release-home h2 { margin: 0; font-size: clamp(2rem, 3.85vw, 3.8rem); font-weight: 600; line-height: 1.08; letter-spacing: -.05em; }
 .start-copy p { color: var(--vp-c-text-2); max-width: 39ch; line-height: 1.65; margin: 18px 0; }
 .inside-lead .text-link { display: inline-block; margin-top: 16px; }
@@ -142,15 +134,15 @@ const versionLabel = computed(() => {
 .topic { padding: 18px 0; display: flex; align-items: baseline; gap: 18px; justify-content: space-between; border-bottom: 1px solid var(--vp-c-divider); }
 .topic:first-child { padding-top: 0; }
 .topic h3 { font-weight: 620; font-size: clamp(1.12rem, 1.65vw, 1.45rem); line-height: 1.35; letter-spacing: -.025em; }
-.topic:hover h3, .orrery:hover span { color: var(--accent); text-decoration: underline; text-underline-offset: 4px; }
+.topic:hover h3 { color: var(--accent); text-decoration: underline; text-underline-offset: 4px; }
 .topic-feature { flex-shrink: 0; color: var(--accent); }
-.start { position: relative; display: grid; grid-template-columns: 1fr minmax(180px, 26%); align-items: center; gap: 5%; background: var(--vp-c-bg-soft); border: 1px solid var(--vp-c-divider); border-radius: 10px; padding: clamp(24px, 4vw, 60px); margin-bottom: 60px; }
+.start { background: var(--vp-c-bg-soft); border: 1px solid var(--vp-c-divider); border-radius: 10px; padding: clamp(24px, 4vw, 60px); margin-bottom: 60px; }
 .start-copy { min-width: 0; }
 .start-copy p { max-width: 54ch; }
 .start pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--vp-c-bg); padding: 13px 16px; border-left: 3px solid var(--accent); font-size: .9rem; line-height: 1.6; }
 .resource-links { gap: 10px 22px; margin-top: 18px; }
-.orrery { display: block; position: relative; text-align: center; }
-.orrery span { display: block; color: var(--vp-c-text-2); }
+
+
 .release-home a:focus-visible { outline: 3px solid #ef825a; outline-offset: 4px; }
 @media (max-width: 740px) {
   .cover-art { height: 62%; object-position: 79% 32%; }
@@ -163,8 +155,7 @@ const versionLabel = computed(() => {
   .actions { margin-top: 20px; }
   .art-credit { top: 10px; right: 10px; bottom: auto; }
   .inside { grid-template-columns: 1fr; gap: 30px; }
-  .start { grid-template-columns: 1fr; }
-  .orrery { width: min(200px, 72%); margin: 22px auto 0; }
+
 }
 @media (max-width: 380px) {
   .topic { display: block; }

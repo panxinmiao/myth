@@ -2,8 +2,6 @@
 
 `terrain_showcase` 展示一张 512 × 512 米的杉林河谷，包含多层 PBR 地表、山脊、林道、河床和石桥。地形、树石草蕨和线性几何分别流送。可在原生窗口飞行或以第三人称角色探索，也可导出地图交给 Myth Editor 编辑。
 
-![Cedar Crossing 杉林河谷](/images/terrain-forest-after.png)
-
 ## 打开已有原生地图
 
 从仓库根目录运行，将示例路径换成完整地图目录中的 `.mythscene`。已有地图包可以直接打开，所需资源通过相对引用加载。

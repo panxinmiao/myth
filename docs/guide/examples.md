@@ -8,8 +8,6 @@ description: Run Myth’s portrait, glass, lighting, Gaussian and terrain scenes
 
 ## Aperture Study {#aperture-study}
 
-![Curved metal vanes illuminated by warm and cool rectangular lights](/images/aperture-study-macro.webp)
-
 Use Python 3.10 or newer. The `cover` and `macro` views export PNGs at 2400 × 1000 and 1920 × 1080 respectively.
 
 ```sh
@@ -28,7 +26,7 @@ python bindings/python/examples/aperture_study.py --view macro --output aperture
 cargo run --locked --release -p showcase --bin showcase
 ```
 
-The coastal portrait is a Myth render of [CuteGirl G1 by tcube](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b) from the 0.3.0 README, cropped and re-encoded for the site. The model and portrait use [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The HDRI is [Blouberg Sunrise 2 by Greg Zaal, Poly Haven (CC0)](https://polyhaven.com/a/blouberg_sunrise_2).
+The showcase uses [CuteGirl G1 by tcube](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b), licensed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The HDRI is [Blouberg Sunrise 2 by Greg Zaal, Poly Haven (CC0)](https://polyhaven.com/a/blouberg_sunrise_2).
 
 ## Prism Folio {#prism-folio}
 
@@ -48,7 +46,7 @@ A GPU compute pass drives 2,048 local lights on desktop and 512 in compact views
 cargo run --locked --release -p showcase --bin lumen_tides
 ```
 
-For the homepage view, select **Tide** (**1**) and **The current** (**V**), with bloom enabled. The frame is at 4.75 seconds. **Space** pauses the 12-second loop. **L** switches local lighting on and off.
+To compare local lighting, select **Tide** (**1**) and **The current** (**V**), with bloom enabled. Press **Space** at 4.75 seconds to pause the 12-second loop. **L** switches local lighting on and off.
 
 The architecture and materials use CC0-1.0. The studio HDR uses MIT or Apache-2.0.
 

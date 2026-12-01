@@ -4,7 +4,6 @@
 .DESCRIPTION
     Each scene maintains a small Rust adapter; frame rendering and encoding are shared.
     Outputs go to target/showcase-media/<Scene> unless -OutputDirectory is supplied.
-    -Homepage explicitly writes docs/public/media/demo.webm and docs/public/images/hero.*.
     -SkipRender requires matching capture manifests, settings and source/asset hashes.
 #>
 [CmdletBinding()]
@@ -13,7 +12,6 @@ param(
     [ValidatePattern('^([a-z][a-z0-9_-]*)?$')][string]$Preset = '',
     [switch]$SkipRender,
     [switch]$Opaque,
-    [switch]$Homepage,
     [string]$OutputDirectory,
     [string]$CaptureDirectory,
     [string]$Ffmpeg = 'ffmpeg',
@@ -78,7 +76,6 @@ function Read-Capture([string]$Directory, [bool]$Transparent, [double]$StartTime
 
 Push-Location $repoRoot
 try {
-    if ($Homepage -and $OutputDirectory) { throw 'Use either -Homepage or -OutputDirectory.' }
     $ffmpegCmd = Get-Command $Ffmpeg -CommandType Application -ErrorAction SilentlyContinue
     if (-not $ffmpegCmd) { throw 'FFmpeg is required. Add it to PATH or pass -Ffmpeg <executable>.' }
     $ffmpegPath = $ffmpegCmd.Source
@@ -125,20 +122,11 @@ try {
         throw 'The animation and cover were captured from different sources; render again.'
     }
 
-    # Validate both captures completely before replacing any public output.
-    if ($Homepage) {
-        $mediaDir = Join-Path $repoRoot 'docs/public/media'
-        $imagesDir = Join-Path $repoRoot 'docs/public/images'
-        New-Item -ItemType Directory -Force -Path $mediaDir, $imagesDir | Out-Null
-        $webm = Join-Path $mediaDir 'demo.webm'
-        $posterDst = Join-Path $imagesDir 'hero.png'
-        $coverDst = Join-Path $imagesDir 'hero.jpg'
-    } else {
-        New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
-        $webm = Join-Path $OutputDirectory 'loop.webm'
-        $posterDst = Join-Path $OutputDirectory 'poster.png'
-        $coverDst = Join-Path $OutputDirectory 'cover.jpg'
-    }
+    # Validate both captures before replacing the encoded bundle.
+    New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+    $webm = Join-Path $OutputDirectory 'loop.webm'
+    $posterDst = Join-Path $OutputDirectory 'poster.png'
+    $coverDst = Join-Path $OutputDirectory 'cover.jpg'
     & $ffmpegPath -hide_banner -loglevel warning -y -framerate $Fps `
         -i (Join-Path $framesDir 'frame_%04d.png') -frames:v $frameCount `
         -c:v libvpx-vp9 -pix_fmt yuva420p -b:v 0 -crf 33 -deadline good -cpu-used 3 `

@@ -6,9 +6,7 @@ Myth supports glTF animation and PBR materials, and can render inside a host app
 
 [What's new in 0.4](https://panxinmiao.github.io/myth/guide/whats-new-0.4) · [Documentation](https://panxinmiao.github.io/myth/) · [WebGPU gallery](https://panxinmiao.github.io/myth/gallery/) · [Rust examples](examples/) · [简体中文](README_zh.md)
 
-[![Coastal light catches the cheek and dark hair of the Cute Girl portrait](docs/public/images/cute-girl-coast.webp)](https://panxinmiao.github.io/myth/gallery/?example=showcase)
-
-[Open the portrait](https://panxinmiao.github.io/myth/gallery/?example=showcase) to compare skin shading under three lighting presets. Myth render of [CuteGirl G1 by tcube](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b) · [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) · [HDRI by Greg Zaal, Poly Haven](https://polyhaven.com/a/blouberg_sunrise_2).
+[![Aperture Study rendered with Myth](docs/public/images/aperture-study-cover.webp)](bindings/python/examples/aperture_study.py)
 
 ## Run the 0.4 release candidate
 
@@ -22,17 +20,11 @@ To explore the editor preview, run `cargo run --locked --release -p myth_editor`
 
 ## Scenes rendered with Myth
 
-| [Aperture Study · area lights on metal](bindings/python/examples/aperture_study.py) | [Prism Folio · glass refraction](https://panxinmiao.github.io/myth/gallery/?example=prism_folio) |
-| --- | --- |
-| ![Blue and copper highlights trace three rows of curved metal vanes](docs/public/images/aperture-study-macro.webp) | ![Three glass pages bend the lines of a patterned backdrop](docs/public/images/prism-folio-glass.webp) |
+- [Aperture Study · area lights on metal](bindings/python/examples/aperture_study.py) · [Prism Folio · glass refraction](https://panxinmiao.github.io/myth/gallery/?example=prism_folio)
+- [Lumen Tides](demo_apps/showcase/scenes/lumen_tides/) · [Bistro Night](demo_apps/showcase/scenes/bistro/)
+- [Memory Grove](demo_apps/showcase/scenes/memory_grove/) · [Cedar Crossing](examples/terrain_showcase.rs)
 
-| [Lumen Tides](demo_apps/showcase/scenes/lumen_tides/) | [Bistro Night](demo_apps/showcase/scenes/bistro/) |
-| --- | --- |
-| ![Turquoise light crosses porcelain arches above a winding bridge](docs/public/images/lumen-tides-current.webp) | ![A blue scooter outside a café lit by shop windows and overhead string lights](docs/public/images/bistro-corner.webp) |
-
-| [Memory Grove](demo_apps/showcase/scenes/memory_grove/) | [Cedar Crossing](examples/terrain_showcase.rs) |
-| --- | --- |
-| ![A teal Gaussian canopy over a sculpted mesh trunk](docs/public/images/showcase-memory-grove.webp) | ![A stone bridge over the river in a wooded valley](docs/public/images/showcase-cedar-crossing.webp) |
+[Open the portrait](https://panxinmiao.github.io/myth/gallery/?example=showcase) to compare skin shading under three lighting presets. The scene uses [CuteGirl G1 by tcube](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b) · [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) · [HDRI by Greg Zaal, Poly Haven](https://polyhaven.com/a/blouberg_sunrise_2).
 
 [Run the examples](https://panxinmiao.github.io/myth/guide/examples)
 

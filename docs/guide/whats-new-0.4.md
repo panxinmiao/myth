@@ -9,15 +9,11 @@ Release candidate `0.4.0-rc.1`.
 
 ## Light a Gaussian canopy and a mesh trunk together
 
-![A teal Gaussian canopy on a mesh trunk over a basalt tray in Myth's Memory Grove scene](/images/showcase-memory-grove.webp)
-
 Memory Grove combines a mesh trunk with oriented Gaussian foliage. Both can cast and receive shadows.
 
 The experimental Gaussian renderer supports lighting and shadow casting per instance. Large datasets can use MGS or Streamed SOG to bring finer pages into memory as a camera approaches. Packed MGS uses HTTP Range requests and verifies the fetched ranges against its index. A pre-release Gaussian Package can pair an MGS visual with an MCS collision stream, so an application can request collision coverage independently of visual detail. [Run Memory Grove](./examples#memory-grove) · [Gaussian streaming](../advanced/3dgs-streaming) · [Collision streams](../architecture/myth-collision-stream)
 
 ## Walk across a streamed valley
-
-![The stone bridge, river and wooded slopes in Myth's Cedar Crossing terrain scene](/images/showcase-cedar-crossing.webp)
 
 Cedar Crossing uses a 512 × 512 metre terrain dataset. The native terrain preview streams cooked pages by camera demand and exposes surface and collision queries for character controllers.
 

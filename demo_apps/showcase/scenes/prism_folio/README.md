@@ -54,7 +54,7 @@ The output contains `frame_0000.png` and a `capture.json` manifest. Use `--prese
 .\scripts\build-hero-video.ps1 -Scene prism_folio -Preset day -Opaque -Size 1024
 ```
 
-This produces `loop.webm`, `poster.png` and `cover.jpg` under `target/showcase-media/prism_folio`. It leaves the current documentation homepage media in place. See the [shared media workflow](../../../../scripts/README-showcase-media.md) for options and manifest validation. Captures from before the adapter and rig moved into this package need fresh rendering before `-SkipRender` can reuse them.
+This produces `loop.webm`, `poster.png` and `cover.jpg` under `target/showcase-media/prism_folio`. See the [shared media workflow](../../../../scripts/README-showcase-media.md) for options and manifest validation. Captures from before the adapter and rig moved into this package need fresh rendering before `-SkipRender` can reuse them.
 
 ## Assets and authoring
 

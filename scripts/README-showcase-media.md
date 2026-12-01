@@ -21,17 +21,16 @@ The script captures one complete animation loop, a poster and an opaque cover. D
 | `-Warmup` | Number of GPU/history warmup frames; defaults to 16. |
 | `-CaptureDirectory` | Override raw captures, normally `target/showcase-captures/<Scene>/{frames,cover}`. |
 | `-OutputDirectory` | Override encoded bundle location, normally `target/showcase-media/<Scene>`. |
-| `-Homepage` | Explicitly replace `docs/public/media/demo.webm` and `docs/public/images/hero.{png,jpg}`. Cannot be combined with `-OutputDirectory`. |
 | `-Ffmpeg` | Executable name or full path when FFmpeg is absent from `PATH`. |
 | `-SkipRender` | Re-encode matching existing captures. |
 
-Prism Folio uses an opaque optical stage so the glass has a backdrop to refract. Its bundle stays separate from the site's Orrery hero:
+Prism Folio uses an opaque optical stage so the glass has a backdrop to refract:
 
 ```powershell
 .\scripts\build-hero-video.ps1 -Scene prism_folio -Preset day -Opaque -PosterTime 1.5
 ```
 
-Capture the architectural or hybrid Gaussian scene without replacing homepage media:
+Capture the architectural or hybrid Gaussian scene:
 
 ```powershell
 .\scripts\build-hero-video.ps1 -Scene lantern_court -Opaque -PosterTime 6
@@ -40,12 +39,6 @@ Capture the architectural or hybrid Gaussian scene without replacing homepage me
 ```
 
 The script enables the `3dgs` Cargo feature automatically for Memory Grove. When invoking `hero_capture` directly, build or run it with `--features 3dgs`. Lumen Tides automatically enables `gltf-meshopt`; pass `--features gltf-meshopt` when invoking its capture directly. Other scenes do not require Gaussian support.
-
-For example, replace the documentation homepage media:
-
-```powershell
-.\scripts\build-hero-video.ps1 -Scene myth_orrery -Homepage -Size 1024 -PosterTime 1.5
-```
 
 Use the same scene, preset, size, FPS, background, warmup and sampled poster time with `-SkipRender`. The encoder validates **both** `capture.json` manifests before replacing any outputs: schema, scene, settings, complete loop/frame inventory, and SHA-256 hashes of the capture code, adapter, shared rig and runtime assets. Changing only `-OutputSize` or the output destination does not require recapturing. Old manifests without this provenance are rejected. This check covers the listed capture inputs; after changes to engine internals, render fresh captures as well.
 
@@ -58,6 +51,6 @@ Transparent output uses VP9 WebM alpha with a PNG fallback for reduced motion an
 1. Add `demo_apps/showcase/scenes/<scene>/capture.rs`, following [Myth Orrery's adapter](../demo_apps/showcase/scenes/myth_orrery/capture.rs). Reuse the adjacent `rig.rs` and list every additional source file under its current repository path in `SOURCE_FILES`; list runtime assets relative to `examples/assets/` in `ASSET_FILES`.
 2. Implement `prepare`: load the assets with a bounded timeout, create the scene, apply its named preset/background, and pose it at the requested time. Animation-only adapters may return the finite positive loop duration. Procedural adapters return a `CaptureScene` containing that duration and an `update` callback which applies absolute sample time. The capture driver calls this callback before `Engine::update(dt)`; warmup holds the starting pose. A GPU-driven scene can additionally supply `render: Some(...)` to run the same RDG injection as its viewer; `None` retains standard engine rendering. Do not use wall-clock time or advance motion inside rendering.
 3. Register the module and its source-input/prepare branches in [hero_capture.rs](../examples/hero_capture.rs). Update its help/available-scenes text and the script's default preset selection. Register the interactive binary and gallery entry in the [showcase package](../demo_apps/showcase/Cargo.toml), including any scene-specific feature requirement. No per-scene FFmpeg script is needed.
-4. Verify a small capture and encode using that scene's preset and background; inspect the first frame and confirm `-SkipRender` accepts the unchanged bundle and rejects changed settings. Use `-Homepage` only when that scene should become the site's hero.
+4. Verify a small capture and encode using that scene's preset and background; inspect the first frame and confirm `-SkipRender` accepts the unchanged bundle and rejects changed settings.
 
 The compatibility command `cargo run --release --example hero_capture -- --scene myth_orrery ...` remains available for individual frames and non-square captures. `--help` describes its options; `HERO_SCENE` extends the existing `HERO_*` environment variable support. The original character showcase remains an independent viewer and does not currently register a headless capture adapter.

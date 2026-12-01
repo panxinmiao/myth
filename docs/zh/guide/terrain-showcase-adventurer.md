@@ -2,10 +2,6 @@
 
 `terrain_showcase --play` 可以加载本地准备的 Erika Archer、Traveler 或其他符合约定的 GLB。角色按 `--character PATH`、默认 Erika 路径、默认 Traveler 路径的顺序选择。原始素材和派生角色资源按来源条款在本地准备。 [角色路径和默认动画名称](./terrain-showcase#角色行走与碰撞)
 
-![Erika Archer 在 Cedar Crossing 的引擎画面](/images/terrain-erika-adventurer.png)
-
-<video controls playsinline preload="metadata" src="/videos/terrain-erika-brisk-locomotion.mp4" style="width: 100%"></video>
-
 ## 准备 Erika Archer
 
 从 Mixamo 获取同一 Erika Archer 角色的 Idle、Walk 和 Run。若需要完整跳跃，再准备 Jump 和 Falling Idle。下载时选择 With Skin，使准备脚本能核对静止姿态和绑定矩阵。 [Mixamo 角色搜索](https://www.mixamo.com/#/?page=1&query=erika&type=Character) · [Adobe Mixamo 常见问题](https://helpx.adobe.com/creative-cloud/faq/mixamo-faq.html)
@@ -26,6 +22,8 @@ python scripts/prepare-terrain-showcase-mixamo.py --manifest .local-showcase/mix
 
 地面动画随实际水平速度和步幅更新，起跳与落地按配置的源片段时长播放。角色位置和碰撞由胶囊控制器决定。若有与 GLB 匹配的 `foot-contact.json`，示例可在动画求值后对模型根做有界的竖直视觉修正。坡面上的局部鞋底接触取决于姿态与地形，脚部 IK 需要应用另行接入。
 
+在角色模式下，按住 `W` 行走，轻按 `Shift` 切换跑步。如果配置了六个动作，再按 `Space` 检查起跳、空中与落地的衔接。
+
 ## 可选 Sintel 角色
 
 Sintel 配方使用 Blender Foundation / Durian 团队的模型（CC BY 3.0）、Sintel The Game 的纹理与静止骨架（游戏适配采用 MIT）、Quaternius / Gonzalo Furnier 的动作（CC0）。许可与来源清单随本地导出保留。
@@ -34,7 +32,3 @@ Sintel 配方使用 Blender Foundation / Durian 团队的模型（CC BY 3.0）�
 python scripts/prepare-terrain-showcase-sintel.py --blender "<Blender 5.2.1 executable>" --output-dir .local-showcase/characters/sintel-adventurer
 cargo run --release --example terrain_showcase --features terrain,scene-io -- --map .local-showcase/maps/CedarCrossing/CedarCrossing.mythscene --play --character .local-showcase/characters/sintel-adventurer/Sintel-adventurer.glb
 ```
-
-![Sintel 的角色预览](/images/terrain-sintel-adventurer.png)
-
-![Sintel 在地形场景中的跑步姿态](/images/terrain-sintel-running.png)

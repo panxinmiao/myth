@@ -9,15 +9,11 @@ description: 在 Myth 0.4 候选版中体验高斯与网格的光影、流式地
 
 ## 让网格树干与高斯树冠共享光影
 
-![Myth 渲染的 Memory Grove，青绿色高斯树冠与网格树干立在玄武岩展台上](/images/showcase-memory-grove.webp)
-
 Memory Grove 将网格树干与定向高斯树冠组合在同一场景中，两者均可投射和接收阴影。
 
 实验性的高斯渲染器支持按实例开启光照与阴影投射。对于更大的场景，MGS 和 Streamed SOG 支持随相机接近载入更精细的数据页。Packed MGS 通过 HTTP Range 请求所需字节，再按索引校验数据。预发布的 Gaussian Package 可将 MGS 视觉资产与 MCS 碰撞流绑定，让应用独立请求所需区域的碰撞数据。[运行 Memory Grove](./examples#memory-grove) · [高斯数据流式加载](../advanced/3dgs-streaming) · [碰撞流](../architecture/myth-collision-stream)
 
 ## 穿过按需加载的杉林河谷
-
-![Myth 渲染的杉林河谷，石桥跨过河流，两岸是长满树木的山坡](/images/showcase-cedar-crossing.webp)
 
 杉林河谷使用 512 × 512 米的地形数据集。原生地形预览按相机需求加载烘焙后的数据页，并为角色控制器提供地表与碰撞查询。
 

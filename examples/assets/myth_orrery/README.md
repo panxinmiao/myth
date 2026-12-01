@@ -1,6 +1,6 @@
 # Myth Orrery
 
-An original mechanical artifact for Myth Engine: porcelain shells surround a blue energy core, with rotating brass gimbals, midnight enamel, engraved indices and a basalt pedestal. Its silhouette and 12-second motion form the Myth Orrery showcase and documentation homepage hero, alongside the separately retained character showcase.
+An original mechanical artifact for Myth Engine: porcelain shells surround a blue energy core, with rotating brass gimbals, midnight enamel, engraved indices and a basalt pedestal. Its silhouette and 12-second motion form the Myth Orrery showcase.
 
 All geometry, glyphs, materials and the studio HDR were authored procedurally in Blender for Myth. No third-party model or environment downloads are required. These runtime assets use the repository's **MIT OR Apache-2.0** licensing; see [LICENSE-MIT](../../../LICENSE-MIT) and [LICENSE-APACHE](../../../LICENSE-APACHE).
 
@@ -21,4 +21,4 @@ cargo run --release --example hero_capture -- `
     --size 1024 --frames 1 --opaque --time 1.5 --output target/orrery_qa
 ```
 
-Myth supplies the final camera, lighting and color treatment through the [shared Orrery scene configuration](../../../demo_apps/showcase/scenes/myth_orrery/rig.rs). The scene uses PBR coatings and anisotropy, a small transmissive crystal, direct shadows, IBL, SSAO and restrained bloom. SSR, SSGI and subsurface scattering are disabled. See the [showcase instructions](../../../demo_apps/showcase/scenes/myth_orrery/README.md) for interaction, web builds and homepage media. This asset directory stays in `examples/assets/` to preserve shared gallery URLs while scene code lives in the showcase package.
+Myth supplies the final camera, lighting and color treatment through the [shared Orrery scene configuration](../../../demo_apps/showcase/scenes/myth_orrery/rig.rs). The scene uses PBR coatings and anisotropy, a small transmissive crystal, direct shadows, IBL, SSAO and restrained bloom. SSR, SSGI and subsurface scattering are disabled. See the [showcase instructions](../../../demo_apps/showcase/scenes/myth_orrery/README.md) for interaction, web builds and capturing the scene. This asset directory stays in `examples/assets/` to preserve shared gallery URLs while scene code lives in the showcase package.

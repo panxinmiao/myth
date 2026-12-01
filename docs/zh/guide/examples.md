@@ -8,8 +8,6 @@ description: 运行 Myth 的角色肖像、玻璃折射、灯光、高斯和地�
 
 ## Aperture Study · 光阑习作 {#aperture-study}
 
-![冷暖色矩形灯照亮三圈弯曲的金属叶片](/images/aperture-study-macro.webp)
-
 使用 Python 3.10 或更新版本。`cover` 和 `macro` 机位分别输出 2400 × 1000 和 1920 × 1080 的 PNG。
 
 ```sh
@@ -28,7 +26,7 @@ python bindings/python/examples/aperture_study.py --view macro --output aperture
 cargo run --locked --release -p showcase --bin showcase
 ```
 
-海岸肖像取自 0.3.0 README，由 Myth 渲染，本次为网页重新裁切并编码。模型为 [tcube 的 CuteGirl G1](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b)，肖像沿用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)。HDR 环境采用 [Greg Zaal 的 Blouberg Sunrise 2，来自 Poly Haven（CC0）](https://polyhaven.com/a/blouberg_sunrise_2)。
+模型为 [tcube 的 CuteGirl G1](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b)，采用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)。HDR 环境采用 [Greg Zaal 的 Blouberg Sunrise 2，来自 Poly Haven（CC0）](https://polyhaven.com/a/blouberg_sunrise_2)。
 
 ## Prism Folio 玻璃书页 {#prism-folio}
 
@@ -48,7 +46,7 @@ GPU 计算通道在桌面视口驱动 2,048 盏局部光源，小视口使用 51
 cargo run --locked --release -p showcase --bin lumen_tides
 ```
 
-复现首页机位时，按 **1** 选择 **Tide**，按 **V** 切换到 **The current**，开启泛光。截图取自 12 秒循环的第 4.75 秒。按**空格**暂停，按 **L** 开关局部光照。
+要对比局部光照，按 **1** 选择 **Tide**，按 **V** 切换到 **The current**，开启泛光。在 12 秒循环的第 4.75 秒按**空格**暂停，按 **L** 开关局部光照。
 
 建筑和材质采用 CC0-1.0 许可，摄影棚 HDR 采用 MIT 或 Apache-2.0 许可。
 

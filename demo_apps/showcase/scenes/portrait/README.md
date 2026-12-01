@@ -11,4 +11,4 @@ cargo xtask build-app showcase --release
 
 Serve `dist` and open `/gallery/showcase/` to view the WebGPU version. Drag to orbit and use the lighting preset buttons to change the look.
 
-[Myth Orrery](../myth_orrery/README.md) is a separate original showcase at `/gallery/myth_orrery/`; it also supplies the current documentation homepage hero. The regular full gallery build discovers all five scene entries from the shared package's Cargo metadata and builds a separate WASM module for each. The shorter `cargo run -p showcase --release` command still selects this portrait by default.
+[Myth Orrery](../myth_orrery/README.md) is a separate original showcase at `/gallery/myth_orrery/`. The regular full gallery build discovers all five scene entries from the shared package's Cargo metadata and builds a separate WASM module for each. The shorter `cargo run -p showcase --release` command still selects this portrait by default.

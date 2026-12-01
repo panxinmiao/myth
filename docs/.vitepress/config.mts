@@ -5,7 +5,7 @@ import { version } from '../../package.json'
 
 const GITHUB_REPO = 'https://github.com/panxinmiao/myth'
 const SITE_URL = process.env.DOCS_SITE_URL ?? 'https://panxinmiao.github.io/myth/'
-const SOCIAL_IMAGE_URL = new URL('images/myth-040-social.jpg', SITE_URL).href
+const SOCIAL_IMAGE_URL = new URL('images/hero.jpg', SITE_URL).href
 // Temporary presentation builds do not change the published engine version.
 const SHOWCASE = process.env.DOCS_SHOWCASE === '1'
 

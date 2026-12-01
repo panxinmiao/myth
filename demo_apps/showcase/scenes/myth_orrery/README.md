@@ -4,7 +4,7 @@ Myth Engine's original hero scene combines porcelain, brass, enamel and a lumino
 
 The [asset directory](../../../../examples/assets/myth_orrery/README.md) contains the runtime GLB, original HDR and asset metadata. The editable Blender project and generation script are retained locally outside Git. Every model component and environment is authored for this scene; no third-party model downloads are needed.
 
-The original [character showcase](../portrait/README.md) remains available as a separate viewer. Both belong to the [showcase package](../../README.md), with independent binaries and WASM modules. Both entries are included by the regular full gallery build; this scene supplies the documentation homepage hero.
+The original [character showcase](../portrait/README.md) remains available as a separate viewer. Both belong to the [showcase package](../../README.md), with independent binaries and WASM modules. The regular full gallery build includes both entries.
 
 ## Run locally
 
@@ -34,7 +34,7 @@ python -m http.server 8767 --bind 127.0.0.1 --directory dist
 
 The application is written to `dist/gallery/myth_orrery`. Open [the local showcase](http://127.0.0.1:8767/gallery/myth_orrery/) in a WebGPU-capable browser. Serve the whole `dist` directory so the shared `dist/gallery/assets` URLs resolve. These commands create and serve a local build; they do not publish a deployment.
 
-## Capture and homepage media
+## Capture scene media
 
 The [scene capture adapter](capture.rs) reuses the viewer's rig. Render one opaque frame through the shared capture command:
 
@@ -51,10 +51,6 @@ Generate a scene-specific media bundle with Rust and FFmpeg installed:
 .\scripts\build-hero-video.ps1 -Scene myth_orrery -Size 1024 -PosterTime 1.5
 ```
 
-This writes `loop.webm`, `poster.png` and `cover.jpg` under `target/showcase-media/myth_orrery`. Add `-Opaque` to keep the stage background in the video and poster. To explicitly replace the documentation homepage media:
+This writes `loop.webm`, `poster.png` and `cover.jpg` under `target/showcase-media/myth_orrery`. Add `-Opaque` to keep the stage background in the video and poster.
 
-```powershell
-.\scripts\build-hero-video.ps1 -Scene myth_orrery -Homepage -Size 1024 -PosterTime 1.5
-```
-
-Only `-Homepage` selects `docs/public/media/demo.webm`, `docs/public/images/hero.png` and `docs/public/images/hero.jpg`. `-SkipRender` validates both animation and cover manifests, including source/asset hashes and requested settings, before encoding. Captures from before the scene-package move or without current provenance must be rendered again. See the [shared media workflow](../../../../scripts/README-showcase-media.md) for output paths and adding another scene adapter. All these images are rendered by Myth; Blender authoring files are maintained separately on the local machine.
+`-SkipRender` validates both animation and cover manifests, including source/asset hashes and requested settings, before encoding. Captures from before the scene-package move or without current provenance must be rendered again. See the [shared media workflow](../../../../scripts/README-showcase-media.md) for output paths and adding another scene adapter. All these images are rendered by Myth; Blender authoring files are maintained separately on the local machine.
