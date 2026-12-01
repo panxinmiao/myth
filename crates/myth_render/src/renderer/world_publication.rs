@@ -213,6 +213,7 @@ impl ScenePublisher {
                 });
                 self.sources.len() - 1
             });
+        let resident_domain_count = self.sources.len().try_into().unwrap_or(u32::MAX);
         let source = &mut self.sources[index];
         if let Some(world) = &source.world
             && world.frame_id() == frame.id()
@@ -231,7 +232,7 @@ impl ScenePublisher {
         }
         let previous = source.world.take().map(|world| world.0.scene.cursor());
         let started = profile.then(web_time::Instant::now);
-        let (scene, cursor) = OwnedRenderScene::capture_retained(
+        let (mut scene, cursor) = OwnedRenderScene::capture_retained(
             frame,
             &mut source.scene,
             assets,
@@ -239,6 +240,7 @@ impl ScenePublisher {
             previous,
         )
         .map_err(myth_core::Error::General)?;
+        scene.extraction_stats.resident_domain_count = resident_domain_count;
         let rows_done = profile.then(web_time::Instant::now);
         let companions = scene.capture_transparent_companions(assets, requests);
         let companions_done = profile.then(web_time::Instant::now);
@@ -256,7 +258,7 @@ impl ScenePublisher {
         let assets_done = profile.then(web_time::Instant::now);
         let skins = source.skins.capture(frame, source.selection.skeletons());
         let measurement = profile.then(|| {
-            let stats = source.scene.owned_capture_stats();
+            let stats = &scene.extraction_stats;
             OwnedViewCaptureProfile {
                 scene_rows: rows_done.unwrap().duration_since(started.unwrap()),
                 companions: companions_done.unwrap().duration_since(rows_done.unwrap()),

@@ -5329,7 +5329,8 @@ impl<'a> FrameComposer<'a> {
                     let _ = acknowledger.acknowledge_if_published(
                         self.ctx.persistent_buffer_registry,
                         &probe,
-                        gpu_scene_live_submission,
+                        gpu_scene_live_submission
+                            .then(|| self.ctx.attempt_time.started_at.elapsed()),
                     );
                 } else {
                     log::error!("submitted GPU Scene publication probe lost its acknowledger");

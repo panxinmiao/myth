@@ -554,6 +554,7 @@ pub struct FrameTime {
 #[derive(Clone, Copy)]
 pub(crate) struct RenderAttemptTime {
     pub(crate) tick: u64,
+    pub(crate) started_at: web_time::Instant,
     pub(crate) residency_seconds: f64,
 }
 
@@ -899,6 +900,7 @@ impl<'r> ExtractedView<'r> {
 struct PreparedView {
     camera: RenderCamera,
     packet: OwnedViewSnapshot,
+    extracted_world: bool,
     #[cfg(feature = "terrain")]
     terrain: Option<crate::terrain::TerrainFrameSnapshot>,
 }
@@ -1077,10 +1079,19 @@ impl RendererState {
 }
 
 fn render_world_snapshot(
-    hierarchy_stats: myth_scene::TransformUpdateStats,
-    mutation_journal_bytes: usize,
-    render_world_stats: crate::graph::render_world::RenderWorldSyncStats,
+    extracted_world: Option<&RenderWorldFrame>,
+    installed: &crate::graph::render_world::RenderWorldSyncStats,
 ) -> RdgRenderWorldSnapshot {
+    // Charge extraction once. Views consuming an existing publication report
+    // their own installation, including any recovery after missing a delta.
+    let (render_world_stats, hierarchy_stats, mutation_journal_bytes) = match extracted_world {
+        Some(world) => (
+            &world.0.scene.extraction_stats,
+            world.0.hierarchy,
+            world.0.mutation_journal_bytes,
+        ),
+        None => (installed, Default::default(), 0),
+    };
     let retained_bytes = render_world_stats
         .retained_bytes
         .saturating_add(hierarchy_stats.retained_bytes)
@@ -1110,7 +1121,7 @@ fn render_world_snapshot(
         render_items_relocated: render_world_stats.items_relocated,
         shadow_casters_examined: render_world_stats.shadow_casters_examined,
         shadow_aggregate_rebuilt: render_world_stats.shadow_union_rebuilt,
-        submitted_history_settled: render_world_stats.submitted_history_settled,
+        submitted_history_settled: installed.submitted_history_settled,
         retained_bytes: u64::try_from(retained_bytes).unwrap_or(u64::MAX),
         rebuild_reason: rdg_render_world_rebuild_reason(render_world_stats.full_rebuild_reason),
         ..RdgRenderWorldSnapshot::default()
@@ -1825,6 +1836,7 @@ impl Renderer {
             PreparedView {
                 camera,
                 packet,
+                extracted_world: first,
                 #[cfg(feature = "terrain")]
                 terrain,
             },
@@ -1918,6 +1930,7 @@ impl Renderer {
             PreparedView {
                 camera,
                 packet,
+                extracted_world: false,
                 #[cfg(feature = "terrain")]
                 terrain: None,
             },
@@ -1966,12 +1979,13 @@ impl Renderer {
             attempt,
             prepared.camera,
             &packet.world,
+            prepared.extracted_world,
             packet.render_tick,
             packet.inputs,
             #[cfg(feature = "terrain")]
             prepared.terrain,
             #[cfg(feature = "rdg_bench_support")]
-            (packet.extract_elapsed_ns, None),
+            packet.extract_elapsed_ns,
         );
         ExtractedView(composer)
     }
@@ -1981,13 +1995,11 @@ impl Renderer {
         attempt: crate::graph::composer::ViewAttempt<'r>,
         mut camera: RenderCamera,
         world: &RenderWorldFrame,
+        extracted_world: bool,
         render_tick: u64,
         inputs: SceneInput,
         #[cfg(feature = "terrain")] terrain: Option<crate::terrain::TerrainFrameSnapshot>,
-        #[cfg(feature = "rdg_bench_support")] extraction: (
-            u64,
-            Option<crate::graph::core::RdgExtractPreparation>,
-        ),
+        #[cfg(feature = "rdg_bench_support")] extract_elapsed_ns: u64,
     ) -> FrameComposer<'r> {
         let id = world.frame_id();
         let view = attempt.0.as_deref();
@@ -1997,9 +2009,13 @@ impl Renderer {
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let trace = self.timeline_keys(id, view_key, render_tick);
         let state = self.context.as_mut().expect("validated snapshot target");
+        let started_at = web_time::Instant::now();
         let attempt_time = RenderAttemptTime {
             tick: render_tick,
-            residency_seconds: state.residency_epoch.elapsed().as_secs_f64(),
+            started_at,
+            residency_seconds: started_at
+                .duration_since(state.residency_epoch)
+                .as_secs_f64(),
         };
         state.graph_storage.clear();
         state.settle_view_rebinds();
@@ -2065,19 +2081,18 @@ impl Renderer {
         state
             .rdg_diagnostics
             .record_render_world(render_world_snapshot(
-                world.0.hierarchy,
-                world.0.mutation_journal_bytes,
-                state.render_frame.last_render_world_sync_stats(),
+                extracted_world.then_some(world),
+                &state.render_frame.last_render_world_sync_stats(),
             ));
         #[cfg(feature = "rdg_bench_support")]
         state
             .rdg_diagnostics
-            .record_deferred_extract_elapsed(extraction.0);
+            .record_deferred_extract_elapsed(extract_elapsed_ns);
         #[cfg(feature = "rdg_bench_support")]
-        if let Some(preparation) = extraction.1 {
+        if extracted_world {
             state
                 .rdg_diagnostics
-                .record_extract_preparation(preparation);
+                .record_extract_preparation(world.0.scene.extraction_stats.preparation);
         }
         frame_attempt.hand_off();
         self.compose_view(
@@ -2286,7 +2301,7 @@ impl Renderer {
         };
         #[cfg(feature = "rdg_bench_support")]
         let started = web_time::Instant::now();
-        let (world, _first) = match frame {
+        let (world, extracted_world) = match frame {
             ViewWorld::Published(world) => {
                 if !world.0.namespace.same_namespace(assets) {
                     return None;
@@ -2336,12 +2351,13 @@ impl Renderer {
             attempt,
             camera,
             &world,
+            extracted_world,
             frame_time.frame_count,
             inputs,
             #[cfg(feature = "terrain")]
             None,
             #[cfg(feature = "rdg_bench_support")]
-            (elapsed, _first.then_some(world.0.scene.preparation)),
+            elapsed,
         ))
     }
 
@@ -4182,6 +4198,17 @@ mod tests {
                     .begin_view(&frame, &mut monitor_view, &sample, &assets, time)
                     .unwrap()
                     .render();
+            }
+            if frame_index == 0 {
+                let extracted = observer.latest_rdg_diagnostics().unwrap().render_world();
+                let installed = parent.latest_rdg_diagnostics().unwrap().render_world();
+                assert_eq!(extracted.render_items_added(), 1);
+                assert_eq!(installed.render_items_added(), 0);
+                assert_eq!(installed.hierarchy_nodes_visited(), 0);
+                assert_eq!(
+                    installed.rebuild_reason(),
+                    Some(RdgRenderWorldRebuildReason::ExplicitInvalidation)
+                );
             }
             let pending = frame.mutations();
             assert_eq!(pending.cursor, cursor, "view changed the scene journal");

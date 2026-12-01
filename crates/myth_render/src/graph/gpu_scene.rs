@@ -1417,8 +1417,10 @@ pub(crate) struct GpuSceneTableSetPublicationAcknowledger<'a> {
     batch_quarantine: &'a mut Vec<QuarantinedSlot>,
     batch_reusable: &'a mut Vec<u32>,
     last_table_activity_seconds: &'a mut Option<f64>,
+    recipe_last_used_seconds: &'a mut f64,
+    domain_last_used_seconds: Option<&'a mut f64>,
     unsubmitted_table_since_seconds: &'a mut Option<f64>,
-    activity_seconds: f64,
+    attempt_seconds: f64,
 }
 
 impl GpuSceneTableSetPublicationAcknowledger<'_> {
@@ -1426,7 +1428,7 @@ impl GpuSceneTableSetPublicationAcknowledger<'_> {
         &mut self,
         registry: &PersistentBufferRegistry,
         probe: &GpuSceneTableSetPublicationProbe,
-        used_by_live_submission: bool,
+        live_submission_elapsed: Option<std::time::Duration>,
     ) -> bool {
         if probe.revision != self.revision
             || probe
@@ -1476,8 +1478,14 @@ impl GpuSceneTableSetPublicationAcknowledger<'_> {
         let acknowledged = instance && geometry && material && batch;
         if acknowledged {
             *self.unsubmitted_table_since_seconds = None;
-            if used_by_live_submission {
-                *self.last_table_activity_seconds = Some(self.activity_seconds);
+            if let Some(elapsed) = live_submission_elapsed {
+                // Pipeline preparation can itself take longer than the idle TTL.
+                let now = self.attempt_seconds + elapsed.as_secs_f64();
+                *self.last_table_activity_seconds = Some(now);
+                *self.recipe_last_used_seconds = now;
+                if let Some(domain) = self.domain_last_used_seconds.as_deref_mut() {
+                    *domain = now;
+                }
             }
         }
         acknowledged
@@ -2246,6 +2254,8 @@ impl GpuScene {
             generation,
             initialized: true,
             full_sync_pending: true,
+            last_used_seconds: self.canonical_recipe.last_used_seconds,
+            last_used_serial: self.canonical_recipe.last_used_serial,
             ..Default::default()
         };
         recipe.source_states.resize(
@@ -3432,8 +3442,13 @@ impl GpuScene {
             batch_quarantine: &mut self.batches.quarantined_slots,
             batch_reusable: &mut self.batches.reusable_slots,
             last_table_activity_seconds: &mut self.last_table_activity_seconds,
+            recipe_last_used_seconds: &mut self.canonical_recipe.last_used_seconds,
+            domain_last_used_seconds: self
+                .domains
+                .get_mut(&self.canonical_recipe.scene_id)
+                .map(|domain| &mut domain.last_used_seconds),
             unsubmitted_table_since_seconds: &mut self.unsubmitted_table_since_seconds,
-            activity_seconds: self.residency_clock_seconds,
+            attempt_seconds: self.residency_clock_seconds,
         };
         Ok((plan, acknowledger))
     }
@@ -4494,7 +4509,11 @@ mod tests {
             ));
         }
         registry.commit_batch(&commits).unwrap();
-        assert!(acknowledger.acknowledge_if_published(registry, &probe, true));
+        assert!(acknowledger.acknowledge_if_published(
+            registry,
+            &probe,
+            Some(std::time::Duration::ZERO)
+        ));
         probe
     }
 
@@ -5438,6 +5457,45 @@ mod tests {
             authority.recipe_stats.retained_bytes,
             authority.retained_recipe_bytes
         );
+    }
+
+    #[test]
+    fn active_gpu_recipe_and_tables_age_from_their_last_use() {
+        let mut authority = GpuScene::new();
+        let mut registry = PersistentBufferRegistry::new();
+        let mut scene = extracted_scene([rigid_item_with_assets(1, 10, 20)]);
+        let mut lists = RenderLists::new();
+        authority.maintain_residency(&mut registry, 0.0);
+        let start = 2.0 * GPU_SCENE_DOMAIN_IDLE_TTL_SECONDS;
+        authority.maintain_residency(&mut registry, start);
+
+        // Auto can inspect the recipe before selecting a live GPU family.
+        authority
+            .preflight_multi_bin_scene(&mut scene, 16, 256)
+            .unwrap()
+            .unwrap();
+        let next = start + 0.01;
+        assert!(!authority.maintain_residency(&mut registry, next));
+        preflight_and_commit(&mut authority, &mut scene, next, &mut lists);
+        assert_eq!(authority.recipe_stats().members_examined, 0);
+
+        publish_table_set(&mut authority, &mut registry, &gpu(), 1);
+        let (plan, mut acknowledger) = authority
+            .plan_table_set_with_acknowledger(&mut registry, 2)
+            .unwrap();
+        let elapsed = std::time::Duration::from_secs_f64(2.0 * GPU_SCENE_DOMAIN_IDLE_TTL_SECONDS);
+        assert!(acknowledger.acknowledge_if_published(
+            &registry,
+            &plan.publication_probe,
+            Some(elapsed)
+        ));
+        let submitted = next + elapsed.as_secs_f64();
+        assert!(!authority.maintain_residency(&mut registry, submitted + 0.01));
+        assert!(authority.maintain_residency(
+            &mut registry,
+            submitted + GPU_SCENE_DOMAIN_IDLE_TTL_SECONDS + 0.01
+        ));
+        assert!(authority.persistent_instance_buffer.is_none());
     }
 
     #[test]

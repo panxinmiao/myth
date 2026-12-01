@@ -534,8 +534,7 @@ pub(crate) struct OwnedRenderScene {
     environment: Environment,
     shader_defines: ShaderDefines,
     origin: myth_scene::OriginToken,
-    #[cfg(feature = "rdg_bench_support")]
-    pub(crate) preparation: super::core::RdgExtractPreparation,
+    pub(crate) extraction_stats: RenderWorldSyncStats,
 }
 
 /// Exact transport identity, in addition to the authoring frame and
@@ -614,7 +613,7 @@ impl OwnedRenderScene {
                     && retained.origin_token == Some(origin)
                     && cursor.frame.scene_id() == frame.id().scene_id()
             });
-        let _stats = retained.extract_published_inner(
+        let stats = retained.extract_published_inner(
             frame.scene(),
             &frame.mutations(),
             None,
@@ -680,8 +679,7 @@ impl OwnedRenderScene {
             publication,
             #[cfg(feature = "3dgs")]
             Arc::clone(retained.render_world.gaussian_instances()),
-            #[cfg(feature = "rdg_bench_support")]
-            _stats.preparation,
+            stats,
         );
         Ok((packet, cursor))
     }
@@ -690,7 +688,7 @@ impl OwnedRenderScene {
         frame: &myth_scene::SceneFrame<'_>,
         items: OwnedRenderScenePublication,
         #[cfg(feature = "3dgs")] gaussian_instances: Arc<Vec<ExtractedGaussianInstance>>,
-        #[cfg(feature = "rdg_bench_support")] preparation: super::core::RdgExtractPreparation,
+        extraction_stats: RenderWorldSyncStats,
     ) -> Self {
         let scene = frame.scene();
         let mut lights = Vec::new();
@@ -704,8 +702,7 @@ impl OwnedRenderScene {
             environment: scene.environment.clone(),
             shader_defines: scene.shader_defines().clone(),
             origin: scene.origin_token(),
-            #[cfg(feature = "rdg_bench_support")]
-            preparation,
+            extraction_stats,
         }
     }
 }
@@ -1908,10 +1905,6 @@ impl ExtractedScene {
             self.scene_defines.set("HAS_SHADOWS", "1");
             self.scene_variants.insert(SceneFeatures::HAS_SHADOWS);
         }
-    }
-
-    pub(crate) fn owned_capture_stats(&self) -> RenderWorldSyncStats {
-        self.render_world.last_stats()
     }
 
     pub(crate) fn reset_owned_history(&mut self) {
@@ -3449,7 +3442,7 @@ mod tests {
         scene.add_node(myth_scene::Node::new());
         let (reparented, reparented_cursor) =
             capture(&mut producer, &mut scene, Some(first_cursor));
-        let source = producer.owned_capture_stats();
+        let source = reparented.extraction_stats;
         assert_eq!(
             source.full_rebuild_reason,
             RenderWorldFullRebuildReason::None
@@ -3467,7 +3460,7 @@ mod tests {
         scene.remove_node(leaf);
         let replacement = scene.add_mesh(Mesh::new(geometry, material));
         let (changed, _) = capture(&mut producer, &mut scene, Some(reparented_cursor));
-        let source = producer.owned_capture_stats();
+        let source = changed.extraction_stats;
         assert_eq!(source.items_added, 1);
         assert_eq!(source.items_removed, 1);
         assert!(source.items_examined < source.item_count);
