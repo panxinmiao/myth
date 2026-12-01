@@ -18,8 +18,8 @@ jobs:
           - { platform: linux, os: ubuntu-latest, target: aarch64 }
           - { platform: windows, os: windows-latest, target: x64 }
           - { platform: windows, os: windows-latest, target: aarch64 }
-          - { platform: macos, os: macos-14, target: x86_64 }
-          - { platform: macos, os: macos-14, target: aarch64 }
+          - { platform: macos, os: macos-15-intel, target: x86_64 }
+          - { platform: macos, os: macos-15, target: aarch64 }
     steps:
       - uses: actions/checkout@v4
         with:
