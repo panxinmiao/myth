@@ -5476,8 +5476,14 @@ mod tests {
             .unwrap();
         let next = start + 0.01;
         assert!(!authority.maintain_residency(&mut registry, next));
-        preflight_and_commit(&mut authority, &mut scene, next, &mut lists);
+        let selection = authority
+            .preflight_multi_bin_scene(&mut scene, 16, 256)
+            .unwrap()
+            .unwrap();
         assert_eq!(authority.recipe_stats().members_examined, 0);
+        authority
+            .commit_multi_bin_selection(&scene, selection, next, &mut lists)
+            .unwrap();
 
         publish_table_set(&mut authority, &mut registry, &gpu(), 1);
         let (plan, mut acknowledger) = authority

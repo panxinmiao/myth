@@ -1079,23 +1079,21 @@ impl RendererState {
 }
 
 fn render_world_snapshot(
-    extracted_world: Option<&RenderWorldFrame>,
+    world: &RenderWorldFrame,
+    extracted_world: bool,
     installed: &crate::graph::render_world::RenderWorldSyncStats,
 ) -> RdgRenderWorldSnapshot {
     // Charge extraction once. Views consuming an existing publication report
     // their own installation, including any recovery after missing a delta.
-    let (render_world_stats, hierarchy_stats, mutation_journal_bytes) = match extracted_world {
-        Some(world) => (
-            &world.0.scene.extraction_stats,
-            world.0.hierarchy,
-            world.0.mutation_journal_bytes,
-        ),
-        None => (installed, Default::default(), 0),
+    let (render_world_stats, hierarchy_stats) = if extracted_world {
+        (&world.0.scene.extraction_stats, world.0.hierarchy)
+    } else {
+        (installed, myth_scene::TransformUpdateStats::default())
     };
     let retained_bytes = render_world_stats
         .retained_bytes
-        .saturating_add(hierarchy_stats.retained_bytes)
-        .saturating_add(mutation_journal_bytes);
+        .saturating_add(world.0.hierarchy.retained_bytes)
+        .saturating_add(world.0.mutation_journal_bytes);
     RdgRenderWorldSnapshot {
         scene_id: Some(render_world_stats.scene_id),
         revision: render_world_stats.revision,
@@ -2081,7 +2079,8 @@ impl Renderer {
         state
             .rdg_diagnostics
             .record_render_world(render_world_snapshot(
-                extracted_world.then_some(world),
+                world,
+                extracted_world,
                 &state.render_frame.last_render_world_sync_stats(),
             ));
         #[cfg(feature = "rdg_bench_support")]
