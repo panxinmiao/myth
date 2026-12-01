@@ -1,11 +1,23 @@
-# Performance validation policy
+# Repository scripts
+
+Run these commands from the repository root.
+
+| Workflow | Entry point |
+| --- | --- |
+| Build the documentation and WebGPU gallery | `npm run site:build` builds both and verifies the gallery artifacts. Use `npm run docs:preview` to serve the result. |
+| Capture the transparent Myth Orrery loop | `pwsh scripts/build-hero-video.ps1 -Scene myth_orrery -Preset cinematic` renders the loop and poster. [Capture and encoding options](README-showcase-media.md) |
+| Validate terrain on Windows | `pwsh scripts/validate-terrain.ps1` runs the core suite. Pass `-Suite Content` for streaming and editor authoring. Either suite accepts `-Gpu` for headless rendering or `-Native` for headless and windowed rendering. |
+| Check terrain at scale | `pwsh scripts/validate-terrain-scale.ps1` runs the scale checks. Use `-GenerateFixtures` to cook the required fixtures on the first run. |
+| Compare renderer performance | [Render-world benchmark](compare-render-world.ps1) and [Gaussian runtime benchmark](compare-gaussian-runtime.ps1) |
+
+## Performance validation policy
 
 The benchmark scripts provide measurements and no-regression gates. They do
 not decide whether a change is worth carrying. Every performance-sensitive
 change must declare its class, consumer, primary workload, expected benefit,
 controls, and comparison revisions before implementation or timing begins.
 
-## Change classes
+### Change classes
 
 | Class | Acceptance contract |
 | --- | --- |
@@ -20,7 +32,7 @@ a benchmark arm. The relevant arms (`FullOff`, `NoDraw`, `Untextured`, and
 `FullAuto`) must be declared for the milestone; `A0` remains fixed until the
 milestone closes so that individually small regressions cannot accumulate.
 
-## Evidence funnel
+### Evidence funnel
 
 Use the cheapest evidence that can reject a candidate, and promote only a
 candidate whose preceding level has a clear result.
@@ -45,7 +57,7 @@ If the expected whole-program gain is below `0.5%`, the direct harness must
 first show a stable, explainable benefit under amplified call volume. Without
 that evidence the candidate does not enter whole-program screening.
 
-### Early futility
+#### Early futility
 
 Early futility is a screening-only rejection rule evaluated after complete
 paired blocks. It never produces acceptance and is never used to truncate a
@@ -66,7 +78,7 @@ candidate that is not rejected merely advances to the next evidence level.
 These are currently predeclared manual review rules: the runner persists each
 completed process in `raw.csv` but does not yet stop a screen automatically.
 
-## Formal no-regression gate
+### Formal no-regression gate
 
 [`compare-render-world.ps1`](compare-render-world.ps1) is the authority for
 formal eligibility and statistics. Policy v2 requires the paired mean and

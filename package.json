@@ -10,7 +10,7 @@
     "docs:check:source": "node scripts/check-doc-site.mjs --source-only",
     "docs:preview": "vitepress preview docs",
     "docs:serve": "vitepress preview docs",
-    "site:build": "vitepress build docs && cargo xtask build-gallery --release",
+    "site:build": "npm run docs:build && cargo xtask build-gallery --release && node scripts/check-doc-site.mjs dist --gallery-only",
     "site:preview": "npm run site:build && vitepress preview docs"
   },
   "repository": {
