@@ -9132,7 +9132,8 @@ mod tests {
         let (
             initial_geometry_identity,
             initial_geometry_layout,
-            initial_vertex_buffers,
+            initial_vertex_ids,
+            initial_vertex_ranges,
             initial_material_identity,
             initial_material_layout,
             initial_material_bind_group,
@@ -9152,6 +9153,7 @@ mod tests {
                 geometry.asset_identity,
                 geometry.layout_id,
                 geometry.vertex_buffer_ids.clone(),
+                geometry.vertex_buffer_ranges.clone(),
                 material.asset_identity,
                 material.layout_id,
                 material.bind_group_id,
@@ -9179,7 +9181,11 @@ mod tests {
             .get_geometry(geometry_handle)
             .expect("reloaded GPU geometry missing");
         assert_eq!(geometry.asset_identity, reloaded_geometry_identity);
-        assert_ne!(geometry.vertex_buffer_ids, initial_vertex_buffers);
+        assert_ne!(
+            (&geometry.vertex_buffer_ids, &geometry.vertex_buffer_ranges),
+            (&initial_vertex_ids, &initial_vertex_ranges),
+            "the new geometry generation needs fresh vertex bindings, including on a shared page"
+        );
         assert_eq!(geometry.layout_id, initial_geometry_layout);
         assert_eq!(
             state.prepass.cached_pipeline_count(),
@@ -9433,57 +9439,71 @@ mod tests {
     }
 
     #[test]
-    fn same_version_asset_replacement_after_extract_fails_the_graph_attempt_closed() {
+    fn same_version_asset_replacements_take_effect_at_the_next_publication() {
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
         let mut scene = Scene::new();
-        let mesh_node = scene.spawn_box(1.0, 1.0, 1.0, PhysicalMaterial::new(Vec4::ONE), &assets);
-        let (geometry_handle, material_handle) = {
-            let mesh = scene.meshes.get(mesh_node).expect("test mesh missing");
-            (mesh.geometry, mesh.material)
-        };
+        scene.bloom.set_enabled(false);
+        let mesh_node = scene.spawn_box(
+            1.0,
+            1.0,
+            1.0,
+            UnlitMaterial::new(Vec4::new(1.0, 0.0, 0.0, 1.0)),
+            &assets,
+        );
+        let mesh = scene.meshes.get(mesh_node).unwrap();
+        let (geometry_handle, material_handle) = (mesh.geometry, mesh.material);
+        let original_geometry = assets
+            .geometries
+            .get_version_and_identity(geometry_handle)
+            .unwrap();
+        let original_material = assets
+            .materials
+            .get_version_and_identity(material_handle)
+            .unwrap();
         let camera = make_camera();
+
+        let gpu_generations = |renderer: &Renderer| {
+            let resources = &renderer.context.as_ref().unwrap().resource_manager;
+            let geometry = resources.get_geometry(geometry_handle).unwrap();
+            let material = resources.get_material(material_handle).unwrap();
+            (
+                (geometry.asset_version, geometry.asset_identity),
+                (material.asset_version, material.asset_identity),
+            )
+        };
+        let coverage = |renderer: &mut Renderer| {
+            let pixels = renderer.readback_pixels().unwrap();
+            let colored_pixels = |channel: usize, other: usize| {
+                pixels
+                    .chunks_exact(4)
+                    .filter(|p| p[channel] > p[other].saturating_add(32))
+                    .count()
+            };
+            (colored_pixels(0, 1), colored_pixels(1, 0))
+        };
 
         let composer = renderer
             .begin_frame(&mut scene, camera, &assets, FrameTime::default())
-            .expect("frame composer must exist");
+            .unwrap();
         assets.geometries.insert_ready(
             geometry_handle,
-            myth_resources::Geometry::new_box(1.0, 1.0, 1.0),
+            myth_resources::Geometry::new_box(2.0, 1.0, 1.0),
         );
-        assert_eq!(assets.geometries.get_version(geometry_handle), Some(1));
+        let new_geometry = assets
+            .geometries
+            .get_version_and_identity(geometry_handle)
+            .unwrap();
+        assert_eq!(original_geometry.0, new_geometry.0);
+        assert_ne!(original_geometry.1, new_geometry.1);
         composer.render();
-
-        let state = renderer.context.as_ref().expect("renderer state missing");
         assert_eq!(
-            state.render_lists.opaque.len(),
-            1,
-            "culling must retain the coherently extracted intent; the graph-build geometry qualification gate is the fail-closed asset-identity boundary"
+            gpu_generations(&renderer),
+            (original_geometry, original_material)
         );
-        assert_eq!(state.resource_manager.model_allocator.len(), 0);
-        assert!(
-            state
-                .resource_manager
-                .get_geometry(geometry_handle)
-                .is_none()
-        );
-        assert!(
-            state
-                .resource_manager
-                .get_material(material_handle)
-                .is_none(),
-            "a geometry generation rejected by the front-door qualification gate must suppress material preparation for that draw source"
-        );
-
-        render_frame(&mut renderer, &mut scene, camera, &assets, 1);
-        let old_gpu_material_identity = renderer
-            .context
-            .as_ref()
-            .expect("renderer state missing")
-            .resource_manager
-            .get_material(material_handle)
-            .expect("material should recover on the next frame")
-            .asset_identity;
+        let (narrow_red, green) = coverage(&mut renderer);
+        assert!(narrow_red > 0);
+        assert_eq!(green, 0);
 
         let composer = renderer
             .begin_frame(
@@ -9491,205 +9511,123 @@ mod tests {
                 camera,
                 &assets,
                 FrameTime {
-                    frame_count: 2,
+                    frame_count: 1,
                     ..FrameTime::default()
                 },
             )
-            .expect("frame composer must exist");
+            .unwrap();
         assets.materials.insert_ready(
             material_handle,
-            myth_resources::Material::from(PhysicalMaterial::new(Vec4::ONE)),
+            myth_resources::Material::from(UnlitMaterial::new(Vec4::new(0.0, 1.0, 0.0, 1.0))),
         );
-        let (_, replacement_version, replacement_identity) = assets
+        let new_material = assets
             .materials
-            .get_entry_with_identity(material_handle)
-            .expect("replacement material missing");
-        assert_eq!(replacement_version, 1);
-        assert_ne!(replacement_identity, old_gpu_material_identity);
+            .get_version_and_identity(material_handle)
+            .unwrap();
+        assert_eq!(original_material.0, new_material.0);
+        assert_ne!(original_material.1, new_material.1);
         composer.render();
-
-        let state = renderer.context.as_ref().expect("renderer state missing");
         assert_eq!(
-            state.render_lists.opaque.len(),
-            1,
-            "culling must retain the coherently extracted intent; MaterialPlan capture is the fail-closed asset-identity boundary"
+            gpu_generations(&renderer),
+            (new_geometry, original_material)
         );
-        assert_eq!(state.resource_manager.model_allocator.len(), 0);
+        let (wide_red, green) = coverage(&mut renderer);
+        assert!(
+            wide_red > narrow_red + narrow_red / 2,
+            "the new box is twice as wide"
+        );
         assert_eq!(
-            state
-                .resource_manager
-                .get_material(material_handle)
-                .expect("the previous persistent GPU material may remain cached")
-                .asset_identity,
-            old_gpu_material_identity,
-            "the stale graph attempt must not publish the replacement into mixed old/new state"
+            green, 0,
+            "this publication still draws the original material"
         );
 
-        render_frame(&mut renderer, &mut scene, camera, &assets, 3);
-        let state = renderer.context.as_ref().expect("renderer state missing");
-        assert_eq!(state.render_lists.opaque.len(), 1);
-        assert_eq!(
-            state
-                .resource_manager
-                .get_material(material_handle)
-                .expect("replacement material should recover on the next extraction")
-                .asset_identity,
-            replacement_identity
-        );
+        render_frame(&mut renderer, &mut scene, camera, &assets, 2);
+        assert_eq!(gpu_generations(&renderer), (new_geometry, new_material));
+        let (red, wide_green) = coverage(&mut renderer);
+        assert_eq!(red, 0);
+        assert!(wide_green > narrow_red + narrow_red / 2);
     }
 
     #[test]
-    fn post_prepass_material_epoch_drift_rejects_shared_direct_streams_and_l1() {
+    fn edits_after_prepass_keep_both_draw_streams_on_the_published_material_epoch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let mut renderer = init_headless_renderer();
         let assets = AssetServer::new();
         let mut scene = Scene::new();
         scene.ssao.set_enabled(true);
         let mesh = scene.spawn_box(1.0, 1.0, 1.0, PhysicalMaterial::new(Vec4::ONE), &assets);
-        let material_handle = scene.meshes.get(mesh).expect("test mesh missing").material;
-        let captured_epoch = assets
-            .materials
-            .get(material_handle)
-            .expect("test material missing")
-            .as_renderable()
-            .version();
-        let initial_prepass_l1_count = renderer
+        let handle = scene.meshes.get(mesh).unwrap().material;
+        let material = assets.materials.get(handle).unwrap();
+        let mut prepass_l1_count = renderer
             .context
             .as_ref()
-            .expect("renderer state missing")
+            .unwrap()
             .prepass
             .cached_pipeline_count();
-        let drifted_opaque_command_count = std::sync::atomic::AtomicUsize::new(usize::MAX);
-        let drifted_prepass_command_count = std::sync::atomic::AtomicUsize::new(usize::MAX);
-        let drifted_opaque_command_count_ref = &drifted_opaque_command_count;
-        let drifted_prepass_command_count_ref = &drifted_prepass_command_count;
 
-        renderer
-            .begin_frame(&mut scene, make_camera(), &assets, FrameTime::default())
-            .expect("frame composer must exist")
-            .add_custom_pass(HookStage::BeforePostProcess, move |graph, blackboard| {
-                let scene_depth = blackboard
-                    .scene_depth
-                    .expect("HighFidelity graph must publish Prepass depth");
-                let opaque_submission = scene_submission_for_test_pass(graph, "Opaque_Pass");
-                let prepass_submission = scene_submission_for_test_pass(graph, "Pre_Pass");
-                graph.add_pass("Material_Epoch_Drift_Test", |builder| {
-                    builder.read_texture(scene_depth);
-                    builder.mark_side_effect();
-                    (
-                        MaterialEpochGateTestRoot {
-                            drift_material: Some(material_handle),
-                            opaque_submission,
-                            prepass_submission,
-                            opaque_command_count: drifted_opaque_command_count_ref,
-                            prepass_command_count: drifted_prepass_command_count_ref,
-                        },
-                        (),
-                    )
-                });
-                blackboard
-            })
-            .render();
+        for (frame_count, edit) in [(0, Some(handle)), (1, None)] {
+            let published_epoch = material.as_renderable().version();
+            let opaque_count = AtomicUsize::new(usize::MAX);
+            let prepass_count = AtomicUsize::new(usize::MAX);
+            renderer
+                .begin_frame(
+                    &mut scene,
+                    make_camera(),
+                    &assets,
+                    FrameTime {
+                        frame_count,
+                        ..FrameTime::default()
+                    },
+                )
+                .unwrap()
+                .add_custom_pass(HookStage::BeforePostProcess, |graph, blackboard| {
+                    let depth = blackboard.scene_depth.unwrap();
+                    let opaque_submission = scene_submission_for_test_pass(graph, "Opaque_Pass");
+                    let prepass_submission = scene_submission_for_test_pass(graph, "Pre_Pass");
+                    graph.add_pass("Published_Material_Epoch_Probe", |builder| {
+                        builder.read_texture(depth);
+                        builder.mark_side_effect();
+                        (
+                            MaterialEpochGateTestRoot {
+                                drift_material: edit,
+                                opaque_submission,
+                                prepass_submission,
+                                opaque_command_count: &opaque_count,
+                                prepass_command_count: &prepass_count,
+                            },
+                            (),
+                        )
+                    });
+                    blackboard
+                })
+                .render();
 
-        let state = renderer.context.as_ref().expect("renderer state missing");
-        let execution_names: Vec<_> = state
-            .graph_storage
-            .execution_queue
-            .iter()
-            .map(|&index| state.graph_storage.passes[index].name)
-            .collect();
-        let prepass_position = execution_names
-            .iter()
-            .position(|&name| name == "Pre_Pass")
-            .expect("Prepass must remain DPE-live");
-        let drift_position = execution_names
-            .iter()
-            .position(|&name| name == "Material_Epoch_Drift_Test")
-            .expect("the side-effect epoch-drift pass must remain DPE-live");
-        assert!(
-            prepass_position < drift_position,
-            "the test mutation must occur after Prepass gathered its recipe"
-        );
-        assert!(
-            execution_names.contains(&"Opaque_Pass"),
-            "the shared Opaque plan must remain DPE-live"
-        );
-        assert_ne!(
-            assets
-                .materials
-                .get(material_handle)
-                .expect("test material missing after drift")
-                .as_renderable()
-                .version(),
-            captured_epoch
-        );
-        assert_eq!(
-            state.prepass.cached_pipeline_count(),
-            initial_prepass_l1_count,
-            "a rejected final epoch must not publish the speculative Prepass pipeline into L1"
-        );
-        assert_eq!(
-            drifted_opaque_command_count.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "the final source gate must fail the Opaque stream closed"
-        );
-        assert_eq!(
-            drifted_prepass_command_count.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "the final source gate must fail the already-gathered Prepass stream closed"
-        );
+            let state = renderer.context.as_ref().unwrap();
+            let graph = &state.graph_storage;
+            let position = |name| {
+                graph
+                    .execution_queue
+                    .iter()
+                    .position(|&index| graph.passes[index].name == name)
+                    .unwrap()
+            };
+            assert!(position("Pre_Pass") < position("Published_Material_Epoch_Probe"));
+            if edit.is_some() {
+                assert_ne!(material.as_renderable().version(), published_epoch);
+            }
 
-        let recovered_opaque_command_count = std::sync::atomic::AtomicUsize::new(usize::MAX);
-        let recovered_prepass_command_count = std::sync::atomic::AtomicUsize::new(usize::MAX);
-        let recovered_opaque_command_count_ref = &recovered_opaque_command_count;
-        let recovered_prepass_command_count_ref = &recovered_prepass_command_count;
-        renderer
-            .begin_frame(
-                &mut scene,
-                make_camera(),
-                &assets,
-                FrameTime {
-                    frame_count: 1,
-                    ..FrameTime::default()
-                },
-            )
-            .expect("recovery frame composer must exist")
-            .add_custom_pass(HookStage::BeforePostProcess, move |graph, blackboard| {
-                let scene_depth = blackboard
-                    .scene_depth
-                    .expect("HighFidelity graph must publish Prepass depth");
-                let opaque_submission = scene_submission_for_test_pass(graph, "Opaque_Pass");
-                let prepass_submission = scene_submission_for_test_pass(graph, "Pre_Pass");
-                graph.add_pass("Material_Epoch_Recovery_Probe", |builder| {
-                    builder.read_texture(scene_depth);
-                    builder.mark_side_effect();
-                    (
-                        MaterialEpochGateTestRoot {
-                            drift_material: None,
-                            opaque_submission,
-                            prepass_submission,
-                            opaque_command_count: recovered_opaque_command_count_ref,
-                            prepass_command_count: recovered_prepass_command_count_ref,
-                        },
-                        (),
-                    )
-                });
-                blackboard
-            })
-            .render();
-
-        let state = renderer.context.as_ref().expect("renderer state missing");
-        assert!(
-            state.prepass.cached_pipeline_count() > initial_prepass_l1_count,
-            "the next coherent attempt must publish the recovered Prepass L1"
-        );
-        assert_eq!(
-            recovered_opaque_command_count.load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            recovered_prepass_command_count.load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
+            let gpu = state.resource_manager.get_material(handle).unwrap();
+            assert_eq!(gpu.version, published_epoch);
+            assert_eq!(opaque_count.load(Ordering::Relaxed), 1);
+            assert_eq!(prepass_count.load(Ordering::Relaxed), 1);
+            let new_l1_count = state.prepass.cached_pipeline_count();
+            assert!(
+                new_l1_count > prepass_l1_count,
+                "each published material epoch gets a Prepass L1 entry"
+            );
+            prepass_l1_count = new_l1_count;
+        }
     }
 
     #[test]

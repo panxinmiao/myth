@@ -479,8 +479,8 @@ mod opaque_replacement_contract {
                                 assets.textures.remove(source);
                             }
                             FrameMutation::RemoveNativeGeometry => {
-                                // The logical opaque cohort and asset snapshot already exist.
-                                // Source preparation must revalidate before emitting a command.
+                                // The current view already owns this geometry. The
+                                // next publication will see the missing registration.
                                 assert!(assets.geometries.remove(draw.geometry).is_some());
                             }
                             FrameMutation::None => {}
@@ -954,16 +954,22 @@ mod opaque_replacement_contract {
             assert_eq!(post.to_bits(), native_depth.to_bits());
         }
 
-        let (_, pre, post) = frame(
+        let (published, pre, post) = frame(
             Some(exact),
             true,
             FrameMutation::RemoveNativeGeometry,
             texture,
         );
+        blue(pixel(&published, 64, 64));
+        assert_eq!(pre.to_bits(), 0.0f32.to_bits());
+        assert_eq!(post.to_bits(), 0.01f32.to_bits());
+
+        let (missing, pre, post) = frame(Some(exact), true, FrameMutation::None, texture);
+        assert_eq!(pixel(&missing, 64, 64), pixel(&native_color, 8, 8));
         assert_eq!(pre.to_bits(), 0.0f32.to_bits());
         assert_eq!(post.to_bits(), 0.0f32.to_bits());
         let state = state.lock().unwrap();
-        assert_eq!(state.encoded, 1);
+        assert_eq!(state.encoded, 2);
         assert_eq!(state.rejected, 3);
     }
 
