@@ -43,9 +43,7 @@ flowchart TB
 
 The normal loading path does not expand an entire source and then recompress it. `GaussianAsset::expand_for_reference()` substantially increases CPU memory use and is intended for export, debugging, and conformance work rather than rendering or per-frame use.
 
-MGS page codecs, resource encodings, and Loose/Packed transport are deliberately independent format contracts. The runtime dispatches them only after the manifest and owning context have been validated, but their byte layout belongs in the normative [MGS specification](https://panxinmiao.github.io/myth-gaussian-toolchain/specifications/mgs/1.0-fc), not in the Engine architecture guide.
-
-MGS remains a pre-release, current-schema-only format. The runtime rejects earlier experimental assets; recook them with the matching Toolchain when the schema changes rather than relying on a legacy decoder path.
+The runtime accepts pre-release MGS schema `0.13` in either Loose or Packed form. It checks the manifest and each resource's role before invoking the decoder for its declared encoding.
 
 SOG v2 source semantics are defined by PlayCanvas's [format specification](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/). MGS is an independent Myth format and is not endorsed by PlayCanvas. SplatTransform's [MIT license](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE) does not license converted scene content; asset licensing remains an independent Package and deployment concern.
 
@@ -220,12 +218,11 @@ cache fingerprints and visual-pick provenance. Reveal animation remains independ
 
 This is a rendering/edit-preview capability only. It does not mutate MGS,
 change a Package manifest, remove Marker records, or crop collision resources.
-Publishing/exporting edited geometry requires an explicit authoring operation.
 
 ## Related Documentation
 
 - Load and configure Gaussian assets → [3DGS Hybrid Rendering](/advanced/3dgs-integration)
-- Build and deploy MGS and Gaussian Packages → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/)
+- Load MGS pages on demand → [Gaussian streaming](/advanced/3dgs-streaming)
 - Use streamed collision and Walk → [Myth Collision Stream Architecture](/architecture/myth-collision-stream)
 - Understand persistent scenes and frame composition → [Render Paths & Frame Composer](/architecture/rendering-pipeline)
 - Understand per-frame resource dependencies → [Render Graph](/architecture/render-graph)

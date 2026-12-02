@@ -8,8 +8,6 @@ Myth 将 3D Gaussian Splatting（3DGS）作为与多边形 PBR 管线并列的�
 - [使用 Viewer、相机构图、导航与拾取](/zh/advanced/3dgs-viewer-navigation)
 - [理解 Gaussian Runtime 架构](/zh/architecture/gaussian-runtime)
 
-MGS 制作、格式验证与规范性格式契约由独立的 [Myth Gaussian 文档](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)维护。Engine 文档只描述运行时行为和公共 API，不重复 MGS wire specification。
-
 ## 启用 Gaussian 渲染
 
 `3dgs` feature 启用核心数据模型、PLY 加载、渲染、MGS，以及实验性 MCS Schema/range/Package bootstrap。多数应用可以从 `3dgs-full` 开始，它还包含全部受支持的 Gaussian 源格式 adapter 与 resident voxel 碰撞 companion。通用 glTF/meshopt 加载仍可通过独立的 `gltf-meshopt` feature 启用。
@@ -65,8 +63,7 @@ PLY、NPZ 和 SPZ 的加载方法名称沿用旧版。应用自行构建的 `Gau
 
 对于新的流式发布管线，MGS 是原生选择。Streamed SOG 继续作为兼容路径；chunk 解码后，它与 MGS 共用 GPU residency、preprocess、排序和合成阶段。
 
-Myth 读取 MGS `0.13`，这是 MGS 1.0 Freeze Candidate 使用的线格式版本。按
-[流式加载指南](/zh/advanced/3dgs-streaming)使用匹配的 Toolchain 重新烘焙较早的实验资产。
+Myth 读取 MGS 1.0 Freeze Candidate 的 `0.13` 格式。仍在使用早期实验格式的应用需要换用兼容版本的资产。加载方法见[流式加载指南](/zh/advanced/3dgs-streaming)。
 
 ## 可移植的 Package 场景导览
 
@@ -93,8 +90,7 @@ thumbnail、anchor、reveal View、Tour repeat/stop/pacing/transition、companio
 或 `loop` repeat 策略；每个 stop 必须声明 `1000..=60000` 范围内的整数
 `dwellMilliseconds`，以及封闭的 `smooth` 或 `instant` transition。重复 stop 仍严格保留
 创作顺序。这些字段是可移植的播放输入，不授权 Runtime 绕过用户显式 Play 自动开始播放。
-Package 发布标识使用独立的 `v0.7` 域。对不支持的旧版 Package，从原始输入重新打包以生成
-新的构建标识和摘要。未知字段、重复 id、不完整 overlay、
+Package 发布标识使用独立的 `v0.7` 域。未知字段、重复 id、不完整 overlay、
 缺失引用、孤立 media、非 HTTPS 链接和 media 别名都会被拒绝。
 
 可移植 media descriptor 记录 `image/webp`、解码尺寸与 resource catalog id。默认和
@@ -193,5 +189,4 @@ engine.apply_gaussian_runtime_preset(GaussianRuntimePreset::Balanced);
 - Runtime 加载、LOD、预算和 HTTP 部署 → [加载与 Gaussian 流式传输](/zh/advanced/3dgs-streaming)
 - Viewer 工作流、稳健构图、First Person 和拾取 → [Viewer 与导航](/zh/advanced/3dgs-viewer-navigation)
 - Runtime ownership 与逐帧执行模型 → [Gaussian Runtime 架构](/zh/architecture/gaussian-runtime)
-- 制作、验证和发布 MGS → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)
 - 在线交互示例 → [Gallery](https://panxinmiao.github.io/myth/gallery/)

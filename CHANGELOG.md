@@ -185,8 +185,7 @@ checklist for Rust, Python, and authored assets.
   `t_brdf_lut` / `s_brdf_lut` bindings. Built-in physical materials continue
   to use the analytic `DFGApprox` path.
 - The MGS reader requires schema `0.13` for Loose and Packed assets. Recook
-  earlier MGS assets from the original source with a matching Myth Gaussian
-  Toolchain. New Packages use `0.17`, and the reader also accepts `0.15` within
+  earlier MGS assets from the original source for this schema. New Packages use `0.17`, and the reader also accepts `0.15` within
   its original PlayCanvas companion contract. Packed MCS and its
   `packedIndexDigest` require Package `0.17`. Rebuild other Package generations
   and regenerate their digests from the source inputs.

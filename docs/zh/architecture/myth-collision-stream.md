@@ -1,8 +1,7 @@
 # Myth Collision Stream 架构
 
 Myth Collision Stream（MCS）按空间区域加载导航碰撞数据，独立于 Gaussian
-渲染分页。MCS 0.1 和 Gaussian Package 0.17 的配套绑定为实验功能，请使用匹配的
-Toolchain 烘焙碰撞数据。
+渲染分页。MCS 0.1 和 Gaussian Package 0.17 的配套绑定为实验功能。
 
 ## 支持的来源
 
@@ -82,9 +81,7 @@ publication-budget receipt 与 source-generation guard；它不保留 demand 对
 
 ## 预发布格式与坐标契约
 
-MCS wire contract 属于 target-independent schema code，而不是 renderer 或
-AssetServer。它已实现在 `crates/myth_gaussian/src/collision/`，使 Toolchain 与 Runtime
-共享 canonical validation 和 content-identity 规则。
+运行时使用 `crates/myth_gaussian/src/collision/` 中的跨平台格式定义校验索引并核对数据页的标识。
 
 预发布格式提供：
 
@@ -95,8 +92,7 @@ AssetServer。它已实现在 `crates/myth_gaussian/src/collision/`，使 Toolch
 - 面向 range transport 的 checked offset、length、count 与 non-overlap 规则；
 - 足以支持跨 Page 精确 point、ray、sphere 与 vertical-capsule query 的 closure 或 halo。
 
-byte layout 仍是预发布且只支持 current Schema；不兼容的实验资产必须用匹配的
-Toolchain 重新 cook。
+读取器支持 MCS `0.1`，校验时会拒绝其他格式版本。
 
 Package 0.17 通过独立的 `packedIndexDigest` 认证 Packed MCS companion。该摘要只覆盖
 Header + Metadata + Root，因此 Runtime 无需 hash 或下载完整文件就能发布有界

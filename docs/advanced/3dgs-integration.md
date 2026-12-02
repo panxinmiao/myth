@@ -8,8 +8,6 @@ This page is the starting point for application developers. Continue with the ta
 - [Use the Viewer, camera framing, navigation, and picking](/advanced/3dgs-viewer-navigation)
 - [Understand the runtime architecture](/architecture/gaussian-runtime)
 
-MGS authoring, format validation, and the normative format contract live in the independent [Myth Gaussian documentation](https://panxinmiao.github.io/myth-gaussian-toolchain/). The Engine documentation describes runtime behavior and public APIs; it does not duplicate the MGS wire specification.
-
 ## Enable Gaussian rendering
 
 The `3dgs` feature enables the core data model, PLY loading, rendering, MGS, and the experimental MCS schema/range/Package bootstrap. Most applications can start with `3dgs-full`, which adds every supported Gaussian source adapter and resident voxel collision companions. General glTF/meshopt loading remains available independently through `gltf-meshopt`.
@@ -67,9 +65,9 @@ The file extension is only one part of the choice. Decide first whether the comp
 
 MGS is the native choice for new streaming pipelines. Streamed SOG remains a supported compatibility path and enters the same GPU residency, preprocess, sort, and composite stages after its chunks have been decoded.
 
-Myth reads MGS `0.13`, the wire schema for the MGS 1.0 Freeze Candidate. Use
-the [streaming guide](/advanced/3dgs-streaming#load-mgs-and-gaussian-packages)
-to recook older experimental assets with a matching Toolchain.
+Myth reads MGS `0.13`, the wire schema for the MGS 1.0 Freeze Candidate. Earlier
+experimental files require a replacement asset in this version. See the
+[streaming guide](/advanced/3dgs-streaming#load-mgs-and-gaussian-packages) for the loading API.
 
 ## Portable Package scene guides
 
@@ -103,8 +101,7 @@ policy. Every stop requires an integer `dwellMilliseconds` in `1000..=60000`
 and a closed `smooth` or `instant` transition; repeats preserve their authored
 order. These are portable playback inputs, not permission to start playback
 without an explicit user Play action. Package publication identities use the
-independent `v0.7` domain. Rebuild unsupported Package generations from their
-source inputs to generate new build keys and digests. Unknown fields, duplicate
+independent `v0.7` domain. Unknown fields, duplicate
 ids, incomplete overlays, missing references, orphan media, non-HTTPS links,
 and media aliases are rejected.
 
@@ -214,5 +211,4 @@ When comparing formats, keep the camera, viewport, preset, budget strategy, and 
 - Runtime loading, LOD, budgets, and HTTP deployment → [Loading and Gaussian streaming](/advanced/3dgs-streaming)
 - Viewer workflows, robust framing, First Person, and picking → [Viewer and navigation](/advanced/3dgs-viewer-navigation)
 - Runtime ownership and frame execution model → [Gaussian Runtime Architecture](/architecture/gaussian-runtime)
-- Authoring, validating, and publishing MGS → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/)
 - Interactive examples → [Gallery](https://panxinmiao.github.io/myth/gallery/)

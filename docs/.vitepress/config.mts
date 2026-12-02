@@ -197,7 +197,7 @@ function sidebarArticlesEn() {
       collapsed: false,
       items: [
         { text: 'All Articles', link: '/articles/' },
-        { text: 'MGS and the Myth 3DGS Toolchain', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/articles/myth-gaussian-toolchain' },
+        { text: '0.4.0 candidate release notes', link: '/articles/myth-0-4' },
         { text: 'Building an SSA-based Declarative Render Graph', link: '/articles/render-graph-design' },
       ]
     }
@@ -211,7 +211,7 @@ function sidebarArticlesZh() {
       collapsed: false,
       items: [
         { text: '文章列表', link: '/zh/articles/' },
-        { text: 'MGS 与 Myth 3DGS 工具链', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/zh/articles/myth-gaussian-toolchain' },
+        { text: '0.4.0 候选版发布说明', link: '/zh/articles/myth-0-4' },
         { text: '构建基于 SSA 的声明式渲染图', link: '/zh/articles/render-graph-design' },
       ]
     }
@@ -280,7 +280,6 @@ function getEnThemeConfig() {
       { text: 'Documentation', link: '/guide/', activeMatch: '^/(?:(?:guide|advanced|architecture)(?:/|$)|gizmos$)' },
       { text: 'Gallery', link: '/gallery/', target: '_self' },
       { text: 'Articles', link: '/articles/', activeMatch: '^/articles/' },
-      { text: 'Myth Gaussian', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/' },
       {
         text: 'More',
         items: [
@@ -334,7 +333,6 @@ function getZhThemeConfig() {
       { text: '文档', link: '/zh/guide/', activeMatch: '^(?:/zh/(?:guide|advanced|architecture)(?:/|$)|/render-views$)' },
       { text: '在线演示', link: '/gallery/', target: '_self' },
       { text: '技术文章', link: '/zh/articles/', activeMatch: '^/zh/articles/' },
-      { text: 'Myth Gaussian', link: 'https://panxinmiao.github.io/myth-gaussian-toolchain/zh/' },
       {
         text: '更多',
         items: [

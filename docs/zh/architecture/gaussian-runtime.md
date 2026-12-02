@@ -43,9 +43,7 @@ flowchart TB
 
 正常加载路径不会先展开完整 source 再重新压缩。`GaussianAsset::expand_for_reference()` 会显著增加 CPU 内存，适用于导出、调试和 conformance 工作，而不是渲染或逐帧路径。
 
-MGS Page codec、resource encoding 与 Loose/Packed transport 是有意相互独立的格式契约。Runtime 只会在 manifest 与 owner context 通过验证后分发 decoder；其 byte layout 属于规范性 [MGS specification](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/specifications/mgs/1.0-fc)，而不是 Engine 架构指南。
-
-MGS 仍是仅支持当前 Schema 的预发布格式。Runtime 会拒绝较早实验资产；Schema 变化时应使用匹配的 Toolchain 重新 cook，而不是依赖 legacy decoder 路径。
+运行时支持 Loose 与 Packed 两种形式的预发布 MGS `0.13`。加载时会先校验清单和各项资源的用途，再按声明的编码选择解码器。
 
 SOG v2 source semantics 由 PlayCanvas [格式规范](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/)定义。MGS 是 Myth 的独立格式，不代表 PlayCanvas 的认可或背书。SplatTransform 的 [MIT 许可证](https://raw.githubusercontent.com/playcanvas/splat-transform/main/LICENSE)不会授予转换后场景内容的使用权；资产许可始终是独立的 Package 与部署职责。
 
@@ -193,12 +191,11 @@ snapshot ready 前保持整个 movement frame 不变。MCS spawn 使用有限显
 裁剪不依赖渐显动画，二者可以独立设置。
 
 此能力只改变渲染/编辑预览，不会重写 MGS、修改 Package 清单、删除标记或裁剪碰撞体。
-发布或导出真正修改后的几何内容，仍需要明确的离线 authoring 操作。
 
 ## 相关文档
 
 - 加载和配置 Gaussian 资产 → [3DGS 融合渲染](/zh/advanced/3dgs-integration)
-- 构建和部署 MGS 与 Gaussian Package → [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)
+- 按需加载 MGS 数据页 → [高斯流式加载](/zh/advanced/3dgs-streaming)
 - 接入流式碰撞与 Walk → [Myth Collision Stream 架构](/zh/architecture/myth-collision-stream)
 - 了解持久场景与帧合成 → [渲染路径与帧合成](/zh/architecture/rendering-pipeline)
 - 了解逐帧资源依赖 → [Render Graph 渲染图](/zh/architecture/render-graph)

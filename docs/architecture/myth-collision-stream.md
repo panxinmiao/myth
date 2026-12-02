@@ -2,7 +2,7 @@
 
 Myth Collision Stream (MCS) loads navigation collision by region independently
 of Gaussian rendering pages. MCS 0.1 and its Gaussian Package 0.17 companion
-binding are experimental. Use a matching Toolchain to cook collision data.
+binding are experimental.
 
 ## Supported sources
 
@@ -97,10 +97,8 @@ cannot create collision holes or change contact results.
 
 ## Pre-release Format and Coordinate Contract
 
-The MCS wire contract belongs in target-independent schema code, not in the
-renderer or AssetServer. It is implemented in
-`crates/myth_gaussian/src/collision/`, allowing the Toolchain and runtime to
-share canonical validation and content-identity rules.
+The runtime uses the platform-independent schema in
+`crates/myth_gaussian/src/collision/` to validate the index and check page identities.
 
 The pre-release format provides:
 
@@ -112,8 +110,7 @@ The pre-release format provides:
 - a defined page-boundary closure or halo sufficient for exact cross-page
   point, ray, sphere, and vertical-capsule queries.
 
-The byte layout is pre-release and current-schema-only. Incompatible
-experimental assets must be recooked with the matching Toolchain.
+The reader accepts MCS `0.1` and rejects other schema versions during validation.
 
 Package 0.17 authenticates a Packed MCS companion with a separate
 `packedIndexDigest`. That digest covers exactly Header + Metadata + Root, so

@@ -106,11 +106,7 @@ cargo run --release
 ::: tip Choosing a Render Path
 We specified `RenderPath::HighFidelity` in `main`. If your scene only needs very basic forward rendering and runs on low-end hardware, you can switch to `RenderPath::BasicForward`. But if you need PBR, Bloom, SSAO, or 3DGS features, always stay on the `HighFidelity` path.
 
-For production Gaussian assets, see
-[3DGS integration](/advanced/3dgs-integration),
-then use the independent
-[Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/)
-for MGS authoring, Package publication, and the normative format specification.
+See [3DGS integration](/advanced/3dgs-integration) for loading Gaussian assets and rendering them alongside meshes.
 :::
 
 ## 4. Run the Official Examples

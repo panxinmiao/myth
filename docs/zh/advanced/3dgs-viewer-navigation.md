@@ -40,7 +40,7 @@ Viewer 会推导更稳健、可复用的 frame：
 | **Fit Content** | 适配稳健主体内容尺度，适合紧凑的物体型捕获。 |
 | **Authored** | 恢复 Package view 或 Viewer 捕获相机的精确位置、目标、投影与 FOV。 |
 
-**Refit camera** 会在修改尺度或距离后重新应用当前模式。捕获当前相机后即可选择 **Authored**；如果已加载的 Package 带有 build provenance，还可以导出严格的 `.myth-gaussian-view.json` handoff。Viewer 不会编辑 Build Recipe；请使用 [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/guide/publish-package)应用 handoff。
+调整尺度或距离后，选择 **Refit camera** 可重新应用当前构图模式。捕获当前相机后即可选择 **Authored**。如果加载的 Package 含有构建来源信息，Viewer 还可以把捕获的视图导出为 `.myth-gaussian-view.json` 文件。
 
 ## Orbit 与 First Person 控制
 
@@ -153,4 +153,4 @@ match engine.try_resolve_visual_pick(request)? {
 ## 相关文档
 
 - 资产加载、MGS LOD 与部署 → [加载与 Gaussian 流式传输](/zh/advanced/3dgs-streaming)
-- Package view 与相机 handoff → [发布 Gaussian Package](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/guide/publish-package)
+- [可移植的 Package 场景导览](/zh/advanced/3dgs-integration#可移植的-package-场景导览)

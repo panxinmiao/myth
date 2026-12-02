@@ -110,27 +110,3 @@ The same test runs on `wasm32-unknown-unknown` through
 `wasm-bindgen-test-runner`. The Engine CI also exercises Zstandard and native
 Codebook-Q16 Page-rANS/table-rANS Resource decode through the MGS asset-runtime
 path on Node/WASM.
-
-## Authoring reproduction
-
-The generator and full writer-side verifier live in the separate public
-`myth-gaussian-toolchain` repository. From a Toolchain checkout, verify that
-the checked-in artifacts exactly match the generator:
-
-```powershell
-cargo run -p myth_gaussian_cook --example generate_mgs_conformance -- `
-  --check tests/fixtures/mgs-1.0-fc
-```
-
-Generate an independent copy into a path that does not yet exist and run the
-focused writer-side conformance gates:
-
-```powershell
-cargo run -p myth_gaussian_cook --example generate_mgs_conformance -- `
-  target/mgs-1.0-fc-khr-extensions-v8-reproduction
-cargo test -p myth_gaussian_cook --test mgs_1_0_fc_conformance
-cargo test -p myth_gaussian_cook --test mgs_support_reference_conformance
-```
-
-The generator refuses to overwrite an existing directory. Review a newly
-generated copy before intentionally replacing the checked-in artifacts.

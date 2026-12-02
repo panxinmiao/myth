@@ -51,11 +51,11 @@ history ownership with the actual output configuration.
    dataset and revalidate it after migrating the scene. Runtime-resident pages
    rebuild when the scene is reopened.
 3. Port `GaussianCloudHandle` and `add_gaussian_cloud` to
-   `GaussianAssetHandle` and `add_gaussian_asset`. Cook earlier experimental
-   MGS sources again for MGS 0.13. Build new packages with Package 0.17, using a
-   Toolchain pinned to the matching Engine revision. Run full decode validation
-   before replacing a deployed asset. MGS, Package and MCS remain pre-release
-   wire formats.
+   `GaussianAssetHandle` and `add_gaussian_asset`. Replace earlier experimental
+   MGS assets with schema 0.13 versions. A Packed MCS 0.1 collision companion
+   requires Gaussian Package 0.17. The reader also accepts existing Package 0.15
+   assets with their original PlayCanvas companion options. Validate the full
+   decode before replacing deployed assets. These formats remain pre-release.
 4. Smoke-test the actual Python wheel in a clean environment. Update the
    resident Gaussian class and appearance names where used. Recording now
    reflects the current submitted frame, with errors for incompatible output

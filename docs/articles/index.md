@@ -4,9 +4,9 @@ Articles about Myth Engine's design, architecture, or implementation details.
 
 ## All Articles
 
-### [MGS and the Myth 3DGS Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/articles/myth-gaussian-toolchain)
+### [Myth Engine 0.4.0 release candidate](/articles/myth-0-4)
 
-Why every MGS is stream-addressable, spatial partitioning is foundational while multi-LOD storage is optional, and container, codec, authoring, and runtime contracts stay independent. The article also explains SOG and Streamed SOG interoperability, reproducible builds and byte-range deployment.
+Explore streamed Gaussian assets and terrain, GPU-driven mesh submission, the native editor and a measured SSGI optimization from the 0.3 to 0.4 development cycle.
 
 ---
 

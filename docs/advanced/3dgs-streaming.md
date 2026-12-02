@@ -58,11 +58,11 @@ let cloud = engine
     .load_gaussian_spz_with_options("assets/3dgs/raw-rdf.spz", options);
 ```
 
-This option is not content-based auto-detection. Valid coordinate metadata in the file always takes precedence, and contradictory or malformed metadata fails loading. Source-policy decisions for a production pipeline belong in the [MGS authoring guide](https://panxinmiao.github.io/myth-gaussian-toolchain/guide/author-mgs).
+The option applies only to untagged files. Valid coordinate metadata takes precedence. Contradictory or malformed metadata causes loading to fail.
 
 ### SPZ v4 and SH4
 
-The generic SPZ runtime preserves and renders all 25 SH coefficients declared by an SPZ v4 degree-4 asset. MGS 0.13 deliberately follows the KHR Gaussian-splatting core and accepts only SH0–3, so cooking an SH4 SPZ to MGS fails at the semantic boundary instead of silently truncating it. PLY, NPZ, SOG, and direct SPZ loading retain their own source-format limits outside the MGS wire contract.
+Use the SPZ loader for a degree-4 SPZ v4 asset. It preserves and renders all 25 spherical harmonic (SH) coefficients. MGS 0.13 supports degrees 0–3. PLY, NPZ and SOG loaders follow their respective source formats.
 
 ## Load MGS and Gaussian Packages
 
@@ -96,13 +96,7 @@ Gaussian Packages use schema `0.17` and can bind a Packed MCS `0.1` companion
 to an MGS visual. The [Package guide](/advanced/3dgs-integration#portable-package-scene-guides)
 describes the legacy `0.15` reader and its limits.
 
-For older MGS assets, recook from the original source and rebuild any Package
-that references the output so its resource lengths and digests match. Pin the
-matching Engine and Toolchain revisions and record the source digest and cook
-options for reproducibility. Run `myth-3dgs mgs validate <asset> --decode` on the
-new output before loading it in the Engine. See the
-[Toolchain's authoring guide](https://panxinmiao.github.io/myth-gaussian-toolchain/guide/author-mgs)
-for the full workflow.
+When replacing an older asset, deploy its matching Package manifest and resources together. The loader checks resource lengths and digests against the manifest.
 
 ## Understand the three source lifecycles
 
@@ -131,8 +125,6 @@ MGS is Myth's format-independent out-of-core runtime contract. The camera planne
 The renderer issues non-blocking, coalesced demands and keeps a complete previous selection visible during refinement. A target becomes active only when its complete CPU closure is decoded, all required GPU pages are resident, and the transition is published by a successfully submitted frame. Missing pages never produce a partially updated Region.
 
 MGS value comes from selective work as well as transport: spatially coherent Regions can be rejected before preprocess and sorting, while authored Representations can trade detail for screen-space cost. A single-level MGS still benefits from paging, spatial selection, range transport, and bounded residency; multi-level LOD is optional authoring policy.
-
-Container structure, resource encodings, validation, and authoring policy are documented by [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/concepts/mgs-model) rather than repeated here.
 
 ## Control presentation and LOD transitions
 
@@ -277,7 +269,7 @@ engine
     .set_gaussian_streaming_resource_policy(resources)?;
 ```
 
-`AcceptBounded` is a development fallback, not a deployment substitute: it downloads and retains the complete object, giving up the network and memory advantages of Range streaming. See the [MGS deployment guide](https://panxinmiao.github.io/myth-gaussian-toolchain/guide/deploy-mgs) for server and CDN verification.
+`AcceptBounded` downloads and retains the complete object. Use it for development when the host lacks byte-range support.
 
 ## Run the MGS-first streaming example
 
@@ -326,7 +318,3 @@ Each HTTP request currently has a 30-second deadline. The WASM backend targets b
 
 - Runtime design and ownership → [Gaussian Runtime Architecture](/architecture/gaussian-runtime)
 - Camera framing, navigation, and picking → [Viewer and navigation](/advanced/3dgs-viewer-navigation)
-- MGS authoring → [Author MGS](https://panxinmiao.github.io/myth-gaussian-toolchain/guide/author-mgs)
-- MGS deployment → [Deploy MGS](https://panxinmiao.github.io/myth-gaussian-toolchain/guide/deploy-mgs)
-- Gaussian Packages → [Publish a Package](https://panxinmiao.github.io/myth-gaussian-toolchain/guide/publish-package)
-- Normative MGS contract → [MGS 1.0 Freeze Candidate](https://panxinmiao.github.io/myth-gaussian-toolchain/specifications/mgs/1.0-fc)

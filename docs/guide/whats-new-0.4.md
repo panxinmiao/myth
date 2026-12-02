@@ -7,6 +7,8 @@ description: Explore mesh and Gaussian lighting, streamed terrain, editable scen
 
 Release candidate `0.4.0-rc.1`.
 
+For the changes since 0.3, their implementation and measured performance, read the [0.4.0 candidate release notes](../articles/myth-0-4).
+
 ## Light a Gaussian canopy and a mesh trunk together
 
 Memory Grove combines a mesh trunk with oriented Gaussian foliage. Both can cast and receive shadows.

@@ -40,7 +40,7 @@ The **Camera framing** panel provides three policies:
 | **Fit Content** | Fits the robust main-content extent. Use it for compact object-like captures. |
 | **Authored** | Restores exact authored position, target, projection, and FOV from a Package view or a camera captured in the Viewer. |
 
-**Refit camera** reapplies the current mode after adjusting scale or distance. Capturing the current camera makes **Authored** available and can be exported as a strict `.myth-gaussian-view.json` handoff when the loaded Package carries build provenance. The Viewer never edits a Build Recipe; apply the handoff with the [Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/guide/publish-package).
+After adjusting scale or distance, select **Refit camera** to apply the current framing mode again. Capturing the current camera makes **Authored** available. If the loaded Package includes build provenance, the Viewer can also export the captured view as a `.myth-gaussian-view.json` file.
 
 ## Orbit and First Person controls
 
@@ -156,4 +156,4 @@ Poll every request to completion or call `cancel_visual_pick` when abandoning it
 ## Related documentation
 
 - Asset loading, MGS LOD, and deployment → [Loading and Gaussian streaming](/advanced/3dgs-streaming)
-- Package views and camera handoff → [Publish a Gaussian Package](https://panxinmiao.github.io/myth-gaussian-toolchain/guide/publish-package)
+- [Portable Package scene guides](/advanced/3dgs-integration#portable-package-scene-guides)

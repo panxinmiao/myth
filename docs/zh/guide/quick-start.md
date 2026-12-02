@@ -104,9 +104,7 @@ cargo run --release
 ::: tip 渲染路径 (Render Path) 选择
 我们在 `main` 函数中指定了 `RenderPath::HighFidelity`。如果你的场景只需要非常基础的前向渲染，且运行在低端设备上，可以切换为 `RenderPath::BasicForward`。但如果你需要 PBR、泛光(Bloom)、SSAO 或 3DGS 特性，请始终保持在 `HighFidelity` 高保真管线下。
 
-生产级 Gaussian 运行时见 [3DGS 集成](/zh/advanced/3dgs-integration)；MGS
-制作、Package 发布与规范文档见独立的
-[Myth Gaussian Toolchain](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/)。
+高斯资产的加载与网格混合渲染见 [3DGS 集成](/zh/advanced/3dgs-integration)。
 :::
 
 ## 4. 运行官方示例

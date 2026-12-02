@@ -1,9 +1,8 @@
 # Myth Collision Stream 0.1 fixture
 
-`surface.mcs` is a canonical Toolchain-produced Packed MCS fixture for Engine
-range, Package, query, and Walk integration tests. It was authored from the
-Toolchain `tests/fixtures/mgs-1.0-fc/scene.mgs` fixture with the `surface`
-recipe, seed `[0, 0, 0]`, and the production large-surface pipeline.
+`surface.mcs` is a Packed MCS fixture for Engine range, Package, query, and
+Walk integration tests. It was generated from the MGS source identified below
+using the `surface` recipe, seed `[0, 0, 0]`, and large-surface settings.
 
 - Source MGS file SHA-256: `fde81d2211cb61e033b9c3752529bae8ca740d1738e954895a265477c3dbafeb`
 - Authenticated MGS packed-index SHA-256: `ce63e81585629824f6101e6bf912e912cc81babe36068ad0503f1ef92adc8421`
@@ -18,11 +17,3 @@ recipe, seed `[0, 0, 0]`, and the production large-surface pipeline.
 The two independently authenticated mixed Pages are intentional: the fixture
 must exercise cross-Page range planning and query parity rather than only the
 bootstrap or an all-solid fast path.
-
-Generation command (from the Toolchain repository):
-
-```text
-myth-3dgs mgs generate-collision tests/fixtures/mgs-1.0-fc/scene.mgs \
-  -o surface.mcs --preset surface --seed 0,0,0 --large-surface \
-  --output-format myth-collision-stream-v0.1-packed --json
-```

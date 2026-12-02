@@ -58,11 +58,11 @@ let cloud = engine
     .load_gaussian_spz_with_options("assets/3dgs/raw-rdf.spz", options);
 ```
 
-这个选项不执行基于内容的自动猜测。文件中的有效坐标元数据始终优先，矛盾或格式错误的元数据会导致加载失败。生产管线的源策略应在 [MGS 制作指南](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/guide/author-mgs)中确定。
+这个选项仅适用于未标记坐标系的文件。文件中有效的坐标元数据优先，矛盾或格式错误的元数据会导致加载失败。
 
 ### SPZ v4 与 SH4
 
-通用 SPZ runtime 会完整保留并渲染 SPZ v4 degree-4 的 25 个 SH 系数。MGS 0.13 则明确遵循 KHR Gaussian Splatting 核心，只接受 SH0–3；因此把 SH4 SPZ Cook 为 MGS 会在语义边界直接失败，而不会静默截断。PLY、NPZ、SOG 和直接 SPZ 加载在 MGS wire contract 之外仍遵守各自的源格式能力边界。
+四阶 SPZ v4 资产可直接使用 SPZ 加载器，它会保留并渲染全部 25 个球谐系数。MGS 0.13 支持零至三阶球谐。PLY、NPZ 和 SOG 加载器分别遵循各自源格式的限制。
 
 ## 加载 MGS 与 Gaussian Package
 
@@ -94,10 +94,7 @@ Runtime 对 Loose 和 Packed 均要求 MGS `0.13`。这是 MGS 1.0 Freeze Candid
 绑定一个 Packed MCS `0.1` 碰撞伴随资源。[Package 指南](/zh/advanced/3dgs-integration)说明了
 如何读取旧版 `0.15` 及其适用范围。
 
-旧 MGS 资产应从原始输入重新烘焙，并重新打包引用该产物的 Package，使声明的资源长度和
-摘要与新产物一致。固定相互匹配的引擎与 Toolchain 提交，记录源资产摘要和烘焙选项以便复现。
-在引擎中加载之前，对新产物运行 `myth-3dgs mgs validate <asset> --decode`。
-完整流程见 [Toolchain 制作指南](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/guide/author-mgs)。
+替换旧资产时，应一同部署配套的 Package 清单及其资源。加载器会核验资源长度与摘要是否与清单一致。
 
 ## 理解三种源生命周期
 
@@ -126,8 +123,6 @@ MGS 是 Myth 格式无关的 out-of-core Runtime 契约。相机 planner 选择 
 Renderer 发出 non-blocking、合并后的 demand，并在细化期间保留完整旧 selection。只有目标 closure 已完整解码、所需 GPU Page 全部驻留，且切换由成功提交的帧发布后，目标才会成为 active。缺失 Page 不会产生只更新了一部分的 Region。
 
 MGS 的价值不仅来自 transport，也来自选择性工作：空间连贯的 Region 可以在 preprocess 与排序前被拒绝，作者制作的 Representation 则能用细节换取屏幕空间成本。单层 MGS 仍具有分页、空间选择、Range transport 和有界 residency；多层 LOD 是可选的制作策略。
-
-Container 结构、resource encoding、验证和制作策略由 [Myth Gaussian](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/concepts/mgs-model)说明，这里不重复定义。
 
 ## 控制展示与 LOD 切换
 
@@ -265,7 +260,7 @@ engine
     .set_gaussian_streaming_resource_policy(resources)?;
 ```
 
-`AcceptBounded` 是开发 fallback，而不是部署替代方案：它会下载并保留完整对象，放弃 Range streaming 的网络和内存优势。服务器与 CDN 验证见 [MGS 部署指南](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/guide/deploy-mgs)。
+`AcceptBounded` 会下载并保留整个文件，适用于开发时服务器不支持按字节范围读取的情况。
 
 ## 运行 MGS-first 流式示例
 
@@ -314,7 +309,3 @@ Web Viewer 可以通过 URL fragment 接收视觉和碰撞 source：
 
 - Runtime 设计与 ownership → [Gaussian Runtime 架构](/zh/architecture/gaussian-runtime)
 - 相机构图、导航与拾取 → [Viewer 与导航](/zh/advanced/3dgs-viewer-navigation)
-- MGS 制作 → [制作 MGS](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/guide/author-mgs)
-- MGS 部署 → [部署 MGS](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/guide/deploy-mgs)
-- Gaussian Package → [发布 Package](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/guide/publish-package)
-- MGS 规范契约 → [MGS 1.0 Freeze Candidate](https://panxinmiao.github.io/myth-gaussian-toolchain/zh/specifications/mgs/1.0-fc)

@@ -44,9 +44,10 @@
 2. 使用地形预览时，将地形编辑源和烘焙产物分别保留。场景迁移后复验烘焙产物，
    重开时运行时会重新加载驻留页。
 3. 将 `GaussianCloudHandle` 和 `add_gaussian_cloud` 改为
-   `GaussianAssetHandle` 和 `add_gaussian_asset`。用与 Engine 提交匹配的
-   Toolchain 将早期实验资产重新烘焙为 MGS 0.13，并用 Package 0.17 重建新版包。
-   替换已部署资产前做完整解码验证。MGS、Package 和 MCS 仍是预发布格式。
+   `GaussianAssetHandle` 和 `add_gaussian_asset`。将早期实验性 MGS 资产替换为
+   0.13 版。绑定 Packed MCS 0.1 碰撞数据需要 Gaussian Package 0.17。
+   读取器也兼容已有的 Package 0.15 及其原有的 PlayCanvas 碰撞配置。
+   替换已部署资产前做完整解码验证。这些格式仍处于预发布阶段。
 4. 在干净 Python 环境中安装实际发行的 wheel 验证。更新用到的驻留式 Gaussian
    类名和外观编码。录制只接收当前提交帧，目标不兼容或本次无法生成可录制帧时会报错。
 
