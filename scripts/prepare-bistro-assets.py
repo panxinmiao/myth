@@ -444,7 +444,8 @@ def patch_glb(textures):
 def main():
     global OUTPUT
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--blender', default=r'E:\blender\blender.exe')
+    parser.add_argument('--blender', default='blender',
+                        help='Blender executable (default: %(default)s from PATH)')
     parser.add_argument('--output-dir', type=Path, default=DEFAULT_OUTPUT,
                         help='Install the prepared Bistro package in this directory (use a bistro subdirectory with the viewer --assets root)')
     parser.add_argument('--max-texture-size', type=int, default=1024)
