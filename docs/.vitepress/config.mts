@@ -198,7 +198,6 @@ function sidebarArticlesEn() {
       collapsed: false,
       items: [
         { text: 'All Articles', link: '/articles/' },
-        { text: '0.4.0 candidate release notes', link: '/articles/myth-0-4' },
         { text: 'Building an SSA-based Declarative Render Graph', link: '/articles/render-graph-design' },
       ]
     }
@@ -212,7 +211,6 @@ function sidebarArticlesZh() {
       collapsed: false,
       items: [
         { text: '文章列表', link: '/zh/articles/' },
-        { text: '0.4.0 候选版发布说明', link: '/zh/articles/myth-0-4' },
         { text: '构建基于 SSA 的声明式渲染图', link: '/zh/articles/render-graph-design' },
       ]
     }

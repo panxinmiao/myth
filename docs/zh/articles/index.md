@@ -1,12 +1,4 @@
-# 文章
-
-Myth Engine 的版本发布说明与技术文章。
-
-## [Myth Engine 0.4.0 候选版](/zh/articles/myth-0-4)
-
-查看帧管线、3DGS、地形和原生编辑器从 0.3 到候选版的变化。文中附有 SSGI 实测数据和候选版试用命令。
-
----
+# 技术文章
 
 ## [构建基于 SSA 的声明式渲染图](/zh/articles/render-graph-design)
 

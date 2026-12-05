@@ -75,4 +75,4 @@ Python 新增矩形面光源、阴影滤波控制和常驻 SOG v2 加载。高�
 
 ## 开始使用 0.4 {#getting-started}
 
-[Rust 快速开始](./quick-start) · [从 0.3 升级](./upgrade-0.4) · [运行示例](./examples) · [发布说明与性能实测](../articles/myth-0-4)
+[Rust 快速开始](./quick-start) · [从 0.3 升级](./upgrade-0.4) · [运行示例](./examples)

@@ -75,4 +75,4 @@ Python gains rectangular area lights, shadow filter controls and resident SOG v2
 
 ## Start using 0.4 {#getting-started}
 
-[Rust quick start](./quick-start) · [Upgrade from 0.3](./upgrade-0.4) · [Run the examples](./examples) · [Release notes and benchmarks](../articles/myth-0-4)
+[Rust quick start](./quick-start) · [Upgrade from 0.3](./upgrade-0.4) · [Run the examples](./examples)
