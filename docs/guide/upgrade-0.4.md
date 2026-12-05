@@ -1,9 +1,9 @@
 # Upgrade from Myth 0.3 to 0.4
 
-Use Rust 1.92 or newer. Both releases use the wgpu 29 API line. For a
-pre-release evaluation, build against an exact 0.4 checkout and use the examples
-from that same checkout. The [quick start](/guide/quick-start) shows the local
-dependency setup.
+Use Rust 1.92 or newer. Both releases use wgpu 29. Point your application at a
+fixed 0.4 checkout and use the examples from that checkout. Before opening any
+existing scenes, make a project copy that includes referenced assets and import
+inputs. The [quick start](/guide/quick-start) shows the local dependency setup.
 
 ## Set your features
 
@@ -27,13 +27,15 @@ are explicit opt-ins with their own workload and platform requirements.
 | 0.3 code or contract | 0.4 migration |
 | --- | --- |
 | `scene.node(&handle).set_position(...)` | Use `scene.edit_node(handle).set_position(...)` for edits and `scene.node(handle)` for reads. |
-| `get_*_bundle` / mutable bundle queries | Choose the corresponding read bundle or its `edit_*_bundle` callback. Preserve mutation tracking by using the narrowest edit API. |
+| `query_main_camera_bundle`, `query_camera_bundle`, `query_light_bundle` or `get_light_bundle` | Read with `main_camera_bundle`, `camera_bundle` or `light_bundle`. Write with `edit_main_camera_bundle`, `edit_camera_bundle` or `edit_light_bundle`. |
+| `query_mesh_bundle` | Read the mesh with `mesh(handle)` and modify the transform with `edit_node_transform(handle, edit)`. |
 | `get_global_transform(handle)` | `world_transform(handle)` returns `Option<Affine3A>`. Decide explicitly how to handle a missing node. |
-| Custom material field access or a custom `RenderableMaterialTrait` implementation | Use the generated `uniforms()`, `uniforms_mut()`, `settings()` and texture accessors. Hand-written materials provide a per-instance publication gate. Initialize `MaterialSettings::blend_state` in exhaustive struct literals. |
+| Custom material field access or a custom `RenderableMaterialTrait` implementation | Use the generated `uniforms()`, `uniforms_mut()`, `settings()` and texture accessors. Hand-written materials return their per-instance `MaterialPublicationGate` from `publication_gate()` and hold its write guard during render-relevant changes. Initialize `MaterialSettings::blend_state` in exhaustive struct literals. |
+| `GaussianCloudHandle`, `AssetServer::gaussian_clouds` or `add_gaussian_cloud` | Use `GaussianAssetHandle`, `AssetServer::gaussian_assets` and `add_gaussian_asset`. If you build a `GaussianCloud` directly, set its `color_space` to `GaussianColorSpace::SrgbRec709Display` or `LinRec709Display`, then convert it with `try_pack_myth_packed_v1()`. |
 | Direct construction or consumption of extracted render rows | Update manual `ExtractedScene` call sites for `RenderRows`. Read preceding transforms with `previous_world_matrix(index)`. Reuse a stable `ViewId` per output with temporal history. |
 | `Prefab::animations` containing owned clips | Adapt explicit types and mutation paths to shared `Arc<AnimationClip>` values. Bind actions to the instantiated scene nodes. |
-| Direct RenderGraph buffer access, upload or finalization | Use the logical resource IDs and the prepare-context upload or binding helpers. Let the composer compile and publish renderer-managed graphs. Propagate both colour and active depth after custom transparent rendering. |
-| egui pass input and output | Run UI code through the `UiFrameInput` returned by `begin_frame`. Pass the resulting `UiFrameOutput` to `end_frame`. |
+| Direct RenderGraph buffer access, upload or finalization | Use logical resource IDs and `PrepareContext::queue_writes` for uploads. Let the composer compile and publish renderer-managed graphs. Propagate both color and active depth after custom transparent rendering. |
+| egui pass input and output | Call `UiFrameInput::run` on the input returned by `UiPass::begin_frame`. Pass the resulting `UiFrameOutput` to `UiPass::end_frame`. |
 | A custom winit event bridge | Pass the coordinate scale to `process_window_event`, handle resize separately, and forward relative motion through `process_device_event`. |
 
 Start at a working `Engine::render_active_scene` frame before reintroducing
@@ -43,22 +45,32 @@ history ownership with the actual output configuration.
 
 ## Move projects and assets
 
-1. Copy the entire project, including relative source assets and import inputs.
-   Open the copy in 0.4. Save, reopen and audit the references before updating
-   the working copy. Scene IO writes version 12. Older editors may reject a
-   document saved in the new format.
-2. For Terrain previews, retain the authored source separately from the cooked
-   dataset and revalidate it after migrating the scene. Runtime-resident pages
-   rebuild when the scene is reopened.
-3. Port `GaussianCloudHandle` and `add_gaussian_cloud` to
-   `GaussianAssetHandle` and `add_gaussian_asset`. Replace earlier experimental
-   MGS assets with schema 0.13 versions. A Packed MCS 0.1 collision companion
-   requires Gaussian Package 0.17. The reader also accepts existing Package 0.15
-   assets with their original PlayCanvas companion options. Validate the full
-   decode before replacing deployed assets. These formats remain pre-release.
-4. Smoke-test the actual Python wheel in a clean environment. Update the
-   resident Gaussian class and appearance names where used. Recording now
-   reflects the current submitted frame, with errors for incompatible output
-   and calls that cannot produce a recordable frame.
+1. Open the project copy in 0.4, save and reopen it, then verify that the
+   scene's asset references resolve. Scene IO writes version 12. Keep the
+   original project if you still need to use an earlier editor.
+2. If you use Terrain, retain both the authored source and the cooked dataset.
+   Check that the terrain loads from the migrated scene when reopened.
+3. Regenerate earlier experimental MGS assets from source for schema `0.13`.
+   A Packed MCS `0.1` collision companion requires Gaussian Package `0.17`.
+   The reader also accepts Package `0.15` assets with their original PlayCanvas
+   companion options. Verify that the replacement assets decode and render
+   before replacing deployed copies. These formats are still pre-release.
 
-[Scene persistence](/guide/scene-io) · [Terrain system](/architecture/terrain-system) · [Gaussian migration](/advanced/3dgs-integration) · [Python binding](/guide/python)
+[Scene persistence](/guide/scene-io) · [Terrain system](/architecture/terrain-system) · [Gaussian migration](/advanced/3dgs-integration)
+
+## Update Python projects
+
+Use Python 3.10 or newer. Install the 0.4 binding from the corresponding source
+checkout or a matching wheel in a clean virtual environment.
+
+- Replace `GaussianCloud` with `GaussianAsset`, and call
+  `scene.add_gaussian_asset(name, asset)` to attach it. For Gaussian assets,
+  `color_space` accepts `"srgb_rec709_display"` and `"lin_rec709_display"` in
+  place of `"srgb"` and `"linear"`. Texture loading keeps its own color-space
+  values.
+- `render_and_record()` records the output of the current call. Check that the
+  scene has an active camera and that the output size and format match the
+  recording session. If a call raises `RuntimeError`, any simulation update may
+  already have run even though the recording receives no frame index.
+
+[Python installation and recording](/guide/python)

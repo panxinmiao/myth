@@ -38,11 +38,19 @@ Myth renders animated 3D scenes in native applications and WebGPU browsers. Use 
 
 ## Quick Start
 
-This checkout targets **0.4.0-rc.1** and requires **Rust 1.92 or newer**. To render a first frame from the repository root, run `cargo run --locked --release --example hello_triangle`.
+Use **Rust 1.92 or newer** with this **0.4.0-rc.1** checkout.
 
-### Installation
+### Run an example
 
-Create an application alongside the engine checkout. These commands assume the engine directory is named `myth`.
+From the repository root, open a window with the bundled triangle example.
+
+```sh
+cargo run --locked --release --example hello_triangle
+```
+
+### Create a Rust application
+
+Run these commands from the directory that contains your Myth checkout. Replace `../myth` with the path to the checkout if you named it differently.
 
 ```sh
 cargo new myth-hello
@@ -50,9 +58,7 @@ cd myth-hello
 cargo add --path ../myth
 ```
 
-### Hello World
-
-Put the following in `src/main.rs` and run `cargo run --release` to see a rotating checkerboard cube.
+Replace `src/main.rs` with the following code, then run `cargo run --release` to see a rotating checkerboard cube.
 
 ```rust
 use myth::prelude::*;

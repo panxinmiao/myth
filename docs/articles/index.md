@@ -1,16 +1,14 @@
 # Articles
 
-Articles about Myth Engine's design, architecture, or implementation details.
+Release notes and technical articles about Myth Engine.
 
-## All Articles
+## [Myth Engine 0.4.0 release candidate](/articles/myth-0-4)
 
-### [Myth Engine 0.4.0 release candidate](/articles/myth-0-4)
-
-Explore streamed Gaussian assets and terrain, GPU-driven mesh submission, the native editor and a measured SSGI optimization from the 0.3 to 0.4 development cycle.
+See what changes from 0.3 in the frame pipeline, 3D Gaussian Splatting, terrain and the native editor. Includes an SSGI benchmark and commands for trying the candidate.
 
 ---
 
-### [Building an SSA-Based Declarative Render Graph](/articles/render-graph-design)
+## [Building an SSA-Based Declarative Render Graph](/articles/render-graph-design)
 
 Follow an overlay and an optional blur through Myth’s render graph. The examples cover SSA handles, dead pass elimination and the lifetime of transient textures.
 

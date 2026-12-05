@@ -1,7 +1,6 @@
 # 从 Myth 0.3 升级到 0.4
 
-使用 Rust 1.92 或更新版本。两版都采用 wgpu 29 API。试用候选版时固定一份
-0.4 源码，并使用同一提交里的示例。[快速开始](/zh/guide/quick-start) 给出了本地依赖配置。
+使用 Rust 1.92 或更新版本。两版都采用 wgpu 29。让应用依赖一份固定版本的 0.4 源码，并使用同一份源码里的示例。打开已有场景前，先备份整个项目，包含引用的源资产和导入所需文件。[快速开始](/zh/guide/quick-start) 给出了本地依赖配置。
 
 ## 配置 Cargo feature
 
@@ -23,13 +22,15 @@
 | 0.3 用法 | 0.4 迁移 |
 | --- | --- |
 | `scene.node(&handle).set_position(...)` | 通过 `scene.edit_node(handle).set_position(...)` 写入，通过 `scene.node(handle)` 读取。 |
-| `get_*_bundle` 和可变 bundle 查询 | 选择对应的读取 bundle 或 `edit_*_bundle` 回调。使用具体属性的编辑入口保留细粒度变更跟踪。 |
+| `query_main_camera_bundle`、`query_camera_bundle`、`query_light_bundle` 或 `get_light_bundle` | 用 `main_camera_bundle`、`camera_bundle` 或 `light_bundle` 读取，用 `edit_main_camera_bundle`、`edit_camera_bundle` 或 `edit_light_bundle` 修改。 |
+| `query_mesh_bundle` | 用 `mesh(handle)` 读取网格，用 `edit_node_transform(handle, edit)` 修改变换。 |
 | `get_global_transform(handle)` | `world_transform(handle)` 返回 `Option<Affine3A>`，应用需要显式处理节点缺失。 |
-| 直接读写自定义材质字段或自行实现 `RenderableMaterialTrait` | 使用生成的 `uniforms()`、`uniforms_mut()`、`settings()` 和纹理访问器。手写材质提供每实例的发布锁。完整构造 `MaterialSettings` 时需处理 `blend_state`。 |
+| 直接读写自定义材质字段或自行实现 `RenderableMaterialTrait` | 使用生成的 `uniforms()`、`uniforms_mut()`、`settings()` 和纹理访问器。手写材质通过 `publication_gate()` 返回每个实例的 `MaterialPublicationGate`，修改渲染相关数据时持有写锁。完整构造 `MaterialSettings` 时需填写 `blend_state`。 |
+| `GaussianCloudHandle`、`AssetServer::gaussian_clouds` 或 `add_gaussian_cloud` | 改用 `GaussianAssetHandle`、`AssetServer::gaussian_assets` 和 `add_gaussian_asset`。直接构造 `GaussianCloud` 时，将 `color_space` 设为 `GaussianColorSpace::SrgbRec709Display` 或 `LinRec709Display`，再调用 `try_pack_myth_packed_v1()` 转换。 |
 | 手动构建或消费提取的绘制行 | 将 `ExtractedScene` 的调用适配到 `RenderRows`，用 `previous_world_matrix(index)` 取上一姿态。每个有时序历史的输出复用自己的 `ViewId`。 |
 | `Prefab::animations` 持有动画 clip | 类型和修改入口需适配共享的 `Arc<AnimationClip>`。动作绑定到实例化后的场景节点。 |
-| 直接获取、上传或提交自定义 RenderGraph 资源 | 使用逻辑资源 ID 与 prepare context 的上传或绑定入口，由 Composer 编译并发布渲染器托管的图。自定义透明阶段需要传递颜色和当前深度。 |
-| egui pass 输入和输出 | 通过 `begin_frame` 返回的 `UiFrameInput` 运行 UI，将 `UiFrameOutput` 传给 `end_frame`。 |
+| 直接获取、上传或提交自定义 RenderGraph 资源 | 使用逻辑资源 ID，通过 `PrepareContext::queue_writes` 上传资源。由 Composer 编译并发布渲染器托管的图。自定义透明阶段需要传递颜色和当前深度。 |
+| egui pass 输入和输出 | 对 `UiPass::begin_frame` 返回的输入调用 `UiFrameInput::run`，将得到的 `UiFrameOutput` 传给 `UiPass::end_frame`。 |
 | 自定义 winit 事件桥接 | 调用 `process_window_event` 时传入坐标缩放，单独处理 resize，经 `process_device_event` 转发锁定光标的相对位移。 |
 
 先用 `Engine::render_active_scene` 跑通基础帧，再恢复自定义 pass 或额外视图。用
@@ -38,17 +39,17 @@
 
 ## 迁移项目和资产
 
-1. 复制整个工程，包括相对路径引用的源资产和导入输入。先用 0.4 打开副本，
-   保存并重开，核对引用后再切换工作目录。Scene IO 写出 v12。旧编辑器可能无法打开
-   新版保存的文档。
-2. 使用地形预览时，将地形编辑源和烘焙产物分别保留。场景迁移后复验烘焙产物，
-   重开时运行时会重新加载驻留页。
-3. 将 `GaussianCloudHandle` 和 `add_gaussian_cloud` 改为
-   `GaussianAssetHandle` 和 `add_gaussian_asset`。将早期实验性 MGS 资产替换为
-   0.13 版。绑定 Packed MCS 0.1 碰撞数据需要 Gaussian Package 0.17。
-   读取器也兼容已有的 Package 0.15 及其原有的 PlayCanvas 碰撞配置。
-   替换已部署资产前做完整解码验证。这些格式仍处于预发布阶段。
-4. 在干净 Python 环境中安装实际发行的 wheel 验证。更新用到的驻留式 Gaussian
-   类名和外观编码。录制只接收当前提交帧，目标不兼容或本次无法生成可录制帧时会报错。
+1. 用 0.4 打开项目副本，保存后重开，确认场景引用的资产均可读取。Scene IO 写出 v12 文档。需要继续使用旧编辑器时，保留原始项目。
+2. 使用地形时，保留编辑源和烘焙数据集，并在重开迁移后的场景时确认地形能够加载。
+3. 从源文件重新生成早期实验性 MGS 资产，使用 `0.13` 格式。绑定 Packed MCS `0.1` 碰撞数据需要 Gaussian Package `0.17`。读取器也接受 Package `0.15` 和该版本原有的 PlayCanvas 碰撞配置。在替换部署中的资产之前，确认新版资产能完成解码和渲染。这些格式仍处于预发布阶段。
 
-[场景持久化](/zh/guide/scene-io) · [地形系统](/zh/architecture/terrain-system) · [Gaussian 迁移](/zh/advanced/3dgs-integration) · [Python 绑定](/zh/guide/python)
+[场景持久化](/zh/guide/scene-io) · [地形系统](/zh/architecture/terrain-system) · [Gaussian 迁移](/zh/advanced/3dgs-integration)
+
+## 更新 Python 项目
+
+使用 Python 3.10 或更新版本。在干净的虚拟环境中，从对应的 0.4 源码或匹配的 wheel 安装绑定。
+
+- 将 `GaussianCloud` 改为 `GaussianAsset`，使用 `scene.add_gaussian_asset(name, asset)` 将资产加入场景。Gaussian 资产的 `color_space` 将 `"srgb"`、`"linear"` 分别改为 `"srgb_rec709_display"`、`"lin_rec709_display"`。纹理加载继续使用自身的色彩空间取值。
+- `render_and_record()` 录制本次调用提交的输出。检查活动相机，以及输出尺寸和格式是否与会话匹配。若调用抛出 `RuntimeError`，模拟可能已推进，录制会话不会为这次失败分配帧索引。
+
+[Python 安装与录制](/zh/guide/python)

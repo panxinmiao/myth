@@ -20,8 +20,8 @@ hero:
       text: 快速开始
       link: /zh/guide/quick-start
     - theme: alt
-      text: 核心特性
-      link: /zh/guide/features
+      text: 0.4 新特性
+      link: /zh/guide/whats-new-0.4
     - theme: alt
       text: 在线演示
       link: /gallery/

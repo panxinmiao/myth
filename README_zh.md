@@ -38,11 +38,19 @@ Myth 可以在原生应用和支持 WebGPU 的浏览器中渲染 3D 动画场景
 
 ## 快速开始
 
-当前分支为 **0.4.0-rc.1**，需要 **Rust 1.92 或更高版本**。在仓库根目录运行 `cargo run --locked --release --example hello_triangle` 即可看到第一个渲染示例。
+当前源码版本为 **0.4.0-rc.1**，需要 **Rust 1.92 或更高版本**。
 
-### 安装依赖
+### 运行自带示例
 
-在引擎源码目录旁创建应用。下面假设引擎目录名为 `myth`。
+在仓库根目录运行以下命令，打开三角形示例窗口。
+
+```sh
+cargo run --locked --release --example hello_triangle
+```
+
+### 创建 Rust 应用
+
+从 Myth 源码目录的上一级执行以下命令。若源码目录名不同，将 `../myth` 替换为实际路径。
 
 ```sh
 cargo new myth-hello
@@ -50,9 +58,7 @@ cd myth-hello
 cargo add --path ../myth
 ```
 
-### Hello World
-
-将下面的代码放入 `src/main.rs`，运行 `cargo run --release`，即可看到一个带棋盘格纹理的旋转立方体。
+用下面的代码替换 `src/main.rs`，再运行 `cargo run --release`，即可看到一个带棋盘格纹理的旋转立方体。
 
 ```rust
 use myth::prelude::*;

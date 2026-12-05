@@ -1,28 +1,21 @@
 # Python Bindings
 
-In addition to the native Rust API, Myth provides a set of **Python bindings**, letting you do rapid prototyping and scientific visualization with minimal code — enjoying both Python's convenience and the low-level performance of Rust + wgpu.
+Use `myth.App` for a desktop window with a built-in event loop, or `myth.Renderer` to render offscreen or into an application you already host.
 
-## 1. Installation
+## Install the bindings
 
-The Python bindings live in the repository's [`bindings/python`](https://github.com/panxinmiao/myth/tree/main/bindings/python) directory and are built with PyO3. Follow the instructions in that directory to install (typically a local build with `maturin`).
+The package is named `myth-py` and is imported as `myth`. Use CPython 3.10 or newer. In an activated virtual environment, build and install the bindings from the root of the Myth 0.4 checkout with Rust 1.92 or newer installed.
 
-## 2. Mental Model
-
-The Python API preserves Myth's core concepts (Scene, Node, Camera, Light, Material) while offering a more Pythonic interface: keyword arguments, lists for vectors, and decorators for registering callbacks.
-
-```python
-import myth
-
-app = myth.App(
-    title="Shadows & Skinning",
-    render_path=myth.RenderPath.BASIC,
-    vsync=False,
-)
+```sh
+python -m pip install ./bindings/python
+python -c "import myth; print(myth.Renderer)"
 ```
 
-## 3. A Complete Example
+If you have the matching 0.4 wheel, install it in that environment with `python -m pip install` followed by the wheel's filename.
 
-The example below loads a skinned character with shadows and plays its animation:
+## Display a scene in a window
+
+Save this example as `myth_demo.py` in the checkout root and run `python myth_demo.py` from that directory. It uses the bundled `Michelle.glb` and environment map to display an animated character with shadows.
 
 ```python
 import myth
@@ -38,7 +31,11 @@ def on_init(ctx: myth.Engine):
     scene = ctx.create_scene()
 
     # Environment map (IBL)
-    env_tex = ctx.load_texture("envs/studio.hdr.jpg", color_space="srgb")
+    env_tex = ctx.load_texture(
+        "examples/assets/envs/royal_esplanade_2k.hdr.jpg",
+        color_space="srgb",
+        generate_mipmaps=False,
+    )
     scene.set_environment_map(env_tex)
 
     # Shadow-casting directional light
@@ -54,10 +51,11 @@ def on_init(ctx: myth.Engine):
         myth.PhongMaterial(color=[0.2, 0.3, 0.4], side="double"),
     )
     ground.rotation_euler = [-90, 0, 0]
+    ground.cast_shadows = False
     ground.receive_shadows = True
 
     # Load and play animation
-    model = ctx.load_gltf("Michelle.glb")
+    model = ctx.load_gltf("examples/assets/Michelle.glb")
     anims = scene.list_animations(model)
     if anims:
         scene.play_animation(model, anims[0])
@@ -77,36 +75,42 @@ def on_update(ctx: myth.Engine, frame: myth.FrameState):
 app.run()
 ```
 
-## 4. Record headless output
+`App` and `Renderer` default to `RenderPath.BASIC`. Select `RenderPath.HIGH_FIDELITY` for HDR post-processing, screen-space effects or 3D Gaussian splatting.
+
+## Record headless output
 
 Use one recording session per output size and pixel format. Create a scene and set its active camera before the first capture. If you have installed a fullscreen post pass on the renderer, the recorded image includes the effect.
 
 ```python
 import myth
 
+
+def consume(frame: dict) -> None:
+    print(frame["frame_index"], len(frame["pixels"]))
+
+
 with myth.Renderer() as renderer:
-    renderer.init_headless(320, 180)
+    renderer.init_headless(320, 180, format="rgba8")
     scene = renderer.create_scene()
+    scene.set_background_color(0.08, 0.09, 0.12)
     scene.active_camera = scene.add_camera(myth.PerspectiveCamera(fov=45, near=0.1))
     renderer.start_recording()
 
     for _ in range(60):
         renderer.render_and_record(dt=1 / 60)
         while (frame := renderer.try_pull_frame()) is not None:
-            consume(frame["frame_index"], frame["pixels"])
+            consume(frame)
 
     for frame in renderer.flush_recording():
-        consume(frame["frame_index"], frame["pixels"])
+        consume(frame)
 ```
 
-Supply `consume` to write or encode the packed pixels. Each successful capture gets a zero-based index. In 0.4, `render_and_record()` raises `RuntimeError` when the current call submits no output, for example if the scene has no active camera or the target size is zero. A skipped output adds no recording index. The simulation can still advance before the error, so keep your simulation clock and recording index separate.
+The example prints each zero-based frame index and the size of its packed RGBA8 data. Replace `consume` to save or encode the pixels. `render_and_record()` raises `RuntimeError` when the current call submits no output, such as when the scene has no active camera. The simulation may advance before such an error. A failed capture leaves the recording index unchanged.
 
-Drain frames regularly to limit completed-frame memory and backpressure. Call `flush_recording()` before resizing or changing format, and start a new session at the new size. Flush before disposing if you need pending pixels.
+Pull completed frames regularly to limit memory use. Call `flush_recording()` to receive the remaining frames and end the session before changing output size or format. Then start a new session.
 
-## 5. Use Cases
+## Load Gaussian assets
 
-- **Science & data visualization:** Embed high-performance 3D rendering inside the Python ecosystem (NumPy / data pipelines).
-- **Rapid prototyping:** Iterate on scene layout, camera, and lighting without compilation.
-- **Teaching & demos:** Explain modern rendering concepts with minimal boilerplate.
+In a `HIGH_FIDELITY` scene, load a resident PLY, NPZ, SPZ or bundled SOG asset with the corresponding `load_gaussian_*` method and attach it with `scene.add_gaussian_asset(name, asset)`. The resulting `GaussianAsset` accepts `"srgb_rec709_display"` or `"lin_rec709_display"` for its `color_space` property.
 
-For more examples and the full API, see the [Python Bindings directory](https://github.com/panxinmiao/myth/tree/main/bindings/python) in the repository.
+For more examples and the full API, see the [Python bindings directory](https://github.com/panxinmiao/myth/tree/main/bindings/python).

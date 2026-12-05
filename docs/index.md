@@ -20,8 +20,8 @@ hero:
       text: Quick Start
       link: /guide/quick-start
     - theme: alt
-      text: Feature Overview
-      link: /guide/features
+      text: What's new in 0.4
+      link: /guide/whats-new-0.4
     - theme: alt
       text: Live Gallery
       link: /gallery/

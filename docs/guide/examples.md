@@ -1,16 +1,27 @@
 ---
-description: Run Myth’s portrait, glass, lighting, Gaussian and terrain scenes, or recreate the Aperture Study cover in Python.
+description: Run Myth’s Rust examples and WebGPU showcases, inspect a Gaussian asset, or render the Aperture Study cover in Python.
 ---
 
 # Run the examples
 
-[WebGPU gallery](/gallery/). Run native examples from the Myth 0.4 checkout with Rust 1.92 or newer.
+Run the commands from the Myth 0.4 source root with Rust 1.92 or newer. To try the interactive scenes in a WebGPU browser, open the [online gallery](/gallery/).
+
+## Start with a cube {#start-with-a-cube}
+
+Open a window with a rotating cube, or render a checkerboard cube into an 800 × 600 `output.png` with a headless GPU. Both examples create their scene assets in code.
+
+```sh
+cargo run --locked --example rotating_cube
+cargo run --locked --example headless_export --no-default-features
+```
+
+[Quick start](./quick-start.md) · [Headless rendering](../advanced/headless-rendering.md)
 
 ## Aperture Study {#aperture-study}
 
 ![Aperture Study, a blue and copper spiral rendered with Myth’s Python bindings.](/images/aperture-study-cover.webp)
 
-Use Python 3.10 or newer. The `cover` and `macro` views export PNGs at 2400 × 1000 and 1920 × 1080 respectively.
+Use Python 3.10 or newer and a GPU for offscreen rendering. Installing from the checkout builds the bindings from source. The `cover` and `macro` views export PNGs at 2400 × 1000 and 1920 × 1080 respectively.
 
 ```sh
 python -m pip install ./bindings/python
@@ -30,12 +41,28 @@ cargo run --locked --release -p showcase --bin showcase
 
 The showcase uses [CuteGirl G1 by tcube](https://sketchfab.com/3d-models/cutegirl-g1-4420eff446f047d89705091803bf3e8b), licensed under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The HDRI is [Blouberg Sunrise 2 by Greg Zaal, Poly Haven (CC0)](https://polyhaven.com/a/blouberg_sunrise_2).
 
+## Myth Orrery {#myth-orrery}
+
+Orbit the mechanical sculpture and compare its porcelain and brass under three lighting presets. Press **1**, **2** or **3** to change the light and **Space** to pause or resume the animation. [Open Myth Orrery](/gallery/?example=myth_orrery)
+
+```sh
+cargo run --locked --release -p showcase --bin myth_orrery
+```
+
 ## Prism Folio {#prism-folio}
 
 [Open Prism Folio](/gallery/?example=prism_folio). Follow a line on the backdrop through the three glass pages as you orbit. In the native viewer, press **F** to change the fold and **D** to toggle dispersion on the amber page. The web controls offer the same comparison under **Inside the glass**.
 
 ```sh
 cargo run --locked --release -p showcase --bin prism_folio
+```
+
+## Lantern Court {#lantern-court}
+
+Explore how local lights illuminate the courtyard and stairway at night and dawn. Press **1** or **2** to switch lighting, **G** to start the light guide and **L** to toggle the courtyard wall lamps. [Open Lantern Court](/gallery/?example=lantern_court)
+
+```sh
+cargo run --locked --release -p showcase --bin lantern_court
 ```
 
 ## Lumen Tides {#lumen-tides}
@@ -54,10 +81,16 @@ The architecture and materials use CC0-1.0. The studio HDR uses MIT or Apache-2.
 
 ## Bistro Night {#bistro-night}
 
-Prepare the model and environment as described in `examples/assets/bistro/README.md`.
+This desktop viewer needs the exterior model and HDR environment. Save the [Bistro v5.2 source archive](https://developer.nvidia.com/bistro) at `.local-showcase/bistro/Bistro_v5_2.zip`, then run the preparation script with Blender 5.2.1 LTS on `PATH` and Pillow and NumPy installed in Python.
 
-```bash
-cargo run -p showcase --bin bistro --release
+```sh
+python scripts/prepare-bistro-assets.py --blender blender
+```
+
+The script installs the assets in `examples/assets/bistro`. For external packages and other options, see `examples/assets/bistro/README.md` in the checkout.
+
+```sh
+cargo run --locked --release -p showcase --bin bistro
 ```
 
 Hold the right mouse button to look around, use WASD to move, and press **1** or **2** to switch lighting.
@@ -74,18 +107,32 @@ Myth’s night scene uses a converted exterior model and custom lights. The orig
 
 [Open Memory Grove in the gallery](/gallery/?example=memory_grove)
 
-```bash
-cargo run -p showcase --bin memory_grove --release --features 3dgs
+```sh
+cargo run --locked --release -p showcase --bin memory_grove --features 3dgs
 ```
 
 **A** replays the canopy reveal, **L** moves the key light and **P** switches between points and leaves. [Gaussian integration](../advanced/3dgs-integration.md)
 
-## Cedar Crossing {#cedar-crossing}
+## Gaussian asset viewer {#gaussian-viewer}
 
-Run with a prepared terrain cache or open an exported scene.
+Use this example to open a Gaussian asset or streaming scene you already have. `3dgs-full` enables the format features required by the viewer. [Supported inputs and navigation](../advanced/3dgs-viewer-navigation.md)
 
-```bash
-cargo run --release --example terrain_showcase --features terrain -- --assets .local-showcase/terrain-assets
+```sh
+cargo run --locked --release --example gaussian_splatting_viewer --features 3dgs-full
 ```
 
-[Asset setup, controls and export (Chinese)](../zh/guide/terrain-showcase.md) · [Terrain system](../architecture/terrain-system.md)
+## Cedar Crossing {#cedar-crossing}
+
+Prepare a terrain asset cache, then launch the native terrain example. [Asset setup, controls and export (Chinese)](../zh/guide/terrain-showcase.md)
+
+```sh
+cargo run --locked --release --example terrain_showcase --features terrain -- --assets .local-showcase/terrain-assets
+```
+
+To open an exported map, enable `scene-io` and point `--map` at the `.mythscene` file within its complete map directory.
+
+```sh
+cargo run --locked --release --example terrain_showcase --features terrain,scene-io -- --map .local-showcase/maps/CedarCrossing/CedarCrossing.mythscene
+```
+
+[Terrain system](../architecture/terrain-system.md)

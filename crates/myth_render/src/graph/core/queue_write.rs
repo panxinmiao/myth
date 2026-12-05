@@ -9,7 +9,7 @@ const STAGING_BELT_CHUNK_SIZE: wgpu::BufferAddress = 1024 * 1024;
 ///
 /// `DeferredQueueWrites` is a temporary WebKit compatibility path. Keep the
 /// selection centralized so this path can be removed once the fix for WebKit
-/// bug 315186 has shipped across Myth's supported Safari baseline.
+/// bug 315186(https://bugs.webkit.org/show_bug.cgi?id=315186) has shipped across Myth's supported Safari baseline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RdgQueueWriteBackend {
     #[default]

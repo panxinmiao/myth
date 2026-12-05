@@ -2,7 +2,7 @@
 
 从 0.3.0 升级时，完整的 `MaterialSettings` 字面量需要补 `blend_state: None`，或用 `..Default::default()` 补齐其余字段。`None` 按 `alpha_mode` 使用内置混合状态。`AlphaMode::Blend` 和 `AlphaMode::BlendMask` 选择透明队列。用 `blend_state` 设置混合方程，用 `depth_write` 控制深度写入。
 
-```rust,ignore
+```rust
 {
     let mut settings = material.settings_mut();
     settings.alpha_mode = AlphaMode::Blend;

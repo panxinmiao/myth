@@ -6,7 +6,7 @@
 
 启用 `terrain`。加载 cooked 根文件，在 Scene 中创建 `TerrainInstance`，为根文件里的每个 `material_slot` 绑定受支持的 `PhysicalMaterial`。正式路径由 Renderer 自动提取实例、维护 CPU 请求与 GPU 驻留；应用不需要创建地形 Mesh。
 
-```rust,ignore
+```rust
 let terrain = assets.load_terrain("world/cooked.myth-terrain")?;
 let root = assets.terrains.get(terrain).unwrap().root.clone();
 let n = i64::from(root.grid.tile_cells);
@@ -40,7 +40,7 @@ let owner = scene.add_terrain_instance("Ground", instance);
 
 原生应用可在普通渲染已经建立地形驻留后，由持有 `Renderer` 的线程调用 `publish_ready_terrain()`。返回的 `ReadyTerrainPages` 包含当时可绘制的完整地形页和形变相位，可以通过通道交给拥有场景的线程。一个集合可以供多个视图使用。
 
-```rust,ignore
+```rust
 // 渲染线程完成一次地形更新后，把就绪集合交给场景线程。
 let pages = renderer.publish_ready_terrain()?;
 ready_sender.send(pages)?;
@@ -59,7 +59,7 @@ packet_sender.send(packet)?;
 
 `TerrainWalkSession` 使用现有 `WalkControls`，按控制器完整一帧扫掠、地面探测、台阶和恢复范围准备 LOD0 碰撞页。它与相机可见页独立；转头或卸载精细视觉页不会撤掉脚下碰撞。
 
-```rust,ignore
+```rust
 let origin = scene.world_origin();
 let mut walk = TerrainWalkSession::new(&assets, owner, origin.base_cells, origin.height_m);
 match walk.advance(&scene, &mut controls, &additional_colliders, command, dt)? {
@@ -80,7 +80,7 @@ Scene 的水平原点使用整数 base-cell 地址，位移先做整数相减再
 
 当前 profile 限制原点地址绝对值不超过 `2^50` 个 base cells，单次局部位移分量不超过 `2^20` 米，且转换到 f32 的误差不超过 0.1 mm。跨越更远距离的传送应重新建立局部场景，并预热目标覆盖。迁移前，碰撞 session 的原点和格距需与 Scene 的当前值一致。
 
-```rust,ignore
+```rust
 rebase_terrain_world(
     scene,
     &mut [&mut player_controls],

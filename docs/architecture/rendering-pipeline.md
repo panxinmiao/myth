@@ -1,10 +1,10 @@
 # Render Paths & Frame Composer
 
-Before diving into the internals of the Render Graph, understanding Myth's **render paths** and **frame composer** helps you build a global picture: which stages assemble a frame, and in what order.
+The render path determines which GPU passes `FrameComposer` can assemble and which effects each view can use.
 
 ## 1. Two Render Paths
 
-The engine selects a render path via `RendererSettings` when creating an `App`:
+Choose a render path with `RendererSettings` when creating a Rust `App`. The default is `HighFidelity`.
 
 ```rust
 App::new()
@@ -16,14 +16,12 @@ App::new()
     .run::<MyApp>()
 ```
 
-| Render Path | Role | Use Case |
-| :--- | :--- | :--- |
-| `RenderPath::HighFidelity` | Full PBR + post-processing + screen-space FX + 3DGS pipeline | Desktop / high-end devices needing Bloom, SSAO, SSR, SSGI, TAA, 3DGS, etc. |
-| `RenderPath::BasicForward` | Minimal forward rendering | Low-end devices, mobile, basic shading only |
+| Render path | Use when you need |
+| :--- | :--- |
+| `RenderPath::HighFidelity` | HDR rendering, tone mapping, bloom, screen-space lighting and reflections, TAA, or Gaussian splatting with `3dgs` enabled |
+| `RenderPath::BasicForward` | LDR forward rendering with PBR materials, lighting, and shadows |
 
-::: warning Feature Dependencies
-Most advanced features (Bloom, SSAO, SSR, SSGI, SSSS, TAA, 3DGS) depend on the `HighFidelity` path. If a post-processing effect "doesn't work," first confirm the render path is set correctly.
-:::
+Both paths support hardware MSAA. Set antialiasing per camera through `Camera::aa_mode`.
 
 ## 2. High-Fidelity Frame Composition Order
 

@@ -1,12 +1,12 @@
 # 渲染路径与帧合成
 
-在深入 Render Graph 的底层机制之前，理解 Myth 的**渲染路径 (Render Path)** 与**帧合成器 (Frame Composer)** 有助于你建立全局视角：一帧画面究竟由哪些阶段、按什么顺序组装而成。
+渲染路径决定 `FrameComposer` 可以组装哪些 GPU 阶段，以及各视图可以使用哪些效果。
 
 世界更新、提取和相机共享的边界见[三阶段架构](./three-stage-frame.md)。
 
 ## 1. 两条渲染路径
 
-引擎在创建 `App` 时通过 `RendererSettings` 选择渲染路径：
+创建 Rust `App` 时，可通过 `RendererSettings` 选择渲染路径。默认使用 `HighFidelity`。
 
 ```rust
 App::new()
@@ -18,14 +18,12 @@ App::new()
     .run::<MyApp>()
 ```
 
-| 渲染路径 | 定位 | 适用场景 |
-| :--- | :--- | :--- |
-| `RenderPath::HighFidelity` | 完整的 PBR + 后处理 + 屏幕空间特效 + 3DGS 管线 | 桌面 / 高端设备，需要 Bloom、SSAO、SSR、SSGI、TAA、3DGS 等特性 |
-| `RenderPath::BasicForward` | 极简前向渲染 | 低端设备、移动端，仅需基础着色 |
+| 渲染路径 | 适用场景 |
+| :--- | :--- |
+| `RenderPath::HighFidelity` | 需要 HDR、色调映射、Bloom、屏幕空间光照与反射、TAA，或启用 `3dgs` 后使用高斯渲染 |
+| `RenderPath::BasicForward` | 需要 LDR 前向渲染、PBR 材质、灯光和阴影 |
 
-::: warning 特性依赖
-绝大多数高级特性（Bloom、SSAO、SSR、SSGI、SSSS、TAA、3DGS）都依赖 `HighFidelity` 路径。若发现某个后处理“不生效”，请先确认渲染路径设置正确。
-:::
+两条路径都支持硬件 MSAA。通过 `Camera::aa_mode` 可为各相机设置抗锯齿方式。
 
 ## 2. 高保真帧的合成顺序
 

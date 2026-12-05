@@ -4,7 +4,7 @@
 
 When porting an exhaustive `MaterialSettings` literal from 0.3.0, add `blend_state: None` to keep the blend equation selected by `alpha_mode`, or use a struct update with `..Default::default()`. Set `AlphaMode::Blend` or `AlphaMode::BlendMask` for transparent scheduling. Use `blend_state` for the blend equation and `depth_write` to control depth writes.
 
-```rust,ignore
+```rust
 // A far-plane sky surface in the engine's reverse-Z convention.
 {
     let mut settings = sky.settings_mut();
@@ -31,7 +31,7 @@ An explicit comparison opts out of the ordinary `Greater` depth prepass / `Equal
 
 For a handwritten wrapper around a generated material, forward the optional method along with the existing settings and publication methods:
 
-```rust,ignore
+```rust
 fn pipeline_overrides(&self) -> MaterialPipelineOverrides {
     self.base.pipeline_overrides()
 }
@@ -52,7 +52,7 @@ A fully handwritten implementation must freeze and mutate the returned state und
 
 The policy can change between frames through `Renderer::update_settings`, and is available from `myth::render`, `myth::prelude`, and `myth_render`. It does not alter material comparisons, coverage, draw order, shadow rendering, or transparency. Custom shaders still opt into color-pass depth equivalence through `RenderableMaterialTrait::supports_forward_opaque_depth` or the `forward_opaque_depth` flag on `#[myth_material]`.
 
-```rust,ignore
+```rust
 let mut settings = renderer.settings().clone();
 settings.opaque_depth = OpaqueDepthMode::ForcePrepass;
 renderer.update_settings(settings);

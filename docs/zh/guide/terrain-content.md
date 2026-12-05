@@ -28,7 +28,7 @@ CPU 类型位于 `myth_terrain::content`，Myth facade 对应 `myth::terrain::co
 
 烘焙从 LOD0 HGHT/COVR 读取固定三角面。坡面高度和法线不使用双线性替代，洞和 OUTSIDE 不生成程序化候选；放在洞或外部区域上的手工实例明确报错。手工 `offset_m[1]` 是相对地表的高度偏移，烘焙后页中的 Y 则是最终高度。
 
-```rust,ignore
+```rust
 use myth::terrain::content::{bake_content, publish_content};
 
 // source 是完整 ContentSource，terrain 是规范化 Dataset。
@@ -50,7 +50,7 @@ runtime.root.content_refs.push(baked.manifest.content_ref(relative_uri)?);
 
 `ContentPrototype.resource_uri` 是制作依赖引用；实际绘制资源由 Scene 的槽绑定提供。运行过程不会为每株植物创建作者节点或复制 Geometry。
 
-```rust,ignore
+```rust
 instance.content_bindings.insert(
     "oak".into(),
     TerrainContentPrototypeBinding {
@@ -78,7 +78,7 @@ instance.content_bindings.insert(
 
 `myth_app::TerrainContentState` 保存应用侧压制集合，不修改 terrain、分布图、seed 或不可变内容页。状态键由 `instance_id + dataset_id + namespace + recipe_version + recipe_hash` 组成，集合元素为 ObjectId。加载顺序和卸载不会改变它。
 
-```rust,ignore
+```rust
 let limits = TerrainContentStateLimits::default();
 let key = state.bind_manifest(instance.instance_id, &manifest, limits)?;
 
@@ -107,7 +107,7 @@ if captured.interactive && captured.is_current(scene, assets) {
 | Bridge | 不修改高度场或权重 | 独立桥面，可在桥上或桥下通行 |
 | CaveWall | 不修改高度场或权重 | 从作者点高度向上延伸 `wall_height_m` 的垂直墙面；洞口仍由 COVR 编辑负责 |
 
-```rust,ignore
+```rust
 let composition = bake_linear_content(&author_base, &linear_source)?;
 let modified_source = &composition.terrain;
 let manifest_path = publish_linear_content(&composition, &output.join("linear-content"))?;

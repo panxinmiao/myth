@@ -1,28 +1,21 @@
 # Python 绑定
 
-除了原生的 Rust API，Myth 还提供了一套 **Python 绑定**，让你能用极少的代码完成快速原型设计与科研可视化——既享受 Python 的便捷，又获得 Rust + wgpu 的底层性能。
+使用 `myth.App` 创建带内置事件循环的桌面窗口，或用 `myth.Renderer` 离屏渲染，也可将渲染器嵌入已有应用。
 
-## 1. 安装
+## 安装 Python 绑定
 
-Python 绑定位于仓库的 [`bindings/python`](https://github.com/panxinmiao/myth/tree/main/bindings/python) 目录，基于 PyO3 构建。请参考该目录下的说明完成安装（通常使用 `maturin` 进行本地构建）。
+安装包名为 `myth-py`，导入名为 `myth`。使用 CPython 3.10 或更新版本。安装 Rust 1.92 或更新版本后，激活 Python 虚拟环境，在 Myth 0.4 源码根目录构建并安装绑定。
 
-## 2. 心智模型
-
-Python API 在保留 Myth 核心概念（Scene、Node、Camera、Light、Material）的同时，提供了更符合 Python 直觉的接口风格：使用关键字参数、列表表示向量、装饰器注册回调。
-
-```python
-import myth
-
-app = myth.App(
-    title="Shadows & Skinning",
-    render_path=myth.RenderPath.BASIC,
-    vsync=False,
-)
+```sh
+python -m pip install ./bindings/python
+python -c "import myth; print(myth.Renderer)"
 ```
 
-## 3. 一个完整示例
+已有匹配的 0.4 wheel 时，也可以在同一环境中运行 `python -m pip install` 并传入该 wheel 的文件名。
 
-下面的例子加载一个带阴影的蒙皮角色模型，并播放其动画：
+## 在窗口中显示场景
+
+将此示例保存为源码根目录下的 `myth_demo.py`，然后在该目录运行 `python myth_demo.py`。示例使用仓库自带的 `Michelle.glb` 和环境贴图，播放角色动画并显示阴影。
 
 ```python
 import myth
@@ -38,7 +31,11 @@ def on_init(ctx: myth.Engine):
     scene = ctx.create_scene()
 
     # 环境贴图（IBL）
-    env_tex = ctx.load_texture("envs/studio.hdr.jpg", color_space="srgb")
+    env_tex = ctx.load_texture(
+        "examples/assets/envs/royal_esplanade_2k.hdr.jpg",
+        color_space="srgb",
+        generate_mipmaps=False,
+    )
     scene.set_environment_map(env_tex)
 
     # 投射阴影的方向光
@@ -54,10 +51,11 @@ def on_init(ctx: myth.Engine):
         myth.PhongMaterial(color=[0.2, 0.3, 0.4], side="double"),
     )
     ground.rotation_euler = [-90, 0, 0]
+    ground.cast_shadows = False
     ground.receive_shadows = True
 
     # 加载并播放动画
-    model = ctx.load_gltf("Michelle.glb")
+    model = ctx.load_gltf("examples/assets/Michelle.glb")
     anims = scene.list_animations(model)
     if anims:
         scene.play_animation(model, anims[0])
@@ -77,36 +75,42 @@ def on_update(ctx: myth.Engine, frame: myth.FrameState):
 app.run()
 ```
 
-## 4. 录制离屏输出
+`App` 和 `Renderer` 默认使用 `RenderPath.BASIC`。需要 HDR 后处理、屏幕空间效果或 3D 高斯溅射时，使用 `RenderPath.HIGH_FIDELITY`。
+
+## 录制离屏输出
 
 每个录制会话对应一种输出尺寸和像素格式。首次录制前创建场景并指定活动相机。若渲染器安装了全屏后期 pass，录制的图像包含该效果。
 
 ```python
 import myth
 
+
+def consume(frame: dict) -> None:
+    print(frame["frame_index"], len(frame["pixels"]))
+
+
 with myth.Renderer() as renderer:
-    renderer.init_headless(320, 180)
+    renderer.init_headless(320, 180, format="rgba8")
     scene = renderer.create_scene()
+    scene.set_background_color(0.08, 0.09, 0.12)
     scene.active_camera = scene.add_camera(myth.PerspectiveCamera(fov=45, near=0.1))
     renderer.start_recording()
 
     for _ in range(60):
         renderer.render_and_record(dt=1 / 60)
         while (frame := renderer.try_pull_frame()) is not None:
-            consume(frame["frame_index"], frame["pixels"])
+            consume(frame)
 
     for frame in renderer.flush_recording():
-        consume(frame["frame_index"], frame["pixels"])
+        consume(frame)
 ```
 
-请用自己的 `consume` 保存或编码紧凑排列的像素。录制索引从 0 开始，仅在成功接收本次提交的输出后分配。0.4 中，缺少活动相机或目标尺寸为 0 等情况会让 `render_and_record()` 抛出 `RuntimeError`。跳过的输出不占录制索引。出错前模拟仍可能已经更新，应用应分别维护模拟时间和录制索引。
+示例打印从 0 开始的帧索引和紧凑排列的 RGBA8 数据字节数。可改写 `consume` 来保存或编码像素。缺少活动相机等原因导致本次调用未提交输出时，`render_and_record()` 会抛出 `RuntimeError`。这种情况下模拟可能已经推进，失败的录制不会占用帧索引。
 
-定期取出已经完成的帧，以限制已完成帧的内存和反压。更改尺寸或格式前先调用 `flush_recording()`，随后按新配置开启会话。需要保存待取的像素时，应在释放渲染器之前 flush。
+定期取出已完成的帧以控制内存占用。更改尺寸或像素格式前，先调用 `flush_recording()` 取完剩余帧并结束当前会话，再按新配置开启会话。
 
-## 5. 适用场景
+## 加载 Gaussian 资产
 
-- **科研与数据可视化：** 在 Python 生态（NumPy / 数据管线）中嵌入高性能的 3D 渲染。
-- **快速原型：** 无需编译即可迭代场景布局、相机与光照。
-- **教学与演示：** 用最少的样板代码讲解现代渲染概念。
+在 `HIGH_FIDELITY` 场景中，使用对应的 `load_gaussian_*` 方法加载常驻 PLY、NPZ、SPZ 或打包 SOG 资产，再调用 `scene.add_gaussian_asset(name, asset)` 加入场景。`GaussianAsset.color_space` 接受 `"srgb_rec709_display"` 或 `"lin_rec709_display"`。
 
-更多示例与完整 API，请参考仓库中的 [Python Bindings 目录](https://github.com/panxinmiao/myth/tree/main/bindings/python)。
+更多示例与完整 API 见 [Python 绑定目录](https://github.com/panxinmiao/myth/tree/main/bindings/python)。

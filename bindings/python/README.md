@@ -101,7 +101,7 @@ Notes for the current bindings:
 
 ### Renderer mode
 
-`Renderer` exposes the same scene-building API without owning the window. Initialize it with a native handle or in headless mode.
+Initialize `Renderer` with a native handle supplied by your window toolkit or create an offscreen target. This frame loop uses placeholders for the host window and event pump. For a complete integration, see the [GLFW example](examples/glfw_demo.py).
 
 ```python
 import myth
@@ -149,15 +149,25 @@ texture.update_data(next_rgba_bytes)
 
 ### Headless rendering and readback
 
+Render a procedural cube to tightly packed RGBA8 bytes. The example uses a GPU-backed offscreen target and requires no window or asset files.
+
 ```python
-renderer = myth.Renderer(render_path=myth.RenderPath.HIGH_FIDELITY)
-renderer.init_headless(1280, 720)
+import myth
+
+renderer = myth.Renderer()
+renderer.init_headless(256, 256)
 
 scene = renderer.create_scene()
-# build scene
+scene.add_mesh(myth.BoxGeometry(1, 1, 1), myth.UnlitMaterial(color=[0.2, 0.6, 1.0]))
+camera = scene.add_camera(myth.PerspectiveCamera(fov=45, near=0.1))
+camera.position = [0, 2, 5]
+camera.look_at([0, 0, 0])
+scene.active_camera = camera
 
 renderer.frame(1.0 / 60.0)
 pixels = renderer.readback_pixels()
+print(len(pixels))  # 262144 bytes
+renderer.dispose()
 ```
 
 For continuous capture, use `create_readback_stream(...)`, `try_submit(...)`, and `try_recv_into(...)`.
@@ -178,13 +188,12 @@ Use the headless smoke test in `examples/headless_screen_space_test.py` for a co
 
 ```python
 asset = ctx.load_gaussian_npz("path/to/point_cloud.npz")
-asset.color_space = "lin_rec709_display"
 
 node = scene.add_gaussian_asset("gaussian_asset", asset)
 node.rotation_euler = [90, 0, 0]
 ```
 
-The reference example is `examples/gaussian_splatting.py`, and it should run with `RenderPath.HIGH_FIDELITY`.
+Run the [Gaussian splatting example](examples/gaussian_splatting.py) with `RenderPath.HIGH_FIDELITY`. Set `asset.color_space` to `"lin_rec709_display"` only when the source stores linear Rec.709 values.
 
 ### Advanced customization
 

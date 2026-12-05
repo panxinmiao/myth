@@ -5,25 +5,21 @@ description: 在 Myth 0.4 候选版中体验高斯与网格的光影、流式地
 
 # Myth 0.4 新特性
 
-候选版本 `0.4.0-rc.1`。
-
-关于各模块相对 0.3 的变化、设计细节和性能实测，参见 [Myth Engine 0.4.0 候选版发布说明](../articles/myth-0-4)。
+本页介绍 Myth 0.4.0 的候选版 `0.4.0-rc.1`。可以用候选版源码运行下方示例。已有 0.3 工程可先查看 [升级指南](./upgrade-0.4)。实现细节与 SSGI 实测数据见 [候选版发布说明](../articles/myth-0-4)。
 
 ## 让网格树干与高斯树冠共享光影
 
-Memory Grove 将网格树干与定向高斯树冠组合在同一场景中，两者均可投射和接收阴影。
+打开 Memory Grove 并展开 **Roots & leaves**，对比网格树干和高斯树冠投下的阴影。在自己的应用中启用实验性的 `3dgs` 特性后，可以按实例开启受光和投影。MGS 或 Streamed SOG 可逐步加载视觉细节。Gaussian Package 还可为 MGS 视觉资产绑定独立流送的 MCS 碰撞数据。
 
-实验性的高斯渲染器支持按实例开启光照与阴影投射。对于更大的场景，MGS 和 Streamed SOG 支持随相机接近载入更精细的数据页。Packed MGS 通过 HTTP Range 请求所需字节，再按索引校验数据。预发布的 Gaussian Package 可将 MGS 视觉资产与 MCS 碰撞流绑定，让应用独立请求所需区域的碰撞数据。[运行 Memory Grove](./examples#memory-grove) · [高斯数据流式加载](../advanced/3dgs-streaming) · [碰撞流](../architecture/myth-collision-stream)
+[在示例库打开 Memory Grove](/gallery/?example=memory_grove) · [在本地运行](./examples#memory-grove) · [高斯数据流式加载](../advanced/3dgs-streaming)
 
 ## 穿过按需加载的杉林河谷
 
-杉林河谷使用 512 × 512 米的地形数据集。原生地形预览按相机需求加载烘焙后的数据页，并为角色控制器提供地表与碰撞查询。
+杉林河谷使用 512 × 512 米的地形数据集。按 **Tab** 从飞行模式切换到第三人称角色，角色会请求脚下的碰撞页。原生地形预览通过 `terrain` 特性启用，使用离线烘焙的数据集。
 
 [运行杉林河谷](./examples#cedar-crossing) · [地形架构](../architecture/terrain-system)
 
 ## 把编辑器里的场景带入 Rust 应用
-
-`.mythscene` 保存对象变换、材质改动和源素材引用。在 Rust 应用中启用 `scene-io`，即可加载保存的场景。
 
 使用 Rust 1.92 或更新版本，在候选版源码根目录启动原生编辑器预览版。
 
@@ -31,18 +27,18 @@ Memory Grove 将网格树干与定向高斯树冠组合在同一场景中，两�
 cargo run --locked --release -p myth_editor
 ```
 
-[保存和加载场景](./scene-io)
+导入模型、修改材质并保存为 `.mythscene`。在 Rust 应用中启用 `scene-io` 后，即可加载文档及其引用的素材。[保存和加载场景](./scene-io)
 
 ## 用多台相机观察同一帧
 
-游戏主相机和编辑器视窗可以共用同一批网格、材质与动画姿态。三阶段帧管线先发布更新后的场景，再提取可共享的渲染世界，最后用各视图自己的相机、输出和历史数据分别渲染。RenderGraph 在剔除无用渲染通道后，为保留下来的通道准备所需资源。默认调度方式仍为同步。
+游戏主相机和离屏视图可以共用一份渲染世界，读取同一批网格、材质和动画姿态。为每个输出复用稳定的 `ViewId`，即可分别保留时序历史。默认采用同步调度。
 
 [世界更新、提取与渲染](../architecture/three-stage-frame) · [RenderGraph](../architecture/render-graph)
 
 ## 调整网格提交方式与光影
 
-- **GPU 驱动的网格提交**属于实验功能，默认关闭。选择 `Auto` 时，Myth 分别为主渲染、预通道和阴影中的各组绘制选择路径。满足条件的绘制使用 GPU 裁剪与间接绘制，其余由 CPU 直接提交。集成时可选择 `Required`，让引擎报告不支持的绘制组。[RenderGraph](../architecture/render-graph)
-- **矩形面光源**可以模拟窗户和柔光箱。光源的宽、高与朝向会影响物体上的高光形状。为支持的光源开启 PCSS 后，物体与地面接触处的阴影清晰，离地越远，阴影边缘越柔和。[矩形面光源](../advanced/area-lights) · [软阴影](../advanced/soft-shadows)
+- **GPU 驱动的网格提交**属于实验功能，默认关闭。运行 `cargo run --locked --release --example gpu_driven_lab`，按 **F1** 选 `Off`、按 **F2** 选 `Auto`。Myth 会分别为主渲染、预通道和阴影中的各组绘制选择路径。[RenderGraph](../architecture/render-graph)
+- **矩形面光源**可以模拟窗户和柔光箱，光源的宽、高与朝向会改变高光形状。可以运行光阑习作观察效果。为支持的光源开启 PCSS 后，物体与地面接触处的阴影更清晰，离开接触处后边缘逐渐柔化。[光阑习作](./examples#aperture-study) · [矩形面光源](../advanced/area-lights) · [软阴影](../advanced/soft-shadows)
 
 ## 新建项目或从 0.3 升级
 

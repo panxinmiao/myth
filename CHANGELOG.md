@@ -137,15 +137,15 @@ checklist for Rust, Python, and authored assets.
   the former `*_gaussian_cloud` methods. `GaussianCloud` remains only as a CPU
   reference/export DTO; adapt legacy covariance data explicitly with
   `GaussianCloud::try_pack_myth_packed_v1()` or use
-  `GaussianPackedV1Builder` for new producers. Rust Gaussian producers must
-  also replace `GaussianCloud::color_space` with `appearance_encoding` and use
-  `GaussianAppearanceEncoding` instead of the texture-oriented `ColorSpace`.
-- Updated the Python 3DGS surface in the same way: `GaussianCloud`,
-  `add_gaussian_cloud`, and `color_space` are now `GaussianAsset`,
-  `add_gaussian_asset`, and `appearance_encoding`; the former `"srgb"` value is
-  now `"gamma22"`, while `"linear"` is unchanged. Python also gains resident
-  SPZ v4 and bundled SOG v2 loaders, but does not yet expose the complete async
-  MGS or Gaussian Package loading surface.
+  `GaussianPackedV1Builder` for new producers. The Rust `color_space` field
+  takes `GaussianColorSpace::SrgbRec709Display` or
+  `GaussianColorSpace::LinRec709Display` in place of the corresponding
+  texture `ColorSpace` variants.
+- Python loaders return `GaussianAsset`, and `Scene.add_gaussian_asset`
+  attaches it to a scene. Use `"srgb_rec709_display"` or
+  `"lin_rec709_display"` for `asset.color_space` where 0.3 used `"srgb"` or
+  `"linear"`. Python supports resident PLY, NPZ, SPZ v4, and bundled SOG v2.
+  Use the Rust API for MGS and Gaussian Package loading.
 - Renamed the former `gaussian-npz` and `gaussian-spz` features to
   `3dgs-npz` and `3dgs-spz`; see Feature Flags below for the complete namespace.
 - Untagged SPZ v4 assets now default to the official RUB convention. Content
@@ -218,11 +218,10 @@ checklist for Rust, Python, and authored assets.
 
 ### Refactored / Changed
 
-- Separated source appearance encoding from view compositing.
-  `GaussianAppearanceEncoding::{Gamma22, Linear}` describes fitted asset
-  values, while `GaussianCompositingDomain::{ReferenceEncoded, LinearLight}`
-  controls the view. Mixed sources still retain a single global workset, sort,
-  and draw so cross-instance transparency ordering is preserved.
+- `GaussianColorSpace` declares the color space of fitted asset values.
+  `GaussianCompositingDomain::{ReferenceEncoded, LinearLight}` selects the
+  view's blending domain. Mixed sources share one workset, sort, and draw
+  per view to preserve transparency ordering across instances.
 - Made Gaussian source coordinate bases explicit asset metadata and moved
   format conversion out of hard-coded shader transforms. SPZ v4 degree-4
   assets now preserve and render all 25 SH coefficients; lower-degree assets
