@@ -5,50 +5,38 @@ use myth_gaussian::conformance::{
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test;
 
-const INDEX: &[u8] = include_bytes!("../../../tests/fixtures/mgs-1.0-fc/index.json");
-const MANIFEST: &[u8] =
-    include_bytes!("../../../tests/fixtures/mgs-1.0-fc/loose/scene.myth-gaussian-stream.json");
-const PACKED: &[u8] = include_bytes!("../../../tests/fixtures/mgs-1.0-fc/scene.mgs");
-const SUPPORT_REFERENCE: &[u8] =
-    include_bytes!("../../../tests/fixtures/mgs-support-reference-v1.json");
+const INDEX: &[u8] = include_bytes!("fixtures/mgs-1.0-fc/index.json");
+const MANIFEST: &[u8] = include_bytes!("fixtures/mgs-1.0-fc/loose/scene.myth-gaussian-stream.json");
+const PACKED: &[u8] = include_bytes!("fixtures/mgs-1.0-fc/scene.mgs");
+const SUPPORT_REFERENCE: &[u8] = include_bytes!("fixtures/mgs-support-reference-v1.json");
 const LOOSE_FILES: [GaussianConformanceFile<'static>; 7] = [
     GaussianConformanceFile::new(
         "loose/resources/000-always-packed.bin",
-        include_bytes!("../../../tests/fixtures/mgs-1.0-fc/loose/resources/000-always-packed.bin"),
+        include_bytes!("fixtures/mgs-1.0-fc/loose/resources/000-always-packed.bin"),
     ),
     GaussianConformanceFile::new(
         "loose/resources/010-adaptive-coarse-block.bin",
-        include_bytes!(
-            "../../../tests/fixtures/mgs-1.0-fc/loose/resources/010-adaptive-coarse-block.bin"
-        ),
+        include_bytes!("fixtures/mgs-1.0-fc/loose/resources/010-adaptive-coarse-block.bin"),
     ),
     GaussianConformanceFile::new(
         "loose/resources/020-adaptive-fine-codebook.rans",
-        include_bytes!(
-            "../../../tests/fixtures/mgs-1.0-fc/loose/resources/020-adaptive-fine-codebook.rans"
-        ),
+        include_bytes!("fixtures/mgs-1.0-fc/loose/resources/020-adaptive-fine-codebook.rans"),
     ),
     GaussianConformanceFile::new(
         "loose/resources/030-always-packed-sh-indices.bin",
-        include_bytes!(
-            "../../../tests/fixtures/mgs-1.0-fc/loose/resources/030-always-packed-sh-indices.bin"
-        ),
+        include_bytes!("fixtures/mgs-1.0-fc/loose/resources/030-always-packed-sh-indices.bin"),
     ),
     GaussianConformanceFile::new(
         "loose/resources/100-runtime-sh-f16.zst",
-        include_bytes!("../../../tests/fixtures/mgs-1.0-fc/loose/resources/100-runtime-sh-f16.zst"),
+        include_bytes!("fixtures/mgs-1.0-fc/loose/resources/100-runtime-sh-f16.zst"),
     ),
     GaussianConformanceFile::new(
         "loose/resources/110-codebook-q16-table.rans",
-        include_bytes!(
-            "../../../tests/fixtures/mgs-1.0-fc/loose/resources/110-codebook-q16-table.rans"
-        ),
+        include_bytes!("fixtures/mgs-1.0-fc/loose/resources/110-codebook-q16-table.rans"),
     ),
     GaussianConformanceFile::new(
         "loose/resources/900-extension-metadata.bin",
-        include_bytes!(
-            "../../../tests/fixtures/mgs-1.0-fc/loose/resources/900-extension-metadata.bin"
-        ),
+        include_bytes!("fixtures/mgs-1.0-fc/loose/resources/900-extension-metadata.bin"),
     ),
 ];
 

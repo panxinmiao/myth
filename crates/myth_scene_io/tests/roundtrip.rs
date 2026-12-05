@@ -657,8 +657,8 @@ mod gaussian {
 
     #[tokio::test]
     async fn mgs_sources_recreate_streaming_state_while_preserving_authored_lod() {
-        let fixture_directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/mgs-1.0-fc");
+        let fixture_directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mgs-1.0-fc");
         let mut document = SceneDocument::new();
         document.assets.insert(
             "stream".into(),

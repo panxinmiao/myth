@@ -4568,11 +4568,10 @@ mod wasm_tests {
     use myth_gaussian::stream::codebook_q16_page_rans::encode_gaussian_codebook_q16_page_rans_v1;
     use wasm_bindgen_test::wasm_bindgen_test;
 
-    const SH_F16_ZSTD: &[u8] =
-        include_bytes!("../../../tests/fixtures/mgs-1.0-fc/loose/resources/100-runtime-sh-f16.zst");
-    const CODEBOOK_Q16_TABLE_RANS: &[u8] = include_bytes!(
-        "../../../tests/fixtures/mgs-1.0-fc/loose/resources/110-codebook-q16-table.rans"
-    );
+    // These two MGS 1.0 FC conformance resources ship with the crate for the WASM test.
+    const SH_F16_ZSTD: &[u8] = include_bytes!("../tests/fixtures/mgs/100-runtime-sh-f16.zst");
+    const CODEBOOK_Q16_TABLE_RANS: &[u8] =
+        include_bytes!("../tests/fixtures/mgs/110-codebook-q16-table.rans");
 
     #[wasm_bindgen_test]
     fn mgs_fc_shared_table_resources_decode_in_node_wasm() {

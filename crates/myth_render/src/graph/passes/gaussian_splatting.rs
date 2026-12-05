@@ -20808,7 +20808,7 @@ pub(crate) mod tests {
     pub(crate) fn load_mgs_test_source() -> (AssetServer, GaussianAssetHandle) {
         let assets = AssetServer::new();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/mgs-1.0-fc/scene.mgs");
+            .join("tests/fixtures/mgs-1.0-fc/scene.mgs");
         let outcome = Arc::new(std::sync::OnceLock::new());
         // The MGS loader uses Tokio file I/O, while myth_render intentionally
         // has only pollster as a dev dependency. Enter myth_assets' native

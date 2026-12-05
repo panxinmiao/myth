@@ -1626,10 +1626,16 @@ mod tests {
     }
 
     fn npz_bytes(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        npz_bytes_with_compression(entries, zip::CompressionMethod::Stored)
+    }
+
+    fn npz_bytes_with_compression(
+        entries: &[(&str, Vec<u8>)],
+        compression: zip::CompressionMethod,
+    ) -> Vec<u8> {
         let cursor = Cursor::new(Vec::new());
         let mut writer = zip::ZipWriter::new(cursor);
-        let options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let options = SimpleFileOptions::default().compression_method(compression);
         for (name, bytes) in entries {
             writer.start_file(*name, options).unwrap();
             writer.write_all(bytes).unwrap();
@@ -1829,16 +1835,74 @@ mod tests {
         assert!(error.to_string().contains("supported maximum degree 3"));
     }
 
+    fn two_page_quantized_npz() -> Vec<u8> {
+        // Fill the first page with record 0 and place a distinct record on the second page.
+        let splat_count = DEFAULT_GAUSSIAN_PAGE_SPLATS + 1;
+        let mut xyz = vec![0; splat_count * 6];
+        for (component, value) in xyz[DEFAULT_GAUSSIAN_PAGE_SPLATS * 6..]
+            .chunks_exact_mut(2)
+            .zip([1.0, 2.0, 3.0])
+        {
+            component.copy_from_slice(&f16::from_f32(value).to_bits().to_le_bytes());
+        }
+        let mut opacity = vec![5; splat_count];
+        opacity[DEFAULT_GAUSSIAN_PAGE_SPLATS] = 7;
+        let mut record_indices = vec![0; splat_count * 4];
+        record_indices[DEFAULT_GAUSSIAN_PAGE_SPLATS * 4..].copy_from_slice(&1_u32.to_le_bytes());
+
+        let entries = [
+            ("xyz.npy", npy_bytes("<f2", &[splat_count, 3], &xyz)),
+            ("opacity.npy", npy_bytes("|i1", &[splat_count, 1], &opacity)),
+            (
+                "scaling.npy",
+                npy_bytes("|i1", &[2, 3], &[2, 3, 4, 4, 5, 6]),
+            ),
+            (
+                "rotation.npy",
+                npy_bytes("|i1", &[2, 4], &[1, 0, 0, 0, 0, 1, 0, 0]),
+            ),
+            (
+                "features_dc.npy",
+                npy_bytes("|i1", &[2, 1, 3], &[2, 4, 6, 8, 6, 4]),
+            ),
+            ("features_rest.npy", npy_bytes("|i1", &[2, 15, 3], &[2; 90])),
+            (
+                "opacity_scale.npy",
+                npy_bytes("<f4", &[], &0.125_f32.to_le_bytes()),
+            ),
+            ("opacity_zero_point.npy", npy_bytes("|i1", &[], &[1])),
+            (
+                "features_dc_scale.npy",
+                npy_bytes("<f4", &[], &0.125_f32.to_le_bytes()),
+            ),
+            ("features_dc_zero_point.npy", npy_bytes("|i1", &[], &[2])),
+            (
+                "features_rest_scale.npy",
+                npy_bytes("<f4", &[], &0.125_f32.to_le_bytes()),
+            ),
+            (
+                "scaling_factor.npy",
+                npy_bytes("|i1", &[splat_count, 1], &vec![0; splat_count]),
+            ),
+            (
+                "feature_indices.npy",
+                npy_bytes("<u4", &[splat_count], &record_indices),
+            ),
+            (
+                "gaussian_indices.npy",
+                npy_bytes("<u4", &[splat_count], &record_indices),
+            ),
+        ];
+        npz_bytes_with_compression(&entries, zip::CompressionMethod::Deflated)
+    }
+
     #[test]
-    fn bundled_npz_source_resumes_and_materializes_shared_runtime_pages() {
-        let bytes = include_bytes!("../../../../examples/assets/3dgs/point_cloud.npz");
-        let mut source = load_gaussian_npz_source(Cursor::new(bytes)).unwrap();
+    fn quantized_npz_source_resumes_and_materializes_shared_runtime_pages() {
+        let mut source = load_gaussian_npz_source(Cursor::new(two_page_quantized_npz())).unwrap();
         let info = source.info();
-        assert_eq!(info.splat_count(), 310_920);
-        assert_eq!(
-            info.page_count(),
-            info.splat_count().div_ceil(DEFAULT_GAUSSIAN_PAGE_SPLATS)
-        );
+        assert_eq!(info.splat_count(), DEFAULT_GAUSSIAN_PAGE_SPLATS + 1);
+        assert_eq!(info.page_count(), 2);
+        assert_eq!(info.source_sh_degree(), 3);
         assert_eq!(info.source_sh_degree(), info.effective_sh_degree());
         assert_eq!(
             info.source_basis(),
@@ -1858,6 +1922,10 @@ mod tests {
             second.first_source_ordinal(),
             DEFAULT_GAUSSIAN_PAGE_SPLATS as u64
         );
+        assert_eq!(second.positions(), &[[1.0, 2.0, 3.0]]);
+        assert_eq!(second.quaternions_wxyz(), &[[0.0, 1.0, 0.0, 0.0]]);
+        assert_eq!(second.opacities(), &[0.75]);
+        assert_eq!(&second.sh_coefficients()[..3], &[0.75, 0.5, 0.25]);
         drop(second);
         source.seek_to_page(0).unwrap();
         let resumed = source.next_semantic_page().unwrap().unwrap();

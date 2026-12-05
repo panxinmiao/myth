@@ -88,8 +88,9 @@ impl CheckedInStreamedSogFixture {
                 .expect("Streamed SOG fixture directories must be creatable");
         }
 
+        // Keep the same structural oracle as myth_assets within this package.
         let archive_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("crates/myth_assets/tests/fixtures/sog_v2/playcanvas_3_1_4_minimal.sog");
+            .join("tests/fixtures/sog-v2/playcanvas_3_1_4_minimal.sog");
         let archive_file = std::fs::File::open(&archive_path)
             .unwrap_or_else(|error| panic!("failed to open {}: {error}", archive_path.display()));
         let mut archive = zip::ZipArchive::new(archive_file)
@@ -2256,19 +2257,37 @@ fn ssog_publication_keeps_ready_chunks_after_replacing_the_source() {
     camera.set_aa_mode(AntiAliasingMode::None);
     camera.update_view_projection(&Affine3A::from_translation(Vec3::new(0.0, 0.0, 4.5)));
     let eye = camera.sample();
-    let frame = scene.publish_frame();
-    let time = FrameTime::default();
+    let region = |engine: &Engine| {
+        engine
+            .renderer
+            .gaussian_streaming_presentation_stats()
+            .unwrap()
+            .regions()
+            .iter()
+            .find(|region| region.authored_representation_count() > 1)
+            .copied()
+            .unwrap()
+    };
     let mut producer = OwnedViewExtractor::default();
     producer.enable_scene_stream();
-    let cold = producer.capture(&frame, &eye, &assets, time).unwrap();
     let mut view = ViewInstance::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
+    let cold = {
+        let frame = scene.publish_frame();
+        let time = FrameTime::default();
+        let packet = producer.capture(&frame, &eye, &assets, time).unwrap();
+        // One cold submission starts loading the fine chunk and matches the replay history.
         reference
             .renderer
             .begin_view(&frame, &mut view, &eye, &assets, time)
             .unwrap()
-            .render();
+            .render_with_output()
+            .unwrap();
+        packet
+    };
+    assert!(!region(&reference).desired_cpu_ready());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
         assets.process_loading_events();
         if assets
             .streamed_sog_snapshot(handle)
@@ -2280,19 +2299,33 @@ fn ssog_publication_keeps_ready_chunks_after_replacing_the_source() {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "fine SOG chunk was never requested"
+            "fine SOG chunk did not become CPU-ready after the cold submission"
         );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+
     let mut held = Vec::new();
-    for _ in 0..4 {
+    // A fresh publication captures the new ready set. Each packet and its
+    // reference submission use the same publication and advance together.
+    for tick in 1..=4 {
+        let frame = scene.publish_frame();
+        let time = FrameTime {
+            frame_count: tick,
+            ..Default::default()
+        };
         held.push(producer.capture(&frame, &eye, &assets, time).unwrap());
         reference
             .renderer
             .begin_view(&frame, &mut view, &eye, &assets, time)
             .unwrap()
-            .render();
+            .render_with_output()
+            .unwrap();
     }
+    let reference_region = region(&reference);
+    assert!(
+        reference_region.desired_cpu_ready() && reference_region.draw_submitted(),
+        "reference: {reference_region:?}"
+    );
     let expected = reference.readback_pixels().unwrap();
     assert!(expected.chunks_exact(4).any(|p| p != &expected[..4]));
     assets
@@ -2308,17 +2341,6 @@ fn ssog_publication_keeps_ready_chunks_after_replacing_the_source() {
         .unwrap()
         .render_with_output()
         .unwrap();
-    let region = |engine: &Engine| {
-        engine
-            .renderer
-            .gaussian_streaming_presentation_stats()
-            .unwrap()
-            .regions()
-            .iter()
-            .find(|region| region.authored_representation_count() > 1)
-            .copied()
-            .unwrap()
-    };
     assert!(!region(&receiving).desired_cpu_ready());
     for packet in held {
         receiving

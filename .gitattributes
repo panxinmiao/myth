@@ -9,6 +9,9 @@ demo_apps/**/web/** linguist-vendored=true
 tests/fixtures/mgs-1.0-fc/** -text
 tests/fixtures/mgs-support-reference-v1.json -text
 tests/fixtures/sog-v2/** -text
+crates/*/tests/fixtures/mgs-1.0-fc/** -text
+crates/myth_gaussian/tests/fixtures/mgs-support-reference-v1.json -text
+crates/myth_assets/tests/fixtures/mgs/** -text
 crates/myth_assets/tests/fixtures/sog_v2/** -text
 crates/myth_assets/tests/fixtures/spz_v4_producer_pair/** -text
 

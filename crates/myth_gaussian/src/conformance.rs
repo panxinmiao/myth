@@ -1398,8 +1398,7 @@ mod tests {
         verify_mgs_support_reference_core_v1,
     };
 
-    const SUPPORT_VECTOR: &[u8] =
-        include_bytes!("../../../tests/fixtures/mgs-support-reference-v1.json");
+    const SUPPORT_VECTOR: &[u8] = include_bytes!("../tests/fixtures/mgs-support-reference-v1.json");
 
     #[test]
     fn conformance_inputs_are_bounded_before_parse_and_case_evaluation() {

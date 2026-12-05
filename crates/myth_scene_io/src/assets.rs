@@ -2004,9 +2004,8 @@ mod tests {
     #[cfg(feature = "gltf")]
     #[tokio::test]
     async fn gltf_embedded_material_textures_and_overrides_survive_reload() {
-        // Repository fixture is local, static, and uses PBR textures. No network/GPU.
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let uri = "examples/assets/DamagedHelmet/glTF/DamagedHelmet.gltf";
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let uri = "tests/fixtures/textured_triangle.glb";
         let mut docs = BTreeMap::from([
             (
                 "geometry".into(),
@@ -2026,7 +2025,7 @@ mod tests {
         ]);
         docs.insert("independent-material".into(), docs["material"].clone());
         let server = AssetServer::new();
-        let resolved = resolve_assets(&docs, &base, &server).await.unwrap();
+        let resolved = resolve_assets(&docs, base, &server).await.unwrap();
         let independent = server
             .materials
             .get(resolved.materials["independent-material"])
@@ -2066,7 +2065,7 @@ mod tests {
         let mut reloaded: BTreeMap<AssetId, AssetDocument> =
             serde_json::from_slice(&encoded).unwrap();
         let fresh = AssetServer::new();
-        let new_resolved = resolve_assets(&reloaded, &base, &fresh).await.unwrap();
+        let new_resolved = resolve_assets(&reloaded, base, &fresh).await.unwrap();
         let material = fresh
             .materials
             .get(new_resolved.materials["material"])
