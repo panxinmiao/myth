@@ -34,18 +34,22 @@
 
 .EXAMPLE
     pwsh scripts/compare-gaussian-runtime.ps1 `
-      -AssetPath 'E:\3dgs\Hotel Old mill' `
-      -CameraPath 'E:\3dgs\perf-cameras\hotel-old-mill.json' `
-      -ExpectedAdapterName 'NVIDIA GeForce RTX 4090' `
-      -BaselineRef d87fd8ba -CandidateRef HEAD -Blocks 4
+      -AssetPath 'target/gaussian-benchmark/streamed-scene' `
+      -CameraPath 'target/gaussian-benchmark/camera.json' `
+      -ExpectedAdapterName 'Your Vulkan adapter name' `
+      -BaselineRef 'your-baseline-ref' -CandidateRef HEAD -Blocks 4
+
+    Use your streamed scene, camera file, exact Vulkan adapter name and baseline Git ref.
 
 .EXAMPLE
     pwsh scripts/compare-gaussian-runtime.ps1 `
-      -AssetPath 'E:\3dgs\Hotel Old mill\lod-meta.json' `
-      -CameraPath 'E:\3dgs\perf-cameras\hotel-old-mill.json' `
-      -ExpectedAdapterName 'NVIDIA GeForce RTX 4090' `
-      -BaselineBinary D:\perf\baseline\gaussian_splatting.exe `
-      -CandidateBinary D:\perf\candidate\gaussian_splatting.exe
+      -AssetPath 'target/gaussian-benchmark/streamed-scene/lod-meta.json' `
+      -CameraPath 'target/gaussian-benchmark/camera.json' `
+      -ExpectedAdapterName 'Your Vulkan adapter name' `
+      -BaselineBinary 'target/gaussian-benchmark/baseline/gaussian_splatting.exe' `
+      -CandidateBinary 'target/gaussian-benchmark/candidate/gaussian_splatting.exe'
+
+    Use the corresponding executable paths for prebuilt probes on your platform.
 #>
 
 [CmdletBinding()]
@@ -470,12 +474,12 @@ function Assert-ParserSelfTest {
         Remove-Item -LiteralPath $singleFile -Force -ErrorAction SilentlyContinue
     }
     foreach ($fixture in @(
-        'GAUSSIAN_TRACE_LOAD version=1 source="E:\\3dgs\\Hotel Old mill\\lod-meta.json" coarse_ready_ms=1.25 initial_settle_ms=2 splats=3 instances=1 scene_extent=4 camera_mode=fixed camera_target_x=0 camera_target_y=1 camera_target_z=2 camera_radius=3 warmup_frames=4 trace_frames=5 gpu_sync_frames=1',
-        'GAUSSIAN_TRACE_LOAD version=2 source="E:\\3dgs\\Hotel Old mill\\lod-meta.json" runtime_preset=balanced strategy=preserve-reference-density coarse_ready_ms=1.25 initial_settle_ms=2 splats=3 instances=1 scene_extent=4 camera_mode=fixed camera_target_x=0 camera_target_y=1 camera_target_z=2 camera_radius=3 warmup_frames=4 trace_frames=5 gpu_sync_frames=1',
-        'GAUSSIAN_TRACE_LOAD version=3 source="E:\\3dgs\\Hotel Old mill\\lod-meta.json" runtime_preset=balanced strategy=preserve-reference-density camera_motion=orbit asset_ready_ms=1.25 initial_settle_ms=2 splats=3 instances=1 scene_extent=4 camera_mode=fixed camera_target_x=0 camera_target_y=1 camera_target_z=2 camera_radius=3 warmup_frames=4 trace_frames=5 gpu_sync_frames=1'
+        'GAUSSIAN_TRACE_LOAD version=1 source="C:\\fixture\\Streamed Scene\\lod-meta.json" coarse_ready_ms=1.25 initial_settle_ms=2 splats=3 instances=1 scene_extent=4 camera_mode=fixed camera_target_x=0 camera_target_y=1 camera_target_z=2 camera_radius=3 warmup_frames=4 trace_frames=5 gpu_sync_frames=1',
+        'GAUSSIAN_TRACE_LOAD version=2 source="C:\\fixture\\Streamed Scene\\lod-meta.json" runtime_preset=balanced strategy=preserve-reference-density coarse_ready_ms=1.25 initial_settle_ms=2 splats=3 instances=1 scene_extent=4 camera_mode=fixed camera_target_x=0 camera_target_y=1 camera_target_z=2 camera_radius=3 warmup_frames=4 trace_frames=5 gpu_sync_frames=1',
+        'GAUSSIAN_TRACE_LOAD version=3 source="C:\\fixture\\Streamed Scene\\lod-meta.json" runtime_preset=balanced strategy=preserve-reference-density camera_motion=orbit asset_ready_ms=1.25 initial_settle_ms=2 splats=3 instances=1 scene_extent=4 camera_mode=fixed camera_target_x=0 camera_target_y=1 camera_target_z=2 camera_radius=3 warmup_frames=4 trace_frames=5 gpu_sync_frames=1'
     )) {
         $trace = Convert-TraceLine $fixture 'GAUSSIAN_TRACE_LOAD'
-        if ((Get-TraceField $trace 'source') -notmatch 'Hotel Old mill') {
+        if ((Get-TraceField $trace 'source') -notmatch 'Streamed Scene') {
             throw 'Quoted-path trace parser self-test failed.'
         }
     }

@@ -1,34 +1,27 @@
-# 编辑器测试与验收
+# 编辑器测试与诊断
 
 命令均在仓库根目录运行。GPU 验证依赖可用图形设备和对应的示例资源。
 
 ## 会话、保存与面板
 
-无窗口的 GPU 验证可运行 `cargo run -p myth_editor -- --smoke-test`，它使用实际场景、视口和面板生成 `target/editor-smoke.png`（材质与资源）、`target/editor-animation.png`（动画定位与 SceneLogic）、`target/editor-playback.png`（自动推进）、`target/editor-keyframes.png`（关键帧）和 `target/editor-imported-playback.png`（真实 GLB 骨骼动画播放）。会话及保存流程测试使用 `cargo test -p myth_editor`。
-
-项目素材库还生成 `target/editor-project-library.png`。该阶段把小型图片和标准材质实际导入 `target/library-smoke-<ID>/`，验证加载、登记和面板布局，不访问日常项目或模型服务配置。
-
-M3b1 还生成 `target/editor-long-names.png`、`target/editor-project-assets.png`、`target/editor-project-dependencies.png` 和 `target/editor-recovery.png`。smoke 的恢复数据只写入 `target/editor-smoke-project`，不进入日常项目的恢复目录。
-
-M3b2 增加 `target/editor-model-imports.png`、`target/editor-reimport-review.png` 和 `target/editor-cleanup-review.png`，包含真实 glTF 结构变更的候选加载与审查窗口。
-
-材质球与镜头的 GPU 验证可运行 `cargo run -p myth_editor --example workbench_smoke`，生成五张 `target/editor-workbench-*.png`，并断言材质参数改变实际像素、作者场景保持隔离及横竖镜头比例正确。
-
-导入模型后出现播放或材质更新绘制异常时，可使用同一个渲染器反复切换作者场景与播放场景，保存对照截图并检查画面是否稳定。此项回归应使用 Release，以覆盖仅在关闭调试断言时出现的缓存问题：
-
-```powershell
-$env:CARGO_INCREMENTAL = '0'
-cargo run -p myth_editor --release --example recovery_render_diagnostic -- --import "D:/models/example.glb" --output-dir target/recovery-diagnostic --assert-stable
+```sh
+cargo test -p myth_editor
+cargo run -p myth_editor -- --smoke-test
 ```
 
-也可将 `--import` 替换为 `--scene`，指定已有 `.myth-scene.json` 或恢复快照。诊断在独立进程中加载资源，不改写输入场景；为比较相同静态画面，稳定性检查会暂时关闭诊断副本的动画启动配置。
+`cargo test` 覆盖编辑会话与保存流程。无窗口的 GPU 冒烟测试使用实际场景和面板，覆盖素材导入与重新导入、项目资源与依赖、恢复、动画和 GLB 骨骼动画播放。截图写入 `target/editor-*.png`，测试工程与恢复数据写入 `target/editor-smoke-project`。
+
+导入模型后如果出现播放或材质更新绘制异常，可用同一个渲染器切换作者场景与播放场景，并对比截图。使用 Release 构建可以覆盖关闭调试断言后的缓存行为。
+
+```sh
+cargo run -p myth_editor --release --example recovery_render_diagnostic -- --import "path/to/model.glb" --output-dir target/recovery-diagnostic --assert-stable
+```
+
+将示例路径换成要检查的 GLB。也可用 `--scene` 指定现有 `.mythscene` 文件或恢复快照。`--assert-stable` 在诊断副本中关闭启动动画，以便比较相同的静态画面。
 
 ## 动画制作
 
-无窗口 Release GPU 验收：
-
-```powershell
-$env:CARGO_INCREMENTAL = '0'
+```sh
 cargo run -p myth_editor --release --example animation_authoring_smoke
 ```
 
@@ -36,28 +29,22 @@ cargo run -p myth_editor --release --example animation_authoring_smoke
 
 ## 灯光、材质与镜头
 
-Release GPU 回归命令：
-
-```powershell
-$env:CARGO_INCREMENTAL='0'
+```sh
 cargo run -p myth_editor --release --example workbench_smoke
 ```
 
-该回归比较无照明、Ambient、HDR IBL、阴影开关/撤销、曝光以及连续 TAA 镜头画面，截图输出到 `target/editor-workbench-*.png`。
+该测试比较无照明、环境光、HDR IBL、阴影、曝光和连续 TAA 的画面，并检查材质像素、作者场景隔离和镜头宽高比。截图写入 `target/editor-workbench-*.png`。
 
 ## Showcase 画面对照
 
-```powershell
-$env:CARGO_INCREMENTAL='0'
+```sh
 cargo run -p myth_editor --release --example showcase_parity
+cargo run -p myth_editor --release --example showcase_remaining_parity
 ```
 
-此回归对 Portrait / Orrery 六套预设的 0 秒和 1 秒，比较原 showcase、编辑器场景相机、保存重开三者的 GPU 图像，并验证自由相机继承 TAA 与独立 MSAA 的连续帧。输出到 `target/editor-showcase-parity`。其余四个示例现由独立的演示支持层加载；模板画面验证不代表具备相应的纯 UI 制作入口。演示内容见 [演示工程指南](../../../docs/zh/editor/showcase-projects.md)。
+`showcase_parity` 比较 Portrait 和 Orrery 六套预设在独立演示、编辑器预览与保存重开后的画面，并检查连续帧的 TAA 和 MSAA。截图写入 `target/editor-showcase-parity/`。`showcase_remaining_parity` 检查其余四个演示模板，默认写入 `target/editor-showcase-remaining-parity/`。演示内容见 [演示工程指南](../../../docs/zh/editor/showcase-projects.md)。
 
-其余四个示例使用 `cargo run -p myth_editor --release --example showcase_remaining_parity`，默认输出 `target/editor-showcase-remaining-parity/`。
-
-## 行为组件验收
-
+## 行为组件手动测试
 
 - 为两个对象分别添加同类型实例，改变其中一个参数；保存重开后 id 与参数应独立。
 - 禁用一个实例再 Play，确认它不执行且仍可保存；重新启用后运行。
@@ -66,5 +53,3 @@ cargo run -p myth_editor --release --example showcase_parity
 - 修改场景但不保存后 Play project，确认预览使用最新已 Apply 值；Stop 后未保存标记与作者状态仍在。
 - 改坏 Rust 代码后 Build，确认错误出现在日志，作者场景不被替换；修复后重新 Build / Play。
 - 正常暂停、单步、继续和停止；修改源码再次构建，无需重启编辑器。
-
-当前未提供运行中热重载、宿主画面嵌入编辑器、项目全局脚本、跨场景切换、脚本语言 VM、SaveGame 或执行时间预算。

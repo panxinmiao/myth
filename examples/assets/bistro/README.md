@@ -43,24 +43,28 @@ analytic local lights in addition to visible emissive surfaces.
 To rebuild, put the official archive at
 `.local-showcase/bistro/Bistro_v5_2.zip` after downloading from
 <https://developer.nvidia.com/bistro>. The recipe verifies the pinned archive and
-FBX hashes. Use Blender 5.2.1 LTS and Python with Pillow and NumPy:
+FBX hashes. Install Blender 5.2.1 LTS and make `blender` available on `PATH`, or
+pass the installed executable's path to `--blender`. From the repository root,
+use a Python environment with Pillow and NumPy.
 
 ```powershell
-python scripts/prepare-bistro-assets.py --blender E:\blender\blender.exe
+python -m pip install Pillow NumPy
+python scripts/prepare-bistro-assets.py --blender blender
 ```
 
 The default output is this local directory. To prepare a complete package outside
-the repository, give the **Bistro directory** as `--output-dir`:
+the repository, give the **Bistro directory** as `--output-dir`.
 
 ```powershell
-python scripts/prepare-bistro-assets.py --blender E:\blender\blender.exe --output-dir E:/MythAssets/bistro
-cargo run -p showcase --bin bistro --release -- --assets E:/MythAssets
+python scripts/prepare-bistro-assets.py --blender blender --output-dir ../myth-assets/bistro
+cargo run -p showcase --bin bistro --release -- --assets ../myth-assets
 ```
 
-The viewer's `--assets` value is the **parent** of `bistro`. The resulting layout is:
+The viewer's `--assets` value is the **parent** of `bistro`. This example creates
+the following layout.
 
 ```text
-E:/MythAssets/bistro/
+../myth-assets/bistro/
   bistro_exterior.glb
   environment.hdr
   scene_manifest.json
@@ -80,20 +84,12 @@ outputs. All Blender workers receive the same output directory. When installing
 an already prepared package, keep these small files alongside its GLB and HDR;
 copying only the two binary files does not provide the full scene configuration.
 
-
 To update only the analytical light rig after a recipe change, preserving the
-existing calibrated camera and all GLB/HDR/texture outputs:
+existing calibrated camera and all GLB/HDR/texture outputs, pass `--manifest-only`.
 
 ```powershell
-python scripts/prepare-bistro-assets.py --manifest-only
-# Add --output-dir E:/MythAssets/bistro to update an external package.
-```
-
-On this Windows workstation, the verified Python containing Pillow and NumPy
-is the bundled workspace runtime (the system Python does not contain Pillow):
-
-```powershell
-& 'C:\Users\Panxm\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe' scripts/prepare-bistro-assets.py --blender E:\blender\blender.exe
+python scripts/prepare-bistro-assets.py --blender blender --manifest-only
+# Add --output-dir ../myth-assets/bistro to update the external package.
 ```
 
 The default texture maximum is 1024 pixels, approximately 1.13 GiB decoded RGBA

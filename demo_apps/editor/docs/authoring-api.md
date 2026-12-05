@@ -1,7 +1,6 @@
 # 场景创作 API 与助手扩展
 
-本页面向编辑器维护者。模型连接与使用方法见[场景助手指南](../../../docs/zh/editor/agent.md)。
-
+本页介绍编辑器的场景创作接口。模型连接与使用方法见 [场景助手指南](../../../docs/zh/editor/agent.md)。
 
 `myth_editor::authoring` 提供独立于模型服务和 UI 的 CPU 编辑接口：
 
@@ -20,11 +19,11 @@ let proposal = myth_editor::authoring::prepare(&session, edit_request, &behavior
 
 实现参考：
 
-- [Typed authoring API](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/authoring/mod.rs)
-- [操作 schema 与能力目录](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/authoring/schema.rs)
-- [编辑器候选、版本检查与运行时安装](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/app/agent.rs)
-- [动画绑定、轨道和关键帧分页](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/authoring/animation_inspection.rs)
-- [隔离动画采样与运行时姿态查询](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/animation/inspection.rs)
-- [动画观察身份、加载和恢复](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/app/agent/animation_inspection.rs)
-- [模型调用与工具桥接](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/src/agent/mod.rs)
-- [确定性场景创作回归用例](https://github.com/panxinmiao/myth/blob/main/demo_apps/editor/tests/agent_authoring.rs)
+- [类型化创作 API](../src/authoring/mod.rs)
+- [操作 schema 与能力目录](../src/authoring/schema.rs)
+- [编辑候选、版本检查与运行时应用](../src/app/agent.rs)
+- [动画绑定、轨道和关键帧分页](../src/authoring/animation_inspection.rs)
+- [隔离动画采样与运行时姿态查询](../src/animation/inspection.rs)
+- [动画观察身份、加载和恢复](../src/app/agent/animation_inspection.rs)
+- [模型调用与工具桥接](../src/agent/mod.rs)
+- [场景创作回归用例](../tests/agent_authoring.rs)

@@ -45,7 +45,13 @@ The new LTC rectangular area lights give emitters a width, height and orientatio
 
 SSR, SSGI and TAA all shipped in 0.3. In 0.4, SSR follows material shading normals and corrects the reprojection of planar reflections as the camera moves. TAA improves stability for small emissive features under a stationary camera. One SSGI optimization has a particularly direct cost model. The temporal shader used to traverse a 3×3 and a 5×5 neighborhood separately, reading the inner colors twice. One traversal now accumulates both statistics, reducing source-level raw-color reads **from 35 to 26 per valid GI fragment**.
 
-We measured the 1080p Cornell scene on a GTX 1080 Ti using Vulkan, Ultra SSGI and TAA. Each run included 120 warmup frames and 180 measured frames. We repeated the test with the builds in reverse order.
+We measured the 1080p Cornell scene on a GTX 1080 Ti using Vulkan, Ultra SSGI and TAA. Each headless run included 120 warmup frames and 180 measured frames. We repeated the comparison with the builds in reverse order. This command collects the same GPU timing metrics on your build.
+
+```sh
+cargo run --locked --release --features rdg_bench_support --example ssgi_cornell -- --headless-bench --resolution 1080p --path static --warmup 120 --frames 180
+```
+
+The example writes frame and pass timings to `target/screen-space-bench/`.
 
 | Comparison | Result |
 | --- | --- |
@@ -53,7 +59,7 @@ We measured the 1080p Cornell scene on a GTX 1080 Ti using Vulkan, Ultra SSGI an
 | GPU time for the whole command encoder | The median reduction for matched frame numbers was 0.68% and 0.87% in the two orders |
 | Final image | 64 frames each with a stationary camera, a turning camera and a moving light. All 192 RGB image pairs matched pixel for pixel |
 
-A separate change uses the order of reads and writes to keep a single copy of SSGI's source color and depth. At 1080p the calculated SSGI persistent texture payload per retained view fell **from 63.28 MiB to 39.55 MiB**. The memory figures and GPU timings each compare the implementation immediately before and after the corresponding change. The reports are at commit `0b05d00f` in `docs/ssgi-temporal-cost.md` and `docs/ssgi-source-optimization.md`.
+A separate change uses the order of reads and writes to keep a single copy of SSGI's source color and depth. The persistent texture payload fell from 32 to 20 bytes per output pixel, or **from 63.28 MiB to 39.55 MiB** per retained view at 1080p. This calculation covers only the persistent SSGI texture payload. The memory figures and GPU timings each compare the implementation immediately before and after the corresponding change.
 
 ## Streamed terrain for the horizon and the ground underfoot
 

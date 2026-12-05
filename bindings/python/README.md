@@ -236,13 +236,12 @@ The examples directory reflects the current binding surface:
 
 | File | Purpose |
 | --- | --- |
-| [docs/API.md](docs/API.md) | Python API reference |
-| [docs/API_CN.md](docs/API_CN.md) | Chinese Python API reference |
-| [docs/UserGuide.md](docs/UserGuide.md) | Python user guide |
-| [docs/UserGuide_CN.md](docs/UserGuide_CN.md) | Chinese Python user guide |
-| [myth/__init__.pyi](myth/__init__.pyi) | Authoritative type surface for editors and static analysis |
-| [../../docs/API.md](../../docs/API.md) | Rust API reference |
-| [../../docs/UserGuide.md](../../docs/UserGuide.md) | Rust user guide |
+| [Python API reference](docs/API.md) | Classes, methods, and configuration |
+| [Python API reference (中文)](docs/API_zh.md) | Chinese API reference |
+| [Python user guide](docs/UserGuide.md) | Installation, scene setup, and rendering |
+| [Python user guide (中文)](docs/UserGuide_zh.md) | Chinese user guide |
+| [Python type stubs](myth/__init__.pyi) | Editor completion and static analysis |
+| [Rust quick start](../../docs/guide/quick-start.md) | Set up a Rust application with Myth |
 
 ---
 

@@ -76,8 +76,8 @@ MyProject/
 命令行也接受项目目录或独立场景文件：
 
 ```powershell
-cargo run -p myth_editor --release -- "D:/Projects/MyProject"
-cargo run -p myth_editor --release -- "D:/Projects/MyProject/scenes/main.mythscene"
+cargo run -p myth_editor --release -- "./projects/MyProject"
+cargo run -p myth_editor --release -- "./projects/MyProject/scenes/main.mythscene"
 ```
 
 ## 在项目中编写 Rust 行为
@@ -101,10 +101,10 @@ cargo run -p myth_editor --release -- "D:/Projects/MyProject/scenes/main.mythsce
 
 ```toml
 [dependencies]
-myth_preview = { path = "D:/myth-engine/demo_apps/editor/crates/preview" }
+myth_preview = { path = "<Myth SDK root>/demo_apps/editor/crates/preview" }
 ```
 
-该示例路径应替换为本机 SDK 位置。编辑器不会静默重写已有源码或依赖；遇到旧路径会提供修复说明。项目清单使用相对路径，并不意味着 Cargo 中的 SDK path 依赖能自动跨机器使用。
+把 `<Myth SDK root>` 替换为 Myth SDK 的实际路径。编辑器不会静默重写已有源码或依赖；遇到旧路径会提供修复说明。项目清单使用相对路径，并不意味着 Cargo 中的 SDK path 依赖能自动跨机器使用。
 
 ## 资源位置与项目迁移
 
@@ -133,7 +133,7 @@ myth_preview = { path = "D:/myth-engine/demo_apps/editor/crates/preview" }
 3. 存在多个旧清单时不猜测项目。将具体清单文件拖入编辑器，或使用命令行指定该文件：
 
 ```powershell
-cargo run -p myth_editor --release -- "D:/OldProjects/portrait.myth-project.json"
+cargo run -p myth_editor --release -- "./projects/Portrait/portrait.myth-project.json"
 ```
 
 从清单文件打开项目后，**Save project** 写回所打开的清单。场景按 [Scene IO 指南](../guide/scene-io.md#升级旧场景) 的版本独立保存。
@@ -156,6 +156,6 @@ cargo run -p myth_editor --example showcase_projects
 | Portrait 三种光照 | `target/m6a-portrait-project/` |
 | 六个 Showcase | `target/showcase-demo-projects/<slug>/`，每个 slug 是独立项目 |
 
-新生成项目均使用 `project.myth-project.json`。示例发现已有项目时会打开该项目。命令末尾添加 `-- "D:/MyProjects/Example"` 可更换输出位置。`showcase_projects` 将该位置作为六个项目的父目录。
+新生成项目均使用 `project.myth-project.json`。示例发现已有项目时会打开该项目。命令末尾添加 `-- "./projects/Example"` 可更换输出位置。`showcase_projects` 将该位置作为六个项目的父目录。
 
 编辑器内 **File > Create demo project** 使用同样标准目录，自动提供场景与 `code/` 宿主。演示资源仍来自仓库中的 GLB/HDR 等源文件，项目生成不自动把它们归档至 `assets/`。效果与参数见[Showcase 对照](showcase-projects.md)和[制作参考](showcase-authoring.md)。

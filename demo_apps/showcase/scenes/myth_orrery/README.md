@@ -2,9 +2,9 @@
 
 Myth Engine's original hero scene combines porcelain, brass, enamel and a luminous blue core in an animated mechanical artifact. The interactive viewer and homepage captures share [one camera, lighting and post-processing configuration](rig.rs), with Cinematic, Studio and Daylight presets.
 
-The [asset directory](../../../../examples/assets/myth_orrery/README.md) contains the runtime GLB, original HDR and asset metadata. The editable Blender project and generation script are retained locally outside Git. Every model component and environment is authored for this scene; no third-party model downloads are needed.
+The [asset directory](../../../../examples/assets/myth_orrery/README.md) contains the exported GLB, original HDR and asset metadata. The model and environment were created for this scene.
 
-The original [character showcase](../portrait/README.md) remains available as a separate viewer. Both belong to the [showcase package](../../README.md), with independent binaries and WASM modules. The regular full gallery build includes both entries.
+The [showcase package](../../README.md) includes both Myth Orrery and the [character showcase](../portrait/README.md), each with its own binary and WASM module.
 
 ## Run locally
 
@@ -32,7 +32,7 @@ cargo xtask build-app myth_orrery --release
 python -m http.server 8767 --bind 127.0.0.1 --directory dist
 ```
 
-The application is written to `dist/gallery/myth_orrery`. Open [the local showcase](http://127.0.0.1:8767/gallery/myth_orrery/) in a WebGPU-capable browser. Serve the whole `dist` directory so the shared `dist/gallery/assets` URLs resolve. These commands create and serve a local build; they do not publish a deployment.
+The application is written to `dist/gallery/myth_orrery`. Open [the local showcase](http://127.0.0.1:8767/gallery/myth_orrery/) in a WebGPU-capable browser. Serve the whole `dist` directory so the shared `dist/gallery/assets` URLs resolve.
 
 ## Capture scene media
 
@@ -40,7 +40,7 @@ The [scene capture adapter](capture.rs) reuses the viewer's rig. Render one opaq
 
 ```powershell
 cargo run --release --example hero_capture -- `
-    --scene myth_orrery --size 1024 --frames 1 --opaque --time 1.5 --output target/orrery_qa
+    --scene myth_orrery --size 1024 --frames 1 --opaque --time 1.5 --output target/orrery-still
 ```
 
 `frame_0000.png` and a `capture.json` provenance manifest are written to the output directory. `--frames 0 --fps 30` captures the complete 360-frame loop. Use `--transparent`, `--preset studio`, `--preset daylight` or `--width` / `--height` as needed. The `hero_capture` example name and `HERO_*` environment variables remain supported; its default scene is `myth_orrery`.
@@ -53,4 +53,4 @@ Generate a scene-specific media bundle with Rust and FFmpeg installed:
 
 This writes `loop.webm`, `poster.png` and `cover.jpg` under `target/showcase-media/myth_orrery`. Add `-Opaque` to keep the stage background in the video and poster.
 
-`-SkipRender` validates both animation and cover manifests, including source/asset hashes and requested settings, before encoding. Captures from before the scene-package move or without current provenance must be rendered again. See the [shared media workflow](../../../../scripts/README-showcase-media.md) for output paths and adding another scene adapter. All these images are rendered by Myth; Blender authoring files are maintained separately on the local machine.
+`-SkipRender` validates the animation and cover manifests against the requested settings, scene source and assets before encoding. See the [shared media workflow](../../../../scripts/README-showcase-media.md) for options and how to add a scene adapter.

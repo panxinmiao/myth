@@ -4,8 +4,8 @@ A river of warm light crosses a lifted nacre bridge beneath nine twisting
 porcelain ribs. Cool light marks the vault; a fractured bronze sun closes the
 nave. The architecture was built in Blender for this scene.
 
-Lumen Tides belongs to the existing `showcase` package and has its own binary,
-gallery entry and WASM module. It adds no workspace member.
+Lumen Tides has its own binary, gallery entry and WASM module in the `showcase`
+package.
 
 ```powershell
 cargo run -p showcase --bin lumen_tides --release
@@ -66,9 +66,6 @@ cargo run --release --example hero_capture --features gltf-meshopt -- --scene lu
 The capture adapter also accepts `afterglow`, `tide_unlit` and `tide_no_bloom` for
 fixed-camera comparisons. It supplies a render callback to the shared capture
 driver so the same GPU injection runs during screenshots and video generation.
-Existing capture adapters retain the engine's standard rendering path.
 
-Runtime geometry and provenance live in `examples/assets/lumen_tides/`.
-The editable `.blend`, construction scripts and intermediate Blender studies
-remain local in Git-ignored `.local-showcase/lumen_tides/`. Runtime geometry is
-original and CC0-1.0; final showcase covers are rendered with Myth Engine.
+The exported geometry and provenance are in `examples/assets/lumen_tides/`.
+The original runtime geometry is CC0-1.0. Myth Engine renders the showcase covers.

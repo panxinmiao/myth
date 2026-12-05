@@ -380,20 +380,12 @@ checklist for Rust, Python, and authored assets.
   before cache rollback/finalization can mutate graph or history-registry
   state, preserving a recoverable build phase after the rejected call.
 
-### Engineering & DX (Developer Experience)
+### Documentation, Examples, and Tooling
 
-- Aligned the current English and Chinese RenderGraph overview and guides with
-  `wgpu` state-transition ownership, conditional post-effect construction,
-  transient-pool reuse limits, custom-pass validation, clustered-light merge
-  costs, and the pinned historical benchmark phase boundary.
-- Documented the renderer-managed and standalone RenderGraph lifecycles,
-  one-shot compile authority, non-owning external imports, transient
-  materialization, `COPY_DST` alias restrictions, and transactional prepare
-  uploads. Corrected attachment load semantics and stale public rustdoc links,
-  with matching English and Chinese architecture guidance.
-- Aligned the English and Chinese custom-pass guides and RenderGraph rustdoc
-  with the current `add_custom_pass` API, both render-path blackboard
-  contracts, headless presentation targets, and the frame-capture boundary.
+- Expanded the English and Chinese RenderGraph guides with instructions for
+  adding custom passes, using headless targets, and capturing frames. The
+  guides cover renderer-managed and standalone graphs, including resource
+  ownership, transient allocation, and attachment load behavior.
 - Added English and Chinese guides for the Gaussian runtime architecture,
   hybrid rendering, MGS/Streamed SOG deployment, Viewer navigation, and
   resource budgeting.
@@ -404,13 +396,10 @@ checklist for Rust, Python, and authored assets.
   `gaussian_reveal_gallery`, `gaussian_cinematic_reveal`,
   `gaussian_recomposition`, `gaussian_lighting`, and
   `gaussian_lego_lighting` reference examples.
-- Removed the retired `demo_apps/mgs_host` local publishing prototype and its
-  `host:*` npm commands. Hosting and publication services now belong to the
-  independent `myth-gaussian-platform` repository; the Engine retains the
-  standalone `gaussian_splatting_viewer` example.
-- Isolated Gallery WebAssembly bundles per example to prevent generated
-  `wasm-bindgen` snippet collisions, and suppressed localized MSVC linker noise
-  in build diagnostics.
+- Removed `demo_apps/mgs_host` and its `host:*` npm commands. Use the
+  standalone `gaussian_splatting_viewer` example to open Gaussian assets.
+- Fixed Gallery builds where generated WebAssembly support files from
+  different examples could overwrite one another.
 
 ## v0.3.0
 

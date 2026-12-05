@@ -45,7 +45,7 @@ The interactive viewer and [capture adapter](capture.rs) share the [scene config
 ```powershell
 cargo run --release --example hero_capture -- `
     --scene prism_folio --preset day --opaque --size 1024 `
-    --frames 1 --time 1.5 --output target/prism_folio_qa
+    --frames 1 --time 1.5 --output target/prism-folio-still
 ```
 
 The output contains `frame_0000.png` and a `capture.json` manifest. Use `--preset dusk` for the alternate light. Capture a complete loop with `--frames 0`, or use the common media script with Rust and FFmpeg installed:
@@ -54,8 +54,8 @@ The output contains `frame_0000.png` and a `capture.json` manifest. Use `--prese
 .\scripts\build-hero-video.ps1 -Scene prism_folio -Preset day -Opaque -Size 1024
 ```
 
-This produces `loop.webm`, `poster.png` and `cover.jpg` under `target/showcase-media/prism_folio`. See the [shared media workflow](../../../../scripts/README-showcase-media.md) for options and manifest validation. Captures from before the adapter and rig moved into this package need fresh rendering before `-SkipRender` can reuse them.
+This produces `loop.webm`, `poster.png` and `cover.jpg` under `target/showcase-media/prism_folio`. See the [shared media workflow](../../../../scripts/README-showcase-media.md) for options and manifest validation.
 
 ## Assets and authoring
 
-Runtime assets and provenance live in the [asset directory](../../../../examples/assets/prism_folio/README.md). The sculpture and patterned stage are original assets created for this scene. Editable Blender projects, procedural authoring scripts and intermediate renders are maintained locally under `.local-showcase/prism_folio`, outside Git and outside the gallery's runtime asset directory. A fresh checkout runs and captures the scene using the exported runtime assets; Blender is needed only when changing the authored geometry.
+The [asset directory](../../../../examples/assets/prism_folio/README.md) contains the exported sculpture and patterned stage. The exported runtime assets are sufficient to run and capture the scene.

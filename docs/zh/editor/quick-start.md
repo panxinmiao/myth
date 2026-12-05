@@ -13,8 +13,8 @@ cargo run --locked -p myth_editor --release
 应用优先恢复记住的工程；没有可恢复项目时显示 **Projects** 欢迎窗口，可新建、打开或选择最近项目，也可继续编辑独立示例场景。**File > Projects...** 随时打开该窗口；从最近列表移除记录不会删除项目文件。也可以指定项目目录或已有场景：
 
 ```powershell
-cargo run -p myth_editor --release -- "D:/my-project/scenes/example.mythscene"
-cargo run -p myth_editor --release -- "D:/my-project"
+cargo run -p myth_editor --release -- "./projects/MyProject/scenes/main.mythscene"
+cargo run -p myth_editor --release -- "./projects/MyProject"
 ```
 
 首次编译会构建引擎和图形依赖，耗时长于后续启动。

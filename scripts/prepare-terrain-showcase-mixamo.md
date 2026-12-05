@@ -12,11 +12,15 @@ object transforms, units and coordinate metadata. Matching `mixamorig` names
 alone is insufficient. Incompatible files are rejected instead of retargeted.
 The canonical FBX's original skin and rest skeleton remain in use.
 
+Run from the repository root. Set `$blender` to the executable found on `PATH`
+or its installed path.
+
 ```powershell
 python scripts/prepare-terrain-showcase-mixamo.py --example-manifest
 python scripts/prepare-terrain-showcase-mixamo.py --example-manifest --six-roles
-python scripts/prepare-terrain-showcase-mixamo.py --manifest <local-manifest.json> --validate-manifest
-python scripts/prepare-terrain-showcase-mixamo.py --manifest <local-manifest.json> --blender E:/blender/blender.exe --output-dir .local-showcase/characters/mixamo
+python scripts/prepare-terrain-showcase-mixamo.py --manifest .local-showcase/mixamo-manifest.json --validate-manifest
+$blender = (Get-Command blender -CommandType Application).Source
+python scripts/prepare-terrain-showcase-mixamo.py --manifest .local-showcase/mixamo-manifest.json --blender $blender --output-dir .local-showcase/characters/mixamo
 ```
 
 Templates print to stdout and contain placeholders, not real asset identities.

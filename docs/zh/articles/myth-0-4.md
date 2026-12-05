@@ -45,7 +45,13 @@ author: Myth Engine
 
 SSR、SSGI 和 TAA 已在 0.3 提供。0.4 的 SSR 改用材质着色法线来确定反射方向，并修正平面反射在镜头移动时的历史重投影。TAA 改善了细小自发光物体在静止镜头下的稳定性。SSGI 的时序滤波原先分别遍历 3×3 和 5×5 的邻域，内圈颜色被读了两次。现在一次遍历就能完成两组统计，每个有效片元的原始颜色读取从 **35 次降到 26 次**。
 
-在 GTX 1080 Ti、Vulkan、1080p Cornell 场景、Ultra SSGI 和 TAA 下，我们对调优化前后两版的运行顺序，各预热 120 帧、记录 180 帧。
+我们在 GTX 1080 Ti 上用 Vulkan 测试 1080p Cornell 场景，启用 Ultra SSGI 和 TAA。每次离屏运行预热 120 帧、记录 180 帧，并对调优化前后两版的运行顺序。可在自己的构建版本上运行以下命令，采集相同的 GPU 耗时指标。
+
+```sh
+cargo run --locked --release --features rdg_bench_support --example ssgi_cornell -- --headless-bench --resolution 1080p --path static --warmup 120 --frames 180
+```
+
+示例将每帧和各通道的耗时写入 `target/screen-space-bench/`。
 
 | 比较项 | 1080p 对照结果 |
 | --- | --- |
@@ -53,7 +59,7 @@ SSR、SSGI 和 TAA 已在 0.3 提供。0.4 的 SSR 改用材质着色法线来�
 | 整个 GPU 命令编码器耗时 | 按对应帧配对，两次测试的降幅中位数为 0.68% 和 0.87% |
 | 最终画面 | 静止、转镜、移动光源各 64 帧，192 对最终 RGB 图像逐像素一致 |
 
-同一轮开发还利用了纹理的读写顺序，让 SSGI 历史中的源颜色和深度各保留一份。按格式和尺寸计算，每个 1080p 视图的 SSGI 持久纹理由 **63.28 MiB 降至 39.55 MiB**。这组内存数据和上表的 GPU 时间都比较各自优化前后的实现。两份测量记录保存在提交 `0b05d00f` 的 `docs/ssgi-temporal-cost.md` 和 `docs/ssgi-source-optimization.md`。
+另一项优化利用纹理的读写顺序，让 SSGI 历史中的源颜色和深度各保留一份。持久纹理数据从每输出像素 32 字节降至 20 字节，每个 1080p 视图由 **63.28 MiB 降至 39.55 MiB**。计算范围仅包含 SSGI 持久纹理数据。内存数据和上表的 GPU 耗时分别比较各自优化前后的实现。
 
 ## 流式地形把远景、近景和脚下碰撞分开加载
 

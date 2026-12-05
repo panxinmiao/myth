@@ -42,7 +42,7 @@ The script enables the `3dgs` Cargo feature automatically for Memory Grove. When
 
 Use the same scene, preset, size, FPS, background, warmup and sampled poster time with `-SkipRender`. The encoder validates **both** `capture.json` manifests before replacing any outputs: schema, scene, settings, complete loop/frame inventory, and SHA-256 hashes of the capture code, adapter, shared rig and runtime assets. Changing only `-OutputSize` or the output destination does not require recapturing. Old manifests without this provenance are rejected. This check covers the listed capture inputs; after changes to engine internals, render fresh captures as well.
 
-The scene-package consolidation moved adapters and rigs and changed the capture driver's source paths. Existing capture manifests therefore become stale even though scene IDs, output directories and runtime asset URLs are unchanged. Rerun the same command **without `-SkipRender`** to regenerate frames and provenance; do not rewrite old paths or hashes to reuse captures from before the move.
+Changes to the capture driver, adapters, rigs or their paths invalidate existing capture manifests. Rerun the same command **without `-SkipRender`** to regenerate the frames and manifests together.
 
 Transparent output uses VP9 WebM alpha with a PNG fallback for reduced motion and browsers without suitable alpha playback. Opaque mode keeps the same container and file naming. No HEVC alpha encoding or external service is required. The scripts do not recursively delete capture directories; a failed capture removes its success manifest so a later encode cannot silently use a partial render.
 

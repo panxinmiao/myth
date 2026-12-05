@@ -17,17 +17,14 @@ The repository retains the small configuration, conversion recipe and source not
 
 ```powershell
 cargo run -p showcase --bin bistro --release
-# External installation: E:/MythAssets/bistro contains the complete package.
-cargo run -p showcase --bin bistro --release -- --assets E:/MythAssets
+# For an external installation, place the package in <asset-root>/bistro/.
+cargo run -p showcase --bin bistro --release -- --assets "<asset-root>"
 ```
 
 `--assets` selects the parent of the `bistro` directory, not the model file.
 Run from the repository root when using the default relative path.
-Native-resolution FXAA is the default. `--aa taa` enables the engine's existing TAA;
-`--aa none` is available for comparison. The previous experimental moving-scene
-wire proxies, texture atlas changes, spatial supersampling, coverage filters and
-shader probes have been removed. Fine geometry can still flicker in motion; the
-showcase does not claim that this problem has been solved.
+Native-resolution FXAA is the default. Use `--aa taa` for temporal antialiasing
+or `--aa none` to disable antialiasing. Fine geometry can flicker in motion.
 
 Hold the right mouse button to look around. WASD moves, Space/Q rises/lowers,
 Shift moves faster and Ctrl moves slower. R restores the reference camera;
@@ -44,11 +41,10 @@ selector or press 1/2 to switch. H toggles the panel. Switching keeps the camera
 and AA mode, restores absolute material/light values and invalidates TAA history.
 The panel owns its input while active, so clicking it does not move the camera.
 
-Scheme 2 is an image-based lighting study of the supplied Filament reference:
-darker upper facades, less colored spill, localized street illumination and warm
-haze beyond the foreground. It is not a reconstruction of Filament's original
-renderer settings. The initial camera is reconstructed from image landmarks;
-`scene_manifest.json` also preserves the original source camera.
+Scheme 2 uses a Filament reference image to guide its darker upper facades,
+localized street illumination, reduced color spill and warm distant haze. Image
+landmarks determine the initial camera. `scene_manifest.json` also preserves
+the original source camera.
 
 ```powershell
 cargo run -p showcase --bin bistro --release -- --lighting 2
@@ -80,8 +76,8 @@ The same scene can render offscreen for iteration:
 cargo run -p showcase --bin bistro --release -- --headless --width 960 --height 612 --capture target/bistro-captures/iteration.png
 ```
 
-Offscreen metadata is labeled `headless-final-ldr`; native-window captures use
-`native-window-final-ldr`. A capture is rendering evidence, not a runtime FPS result.
+Offscreen metadata uses `headless-final-ldr`. Native-window captures use
+`native-window-final-ldr`.
 For a render comparison between revisions, keep the external asset checksums,
 GPU backend, resolution, camera, lighting preset and effect switches identical.
 Compare native-window and headless captures separately. Keep FXAA and TAA as
@@ -93,27 +89,24 @@ For a deterministic moving-camera sequence, use:
 cargo run -p showcase --bin bistro --release -- --motion-test --motion-start 16 --motion-frames 48 --motion-offset 0.25,0,0 --capture-frames 96 --capture-step 1 --capture target/bistro-captures/motion/frame.png --exit-after-capture
 ```
 
-`--lighting-switch-test` alternates schemes every 32 capture frames. It requires
-scheme 1 and cannot be combined with `--light-step-test`. The light-step mode
-disables fixture lights on frames 16-47 and then restores them. These modes remain
-available for repeatable checks, without enabling an experimental rendering path.
+`--lighting-switch-test` alternates schemes every 32 capture frames, starting
+with scheme 1. `--light-step-test` disables fixture lights on frames 16–47 and
+then restores them. Select one mode per capture.
 
 Use `--help` for all options. The viewer retains camera and lighting controls
 (`--eye`, `--target`, `--fov`, `--exposure`, `--environment-intensity`,
 `--light-scale`, `--moon-intensity`, `--fog-density`, `--fog-ground`), effect toggles
 (`--no-ssao`, `--no-ssr`, optional `--ssgi`) and `--bloom-strength`.
 Explicit TAA uses feedback 0.95 and sharpening 0.5, configurable through
-`--taa-feedback` and `--taa-sharpen`. Static TAA convergence does not establish
-moving-scene stability. Historical captures remain local under
-`target/bistro-captures/`; they describe their recorded builds, not this cleanup.
+`--taa-feedback` and `--taa-sharpen`.
 
 ## Rendering and asset scope
 
 The scene uses point/spot fixtures, moon light, physical materials, HDR environment
 lighting, FXAA, SSAO, SSR, bloom and a scene-owned height-haze pass. SSGI is optional
 and disabled in the reference preset. The haze is a bounded single-scattering
-approximation without volumetric shadows. Scene geometry and source textures are
-preserved; this is a raster night adaptation, not a claim of renderer parity.
+approximation without volumetric shadows. The night adaptation uses the source
+geometry and textures.
 
 Amazon Lumberyard Bistro is an ORCA asset from Amazon Lumberyard (2017), under
 CC BY 4.0. The recipe converts the exterior to glTF, resizes textures and the

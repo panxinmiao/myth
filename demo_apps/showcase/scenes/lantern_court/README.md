@@ -13,9 +13,9 @@ The web controls switch **Night / Dawn**, replay **Follow the light**, visit **T
 
 The default composition is already illuminated. Guide is a single ascent that settles at six seconds; it does not replay indefinitely. Pausing freezes its actual light intensities and diffuser material state. Reduced motion starts paused. The camera remains under user control, with three fixed docks and internal OrbitControls limits; no camera path overrides a drag. Loading failures expose a retry link, with a bounded 90-second startup timeout.
 
-The desktop rig has **28 finite-range local lights**: twenty riser lights, three roof lights, one entrance light and four courtyard wall lamps. Night enables a shadow-casting roof spotlight and entrance point light; Dawn switches to a single shadow-casting sun. The mobile tier uses ten local lights and one shadow light, FXAA and no SSAO. Device detection selects the tier; these are configuration budgets, not measured mobile performance claims.
+The desktop rig uses **28 finite-range local lights** across the stairs, roof, entrance and courtyard walls. Night enables a shadow-casting roof spotlight and entrance point light. Dawn uses one shadow-casting sun. The mobile tier uses ten local lights, one shadow light and FXAA, with SSAO disabled.
 
-Visible diffuser emission marks each lamp. Nearby surfaces are illuminated by corresponding real lights at the named Blender anchors. Courtyard A/B affects only the four wall fixtures (two lights in the mobile tier). It does not alter the environment, exposure, stair, portico or roof. There is no baked lighting, real-time GI, volumetric beam or mirror reflection claim. Unshadowed local lights use short ranges to limit light bleeding; this is an open architectural cutaway, not a complete enclosed interior.
+Emissive diffusers mark each lamp. Dynamic lights at the corresponding Blender anchors illuminate nearby surfaces. The courtyard comparison switches the four wall fixtures only, or two in the mobile tier. Short ranges limit light bleed from fixtures without shadows.
 
 The [shared rig](rig.rs) and [capture adapter](capture.rs) live beside this viewer in the [showcase package](../../README.md). Lantern Court keeps its own binary, WASM module and `/gallery/lantern_court/` URL. The adapter supplies a deterministic 12-second light sequence to the common media capture pipeline. It shares the original Myth Orrery studio HDR. At six seconds all fixtures are lit; the second half fades back to the opening state for a seamless capture loop.
 
@@ -23,6 +23,6 @@ The [shared rig](rig.rs) and [capture adapter](capture.rs) live beside this view
 ./scripts/build-hero-video.ps1 -Scene lantern_court -Preset night -PosterTime 6 -Opaque
 ```
 
-The [shared media workflow](../../../../scripts/README-showcase-media.md) describes output paths and validation. Captures made before the adapter and rig moved need fresh rendering before `-SkipRender` can reuse them.
+The [shared media workflow](../../../../scripts/README-showcase-media.md) describes output paths and validation.
 
-Runtime asset provenance and counts are in the [asset manifest](../../../../examples/assets/lantern_court/asset_manifest.json). The `.blend`, deterministic generator and source textures stay locally in Git-ignored `.local-showcase/lantern_court/`. The runtime GLB embeds its texture images; it contains no external models, stock images or borrowed architectural design.
+The exported scene GLB includes its textures. The [asset manifest](../../../../examples/assets/lantern_court/asset_manifest.json) records source and geometry details.

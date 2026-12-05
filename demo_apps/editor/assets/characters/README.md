@@ -1,24 +1,14 @@
 # Character content pack
 
-This directory contains the editor's character/motion **catalog metadata**.
-The GLB payload is a separately licensed content pack and is not included in
-the source repository. The repository's engine/code license does not relicense
-these third-party character or animation assets.
+This directory contains the editor's character and motion catalog. The catalog
+uses separately licensed GLB files that you install from your own copy of the
+content pack. The engine's MIT and Apache-2.0 licenses apply to the code.
 
 ## Provenance and permitted use
 
-The project owner supplied the five original files listed below from a locally
-held purchased asset pack and confirmed permission to use them. No supplier
-URL, author attribution, purchase record or license text was included with the
-files. The GLB metadata only identifies the Blender glTF exporter; it does not
-establish a public redistribution license. These files must not be labeled CC0
-or treated as part of the engine's MIT/Apache-2.0 asset distribution.
-
-The catalog preserves the measured source filenames, clip names, byte sizes
-and hashes. If distributing this content with an editor build, obtain the
-required redistribution rights and supply the applicable vendor license and
-attribution separately. Otherwise distribute the editor/catalog without the
-payload and let users install their own licensed copy.
+The catalog records source filenames, clip names, byte sizes and SHA-256
+hashes. Distribution of the GLB files requires separate redistribution rights
+and the applicable license and attribution from the asset vendor.
 
 | Original file | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -30,9 +20,8 @@ payload and let users install their own licensed copy.
 
 The catalog has two character entries and 172 exact source motion entries.
 The two motion packs each contain 43 actions and a paired root-motion file.
-The female mannequin has a compatible known rig with different arm rest
-proportions; the editor performs a validated rest-pose adjustment when binding
-the selected motion. This is not a general-purpose humanoid retargeting claim.
+The editor adjusts the female mannequin's arm rest pose when binding compatible
+motions from these packs.
 
 ## Installation
 
@@ -50,10 +39,7 @@ Missing-content errors list the same locations. After copying the original
 files from your licensed installation, click **Retry preview** in the Asset
 inspector to clear the cached failure and load again without restarting.
 
-GLBs in this source directory are Git-ignored. Do not force-add purchased
-payload to the engine repository. The loader verifies byte lengths and SHA-256
-before use, so replacing the files with another export requires a separately
-audited catalog/profile update.
+The loader verifies the file size and SHA-256 of each GLB against the catalog.
 
 See the [character library user guide](../../../../docs/zh/editor/character-library.md)
 for browsing, preview, scene creation, root-motion semantics and Assistant use.

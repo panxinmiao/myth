@@ -28,7 +28,7 @@ Drag to orbit and scroll or pinch to zoom. **Awaken** replays the reveal; **Move
 
 Expand **Roots & leaves** to compare shadow directions. Every selection fixes the same key-light pose, stops its motion and restores the complete crown. Exposure, environment and fill remain unchanged. Branches → leaves enables mesh casting and Gaussian receiving; leaves → stone enables Gaussian casting and mesh receiving. Natural enables both directions. The oversized studio backdrop receives shadows but never casts them.
 
-Reduced-motion users start with a complete, static crown. Awaken resolves immediately; moving the light selects a static alternate pose. Mobile uses alternate whole source leaves, retaining 19,800 surfels, disables SSAO and Gaussian casting, and uses a 1,024-pixel key shadow map. Its leaves → stone comparison is disabled and the reduced workload is disclosed in the expanded controls. Desktop uses a 2,048-pixel key shadow map. No mobile performance claim has been established.
+Reduced-motion users start with a complete, static crown. Awaken resolves immediately, and moving the light selects a static alternate pose. The mobile view uses 19,800 surfels and a 1,024-pixel key shadow map. It disables SSAO and leaf shadow casting, including the leaves → stone comparison. Desktop uses a 2,048-pixel key shadow map.
 
 ## Build for the web
 
@@ -46,13 +46,13 @@ The viewer and [capture adapter](capture.rs) use the [same scene rig](rig.rs). T
 ```powershell
 cargo run --release --example hero_capture --features 3dgs -- `
     --scene memory_grove --preset canopy --opaque --size 1024 `
-    --frames 1 --time 6 --output target/memory_grove_qa
+    --frames 1 --time 6 --output target/memory-grove-still
 
 .\scripts\build-hero-video.ps1 -Scene memory_grove -Preset canopy `
     -Opaque -Size 1024 -PosterTime 6
 ```
 
-The [common script](../../../../scripts/README-showcase-media.md) produces `loop.webm`, `poster.png` and `cover.jpg` in `target/showcase-media/memory_grove`, with source and asset hashes in capture manifests. The adapter applies absolute-time scene motion before each engine update. Captures made before the adapter and rig moved into this package need fresh rendering before `-SkipRender` can reuse them. The editable source remains local; the runtime files in Git are sufficient to reproduce captures.
+The [common script](../../../../scripts/README-showcase-media.md) produces `loop.webm`, `poster.png` and `cover.jpg` in `target/showcase-media/memory_grove`, with source and asset hashes in the capture manifests. The exported runtime assets are sufficient to reproduce the captures.
 
 ## Representation and limits
 
@@ -60,4 +60,4 @@ The source is original generated geometry, **not a scene scan or trained radianc
 
 Myth's native Gaussian material is still an approximate surface model. The scene does not simulate leaf transmission, subsurface scattering, volumetric foliage, GI, or complete equivalence with mesh PBR. Sparse points intentionally have much lower coverage than formed leaves. Dense overlapping leaves can reveal the limits of the representative native surface normal at close range. The tree keeps real mesh/Gaussian depth occlusion and both directional shadow paths.
 
-The [runtime asset notes](../../../../examples/assets/memory_grove/README.md) describe provenance, budgets and the binary format. The local `.blend`, generator, source leaves and intermediate texture maps remain Git ignored in `.local-showcase/memory_grove/`.
+The [runtime asset notes](../../../../examples/assets/memory_grove/README.md) describe provenance, budgets and the binary format.
