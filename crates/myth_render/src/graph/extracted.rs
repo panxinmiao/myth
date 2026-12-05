@@ -1395,9 +1395,21 @@ impl ExtractedScene {
                             started.elapsed().as_nanos() as u64;
                     }
                 }
+                // Ancestors and bone roots still participate in propagation above.
+                // Only nodes with current or retained render inputs need sorting.
+                #[cfg(feature = "3dgs")]
+                let update_gaussians = !scene.gaussian_instances.is_empty()
+                    || !self.render_world.gaussian_instances().is_empty();
+                #[cfg(not(feature = "3dgs"))]
+                let update_gaussians = false;
                 self.render_world_ordered_changes.extend(
                     self.render_world_pending
                         .iter()
+                        .filter(|&(&node, _)| {
+                            update_gaussians
+                                || scene.meshes.contains_key(node)
+                                || self.render_world.source_for_node(node).is_some()
+                        })
                         .map(|(&node, &flags)| (node, flags)),
                 );
                 self.render_world_ordered_changes
@@ -4200,7 +4212,7 @@ mod tests {
         // The escaping Node borrow selects the conservative traversal of this same tree.
         scene.node_mut(root).unwrap().transform.position.x = -1.;
         let conservative = extract(&mut extracted, &mut scene, &assets);
-        assert_eq!(conservative.items_examined, 130);
+        assert_eq!(conservative.items_examined, 0);
         #[cfg(feature = "rdg_bench_support")]
         assert_eq!(conservative.preparation.propagated_children, 129);
         // Rebuild the branch index once, then measure the next ordinary publication.
@@ -4227,7 +4239,7 @@ mod tests {
         #[cfg(feature = "rdg_bench_support")]
         {
             assert_eq!(moved.preparation.propagated_children, 2);
-            assert_eq!(moved.preparation.ordered_candidates, 2);
+            assert_eq!(moved.preparation.ordered_candidates, 1);
         }
         assert_eq!(position(&extracted), Vec3::new(3., 0., 0.));
         assert_eq!(scene.world_transform(tip).unwrap().translation.x, 3.);
