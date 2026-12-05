@@ -13,7 +13,7 @@ Scene update, extraction and view rendering are separate stages. A world update 
 
 The scene records changes to transforms, topology and render components so the renderer can reuse derived data when inputs stay the same. Synchronous scheduling remains the default. Native applications can opt into parallel animation sampling, parallel transform updates and a render worker.
 
-[Multi-view rendering guide](./render-views) · [Render paths and frame composition](../architecture/rendering-pipeline)
+[One Scene, Multiple Views](../articles/multi-view-rendering) · [Multi-view rendering guide](./render-views) · [Render paths and frame composition](../architecture/rendering-pipeline)
 
 ## Demand-driven RenderGraph preparation {#render-graph}
 

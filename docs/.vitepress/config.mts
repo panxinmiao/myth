@@ -198,6 +198,7 @@ function sidebarArticlesEn() {
       collapsed: false,
       items: [
         { text: 'All Articles', link: '/articles/' },
+        { text: 'One Scene, Multiple Views', link: '/articles/multi-view-rendering' },
         { text: 'Building an SSA-based Declarative Render Graph', link: '/articles/render-graph-design' },
       ]
     }
@@ -211,6 +212,7 @@ function sidebarArticlesZh() {
       collapsed: false,
       items: [
         { text: '文章列表', link: '/zh/articles/' },
+        { text: '同一个场景，多个视图', link: '/zh/articles/multi-view-rendering' },
         { text: '构建基于 SSA 的声明式渲染图', link: '/zh/articles/render-graph-design' },
       ]
     }

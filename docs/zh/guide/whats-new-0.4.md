@@ -13,7 +13,7 @@ Myth 0.4 重构了从场景更新到帧提交的过程。渲染器可以跨帧�
 
 场景会记录变换、拓扑和渲染组件的变更，输入未变时，渲染器可以复用已提取的数据。默认采用同步调度。原生应用可按需开启并行动画采样、并行变换更新和渲染工作线程。
 
-[多视图渲染指南](./render-views) · [世界更新、提取与渲染](../architecture/three-stage-frame)
+[同一个场景，多个视图](../articles/multi-view-rendering) · [多视图渲染指南](./render-views) · [世界更新、提取与渲染](../architecture/three-stage-frame)
 
 ## 按需准备的 RenderGraph {#render-graph}
 
