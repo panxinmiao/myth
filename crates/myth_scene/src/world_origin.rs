@@ -1,6 +1,8 @@
 //! Integer-addressed world frame and atomic scene rebasing.
 
 use crate::Scene;
+#[cfg(feature = "terrain")]
+use glam::Quat;
 use glam::Vec3;
 
 /// The common terrain grid for a scene. Horizontal addresses are never first
@@ -178,15 +180,12 @@ impl Scene {
             ));
         }
         #[cfg(feature = "terrain")]
-        for (owner, _) in self.terrain_instances.iter() {
+        for owner in self.terrain_instances.keys() {
             let node = self.node(owner).ok_or(WorldOriginError::InvalidFrame)?;
             let transform = &node.transform;
             if !transform.position.is_finite()
                 || transform.scale != Vec3::ONE
-                || transform.rotation.x != 0.0
-                || transform.rotation.y != 0.0
-                || transform.rotation.z != 0.0
-                || transform.rotation.w.abs() != 1.0
+                || ![Quat::IDENTITY, -Quat::IDENTITY].contains(&transform.rotation)
             {
                 return Err(WorldOriginError::Unsupported(
                     "terrain owners require finite translation-only transforms",
