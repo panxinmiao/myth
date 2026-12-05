@@ -46,7 +46,7 @@ IBL 与纹理背景使用环境资源卡。**Choose environment…** 打开[素�
 
 背景纹理的 Cube/Panorama/Screen backdrop 选择受纹理维度约束。环境选择器仅列出分类为 Environment 的资源，不枚举模型导入附带的所有纹理。环境支持 2D 全景及原生 `.myth-image` Cube 图像；目前没有六张独立图片的 Cube 导入向导。旧场景现有的有效绑定保留并标记为场景资源；通过 **Save environment to library…** 可复制 HDR／Native 来源，或将已有 CPU 像素的普通、内嵌和生成图像自动保存为独立原生环境。
 
-颜色 LUT 接受原生 3D 纹理以及外部 `.cube/.bin` LUT，不接受普通 PNG/HDR。这里 `.cube` 是调色 LUT，并不是立方体环境文件。新增 LUT 需先完成加载和格式校验才应用；Scene IO v5 保存来源路径，另存为调整引用，不重写原文件。
+颜色 LUT 接受原生 3D 纹理以及外部 `.cube/.bin` LUT，不接受普通 PNG/HDR。这里 `.cube` 是调色 LUT，并不是立方体环境文件。新增 LUT 需先完成加载和格式校验才应用；Scene IO 保存来源路径，另存为调整引用，不重写原文件。
 
 程序天空提供太阳/月亮方向与强度、星空强度与旋转、月面/星空纹理，以及主要大气散射参数。方向修改后会单位化，零向量被拒绝；未修改时不会调整已有值。未暴露的行星尺寸和其他字段会原样保留。Play 中的 Day/Night SceneLogic 可以继续更新它所控制的天空参数。
 

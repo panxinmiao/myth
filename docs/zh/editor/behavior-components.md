@@ -147,7 +147,7 @@ Runtime snapshot 可通过 codec 捕获活实例的当前参数/状态；Editor 
 
 ### 加载缺失实现的行为
 
-升级场景文件的步骤见 [Scene IO 指南](../guide/scene-io.md#升级旧场景)。项目升级行为 codec 时，使用 `BehaviorRegistry::migrate_document` 并提供对应版本迁移。
+项目升级行为 codec 时，使用 `BehaviorRegistry::migrate_document` 并提供对应版本迁移。
 
 编辑加载 `SceneDocument::instantiate_for_editing` 可以保留未知类型或未知版本，诊断位于 `LoadedScene::behavior_diagnostics`。缺失实现不会构造运行实例；其原始数据仍按 id 保存，禁用实例也不会被遗漏。仅安装一份新目录或稍后注册一个 codec，不会把尚未实例化的数据从快照里删除。
 

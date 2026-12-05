@@ -13,153 +13,24 @@ use crate::{
 pub const SCENE_FORMAT: &str = "myth-scene";
 pub const SCENE_VERSION: u32 = 12;
 
-/// Check wire-format feature introductions before an old document's version is
-/// upgraded. Both inline and file-description readers use the same contract.
-pub(crate) fn validate_asset_source_versions(
-    value: &serde_json::Value,
-    original_version: u64,
-) -> Result<()> {
-    if original_version < 12 {
-        let has_affine_override = value
-            .get("nodes")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|nodes| {
-                nodes
-                    .iter()
-                    .any(|node| node.get("local_affine_override").is_some())
-            });
-        if has_affine_override {
-            return Err(SceneIoError::Invalid(
-                "local affine overrides require scene version 12".into(),
-            ));
-        }
-        let mut actions = value
-            .get("animation")
-            .and_then(|animation| animation.get("players"))
-            .and_then(serde_json::Value::as_object)
-            .into_iter()
-            .flat_map(serde_json::Map::values)
-            .filter_map(|player| player.get("actions").and_then(serde_json::Value::as_object))
-            .flat_map(serde_json::Map::values);
-        if actions.any(|action| {
-            ["playback_policy", "loop_limit", "event_layer"]
-                .into_iter()
-                .any(|field| action.get(field).is_some())
-        }) {
-            return Err(SceneIoError::Invalid(
-                "animation playback settings require scene version 12".into(),
-            ));
-        }
+pub(crate) fn validate_scene_json_header(json: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        version: u32,
     }
-    if original_version < 11
-        && value
-            .get("nodes")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|nodes| {
-                nodes.iter().any(|node| {
-                    node.get("terrain")
-                        .and_then(|terrain| terrain.get("content_bindings"))
-                        .is_some()
-                })
-            })
-    {
-        return Err(SceneIoError::Invalid(
-            "terrain content bindings require scene version 11".into(),
-        ));
-    }
-    if original_version < 10 && value.get("world_origin").is_some() {
-        return Err(SceneIoError::Invalid(
-            "world_origin requires scene version 10".into(),
-        ));
-    }
-    if original_version < 9
-        && value
-            .get("nodes")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|nodes| {
-                nodes
-                    .iter()
-                    .any(|node| node.get("terrain").is_some_and(|v| !v.is_null()))
-            })
-    {
-        return Err(SceneIoError::Invalid(
-            "terrain instances require scene version 9".into(),
-        ));
-    }
-    if original_version < 8
-        && let Some(animation) = value.get("animation")
-        && (animation
-            .get("sequences")
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|v| !v.is_empty())
-            || animation
-                .get("active_sequence")
-                .is_some_and(|v| !v.is_null()))
-    {
-        return Err(SceneIoError::Invalid(
-            "animation sequences require scene version 8".into(),
-        ));
-    }
-    let Some(assets) = value.get("assets").and_then(serde_json::Value::as_object) else {
-        return Ok(());
-    };
-    for asset in assets.values() {
-        let kind = asset.get("kind").and_then(serde_json::Value::as_str);
-        let source = asset
-            .get("data")
-            .and_then(|data| data.get("type"))
-            .and_then(serde_json::Value::as_str);
-        let unsupported = match (kind, source) {
-            (Some("terrain"), _) if original_version < 9 => {
-                Some("terrain assets require scene version 9")
-            }
-            (Some("gaussian"), Some("native")) if matches!(original_version, 1..=6) => {
-                Some("native Gaussian resources require scene version 7")
-            }
-            (Some("texture"), Some("lut")) if matches!(original_version, 1..=4) => {
-                Some("external LUT textures require scene version 5")
-            }
-            (Some("geometry" | "texture"), Some("native")) if matches!(original_version, 1 | 2) => {
-                Some("native resource files require scene version 3")
-            }
-            _ => None,
-        };
-        if let Some(message) = unsupported {
-            return Err(SceneIoError::Invalid(message.into()));
-        }
-    }
-    Ok(())
+
+    // Reject duplicate keys before reading the header or any authored data.
+    serde_json::from_str::<UniqueObjectKeys>(json)?;
+    let header = serde_json::from_str::<Header>(json)?;
+    validate_scene_header(&header.format, header.version)
 }
 
-/// Legacy entries have no instance identity. Their position is the only stable
-/// discriminator (identical type/config instances were legal). Upgrade once to
-/// deterministic scene-local IDs; every subsequent save writes those IDs.
-pub(crate) fn upgrade_legacy_behaviors(value: &mut serde_json::Value) -> Result<()> {
-    if let Some(behaviors) = value
-        .get_mut("behaviors")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for (index, behavior) in behaviors.iter_mut().enumerate() {
-            let Some(fields) = behavior.as_object_mut() else {
-                continue;
-            };
-            if ["id", "owner", "enabled", "phase"]
-                .iter()
-                .any(|key| fields.contains_key(*key))
-            {
-                return Err(SceneIoError::Invalid(
-                    "behavior identities, owners and execution settings require scene version 6"
-                        .into(),
-                ));
-            }
-            fields.insert(
-                "id".into(),
-                serde_json::json!(format!("legacy/behavior/{index}")),
-            );
-            fields.insert("owner".into(), serde_json::json!("scene"));
-            fields.insert("enabled".into(), serde_json::json!(true));
-            fields.insert("phase".into(), serde_json::json!("before_animation"));
-        }
+pub(crate) fn validate_scene_header(format: &str, version: u32) -> Result<()> {
+    if format != SCENE_FORMAT || version != SCENE_VERSION {
+        return Err(SceneIoError::Unsupported(format!(
+            "format {format} version {version} (expected {SCENE_FORMAT} version {SCENE_VERSION})"
+        )));
     }
     Ok(())
 }
@@ -366,67 +237,8 @@ impl SceneDocument {
     }
 
     pub fn from_json(json: &str) -> Result<Self> {
-        // serde maps otherwise accept duplicate keys with last-value wins,
-        // potentially dropping an asset or authored property before validation.
-        serde_json::from_str::<UniqueObjectKeys>(json)?;
-        let mut value: serde_json::Value = serde_json::from_str(json)?;
-        let original_version = value.get("version").and_then(serde_json::Value::as_u64);
-        if let Some(version) = original_version {
-            validate_asset_source_versions(&value, version)?;
-        }
-        // Version 1 had no dynamic components. Its authored values can be
-        // upgraded without loading assets or changing any logical identity.
-        if value.get("version").and_then(serde_json::Value::as_u64) == Some(1) {
-            if ["animation", "behaviors", "world_markers"]
-                .iter()
-                .any(|key| value.get(key).is_some())
-            {
-                return Err(SceneIoError::Invalid(
-                    "version 1 cannot contain version 2 components".into(),
-                ));
-            }
-            if let Some(assets) = value.get("assets").and_then(serde_json::Value::as_object) {
-                for asset in assets.values() {
-                    if asset.get("kind").and_then(serde_json::Value::as_str) == Some("sss_profile")
-                    {
-                        return Err(SceneIoError::Invalid(
-                            "SSS profile assets require scene version 2".into(),
-                        ));
-                    }
-                    if asset.get("kind").and_then(serde_json::Value::as_str) != Some("material") {
-                        continue;
-                    }
-                    let mut material = asset.get("data");
-                    while let Some(current) = material {
-                        let kind = current.get("type").and_then(serde_json::Value::as_str);
-                        if kind == Some("custom")
-                            || (kind == Some("physical")
-                                && current.get("data").is_some_and(|data| {
-                                    data.get("sss_profile").is_some()
-                                        || data.get("ssr_id").is_some()
-                                }))
-                        {
-                            return Err(SceneIoError::Invalid(
-                                "extended materials require scene version 2".into(),
-                            ));
-                        }
-                        material = if kind == Some("gltf") {
-                            current.get("data").and_then(|data| data.get("overrides"))
-                        } else {
-                            None
-                        };
-                    }
-                }
-            }
-            value["version"] = serde_json::json!(SCENE_VERSION);
-        }
-        if matches!(original_version, Some(2..=11)) {
-            value["version"] = serde_json::json!(SCENE_VERSION);
-        }
-        if matches!(original_version, Some(1..=5)) {
-            upgrade_legacy_behaviors(&mut value)?;
-        }
-        let document: Self = serde_json::from_value(value)?;
+        validate_scene_json_header(json)?;
+        let document: Self = serde_json::from_str(json)?;
         document.validate()?;
         Ok(document)
     }
@@ -440,12 +252,7 @@ impl SceneDocument {
     /// Validate all references before starting any I/O. Iterative traversal also
     /// handles deep scene hierarchies without consuming the process call stack.
     pub fn validate(&self) -> Result<()> {
-        if self.format != SCENE_FORMAT || self.version != SCENE_VERSION {
-            return Err(SceneIoError::Unsupported(format!(
-                "format {} version {}",
-                self.format, self.version
-            )));
-        }
+        validate_scene_header(&self.format, self.version)?;
         validate_assets(&self.assets)?;
         self.world_origin.to_runtime()?;
         let mut index = BTreeMap::new();
@@ -722,7 +529,7 @@ impl SceneDocument {
 
 /// A lightweight first pass: inspect object keys, discard values, then let the
 /// typed decoder check the actual schema. serde_json retains its depth limit.
-pub(crate) struct UniqueObjectKeys;
+struct UniqueObjectKeys;
 
 impl<'de> Deserialize<'de> for UniqueObjectKeys {
     fn deserialize<D: serde::Deserializer<'de>>(

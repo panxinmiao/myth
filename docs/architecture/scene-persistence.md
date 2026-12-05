@@ -6,7 +6,7 @@ Start with [Saving scenes and managing resources](/guide/scene-io) for source re
 
 ## Authoring document and runtime
 
-`SceneDocument` stores `format: "myth-scene"`, `version: 12`, a typed asset map, ordered node hierarchies, the active-camera ID, scene settings, the world origin, animation, behaviors and world markers. Logical node and asset IDs belong to the document. Loading rebuilds runtime handles, transient component UUIDs and derived render data while preserving authored terrain UUIDs. Supported readers upgrade v1–v11 documents to v12 while retaining logical IDs and supported authored values.
+`SceneDocument` stores `format: "myth-scene"`, `version: 12`, a typed asset map, ordered node hierarchies, the active-camera ID, scene settings, the world origin, animation, behaviors and world markers. Logical node and asset IDs belong to the document. Loading rebuilds runtime handles, transient component UUIDs and derived render data while preserving authored terrain UUIDs.
 
 ```text
 SceneDocument + external source assets
@@ -91,7 +91,7 @@ Use `resolve_assets` and retain its `ResolvedAssets` provenance when constructin
 
 Enable `terrain` together with `scene-io` on the umbrella crate, or enable `myth_scene_io/terrain` directly. `AssetDocument::Terrain(TerrainSourceDocument { uri, expected_revision })` refers to a terrain root and its immutable revision UUID. `NodeDocument.terrain` stores a `TerrainDocument` with the source asset ID, stable `instance_id`, `anchor_tile`, `anchor_offset_m`, material bindings and shadow flags. Tile anchors serialize as canonical decimal strings, preserving all i64 bits; metre offsets remain f64. These authored anchors are independent of the streaming manager's runtime render origin.
 
-Each material binding maps a slot declared by a root layer to an existing material `AssetId`. The binding keys must match the root's declared slots exactly. The optional v11 `content_bindings` map associates prototype binding slots with existing geometry and material IDs. Loading validates the root metadata and expected revision and restores the component and its handles. Page containers load separately at runtime. Instance UUIDs must be unique within the scene. The terrain adapter uses the authored translation of the owner and its ancestors. Each of these nodes must have identity rotation and scale, and any exact affine override must match the authored translation.
+Each material binding maps a slot declared by a root layer to an existing material `AssetId`. The binding keys must match the root's declared slots exactly. The optional `content_bindings` map associates prototype binding slots with existing geometry and material IDs. Loading validates the root metadata and expected revision and restores the component and its handles. Page containers load separately at runtime. Instance UUIDs must be unique within the scene. The terrain adapter uses the authored translation of the owner and its ancestors. Each of these nodes must have identity rotation and scale, and any exact affine override must match the authored translation.
 
 For an existing runtime terrain loaded through `AssetServer`, use `LoadedScene::register_terrain` or `SceneBindings::register_terrain` to retain its registered URI and revision. Capturing after replacing that root allocation fails until a new source reference is registered; saving never silently binds the scene to changed metadata. Save As rebases the root URI, while the root and its page containers remain external dependencies and are not copied or rewritten.
 
@@ -99,11 +99,11 @@ For an existing runtime terrain loaded through `AssetServer`, use `LoadedScene::
 
 ## World origins and saving after rebasing
 
-Version 10's `world_origin` stores integer `base_cells`, the common `cell_size_m` grid spacing and vertical `height_m`, without the runtime epoch. Local node positions and this origin jointly define global positions, so capturing and reloading a rebased Scene preserves its global frame. Generated terrain geometry, LOD cuts, collision pins, upload queues and GPU caches remain runtime data.
+`world_origin` stores integer `base_cells`, the common `cell_size_m` grid spacing and vertical `height_m`, without the runtime epoch. Local node positions and this origin jointly define global positions, so capturing and reloading a rebased Scene preserves its global frame. Generated terrain geometry, LOD cuts, collision pins, upload queues and GPU caches remain runtime data.
 
-An omitted `world_origin` means an implicit zero origin. Loading infers its common spacing from terrain roots referenced by actual scene nodes; scenes without terrain use `[1, 1]`. This allows valid v9 terrain scenes with nonunit spacing to migrate. Conflicting referenced terrain metrics fail explicitly. An explicit JSON object, `WorldOriginDocument::new`, or `From<WorldOrigin>` supplies a strict metric: even an explicit zero origin with `[1, 1]` cannot be silently replaced by a nonunit terrain metric. Only an implicit, unchanged zero origin may be omitted during serialization. Runtime capture always writes an explicit origin, fixing the resolved spacing.
+An omitted `world_origin` means an implicit zero origin. Loading infers its common spacing from terrain roots referenced by actual scene nodes; scenes without terrain use `[1, 1]`. Conflicting referenced terrain metrics fail explicitly. An explicit JSON object, `WorldOriginDocument::new`, or `From<WorldOrigin>` supplies a strict metric: even an explicit zero origin with `[1, 1]` cannot be silently replaced by a nonunit terrain metric. Only an implicit, unchanged zero origin may be omitted during serialization. Runtime capture always writes an explicit origin, fixing the resolved spacing.
 
-Inline and file-description readers follow the same rules; v1–v9 files cannot contain `world_origin`. See the [terrain runtime guide](../zh/guide/terrain-runtime.md) for supported rebase participants and limits.
+See the [terrain runtime guide](../zh/guide/terrain-runtime.md) for supported rebase participants and limits.
 
 ## Native resources and crate boundaries
 
@@ -157,7 +157,7 @@ Destination directories must exist; the adjacent resource directory is created a
 
 ## Format compatibility and limits
 
-Unknown versions or fields, malformed hierarchies and missing or wrong-kind references are errors. Both readers check feature introduction versions before upgrading a supported file, including v9 for terrain sources and instances, v10 for explicit world origins, v11 for terrain content bindings, and v12 for exact local affine overrides and action playback settings. Version 6 behavior IDs, ownership, enabled states and phases are preserved. Older behavior entries receive deterministic identities when upgraded.
+Both readers require scene format v12. Unknown fields, malformed hierarchies and missing or wrong-kind references are errors.
 
 Custom material and behavior implementations are provided by the application; scene files persist their data. Unregistered Rust material types, arbitrary closures and unknown codec versions fail explicitly. Renderer device configuration, GUI layout, selection and undo history are outside the format.
 
@@ -179,7 +179,7 @@ For the engine's built-in day/night logic, explicitly register `DayNightCycleCod
 
 ## Sequence persistence and evaluation
 
-`AnimationDocument.sequences` maps stable sequence IDs to duration, loop policy and tracks. Each track references a player NodeId, and its sections reference actions by stable player-local names. Sections carry start/end, source crop, speed, interval looping and fade windows; they contain no keyframe arrays. `active_sequence` is the authored startup selection. `SceneBindings.animation` preserves that choice while runtime selection, cursor and playback state remain ephemeral. Version 8 is required for nonempty sequence data; older descriptions are upgraded without adding a schedule.
+`AnimationDocument.sequences` maps stable sequence IDs to duration, loop policy and tracks. Each track references a player NodeId, and its sections reference actions by stable player-local names. Sections carry start/end, source crop, speed, interval looping and fade windows; they contain no keyframe arrays. `active_sequence` is the authored startup selection. `SceneBindings.animation` preserves that choice while runtime selection, cursor and playback state remain ephemeral.
 
 The runtime compiles one active sequence into independent section cursors sharing the source clip allocations. Its property mask prevents ordinary mixers from overwriting sequence-owned properties while unrelated animation continues. Deterministic seek and sequence-only advance use the same pose evaluator as normal scene playback, with no behavior/event side effects during sampling. AfterAnimation behaviors still run after the sequence in normal scene updates. Ordinary free-running animation is not part of this deterministic sequence clock.
 

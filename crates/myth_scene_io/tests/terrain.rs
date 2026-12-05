@@ -39,23 +39,12 @@ fn scene() -> SceneDocument {
 }
 
 #[test]
-fn terrain_wire_contract_requires_version_nine_and_decimal_string_addresses() {
+fn terrain_wire_contract_requires_decimal_string_addresses() {
     let value = serde_json::to_value(scene()).unwrap();
     assert_eq!(
         value["nodes"][0]["terrain"]["anchor_tile"][0],
         "-9007199254740993"
     );
-    for version in 1..=8 {
-        let mut legacy = value.clone();
-        legacy["version"] = version.into();
-        legacy.as_object_mut().unwrap().remove("world_origin");
-        for error in [
-            SceneDocument::from_json(&legacy.to_string()).unwrap_err(),
-            SceneFileDocument::from_json(&legacy.to_string()).unwrap_err(),
-        ] {
-            assert!(error.to_string().contains("version 9"), "{error}");
-        }
-    }
     for address in [
         serde_json::json!(1),
         serde_json::json!("01"),
@@ -430,48 +419,41 @@ mod enabled {
     }
 
     #[test]
-    fn version_eleven_content_bindings_validate_references_and_migrate_old_empty_bindings() {
-        let legacy = scene();
-        let mut value = serde_json::to_value(&legacy).unwrap();
-        value["version"] = 10.into();
-        for migrated in [
-            SceneDocument::from_json(&value.to_string()).unwrap(),
-            SceneFileDocument::from_json(&value.to_string())
+    fn content_bindings_default_to_empty_and_validate_references() {
+        let authored = scene();
+        let mut value = serde_json::to_value(&authored).unwrap();
+        assert!(
+            value["nodes"][0]["terrain"]
+                .get("content_bindings")
+                .is_none()
+        );
+        let json = value.to_string();
+        assert_eq!(SceneDocument::from_json(&json).unwrap(), authored);
+        assert_eq!(
+            SceneFileDocument::from_json(&json)
                 .unwrap()
                 .hydrate(std::path::Path::new("."))
                 .unwrap(),
-        ] {
-            assert!(
-                migrated.nodes[0]
-                    .terrain
-                    .as_ref()
-                    .unwrap()
-                    .content_bindings
-                    .is_empty()
-            );
-            assert_eq!(migrated.version, myth_scene_io::SCENE_VERSION);
-        }
+            authored
+        );
         value["nodes"][0]["terrain"]["content_bindings"] =
             serde_json::json!({"oak":{"geometry":"missing", "material":"ground-material"}});
-        assert!(
-            SceneDocument::from_json(&value.to_string())
-                .unwrap_err()
-                .to_string()
-                .contains("version 11")
-        );
-        assert!(
-            SceneFileDocument::from_json(&value.to_string())
-                .unwrap_err()
-                .to_string()
-                .contains("version 11")
-        );
-        value["version"] = 11.into();
-        assert!(SceneDocument::from_json(&value.to_string()).is_err());
+        let json = value.to_string();
+        assert!(SceneDocument::from_json(&json).is_err());
+        let stored = SceneFileDocument::from_json(&json).unwrap();
+        assert!(stored.hydrate(std::path::Path::new(".")).is_err());
         value["assets"]["missing"] = serde_json::to_value(AssetDocument::Geometry(
             myth_scene_io::GeometryDocument::Box { size: [1.0; 3] },
         ))
         .unwrap();
-        SceneDocument::from_json(&value.to_string()).unwrap();
+        let json = value.to_string();
+        assert_eq!(
+            SceneFileDocument::from_json(&json)
+                .unwrap()
+                .hydrate(std::path::Path::new("."))
+                .unwrap(),
+            SceneDocument::from_json(&json).unwrap()
+        );
     }
 
     #[tokio::test]

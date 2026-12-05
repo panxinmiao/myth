@@ -103,27 +103,17 @@ async fn malformed_and_missing_luts_fail_with_asset_context() {
 }
 
 #[test]
-fn external_luts_require_version_five_and_participate_in_uri_mapping() {
+fn external_luts_roundtrip_and_participate_in_uri_mapping() {
     let authored = document("look.bin");
+    let json = authored.to_json().unwrap();
+    assert_eq!(SceneDocument::from_json(&json).unwrap(), authored);
     assert_eq!(
-        SceneDocument::from_json(&authored.to_json().unwrap()).unwrap(),
+        SceneFileDocument::from_json(&json)
+            .unwrap()
+            .hydrate(std::path::Path::new("."))
+            .unwrap(),
         authored
     );
-    for version in 1..=4 {
-        let mut legacy = serde_json::to_value(&authored).unwrap();
-        legacy["version"] = version.into();
-        if version == 1 {
-            for field in ["animation", "behaviors", "world_markers"] {
-                legacy.as_object_mut().unwrap().remove(field);
-            }
-        }
-        for error in [
-            SceneDocument::from_json(&legacy.to_string()).unwrap_err(),
-            SceneFileDocument::from_json(&legacy.to_string()).unwrap_err(),
-        ] {
-            assert!(error.to_string().contains("version 5"), "{error}");
-        }
-    }
     let mut asset = authored.assets["look"].clone();
     asset.map_uris(|uri| Ok(format!("assets/{uri}"))).unwrap();
     assert_eq!(

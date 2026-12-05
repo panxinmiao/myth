@@ -43,7 +43,7 @@ checklist for Rust, Python, and authored assets.
 - Added versioned Scene IO and project support, plus a native Editor preview.
   The Editor supports source asset import and reimport, recovery, scene
   editing, materials, behaviours, animation sequences, cameras and preview
-  outputs. Scene IO writes version 12. A reader, validation step and examples
+  outputs. The first public scene format is v12. A reader, validation step and examples
   are available independently of the Editor through the `scene-io` feature.
 
 - Added native Terrain preview behind the `terrain` feature. It includes an

@@ -1,6 +1,6 @@
 # Myth scene persistence
 
-`myth_scene_io` implements version 12 of Myth's authored scene document and upgrades supported v1–v11 files on read. The crate provides a CPU-side save/load boundary shared by applications and Myth Editor. Terrain sources and instances first appeared in v9, world origins in v10, and terrain prototype geometry/material bindings in v11.
+`myth_scene_io` reads and writes version 12 of Myth's authored scene document, the first publicly supported version. The crate provides a CPU-side save/load boundary shared by applications and Myth Editor.
 
 The umbrella crate exposes it as `myth::scene_io` when `scene-io` is enabled. The existing `gltf`, `3dgs`, `terrain`, `http` and `debug_view` features forward to the optional crate without enabling `scene-io` themselves. Direct users of `myth_scene_io` select those features on this crate; its default feature set is empty.
 
@@ -88,9 +88,9 @@ Unmodified imported images and geometry retain source references. File saving wr
 
 Enable `terrain` to load `TerrainSourceDocument { uri, expected_revision }` assets and `TerrainDocument` node components. Loading validates root metadata, expected revisions and material-slot bindings without reading page containers. Runtime-created terrain can register its source through `LoadedScene::register_terrain` or `SceneBindings::register_terrain`. Save As rebases root references; roots and containers remain external dependencies. LOD cuts, generated meshes, collision pins, pending requests, decoded pages and GPU caches are not persisted.
 
-`world_origin` stores integer `base_cells`, common `cell_size_m` and vertical `height_m`. Omitting it means an implicit zero origin: loading infers a common metric from terrain roots referenced by actual scene nodes, or uses `[1, 1]` when there is no terrain. This preserves valid v9 scenes with nonunit terrain spacing. Conflicting referenced metrics fail during loading. An explicit JSON origin or `WorldOriginDocument::new` / `From<WorldOrigin>` supplies a strict metric; even explicit zero with `[1, 1]` cannot be silently changed to match nonunit terrain.
+`world_origin` stores integer `base_cells`, common `cell_size_m` and vertical `height_m`. Omitting it means an implicit zero origin: loading infers a common metric from terrain roots referenced by actual scene nodes, or uses `[1, 1]` when there is no terrain. Conflicting referenced metrics fail during loading. An explicit JSON origin or `WorldOriginDocument::new` / `From<WorldOrigin>` supplies a strict metric; even explicit zero with `[1, 1]` cannot be silently changed to match nonunit terrain.
 
-Only an implicit, unchanged zero origin is omitted during serialization. Runtime capture always writes an explicit origin with the resolved metric, so rebased local positions reload in the same global frame. Runtime epochs are not saved. Inline and file-description readers apply the same rules and reject `world_origin` in v1–v9 files. See the [terrain runtime guide](../../docs/zh/guide/terrain-runtime.md) (Chinese) for supported rebase participants.
+Only an implicit, unchanged zero origin is omitted during serialization. Runtime capture always writes an explicit origin with the resolved metric, so rebased local positions reload in the same global frame. Runtime epochs are not saved. Inline and file-description readers apply the same rules. See the [terrain runtime guide](../../docs/zh/guide/terrain-runtime.md) (Chinese) for supported rebase participants.
 
 ## Created and edited CPU resources
 
@@ -152,7 +152,7 @@ Save As materializes native resources beside the new scene, keeps remaining refe
 
 ## Explicit boundaries
 
-Unknown document versions or fields, invalid references, malformed hierarchies and nonfinite authored values fail explicitly. Both document readers check feature introduction versions before upgrading. `SceneDocument::from_json` accepts inline animation. Disk files containing native animation references use `SceneFileDocument` with hydration, `read_from_file` or `load_from_file`.
+Unknown document versions or fields, invalid references, malformed hierarchies and nonfinite authored values fail explicitly. `SceneDocument::from_json` accepts inline animation. Disk files containing native animation references use `SceneFileDocument` with hydration, `read_from_file` or `load_from_file`.
 
 Scene capture saves local TRS, optional exact local affine overrides, and authored animation startup settings. In v12, action settings include playback policy, loop limit and event layer. Loading starts actions from their authored startup state.
 

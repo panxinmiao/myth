@@ -47,7 +47,7 @@ The native `terrain` preview cooks source heightfields into paged datasets. At r
 
 The native editor preview manages multi-scene projects. It can import and reimport assets, edit materials and scene objects, recover work and put character animation and cameras on a shared timeline. It can preview individual frames and export shots to video with FFmpeg and ffprobe.
 
-A versioned `.mythscene` document stores the scene along with its references to source assets. The `scene-io` Cargo feature lets a Rust application load, save and validate these documents independently of the editor. The candidate writes scene format version 12.
+A versioned `.mythscene` document stores the scene along with its references to source assets. The `scene-io` Cargo feature lets a Rust application load, save and validate these documents independently of the editor. Myth 0.4 introduces v12 as the first publicly supported scene format.
 
 [Scene I/O and asset references](./scene-io) · [Scene persistence](../architecture/scene-persistence)
 

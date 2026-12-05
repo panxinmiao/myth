@@ -158,29 +158,7 @@ fn move_logic(scene: &Scene) -> &MoveLogic {
 }
 
 #[test]
-fn legacy_behavior_ids_are_deterministic_unique_and_persisted_in_version_six() {
-    let mut value = serde_json::to_value(moving_document()).unwrap();
-    for key in ["id", "owner", "enabled", "phase"] {
-        value["behaviors"][0].as_object_mut().unwrap().remove(key);
-    }
-    let duplicate = value["behaviors"][0].clone();
-    value["behaviors"].as_array_mut().unwrap().push(duplicate);
-    for version in 2..=5 {
-        value["version"] = json!(version);
-        let json = serde_json::to_string(&value).unwrap();
-        let first = SceneDocument::from_json(&json).unwrap();
-        let second = SceneDocument::from_json(&json).unwrap();
-        assert_eq!(first.version, SCENE_VERSION);
-        assert_eq!(first.behaviors, second.behaviors);
-        assert_ne!(first.behaviors[0].id, first.behaviors[1].id);
-        assert_eq!(first.behaviors[0].owner, BehaviorOwner::Scene);
-        assert_eq!(first.behaviors[0].phase, BehaviorPhase::BeforeAnimation);
-        assert!(first.behaviors[0].enabled);
-        assert_eq!(
-            SceneDocument::from_json(&first.to_json().unwrap()).unwrap(),
-            first
-        );
-    }
+fn duplicate_behavior_ids_are_rejected() {
     let mut duplicate = moving_document();
     duplicate.behaviors.push(duplicate.behaviors[0].clone());
     assert!(

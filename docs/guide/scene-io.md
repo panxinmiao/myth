@@ -2,7 +2,7 @@
 
 `myth_scene_io` saves editable scenes and rebuilds them in a later run. Enable the umbrella crate's `scene-io` feature to use `myth::scene_io`. Loading glTF/GLB, Gaussian, terrain or HTTP sources also requires the corresponding `gltf`, `3dgs`, `terrain` or `http` feature.
 
-Myth Editor uses `.mythscene` files and also opens the older `.myth-scene.json` filenames. Both contain the same JSON document. Moving the scene also requires its sidecar resources and any referenced external files.
+Myth Editor uses `.mythscene` files and also opens `.myth-scene.json` files. Both contain the same JSON document. Moving the scene also requires its sidecar resources and any referenced external files.
 
 ## Does saving modify the original files?
 
@@ -38,9 +38,9 @@ Deleting or moving a source file can break loading. Editing it in another applic
 
 With `terrain` and `scene-io`, scenes persist terrain source references and authored instances. Roots and page containers remain external dependencies; Save As only rebases the root URI. Loading validates root revisions and material slots without fetching every terrain page. The renderer rebuilds residency; LOD cuts, generated meshes, collision pins, pending requests and GPU caches are not saved.
 
-Version 10's `world_origin` stores `base_cells`, `cell_size_m` and `height_m`, which combine with local node positions to recover global positions. Omitting it means an implicit zero origin whose common spacing is inferred from terrain roots referenced by actual scene nodes; scenes without terrain use `[1, 1]`. This also lets v9 terrain scenes with nonunit spacing migrate. Conflicting referenced terrain metrics fail explicitly.
+`world_origin` stores `base_cells`, `cell_size_m` and `height_m`, which combine with local node positions to recover global positions. Omitting it means an implicit zero origin whose common spacing is inferred from terrain roots referenced by actual scene nodes; scenes without terrain use `[1, 1]`. Conflicting referenced terrain metrics fail explicitly.
 
-An explicit `world_origin` object, `WorldOriginDocument::new`, or `From<WorldOrigin>` requires an exact terrain metric match. An explicit zero origin with `[1, 1]` is never silently changed to another spacing. Only an implicit, unchanged zero origin may be omitted. Runtime capture writes an explicit origin to fix the resolved frame; the runtime epoch is not saved. Both document readers reject `world_origin` in v1–v9 files.
+An explicit `world_origin` object, `WorldOriginDocument::new`, or `From<WorldOrigin>` requires an exact terrain metric match. An explicit zero origin with `[1, 1]` is never silently changed to another spacing. Only an implicit, unchanged zero origin may be omitted. Runtime capture writes an explicit origin to fix the resolved frame; the runtime epoch is not saved.
 
 See the [terrain runtime guide](../zh/guide/terrain-runtime.md) (Chinese) for the steps and supported participants in an origin-rebase transaction.
 
@@ -212,7 +212,7 @@ Here, `materials` and `behaviors` are registries configured by the application. 
 
 ## Animation files and large scenes
 
-Version 4 saves each nonempty clip's time/value arrays to `<scene filename>.assets/<content-hash>.myth-animation`. Clip names, durations, events, track order, properties, interpolation and source labels stay readable in JSON, together with player/action settings and stable node bindings. An imported GLB remains unchanged. Shared sample contents reuse the same immutable file without merging independently named clips.
+By default, saving a scene writes each nonempty clip's time/value arrays to `<scene filename>.assets/<content-hash>.myth-animation`. Clip names, durations, events, track order, properties, interpolation and source labels stay readable in JSON, together with player/action settings and stable node bindings. Shared sample contents reuse the same immutable file without merging independently named clips.
 
 The sample format stores raw little-endian f32, without quantization or curve simplification. It preserves Translation/Scale, Quaternion and Morph values, including CubicSpline in-tangents, values and out-tangents. Files have independent versions, explicit shapes and content hashes. The reader rejects missing, truncated, inconsistent or corrupt samples.
 
@@ -274,13 +274,9 @@ Saving finishes encoding and validation, writes resources, then atomically repla
 
 File APIs are for native filesystems. Document parsing and instantiation can also be used on other supported platforms. The destination directory must already exist, and the saver creates the adjacent resource directory as needed.
 
-### Upgrading older scenes
+### Scene format version
 
-The current writer saves **scene v12**. Supported v1–v11 documents are upgraded when read. This preserves logical IDs and keeps the existing native animation references available to the file reader. Terrain instances first appeared in v9, explicit world origins in v10, and terrain prototype `content_bindings` in v11. Version 12 adds exact local affine transforms and action playback settings. Both parsing entry points check the incoming version against its allowed fields before upgrading. Native resources such as `.myth-geometry`, `.myth-image`, `.myth-animation` and `.myth-gaussian` have separate format versions.
-
-1. Copy the original scene or project, including each `<scene filename>.assets/` directory and any external sources it references. Keep the original for readers that support scene v11 or earlier.
-2. Open the copy with the required loader features and registered material/behavior codecs. Load through `read_from_file` or `load_from_file` when the scene references native animation samples.
-3. Save the migrated copy and reopen it with fresh resource storage. Compare the active camera, logical IDs, material references, animation startup and terrain origin/bindings used by the scene.
+Myth 0.4 reads and writes **scene v12**, the first publicly supported scene format. Native resources such as `.myth-geometry`, `.myth-image`, `.myth-animation` and `.myth-gaussian` have separate format versions.
 
 ## Scene files and runtime checkpoints
 
@@ -315,10 +311,10 @@ Saving does not silently discard unsupported content. General glTF/GLB export, p
 
 ## Scene animation sequences
 
-Scene format v8 adds `animation.sequences` and `animation.active_sequence`. Each sequence stores a duration, loop policy and ordered tracks; tracks bind an existing player, and sections reference that player's stable action name. Sections store scene start/end times, source cropping, playback speed, looping within the section and explicit crossfades. Dense source keyframes remain in the existing clip store and native sample files. Saving a sequence does not create another copy of its clip curves.
+`animation.sequences` stores the authored sequence definitions, and `animation.active_sequence` selects the one to start on load. Each sequence stores a duration, loop policy and ordered tracks; tracks bind an existing player, and sections reference that player's stable action name. Sections store scene start/end times, source cropping, playback speed, looping within the section and explicit crossfades. Dense source keyframes remain in the existing clip store and native sample files. Saving a sequence does not create another copy of its clip curves.
 
 `Scene::seek_sequence(time)` evaluates the active sequence at an absolute time, without executing behaviors or animation events. `advance_sequence(dt)` provides the same evaluation for editor playback. Normal `Scene::update` advances the sequence between BeforeAnimation and AfterAnimation behaviors. A non-looping sequence stops at its duration and holds its final pose; seeking clamps to the duration even if normal playback loops. Before the first section a track uses the authored rest pose, and gaps or the end hold the previous section's endpoint. Independent free-running actions are outside the sequence's deterministic sampling scope and keep their ordinary playback during scene updates.
 
 Crossfades require two overlapping consecutive sections on the same track, with matching target properties and fade durations equal to the overlap. Tracks cannot compete for the same node property. Final sections cannot fade out without a following crossfade. A positive source range is required; zero-duration pose clips cannot be scheduled in this version. Sequences are limited to 24 hours, 256 tracks, 4,096 sections and one million section-to-source-track bindings; a scene can contain up to 128 sequences.
 
-The file stores the authored active sequence, not its current cursor or paused state. Versions v1–v7 load with no sequences; readers reject sequence content mislabeled as an older scene version. See [Animation sequences in the editor](../zh/editor/sequences.md) for authoring and Agent workflows.
+The current cursor and paused state belong to the runtime. See [Animation sequences in the editor](../zh/editor/sequences.md) for authoring and Agent workflows.

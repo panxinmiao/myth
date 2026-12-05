@@ -45,11 +45,11 @@ history ownership with the actual output configuration.
 
 ## Move projects and assets
 
-1. Open the project copy in 0.4, save and reopen it, then verify that the
-   scene's asset references resolve. Scene IO writes version 12. Keep the
-   original project if you still need to use an earlier editor.
+1. Scene IO reads and writes v12, the first publicly supported scene format.
+   When moving a scene, bring its resource directory and referenced source files.
+   Reopen the copy to verify that the asset references resolve.
 2. If you use Terrain, retain both the authored source and the cooked dataset.
-   Check that the terrain loads from the migrated scene when reopened.
+   Check that the terrain loads when you reopen the scene.
 3. Regenerate earlier experimental MGS assets from source for schema `0.13`.
    A Packed MCS `0.1` collision companion requires Gaussian Package `0.17`.
    The reader also accepts Package `0.15` assets with their original PlayCanvas

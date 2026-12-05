@@ -19,12 +19,13 @@ use myth_assets::native_animation::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::document::{validate_scene_header, validate_scene_json_header};
 use crate::{
     AnimationClipDocument, AnimationDocument, AnimationEventDocument, AnimationInterpolation,
     AnimationPlayerDocument, AnimationProperty, AnimationTrackDocument, AnimationValues,
-    AssetDocument, AssetId, BehaviorDocument, NodeDocument, NodeId, Result, SCENE_FORMAT,
-    SCENE_VERSION, SceneDocument, SceneIoError, SceneSettingsDocument, SkeletonDocument,
-    SkinDocument, TransformDocument, WorldMarkerBatchDocument,
+    AssetDocument, AssetId, BehaviorDocument, NodeDocument, NodeId, Result, SceneDocument,
+    SceneIoError, SceneSettingsDocument, SkeletonDocument, SkinDocument, TransformDocument,
+    WorldMarkerBatchDocument,
 };
 
 pub const MAX_SCENE_DESCRIPTION_BYTES: u64 = 64 * 1024 * 1024;
@@ -122,39 +123,11 @@ fn invalid(message: impl Into<String>) -> SceneIoError {
 
 impl SceneFileDocument {
     pub fn from_json(json: &str) -> Result<Self> {
-        #[derive(Deserialize)]
-        struct Version {
-            version: u32,
-        }
         if json.len() as u64 > MAX_SCENE_DESCRIPTION_BYTES {
             return Err(invalid("scene JSON exceeds the 64 MiB limit"));
         }
-        serde_json::from_str::<crate::document::UniqueObjectKeys>(json)?;
-        let version = serde_json::from_str::<Version>(json)?.version;
-        let stored: Self = if matches!(version, 1..=3) {
-            let document = SceneDocument::from_json(json)?;
-            Self::with_clips(
-                &document,
-                document
-                    .animation
-                    .clips
-                    .iter()
-                    .map(|(id, clip)| (id.clone(), StoredClip::Inline(clip.clone())))
-                    .collect(),
-            )
-        } else if matches!(version, 4..=11) {
-            let mut value: serde_json::Value = serde_json::from_str(json)?;
-            crate::document::validate_asset_source_versions(&value, u64::from(version))?;
-            if version <= 5 {
-                crate::document::upgrade_legacy_behaviors(&mut value)?;
-            }
-            // Preserve native animation URIs and v6's explicit behavior IDs,
-            // ownership and execution settings while upgrading the description.
-            value["version"] = serde_json::json!(SCENE_VERSION);
-            serde_json::from_value(value)?
-        } else {
-            serde_json::from_str(json)?
-        };
+        validate_scene_json_header(json)?;
+        let stored: Self = serde_json::from_str(json)?;
         stored.validate_description()?;
         Ok(stored)
     }
@@ -274,12 +247,7 @@ impl SceneFileDocument {
     }
 
     fn validate_description(&self) -> Result<()> {
-        if self.format != SCENE_FORMAT || self.version != SCENE_VERSION {
-            return Err(SceneIoError::Unsupported(format!(
-                "format {} version {}",
-                self.format, self.version
-            )));
-        }
+        validate_scene_header(&self.format, self.version)?;
         let mut total = 0_u64;
         for (id, clip) in &self.animation.clips {
             crate::document::validate_id(id)?;

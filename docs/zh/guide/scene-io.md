@@ -2,7 +2,7 @@
 
 `myth_scene_io` 用于保存可编辑场景，并在下一次运行时重建它。启用总入口 crate 的 `scene-io` 功能后，通过 `myth::scene_io` 使用。读取 glTF/GLB、Gaussian、地形或 HTTP 资源时，还需启用对应的 `gltf`、`3dgs`、`terrain` 或 `http` 功能。
 
-Myth Editor 使用 `.mythscene`，也能打开旧的 `.myth-scene.json`。两种扩展名都保存同一类 JSON 文档。移动场景时，应保留对应的原生资源侧文件和外部引用。
+Myth Editor 使用 `.mythscene`，也能打开 `.myth-scene.json`。两种扩展名使用相同的 JSON 格式。移动场景时，应保留对应的原生资源侧文件和外部引用。
 
 ## 保存场景时，原始文件会被修改吗？
 
@@ -38,9 +38,9 @@ Myth Editor 使用 `.mythscene`，也能打开旧的 `.myth-scene.json`。两种
 
 启用 `terrain` 和 `scene-io` 后，场景保存地形来源引用与作者实例；root 和页容器仍是外部依赖，另存为只调整 root URI。加载验证 root 修订与材质槽，不预读所有地形页。正式渲染路径自行重建驻留内容，LOD cut、生成网格、碰撞 pins、在途请求和 GPU 缓存不保存。
 
-v10 的 `world_origin` 保存 `base_cells`、`cell_size_m` 和 `height_m`，与局部节点位置共同恢复全局位置。省略该字段表示隐式零原点，加载时从实际节点引用的地形 roots 推导共同间距；没有地形则采用 `[1, 1]`。这也适用于升级后的 v9 非 1m 地形。多个被引用地形的间距冲突会报错。
+`world_origin` 保存 `base_cells`、`cell_size_m` 和 `height_m`，与局部节点位置共同恢复全局位置。省略该字段表示隐式零原点，加载时从实际节点引用的地形 roots 推导共同间距；没有地形则采用 `[1, 1]`。多个被引用地形的间距冲突会报错。
 
-显式 `world_origin` 对象，以及 Rust 的 `WorldOriginDocument::new` / `From<WorldOrigin>`，要求间距严格匹配地形；显式零原点 `[1, 1]` 不会被自动改为其他间距。只有隐式且未修改的零原点可以省略，运行时 capture 会写出显式原点，固定已解析的坐标系。epoch 属于运行时，不保存。两个文档读取入口都拒绝 v1–v9 携带 `world_origin`。
+显式 `world_origin` 对象，以及 Rust 的 `WorldOriginDocument::new` / `From<WorldOrigin>`，要求间距严格匹配地形；显式零原点 `[1, 1]` 不会被自动改为其他间距。只有隐式且未修改的零原点可以省略，运行时 capture 会写出显式原点，固定已解析的坐标系。epoch 属于运行时，不保存。
 
 运行时原点迁移的步骤与支持范围见[地形运行时](terrain-runtime.md)。
 
@@ -194,9 +194,9 @@ let reopened = SceneDocument::load_from_file_with_registries(
 
 `materials` 和 `behaviors` 是应用事先配置的注册表。自定义材质恢复时还会校验着色器源码/模板、defines、uniform 数据和绑定契约。默认行为注册表为空；可以只注册 `DayNightCycleCodec`，也可以调用 `register_standard_behaviors(&mut registries.behaviors)` 一次注册 DayNightCycle、Rotator、FollowCamera 和 Orbit camera。完整规则参见[场景持久化架构](/zh/architecture/scene-persistence#应用注册表)。
 
-### v6 行为组件
+### 行为组件
 
-`BehaviorDocument` 保留原有的 `type_id`、`version`、`params`、`state`、`node_refs` 和 `asset_refs`，并为每个实例保存以下字段：
+`BehaviorDocument` 记录 `type_id`、`version`、`params`、`state`、`node_refs` 和 `asset_refs`，并为每个实例保存以下字段：
 
 | 字段 | 含义 |
 | --- | --- |
@@ -209,11 +209,11 @@ let reopened = SceneDocument::load_from_file_with_registries(
 
 需要编辑尚未安装实现的场景时，使用 `document.instantiate_for_editing(base, &registries)`。未知类型或版本的原始行为文档按 ID 保留，缺失诊断位于 `LoadedScene::behavior_diagnostics`，这些组件不会执行；后续快照和保存不会丢弃它们。`instantiate_with_registries`、严格文件加载和项目宿主仍要求实际注册的 codec，缺失实现时拒绝启动。仅导入类型目录只能生成编辑表单，不能代替可执行实现；自定义材质的加载仍按原有严格规则处理。
 
-读取 v2–v5 旧行为时，加载器按原数组位置生成确定性的 `legacy/behavior/{index}`，默认所有者为 Scene、启用为 true、执行阶段为 BeforeAnimation；v1 原本没有行为。保存为当前版本后显式记录这些 ID，重排实例不改变身份。v6 升级到当前版本时保留已有 ID、所有者、启用状态和执行阶段，不重新生成旧版身份。场景格式升级不会自动升级自定义 codec 的数据版本；codec 迁移需应用显式提供。编辑器操作、Rust 项目宿主、生命周期及完整数据契约参见[行为组件与项目 Rust 逻辑](../editor/behavior-components.md)。
+自定义行为 codec 单独管理数据版本，应用负责提供迁移实现。编辑器操作、Rust 项目宿主、生命周期及完整数据契约参见[行为组件与项目 Rust 逻辑](../editor/behavior-components.md)。
 
 ## 动画文件与大型场景
 
-第四版将每个非空片段的时间、数值数组保存到 `<完整场景文件名>.assets/<内容哈希>.myth-animation`。片段名称、时长、事件、轨道顺序、目标属性、插值方式、来源名称，以及播放器/动作设置和稳定节点绑定仍保留在 JSON 中。原始 GLB 不会被修改；相同样本内容复用同一不可变文件，但不会合并独立的片段 ID。
+保存时默认将每个非空片段的时间、数值数组写入 `<完整场景文件名>.assets/<内容哈希>.myth-animation`。片段名称、时长、事件、轨道顺序、目标属性、插值方式、来源名称，以及播放器和动作设置、稳定节点绑定保留在 JSON 中。内容相同的样本复用同一个不可变文件，各自保留片段 ID。
 
 样本使用原始小端序 f32，不做量化或曲线简化。Translation/Scale、Quaternion、Morph，以及 CubicSpline 的入切线、值、出切线均完整保留。文件拥有独立版本、明确形状和内容哈希；缺失、截断、形状冲突或损坏的数据会明确报错。
 
@@ -275,13 +275,9 @@ project/
 
 文件保存和加载接口用于原生文件系统。文档解析和实例化也可用于其他支持的平台。目标目录需预先存在，旁边的资源目录由保存器按需创建。
 
-### 升级旧场景
+### 场景格式版本
 
-当前写出 **场景 v12**，读取时可升级受支持的 v1–v11 文档，保留逻辑 ID 和已有原生动画引用。v9 引入地形来源和实例，v10 引入显式世界原点，v11 引入地形原型的 `content_bindings`，v12 新增精确局部仿射和动作播放设置。两个解析入口都会在升级前校验文件中的字段是否符合其声明版本。原生几何、图片、动画、Gaussian 和地形烘焙资源各自使用独立的文件格式版本。
-
-1. 复制原场景或工程，同时保留每个 `<完整场景文件名>.assets/` 目录和外部源资源。需要用旧版打开时，继续使用原件。
-2. 启用匹配的加载功能，注册应用使用的材质和行为 codec。有原生动画样本引用时，使用 `read_from_file` 或 `load_from_file`。
-3. 保存副本后，使用全新的资源存储重开，核对活动相机、逻辑 ID、材质引用、动画启动状态和实际使用的地形原点及绑定。
+Myth 0.4 读写 **场景 v12**，这是首个公开支持的场景格式。原生几何、图片、动画、Gaussian 和地形烘焙资源各自使用独立的文件格式版本。
 
 ## 场景文件与运行时检查点
 
@@ -316,10 +312,10 @@ GPU 历史、事件队列、流式页面驻留、渲染器设备配置、GUI 布
 
 ## 场景动画序列
 
-场景格式 v8 增加 `animation.sequences` 和 `animation.active_sequence`。序列保存时长、循环策略和有序轨道；轨道绑定既有播放器，片段引用该播放器的稳定动作名称。片段记录场景开始/结束时间、源动作裁剪、播放速度、区间循环和显式交叉淡化。密集关键帧仍存放于原有 Clip 和原生样本文件中，编排不会复制源动作曲线。
+`animation.sequences` 保存序列定义，`animation.active_sequence` 指定加载时启动的序列。序列保存时长、循环策略和有序轨道；轨道绑定既有播放器，片段引用该播放器的稳定动作名称。片段记录场景开始/结束时间、源动作裁剪、播放速度、区间循环和显式交叉淡化。密集关键帧仍存放于原有 Clip 和原生样本文件中，编排不会复制源动作曲线。
 
 `Scene::seek_sequence(time)` 按绝对时间求值，不执行行为或动画事件；`advance_sequence(dt)` 使用同一求值过程提供编辑器播放。常规 `Scene::update` 在 BeforeAnimation 和 AfterAnimation 行为之间推进序列。不循环的序列到达时长后暂停并保持最后姿态；即使启用循环，显式 seek 仍将时间限制到时长而不取模。轨道首片段前使用作者默认姿态，片段间空隙和结束后保持上一片段末态。独立自由运行的动作不属于序列的确定性采样范围，在常规场景更新中继续按照自身配置播放。
 
 交叉淡化仅允许同一轨道相邻两片段重叠，目标属性集合须相同，两侧淡化时长须等于重叠时长。不同轨道不能竞争同一节点属性；末片段不能在没有后续交叉淡化时单独淡出。源片段裁剪区间必须为正，首版不能编排零时长姿态片段。每个序列最多 24 小时、256 轨道、4,096 片段及一百万个片段到源轨道绑定；每个场景最多 128 个序列。
 
-文件保存作者指定的活动序列，不保存当前游标或暂停状态。v1–v7 文件加载后没有序列；读取器拒绝将序列内容标记为旧场景版本。编辑器与 Agent 的使用流程参见[动画序列](../editor/sequences.md)。
+当前游标和暂停状态属于运行时。编辑器与 Agent 的使用流程参见[动画序列](../editor/sequences.md)。

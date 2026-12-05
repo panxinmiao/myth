@@ -136,9 +136,7 @@ myth_preview = { path = "<Myth SDK root>/demo_apps/editor/crates/preview" }
 cargo run -p myth_editor --release -- "./projects/Portrait/portrait.myth-project.json"
 ```
 
-从清单文件打开项目后，**Save project** 写回所打开的清单。场景按 [Scene IO 指南](../guide/scene-io.md#升级旧场景) 的版本独立保存。
-
-升级已在旧编辑器中使用的项目时，先复制整个项目、外部源资源和仍需保留的本地恢复快照。打开副本后，在 **Project Tools > Dependencies** 核对源文件，打开实际使用的每个场景再分别保存。关闭后从副本目录重开，核对清单的 SceneId 与启动项，以及保存后的动画、材质和地形绑定。若还要在旧编辑器中打开，保留升级前的副本。
+从清单文件打开项目后，**Save project** 写回所打开的清单。场景按 [Scene IO 格式](../guide/scene-io.md#场景格式版本) 独立保存。
 
 ## 生成示例工程
 

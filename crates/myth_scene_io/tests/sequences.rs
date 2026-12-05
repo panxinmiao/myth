@@ -231,7 +231,7 @@ async fn sequence_pause_loop_large_delta_and_invalid_selection_are_deterministic
     assert_eq!(loaded.scene.sequence_time(), Some(6.0));
 }
 #[test]
-fn strict_sequence_validation_and_legacy_migration() {
+fn strict_sequence_validation() {
     let doc = fixture();
     doc.validate().unwrap();
     let mut bad = doc.clone();
@@ -281,20 +281,6 @@ fn strict_sequence_validation_and_legacy_migration() {
         .tracks
         .push(track);
     assert!(bad.validate().is_err());
-    let mut wire = serde_json::to_value(&doc).unwrap();
-    wire["version"] = serde_json::json!(7);
-    assert!(SceneDocument::from_json(&wire.to_string()).is_err());
-    wire["animation"]
-        .as_object_mut()
-        .unwrap()
-        .remove("sequences");
-    wire["animation"]
-        .as_object_mut()
-        .unwrap()
-        .remove("active_sequence");
-    let migrated = SceneDocument::from_json(&wire.to_string()).unwrap();
-    assert_eq!(migrated.version, SCENE_VERSION);
-    assert!(migrated.animation.sequences.is_empty());
 }
 #[tokio::test]
 async fn native_file_roundtrip_keeps_references_without_copying_sample_data() {

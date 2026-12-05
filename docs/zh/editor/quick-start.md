@@ -22,7 +22,7 @@ cargo run -p myth_editor --release -- "./projects/MyProject"
 
 ## 基本工作流
 
-1. 在 **Projects** 中新建或打开工程，再用 **Project Resources > Scenes** 管理场景。也可使用 `File > New scene` 创建独立场景，或通过 `Open scene...` 打开 `.mythscene`（兼容旧 `.myth-scene.json`）。
+1. 在 **Projects** 中新建或打开工程，再用 **Project Resources > Scenes** 管理场景。也可使用 `File > New scene` 创建独立场景，或通过 `Open scene...` 打开 `.mythscene` 或 `.myth-scene.json`。
 2. 使用 `Add` 创建节点、几何体、相机或灯光。内置白模位于 **Asset Library**；可复用素材先导入项目库或本地库，再通过 Inspector 使用或拖入视口。导入、实例化和文件复制规则见[素材库](asset-library.md)。
 3. 在左侧 `Hierarchy` 中选中节点，或在视口中点击可拾取的对象。搜索框按节点名称和 ID 过滤结果。
 4. 使用视口 Gizmo 或右侧 `Inspector` 修改对象。`Object`、`Material / Texture` 和 `SceneLogic` 标签分别提供对象属性、资源编辑及场景逻辑。

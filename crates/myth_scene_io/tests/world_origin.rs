@@ -136,19 +136,16 @@ fn invalid_or_unsupported_rebase_leaves_all_positions_and_epoch_unchanged() {
 }
 
 #[test]
-fn legacy_scenes_get_zero_origin_and_cannot_smuggle_a_new_frame() {
-    let mut legacy = serde_json::to_value(SceneDocument::new()).unwrap();
-    legacy["version"] = 9.into();
-    legacy.as_object_mut().unwrap().remove("world_origin");
+fn a_scene_without_a_world_origin_uses_the_default_frame() {
+    let document = SceneDocument::new();
+    let value = serde_json::to_value(&document).unwrap();
+    assert!(value.get("world_origin").is_none());
     assert_eq!(
-        SceneDocument::from_json(&legacy.to_string())
+        SceneDocument::from_json(&value.to_string())
             .unwrap()
             .world_origin,
         WorldOriginDocument::default()
     );
-    legacy["world_origin"] =
-        serde_json::json!({"base_cells":[1,0],"cell_size_m":[1.0,1.0],"height_m":0.0});
-    assert!(SceneDocument::from_json(&legacy.to_string()).is_err());
 }
 
 #[cfg(feature = "3dgs")]
@@ -378,14 +375,13 @@ mod terrain_metric {
     }
 
     #[tokio::test]
-    async fn legacy_nonunit_metric_loads_through_both_readers_streams_and_collides() {
+    async fn implicit_terrain_metric_survives_both_readers_and_supports_streaming_and_collision() {
         let fixture = Fixture::new();
         let mut document = SceneDocument::new();
         fixture.terrain("ground", [2.0, 3.0], &mut document);
-        let mut legacy = serde_json::to_value(&document).unwrap();
-        legacy["version"] = 9.into();
-        legacy.as_object_mut().unwrap().remove("world_origin");
-        let json = legacy.to_string();
+        let value = serde_json::to_value(&document).unwrap();
+        assert!(value.get("world_origin").is_none());
+        let json = value.to_string();
         let inline = SceneDocument::from_json(&json).unwrap();
         let file = SceneFileDocument::from_json(&json)
             .unwrap()

@@ -9,7 +9,7 @@ use myth_editor::animation::preview::PreviewCommand;
 use myth_editor::animation::preview::PreviewController;
 use myth_editor::scene::session::EditorSession;
 use myth_editor::scene::workflow;
-use myth_scene_io::{AssetDocument, GeometryDocument, LoadedScene};
+use myth_scene_io::{AssetDocument, GeometryDocument, LoadedScene, SceneIoError};
 
 fn verify_morph_geometry(loaded: &LoadedScene) {
     let mut has_dense_face = false;
@@ -98,29 +98,16 @@ async fn showcase_cute_girl_import_preview_save_and_reopen_keep_quantized_morphs
         "saving preserves the external GLB"
     );
 
-    // Existing editor projects retain version-4 native animation descriptors
-    // and historical import metadata. Opening migrates the outer scene without
-    // regenerating the imported baseline from the current GLB or edited scene.
     let mut legacy: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     legacy["version"] = 4.into();
-    for record in legacy["editor_metadata"]["myth.reimport.v1"]
-        .as_object_mut()
-        .unwrap()
-        .values_mut()
-    {
-        record["baseline"]["version"] = 4.into();
-    }
-    let historical_metadata = legacy["editor_metadata"].clone();
     std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    let (migrated, runtime) = workflow::open(path).await.unwrap();
-    assert_eq!(migrated.document.version, myth_scene_io::SCENE_VERSION);
-    assert_eq!(migrated.document.animation, authored_animation);
-    assert_eq!(
-        serde_json::to_value(&migrated.document.editor_metadata).unwrap(),
-        historical_metadata
+    let error = workflow::open(path).await.err().unwrap();
+    assert!(
+        matches!(error, SceneIoError::Unsupported(ref message)
+            if message.contains("myth-scene version 4 (")),
+        "{error}"
     );
-    verify_morph_geometry(&runtime);
 }
 
 struct Directory(PathBuf);

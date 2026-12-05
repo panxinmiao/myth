@@ -18,7 +18,7 @@
 
 程序化 ObjectId 来自数据集、namespace、配方版本、稳定 rule ID、固定整数候选网格地址和 candidate slot。密度筛选、洞口筛选、最终排序和加载顺序均不参与编号。删除一项不会重排其他身份。手工实例使用独立作者 UUID，ObjectId 将其与 dataset 和 namespace 绑定。
 
-游戏世界状态额外使用 Scene 中持久化的 `TerrainInstance.instance_id`。同源地形实例各自拥有状态，不能用 NodeHandle 或资源槽替代此 UUID。`TerrainInstance::new` 分配新 UUID；创建真正的第二份世界实例时使用新身份。从 Scene IO v11 起，场景文件同时保存实例 UUID 和内容绑定，正常保存、重载保留身份。复制和 Save As 需要明确区分“同一世界另存”与“创建独立世界实例”。
+游戏世界状态额外使用 Scene 中持久化的 `TerrainInstance.instance_id`。同源地形实例各自拥有状态，不能用 NodeHandle 或资源槽替代此 UUID。`TerrainInstance::new` 分配新 UUID；创建真正的第二份世界实例时使用新身份。场景文件同时保存实例 UUID 和内容绑定，正常保存、重载保留身份。复制和 Save As 需要明确区分“同一世界另存”与“创建独立世界实例”。
 
 ## 烘焙草、石、树
 

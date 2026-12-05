@@ -47,7 +47,7 @@ RenderGraph 在剔除无用 Pass 后，再为保留下来的 Pass 准备 GPU 管
 
 原生编辑器预览支持多场景工程、资产导入与重导入、材质与场景编辑、恢复，以及角色动画和相机共用的时间线。可以离屏检查指定帧，也可以使用 FFmpeg 和 ffprobe 导出镜头视频。
 
-版本化的 `.mythscene` 记录场景及其源资产引用。Rust 应用可通过 `scene-io` 直接加载、保存和验证场景文档。当前候选版写出 v12 场景格式。
+版本化的 `.mythscene` 记录场景及其源资产引用。Rust 应用可通过 `scene-io` 直接加载、保存和验证场景文档。Myth 0.4 首次公开支持的场景格式为 v12。
 
 [场景保存与资源管理](./scene-io) · [场景持久化架构](../architecture/scene-persistence)
 

@@ -70,37 +70,9 @@ fn scene() -> SceneDocument {
 }
 
 #[test]
-fn version_five_native_scene_upgrades_behavior_identity_without_rewriting_samples() {
+fn native_scene_preserves_samples_and_explicit_behavior_identity() {
     let directory = Directory::new();
-    let path = directory.0.join("legacy.mythscene");
-    let mut document = scene();
-    document.behaviors.push(BehaviorDocument::new(
-        "project.unavailable",
-        1,
-        serde_json::json!({"keep": true}),
-    ));
-    document.save_to_file(&path).unwrap();
-    let stored = SceneFileDocument::read_from_file(&path).unwrap();
-    let sources = stored.animation_sources();
-    let mut value: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    value["version"] = 5.into();
-    for key in ["id", "owner", "enabled", "phase"] {
-        value["behaviors"][0].as_object_mut().unwrap().remove(key);
-    }
-    let upgraded = SceneFileDocument::from_json(&value.to_string()).unwrap();
-    assert_eq!(upgraded.animation_sources(), sources);
-    let hydrated = upgraded.hydrate(&directory.0).unwrap();
-    assert_eq!(hydrated.version, SCENE_VERSION);
-    assert_eq!(hydrated.animation, document.animation);
-    assert_eq!(hydrated.behaviors[0].id, "legacy/behavior/0");
-    assert_eq!(hydrated.behaviors[0].params, document.behaviors[0].params);
-}
-
-#[test]
-fn version_six_native_scene_preserves_samples_and_explicit_behavior_identity() {
-    let directory = Directory::new();
-    let path = directory.0.join("version-six.mythscene");
+    let path = directory.0.join("native.mythscene");
     let mut document = scene();
     let mut behavior =
         BehaviorDocument::new("project.unavailable", 3, serde_json::json!({"keep": true}));
@@ -115,12 +87,9 @@ fn version_six_native_scene_preserves_samples_and_explicit_behavior_identity() {
     let stored = SceneFileDocument::read_from_file(&path).unwrap();
     let sources = stored.animation_sources();
     assert_eq!(sources.len(), 1);
-    let mut value: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    value["version"] = 6.into();
-    let upgraded = SceneFileDocument::from_json(&value.to_string()).unwrap();
-    assert_eq!(upgraded.animation_sources(), sources);
-    let hydrated = upgraded.hydrate(&directory.0).unwrap();
+    let reloaded = SceneFileDocument::from_json(&stored.to_json().unwrap()).unwrap();
+    assert_eq!(reloaded.animation_sources(), sources);
+    let hydrated = reloaded.hydrate(&directory.0).unwrap();
     assert_eq!(hydrated.version, SCENE_VERSION);
     assert_eq!(hydrated.animation, document.animation);
     assert_eq!(hydrated.behaviors, document.behaviors);
@@ -354,7 +323,7 @@ async fn loaded_save_preserves_action_settings_without_playback_progress() {
 }
 
 #[test]
-fn inline_export_and_legacy_files_remain_supported_without_sidecar_io() {
+fn inline_export_reads_without_sidecar_io() {
     let directory = Directory::new();
     let document = scene();
     let path = directory.0.join("inline.json");
@@ -367,59 +336,43 @@ fn inline_export_and_legacy_files_remain_supported_without_sidecar_io() {
         )
         .unwrap();
     let json = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        SceneFileDocument::from_json(&json)
-            .unwrap()
-            .animation_sources()
-            .is_empty()
-    );
+    let stored = SceneFileDocument::from_json(&json).unwrap();
+    assert!(stored.animation_sources().is_empty());
+    assert_eq!(stored.hydrate(Path::new("unused-base")).unwrap(), document);
     assert_eq!(SceneDocument::from_json(&json).unwrap(), document);
     assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
-    for version in [2, 3, 4] {
-        let legacy = json.replace(
-            &format!("\"version\": {SCENE_VERSION}"),
-            &format!("\"version\": {version}"),
-        );
-        assert_eq!(
-            SceneFileDocument::from_json(&legacy)
-                .unwrap()
-                .hydrate(Path::new("unused-base"))
-                .unwrap(),
-            document
-        );
-    }
-    let mut legacy = serde_json::to_value(SceneDocument::new()).unwrap();
-    legacy["version"] = 1.into();
-    for field in ["animation", "behaviors", "world_markers"] {
-        legacy.as_object_mut().unwrap().remove(field);
-    }
-    assert_eq!(
-        SceneFileDocument::from_json(&legacy.to_string())
-            .unwrap()
-            .hydrate(Path::new("unused-base"))
-            .unwrap(),
-        SceneDocument::new()
-    );
     assert_eq!(
         SceneDocument::from_json(&document.to_json().unwrap()).unwrap(),
         document
     );
 }
 
-#[test]
-fn version_four_native_animation_descriptions_upgrade_without_losing_sidecars() {
+#[tokio::test]
+async fn old_native_scenes_are_rejected_before_reading_animation_sidecars() {
     let directory = Directory::new();
     let document = scene();
-    let path = directory.0.join("native-v4.json");
+    let path = directory.0.join("native.json");
     document.save_to_file(&path).unwrap();
     let current = SceneFileDocument::read_from_file(&path).unwrap();
+    assert_eq!(SceneDocument::read_from_file(&path).unwrap(), document);
     let sources = current.animation_sources();
-    assert!(!sources.is_empty());
+    std::fs::remove_file(directory.0.join(&sources["move"].uri)).unwrap();
     let mut legacy: serde_json::Value = serde_json::from_str(&current.to_json().unwrap()).unwrap();
-    legacy["version"] = 4.into();
-    let migrated = SceneFileDocument::from_json(&legacy.to_string()).unwrap();
-    assert_eq!(migrated.animation_sources(), sources);
-    assert_eq!(migrated.hydrate(&directory.0).unwrap(), document);
+    for version in [4, SCENE_VERSION - 1] {
+        legacy["version"] = version.into();
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        for error in [
+            SceneFileDocument::read_from_file(&path).unwrap_err(),
+            SceneDocument::read_from_file(&path).unwrap_err(),
+            SceneDocument::load_from_file(&path).await.err().unwrap(),
+        ] {
+            assert!(
+                matches!(error, SceneIoError::Unsupported(ref message)
+                    if message.contains(&format!("version {version} ("))),
+                "{error}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -106,38 +106,3 @@ fn atlas_references_are_validated_even_for_disabled_batches() {
     );
     assert!(document.validate().is_err());
 }
-
-#[test]
-fn first_milestone_documents_upgrade_without_changing_authored_content() {
-    let mut current = SceneDocument::new();
-    current.nodes.push(NodeDocument::new("stable-id"));
-    current.roots.push("stable-id".into());
-    let mut legacy = serde_json::to_value(&current).unwrap();
-    legacy["version"] = serde_json::json!(1);
-    for name in ["animation", "behaviors", "world_markers"] {
-        legacy.as_object_mut().unwrap().remove(name);
-    }
-    let restored = SceneDocument::from_json(&legacy.to_string()).unwrap();
-    assert_eq!(restored, current);
-    assert_eq!(restored.version, SCENE_VERSION);
-    let mut mislabeled = legacy.clone();
-    mislabeled["assets"]["profile"] = serde_json::json!({"kind": "sss_profile", "data": {}});
-    assert!(
-        SceneDocument::from_json(&mislabeled.to_string())
-            .unwrap_err()
-            .to_string()
-            .contains("version 2")
-    );
-    let mut mislabeled = legacy.clone();
-    mislabeled["assets"]["material"] = serde_json::json!({
-        "kind": "material", "data": {"type": "physical", "data": {"sss_profile": null}}
-    });
-    assert!(
-        SceneDocument::from_json(&mislabeled.to_string())
-            .unwrap_err()
-            .to_string()
-            .contains("version 2")
-    );
-    legacy["world_markers"] = serde_json::json!([]);
-    assert!(SceneDocument::from_json(&legacy.to_string()).is_err());
-}

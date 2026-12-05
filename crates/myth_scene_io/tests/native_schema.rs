@@ -1,7 +1,5 @@
 use myth_resources::{Image, Texture};
-use myth_scene_io::{
-    AssetDocument, GeometryDocument, SCENE_VERSION, SceneDocument, TextureDocument,
-};
+use myth_scene_io::{AssetDocument, GeometryDocument, SceneDocument, TextureDocument};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
@@ -86,40 +84,6 @@ async fn native_aliases_share_handles_without_merging_independent_equal_content(
             .starts_with("myth-native-aliases-")
     );
     std::fs::remove_dir_all(directory).unwrap();
-}
-
-#[test]
-fn legacy_documents_upgrade_but_cannot_claim_native_resource_support() {
-    let document = SceneDocument::new();
-    let mut v2 = serde_json::to_value(&document).unwrap();
-    v2["version"] = 2.into();
-    assert_eq!(
-        SceneDocument::from_json(&v2.to_string()).unwrap().version,
-        SCENE_VERSION
-    );
-    let mut v1 = v2.clone();
-    v1["version"] = 1.into();
-    for field in ["animation", "behaviors", "world_markers"] {
-        v1.as_object_mut().unwrap().remove(field);
-    }
-    assert_eq!(
-        SceneDocument::from_json(&v1.to_string()).unwrap().version,
-        SCENE_VERSION
-    );
-    for mut old in [v1, v2] {
-        old["assets"]["mesh"] =
-            serde_json::to_value(AssetDocument::Geometry(GeometryDocument::Native {
-                uri: "mesh.myth-geometry".into(),
-                geometry_id: "mesh".into(),
-            }))
-            .unwrap();
-        assert!(
-            SceneDocument::from_json(&old.to_string())
-                .unwrap_err()
-                .to_string()
-                .contains("version 3")
-        );
-    }
 }
 
 #[test]
