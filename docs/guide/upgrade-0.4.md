@@ -41,7 +41,7 @@ are explicit opt-ins with their own workload and platform requirements.
 Start at a working `Engine::render_active_scene` frame before reintroducing
 custom hooks or additional views. Verify resize, camera cuts, cancellation and
 history ownership with the actual output configuration.
-[Scene and node API](/guide/scene-graph) · [RenderGraph](/architecture/render-graph) · [Render paths](/architecture/rendering-pipeline) · [Material pipeline overrides](/advanced/material-pipeline-overrides)
+[Scene and node API](/guide/scene-graph) · [RenderGraph](/architecture/render-graph) · [Multi-view rendering](/guide/render-views) · [Material pipeline overrides](/advanced/material-pipeline-overrides)
 
 ## Move projects and assets
 

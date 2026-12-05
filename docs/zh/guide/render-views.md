@@ -1,8 +1,12 @@
+---
+description: 一次发布场景供多个相机渲染，并为各视图独立保存输出与时序历史。
+---
+
 # 多视图渲染与迁移指南
 
 Myth 将场景求值、相机采样、视图渲染和画面展示分开。一个场景更新一次后，可以交给多个相机视图；同一相机也可以用于不同尺寸和 AA 的视图。每个视图只推进自己的渲染历史。
 
-当前接口已用于编辑器主视图、相机监视器、素材详情预览、独立预览宿主和离线镜头渲染。素材预览使用独立场景与相机，共享主视图的 GPU 设备；轨道旋转、缩放和重置只影响该素材的观察视图。原生多窗口创建及窗口调度尚未提供。
+这些接口已用于编辑器主视图、相机监视器、素材详情预览、独立预览宿主和离线镜头渲染。素材预览使用独立场景与相机，共享主视图的 GPU 设备。轨道旋转、缩放和重置只影响该素材的观察视图。内置应用循环管理一个原生窗口，多窗口的创建和调度由宿主应用负责。
 
 ## 选择接口
 
@@ -10,7 +14,7 @@ Myth 将场景求值、相机采样、视图渲染和画面展示分开。一个
 | --- | --- |
 | 普通单场景单相机 App | 继续使用 `Engine::compose_frame` / `render_active_scene`，默认视图是 `engine.default_view` |
 | 单个自定义视图 | 持久保存 `ViewInstance`，调用 `Renderer::begin_view_frame` |
-| 同一场景多个镜头 | 一次 `Scene::publish_frame`，多个 `Renderer::begin_view` 消费同一个 guard |
+| 同一场景多个镜头 | 一次 `Scene::publish_frame`，多次调用 `Renderer::begin_view`，传入同一份发布结果的引用 |
 | 保留两幅可同时展示的图像 | 两个输出 backend；`create_offscreen_view` 复用已初始化的 GPU device/queue |
 | 同一 backend 轮流渲染多个视图 | 串行 `begin_view`，每次完成或丢弃 composer 后才开始下一次 |
 | 黑边、编辑面板的 clip-space 映射 | `prepare_view_camera` 后调整快照，再 `begin_prepared_view` |
@@ -18,11 +22,11 @@ Myth 将场景求值、相机采样、视图渲染和画面展示分开。一个
 
 `ViewInstance` 必须跨帧保存。每帧新建会获得新的 `ViewId`，历史无法积累。每个视图拥有独立相机提交状态，后端按 ViewId 保留对象、骨骼、Morph 和效果历史。当前 backend 不是通用并行渲染调度器；同一个 `Renderer` 的构图和提交按顺序执行。
 
-原生后台渲染使用 `OwnedViewExtractor` 提取可传送的视图，并在接收端以 `begin_snapshot_view` 或 `begin_snapshot_surface_view` 准备。窗口包必须对应当前 `SnapshotSurfaceTarget`。窗口重建或尺寸变化后，应重新读取目标并生成请求。附件提供的天空与环境图仍使用其拥有者的普通合成入口。
+原生后台渲染可使用 `OwnedViewExtractor` 提取可传送的视图，并在接收端以 `begin_snapshot_view` 或 `begin_snapshot_surface_view` 准备。调用后者时，窗口请求必须包含当前的 `SnapshotSurfaceTarget`。窗口重建或尺寸变化后，应重新读取目标并生成请求。天空与环境光照使用已有渲染附件时，仍应在持有附件的渲染器上通过普通合成入口渲染。
 
 ## 同一发布结果、两个视图
 
-以下片段假定 `main_renderer` 已初始化，场景有 `camera_a`、`camera_b` 两个相机节点，`assets` 属于该场景，`time` 是调用方当前的 `FrameTime`。backend 和 view 的初始化放在应用状态构造处，不放进帧循环：
+以下片段假定 `main_renderer` 已初始化，场景有 `camera_a`、`camera_b` 两个相机节点。`assets` 是场景所用的 `AssetServer`，`time` 是应用当前的 `FrameTime`。创建渲染器和视图后，在帧之间复用它们。
 
 ```rust
 use myth::renderer::ViewInstance;
@@ -170,7 +174,7 @@ for _ in 0..8 {
 
 循环内不再执行 Scene 更新或场景级 GPU 模拟。`restart_sequence` 清除相机连续性并使下一帧拒绝历史，适用于重复离线截图；普通实时帧不要每次重启。`invalidate()` 用于拒绝当前历史而保持 jitter 序列。View 移动到另一个 backend 时，也会拒绝后者并不存在的 GPU 历史；改变 UI 展示位置则不需要换 backend 或 ViewId。
 
-同一后端上的同一个视图可重绘同一发布代，用于离线采样，但会拒绝早于其最后成功提交的同场景发布代。时间倒放或切换离线序列时，先重启视图序列，或为该序列创建独立的 `ViewInstance`。
+同一后端上的同一个视图可重绘同一发布代，用于离线采样，但会拒绝早于其最后成功提交的同场景发布代。要提交较早的发布结果或切换离线序列，先重启视图序列，或为该序列创建独立的 `ViewInstance`。
 
 ## 高级扩展迁移
 
@@ -189,9 +193,9 @@ for _ in 0..8 {
 
 同一个提取器为每个场景发布代和资源命名空间复用一份 `RenderWorldFrame`。父渲染器与通过 `create_offscreen_view` 创建的后端共享提取器。基础网格行、选定的资产版本、阴影范围和关节姿势可以复用。两台独立创建的渲染器有各自的提取器，需显式传入同一世界发布才能共用这份数据。
 
-每个视图仍会计算投影、剔除、透明排序和上一成功输出，并占用相应的渲染目标与历史。不同后端即使共享 GPU 设备和队列，也分别维护其资源准备状态和部分 GPU 缓存。增加实际渲染的视图会增加工作量。按视图冻结的世界时间与默认帧循环的更新次数详见[世界更新、提取与渲染](./zh/architecture/three-stage-frame.md)。
+每个视图仍会计算投影、剔除和透明排序，并使用自己上一次成功提交的历史。不同后端即使共享 GPU 设备和队列，也分别维护各自的渲染目标、资源准备状态和部分 GPU 缓存。增加实际渲染的视图会增加工作量。世界采样时间在首次提取时确定，详见[世界更新、提取与渲染](../architecture/three-stage-frame.md)。
 
-仓库内 GPU 灯光扩展的时间由场景更新推进一次，但不同 backend 仍分别执行 `GPU_Field_Generate` / `Lumen_Tide_Light_Generate`，用相同时间重新生成各自的缓冲。这不会重复推进模拟；共享当次 GPU 计算结果仍属于后续扩展资源共享工作，当前 SceneFrame 不提供任意 dispatch 的自动去重。
+例如，仓库中的 GPU 灯光扩展在场景更新时推进一次计时。不同后端仍会使用同一个采样时间，分别执行 `GPU_Field_Generate` 或 `Lumen_Tide_Light_Generate` 来生成各自的缓冲区。
 
 同一 backend 的闲置视图缓存沿用 120 次渲染尝试的回收期限；关闭一个独立离屏 backend 会释放其拥有的缓存。环境缓存按 scene 和 textures/images 资源库分区，待加载资源只能沿用自己库中的有效输出。Streamed SOG 的需求按 backend/view 租约聚合，慢视图保留自己的需求；空帧、场景切换和显式取消只撤销该视图，停止刷新的租约在 30 秒后回收。独立视图仍共享既定的流式内存与调度预算，不保证所有镜头同时驻留最高 LOD。
 

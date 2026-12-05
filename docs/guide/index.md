@@ -19,6 +19,7 @@ description: Find the Myth Engine documentation for starting a Rust or Python pr
 - [Assets, glTF and animation](./assets-animation.md) explains importing and playing scene assets.
 - [Saving scenes and resources](./scene-io.md) covers loading, saving, asset references and packaging.
 - [Render paths and frame composition](../architecture/rendering-pipeline.md) explains renderer settings, outputs and custom passes.
+- [Multi-view rendering](./render-views.md) shows how to render several cameras from one scene update.
 - [Headless and offscreen rendering](../advanced/headless-rendering.md) covers rendering to a texture and reading back the result.
 
 ## Work with large 3D assets

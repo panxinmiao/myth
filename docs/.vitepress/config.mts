@@ -66,6 +66,7 @@ function sidebarEn() {
       collapsed: true,
       items: [
         { text: 'Render paths and frame composition', link: '/architecture/rendering-pipeline' },
+        { text: 'Multi-view rendering', link: '/guide/render-views' },
         { text: 'PBR materials', link: '/advanced/pbr-materials' },
         { text: 'Material blending, depth and sorting', link: '/advanced/material-pipeline-overrides' },
         { text: 'Clustered lighting', link: '/advanced/clustered-shading' },
@@ -139,7 +140,7 @@ function sidebarZh() {
       collapsed: true,
       items: [
         { text: '渲染路径与帧合成', link: '/zh/architecture/rendering-pipeline' },
-        { text: '多视图渲染', link: '/render-views' },
+        { text: '多视图渲染', link: '/zh/guide/render-views' },
         { text: 'PBR 材质', link: '/zh/advanced/pbr-materials' },
         { text: '材质混合、深度与排序', link: '/zh/advanced/material-pipeline-overrides' },
         { text: '聚类光照', link: '/zh/advanced/clustered-shading' },
@@ -330,7 +331,7 @@ function getEnThemeConfig() {
 function getZhThemeConfig() {
   return {
     nav: [
-      { text: '文档', link: '/zh/guide/', activeMatch: '^(?:/zh/(?:guide|advanced|architecture)(?:/|$)|/render-views$)' },
+      { text: '文档', link: '/zh/guide/', activeMatch: '^/zh/(?:guide|advanced|architecture)(?:/|$)' },
       { text: '在线演示', link: '/gallery/', target: '_self' },
       { text: '技术文章', link: '/zh/articles/', activeMatch: '^/zh/articles/' },
       {

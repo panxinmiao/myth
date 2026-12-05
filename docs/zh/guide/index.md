@@ -18,7 +18,8 @@ description: 查找 Myth Engine 的 Rust 与 Python 入门、场景和渲染指�
 - [场景与节点](./scene-graph.md)介绍节点、变换、相机和灯光。
 - [资产、glTF 与动画](./assets-animation.md)说明资源导入和动画播放。
 - [场景保存与资源管理](./scene-io.md)说明保存、重开、资源引用和打包。
-- [渲染路径与帧合成](../architecture/rendering-pipeline.md)介绍渲染设置、输出和自定义 pass。[多视图渲染](/render-views)涵盖同一场景的多个相机和输出。
+- [渲染路径与帧合成](../architecture/rendering-pipeline.md)介绍渲染设置、输出和自定义 pass。
+- [多视图渲染](./render-views.md)说明如何在一次更新后用多台相机渲染同一场景。
 - [无头与离屏渲染](../advanced/headless-rendering.md)说明如何渲染到纹理并读取结果。
 
 ## 集成大规模三维资产

@@ -35,7 +35,7 @@
 
 先用 `Engine::render_active_scene` 跑通基础帧，再恢复自定义 pass 或额外视图。用
 应用实际的输出配置复查窗口缩放、相机切换、取消和各自的时序历史。
-[场景与节点](/zh/guide/scene-graph) · [RenderGraph](/zh/architecture/render-graph) · [多视图](/render-views) · [材质管线覆写](/zh/advanced/material-pipeline-overrides)
+[场景与节点](/zh/guide/scene-graph) · [RenderGraph](/zh/architecture/render-graph) · [多视图渲染](/zh/guide/render-views) · [材质管线覆写](/zh/advanced/material-pipeline-overrides)
 
 ## 迁移项目和资产
 

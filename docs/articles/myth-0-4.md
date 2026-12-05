@@ -9,7 +9,7 @@ author: Myth Engine
 
 `0.4.0-rc.1` is the release candidate for Myth 0.4.0. One scene update can now serve multiple cameras, with each view tracking its own previous frame. A Gaussian canopy can cast a shadow on a mesh trunk, and a camera approaching a streamed scene can request the finer pages it needs. GPU-driven mesh submission can cull instances and issue indirect draws for eligible groups.
 
-The candidate also introduces native terrain and editor previews. You can author several scenes in one project and load the saved documents in a Rust app. For a hands-on tour, start with [What's new in 0.4](../guide/whats-new-0.4). For an existing project, see the [0.3 to 0.4 upgrade guide](../guide/upgrade-0.4).
+The candidate also introduces native terrain and editor previews. You can author several scenes in one project and load the saved documents in a Rust app. See [What's new in 0.4](../guide/whats-new-0.4) for a feature overview, and the [0.3 to 0.4 upgrade guide](../guide/upgrade-0.4) for existing projects.
 
 ## From resident Gaussian clouds to on-demand streaming
 
@@ -35,7 +35,7 @@ The SSA render graph also changes when the CPU prepares GPU resources. Version 0
 
 The frame now has three stages called **world update, extraction and rendering**. The world update advances animation and computes transforms. Extraction publishes meshes, material versions and bone poses for all views to share. A game camera and an editor viewport read the same data, then cull, sort and render independently. A scene change journal helps the renderer identify the meshes, poses and other scene data that need fresh preparation.
 
-When a game camera draws every frame and an editor viewport redraws occasionally, each uses its own stable `ViewId` to look up transforms from its latest successful submission. That history feeds motion vectors and TAA. Scheduling is synchronous by default. Native applications can opt into parallel animation sampling, transform updates or a render worker. [Multi-view rendering in 0.4](../guide/whats-new-0.4#render-one-world-from-several-cameras)
+When a game camera draws every frame and an editor viewport redraws occasionally, each uses its own stable `ViewId` to look up transforms from its latest successful submission. That history feeds motion vectors and TAA. Scheduling is synchronous by default. Native applications can opt into parallel animation sampling, transform updates or a render worker. [Multi-view rendering](../guide/render-views.md)
 
 ## Rectangular lights, contact-hardening shadows and screen-space quality
 
@@ -65,7 +65,7 @@ A separate change uses the order of reads and writes to keep a single copy of SS
 
 The new `terrain` feature includes a native terrain preview and an offline cooker. The runtime selects cooked pages using camera distance and screen-space error, then decodes and uploads them within configured budgets. Surfaces can blend PBR layers. Vegetation, roads and water can load by region. World-origin shifts preserve local precision as the camera travels. [Terrain system](../architecture/terrain-system)
 
-**Cedar Crossing** is a 512 × 512 metre valley. Fly above it and the distant ridges can use coarse terrain pages. Press **Tab** to switch to the third-person character, which requests the finest collision pages underfoot independently. While coverage arrives, the character holds its last valid position. The stone bridge has its own collider, so the deck and the riverbed below can both retain their correct heights. [Run Cedar Crossing](../guide/examples#cedar-crossing)
+**Cedar Crossing** is a 512 × 512 metre valley. From the air, distant ridges can use coarse terrain pages. Open an exported map with `--map` to switch between flight and third-person play with **Tab**. The character requests its own high-detail collision pages and holds its last valid position while coverage loads. The bridge collider preserves the deck above the riverbed. [Run Cedar Crossing](../guide/examples#cedar-crossing)
 
 ## The native editor, scene documents and Python tools
 
