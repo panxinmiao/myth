@@ -177,9 +177,8 @@ pub(crate) struct GeometryFrameStore {
     /// Parallel joins between the post-DPE record and its exact pregraph owner.
     record_snapshots: Vec<GeometryLiveSnapshotId>,
     snapshot_records: Vec<Option<GeometryFrameId>>,
-    /// Memoizes an incoherent interior-epoch capture without allocating a
-    /// failure hash entry or retrying it for every source sharing the owner.
-    failed_snapshots: Vec<bool>,
+    /// Source-to-snapshot projection reused until validated records exist.
+    live_source_snapshots: Vec<(FrameSourceId, GeometryLiveSnapshotId)>,
     /// Sorted dense join for only the DPE-live source union. `Vec::clear` is
     /// O(1) for this Copy record, so warm attempts neither zero nor scan the
     /// potentially much larger frame-source domain.
@@ -211,7 +210,7 @@ impl GeometryFrameStore {
             records: Vec::with_capacity(GEOMETRY_FRAME_RECORD_BASELINE),
             record_snapshots: Vec::with_capacity(GEOMETRY_FRAME_RECORD_BASELINE),
             snapshot_records: Vec::with_capacity(GEOMETRY_FRAME_RECORD_BASELINE),
-            failed_snapshots: Vec::with_capacity(GEOMETRY_FRAME_RECORD_BASELINE),
+            live_source_snapshots: Vec::with_capacity(GEOMETRY_FRAME_SOURCE_BASELINE),
             source_geometry_joins: Vec::with_capacity(GEOMETRY_FRAME_SOURCE_BASELINE),
             vertex_buffer_slot_scratch: Vec::with_capacity(GEOMETRY_VERTEX_BUFFER_SCRATCH_BASELINE),
             initialized: false,
@@ -247,7 +246,7 @@ impl GeometryFrameStore {
         debug_assert!(self.records.is_empty());
         debug_assert_eq!(self.record_snapshots.len(), 0);
         debug_assert_eq!(self.snapshot_records.len(), 0);
-        debug_assert_eq!(self.failed_snapshots.len(), 0);
+        debug_assert!(self.live_source_snapshots.is_empty());
         debug_assert_eq!(self.source_geometry_joins.len(), 0);
 
         for source in render_lists.frame_source_ids() {
@@ -317,7 +316,7 @@ impl GeometryFrameStore {
         debug_assert_eq!(self.live_current.len(), 0);
         debug_assert_eq!(self.record_snapshots.len(), 0);
         debug_assert_eq!(self.snapshot_records.len(), 0);
-        debug_assert_eq!(self.failed_snapshots.len(), 0);
+        debug_assert!(self.live_source_snapshots.is_empty());
         debug_assert_eq!(self.source_geometry_joins.len(), 0);
 
         debug_assert!(
@@ -325,10 +324,8 @@ impl GeometryFrameStore {
             "the DPE-live frame-source union must be sorted and deduplicated"
         );
 
-        // Project the source union into one compact, stable first-occurrence
-        // list before touching AssetStorage again. The all-visible owner table
-        // remains available for topology identity, but every post-DPE scan is
-        // bounded by unique live Geometry count.
+        // Resolve each live source once. Keep the first occurrence of each
+        // snapshot for bounded AssetStorage reads and stable record order.
         for &source in live_sources {
             let Some(extracted_source) = render_lists.extracted_source(source) else {
                 continue;
@@ -339,13 +336,16 @@ impl GeometryFrameStore {
             let Some(snapshot_id) = self.snapshot_id_for_item(item) else {
                 continue;
             };
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                self.live_snapshot_lookup.entry(snapshot_id)
-            {
-                let live_id = GeometryLiveSnapshotId::from_index(self.live_snapshot_indices.len());
-                self.live_snapshot_indices.push(snapshot_id.index());
-                entry.insert(live_id);
-            }
+            let live_id = *self
+                .live_snapshot_lookup
+                .entry(snapshot_id)
+                .or_insert_with(|| {
+                    let live_id =
+                        GeometryLiveSnapshotId::from_index(self.live_snapshot_indices.len());
+                    self.live_snapshot_indices.push(snapshot_id.index());
+                    live_id
+                });
+            self.live_source_snapshots.push((source, live_id));
         }
         assets.geometries().revalidate_selected_batched(
             &self.asset_snapshots,
@@ -354,30 +354,13 @@ impl GeometryFrameStore {
         );
         self.snapshot_records
             .resize(self.live_snapshot_indices.len(), None);
-        self.failed_snapshots
-            .resize(self.live_snapshot_indices.len(), false);
 
-        for &source in live_sources {
-            let Some(extracted_source) = render_lists.extracted_source(source) else {
-                continue;
-            };
-            let Some(item) = extracted_scene.render_item(extracted_source.index()) else {
-                continue;
-            };
-            let Some(snapshot_id) = self.snapshot_id_for_item(item) else {
-                continue;
-            };
-            let Some(&live_id) = self.live_snapshot_lookup.get(&snapshot_id) else {
-                continue;
-            };
-            if self.live_current.get(live_id.index()).copied() != Some(true)
-                || self.snapshot_records[live_id.index()].is_some()
-                || self.failed_snapshots[live_id.index()]
-            {
+        for (live_index, &snapshot_index) in self.live_snapshot_indices.iter().enumerate() {
+            if self.live_current.get(live_index).copied() != Some(true) {
                 continue;
             }
-            let Some(loaded) = self.asset_snapshots[snapshot_id.index()].loaded() else {
-                self.failed_snapshots[live_id.index()] = true;
+            let snapshot = &self.asset_snapshots[snapshot_index];
+            let Some(loaded) = snapshot.loaded() else {
                 continue;
             };
             let asset = loaded.asset();
@@ -389,12 +372,11 @@ impl GeometryFrameStore {
             if (structure_version, layout_version)
                 != (asset.structure_version(), asset.layout_version())
             {
-                self.failed_snapshots[live_id.index()] = true;
                 continue;
             }
 
             let key = GeometryFrameKey {
-                handle: item.geometry,
+                handle: snapshot.handle(),
                 asset_version: loaded.version(),
                 asset_identity: loaded.identity(),
                 structure_version,
@@ -408,8 +390,9 @@ impl GeometryFrameStore {
                 topology,
                 physical: None,
             });
-            self.record_snapshots.push(live_id);
-            self.snapshot_records[live_id.index()] = Some(id);
+            self.record_snapshots
+                .push(GeometryLiveSnapshotId::from_index(live_index));
+            self.snapshot_records[live_index] = Some(id);
         }
 
         // Revalidate after CPU derivation, then publish only coherent joins.
@@ -418,19 +401,7 @@ impl GeometryFrameStore {
             &self.live_snapshot_indices,
             &mut self.live_current,
         );
-        for &source in live_sources {
-            let Some(extracted_source) = render_lists.extracted_source(source) else {
-                continue;
-            };
-            let Some(item) = extracted_scene.render_item(extracted_source.index()) else {
-                continue;
-            };
-            let Some(snapshot_id) = self.snapshot_id_for_item(item) else {
-                continue;
-            };
-            let Some(&live_id) = self.live_snapshot_lookup.get(&snapshot_id) else {
-                continue;
-            };
+        for &(source, live_id) in &self.live_source_snapshots {
             let Some(id) = self.snapshot_records[live_id.index()] else {
                 continue;
             };
@@ -441,6 +412,7 @@ impl GeometryFrameStore {
                 });
             }
         }
+        self.live_source_snapshots.clear();
         self.live_captured = true;
     }
 
@@ -643,7 +615,7 @@ impl GeometryFrameStore {
             }
         }
         self.snapshot_records.clear();
-        self.failed_snapshots.clear();
+        self.live_source_snapshots.clear();
         self.record_snapshots.clear();
         self.records.clear();
         self.live_current.clear();
@@ -674,7 +646,7 @@ impl GeometryFrameStore {
             + vec_footprint(&self.records, GEOMETRY_FRAME_RECORD_BASELINE)
             + vec_footprint(&self.record_snapshots, GEOMETRY_FRAME_RECORD_BASELINE)
             + vec_footprint(&self.snapshot_records, GEOMETRY_FRAME_RECORD_BASELINE)
-            + vec_footprint(&self.failed_snapshots, GEOMETRY_FRAME_RECORD_BASELINE)
+            + vec_footprint(&self.live_source_snapshots, GEOMETRY_FRAME_SOURCE_BASELINE)
             + vec_footprint(&self.source_geometry_joins, GEOMETRY_FRAME_SOURCE_BASELINE)
             + self.vertex_buffer_slot_scratch_usage()
     }
@@ -741,8 +713,8 @@ impl GeometryFrameStore {
             retained_bytes,
         );
         shrink_vec_by_family_ratio(
-            &mut self.failed_snapshots,
-            GEOMETRY_FRAME_RECORD_BASELINE,
+            &mut self.live_source_snapshots,
+            GEOMETRY_FRAME_SOURCE_BASELINE,
             target_bytes,
             retained_bytes,
         );
@@ -791,7 +763,7 @@ impl GeometryFrameStore {
             && self.records.is_empty()
             && self.record_snapshots.is_empty()
             && self.snapshot_records.is_empty()
-            && self.failed_snapshots.is_empty()
+            && self.live_source_snapshots.is_empty()
             && self.source_geometry_joins.is_empty()
             && !self.initialized
             && !self.live_captured
@@ -1214,7 +1186,6 @@ mod tests {
         assert_eq!(store.live_current.len(), 1);
         assert_eq!(store.record_snapshots.len(), 1);
         assert_eq!(store.snapshot_records.len(), 1);
-        assert_eq!(store.failed_snapshots.len(), 1);
         for capacity in [
             store.records.capacity(),
             store.asset_handles.capacity(),
@@ -1226,7 +1197,6 @@ mod tests {
             store.live_current.capacity(),
             store.record_snapshots.capacity(),
             store.snapshot_records.capacity(),
-            store.failed_snapshots.capacity(),
         ] {
             assert!(
                 capacity < SOURCE_COUNT / 4,
