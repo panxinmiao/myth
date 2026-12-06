@@ -844,6 +844,15 @@ impl PlannedMaterialRecipe {
         })
     }
 
+    /// Checks the captured recipe before relying on material publications alone.
+    pub(crate) fn has_canonical_uniform_and_textures(&self) -> bool {
+        self.shared_storage.is_none()
+            && self.paged_uniform_stamp(&[]).is_some()
+            && self.layout.bindings.iter().skip(1).all(|binding| {
+                matches!(&binding.resource, PlannedMaterialBindingResource::Texture(_))
+            })
+    }
+
     pub(crate) fn extracted_primary_uniform(&self) -> Result<&BufferRef, &'static str> {
         let Some(primary) = self.uniform_buffer.as_ref() else {
             return Err("extracted material has no primary uniform");

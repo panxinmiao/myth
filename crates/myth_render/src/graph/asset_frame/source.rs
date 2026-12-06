@@ -454,7 +454,9 @@ impl ExtractedMaterialRecipes {
         } else {
             self.embedded_storage.remove(&handle);
         }
-        if custom && storage_ids.is_empty() {
+        let publication_tracks_bindings =
+            portable_custom && storage.is_none() && recipe.has_canonical_uniform_and_textures();
+        if custom && storage_ids.is_empty() && !publication_tracks_bindings {
             self.externally_polled.insert(handle);
         } else {
             self.externally_polled.remove(&handle);
@@ -1296,7 +1298,7 @@ impl<'a, H: Key, T> AssetRead<'a, H, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use myth_resources::{PhysicalMaterial, UnlitMaterial};
+    use myth_resources::{PhysicalMaterial, UnlitMaterial, uniforms::Mat3Uniform};
 
     #[test]
     fn detached_geometry_validates_padded_vertex_layout_draw_bounds_and_index_role() {
@@ -1599,6 +1601,86 @@ mod tests {
                 .settings()
                 .alpha_mode,
             AlphaMode::Blend
+        );
+    }
+
+    #[myth_resources::myth_material(shader = "test/published_recipe", extracted_rendering)]
+    struct PublishedRecipeFixture {
+        #[uniform]
+        intensity: f32,
+        #[texture]
+        map: TextureSlot,
+    }
+
+    #[test]
+    fn canonical_custom_recipe_refreshes_from_publications_and_keeps_frozen_bindings() {
+        let assets = AssetServer::new();
+        let texture = |rgba: [u8; 4]| {
+            let image = assets.images.add(Image::new(
+                1,
+                1,
+                1,
+                myth_resources::ImageDimension::D2,
+                myth_resources::PixelFormat::Rgba8Unorm,
+                Some(rgba.to_vec()),
+            ));
+            assets.textures.add(Texture::new_2d(None, image))
+        };
+        let original_texture = texture([255, 0, 0, 255]);
+        let replacement_texture = texture([0, 255, 0, 255]);
+        let material = PublishedRecipeFixture::default().with_map(original_texture);
+        let handle = assets.materials.add(Material::new_custom(material));
+        let (asset, version, identity) = assets.materials.get_entry_with_identity(handle).unwrap();
+        let spec = || {
+            let mut rows = SceneAssetRequirements::default();
+            rows.materials
+                .insert(handle, (version, identity, asset.data.version()));
+            rows
+        };
+        let mut recipes = ExtractedMaterialRecipes::default();
+        let mut selected = SceneAssetSelection::default();
+        let mut capture = |rows: &SceneAssetRequirements, shape| {
+            let assets = ExtractedAssets::capture_required(
+                &assets,
+                (rows, &[]),
+                &[],
+                &mut recipes,
+                None,
+                Some((&mut selected, shape)),
+            )
+            .unwrap();
+            assets.require_portable().unwrap();
+            (assets, recipes.examined_recipes)
+        };
+        let uniform = |frame: &ExtractedAssets| {
+            frame.recipes[&handle]
+                .recipe
+                .extracted_primary_uniform()
+                .unwrap()
+                .clone()
+        };
+        let material = asset.as_custom::<PublishedRecipeFixture>().unwrap();
+        let initial_rows = spec();
+        let (first, _) = capture(&initial_rows, 1);
+        let (_, warm_checks) = capture(&initial_rows, 1);
+        assert_eq!(warm_checks, 0, "settled canonical material is not polled");
+
+        let initial_uniform = uniform(&first);
+        material.set_intensity(0.75);
+        let (edited, _) = capture(&initial_rows, 1);
+        assert!(uniform(&edited).version > initial_uniform.version);
+        assert_eq!(uniform(&first), initial_uniform);
+        assert_eq!(capture(&initial_rows, 1).1, 0);
+
+        material.set_map(Some(replacement_texture));
+        let (rebound, _) = capture(&spec(), 2);
+        assert_eq!(
+            rebound.recipes[&handle].recipe.topology_sources(),
+            &[TextureSource::Asset(replacement_texture)]
+        );
+        assert_eq!(
+            first.recipes[&handle].recipe.topology_sources(),
+            &[TextureSource::Asset(original_texture)]
         );
     }
 
