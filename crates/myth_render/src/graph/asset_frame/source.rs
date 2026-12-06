@@ -864,8 +864,8 @@ impl ExtractedAssets {
             recipes.remove(&retired);
             let mut changed = FxHashSet::default();
             changed.extend(edits.iter().copied());
+            // Registration reads include added and replaced additional draws.
             changed.extend(material_reads);
-            changed.extend(cached.materials.extra_handles());
             changed.extend(recipes.externally_polled.iter().copied());
             let mut topology = Vec::new();
             for handle in changed {
@@ -1493,6 +1493,113 @@ mod tests {
         assert!(different_layout.recipes.contains_key(&other));
         assert!(replaced.recipes.contains_key(&handle));
         assert_eq!(uniform(&first), prior);
+    }
+
+    #[test]
+    fn retained_companion_material_follows_publications_and_preserves_old_packets() {
+        use crate::TransparentCompanion;
+        use crate::graph::extracted::{ExtractedScene, OwnedRenderScene};
+        use myth_assets::SceneExt;
+        use myth_resources::material::AlphaMode;
+
+        let assets = AssetServer::new();
+        let mut scene = myth_scene::Scene::new();
+        let source = scene.spawn_box(1.0, 1.0, 1.0, UnlitMaterial::new(glam::Vec4::ONE), &assets);
+        let blended = || {
+            let material = UnlitMaterial::new(glam::Vec4::ONE);
+            material.set_alpha_mode(AlphaMode::Blend);
+            material
+        };
+        let handle = assets.materials.add(blended());
+        let requests = [TransparentCompanion {
+            source,
+            material: handle,
+        }];
+        let mut producer = ExtractedScene::new();
+        let (world, cursor) = OwnedRenderScene::capture_retained(
+            &scene.publish_frame(),
+            &mut producer,
+            &assets,
+            0.0,
+            None,
+        )
+        .unwrap();
+        let companion_rows = || world.capture_transparent_companions(&assets, &requests);
+        let mut retained = RetainedSceneAssets::default();
+        let mut recipes = ExtractedMaterialRecipes::default();
+        let mut capture = |additional: &[ExtractedRenderItem]| {
+            ExtractedAssets::capture_retained(
+                &assets,
+                producer.render_items.authored(),
+                &[additional],
+                None,
+                &mut recipes,
+                &mut retained,
+                cursor.asset_shape(),
+            )
+        };
+        let uniform = |packet: &ExtractedAssets| {
+            packet.recipes[&handle]
+                .recipe
+                .extracted_primary_uniform()
+                .unwrap()
+                .clone()
+        };
+
+        let rows = companion_rows();
+        let first = capture(&rows).unwrap();
+        let original = uniform(&first);
+        assert_eq!(uniform(&capture(&rows).unwrap()), original);
+
+        let material = assets.materials.get(handle).unwrap();
+        {
+            // The declaration has already been read. The asset phase still
+            // rejects a writer that starts before it selects the bindings.
+            let _writer = material.publication_gate().write();
+            assert_eq!(
+                capture(&rows).err().as_deref(),
+                Some("material is being edited during extraction")
+            );
+        }
+        capture(&rows).unwrap();
+        material.as_unlit().unwrap().set_color(glam::Vec4::ZERO);
+        let edited = capture(&rows).unwrap();
+        assert_ne!(uniform(&edited), original);
+
+        material
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(AlphaMode::BlendMask);
+        assert_eq!(
+            capture(&rows).err().as_deref(),
+            Some("mesh material changed since scene extraction")
+        );
+        let restamped = companion_rows();
+        let changed = capture(&restamped).unwrap();
+        assert_eq!(
+            changed.recipes[&handle]
+                .recipe
+                .pipeline_snapshot()
+                .settings()
+                .alpha_mode,
+            AlphaMode::BlendMask
+        );
+
+        assets.materials.insert_ready(handle, blended());
+        assert!(capture(&restamped).is_err());
+        let replacement = capture(&companion_rows()).unwrap();
+        assert_ne!(uniform(&replacement).id, original.id);
+        let retired = capture(&[]).unwrap();
+        assert!(!retired.recipes.contains_key(&handle));
+        assert_eq!(uniform(&first), original);
+        assert_eq!(
+            first.recipes[&handle]
+                .recipe
+                .pipeline_snapshot()
+                .settings()
+                .alpha_mode,
+            AlphaMode::Blend
+        );
     }
 
     #[test]

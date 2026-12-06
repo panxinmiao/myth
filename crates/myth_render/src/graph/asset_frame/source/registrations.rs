@@ -119,8 +119,4 @@ impl<H: Key, T> Registrations<H, T> {
         self.shape = shape;
         Ok((handles, removed))
     }
-
-    pub(super) fn extra_handles(&self) -> impl Iterator<Item = H> + '_ {
-        self.extra.keys().copied()
-    }
 }
