@@ -1478,11 +1478,10 @@ impl ExtractedScene {
                     {
                         preparation.refresh_sources_found += 1;
                     }
-                    let Some(previous_item) = self
+                    let Some(item) = self
                         .render_items
-                        .get(source.index())
+                        .get_mut(source.index())
                         .filter(|item| item.node_handle == node_handle)
-                        .cloned()
                     else {
                         structural_fallback = true;
                         continue;
@@ -1513,70 +1512,107 @@ impl ExtractedScene {
                         structural_fallback = true;
                         continue;
                     };
-                    let Some(mut next_item) = extract_render_item(
-                        scene,
-                        node_handle,
-                        node,
-                        mesh,
-                        geometry,
-                        material,
-                        material_facts,
-                        capture_gpu_driven_facts,
-                        previous_item.morph.as_ref(),
-                    ) else {
-                        if refresh_membership {
-                            self.render_world_removed_indices.push(source.index());
-                        } else {
-                            structural_fallback = true;
-                        }
-                        continue;
-                    };
-                    let gpu_facts_valid = capture_gpu_driven_facts
-                        || (retained_gpu_facts_complete
-                            && preserve_gpu_facts(&previous_item, &mut next_item));
-                    if refresh_materials
-                        && !self.render_world.matches_material_authority(
-                            &next_item,
-                            capture_gpu_driven_facts,
-                        )
-                    {
-                        structural_fallback = true;
-                        continue;
-                    }
-
+                    // Both paths use the same coherent material capture. In particular, a
+                    // writer cannot make two users of one material choose different facts.
+                    let pose_update = (flags == myth_scene::SceneMutationFlags::TRANSFORM
+                        && node.visible
+                        && mesh.visible
+                        && item.geometry == mesh.geometry
+                        && item.geometry_asset_version == geometry.version
+                        && item.geometry_asset_identity == geometry.identity
+                        && item.material == mesh.material
+                        && item.material_asset_version == material.version
+                        && item.material_asset_identity == material.identity
+                        && item.material_version == material_facts.material_version
+                        && item.material_classification == material_facts.classification
+                        && item.cast_shadows
+                            == (mesh.cast_shadows && material_facts.casts_shadows)
+                        && (!capture_gpu_driven_facts
+                            || item.material_gpu_scene_compatible
+                                == material_facts.gpu_scene_compatible)
+                        && (!refresh_materials
+                            || self
+                                .render_world
+                                .matches_material_authority(item, capture_gpu_driven_facts)))
+                    .then(|| extract_render_item_pose(scene, node_handle, node, geometry))
+                    .filter(|pose| pose.skeleton == item.skeleton);
+                    let previous_world = item.world_matrix;
+                    let previous_aabb = item.world_aabb;
+                    let previous_geometry = item.geometry;
+                    let previous_material = item.material;
                     let mut change_flags = RenderWorldChangeFlags::empty();
-                    let morph_changed = match (&previous_item.morph, &next_item.morph) {
-                        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-                        (None, None) => false,
-                        _ => true,
+                    let gpu_facts_valid = if let Some(pose) = pose_update {
+                        if item.item_variant_flags != pose.item_variant_flags {
+                            change_flags.insert(RenderWorldChangeFlags::FIXED_STATE);
+                        }
+                        item.world_matrix = pose.world_matrix;
+                        item.world_aabb = pose.world_aabb;
+                        item.item_variant_flags = pose.item_variant_flags;
+                        retained_gpu_facts_complete
+                    } else {
+                        let Some(mut next_item) = extract_render_item(
+                            scene,
+                            node_handle,
+                            node,
+                            mesh,
+                            geometry,
+                            material,
+                            material_facts,
+                            capture_gpu_driven_facts,
+                            item.morph.as_ref(),
+                        ) else {
+                            if refresh_membership {
+                                self.render_world_removed_indices.push(source.index());
+                            } else {
+                                structural_fallback = true;
+                            }
+                            continue;
+                        };
+                        let gpu_facts_valid = capture_gpu_driven_facts
+                            || (retained_gpu_facts_complete
+                                && preserve_gpu_facts(item, &mut next_item));
+                        if refresh_materials
+                            && !self
+                                .render_world
+                                .matches_material_authority(&next_item, capture_gpu_driven_facts)
+                        {
+                            structural_fallback = true;
+                            continue;
+                        }
+                        let morph_changed = match (&item.morph, &next_item.morph) {
+                            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        if morph_changed {
+                            change_flags.insert(RenderWorldChangeFlags::MORPH);
+                        }
+                        if !render_item_fixed_state_eq(item, &next_item) {
+                            change_flags.insert(RenderWorldChangeFlags::FIXED_STATE);
+                        }
+                        *item = next_item;
+                        gpu_facts_valid
                     };
-                    if morph_changed {
-                        change_flags.insert(RenderWorldChangeFlags::MORPH);
-                    }
-                    if previous_item.world_matrix != next_item.world_matrix
-                        || previous_item.world_aabb.min != next_item.world_aabb.min
-                        || previous_item.world_aabb.max != next_item.world_aabb.max
+                    if previous_world != item.world_matrix
+                        || previous_aabb.min != item.world_aabb.min
+                        || previous_aabb.max != item.world_aabb.max
                     {
                         change_flags.insert(RenderWorldChangeFlags::TRANSFORM);
-                    }
-                    if !render_item_fixed_state_eq(&previous_item, &next_item) {
-                        change_flags.insert(RenderWorldChangeFlags::FIXED_STATE);
                     }
                     if view.is_some() {
                         self.render_world.track_transform(
                             node_handle,
-                            previous_item.world_matrix,
-                            next_item.world_matrix,
+                            previous_world,
+                            item.world_matrix,
                         );
                     }
-                    self.render_items[source.index()] = next_item;
                     if !change_flags.is_empty() {
                         self.render_world_changed_sources
                             .push(RenderWorldSourceUpdate {
                                 node: node_handle,
                                 flags: change_flags,
-                                previous_geometry: previous_item.geometry,
-                                previous_material: previous_item.material,
+                                previous_geometry,
+                                previous_material,
                                 gpu_facts_valid,
                             });
                     }
@@ -2657,43 +2693,18 @@ fn extract_render_item(
         return None;
     }
 
-    let node_world = node.transform.world_matrix;
-    let world_matrix = Mat4::from(node_world);
-    let skeleton_key = scene
-        .skins
-        .get(node_handle)
-        .map(|binding| binding.skeleton)
-        .filter(|key| scene.skeleton_pool.get(*key).is_some());
-
-    let material_classification = material_facts.classification;
-
-    let world_determinant = world_matrix.determinant();
-    let item_variant_flags =
-        u32::from(world_determinant < 0.0) | (u32::from(skeleton_key.is_some()) << 1);
-    let world_aabb = if let Some(binding) = scene.skins.get(node_handle)
-        && let Some(skeleton) = scene.skeleton_pool.get(binding.skeleton)
-        && let Some(local_bounds) = skeleton.local_bounds()
-        && let Some(root) = skeleton.root_bone().and_then(|root| scene.node(root))
-    {
-        // Skeleton bounds are relative to the root bone, not the mesh node.
-        // Match the vertex path's model * joint transform: Attached cancels
-        // the mesh world matrix; Detached retains its bind-time inverse.
-        let bounds_world = match binding.bind_mode {
-            myth_scene::BindMode::Attached => root.transform.world_matrix,
-            myth_scene::BindMode::Detached => {
-                node_world * binding.bind_matrix_inv * root.transform.world_matrix
-            }
-        };
-        local_bounds.transform(&bounds_world)
-    } else {
-        geometry.bounding_box.transform(&node_world)
-    };
+    let RenderItemPose {
+        world_matrix,
+        world_aabb,
+        skeleton,
+        item_variant_flags,
+    } = extract_render_item_pose(scene, node_handle, node, geometry);
 
     let material_index = mesh.material.data().as_ffi() as u32;
     let cast_shadows = mesh.cast_shadows && material_facts.casts_shadows;
 
     let mut item_shader_features = ItemShaderFeatures::empty();
-    if skeleton_key.is_some() {
+    if skeleton.is_some() {
         item_shader_features.insert(ItemShaderFeatures::HAS_SKINNING);
     }
     if mesh.receive_shadows {
@@ -2732,8 +2743,8 @@ fn extract_render_item(
         material_version: material_facts.material_version,
         material_gpu_scene_compatible: false,
         material_index,
-        material_classification,
-        skeleton: skeleton_key,
+        material_classification: material_facts.classification,
+        skeleton,
         item_variant_flags,
         item_shader_features,
         cast_shadows,
@@ -2744,6 +2755,53 @@ fn extract_render_item(
         item.set_gpu_facts(geometry, material_facts.gpu_scene_compatible);
     }
     Some(item)
+}
+
+struct RenderItemPose {
+    world_matrix: Mat4,
+    world_aabb: BoundingBox,
+    skeleton: Option<SkeletonKey>,
+    item_variant_flags: u32,
+}
+
+fn extract_render_item_pose(
+    scene: &Scene,
+    node_handle: NodeHandle,
+    node: &myth_scene::node::Node,
+    geometry: &Geometry,
+) -> RenderItemPose {
+    let node_world = node.transform.world_matrix;
+    let world_matrix = Mat4::from(node_world);
+    let skin = scene
+        .skins
+        .get(node_handle)
+        .and_then(|binding| Some((binding, scene.skeleton_pool.get(binding.skeleton)?)));
+    let skeleton = skin.map(|(binding, _)| binding.skeleton);
+    let item_variant_flags =
+        u32::from(world_matrix.determinant() < 0.0) | (u32::from(skeleton.is_some()) << 1);
+    let world_aabb = if let Some((binding, skeleton)) = skin
+        && let Some(local_bounds) = skeleton.local_bounds()
+        && let Some(root) = skeleton.root_bone().and_then(|root| scene.node(root))
+    {
+        // Skeleton bounds are relative to the root bone, not the mesh node.
+        // Match the vertex path's model * joint transform: Attached cancels
+        // the mesh world matrix; Detached retains its bind-time inverse.
+        let bounds_world = match binding.bind_mode {
+            myth_scene::BindMode::Attached => root.transform.world_matrix,
+            myth_scene::BindMode::Detached => {
+                node_world * binding.bind_matrix_inv * root.transform.world_matrix
+            }
+        };
+        local_bounds.transform(&bounds_world)
+    } else {
+        geometry.bounding_box.transform(&node_world)
+    };
+    RenderItemPose {
+        world_matrix,
+        world_aabb,
+        skeleton,
+        item_variant_flags,
+    }
 }
 
 /// Preserve an already enriched GPU profile while the public mode is Off.
@@ -3450,6 +3508,7 @@ mod tests {
         let (first, first_cursor) = capture(&mut producer, &mut scene, None);
         consumer.install_owned_inputs(&first, &camera, 0.0, 16, false);
 
+        scene.edit_node(new_parent).set_scale_xyz(-1.0, 1.0, 1.0);
         scene.attach(branch, new_parent);
         scene.add_node(myth_scene::Node::new());
         let (reparented, reparented_cursor) =
@@ -3468,6 +3527,20 @@ mod tests {
             .find(|item| item.node_handle == leaf)
             .unwrap();
         assert_eq!(moved.world_matrix.w_axis.x.to_bits(), 4.0_f32.to_bits());
+        assert_eq!(moved.item_variant_flags & 1, 1);
+        let original = first
+            .items
+            .rows
+            .get(first.items.source_index[&leaf].index())
+            .unwrap();
+        assert_eq!(original.item_variant_flags & 1, 0);
+        let changes = &reparented.items.delta.as_ref().unwrap().changes;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].node, leaf);
+        assert_eq!(
+            changes[0].flags,
+            super::RenderWorldChangeFlags::TRANSFORM | super::RenderWorldChangeFlags::FIXED_STATE
+        );
 
         scene.remove_node(leaf);
         let replacement = scene.add_mesh(Mesh::new(geometry, material));
