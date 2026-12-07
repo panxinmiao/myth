@@ -85,7 +85,7 @@ Core members:
 | `render_path` | `str | RenderPath` | Defaults to the basic path when omitted |
 | `clustered_shading` | `str | ClusteredShadingMode` | Controls classic-vs-clustered forward lighting routing |
 | `vsync` | `bool` | Presentation mode toggle |
-| `clear_color` | `ColorInput` | Wrapper-side property; use `scene.set_background_color(...)` for visible scene background |
+| `clear_color` | RGBA sequence | Default background for new scenes created by this `App`. Use `scene.set_background_color(...)` to override it |
 
 Decorator workflow:
 
@@ -101,7 +101,9 @@ def on_update(ctx: myth.Engine, frame: myth.FrameState) -> None:
 app.run()
 ```
 
-The engine context is only valid during `@app.init` and `@app.update` callbacks.
+The engine context is valid during `@app.init` and `@app.update` callbacks. If a
+callback raises, `app.run()` closes the window and re-raises the original exception
+with its traceback.
 
 ---
 
@@ -382,6 +384,9 @@ Use `PhysicalMaterial` for most PBR scenes. The bindings accept color strings su
 - `OrthographicCamera`
 - `AntiAliasing`
 
+`PerspectiveCamera` uses an infinite far plane. Its legacy `far` argument is
+accepted for compatibility. `OrthographicCamera.far` sets the far clipping plane.
+
 ### Light classes
 
 - `DirectionalLight`
@@ -530,6 +535,11 @@ Important members:
 ## ReadbackStream
 
 `ReadbackStream` is the expert-mode API for high-throughput offscreen capture.
+
+`Renderer.init_headless()` requires positive dimensions within the GPU device
+limit. A readback stream is tied to its initial output dimensions and pixel
+format. After a resize, use `flush(renderer)` to collect pending frames and create
+a new stream for the new size.
 
 Creation:
 

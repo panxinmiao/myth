@@ -77,6 +77,14 @@ pub enum ReadbackError {
     /// The texture format does not support readback.
     UnsupportedFormat(wgpu::TextureFormat),
 
+    /// The supplied source no longer matches the stream allocation.
+    IncompatibleSource {
+        /// Expected dimensions and pixel format.
+        expected: (u32, u32, wgpu::TextureFormat),
+        /// Actual dimensions and pixel format.
+        actual: (u32, u32, wgpu::TextureFormat),
+    },
+
     /// The internal stashed-frame buffer exceeded its safety limit.
     StashFull(usize),
 }
@@ -90,6 +98,13 @@ impl std::fmt::Display for ReadbackError {
             ),
             Self::MapFailed(msg) => write!(f, "buffer mapping failed: {msg}"),
             Self::UnsupportedFormat(fmt) => write!(f, "unsupported readback format: {fmt:?}"),
+            Self::IncompatibleSource {
+                expected: (expected_width, expected_height, expected_format),
+                actual: (width, height, format),
+            } => write!(
+                f,
+                "readback source dimensions or format changed: expected {expected_width}x{expected_height} {expected_format:?}, got {width}x{height} {format:?}"
+            ),
             Self::StashFull(limit) => write!(
                 f,
                 "stash exceeded limit of {limit} frames — consume with try_recv/try_recv_into"
@@ -242,6 +257,7 @@ impl ReadbackStream {
     /// The copy command is recorded and submitted immediately. When the GPU
     /// completes the copy, a `map_async` callback pushes the slot index into
     /// the internal channel, making it available via [`try_recv`](Self::try_recv).
+    /// The source dimensions and format must match those of the stream.
     ///
     /// # Back-pressure
     ///
@@ -255,6 +271,7 @@ impl ReadbackStream {
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
     ) -> Result<(), ReadbackError> {
+        self.validate_source(texture)?;
         if self.in_flight_frames >= self.buffers.len() {
             return Err(ReadbackError::RingFull(self.buffers.len()));
         }
@@ -272,6 +289,7 @@ impl ReadbackStream {
     ///
     /// This guarantees **zero frame loss** and is intended for offline
     /// workloads such as video export and dataset generation.
+    /// The source dimensions and format must match those of the stream.
     ///
     /// # Safety on WASM
     ///
@@ -289,6 +307,7 @@ impl ReadbackStream {
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
     ) -> Result<(), ReadbackError> {
+        self.validate_source(texture)?;
         if self.in_flight_frames >= self.buffers.len() {
             if self.stashed_frames.len() >= self.max_stash_size {
                 return Err(ReadbackError::StashFull(self.max_stash_size));
@@ -323,7 +342,8 @@ impl ReadbackStream {
             }
         }
 
-        self.try_submit(device, queue, texture)
+        self.record_and_submit(device, queue, texture);
+        Ok(())
     }
 
     // ====================================================================
@@ -485,10 +505,19 @@ impl ReadbackStream {
     // Internal helpers
     // ====================================================================
 
+    fn validate_source(&self, texture: &wgpu::Texture) -> Result<(), ReadbackError> {
+        let expected = (self.width, self.height, self.format);
+        let actual = (texture.width(), texture.height(), texture.format());
+        if actual != expected {
+            return Err(ReadbackError::IncompatibleSource { expected, actual });
+        }
+        Ok(())
+    }
+
     /// Records a texture-to-buffer copy and submits it to the GPU.
     ///
-    /// The caller **must** verify that a free slot is available before
-    /// calling this method.
+    /// The caller must verify that a free slot is available and the source
+    /// matches the stream before calling this method.
     fn record_and_submit(
         &mut self,
         device: &wgpu::Device,

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 use myth_engine::Engine;
@@ -38,87 +39,138 @@ fn drain_callbacks() {
 }
 
 // ---------------------------------------------------------------------------
-// Stored Python callbacks (set before run, used by PythonHandler)
+// App run state, accessed by callbacks on the event loop thread.
 // ---------------------------------------------------------------------------
 
-thread_local! {
-    static INIT_FN: RefCell<Option<Py<PyAny>>> = const { RefCell::new(None) };
-    static UPDATE_FN: RefCell<Option<Py<PyAny>>> = const { RefCell::new(None) };
+struct RunningApp {
+    init_fn: Option<Py<PyAny>>,
+    update_fn: Option<Py<PyAny>>,
+    clear_color: [f32; 4],
+    callback_error: Option<PyErr>,
 }
 
-// ---------------------------------------------------------------------------
-// PythonHandler — implements myth_engine::AppHandler
-// ---------------------------------------------------------------------------
+thread_local! {
+    static RUNNING_APP: RefCell<Option<RunningApp>> = const { RefCell::new(None) };
+}
+
+struct AppRunGuard;
+
+impl AppRunGuard {
+    fn start(app: &PyApp, py: Python<'_>) -> PyResult<Self> {
+        RUNNING_APP.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.is_some() {
+                return Err(PyRuntimeError::new_err(
+                    "An App is already running on this thread",
+                ));
+            }
+            *state = Some(RunningApp {
+                init_fn: app.init_fn.as_ref().map(|f| f.clone_ref(py)),
+                update_fn: app.update_fn.as_ref().map(|f| f.clone_ref(py)),
+                clear_color: app.clear_color,
+                callback_error: None,
+            });
+            Ok(())
+        })?;
+        crate::advanced::clear_app_post_passes();
+        Ok(Self)
+    }
+}
+
+impl Drop for AppRunGuard {
+    fn drop(&mut self) {
+        crate::advanced::clear_app_post_passes();
+        drop(PENDING_CALLBACKS.with(RefCell::take));
+        drop(RUNNING_APP.with(RefCell::take));
+    }
+}
+
+struct CallbackWindowGuard;
+
+impl Drop for CallbackWindowGuard {
+    fn drop(&mut self) {
+        crate::clear_window_context();
+    }
+}
 
 struct PythonHandler {
     engine: EngineId,
 }
 
-impl AppHandler for PythonHandler {
-    fn init(engine: &mut Engine, window: &dyn Window) -> Self {
-        let id = EngineId::new();
-        INIT_FN.with(|cell| {
-            let borrow = cell.borrow();
-            if let Some(ref init_fn) = *borrow {
-                crate::set_window_context(window);
+impl PythonHandler {
+    fn call_callback(&self, engine: &mut Engine, window: &dyn Window, frame: Option<&FrameState>) {
+        let result = Python::attach(|py| {
+            let callback = RUNNING_APP.with(|state| {
+                let state = state.borrow();
+                let state = state.as_ref()?;
+                if state.callback_error.is_some() {
+                    return None;
+                }
+                let callback = if frame.is_some() {
+                    state.update_fn.as_ref()
+                } else {
+                    state.init_fn.as_ref()
+                };
+                callback.map(|callback| (callback.clone_ref(py), state.clear_color))
+            });
+            let Some((callback, clear_color)) = callback else {
+                return Ok(());
+            };
 
-                with_app_engine(id, engine, || {
-                    Python::attach(|py| {
-                        let ctx = Py::new(py, PyEngine::new(id)).unwrap();
-                        let result = init_fn.call1(py, (ctx,));
-
-                        if let Err(e) = result {
-                            e.print(py);
-                            // If init callback fails, we can't continue — exit immediately.
-                            std::process::exit(1);
-                        }
-
-                        drain_callbacks();
-                    })
-                });
-
-                crate::clear_window_context();
-            }
+            crate::set_window_context(window);
+            let _window_guard = CallbackWindowGuard;
+            with_app_engine(self.engine, engine, || {
+                let ctx = Py::new(py, PyEngine::new(self.engine, clear_color))?;
+                if let Some(frame) = frame {
+                    let py_frame = Py::new(
+                        py,
+                        PyFrameState::new(frame.time, frame.dt, frame.frame_count),
+                    )?;
+                    callback.call1(py, (ctx, py_frame))?;
+                } else {
+                    callback.call1(py, (ctx,))?;
+                }
+                drain_callbacks();
+                Ok(())
+            })
         });
 
-        Self { engine: id }
+        if let Err(error) = result {
+            RUNNING_APP.with(|state| {
+                if let Some(state) = state.borrow_mut().as_mut() {
+                    state.callback_error = Some(error);
+                }
+            });
+        }
+    }
+}
+
+impl AppHandler for PythonHandler {
+    fn init(engine: &mut Engine, window: &dyn Window) -> Self {
+        let handler = Self {
+            engine: EngineId::new(),
+        };
+        handler.call_callback(engine, window, None);
+        handler
     }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
-        UPDATE_FN.with(|cell| {
-            let borrow = cell.borrow();
-            if let Some(ref update_fn) = *borrow {
-                crate::set_window_context(window);
+        self.call_callback(engine, window, Some(frame));
+    }
 
-                with_app_engine(self.engine, engine, || {
-                    Python::attach(|py| {
-                        let ctx = Py::new(py, PyEngine::new(self.engine)).unwrap();
-                        let py_frame = Py::new(
-                            py,
-                            PyFrameState::new(frame.time, frame.dt, frame.frame_count),
-                        )
-                        .unwrap();
-
-                        let result = update_fn.call1(py, (ctx, py_frame));
-
-                        if let Err(e) = result {
-                            e.print(py);
-                            // If update callback fails, we can't continue — exit immediately.
-                            // todo: make sure this is correct.
-                            std::process::exit(1);
-                        }
-
-                        drain_callbacks();
-                    })
-                });
-
-                crate::clear_window_context();
-            }
-        });
+    fn should_exit(&self) -> bool {
+        RUNNING_APP.with(|state| {
+            state
+                .borrow()
+                .as_ref()
+                .is_some_and(|state| state.callback_error.is_some())
+        })
     }
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
-        crate::advanced::render_engine_with_registered_post_passes(engine);
+        if !self.should_exit() {
+            crate::advanced::render_engine_with_registered_post_passes(engine);
+        }
     }
 }
 
@@ -209,20 +261,12 @@ impl PyApp {
         func
     }
 
-    /// Run the application (blocking).
+    /// Run the application until the window closes or a callback raises.
+    ///
+    /// Callback exceptions are re-raised after the event loop exits.
     fn run(&self, py: Python<'_>) -> PyResult<()> {
+        let _app_run = AppRunGuard::start(self, py)?;
         let settings = build_settings(&self.render_path, self.vsync, self.clustered_shading);
-
-        crate::advanced::clear_app_post_passes();
-
-        // Store callbacks in thread-locals so PythonHandler can access them.
-        if let Some(ref f) = self.init_fn {
-            INIT_FN.with(|cell| *cell.borrow_mut() = Some(f.clone_ref(py)));
-        }
-        if let Some(ref f) = self.update_fn {
-            UPDATE_FN.with(|cell| *cell.borrow_mut() = Some(f.clone_ref(py)));
-        }
-
         let title = self.title.clone();
 
         let result = py.detach(|| {
@@ -232,14 +276,17 @@ impl PyApp {
                 .run::<PythonHandler>()
         });
 
-        // Clean up thread-locals.
-        INIT_FN.with(|cell| *cell.borrow_mut() = None);
-        UPDATE_FN.with(|cell| *cell.borrow_mut() = None);
-        crate::advanced::clear_app_post_passes();
+        let callback_error = RUNNING_APP.with(|state| {
+            state
+                .borrow_mut()
+                .as_mut()
+                .and_then(|state| state.callback_error.take())
+        });
+        if let Some(error) = callback_error {
+            return Err(error);
+        }
 
-        result.map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Engine error: {e}"))
-        })
+        result.map_err(|e| PyRuntimeError::new_err(format!("Engine error: {e}")))
     }
 
     #[getter]
@@ -256,8 +303,9 @@ impl PyApp {
         &self.render_path
     }
     #[setter]
-    fn set_render_path(&mut self, val: String) {
-        self.render_path = val;
+    fn set_render_path(&mut self, val: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.render_path = crate::renderer::parse_render_path(val)?;
+        Ok(())
     }
 
     #[getter]
@@ -280,6 +328,7 @@ impl PyApp {
         self.vsync = val;
     }
 
+    /// Default RGBA background for scenes created by the callback's Engine.
     #[getter]
     fn get_clear_color(&self) -> [f32; 4] {
         self.clear_color

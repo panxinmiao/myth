@@ -117,9 +117,12 @@ impl PyAntiAliasing {
 
 /// A perspective projection camera.
 ///
+/// Perspective projection uses an infinite far plane. The `far` argument is
+/// retained for compatibility and does not affect the camera added to a scene.
+///
 /// Example:
 /// ```python
-/// cam = myth.PerspectiveCamera(fov=60.0, near=0.1, far=1000.0)
+/// cam = myth.PerspectiveCamera(fov=60.0, near=0.1)
 /// node = scene.add_camera(cam)
 /// node.position = [0, 2, 5]
 /// scene.active_camera = node
@@ -131,7 +134,11 @@ pub struct PyPerspectiveCamera {
     pub aspect: f32,
     pub near: f32,
     pub far: f32,
+    /// Initial position of the camera node.
+    #[pyo3(get, set)]
     pub position: [f32; 3],
+    /// Anti-aliasing configuration. Also available as `antialiasing`.
+    #[pyo3(get, set)]
     pub anti_aliasing: PyAntiAliasing,
 }
 
@@ -194,6 +201,7 @@ impl PyPerspectiveCamera {
         self.near = val;
     }
 
+    /// Legacy descriptor value. Perspective projection uses an infinite far plane.
     #[getter]
     fn get_far(&self) -> f32 {
         self.far
@@ -215,10 +223,20 @@ impl PyPerspectiveCamera {
 #[pyclass(name = "OrthographicCamera", from_py_object)]
 #[derive(Clone)]
 pub struct PyOrthographicCamera {
+    /// Orthographic view half-height.
+    #[pyo3(get, set)]
     pub size: f32,
+    /// Near clipping plane distance.
+    #[pyo3(get, set)]
     pub near: f32,
+    /// Far clipping plane distance.
+    #[pyo3(get, set)]
     pub far: f32,
+    /// Initial position of the camera node.
+    #[pyo3(get, set)]
     pub position: [f32; 3],
+    /// Anti-aliasing configuration. Also available as `antialiasing`.
+    #[pyo3(get, set)]
     pub anti_aliasing: PyAntiAliasing,
 }
 
@@ -323,6 +341,8 @@ impl PyPerspectiveCameraComponent {
         self.component.with_camera(|cam| cam.set_near(val))
     }
 
+    /// Distance hint for lighting and related render passes. The perspective
+    /// projection keeps its infinite far plane.
     #[getter]
     fn get_far(&self) -> PyResult<f32> {
         self.component.with_camera(|cam| cam.far())

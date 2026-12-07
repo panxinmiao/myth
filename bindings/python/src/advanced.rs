@@ -755,7 +755,21 @@ impl PyShaderMaterial {
         Ok(())
     }
 
-    fn set_map(&mut self, texture: &PyTextureHandle) -> PyResult<()> {
+    /// Set the color texture. `texture` is an alias for `tex`.
+    #[pyo3(signature = (tex=None, *, texture=None))]
+    fn set_map(
+        &mut self,
+        tex: Option<PyRef<'_, PyTextureHandle>>,
+        texture: Option<PyRef<'_, PyTextureHandle>>,
+    ) -> PyResult<()> {
+        let texture = match (tex, texture) {
+            (Some(texture), None) | (None, Some(texture)) => texture,
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "Provide one texture as `tex` or `texture`",
+                ));
+            }
+        };
         if let Some(material_handle) = self.handle {
             let handle = texture.handle_for(material_handle.engine)?;
             with_shader_runtime(material_handle, |runtime| runtime.set_map(Some(handle)))?;

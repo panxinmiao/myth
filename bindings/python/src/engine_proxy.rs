@@ -7,16 +7,22 @@ use crate::scene::PyScene;
 use crate::texture::{self, PyTextureHandle};
 use crate::{EngineId, SceneRef};
 use myth_engine::SceneExt;
+use myth_engine::math::Vec4;
+use myth_engine::scene::background::BackgroundMode;
 
 /// Engine context, available inside `@app.init` and `@app.update` callbacks.
 #[pyclass(name = "Engine")]
 pub struct PyEngine {
     engine: EngineId,
+    clear_color: Vec4,
 }
 
 impl PyEngine {
-    pub(crate) fn new(engine: EngineId) -> Self {
-        Self { engine }
+    pub(crate) fn new(engine: EngineId, clear_color: [f32; 4]) -> Self {
+        Self {
+            engine,
+            clear_color: Vec4::from_array(clear_color),
+        }
     }
 }
 
@@ -24,10 +30,17 @@ impl PyEngine {
 impl PyEngine {
     // ---- Scene Management ----
 
-    /// Create a new scene and set it as the active scene.
+    /// Create and activate a scene with the App's default RGBA background.
     fn create_scene(&self) -> PyResult<PyScene> {
-        self.engine
-            .with_engine(|engine| PyScene::new(SceneRef::create(self.engine, engine)))
+        self.engine.with_engine(|engine| {
+            let scene = SceneRef::create(self.engine, engine);
+            if let Some(scene) = engine.scene_manager.get_scene_mut(scene.handle) {
+                scene
+                    .background
+                    .set_mode(BackgroundMode::Color(self.clear_color));
+            }
+            PyScene::new(scene)
+        })
     }
 
     /// Get the currently active scene.

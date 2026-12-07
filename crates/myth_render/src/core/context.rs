@@ -548,6 +548,7 @@ impl WgpuContext {
 
         install_web_device_diagnostics(&device);
 
+        Self::validate_offscreen_dimensions(&device, width, height)?;
         let gpu_driven_capabilities = GpuDrivenCapabilities::capture(&adapter, &device);
 
         let view_format = target_format.unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb);
@@ -630,12 +631,7 @@ impl WgpuContext {
         width: u32,
         height: u32,
     ) -> Result<Self> {
-        let limit = self.device.limits().max_texture_dimension_2d;
-        if width == 0 || height == 0 || width > limit || height > limit {
-            return Err(Error::General(format!(
-                "Offscreen view dimensions must be between 1 and {limit}, got {width}x{height}"
-            )));
-        }
+        Self::validate_offscreen_dimensions(&self.device, width, height)?;
         let view_format = wgpu::TextureFormat::Rgba8UnormSrgb;
         Ok(Self {
             instance: None,
@@ -706,6 +702,16 @@ impl WgpuContext {
             pipeline_settings_version: 0,
             gpu_driven_capabilities,
         }
+    }
+
+    fn validate_offscreen_dimensions(device: &wgpu::Device, width: u32, height: u32) -> Result<()> {
+        let limit = device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > limit || height > limit {
+            return Err(Error::General(format!(
+                "Offscreen view dimensions must be between 1 and {limit}, got {width}x{height}"
+            )));
+        }
+        Ok(())
     }
 
     /// Creates the offscreen render target texture for headless mode.

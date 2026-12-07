@@ -1005,7 +1005,12 @@ impl<H: AppHandler> ApplicationHandler for AppRunner<H> {
             return;
         }
 
-        self.user_state = Some(H::init(&mut engine, window.as_ref()));
+        let user_state = H::init(&mut engine, window.as_ref());
+        if user_state.should_exit() {
+            event_loop.exit();
+            return;
+        }
+        self.user_state = Some(user_state);
         self.engine = Some(engine);
         self.synchronize_engine_lifecycle();
 

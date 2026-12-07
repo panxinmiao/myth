@@ -420,6 +420,7 @@ impl PyPhongMaterial {
         Ok(())
     }
 
+    #[pyo3(signature = (tex, scale=None))]
     fn set_normal_map(&mut self, tex: &PyTextureHandle, scale: Option<Vec<f32>>) -> PyResult<()> {
         let ns = match scale {
             Some(v) if v.len() >= 2 => [v[0], v[1]],
@@ -994,6 +995,7 @@ impl PyPhysicalMaterial {
         Ok(())
     }
 
+    #[pyo3(signature = (tex, scale=None))]
     fn set_normal_map(&mut self, tex: &PyTextureHandle, scale: Option<f32>) -> PyResult<()> {
         let s = scale.unwrap_or(1.0);
         if let Some(h) = self.handle {

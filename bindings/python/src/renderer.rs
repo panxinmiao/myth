@@ -427,9 +427,22 @@ impl PyMythRenderer {
     /// Notify the renderer that the window has been resized.
     ///
     /// Call this from the host GUI library's resize callback.
+    /// A zero width or height pauses rendering until the next nonzero size.
     #[pyo3(signature = (width, height))]
     fn resize(&mut self, width: u32, height: u32) -> PyResult<()> {
         let mut engine = self.engine_mut()?;
+        if width > 0
+            && height > 0
+            && engine.renderer.is_headless()
+            && let Some(device) = engine.renderer.device()
+        {
+            let limit = device.limits().max_texture_dimension_2d;
+            if width > limit || height > limit {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Offscreen view dimensions must be between 1 and {limit}, got {width}x{height}"
+                )));
+            }
+        }
         engine.resize(width, height);
         Ok(())
     }
@@ -694,8 +707,8 @@ impl PyMythRenderer {
     /// and GPU readback.
     ///
     /// Args:
-    ///     width: Render target width in pixels.
-    ///     height: Render target height in pixels.
+    ///     width: Positive render target width in pixels.
+    ///     height: Positive render target height in pixels.
     ///     format: Pixel format string (``"rgba8"`` or ``"rgba16float"``).
     ///         Defaults to ``"rgba8"``.
     #[pyo3(signature = (width, height, format=None))]
@@ -704,6 +717,11 @@ impl PyMythRenderer {
             return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
                 "Renderer already initialized",
             ));
+        }
+        if width == 0 || height == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Offscreen view dimensions must be positive, got {width}x{height}"
+            )));
         }
 
         let target_format = match format {

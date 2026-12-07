@@ -85,7 +85,7 @@ app = myth.App(
 | render_path | str | RenderPath | 未显式设置时默认走基础路径 |
 | clustered_shading | str | ClusteredShadingMode | 控制普通 forward 与 clustered 路由 |
 | vsync | bool | 呈现同步开关 |
-| clear_color | ColorInput | 包装层清屏颜色；可见背景通常用 scene.set_background_color(...) 设置 |
+| `clear_color` | RGBA 序列 | 该 `App` 创建新场景时的默认背景色，可通过 `scene.set_background_color(...)` 覆盖 |
 
 装饰器工作流：
 
@@ -101,7 +101,8 @@ def on_update(ctx: myth.Engine, frame: myth.FrameState) -> None:
 app.run()
 ```
 
-Engine 上下文只在 @app.init 与 @app.update 回调中有效。
+`Engine` 上下文在 `@app.init` 和 `@app.update` 回调期间有效。回调抛出异常时，
+`app.run()` 会关闭窗口，再带着原有回溯重新抛出异常。
 
 ---
 
@@ -378,6 +379,9 @@ Object3D 是场景节点句柄，包含变换助手和可选的类型化组件�
 - OrthographicCamera
 - AntiAliasing
 
+`PerspectiveCamera` 使用无限远平面，仍接受旧版 `far` 参数以兼容现有调用。
+`OrthographicCamera.far` 用于设置远裁剪面。
+
 ### 灯光类型
 
 - DirectionalLight
@@ -519,6 +523,10 @@ Engine.input 和 Renderer.input 暴露输入状态代理。在外部窗口模式
 ## ReadbackStream
 
 ReadbackStream 是高吞吐离屏回读的专家接口。
+
+`Renderer.init_headless()` 要求宽高为正且不超过 GPU 设备上限。读回流的输出尺寸和
+像素格式在创建时确定。调整尺寸后，用 `flush(renderer)` 取完已提交的帧，再为新尺寸
+创建读回流。
 
 创建方式：
 

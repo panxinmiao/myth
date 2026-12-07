@@ -6,7 +6,7 @@ These stubs provide IDE autocompletion and type checking support.
 
 from __future__ import annotations
 
-from typing import ClassVar, Callable, Optional, Sequence, Union
+from typing import ClassVar, Callable, Optional, Sequence, Union, overload
 
 # ============================================================================
 # Type Aliases
@@ -90,21 +90,36 @@ class App:
     """
 
     title: str
-    render_path: Union[str, RenderPath]
-    """Render path: ``RenderPath.BASIC`` (forward LDR+MSAA) or ``RenderPath.HIGH_FIDELITY`` (HDR+post-processing). Also accepts legacy strings."""
-    clustered_shading: Union[str, ClusteredShadingMode]
-    """Clustered shading routing mode. Accepts a ``ClusteredShadingMode`` object or legacy strings such as ``'auto'`` and ``'force_off'``."""
     vsync: bool
-    clear_color: ColorInput
-    """Clear color as ``[r, g, b, a]``."""
+
+    @property
+    def render_path(self) -> str:
+        """Selected render path name."""
+        ...
+    @render_path.setter
+    def render_path(self, val: Union[str, RenderPath]) -> None: ...
+
+    @property
+    def clustered_shading(self) -> ClusteredShadingMode:
+        """Clustered shading routing mode."""
+        ...
+    @clustered_shading.setter
+    def clustered_shading(self, val: Union[str, ClusteredShadingMode]) -> None: ...
+
+    @property
+    def clear_color(self) -> list[float]:
+        """Default background color ``[r, g, b, a]`` for scenes created by this App."""
+        ...
+    @clear_color.setter
+    def clear_color(self, val: Vec4Input) -> None: ...
 
     def __init__(
         self,
         title: str = "Myth Engine",
-        render_path: Union[str, RenderPath] = ...,
+        render_path: Optional[Union[str, RenderPath]] = None,
         vsync: bool = True,
-        clustered_shading: Union[str, ClusteredShadingMode] = ...,
-        clear_color: ColorInput = ...,
+        clustered_shading: Optional[Union[str, ClusteredShadingMode]] = None,
+        clear_color: Vec4Input = ...,
     ) -> None: ...
     def init(self, func: Callable[[Engine], None]) -> Callable[[Engine], None]:
         """Register an init callback. Typically used as a decorator ``@app.init``."""
@@ -117,7 +132,7 @@ class App:
         ...
 
     def run(self) -> None:
-        """Run the application (blocking). Starts the main event loop."""
+        """Run the event loop and re-raise any exception from an App callback."""
         ...
 
 # ============================================================================
@@ -149,15 +164,20 @@ class Renderer:
         renderer.dispose()
     """
 
-    render_path: Union[str, RenderPath]
-    vsync: bool
-    clustered_shading: Union[str, ClusteredShadingMode]
+    @property
+    def render_path(self) -> str: ...
+    @property
+    def vsync(self) -> bool: ...
+    @property
+    def clustered_shading(self) -> ClusteredShadingMode: ...
+    @clustered_shading.setter
+    def clustered_shading(self, val: Union[str, ClusteredShadingMode]) -> None: ...
 
     def __init__(
         self,
-        render_path: Union[str, RenderPath] = ...,
+        render_path: Optional[Union[str, RenderPath]] = None,
         vsync: bool = True,
-        clustered_shading: Union[str, ClusteredShadingMode] = ...,
+        clustered_shading: Optional[Union[str, ClusteredShadingMode]] = None,
     ) -> None: ...
     def init_with_handle(
         self,
@@ -178,7 +198,7 @@ class Renderer:
         ...
 
     def resize(self, width: int, height: int) -> None:
-        """Notify the renderer that the window has been resized."""
+        """Resize the output. Zero pauses rendering until a nonzero resize."""
         ...
 
     def update(self, dt: Optional[float] = None) -> None:
@@ -294,10 +314,14 @@ class Renderer:
         GPU readback.
 
         Args:
-            width: Render target width in pixels.
-            height: Render target height in pixels.
+            width: Positive render target width in pixels.
+            height: Positive render target height in pixels.
             format: Pixel format — ``'rgba8'`` (default) or ``'rgba16float'``
                 / ``'rgba16'`` / ``'hdr'`` for HDR readback.
+
+        Raises:
+            ValueError: If a dimension is zero or the format is unsupported.
+            RuntimeError: If initialization fails, including dimensions above the device limit.
         """
         ...
 
@@ -409,8 +433,10 @@ class FullscreenPostPass:
         enabled: Whether the pass is active.
     """
 
-    name: str
-    shader_name: str
+    @property
+    def name(self) -> str: ...
+    @property
+    def shader_name(self) -> str: ...
     enabled: bool
 
     def __init__(
@@ -431,6 +457,8 @@ class ReadbackStream:
     Created via :meth:`Renderer.create_readback_stream`. Use
     :meth:`try_submit` for real-time streaming (frame drops OK) or
     :meth:`submit_blocking` for offline recording (zero frame loss).
+    Each stream matches the output size and pixel format at creation. If the
+    output changes, flush pending frames and create a new stream.
 
     Example (real-time)::
 
@@ -493,13 +521,11 @@ class ReadbackStream:
             renderer: The :class:`Renderer` that owns the headless texture.
 
         Raises:
-            RuntimeError: If the ring buffer is full.
+            RuntimeError: If the ring buffer is full or the source differs in size or format.
         """
         ...
 
-    def submit_blocking(
-        self, renderer: Renderer, max_stash_size: int = 64
-    ) -> None:
+    def submit_blocking(self, renderer: Renderer) -> None:
         """Submit a copy, blocking when the ring buffer is full.
 
         The GIL is released during the blocking wait so other threads
@@ -507,10 +533,10 @@ class ReadbackStream:
 
         Args:
             renderer: The :class:`Renderer` that owns the headless texture.
-            max_stash_size: Maximum stashed frames before error (default 64).
 
         Raises:
-            RuntimeError: If the stash exceeds *max_stash_size*.
+            RuntimeError: If the source differs in size or format, or the stash reaches
+                the ``max_stash_size`` passed to ``Renderer.create_readback_stream()``.
         """
         ...
 
@@ -956,7 +982,7 @@ class PerspectiveCameraComponent:
     near: float
     """Near clipping plane distance."""
     far: float
-    """Far clipping plane distance."""
+    """Range hint for renderer effects. The perspective projection has no finite far plane."""
     antialiasing: AntiAliasing
     """Anti-aliasing configuration."""
 
@@ -1474,12 +1500,27 @@ class ShaderMaterial:
         depth_test: Whether to test depth.
     """
 
-    shader_name: str
-    shader_mode: str
-    base_color: list[float]
-    accent_color: list[float]
-    edge_color: list[float]
-    emissive_color: list[float]
+    @property
+    def shader_name(self) -> str: ...
+    @property
+    def shader_mode(self) -> str: ...
+    @property
+    def base_color(self) -> list[float]: ...
+    @base_color.setter
+    def base_color(self, value: ColorInput) -> None: ...
+    @property
+    def accent_color(self) -> list[float]: ...
+    @accent_color.setter
+    def accent_color(self, value: ColorInput) -> None: ...
+    @property
+    def edge_color(self) -> list[float]: ...
+    @edge_color.setter
+    def edge_color(self, value: ColorInput) -> None: ...
+    @property
+    def emissive_color(self) -> list[float]: ...
+    @emissive_color.setter
+    def emissive_color(self, value: ColorInput) -> None: ...
+
     opacity: float
     alpha_test: float
     params0: list[float]
@@ -1504,9 +1545,12 @@ class ShaderMaterial:
         depth_test: bool = True,
     ) -> None: ...
 
+    @overload
     def set_map(self, tex: TextureHandle) -> None:
         """Set the optional color texture used as ``t_map`` / ``s_map``."""
         ...
+    @overload
+    def set_map(self, *, texture: TextureHandle) -> None: ...
 
     def clear_map(self) -> None:
         """Remove the optional ``map`` texture binding."""
@@ -1724,7 +1768,8 @@ class PerspectiveCamera:
     Args:
         fov: Vertical field of view in degrees.
         near: Near clipping plane distance.
-        far: Far clipping plane distance.
+        far: Legacy parameter retained for compatibility. The perspective
+            projection uses an infinite far plane.
         aspect: Width / height aspect ratio. ``0`` (default) = auto-detect from renderer size.
         position: Initial camera position ``[x, y, z]``.
     """
@@ -1733,8 +1778,13 @@ class PerspectiveCamera:
     aspect: float
     near: float
     far: float
-    position: list[float]
     anti_aliasing: AntiAliasing
+    antialiasing: AntiAliasing
+
+    @property
+    def position(self) -> list[float]: ...
+    @position.setter
+    def position(self, val: Vec3Input) -> None: ...
 
     def __init__(
         self,
@@ -1742,7 +1792,7 @@ class PerspectiveCamera:
         near: float = 0.1,
         far: float = 1000.0,
         aspect: float = 0.0,
-        position: list[float] = ...,
+        position: Vec3Input = ...,
         anti_aliasing: Optional[AntiAliasing] = None,
     ) -> None: ...
 
@@ -1750,7 +1800,7 @@ class OrthographicCamera:
     """An orthographic projection camera.
 
     Args:
-        size: Orthographic view height.
+        size: Orthographic view half-height.
         near: Near clipping plane distance.
         far: Far clipping plane distance.
         position: Initial camera position ``[x, y, z]``.
@@ -1759,15 +1809,20 @@ class OrthographicCamera:
     size: float
     near: float
     far: float
-    position: list[float]
     anti_aliasing: AntiAliasing
+    antialiasing: AntiAliasing
+
+    @property
+    def position(self) -> list[float]: ...
+    @position.setter
+    def position(self, val: Vec3Input) -> None: ...
 
     def __init__(
         self,
         size: float = 10.0,
         near: float = 0.1,
         far: float = 1000.0,
-        position: list[float] = ...,
+        position: Vec3Input = ...,
         anti_aliasing: Optional[AntiAliasing] = None,
     ) -> None: ...
 

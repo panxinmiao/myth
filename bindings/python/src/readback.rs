@@ -30,7 +30,8 @@ use myth_engine::render::core::ReadbackStream;
 /// a reusable ``bytearray``).
 ///
 /// At the end of a session, call :meth:`flush` to drain remaining
-/// in-flight frames.
+/// in-flight frames. After resizing the render target, flush the old stream
+/// and create a new one for the new dimensions.
 ///
 /// Example (real-time)::
 ///
@@ -94,8 +95,9 @@ impl PyReadbackStream {
     ///     renderer: The :class:`Renderer` that owns the headless texture.
     ///
     /// Raises:
-    ///     RuntimeError: If the ring buffer is full (all slots in-flight).
-    ///         Drain frames with :meth:`try_recv` or :meth:`flush` first.
+    ///     RuntimeError: If the render target no longer matches this stream,
+    ///         or the ring buffer is full. Drain a full ring with
+    ///         :meth:`try_recv` or :meth:`flush` first.
     fn try_submit(&mut self, renderer: &crate::renderer::PyMythRenderer) -> PyResult<()> {
         self.engine
             .require_owner(renderer.engine_id()?, "Readback stream")?;
@@ -128,7 +130,8 @@ impl PyReadbackStream {
     ///     renderer: The :class:`Renderer` that owns the headless texture.
     ///
     /// Raises:
-    ///     RuntimeError: If the stash exceeds *max_stash_size*.
+    ///     RuntimeError: If the render target no longer matches this stream,
+    ///         or the stash exceeds the limit set by `create_readback_stream()`.
     #[pyo3(signature = (renderer))]
     fn submit_blocking(
         &mut self,
