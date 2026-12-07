@@ -1253,6 +1253,9 @@ impl Scene {
             }
         }
         self.root_nodes.retain(|handle| !removed.contains(handle));
+        self.active_camera = self
+            .active_camera
+            .filter(|handle| !removed.contains(handle));
 
         for &node_handle in to_remove {
             #[cfg(feature = "terrain")]

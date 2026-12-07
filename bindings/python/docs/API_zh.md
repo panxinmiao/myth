@@ -13,7 +13,7 @@
 | myth.App | 内置窗口和事件循环 |
 | myth.Renderer | 外部窗口或 headless 渲染入口 |
 | myth.Engine | 回调期间可用的引擎代理 |
-| myth.Scene | 当前活动场景的创建与设置入口 |
+| myth.Scene | 场景及其设置的句柄 |
 | myth.Object3D | 带变换助手的场景节点句柄 |
 | myth.TextureHandle | 纹理句柄，也用于动态纹理更新 |
 | myth.ReadbackStream | 高吞吐 headless 回读流 |
@@ -139,6 +139,8 @@ renderer = myth.Renderer(
 
 - create_scene()
 - active_scene()
+- set_active_scene(scene)
+- remove_scene(scene)
 - load_texture(...)
 - create_dynamic_texture(...)
 - load_hdr_texture(...)
@@ -183,6 +185,8 @@ Engine 是传入 App 回调的代理对象。
 | --- | --- |
 | create_scene() | 创建并激活一个场景 |
 | active_scene() | 获取当前活动场景 |
+| set_active_scene(scene) | 激活当前引擎中已有的场景 |
+| remove_scene(scene) | 移除场景并使该场景和节点句柄失效 |
 | load_texture(path, color_space="srgb", generate_mipmaps=True) | 加载普通图像纹理 |
 | create_dynamic_texture(name, width, height, data, color_space="srgb", generate_mipmaps=False) | 创建可更新的 RGBA 动态纹理 |
 | load_hdr_texture(path) | 加载 HDR 环境纹理 |
@@ -220,22 +224,32 @@ FrameState 会传给 @app.update。
 `Object3D` 和组件仍然访问原来的场景。传给 `attach()` 的父、子节点以及赋给
 `active_camera` 的节点都必须属于接收操作的场景。
 
-同一个 `Engine` 或 `Renderer` 的场景可以共享几何体、材质、纹理和高斯资产。几何体与
-材质描述对象在首次传给 `add_mesh()` 时绑定到所属引擎。每个渲染器需要独立创建这些描述
-对象并加载资产。调用 `dispose()` 后，该渲染器此前创建的句柄会失效。
+用 `set_active_scene(scene)` 可以切回已有场景。移除活动场景后，`active_scene()` 返回
+`None`，直到激活其他场景。访问已移除的场景或节点会抛出 `ReferenceError`，跨引擎传入场景
+会抛出 `ValueError`。
+
+同一个 `Engine` 或 `Renderer` 的场景可以共享几何体、材质、纹理和高斯资产。移除场景后，
+其他场景仍可使用这些引擎资产。几何体与材质描述对象在首次传给 `add_mesh()` 时绑定到所属
+引擎。每个渲染器需要独立创建这些描述对象并加载资产。调用 `dispose()` 后，该渲染器此前
+创建的句柄会失效。
 
 ### 核心节点创建
 
 | 方法 | 返回值 |
 | --- | --- |
+| create_node(name=None) | 用于分组或变换的空根节点 Object3D |
 | add_mesh(geometry, material) | Object3D |
 | add_camera(camera) | Object3D |
 | add_light(light) | Object3D |
 | add_gaussian_asset(name, asset) | Object3D |
 | attach(child, parent) | None |
+| remove_node(node) | None |
 | find_node_by_name(name) | Object3D | None |
 
 ### 活动相机
+
+`remove_node(node)` 会移除整个子树。如果子树中有活动相机，相机选择会被清空。也可以通过
+`scene.active_camera = None` 手动清空选择。
 
 ```python
 scene.active_camera = camera_node

@@ -13,7 +13,7 @@ Use this document together with [UserGuide.md](UserGuide.md) when you want pract
 | `myth.App` | Built-in window + event loop |
 | `myth.Renderer` | External-window or headless renderer |
 | `myth.Engine` | Callback-time engine proxy |
-| `myth.Scene` | Active-scene proxy for scene creation and settings |
+| `myth.Scene` | Handle to a scene and its settings |
 | `myth.Object3D` | Scene node handle with transform helpers |
 | `myth.TextureHandle` | Opaque texture handle, including dynamic updates |
 | `myth.ReadbackStream` | High-throughput headless readback |
@@ -140,6 +140,8 @@ Scene and asset methods mirrored from `Engine`:
 
 - `create_scene()`
 - `active_scene()`
+- `set_active_scene(scene)`
+- `remove_scene(scene)`
 - `load_texture(...)`
 - `create_dynamic_texture(...)`
 - `load_hdr_texture(...)`
@@ -184,6 +186,8 @@ Primary methods:
 | --- | --- |
 | `create_scene()` | Create and activate a scene |
 | `active_scene()` | Get the current scene proxy |
+| `set_active_scene(scene)` | Activate an existing scene in this engine |
+| `remove_scene(scene)` | Remove a scene and invalidate its scene and node handles |
 | `load_texture(path, color_space="srgb", generate_mipmaps=True)` | Load an image texture |
 | `create_dynamic_texture(name, width, height, data, color_space="srgb", generate_mipmaps=False)` | Create a mutable RGBA texture |
 | `load_hdr_texture(path)` | Load an HDR environment texture |
@@ -224,23 +228,35 @@ handles, and their components stay bound to that scene when the active scene cha
 Parent and child nodes passed to `attach()` and the node assigned to `active_camera`
 must belong to the receiving scene.
 
+Use `set_active_scene(scene)` to switch back to an existing scene. Removing the
+active scene leaves `active_scene()` as `None` until another scene is activated.
+Using a removed scene or node raises `ReferenceError`; passing a scene to a
+different engine raises `ValueError`.
+
 Scenes in one `Engine` or `Renderer` can share its geometry, materials, textures,
-and Gaussian assets. Geometry and material descriptors bind to the engine when
-first used by `add_mesh()`. Create separate descriptors and load assets separately
-for each renderer. Disposing a renderer invalidates the handles it created.
+and Gaussian assets. These assets belong to the engine and can be reused after a
+scene is removed. Geometry and material descriptors bind to the engine when first
+used by `add_mesh()`. Create separate descriptors and load assets separately for
+each renderer. Disposing a renderer invalidates the handles it created.
 
 ### Core node creation
 
 | Method | Returns |
 | --- | --- |
+| `create_node(name=None)` | Empty root `Object3D` for grouping or transforms |
 | `add_mesh(geometry, material)` | `Object3D` |
 | `add_camera(camera)` | `Object3D` |
 | `add_light(light)` | `Object3D` |
 | `add_gaussian_asset(name, asset)` | `Object3D` |
 | `attach(child, parent)` | `None` |
+| `remove_node(node)` | `None` |
 | `find_node_by_name(name)` | `Object3D | None` |
 
 ### Active camera
+
+`remove_node(node)` removes the entire subtree. If it contains the active camera,
+the selection becomes `None`. Assign `scene.active_camera = None` to clear the
+selection manually.
 
 ```python
 scene.active_camera = camera_node

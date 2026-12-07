@@ -223,6 +223,14 @@ class Renderer:
         """Get the currently active scene."""
         ...
 
+    def set_active_scene(self, scene: Scene) -> None:
+        """Activate an existing scene owned by this renderer."""
+        ...
+
+    def remove_scene(self, scene: Scene) -> None:
+        """Remove a scene and invalidate its handles. Removing the active scene clears it."""
+        ...
+
     def load_texture(
         self, path: str, color_space: str = "srgb", generate_mipmaps: bool = True
     ) -> TextureHandle: ...
@@ -606,6 +614,14 @@ class Engine:
         """Get the currently active scene, or ``None`` if none exists."""
         ...
 
+    def set_active_scene(self, scene: Scene) -> None:
+        """Activate an existing scene owned by this engine."""
+        ...
+
+    def remove_scene(self, scene: Scene) -> None:
+        """Remove a scene and invalidate its handles. Removing the active scene clears it."""
+        ...
+
     def load_texture(
         self,
         path: str,
@@ -707,7 +723,15 @@ class Scene:
     """
 
     active_camera: Optional[Object3D]
-    """The currently active camera node. Set this to render from a specific camera."""
+    """The active camera node. Assign ``None`` to clear the selection."""
+
+    def create_node(self, name: Optional[str] = None) -> Object3D:
+        """Create an empty root node, for example to group objects under one transform."""
+        ...
+
+    def remove_node(self, node: Object3D) -> None:
+        """Remove a node and its descendants. Clear the active camera if deleted."""
+        ...
 
     def add_mesh(
         self,

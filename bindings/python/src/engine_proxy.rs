@@ -34,19 +34,28 @@ impl PyEngine {
     fn create_scene(&self) -> PyResult<PyScene> {
         self.engine.with_engine(|engine| {
             let scene = SceneRef::create(self.engine, engine);
-            if let Some(scene) = engine.scene_manager.get_scene_mut(scene.handle) {
-                scene
-                    .background
-                    .set_mode(BackgroundMode::Color(self.clear_color));
-            }
-            PyScene::new(scene)
-        })
+            scene
+                .get_mut(&mut engine.scene_manager)?
+                .background
+                .set_mode(BackgroundMode::Color(self.clear_color));
+            Ok(PyScene::new(scene))
+        })?
     }
 
     /// Get the currently active scene.
     fn active_scene(&self) -> PyResult<Option<PyScene>> {
         self.engine
             .with_engine(|engine| SceneRef::active(self.engine, engine).map(PyScene::new))
+    }
+
+    /// Activate an existing scene owned by this engine.
+    fn set_active_scene(&self, scene: &PyScene) -> PyResult<()> {
+        scene.scene.set_active_for(self.engine)
+    }
+
+    /// Remove a scene and invalidate its handles. Removing the active scene clears it.
+    fn remove_scene(&self, scene: &PyScene) -> PyResult<()> {
+        scene.scene.remove_from(self.engine)
     }
 
     // ---- Asset Loading ----
@@ -223,10 +232,7 @@ pub(crate) fn load_gltf(id: EngineId, path: &str) -> PyResult<crate::scene::PyOb
             .ok_or_else(|| PyRuntimeError::new_err("No active scene"))?;
         let prefab = myth_engine::assets::GltfLoader::load(path, engine.assets.clone())
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to load glTF '{path}': {e}")))?;
-        let scene = engine
-            .scene_manager
-            .get_scene_mut(scene_ref.handle)
-            .ok_or_else(|| PyRuntimeError::new_err("No active scene"))?;
+        let scene = scene_ref.get_mut(&mut engine.scene_manager)?;
         Ok(crate::scene::PyObject3D::from_handle(
             scene_ref,
             scene.instantiate(&prefab),

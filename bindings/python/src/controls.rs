@@ -1,7 +1,6 @@
 //! OrbitControls — Three.js-style orbit camera controller.
 
 use myth_engine::math::Vec3;
-use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 use crate::scene::PyObject3D;
@@ -36,10 +35,7 @@ impl PyOrbitControls {
     fn update(&mut self, camera: &PyObject3D, dt: f32) -> PyResult<()> {
         let node = camera.node;
         node.scene.engine.with_engine(|engine| {
-            let scene = engine
-                .scene_manager
-                .get_scene_mut(node.scene.handle)
-                .ok_or_else(|| PyRuntimeError::new_err("Scene is no longer available"))?;
+            let scene = node.scene.get_mut(&mut engine.scene_manager)?;
             let fov = scene
                 .camera(node.handle)
                 .map_or(60.0_f32.to_radians(), |camera| camera.fov());
@@ -58,10 +54,7 @@ impl PyOrbitControls {
     fn fit(&mut self, node: &PyObject3D) -> PyResult<()> {
         let node = node.node;
         node.scene.engine.with_engine(|engine| {
-            let scene = engine
-                .scene_manager
-                .get_scene_mut(node.scene.handle)
-                .ok_or_else(|| PyRuntimeError::new_err("Scene is no longer available"))?;
+            let scene = node.scene.get_mut(&mut engine.scene_manager)?;
             node.validate(scene)?;
             scene.update_subtree(node.handle);
             if let Some(bbox) = scene.subtree_world_bounds(node.handle, &engine.assets) {

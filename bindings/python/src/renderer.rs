@@ -500,6 +500,16 @@ impl PyMythRenderer {
         Ok(SceneRef::active(id, &*self.engine_ref()?).map(crate::scene::PyScene::new))
     }
 
+    /// Activate an existing scene owned by this renderer.
+    fn set_active_scene(&self, scene: &crate::scene::PyScene) -> PyResult<()> {
+        scene.scene.set_active_for(self.engine_id()?)
+    }
+
+    /// Remove a scene and invalidate its handles. Removing the active scene clears it.
+    fn remove_scene(&self, scene: &crate::scene::PyScene) -> PyResult<()> {
+        scene.scene.remove_from(self.engine_id()?)
+    }
+
     /// Load a 2D texture from a file path.
     #[pyo3(signature = (path, color_space="srgb", generate_mipmaps=true))]
     fn load_texture(

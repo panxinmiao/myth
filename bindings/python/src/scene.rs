@@ -5,7 +5,7 @@ use myth_engine::math::{Quat, Vec3};
 use myth_engine::resources::tone_mapping::AgxLook;
 use myth_engine::resources::{SsgiQuality, SsrQuality};
 use myth_engine::{NodeHandle, Scene, Transform};
-use pyo3::exceptions::{PyReferenceError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyReferenceError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use myth_engine::ToneMappingMode;
@@ -92,6 +92,7 @@ impl PyScene {
         geometry: &Bound<'_, PyAny>,
         material: &Bound<'_, PyAny>,
     ) -> PyResult<PyObject3D> {
+        self.scene.with_scene(|_| ())?;
         let (geo_h, mat_h) = {
             let _current = self.scene.engine.make_current();
             (
@@ -100,16 +101,13 @@ impl PyScene {
             )
         };
         let handle = self.scene.engine.with_engine(|engine| {
+            let scene = self.scene.get_mut(&mut engine.scene_manager)?;
             if !engine.assets.geometries.is_loaded(geo_h) {
                 return Err(PyReferenceError::new_err("Geometry is no longer available"));
             }
             if !engine.assets.materials.is_loaded(mat_h) {
                 return Err(PyReferenceError::new_err("Material is no longer available"));
             }
-            let scene = engine
-                .scene_manager
-                .get_scene_mut(self.scene.handle)
-                .ok_or_else(|| PyRuntimeError::new_err("Scene is no longer available"))?;
             Ok(scene.add_mesh(Mesh::new(geo_h, mat_h)))
         })??;
         Ok(PyObject3D::from_handle(self.scene, handle))
@@ -228,6 +226,25 @@ impl PyScene {
     // Hierarchy
     // ----------------------------------------------------------------
 
+    /// Create an empty root node, optionally with a name.
+    #[pyo3(signature = (name=None))]
+    fn create_node(&self, name: Option<&str>) -> PyResult<PyObject3D> {
+        let handle = self.scene.with_scene(|scene| {
+            let handle = scene.add_node(Node::new());
+            if let Some(name) = name {
+                scene.set_name(handle, name);
+            }
+            handle
+        })?;
+        Ok(PyObject3D::from_handle(self.scene, handle))
+    }
+
+    /// Remove a node and all its descendants from this scene.
+    fn remove_node(&self, node: &PyObject3D) -> PyResult<()> {
+        let handle = node.handle_for(self.scene)?;
+        self.scene.with_scene(|scene| scene.remove_node(handle))
+    }
+
     /// Attach a child node to a parent node.
     fn attach(&self, child: &PyObject3D, parent: &PyObject3D) -> PyResult<()> {
         let child = child.handle_for(self.scene)?;
@@ -249,15 +266,15 @@ impl PyScene {
     // Active Camera
     // ----------------------------------------------------------------
 
-    /// Set the active camera for rendering.
+    /// Set the active camera for rendering, or pass `None` to clear it.
     #[setter]
-    fn set_active_camera(&self, cam: &PyObject3D) -> PyResult<()> {
-        let handle = cam.handle_for(self.scene)?;
+    fn set_active_camera(&self, cam: Option<PyRef<'_, PyObject3D>>) -> PyResult<()> {
+        let handle = cam.map(|cam| cam.handle_for(self.scene)).transpose()?;
         self.scene.with_scene(|scene| {
-            if scene.camera(handle).is_none() {
+            if handle.is_some_and(|handle| scene.camera(handle).is_none()) {
                 return Err(PyTypeError::new_err("Object3D has no camera component"));
             }
-            scene.active_camera = Some(handle);
+            scene.active_camera = handle;
             Ok(())
         })?
     }

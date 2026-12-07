@@ -77,6 +77,14 @@ app.run()
 
 `App` 和 `Renderer` 默认使用 `RenderPath.BASIC`。需要 HDR 后处理、屏幕空间效果或 3D 高斯溅射时，使用 `RenderPath.HIGH_FIDELITY`。
 
+## 管理场景和节点
+
+`Renderer` 和 `App` 回调传入的 `Engine` 都会激活 `create_scene()` 创建的场景。保留返回的
+`Scene`，就能用 `set_active_scene(scene)` 切回该场景。用完后可调用 `remove_scene(scene)`。
+
+用 `scene.create_node("group")` 创建空根节点，再用 `scene.attach(child, group)` 将物体
+置于同一个父节点下，一起变换。`scene.remove_node(group)` 会删除整棵子树。
+
 ## 录制离屏输出
 
 每个录制会话对应一种输出尺寸和像素格式。首次录制前创建场景并指定活动相机。若渲染器安装了全屏后期 pass，录制的图像包含该效果。

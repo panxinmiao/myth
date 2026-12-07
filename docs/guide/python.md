@@ -77,6 +77,16 @@ app.run()
 
 `App` and `Renderer` default to `RenderPath.BASIC`. Select `RenderPath.HIGH_FIDELITY` for HDR post-processing, screen-space effects or 3D Gaussian splatting.
 
+## Manage scenes and nodes
+
+`Renderer` and the `Engine` passed to `App` callbacks both activate each scene
+created by `create_scene()`. Keep the returned `Scene` to switch back with
+`set_active_scene(scene)`. Call `remove_scene(scene)` when you no longer need it.
+
+Use `scene.create_node("group")` to create an empty root and
+`scene.attach(child, group)` to group objects under its transform. Calling
+`scene.remove_node(group)` removes the whole subtree.
+
 ## Record headless output
 
 Use one recording session per output size and pixel format. Create a scene and set its active camera before the first capture. If you have installed a fullscreen post pass on the renderer, the recorded image includes the effect.

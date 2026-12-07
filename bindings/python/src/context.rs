@@ -5,9 +5,9 @@ use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use myth_engine::assets::SceneHandle;
+use myth_engine::assets::{SceneHandle, SceneManager};
 use myth_engine::{Engine, Scene};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyReferenceError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 thread_local! {
@@ -173,15 +173,44 @@ impl SceneRef {
             .map(|handle| Self { engine: id, handle })
     }
 
+    pub(crate) fn get_mut(self, manager: &mut SceneManager) -> PyResult<&mut Scene> {
+        manager
+            .get_scene_mut(self.handle)
+            .ok_or_else(scene_unavailable)
+    }
+
     pub(crate) fn with_scene<R>(self, f: impl FnOnce(&mut Scene) -> R) -> PyResult<R> {
-        self.engine.with_engine(|engine| {
-            let scene = engine
-                .scene_manager
-                .get_scene_mut(self.handle)
-                .ok_or_else(|| PyRuntimeError::new_err("Scene is no longer available"))?;
-            Ok(f(scene))
+        self.engine
+            .with_engine(|engine| self.get_mut(&mut engine.scene_manager).map(f))?
+    }
+
+    pub(crate) fn set_active_for(self, engine: EngineId) -> PyResult<()> {
+        self.with_manager_for(engine, SceneManager::set_active)
+    }
+
+    pub(crate) fn remove_from(self, engine: EngineId) -> PyResult<()> {
+        self.with_manager_for(engine, SceneManager::remove_scene)
+    }
+
+    fn with_manager_for(
+        self,
+        engine: EngineId,
+        f: impl FnOnce(&mut SceneManager, SceneHandle),
+    ) -> PyResult<()> {
+        self.engine.require_owner(engine, "Scene")?;
+        engine.with_engine(|engine| {
+            let manager = &mut engine.scene_manager;
+            if manager.get_scene(self.handle).is_none() {
+                return Err(scene_unavailable());
+            }
+            f(manager, self.handle);
+            Ok(())
         })?
     }
+}
+
+fn scene_unavailable() -> PyErr {
+    PyReferenceError::new_err("Scene is no longer available")
 }
 
 fn engine_unavailable() -> PyErr {
