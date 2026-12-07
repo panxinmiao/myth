@@ -3,7 +3,7 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyByteArray, PyByteArrayMethods, PyBytes, PyBytesMethods};
 
-use crate::with_engine;
+use crate::EngineId;
 
 pub(crate) fn parse_color_space(color_space: &str) -> myth_engine::ColorSpace {
     match color_space {
@@ -38,7 +38,7 @@ pub(crate) fn with_u8_buffer<R>(
 }
 
 pub(crate) fn create_dynamic_texture_for_engine(
-    engine: &mut myth_engine::Engine,
+    id: EngineId,
     name: &str,
     width: u32,
     height: u32,
@@ -48,9 +48,8 @@ pub(crate) fn create_dynamic_texture_for_engine(
 ) -> PyResult<PyTextureHandle> {
     let color_space = parse_color_space(color_space);
     with_u8_buffer(data, |bytes| {
-        engine
-            .assets
-            .create_dynamic_texture(
+        id.with_engine(|engine| {
+            engine.assets.create_dynamic_texture(
                 name,
                 width,
                 height,
@@ -58,30 +57,13 @@ pub(crate) fn create_dynamic_texture_for_engine(
                 color_space,
                 generate_mipmaps,
             )
-            .map(PyTextureHandle::from_handle)
-            .map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to create dynamic texture '{name}': {e}"
-                ))
-            })
-    })
-}
-
-pub(crate) fn update_dynamic_texture_for_engine(
-    engine: &mut myth_engine::Engine,
-    handle: myth_engine::TextureHandle,
-    data: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    with_u8_buffer(data, |bytes| {
-        engine
-            .assets
-            .update_dynamic_texture(handle, bytes)
-            .map(|_| ())
-            .map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to update dynamic texture {handle:?}: {e}"
-                ))
-            })
+        })?
+        .map(|handle| PyTextureHandle::from_handle(id, handle))
+        .map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Failed to create dynamic texture '{name}': {e}"
+            ))
+        })
     })
 }
 
@@ -93,16 +75,18 @@ pub(crate) fn update_dynamic_texture_for_engine(
 #[pyclass(name = "TextureHandle", skip_from_py_object)]
 #[derive(Clone, Copy)]
 pub struct PyTextureHandle {
+    pub(crate) engine: EngineId,
     handle: myth_engine::TextureHandle,
 }
 
 impl PyTextureHandle {
-    pub fn from_handle(handle: myth_engine::TextureHandle) -> Self {
-        Self { handle }
+    pub(crate) fn from_handle(engine: EngineId, handle: myth_engine::TextureHandle) -> Self {
+        Self { engine, handle }
     }
 
-    pub fn inner(&self) -> myth_engine::TextureHandle {
-        self.handle
+    pub(crate) fn handle_for(&self, engine: EngineId) -> PyResult<myth_engine::TextureHandle> {
+        self.engine.require_owner(engine, "Texture")?;
+        Ok(self.handle)
     }
 }
 
@@ -113,7 +97,7 @@ impl PyTextureHandle {
     }
 
     fn __eq__(&self, other: &Self) -> bool {
-        self.handle == other.handle
+        self.engine == other.engine && self.handle == other.handle
     }
 
     /// Update the bytes of a dynamic texture in place.
@@ -123,6 +107,16 @@ impl PyTextureHandle {
     /// exposing a C-contiguous ``uint8`` buffer, such as ``bytes``,
     /// ``bytearray``, ``memoryview``, or ``numpy.ndarray``.
     fn update_data(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        with_engine(|engine| update_dynamic_texture_for_engine(engine, self.handle, data))?
+        with_u8_buffer(data, |bytes| {
+            self.engine
+                .with_engine(|engine| engine.assets.update_dynamic_texture(self.handle, bytes))?
+                .map(|_| ())
+                .map_err(|e| {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "Failed to update dynamic texture {:?}: {e}",
+                        self.handle
+                    ))
+                })
+        })
     }
 }

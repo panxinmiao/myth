@@ -142,6 +142,10 @@ Scene and asset methods mirrored from `Engine`:
 - `create_dynamic_texture(...)`
 - `load_hdr_texture(...)`
 - `load_gltf(...)`
+- `load_gaussian_ply(...)`
+- `load_gaussian_npz(...)`
+- `load_gaussian_spz(...)`
+- `load_gaussian_sog(...)`
 
 Input injection methods for external windows:
 
@@ -188,10 +192,9 @@ Primary methods:
 | `load_gaussian_sog(path)` | Load a bundled PlayCanvas / SuperSplat SOG v2 asset |
 | `set_title(title)` | Update the built-in window title when App mode is active |
 
-Once initialized, `Renderer` exposes the scene, texture, and glTF methods listed
-above. The Gaussian file loaders currently belong to the callback `Engine`
-proxy; external-window applications should load or decode Gaussian assets in
-their application layer before attaching them to the scene.
+The Gaussian loaders return resident assets from an initialized `Renderer`
+or the callback `Engine` proxy. Attach an asset with
+`scene.add_gaussian_asset(name, asset)` on a scene owned by the same engine.
 
 For known untagged SplatTransform output that retains raw RDF coordinates, pass
 `untagged_source_frame="splat_transform_raw_rdf"`. This is an explicit
@@ -214,7 +217,15 @@ the file always takes precedence.
 
 ## Scene
 
-`Scene` is a proxy for the currently active scene.
+`create_scene()` creates a scene and makes it active. A `Scene`, its `Object3D`
+handles, and their components stay bound to that scene when the active scene changes.
+Parent and child nodes passed to `attach()` and the node assigned to `active_camera`
+must belong to the receiving scene.
+
+Scenes in one `Engine` or `Renderer` can share its geometry, materials, textures,
+and Gaussian assets. Geometry and material descriptors bind to the engine when
+first used by `add_mesh()`. Create separate descriptors and load assets separately
+for each renderer. Disposing a renderer invalidates the handles it created.
 
 ### Core node creation
 

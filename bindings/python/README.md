@@ -124,6 +124,8 @@ renderer.dispose()
 
 ### glTF loading and animation
 
+The Python package supports glTF assets that use `EXT_meshopt_compression`.
+
 ```python
 root = ctx.load_gltf("path/to/model.glb")
 scene.play_if_any_animation(root)
@@ -193,7 +195,7 @@ node = scene.add_gaussian_asset("gaussian_asset", asset)
 node.rotation_euler = [90, 0, 0]
 ```
 
-Run the [Gaussian splatting example](examples/gaussian_splatting.py) with `RenderPath.HIGH_FIDELITY`. Set `asset.color_space` to `"lin_rec709_display"` only when the source stores linear Rec.709 values.
+An initialized `Renderer` and the `Engine` passed to an `App` callback both load resident PLY, NPZ, SPZ and bundled SOG v2 assets. Attach each asset to a scene from the same engine. Run the [Gaussian splatting example](examples/gaussian_splatting.py) with `RenderPath.HIGH_FIDELITY`. Set `asset.color_space` to `"lin_rec709_display"` only when the source stores linear Rec.709 values.
 
 ### Advanced customization
 

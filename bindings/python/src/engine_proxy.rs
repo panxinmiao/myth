@@ -5,18 +5,18 @@ use pyo3::prelude::*;
 use crate::advanced::PyFullscreenPostPass;
 use crate::scene::PyScene;
 use crate::texture::{self, PyTextureHandle};
-use crate::with_engine;
+use crate::{EngineId, SceneRef};
 use myth_engine::SceneExt;
 
 /// Engine context, available inside `@app.init` and `@app.update` callbacks.
 #[pyclass(name = "Engine")]
 pub struct PyEngine {
-    _private: (),
+    engine: EngineId,
 }
 
 impl PyEngine {
-    pub fn new() -> Self {
-        Self { _private: () }
+    pub(crate) fn new(engine: EngineId) -> Self {
+        Self { engine }
     }
 }
 
@@ -26,15 +26,14 @@ impl PyEngine {
 
     /// Create a new scene and set it as the active scene.
     fn create_scene(&self) -> PyResult<PyScene> {
-        with_engine(|engine| {
-            engine.scene_manager.create_active();
-        })?;
-        Ok(PyScene::new())
+        self.engine
+            .with_engine(|engine| PyScene::new(SceneRef::create(self.engine, engine)))
     }
 
     /// Get the currently active scene.
     fn active_scene(&self) -> PyResult<Option<PyScene>> {
-        with_engine(|engine| engine.scene_manager.active_scene().map(|_| PyScene::new()))
+        self.engine
+            .with_engine(|engine| SceneRef::active(self.engine, engine).map(PyScene::new))
     }
 
     // ---- Asset Loading ----
@@ -49,11 +48,11 @@ impl PyEngine {
     ) -> PyResult<PyTextureHandle> {
         let cs = texture::parse_color_space(color_space);
 
-        with_engine(|engine| {
+        self.engine.with_engine(|engine| {
             engine
                 .assets
                 .load_texture_blocking(path, cs, generate_mipmaps)
-                .map(PyTextureHandle::from_handle)
+                .map(|handle| PyTextureHandle::from_handle(self.engine, handle))
                 .map_err(|e| {
                     pyo3::exceptions::PyRuntimeError::new_err(format!(
                         "Failed to load texture '{path}': {e}"
@@ -73,26 +72,24 @@ impl PyEngine {
         color_space: &str,
         generate_mipmaps: bool,
     ) -> PyResult<PyTextureHandle> {
-        with_engine(|engine| {
-            texture::create_dynamic_texture_for_engine(
-                engine,
-                name,
-                width,
-                height,
-                data,
-                color_space,
-                generate_mipmaps,
-            )
-        })?
+        texture::create_dynamic_texture_for_engine(
+            self.engine,
+            name,
+            width,
+            height,
+            data,
+            color_space,
+            generate_mipmaps,
+        )
     }
 
     /// Load an HDR environment texture.
     fn load_hdr_texture(&self, path: &str) -> PyResult<PyTextureHandle> {
-        with_engine(|engine| {
+        self.engine.with_engine(|engine| {
             engine
                 .assets
                 .load_hdr_texture_blocking(path)
-                .map(PyTextureHandle::from_handle)
+                .map(|handle| PyTextureHandle::from_handle(self.engine, handle))
                 .map_err(|e| {
                     pyo3::exceptions::PyRuntimeError::new_err(format!(
                         "Failed to load HDR texture '{path}': {e}"
@@ -103,27 +100,12 @@ impl PyEngine {
 
     /// Load a glTF/GLB model and add it to the active scene.
     fn load_gltf(&self, path: &str) -> PyResult<crate::scene::PyObject3D> {
-        with_engine(|engine| {
-            let assets = engine.assets.clone();
-            let prefab = myth_engine::assets::GltfLoader::load(path, assets).map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "Failed to load glTF '{path}': {e}"
-                ))
-            })?;
-
-            let scene = engine
-                .scene_manager
-                .active_scene_mut()
-                .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("No active scene"))?;
-
-            let handle = scene.instantiate(&prefab);
-            Ok(crate::scene::PyObject3D::from_handle(handle))
-        })?
+        load_gltf(self.engine, path)
     }
 
     /// Register a named WGSL shader template on the active renderer.
     fn register_shader_template(&self, name: &str, source: &str) -> PyResult<()> {
-        with_engine(|engine| {
+        self.engine.with_engine(|engine| {
             engine.renderer.register_shader_template(name, source);
         })?;
         Ok(())
@@ -131,14 +113,14 @@ impl PyEngine {
 
     /// Add a reusable fullscreen post-process pass to the built-in App render loop.
     fn add_fullscreen_post_pass(&self, pass: &PyFullscreenPostPass) -> PyResult<()> {
-        with_engine(|_| ())?;
+        self.engine.with_engine(|_| ())?;
         crate::advanced::register_app_post_pass(pass);
         Ok(())
     }
 
     /// Remove all fullscreen post-process passes registered for the current App.
     fn clear_fullscreen_post_passes(&self) -> PyResult<()> {
-        with_engine(|_| ())?;
+        self.engine.with_engine(|_| ())?;
         crate::advanced::clear_app_post_passes();
         Ok(())
     }
@@ -147,19 +129,19 @@ impl PyEngine {
 
     #[getter]
     fn get_time(&self) -> PyResult<f32> {
-        with_engine(|engine| engine.time())
+        self.engine.with_engine(|engine| engine.time())
     }
 
     #[getter]
     fn get_frame_count(&self) -> PyResult<u64> {
-        with_engine(|engine| engine.frame_count())
+        self.engine.with_engine(|engine| engine.frame_count())
     }
 
     // ---- Input ----
 
     #[getter]
     fn get_input(&self) -> crate::input::PyInput {
-        crate::input::PyInput::new()
+        crate::input::PyInput::new(self.engine)
     }
 
     // ---- Window ----
@@ -169,10 +151,12 @@ impl PyEngine {
     /// Only works inside `@app.init` / `@app.update` callbacks when using
     /// the built-in `App` window.  Silently ignored when no window is
     /// available (e.g. `Renderer` mode).
-    fn set_title(&self, title: &str) {
+    fn set_title(&self, title: &str) -> PyResult<()> {
+        self.engine.with_engine(|_| ())?;
         crate::with_window(|window| {
             window.set_title(title);
         });
+        Ok(())
     }
 
     // ---- Gaussian Splatting ----
@@ -181,7 +165,7 @@ impl PyEngine {
     ///
     /// Returns a ``GaussianAsset`` object that can be added to a scene.
     fn load_gaussian_ply(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianAsset> {
-        crate::gaussian::load_gaussian_ply_impl(path)
+        crate::gaussian::load_gaussian_ply_impl(self.engine, path)
     }
 
     /// Load a compressed ``.npz`` file containing 3D Gaussian Splatting data.
@@ -189,7 +173,7 @@ impl PyEngine {
     /// Returns a ``GaussianAsset`` object that can be added to a scene.
     #[cfg(feature = "3dgs-npz")]
     fn load_gaussian_npz(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianAsset> {
-        crate::gaussian::load_gaussian_npz_impl(path)
+        crate::gaussian::load_gaussian_npz_impl(self.engine, path)
     }
 
     /// Load an SPZ v4 compressed ``.spz`` file containing 3D Gaussian Splatting data.
@@ -206,7 +190,7 @@ impl PyEngine {
         path: &str,
         untagged_source_frame: &str,
     ) -> PyResult<crate::gaussian::PyGaussianAsset> {
-        crate::gaussian::load_gaussian_spz_impl(path, untagged_source_frame)
+        crate::gaussian::load_gaussian_spz_impl(self.engine, path, untagged_source_frame)
     }
 
     /// Load a bundled PlayCanvas / SuperSplat SOG v2 ``.sog`` asset.
@@ -214,6 +198,25 @@ impl PyEngine {
     /// Returns a ``GaussianAsset`` object that can be added to a scene.
     #[cfg(feature = "3dgs-sog")]
     fn load_gaussian_sog(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianAsset> {
-        crate::gaussian::load_gaussian_sog_impl(path)
+        crate::gaussian::load_gaussian_sog_impl(self.engine, path)
     }
+}
+
+pub(crate) fn load_gltf(id: EngineId, path: &str) -> PyResult<crate::scene::PyObject3D> {
+    use pyo3::exceptions::PyRuntimeError;
+
+    id.with_engine(|engine| {
+        let scene_ref = SceneRef::active(id, engine)
+            .ok_or_else(|| PyRuntimeError::new_err("No active scene"))?;
+        let prefab = myth_engine::assets::GltfLoader::load(path, engine.assets.clone())
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to load glTF '{path}': {e}")))?;
+        let scene = engine
+            .scene_manager
+            .get_scene_mut(scene_ref.handle)
+            .ok_or_else(|| PyRuntimeError::new_err("No active scene"))?;
+        Ok(crate::scene::PyObject3D::from_handle(
+            scene_ref,
+            scene.instantiate(&prefab),
+        ))
+    })?
 }

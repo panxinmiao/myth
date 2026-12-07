@@ -1,9 +1,9 @@
 //! Animation bindings -- mixer, clips, actions.
 
+use myth_engine::animation::AnimationMixer;
 use pyo3::prelude::*;
 
-use crate::scene::PyObject3D;
-use crate::with_active_scene;
+use crate::scene::NodeRef;
 
 /// Animation mixer attached to a node.
 ///
@@ -11,62 +11,52 @@ use crate::with_active_scene;
 /// or use AnimationMixer for advanced control.
 #[pyclass(name = "AnimationMixer")]
 pub struct PyAnimationMixer {
-    pub(crate) node_handle: myth_engine::NodeHandle,
+    node: NodeRef,
+}
+
+impl PyAnimationMixer {
+    pub(crate) fn from_node(node: NodeRef) -> Self {
+        Self { node }
+    }
+
+    fn with_mixer<R>(&self, f: impl FnOnce(&mut AnimationMixer) -> R) -> PyResult<R> {
+        self.node.with_scene(|scene| {
+            scene
+                .animation_mixers
+                .get_mut(self.node.handle)
+                .map(f)
+                .ok_or_else(|| NodeRef::unavailable("AnimationMixer"))
+        })?
+    }
 }
 
 #[pymethods]
 impl PyAnimationMixer {
     /// List all animation clip names available on this mixer.
     fn list_animations(&self) -> PyResult<Vec<String>> {
-        let result = with_active_scene(|scene| {
-            scene
-                .animation_mixers
-                .get(self.node_handle)
-                .map(|m| m.list_animations())
-                .unwrap_or_default()
-        })?;
-        Ok(result)
+        self.with_mixer(|mixer| mixer.list_animations())
     }
 
     /// Play an animation by name.
     fn play(&self, name: &str) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(mixer) = scene.animation_mixers.get_mut(self.node_handle) {
-                mixer.play(name);
-            }
-        })?;
-        Ok(())
+        self.with_mixer(|mixer| {
+            mixer.play(name);
+        })
     }
 
     /// Stop an animation by name.
     fn stop(&self, name: &str) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(mixer) = scene.animation_mixers.get_mut(self.node_handle) {
-                mixer.stop(name);
-            }
-        })?;
-        Ok(())
+        self.with_mixer(|mixer| {
+            mixer.stop(name);
+        })
     }
 
     /// Stop all animations.
     fn stop_all(&self) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(mixer) = scene.animation_mixers.get_mut(self.node_handle) {
-                mixer.stop_all();
-            }
-        })?;
-        Ok(())
+        self.with_mixer(|mixer| mixer.stop_all())
     }
 
     fn __repr__(&self) -> String {
-        format!("AnimationMixer(node={:?})", self.node_handle)
-    }
-}
-
-impl PyAnimationMixer {
-    pub fn from_node(node: &PyObject3D) -> Self {
-        Self {
-            node_handle: node.handle,
-        }
+        format!("AnimationMixer(node={:?})", self.node.handle)
     }
 }

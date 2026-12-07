@@ -218,6 +218,32 @@ class Renderer:
     def load_hdr_texture(self, path: str) -> TextureHandle: ...
     def load_gltf(self, path: str) -> Object3D: ...
 
+    def load_gaussian_ply(self, path: str) -> GaussianAsset:
+        """Load a resident 3D Gaussian Splatting asset from PLY."""
+        ...
+
+    def load_gaussian_npz(self, path: str) -> GaussianAsset:
+        """Load a resident 3D Gaussian Splatting asset from compressed NPZ."""
+        ...
+
+    def load_gaussian_spz(
+        self,
+        path: str,
+        *,
+        untagged_source_frame: str = "official_rub",
+    ) -> GaussianAsset:
+        """Load a resident SPZ v4 asset, optionally selecting a known untagged source convention.
+
+        ``untagged_source_frame`` accepts ``"official_rub"`` or
+        ``"splat_transform_raw_rdf"``. A concrete coordinate tag in the file
+        always takes precedence.
+        """
+        ...
+
+    def load_gaussian_sog(self, path: str) -> GaussianAsset:
+        """Load a resident PlayCanvas / SuperSplat SOG v2 asset from a bundled SOG file."""
+        ...
+
     def register_shader_template(self, name: str, source: str) -> None:
         """Register a named WGSL shader template on this renderer."""
         ...
@@ -1970,9 +1996,8 @@ class TextureHandle:
 class GaussianAsset:
     """A loaded 3D Gaussian Splatting asset.
 
-    Obtain via ``engine.load_gaussian_ply()``, ``engine.load_gaussian_npz()``,
-    ``engine.load_gaussian_spz()``, or ``engine.load_gaussian_sog()``.
-    Add it to a scene with ``scene.add_gaussian_asset(name, asset)``.
+    Load with ``Renderer.load_gaussian_*`` or ``Engine.load_gaussian_*``.
+    Call ``scene.add_gaussian_asset(name, asset)`` on a scene in the same engine.
     """
 
     @property

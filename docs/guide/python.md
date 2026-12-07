@@ -111,6 +111,6 @@ Pull completed frames regularly to limit memory use. Call `flush_recording()` to
 
 ## Load Gaussian assets
 
-In a `HIGH_FIDELITY` scene, load a resident PLY, NPZ, SPZ or bundled SOG asset with the corresponding `load_gaussian_*` method and attach it with `scene.add_gaussian_asset(name, asset)`. The resulting `GaussianAsset` accepts `"srgb_rec709_display"` or `"lin_rec709_display"` for its `color_space` property.
+Load a resident PLY, NPZ, SPZ or bundled SOG v2 asset with the corresponding `load_gaussian_*` method on an initialized `Renderer` or the `Engine` passed to an `App` callback. Call `scene.add_gaussian_asset(name, asset)` on a scene from the same engine, and select `RenderPath.HIGH_FIDELITY` to render it. `GaussianAsset.color_space` accepts `"srgb_rec709_display"` or `"lin_rec709_display"`.
 
 For more examples and the full API, see the [Python bindings directory](https://github.com/panxinmiao/myth/tree/main/bindings/python).

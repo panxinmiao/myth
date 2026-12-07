@@ -1,10 +1,10 @@
-//! Python bindings for 3D Gaussian Splatting — asset loading, scene integration,
-//! and per-asset rendering settings.
+//! Python bindings for 3D Gaussian Splatting asset loading and settings.
 
+use myth_engine::{GaussianAsset, GaussianAssetHandle};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
-use crate::scene::PyObject3D;
-use crate::{with_active_scene, with_engine};
+use crate::EngineId;
 
 // ============================================================================
 // PyGaussianAsset — opaque wrapper around a GaussianAssetHandle
@@ -12,11 +12,35 @@ use crate::{with_active_scene, with_engine};
 
 /// A loaded Gaussian Splatting asset.
 ///
-/// Create one via an ``engine.load_gaussian_*`` method and add it to a scene
-/// with ``scene.add_gaussian_asset(name, asset)``.
+/// Load one with ``Renderer.load_gaussian_*`` or ``Engine.load_gaussian_*``
+/// and call ``scene.add_gaussian_asset(name, asset)`` on a scene in the same engine.
 #[pyclass(name = "GaussianAsset")]
 pub struct PyGaussianAsset {
-    pub(crate) handle: myth_engine::GaussianAssetHandle,
+    owner: EngineId,
+    handle: GaussianAssetHandle,
+}
+
+impl PyGaussianAsset {
+    fn register(owner: EngineId, asset: GaussianAsset) -> PyResult<Self> {
+        let handle = owner.with_engine(|engine| engine.assets.gaussian_assets.add(asset))?;
+        Ok(Self { owner, handle })
+    }
+
+    pub(crate) fn handle_for(&self, destination: EngineId) -> PyResult<GaussianAssetHandle> {
+        self.owner.require_owner(destination, "GaussianAsset")?;
+        Ok(self.handle)
+    }
+
+    fn with_asset<R>(&self, f: impl FnOnce(&GaussianAsset) -> R) -> PyResult<R> {
+        self.owner.with_engine(|engine| {
+            let asset = engine
+                .assets
+                .gaussian_assets
+                .get(self.handle)
+                .ok_or_else(|| PyRuntimeError::new_err("GaussianAsset not found"))?;
+            Ok(f(&asset))
+        })?
+    }
 }
 
 #[pymethods]
@@ -30,94 +54,45 @@ impl PyGaussianAsset {
     /// Number of Gaussian primitives in the asset.
     #[getter]
     fn num_points(&self) -> PyResult<usize> {
-        with_engine(|engine| {
-            engine
-                .assets
-                .gaussian_assets
-                .get(self.handle)
-                .map(|asset| asset.num_points())
-                .unwrap_or(0)
-        })
+        self.with_asset(GaussianAsset::num_points)
     }
 
     /// Spherical-harmonics degree (0–4).
     #[getter]
     fn sh_degree(&self) -> PyResult<u32> {
-        with_engine(|engine| {
-            engine
-                .assets
-                .gaussian_assets
-                .get(self.handle)
-                .map(|asset| asset.sh_degree())
-                .unwrap_or(0)
-        })
+        self.with_asset(GaussianAsset::sh_degree)
     }
 
     /// Axis-aligned bounding box minimum corner ``[x, y, z]``.
     #[getter]
     fn aabb_min(&self) -> PyResult<[f32; 3]> {
-        with_engine(|engine| {
-            engine
-                .assets
-                .gaussian_assets
-                .get(self.handle)
-                .map(|asset| asset.aabb_min().to_array())
-                .unwrap_or([0.0; 3])
-        })
+        self.with_asset(|asset| asset.aabb_min().to_array())
     }
 
     /// Axis-aligned bounding box maximum corner ``[x, y, z]``.
     #[getter]
     fn aabb_max(&self) -> PyResult<[f32; 3]> {
-        with_engine(|engine| {
-            engine
-                .assets
-                .gaussian_assets
-                .get(self.handle)
-                .map(|asset| asset.aabb_max().to_array())
-                .unwrap_or([0.0; 3])
-        })
+        self.with_asset(|asset| asset.aabb_max().to_array())
     }
 
     /// Center of the axis-aligned bounds ``[x, y, z]``.
     #[getter]
     fn center(&self) -> PyResult<[f32; 3]> {
-        with_engine(|engine| {
-            engine
-                .assets
-                .gaussian_assets
-                .get(self.handle)
-                .map(|asset| asset.center().to_array())
-                .unwrap_or([0.0; 3])
-        })
+        self.with_asset(|asset| asset.center().to_array())
     }
 
     /// Scene extent (half-diagonal of the bounding box).
     #[getter]
     fn scene_extent(&self) -> PyResult<f32> {
-        with_engine(|engine| {
-            engine
-                .assets
-                .gaussian_assets
-                .get(self.handle)
-                .map(|asset| asset.scene_extent())
-                .unwrap_or(0.0)
-        })
+        self.with_asset(GaussianAsset::scene_extent)
     }
 
     /// KHR color space of the reconstructed Gaussian appearance values.
     #[getter]
     fn color_space(&self) -> PyResult<&'static str> {
-        with_engine(|engine| {
-            engine
-                .assets
-                .gaussian_assets
-                .get(self.handle)
-                .map(|asset| match asset.settings().color_space {
-                    myth_engine::GaussianColorSpace::SrgbRec709Display => "srgb_rec709_display",
-                    myth_engine::GaussianColorSpace::LinRec709Display => "lin_rec709_display",
-                })
-                .unwrap_or("srgb_rec709_display")
+        self.with_asset(|asset| match asset.settings().color_space {
+            myth_engine::GaussianColorSpace::SrgbRec709Display => "srgb_rec709_display",
+            myth_engine::GaussianColorSpace::LinRec709Display => "lin_rec709_display",
         })
     }
 
@@ -127,20 +102,18 @@ impl PyGaussianAsset {
             "srgb_rec709_display" => myth_engine::GaussianColorSpace::SrgbRec709Display,
             "lin_rec709_display" => myth_engine::GaussianColorSpace::LinRec709Display,
             _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(
+                return Err(PyValueError::new_err(
                     "color_space must be 'srgb_rec709_display' or 'lin_rec709_display'",
                 ));
             }
         };
 
-        with_engine(|engine| {
+        self.owner.with_engine(|engine| {
             let asset = engine
                 .assets
                 .gaussian_assets
                 .get(self.handle)
-                .ok_or_else(|| {
-                    pyo3::exceptions::PyRuntimeError::new_err("GaussianAsset not found")
-                })?;
+                .ok_or_else(|| PyRuntimeError::new_err("GaussianAsset not found"))?;
 
             let updated_asset = asset.with_color_space(color_space);
 
@@ -148,64 +121,54 @@ impl PyGaussianAsset {
                 .assets
                 .gaussian_assets
                 .update(self.handle, updated_asset)
-                .ok_or_else(|| {
-                    pyo3::exceptions::PyRuntimeError::new_err("GaussianAsset not loaded")
-                })?;
+                .ok_or_else(|| PyRuntimeError::new_err("GaussianAsset not loaded"))?;
             Ok(())
         })?
     }
 
-    fn __repr__(&self) -> PyResult<String> {
-        with_engine(|engine| {
-            if let Some(asset) = engine.assets.gaussian_assets.get(self.handle) {
-                format!(
-                    "GaussianAsset(count={}, sh_degree={})",
-                    asset.num_points(),
-                    asset.sh_degree()
-                )
-            } else {
-                "GaussianAsset(<released>)".to_string()
-            }
+    fn __repr__(&self) -> String {
+        self.with_asset(|asset| {
+            format!(
+                "GaussianAsset(count={}, sh_degree={})",
+                asset.num_points(),
+                asset.sh_degree()
+            )
         })
+        .unwrap_or_else(|_| "GaussianAsset(<released>)".to_owned())
     }
 }
 
 // ============================================================================
-// PyEngine extensions (PLY / NPZ / SPZ / SOG)
+// Shared Engine and Renderer loaders (PLY / NPZ / SPZ / SOG)
 // ============================================================================
 
 /// Load a ``.ply`` file containing 3D Gaussian Splatting data.
 ///
 /// Returns a ``GaussianAsset`` object.
-pub fn load_gaussian_ply_impl(path: &str) -> PyResult<PyGaussianAsset> {
+pub(crate) fn load_gaussian_ply_impl(owner: EngineId, path: &str) -> PyResult<PyGaussianAsset> {
     let asset = myth_engine::load_gaussian_ply_from_source(path).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "Failed to load Gaussian PLY '{path}': {e}"
-        ))
+        PyRuntimeError::new_err(format!("Failed to load Gaussian PLY '{path}': {e}"))
     })?;
-    let handle = with_engine(|engine| engine.assets.gaussian_assets.add(asset))?;
-    Ok(PyGaussianAsset { handle })
+    PyGaussianAsset::register(owner, asset)
 }
 
 /// Load a ``.npz`` file containing compressed 3D Gaussian Splatting data.
 ///
 /// Returns a ``GaussianAsset`` object.
 #[cfg(feature = "3dgs-npz")]
-pub fn load_gaussian_npz_impl(path: &str) -> PyResult<PyGaussianAsset> {
+pub(crate) fn load_gaussian_npz_impl(owner: EngineId, path: &str) -> PyResult<PyGaussianAsset> {
     let asset = myth_engine::load_gaussian_npz_from_source(path).map_err(|e| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "Failed to load Gaussian NPZ '{path}': {e}"
-        ))
+        PyRuntimeError::new_err(format!("Failed to load Gaussian NPZ '{path}': {e}"))
     })?;
-    let handle = with_engine(|engine| engine.assets.gaussian_assets.add(asset))?;
-    Ok(PyGaussianAsset { handle })
+    PyGaussianAsset::register(owner, asset)
 }
 
 /// Load a ``.spz`` file containing SPZ v4 compressed 3D Gaussian Splatting data.
 ///
 /// Returns a ``GaussianAsset`` object.
 #[cfg(feature = "3dgs-spz")]
-pub fn load_gaussian_spz_impl(
+pub(crate) fn load_gaussian_spz_impl(
+    owner: EngineId,
     path: &str,
     untagged_source_frame: &str,
 ) -> PyResult<PyGaussianAsset> {
@@ -213,7 +176,7 @@ pub fn load_gaussian_spz_impl(
         "official_rub" => myth_engine::SpzUntaggedSourceFrame::OfficialRub,
         "splat_transform_raw_rdf" => myth_engine::SpzUntaggedSourceFrame::SplatTransformRawRdf,
         value => {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "untagged_source_frame must be 'official_rub' or 'splat_transform_raw_rdf', got '{value}'"
             )));
         }
@@ -223,37 +186,18 @@ pub fn load_gaussian_spz_impl(
     };
     let asset =
         myth_engine::load_gaussian_spz_from_source_with_options(path, options).map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "Failed to load Gaussian SPZ '{path}': {e}"
-            ))
+            PyRuntimeError::new_err(format!("Failed to load Gaussian SPZ '{path}': {e}"))
         })?;
-    let handle = with_engine(|engine| engine.assets.gaussian_assets.add(asset))?;
-    Ok(PyGaussianAsset { handle })
+    PyGaussianAsset::register(owner, asset)
 }
 
 /// Load a bundled PlayCanvas / SuperSplat SOG v2 ``.sog`` asset.
 ///
 /// Returns a ``GaussianAsset`` object.
 #[cfg(feature = "3dgs-sog")]
-pub fn load_gaussian_sog_impl(path: &str) -> PyResult<PyGaussianAsset> {
+pub(crate) fn load_gaussian_sog_impl(owner: EngineId, path: &str) -> PyResult<PyGaussianAsset> {
     let asset = myth_engine::load_gaussian_sog_from_source(path).map_err(|error| {
-        pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "Failed to load Gaussian SOG '{path}': {error}"
-        ))
+        PyRuntimeError::new_err(format!("Failed to load Gaussian SOG '{path}': {error}"))
     })?;
-    let handle = with_engine(|engine| engine.assets.gaussian_assets.add(asset))?;
-    Ok(PyGaussianAsset { handle })
-}
-
-// ============================================================================
-// PyScene extensions (add_gaussian_asset)
-// ============================================================================
-
-/// Add a Gaussian splatting asset to the active scene.
-///
-/// Returns an ``Object3D`` handle for positioning the asset.
-pub fn add_gaussian_asset_impl(name: &str, asset: &PyGaussianAsset) -> PyResult<PyObject3D> {
-    let handle = asset.handle;
-    let node = with_active_scene(|scene| scene.add_gaussian_asset(name, handle))?;
-    Ok(PyObject3D::from_handle(node))
+    PyGaussianAsset::register(owner, asset)
 }

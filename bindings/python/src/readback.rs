@@ -69,14 +69,16 @@ use myth_engine::render::core::ReadbackStream;
 ///         process(frame["frame_index"], frame["pixels"])
 #[pyclass(unsendable, name = "ReadbackStream")]
 pub struct PyReadbackStream {
+    engine: crate::EngineId,
     stream: ReadbackStream,
     /// Persistent buffer for zero-allocation `try_recv_into` calls.
     recv_buf: Vec<u8>,
 }
 
 impl PyReadbackStream {
-    pub fn new(stream: ReadbackStream) -> Self {
+    pub(crate) fn new(engine: crate::EngineId, stream: ReadbackStream) -> Self {
         Self {
+            engine,
             stream,
             recv_buf: Vec::new(),
         }
@@ -95,7 +97,9 @@ impl PyReadbackStream {
     ///     RuntimeError: If the ring buffer is full (all slots in-flight).
     ///         Drain frames with :meth:`try_recv` or :meth:`flush` first.
     fn try_submit(&mut self, renderer: &crate::renderer::PyMythRenderer) -> PyResult<()> {
-        let engine = renderer.engine_ref_pub()?;
+        self.engine
+            .require_owner(renderer.engine_id()?, "Readback stream")?;
+        let engine = renderer.engine_ref()?;
         let device = engine
             .renderer
             .device()
@@ -131,7 +135,9 @@ impl PyReadbackStream {
         py: Python<'_>,
         renderer: &crate::renderer::PyMythRenderer,
     ) -> PyResult<()> {
-        let engine = renderer.engine_ref_pub()?;
+        self.engine
+            .require_owner(renderer.engine_id()?, "Readback stream")?;
+        let engine = renderer.engine_ref()?;
         let device = engine
             .renderer
             .device()
@@ -227,7 +233,9 @@ impl PyReadbackStream {
         py: Python<'py>,
         renderer: &crate::renderer::PyMythRenderer,
     ) -> PyResult<Bound<'py, PyList>> {
-        let engine = renderer.engine_ref_pub()?;
+        self.engine
+            .require_owner(renderer.engine_id()?, "Readback stream")?;
+        let engine = renderer.engine_ref()?;
         let device = engine
             .renderer
             .device()

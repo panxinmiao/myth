@@ -142,6 +142,10 @@ renderer = myth.Renderer(
 - create_dynamic_texture(...)
 - load_hdr_texture(...)
 - load_gltf(...)
+- load_gaussian_ply(...)
+- load_gaussian_npz(...)
+- load_gaussian_spz(...)
+- load_gaussian_sog(...)
 
 外部窗口输入注入方法：
 
@@ -188,9 +192,8 @@ Engine 是传入 App 回调的代理对象。
 | load_gaussian_sog(path) | 加载打包的 PlayCanvas / SuperSplat SOG v2 资产 |
 | set_title(title) | 在 App 模式下更新窗口标题 |
 
-Renderer 完成初始化后会提供上表中的场景、纹理与 glTF 接口。Gaussian 文件加载器目前
-仅属于回调中的 Engine 代理；外部窗口应用应在应用层加载或解码 Gaussian 资产，再将其
-挂接到场景。
+初始化后的 `Renderer` 和回调中的 `Engine` 代理都能加载常驻 Gaussian 资产。
+在同一个引擎的场景上调用 `scene.add_gaussian_asset(name, asset)` 即可挂接资产。
 
 对于已知未写入坐标 tag、但保留原始 RDF 坐标的 SplatTransform 输出，可传入
 `untagged_source_frame="splat_transform_raw_rdf"`。这是显式兼容选择，不是自动检测；
@@ -212,7 +215,13 @@ FrameState 会传给 @app.update。
 
 ## Scene
 
-Scene 是当前活动场景的代理。
+`create_scene()` 会创建一个场景并将其设为活动场景。切换活动场景后，已有的 `Scene`、
+`Object3D` 和组件仍然访问原来的场景。传给 `attach()` 的父、子节点以及赋给
+`active_camera` 的节点都必须属于接收操作的场景。
+
+同一个 `Engine` 或 `Renderer` 的场景可以共享几何体、材质、纹理和高斯资产。几何体与
+材质描述对象在首次传给 `add_mesh()` 时绑定到所属引擎。每个渲染器需要独立创建这些描述
+对象并加载资产。调用 `dispose()` 后，该渲染器此前创建的句柄会失效。
 
 ### 核心节点创建
 

@@ -6,11 +6,11 @@
 //!   `OrthographicCameraComponent`) — lightweight handles that read/write the
 //!   *live* camera component attached to a scene node via `node.camera`.
 
-use myth_engine::scene::camera::ProjectionType;
-use myth_engine::{AntiAliasingMode, FxaaQuality, FxaaSettings, NodeHandle, TaaSettings};
+use myth_engine::scene::camera::{Camera, ProjectionType};
+use myth_engine::{AntiAliasingMode, FxaaQuality, FxaaSettings, TaaSettings};
 use pyo3::prelude::*;
 
-use crate::with_active_scene;
+use crate::scene::NodeRef;
 
 fn parse_fxaa_quality(quality: Option<&str>) -> FxaaQuality {
     match quality.unwrap_or("medium").to_lowercase().as_str() {
@@ -264,13 +264,30 @@ impl PyOrthographicCamera {
 // Component Proxies — live access to a camera on a scene node
 // ============================================================================
 
+struct CameraComponent {
+    node: NodeRef,
+    projection: ProjectionType,
+}
+
+impl CameraComponent {
+    fn with_camera<R>(&self, f: impl FnOnce(&mut Camera) -> R) -> PyResult<R> {
+        self.node.with_scene(|scene| {
+            let camera = scene
+                .camera_mut(self.node.handle)
+                .filter(|camera| camera.projection_type() == self.projection)
+                .ok_or_else(|| NodeRef::unavailable("Camera component"))?;
+            Ok(f(camera))
+        })?
+    }
+}
+
 /// Runtime proxy for a perspective camera component attached to a scene node.
 ///
 /// Obtained via ``node.camera`` when the node carries a perspective camera.
 /// Property reads/writes go directly to the engine's ECS storage.
 #[pyclass(name = "PerspectiveCameraComponent")]
 pub struct PyPerspectiveCameraComponent {
-    pub(crate) handle: NodeHandle,
+    component: CameraComponent,
 }
 
 #[pymethods]
@@ -278,102 +295,61 @@ impl PyPerspectiveCameraComponent {
     /// Vertical field of view in degrees.
     #[getter]
     fn get_fov(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .camera(self.handle)
-                .map(|c| c.fov().to_degrees())
-                .unwrap_or(60.0)
-        })
+        self.component.with_camera(|cam| cam.fov().to_degrees())
     }
 
     #[setter]
     fn set_fov(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(cam) = scene.camera_mut(self.handle) {
-                cam.set_fov_degrees(val);
-            }
-        })
+        self.component.with_camera(|cam| cam.set_fov_degrees(val))
     }
 
     #[getter]
     fn get_aspect(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .camera(self.handle)
-                .map(|c| c.aspect())
-                .unwrap_or(1.0)
-        })
+        self.component.with_camera(|cam| cam.aspect())
     }
 
     #[setter]
     fn set_aspect(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(cam) = scene.camera_mut(self.handle) {
-                cam.set_aspect(val);
-            }
-        })
+        self.component.with_camera(|cam| cam.set_aspect(val))
     }
 
     #[getter]
     fn get_near(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .camera(self.handle)
-                .map(|c| c.near())
-                .unwrap_or(0.1)
-        })
+        self.component.with_camera(|cam| cam.near())
     }
 
     #[setter]
     fn set_near(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(cam) = scene.camera_mut(self.handle) {
-                cam.set_near(val);
-            }
-        })
+        self.component.with_camera(|cam| cam.set_near(val))
     }
 
     #[getter]
     fn get_far(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .camera(self.handle)
-                .map(|c| c.far())
-                .unwrap_or(1000.0)
-        })
+        self.component.with_camera(|cam| cam.far())
     }
 
     #[setter]
     fn set_far(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(cam) = scene.camera_mut(self.handle) {
-                cam.set_far(val);
-            }
-        })
+        self.component.with_camera(|cam| cam.set_far(val))
     }
 
     /// Anti-aliasing configuration for this camera.
     #[getter]
     fn get_antialiasing(&self) -> PyResult<PyAntiAliasing> {
-        with_active_scene(|scene| {
-            scene
-                .camera(self.handle)
-                .map(|c| PyAntiAliasing { mode: c.aa_mode })
-                .unwrap_or_else(PyAntiAliasing::none)
-        })
+        self.component
+            .with_camera(|cam| PyAntiAliasing { mode: cam.aa_mode })
     }
 
     #[setter]
     fn set_antialiasing(&self, aa: PyAntiAliasing) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(cam) = scene.camera_mut(self.handle) {
-                cam.set_aa_mode(aa.mode);
-            }
-        })
+        self.component.with_camera(|cam| cam.set_aa_mode(aa.mode))
     }
 
     fn __repr__(&self) -> String {
-        format!("PerspectiveCameraComponent(handle={:?})", self.handle)
+        format!(
+            "PerspectiveCameraComponent(handle={:?})",
+            self.component.node.handle
+        )
     }
 }
 
@@ -382,7 +358,7 @@ impl PyPerspectiveCameraComponent {
 /// Obtained via ``node.camera`` when the node carries an orthographic camera.
 #[pyclass(name = "OrthographicCameraComponent")]
 pub struct PyOrthographicCameraComponent {
-    pub(crate) handle: NodeHandle,
+    component: CameraComponent,
 }
 
 #[pymethods]
@@ -390,107 +366,76 @@ impl PyOrthographicCameraComponent {
     /// Orthographic view half-height.
     #[getter]
     fn get_size(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .camera(self.handle)
-                .map(|c| c.ortho_size())
-                .unwrap_or(10.0)
-        })
+        self.component.with_camera(|cam| cam.ortho_size())
     }
 
     #[setter]
     fn set_size(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(cam) = scene.camera_mut(self.handle) {
-                cam.set_ortho_size(val);
-            }
-        })
+        self.component.with_camera(|cam| cam.set_ortho_size(val))
     }
 
     #[getter]
     fn get_near(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .camera(self.handle)
-                .map(|c| c.near())
-                .unwrap_or(0.1)
-        })
+        self.component.with_camera(|cam| cam.near())
     }
 
     #[setter]
     fn set_near(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(cam) = scene.camera_mut(self.handle) {
-                cam.set_near(val);
-            }
-        })
+        self.component.with_camera(|cam| cam.set_near(val))
     }
 
     #[getter]
     fn get_far(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .camera(self.handle)
-                .map(|c| c.far())
-                .unwrap_or(1000.0)
-        })
+        self.component.with_camera(|cam| cam.far())
     }
 
     #[setter]
     fn set_far(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(cam) = scene.camera_mut(self.handle) {
-                cam.set_far(val);
-            }
-        })
+        self.component.with_camera(|cam| cam.set_far(val))
     }
 
     /// Anti-aliasing configuration for this camera.
     #[getter]
     fn get_antialiasing(&self) -> PyResult<PyAntiAliasing> {
-        with_active_scene(|scene| {
-            scene
-                .camera(self.handle)
-                .map(|c| PyAntiAliasing { mode: c.aa_mode })
-                .unwrap_or_else(PyAntiAliasing::none)
-        })
+        self.component
+            .with_camera(|cam| PyAntiAliasing { mode: cam.aa_mode })
     }
 
     #[setter]
     fn set_antialiasing(&self, aa: PyAntiAliasing) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(cam) = scene.camera_mut(self.handle) {
-                cam.set_aa_mode(aa.mode);
-            }
-        })
+        self.component.with_camera(|cam| cam.set_aa_mode(aa.mode))
     }
 
     fn __repr__(&self) -> String {
-        format!("OrthographicCameraComponent(handle={:?})", self.handle)
+        format!(
+            "OrthographicCameraComponent(handle={:?})",
+            self.component.node.handle
+        )
     }
 }
 
 /// Inspect the camera component on `handle` and return the appropriate typed
 /// proxy as a `PyAny`, or `None` if the node has no camera.
-pub(crate) fn get_camera_component(
-    py: Python<'_>,
-    handle: NodeHandle,
-) -> PyResult<Option<Py<PyAny>>> {
-    let proj = with_active_scene(|scene| scene.camera(handle).map(|c| c.projection_type()))?;
+pub(crate) fn get_camera_component(py: Python<'_>, node: NodeRef) -> PyResult<Option<Py<PyAny>>> {
+    let Some(projection) =
+        node.with_scene(|scene| scene.camera(node.handle).map(Camera::projection_type))?
+    else {
+        return Ok(None);
+    };
+    let component = CameraComponent { node, projection };
 
-    match proj {
-        Some(ProjectionType::Perspective) => Ok(Some(
-            PyPerspectiveCameraComponent { handle }
+    match projection {
+        ProjectionType::Perspective => Ok(Some(
+            PyPerspectiveCameraComponent { component }
                 .into_pyobject(py)?
                 .into_any()
                 .unbind(),
         )),
-        Some(ProjectionType::Orthographic) => Ok(Some(
-            PyOrthographicCameraComponent { handle }
+        ProjectionType::Orthographic => Ok(Some(
+            PyOrthographicCameraComponent { component }
                 .into_pyobject(py)?
                 .into_any()
                 .unbind(),
         )),
-        None => Ok(None),
     }
 }

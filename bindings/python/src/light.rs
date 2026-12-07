@@ -6,12 +6,14 @@
 //!   `SpotLightComponent`, `RectAreaLightComponent`) — handles that read/write the *live*
 //!   light component attached to a scene node via `node.light`.
 
-use myth_engine::NodeHandle;
 use myth_engine::math::Vec3;
-use myth_engine::scene::light::{LightKind, ShadowConfig, ShadowFilter};
+use myth_engine::scene::light::{
+    Light, LightKind, PointLight, RectAreaLight, ShadowConfig, ShadowFilter, SpotLight,
+};
 use pyo3::prelude::*;
+use std::mem::{Discriminant, discriminant};
 
-use crate::with_active_scene;
+use crate::scene::NodeRef;
 
 /// Per-light shadow filtering. PCSS adds blocker search and variable-radius PCF.
 #[pyclass(name = "ShadowFilter", eq, eq_int, frozen, from_py_object)]
@@ -488,94 +490,86 @@ impl PyRectAreaLight {
 // Component Proxies — live access to a light on a scene node
 // ============================================================================
 
+struct LightComponent {
+    node: NodeRef,
+    kind: Discriminant<LightKind>,
+}
+
+impl LightComponent {
+    fn with_light<R>(&self, f: impl FnOnce(&mut Light) -> R) -> PyResult<R> {
+        self.node.with_scene(|scene| {
+            let light = scene
+                .light_mut(self.node.handle)
+                .filter(|light| discriminant(&light.kind) == self.kind)
+                .ok_or_else(|| NodeRef::unavailable("Light component"))?;
+            Ok(f(light))
+        })?
+    }
+}
+
 /// Runtime proxy for a directional light component attached to a scene node.
 ///
 /// Obtained via ``node.light`` when the node carries a directional light.
 /// Property reads/writes go directly to the engine's ECS storage.
 #[pyclass(name = "DirectionalLightComponent")]
 pub struct PyDirectionalLightComponent {
-    pub(crate) handle: NodeHandle,
+    component: LightComponent,
 }
 
 #[pymethods]
 impl PyDirectionalLightComponent {
     #[getter]
     fn get_color(&self) -> PyResult<[f32; 3]> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .map(|l| l.color.to_array())
-                .unwrap_or([1.0; 3])
-        })
+        self.component.with_light(|light| light.color.to_array())
     }
 
     #[setter]
     fn set_color(&self, color: [f32; 3]) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.color = Vec3::from(color);
-            }
-        })
+        self.component
+            .with_light(|light| light.color = Vec3::from(color))
     }
 
     #[getter]
     fn get_intensity(&self) -> PyResult<f32> {
-        with_active_scene(|scene| scene.light(self.handle).map(|l| l.intensity).unwrap_or(1.0))
+        self.component.with_light(|light| light.intensity)
     }
 
     #[setter]
     fn set_intensity(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.intensity = val;
-            }
-        })
+        self.component.with_light(|light| light.intensity = val)
     }
 
     #[getter]
     fn get_cast_shadows(&self) -> PyResult<bool> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .map(|l| l.cast_shadows)
-                .unwrap_or(false)
-        })
+        self.component.with_light(|light| light.cast_shadows)
     }
 
     #[setter]
     fn set_cast_shadows(&self, val: bool) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.cast_shadows = val;
-            }
-        })
+        self.component.with_light(|light| light.cast_shadows = val)
     }
 
     /// Independent snapshot. Assign the edited config back to update the scene.
     #[getter]
     fn get_shadow(&self) -> PyResult<PyShadowConfig> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .and_then(|light| light.shadow.clone())
-                .unwrap_or_else(ShadowConfig::default)
-                .into()
-        })
+        self.component
+            .with_light(|light| light.shadow.clone().unwrap_or_default().into())
     }
 
     /// Assign None to reset defaults; use cast_shadows=False to disable shadows.
     #[setter]
     fn set_shadow(&self, shadow: Option<PyShadowConfig>) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.shadow =
-                    Some(shadow.map_or_else(ShadowConfig::default, |config| config.to_myth()));
-            }
+        self.component.with_light(|light| {
+            light.shadow =
+                Some(shadow.map_or_else(ShadowConfig::default, |config| config.to_myth()));
         })
     }
 
     fn __repr__(&self) -> String {
-        format!("DirectionalLightComponent(handle={:?})", self.handle)
+        format!(
+            "DirectionalLightComponent(handle={:?})",
+            self.component.node.handle
+        )
     }
 }
 
@@ -584,112 +578,82 @@ impl PyDirectionalLightComponent {
 /// Obtained via ``node.light`` when the node carries a point light.
 #[pyclass(name = "PointLightComponent")]
 pub struct PyPointLightComponent {
-    pub(crate) handle: NodeHandle,
+    component: LightComponent,
+}
+
+impl PyPointLightComponent {
+    fn with_point<R>(&self, f: impl FnOnce(&mut PointLight) -> R) -> PyResult<R> {
+        self.component.with_light(|light| match &mut light.kind {
+            LightKind::Point(point) => Ok(f(point)),
+            _ => Err(NodeRef::unavailable("PointLightComponent")),
+        })?
+    }
 }
 
 #[pymethods]
 impl PyPointLightComponent {
     #[getter]
     fn get_color(&self) -> PyResult<[f32; 3]> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .map(|l| l.color.to_array())
-                .unwrap_or([1.0; 3])
-        })
+        self.component.with_light(|light| light.color.to_array())
     }
 
     #[setter]
     fn set_color(&self, color: [f32; 3]) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.color = Vec3::from(color);
-            }
-        })
+        self.component
+            .with_light(|light| light.color = Vec3::from(color))
     }
 
     #[getter]
     fn get_intensity(&self) -> PyResult<f32> {
-        with_active_scene(|scene| scene.light(self.handle).map(|l| l.intensity).unwrap_or(1.0))
+        self.component.with_light(|light| light.intensity)
     }
 
     #[setter]
     fn set_intensity(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.intensity = val;
-            }
-        })
+        self.component.with_light(|light| light.intensity = val)
     }
 
     #[getter]
     fn get_range(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .and_then(|l| match &l.kind {
-                    LightKind::Point(p) => Some(p.range),
-                    _ => None,
-                })
-                .unwrap_or(10.0)
-        })
+        self.with_point(|point| point.range)
     }
 
     #[setter]
     fn set_range(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle)
-                && let LightKind::Point(ref mut p) = light.kind
-            {
-                p.range = val;
-            }
-        })
+        self.with_point(|point| point.range = val)
     }
 
     #[getter]
     fn get_cast_shadows(&self) -> PyResult<bool> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .map(|l| l.cast_shadows)
-                .unwrap_or(false)
-        })
+        self.component.with_light(|light| light.cast_shadows)
     }
 
     #[setter]
     fn set_cast_shadows(&self, val: bool) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.cast_shadows = val;
-            }
-        })
+        self.component.with_light(|light| light.cast_shadows = val)
     }
 
     /// Independent snapshot. Assign the edited config back to update the scene.
     #[getter]
     fn get_shadow(&self) -> PyResult<PyShadowConfig> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .and_then(|light| light.shadow.clone())
-                .unwrap_or_else(ShadowConfig::default)
-                .into()
-        })
+        self.component
+            .with_light(|light| light.shadow.clone().unwrap_or_default().into())
     }
 
     /// Assign None to reset defaults; use cast_shadows=False to disable shadows.
     #[setter]
     fn set_shadow(&self, shadow: Option<PyShadowConfig>) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.shadow =
-                    Some(shadow.map_or_else(ShadowConfig::default, |config| config.to_myth()));
-            }
+        self.component.with_light(|light| {
+            light.shadow =
+                Some(shadow.map_or_else(ShadowConfig::default, |config| config.to_myth()));
         })
     }
 
     fn __repr__(&self) -> String {
-        format!("PointLightComponent(handle={:?})", self.handle)
+        format!(
+            "PointLightComponent(handle={:?})",
+            self.component.node.handle
+        )
     }
 }
 
@@ -698,160 +662,102 @@ impl PyPointLightComponent {
 /// Obtained via ``node.light`` when the node carries a spot light.
 #[pyclass(name = "SpotLightComponent")]
 pub struct PySpotLightComponent {
-    pub(crate) handle: NodeHandle,
+    component: LightComponent,
+}
+
+impl PySpotLightComponent {
+    fn with_spot<R>(&self, f: impl FnOnce(&mut SpotLight) -> R) -> PyResult<R> {
+        self.component.with_light(|light| match &mut light.kind {
+            LightKind::Spot(spot) => Ok(f(spot)),
+            _ => Err(NodeRef::unavailable("SpotLightComponent")),
+        })?
+    }
 }
 
 #[pymethods]
 impl PySpotLightComponent {
     #[getter]
     fn get_color(&self) -> PyResult<[f32; 3]> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .map(|l| l.color.to_array())
-                .unwrap_or([1.0; 3])
-        })
+        self.component.with_light(|light| light.color.to_array())
     }
 
     #[setter]
     fn set_color(&self, color: [f32; 3]) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.color = Vec3::from(color);
-            }
-        })
+        self.component
+            .with_light(|light| light.color = Vec3::from(color))
     }
 
     #[getter]
     fn get_intensity(&self) -> PyResult<f32> {
-        with_active_scene(|scene| scene.light(self.handle).map(|l| l.intensity).unwrap_or(1.0))
+        self.component.with_light(|light| light.intensity)
     }
 
     #[setter]
     fn set_intensity(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.intensity = val;
-            }
-        })
+        self.component.with_light(|light| light.intensity = val)
     }
 
     #[getter]
     fn get_range(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .and_then(|l| match &l.kind {
-                    LightKind::Spot(s) => Some(s.range),
-                    _ => None,
-                })
-                .unwrap_or(10.0)
-        })
+        self.with_spot(|spot| spot.range)
     }
 
     #[setter]
     fn set_range(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle)
-                && let LightKind::Spot(ref mut s) = light.kind
-            {
-                s.range = val;
-            }
-        })
+        self.with_spot(|spot| spot.range = val)
     }
 
     #[getter]
     fn get_inner_cone(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .and_then(|l| match &l.kind {
-                    LightKind::Spot(s) => Some(s.inner_cone),
-                    _ => None,
-                })
-                .unwrap_or(0.3)
-        })
+        self.with_spot(|spot| spot.inner_cone)
     }
 
     #[setter]
     fn set_inner_cone(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle)
-                && let LightKind::Spot(ref mut s) = light.kind
-            {
-                s.inner_cone = val;
-            }
-        })
+        self.with_spot(|spot| spot.inner_cone = val)
     }
 
     #[getter]
     fn get_outer_cone(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .and_then(|l| match &l.kind {
-                    LightKind::Spot(s) => Some(s.outer_cone),
-                    _ => None,
-                })
-                .unwrap_or(0.5)
-        })
+        self.with_spot(|spot| spot.outer_cone)
     }
 
     #[setter]
     fn set_outer_cone(&self, val: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle)
-                && let LightKind::Spot(ref mut s) = light.kind
-            {
-                s.outer_cone = val;
-            }
-        })
+        self.with_spot(|spot| spot.outer_cone = val)
     }
 
     #[getter]
     fn get_cast_shadows(&self) -> PyResult<bool> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .map(|l| l.cast_shadows)
-                .unwrap_or(false)
-        })
+        self.component.with_light(|light| light.cast_shadows)
     }
 
     #[setter]
     fn set_cast_shadows(&self, val: bool) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.cast_shadows = val;
-            }
-        })
+        self.component.with_light(|light| light.cast_shadows = val)
     }
 
     /// Independent snapshot. Assign the edited config back to update the scene.
     #[getter]
     fn get_shadow(&self) -> PyResult<PyShadowConfig> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .and_then(|light| light.shadow.clone())
-                .unwrap_or_else(ShadowConfig::default)
-                .into()
-        })
+        self.component
+            .with_light(|light| light.shadow.clone().unwrap_or_default().into())
     }
 
     /// Assign None to reset defaults; use cast_shadows=False to disable shadows.
     #[setter]
     fn set_shadow(&self, shadow: Option<PyShadowConfig>) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.shadow =
-                    Some(shadow.map_or_else(ShadowConfig::default, |config| config.to_myth()));
-            }
+        self.component.with_light(|light| {
+            light.shadow =
+                Some(shadow.map_or_else(ShadowConfig::default, |config| config.to_myth()));
         })
     }
 
     fn __repr__(&self) -> String {
-        format!("SpotLightComponent(handle={:?})", self.handle)
+        format!(
+            "SpotLightComponent(handle={:?})",
+            self.component.node.handle
+        )
     }
 }
 
@@ -861,146 +767,90 @@ impl PySpotLightComponent {
 /// range is a world-space cutoff from the nearest point on the panel.
 #[pyclass(name = "RectAreaLightComponent")]
 pub struct PyRectAreaLightComponent {
-    pub(crate) handle: NodeHandle,
+    component: LightComponent,
+}
+
+impl PyRectAreaLightComponent {
+    fn with_area<R>(&self, f: impl FnOnce(&mut RectAreaLight) -> R) -> PyResult<R> {
+        self.component.with_light(|light| match &mut light.kind {
+            LightKind::RectArea(area) => Ok(f(area)),
+            _ => Err(NodeRef::unavailable("RectAreaLightComponent")),
+        })?
+    }
 }
 
 #[pymethods]
 impl PyRectAreaLightComponent {
     #[getter]
     fn get_color(&self) -> PyResult<[f32; 3]> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .map(|light| light.color.to_array())
-                .unwrap_or([1.0; 3])
-        })
+        self.component.with_light(|light| light.color.to_array())
     }
 
     #[setter]
     fn set_color(&self, color: [f32; 3]) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.color = Vec3::from(color);
-            }
-        })
+        self.component
+            .with_light(|light| light.color = Vec3::from(color))
     }
 
     #[getter]
     fn get_intensity(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .map(|light| light.intensity)
-                .unwrap_or(1.0)
-        })
+        self.component.with_light(|light| light.intensity)
     }
 
     #[setter]
     fn set_intensity(&self, intensity: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.intensity = intensity;
-            }
-        })
+        self.component
+            .with_light(|light| light.intensity = intensity)
     }
 
     #[getter]
     fn get_width(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .and_then(|light| match &light.kind {
-                    LightKind::RectArea(area) => Some(area.width),
-                    _ => None,
-                })
-                .unwrap_or(1.0)
-        })
+        self.with_area(|area| area.width)
     }
 
     #[setter]
     fn set_width(&self, width: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle)
-                && let LightKind::RectArea(ref mut area) = light.kind
-            {
-                area.width = width;
-            }
-        })
+        self.with_area(|area| area.width = width)
     }
 
     #[getter]
     fn get_height(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .and_then(|light| match &light.kind {
-                    LightKind::RectArea(area) => Some(area.height),
-                    _ => None,
-                })
-                .unwrap_or(1.0)
-        })
+        self.with_area(|area| area.height)
     }
 
     #[setter]
     fn set_height(&self, height: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle)
-                && let LightKind::RectArea(ref mut area) = light.kind
-            {
-                area.height = height;
-            }
-        })
+        self.with_area(|area| area.height = height)
     }
 
     #[getter]
     fn get_range(&self) -> PyResult<f32> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .and_then(|light| match &light.kind {
-                    LightKind::RectArea(area) => Some(area.range),
-                    _ => None,
-                })
-                .unwrap_or(10.0)
-        })
+        self.with_area(|area| area.range)
     }
 
     #[setter]
     fn set_range(&self, range: f32) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle)
-                && let LightKind::RectArea(ref mut area) = light.kind
-            {
-                area.range = range;
-            }
-        })
+        self.with_area(|area| area.range = range)
     }
 
     #[getter]
     fn get_cast_shadows(&self) -> PyResult<bool> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .is_some_and(|light| light.cast_shadows)
-        })
+        self.component.with_light(|light| light.cast_shadows)
     }
 
     #[setter]
     fn set_cast_shadows(&self, enabled: bool) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.cast_shadows = enabled;
-            }
-        })
+        self.component
+            .with_light(|light| light.cast_shadows = enabled)
     }
 
     /// Independent snapshot. Assign the edited config back to update the scene.
     #[getter]
     fn get_shadow(&self) -> PyResult<PyShadowConfig> {
-        with_active_scene(|scene| {
-            scene
-                .light(self.handle)
-                .and_then(|light| light.shadow.clone())
+        self.component.with_light(|light| {
+            light
+                .shadow
+                .clone()
                 .unwrap_or_else(ShadowConfig::for_rect_area)
                 .into()
         })
@@ -1009,60 +859,56 @@ impl PyRectAreaLightComponent {
     /// Assign None to reset defaults; use cast_shadows=False to disable shadows.
     #[setter]
     fn set_shadow(&self, shadow: Option<PyShadowConfig>) -> PyResult<()> {
-        with_active_scene(|scene| {
-            if let Some(light) = scene.light_mut(self.handle) {
-                light.shadow = Some(
-                    shadow.map_or_else(ShadowConfig::for_rect_area, |config| config.to_myth()),
-                );
-            }
+        self.component.with_light(|light| {
+            light.shadow =
+                Some(shadow.map_or_else(ShadowConfig::for_rect_area, |config| config.to_myth()));
         })
     }
 
     fn __repr__(&self) -> String {
-        format!("RectAreaLightComponent(handle={:?})", self.handle)
+        format!(
+            "RectAreaLightComponent(handle={:?})",
+            self.component.node.handle
+        )
     }
 }
 
-/// Inspect the light component on `handle` and return the appropriate typed
-/// proxy as a `PyAny`, or `None` if the node has no light.
-pub(crate) fn get_light_component(
-    py: Python<'_>,
-    handle: NodeHandle,
-) -> PyResult<Option<Py<PyAny>>> {
-    let kind = with_active_scene(|scene| {
-        scene.light(handle).map(|l| match &l.kind {
-            LightKind::Directional(_) => 0u8,
-            LightKind::Point(_) => 1,
-            LightKind::Spot(_) => 2,
-            LightKind::RectArea(_) => 3,
-        })
-    })?;
+/// Inspect the light on the node and return the appropriate typed proxy.
+pub(crate) fn get_light_component(py: Python<'_>, node: NodeRef) -> PyResult<Option<Py<PyAny>>> {
+    let Some(kind) =
+        node.with_scene(|scene| scene.light(node.handle).map(|light| light.kind.clone()))?
+    else {
+        return Ok(None);
+    };
+    let component = LightComponent {
+        node,
+        kind: discriminant(&kind),
+    };
 
     match kind {
-        Some(0) => Ok(Some(
-            PyDirectionalLightComponent { handle }
+        LightKind::Directional(_) => Ok(Some(
+            PyDirectionalLightComponent { component }
                 .into_pyobject(py)?
                 .into_any()
                 .unbind(),
         )),
-        Some(1) => Ok(Some(
-            PyPointLightComponent { handle }
+        LightKind::Point(_) => Ok(Some(
+            PyPointLightComponent { component }
                 .into_pyobject(py)?
                 .into_any()
                 .unbind(),
         )),
-        Some(2) => Ok(Some(
-            PySpotLightComponent { handle }
+        LightKind::Spot(_) => Ok(Some(
+            PySpotLightComponent { component }
                 .into_pyobject(py)?
                 .into_any()
                 .unbind(),
         )),
-        Some(3) => Ok(Some(
-            PyRectAreaLightComponent { handle }
+        LightKind::RectArea(_) => Ok(Some(
+            PyRectAreaLightComponent { component }
                 .into_pyobject(py)?
                 .into_any()
                 .unbind(),
         )),
-        _ => Ok(None),
     }
 }

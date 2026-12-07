@@ -111,6 +111,6 @@ with myth.Renderer() as renderer:
 
 ## 加载 Gaussian 资产
 
-在 `HIGH_FIDELITY` 场景中，使用对应的 `load_gaussian_*` 方法加载常驻 PLY、NPZ、SPZ 或打包 SOG 资产，再调用 `scene.add_gaussian_asset(name, asset)` 加入场景。`GaussianAsset.color_space` 接受 `"srgb_rec709_display"` 或 `"lin_rec709_display"`。
+在初始化后的 `Renderer` 或 `App` 回调传入的 `Engine` 上，调用对应的 `load_gaussian_*` 方法加载常驻 PLY、NPZ、SPZ 或打包 SOG v2 资产。在同一个引擎的场景上调用 `scene.add_gaussian_asset(name, asset)` 挂接资产，并选择 `RenderPath.HIGH_FIDELITY` 渲染。`GaussianAsset.color_space` 接受 `"srgb_rec709_display"` 或 `"lin_rec709_display"`。
 
 更多示例与完整 API 见 [Python 绑定目录](https://github.com/panxinmiao/myth/tree/main/bindings/python)。

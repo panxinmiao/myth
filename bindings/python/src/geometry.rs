@@ -4,7 +4,7 @@
 use pyo3::prelude::*;
 use slotmap::Key;
 
-use crate::with_engine;
+use crate::context::{AssetRef, current_engine_id};
 
 /// A box (cuboid) geometry.
 ///
@@ -20,7 +20,7 @@ pub struct PyBoxGeometry {
     height: f32,
     #[pyo3(get)]
     depth: f32,
-    handle: Option<myth_engine::GeometryHandle>,
+    handle: Option<AssetRef<myth_engine::GeometryHandle>>,
 }
 
 #[pymethods]
@@ -52,14 +52,18 @@ impl PyBoxGeometry {
 
 impl PyBoxGeometry {
     pub fn get_or_create_handle(&mut self) -> PyResult<myth_engine::GeometryHandle> {
+        let id = current_engine_id()?;
         if let Some(h) = self.handle {
-            return Ok(h);
+            return h.handle_for(id, "Geometry");
         }
-        let h = with_engine(|engine| {
+        let h = id.with_engine(|engine| {
             let geo = myth_engine::Geometry::new_box(self.width, self.height, self.depth);
             engine.assets.geometries.add(geo)
         })?;
-        self.handle = Some(h);
+        self.handle = Some(AssetRef {
+            engine: id,
+            handle: h,
+        });
         Ok(h)
     }
 }
@@ -80,7 +84,7 @@ pub struct PySphereGeometry {
     width_segments: u32,
     #[pyo3(get)]
     height_segments: u32,
-    handle: Option<myth_engine::GeometryHandle>,
+    handle: Option<AssetRef<myth_engine::GeometryHandle>>,
 }
 
 #[pymethods]
@@ -111,14 +115,18 @@ impl PySphereGeometry {
 
 impl PySphereGeometry {
     pub fn get_or_create_handle(&mut self) -> PyResult<myth_engine::GeometryHandle> {
+        let id = current_engine_id()?;
         if let Some(h) = self.handle {
-            return Ok(h);
+            return h.handle_for(id, "Geometry");
         }
-        let h = with_engine(|engine| {
+        let h = id.with_engine(|engine| {
             let geo = myth_engine::Geometry::new_sphere(self.radius);
             engine.assets.geometries.add(geo)
         })?;
-        self.handle = Some(h);
+        self.handle = Some(AssetRef {
+            engine: id,
+            handle: h,
+        });
         Ok(h)
     }
 }
@@ -136,7 +144,7 @@ pub struct PyPlaneGeometry {
     width: f32,
     #[pyo3(get)]
     height: f32,
-    handle: Option<myth_engine::GeometryHandle>,
+    handle: Option<AssetRef<myth_engine::GeometryHandle>>,
 }
 
 #[pymethods]
@@ -166,14 +174,18 @@ impl PyPlaneGeometry {
 
 impl PyPlaneGeometry {
     pub fn get_or_create_handle(&mut self) -> PyResult<myth_engine::GeometryHandle> {
+        let id = current_engine_id()?;
         if let Some(h) = self.handle {
-            return Ok(h);
+            return h.handle_for(id, "Geometry");
         }
-        let h = with_engine(|engine| {
+        let h = id.with_engine(|engine| {
             let geo = myth_engine::Geometry::new_plane(self.width, self.height);
             engine.assets.geometries.add(geo)
         })?;
-        self.handle = Some(h);
+        self.handle = Some(AssetRef {
+            engine: id,
+            handle: h,
+        });
         Ok(h)
     }
 }
@@ -200,7 +212,7 @@ pub struct PyCylinderGeometry {
     height_segments: u32,
     #[pyo3(get)]
     open_ended: bool,
-    handle: Option<myth_engine::GeometryHandle>,
+    handle: Option<AssetRef<myth_engine::GeometryHandle>>,
 }
 
 #[pymethods]
@@ -239,10 +251,11 @@ impl PyCylinderGeometry {
 
 impl PyCylinderGeometry {
     pub fn get_or_create_handle(&mut self) -> PyResult<myth_engine::GeometryHandle> {
+        let id = current_engine_id()?;
         if let Some(h) = self.handle {
-            return Ok(h);
+            return h.handle_for(id, "Geometry");
         }
-        let h = with_engine(|engine| {
+        let h = id.with_engine(|engine| {
             let geo = myth_engine::create_cylinder(&myth_engine::CylinderOptions {
                 radius_top: self.radius,
                 radius_bottom: self.radius,
@@ -253,7 +266,10 @@ impl PyCylinderGeometry {
             });
             engine.assets.geometries.add(geo)
         })?;
-        self.handle = Some(h);
+        self.handle = Some(AssetRef {
+            engine: id,
+            handle: h,
+        });
         Ok(h)
     }
 }
@@ -280,7 +296,7 @@ pub struct PyConeGeometry {
     height_segments: u32,
     #[pyo3(get)]
     open_ended: bool,
-    handle: Option<myth_engine::GeometryHandle>,
+    handle: Option<AssetRef<myth_engine::GeometryHandle>>,
 }
 
 #[pymethods]
@@ -319,10 +335,11 @@ impl PyConeGeometry {
 
 impl PyConeGeometry {
     pub fn get_or_create_handle(&mut self) -> PyResult<myth_engine::GeometryHandle> {
+        let id = current_engine_id()?;
         if let Some(h) = self.handle {
-            return Ok(h);
+            return h.handle_for(id, "Geometry");
         }
-        let h = with_engine(|engine| {
+        let h = id.with_engine(|engine| {
             let geo = myth_engine::create_cone(&myth_engine::ConeOptions {
                 radius: self.radius,
                 height: self.height,
@@ -332,7 +349,10 @@ impl PyConeGeometry {
             });
             engine.assets.geometries.add(geo)
         })?;
-        self.handle = Some(h);
+        self.handle = Some(AssetRef {
+            engine: id,
+            handle: h,
+        });
         Ok(h)
     }
 }
@@ -356,7 +376,7 @@ pub struct PyTorusGeometry {
     radial_segments: u32,
     #[pyo3(get)]
     tubular_segments: u32,
-    handle: Option<myth_engine::GeometryHandle>,
+    handle: Option<AssetRef<myth_engine::GeometryHandle>>,
 }
 
 #[pymethods]
@@ -388,10 +408,11 @@ impl PyTorusGeometry {
 
 impl PyTorusGeometry {
     pub fn get_or_create_handle(&mut self) -> PyResult<myth_engine::GeometryHandle> {
+        let id = current_engine_id()?;
         if let Some(h) = self.handle {
-            return Ok(h);
+            return h.handle_for(id, "Geometry");
         }
-        let h = with_engine(|engine| {
+        let h = id.with_engine(|engine| {
             let geo = myth_engine::create_torus(&myth_engine::TorusOptions {
                 radius: self.radius,
                 tube: self.tube,
@@ -400,7 +421,10 @@ impl PyTorusGeometry {
             });
             engine.assets.geometries.add(geo)
         })?;
-        self.handle = Some(h);
+        self.handle = Some(AssetRef {
+            engine: id,
+            handle: h,
+        });
         Ok(h)
     }
 }
@@ -421,7 +445,7 @@ pub struct PyCustomGeometry {
     normals: Option<Vec<f32>>,
     uvs: Option<Vec<f32>>,
     indices: Option<Vec<u32>>,
-    handle: Option<myth_engine::GeometryHandle>,
+    handle: Option<AssetRef<myth_engine::GeometryHandle>>,
 }
 
 #[pymethods]
@@ -469,10 +493,11 @@ impl PyCustomGeometry {
 
 impl PyCustomGeometry {
     pub fn get_or_create_handle(&mut self) -> PyResult<myth_engine::GeometryHandle> {
+        let id = current_engine_id()?;
         if let Some(h) = self.handle {
-            return Ok(h);
+            return h.handle_for(id, "Geometry");
         }
-        let h = with_engine(|engine| {
+        let h = id.with_engine(|engine| {
             let mut geo = myth_engine::Geometry::new();
 
             if let Some(ref positions) = self.positions {
@@ -513,7 +538,10 @@ impl PyCustomGeometry {
 
             engine.assets.geometries.add(geo)
         })?;
-        self.handle = Some(h);
+        self.handle = Some(AssetRef {
+            engine: id,
+            handle: h,
+        });
         Ok(h)
     }
 }

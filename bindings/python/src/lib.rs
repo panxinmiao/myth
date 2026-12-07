@@ -1,19 +1,16 @@
 //! # Myth Engine — Python Bindings
 //!
 //! Provides a friendly, Three.js-style Python API for the Myth 3D rendering
-//! engine.  All engine access is funnelled through thread-local pointers that
-//! are valid only during `@app.init` / `@app.update` callbacks (or while a
-//! [`PyMythRenderer`] is alive).  Every public helper returns
-//! [`PyResult`] so that misuse surfaces as a clean Python exception rather
-//! than a process-level crash.
+//! engine. Handles resolve through their owning engine, which is available
+//! during App callbacks or while its Renderer is initialized.
 
 use pyo3::prelude::*;
-use std::cell::Cell;
 
 mod advanced;
 mod animation;
 mod app;
 mod camera;
+mod context;
 mod controls;
 mod engine_proxy;
 mod gaussian;
@@ -26,31 +23,7 @@ mod renderer;
 mod scene;
 mod texture;
 
-// ============================================================================
-// Thread-Local Engine Context
-// ============================================================================
-//
-// During init/update callbacks we set a thread-local raw pointer to the
-// Engine.  All proxy objects (PyScene, PyObject3D, …) access the engine
-// through `with_engine`.
-//
-// Safety invariants:
-//   - The engine lives on the main thread for the entire app lifetime.
-//   - The pointer is set before callbacks and cleared after.
-//   - All access happens on the same thread (winit event loop is
-//     single-threaded).
-
-thread_local! {
-    static ENGINE_PTR: Cell<*mut myth_engine::Engine> = const { Cell::new(std::ptr::null_mut()) };
-}
-
-pub(crate) fn set_engine_ptr(engine: &mut myth_engine::Engine) {
-    ENGINE_PTR.with(|cell| cell.set(engine as *mut _));
-}
-
-pub(crate) fn clear_engine_ptr() {
-    ENGINE_PTR.with(|cell| cell.set(std::ptr::null_mut()));
-}
+pub(crate) use context::{EngineId, SceneRef};
 
 // ---------------------------------------------------------------------------
 // Window pointer
@@ -92,64 +65,19 @@ pub(crate) fn with_window<R>(f: impl FnOnce(&dyn myth_engine::app::Window) -> R)
 }
 
 // ============================================================================
-// Safe engine / scene accessors (never panic — return PyResult)
-// ============================================================================
-
-const ENGINE_UNAVAILABLE: &str = "Engine not available: this method can only be called inside @app.init / @app.update callbacks or while a Renderer is active";
-
-/// Execute a closure with mutable access to the engine.
-///
-/// Returns `Err(PyRuntimeError)` when called outside a valid context instead
-/// of panicking.
-pub(crate) fn with_engine<R>(f: impl FnOnce(&mut myth_engine::Engine) -> R) -> PyResult<R> {
-    ENGINE_PTR.with(|cell| {
-        let ptr = cell.get();
-        if ptr.is_null() {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                ENGINE_UNAVAILABLE,
-            ));
-        }
-        // SAFETY: pointer is non-null, set by `set_engine_ptr`, and only
-        // accessed on the same thread during a bounded callback window.
-        Ok(unsafe { f(&mut *ptr) })
-    })
-}
-
-/// Execute a closure with mutable access to the active scene.
-///
-/// Returns `Err(PyRuntimeError)` when there is no engine context or no
-/// active scene.
-pub(crate) fn with_active_scene<R>(f: impl FnOnce(&mut myth_engine::Scene) -> R) -> PyResult<R> {
-    with_engine(|engine| {
-        let scene = engine
-            .scene_manager
-            .active_scene_mut()
-            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("No active scene"))?;
-        Ok(f(scene))
-    })?
-}
-
-// ============================================================================
 // Helper: extract geometry / material handles via duck-typing
 // ============================================================================
 //
 // Instead of a rigid if-let downcast chain for every concrete type, we use
 // PyO3's dynamic attribute access: any Python object that exposes a
-// `_geo_handle` / `_mat_handle` property (returning an integer index) is
+// `_get_handle()` method (returning an integer index) is
 // accepted.  The built-in geometry/material classes provide this attribute
 // automatically.
 
 pub(crate) fn extract_geometry_handle(
     geo: &Bound<'_, PyAny>,
 ) -> PyResult<myth_engine::GeometryHandle> {
-    let bits: u64 = geo
-        .call_method0("_get_handle")
-        .and_then(|v| v.extract::<u64>())
-        .map_err(|_| {
-            pyo3::exceptions::PyTypeError::new_err(
-                "Expected a Geometry object (BoxGeometry, SphereGeometry, PlaneGeometry, CylinderGeometry, ConeGeometry, TorusGeometry, Geometry)",
-            )
-        })?;
+    let bits = extract_handle_bits(geo, "Geometry")?;
     Ok(myth_engine::GeometryHandle::from(
         slotmap::KeyData::from_ffi(bits),
     ))
@@ -158,17 +86,19 @@ pub(crate) fn extract_geometry_handle(
 pub(crate) fn extract_material_handle(
     mat: &Bound<'_, PyAny>,
 ) -> PyResult<myth_engine::MaterialHandle> {
-    let bits: u64 = mat
-        .call_method0("_get_handle")
-        .and_then(|v| v.extract::<u64>())
-        .map_err(|_| {
-            pyo3::exceptions::PyTypeError::new_err(
-                "Expected a Material object (UnlitMaterial, PhongMaterial, PhysicalMaterial, ShaderMaterial)",
-            )
-        })?;
+    let bits = extract_handle_bits(mat, "Material")?;
     Ok(myth_engine::MaterialHandle::from(
         slotmap::KeyData::from_ffi(bits),
     ))
+}
+
+fn extract_handle_bits(object: &Bound<'_, PyAny>, kind: &str) -> PyResult<u64> {
+    if !object.hasattr("_get_handle")? {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "Expected a {kind} object"
+        )));
+    }
+    object.call_method0("_get_handle")?.extract()
 }
 
 // ============================================================================

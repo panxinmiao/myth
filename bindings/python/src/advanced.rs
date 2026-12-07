@@ -23,8 +23,8 @@ use myth_engine::resources::texture::TextureSource;
 use myth_engine::resources::uniforms::Mat3Uniform;
 use myth_engine::{Engine, MaterialHandle, TextureHandle};
 
+use crate::context::{AssetRef, current_engine_id};
 use crate::texture::PyTextureHandle;
-use crate::with_engine;
 
 fn leak_string(value: &str) -> &'static str {
     Box::leak(value.to_string().into_boxed_str())
@@ -390,10 +390,10 @@ impl RenderableMaterialTrait for PyShaderMaterialRuntime {
 }
 
 fn with_shader_runtime(
-    handle: MaterialHandle,
+    handle: AssetRef<MaterialHandle>,
     f: impl FnOnce(&PyShaderMaterialRuntime),
 ) -> PyResult<()> {
-    with_engine(|engine| {
+    handle.with_engine(|engine, handle| {
         if let Some(material) = engine.assets.materials.get(handle)
             && let Some(runtime) = material.as_custom::<PyShaderMaterialRuntime>()
         {
@@ -405,7 +405,7 @@ fn with_shader_runtime(
 
 #[pyclass(name = "ShaderMaterial")]
 pub struct PyShaderMaterial {
-    handle: Option<MaterialHandle>,
+    handle: Option<AssetRef<MaterialHandle>>,
     shader_name: &'static str,
     shader_source: Option<&'static str>,
     shader_mode: ShaderTemplateMode,
@@ -423,14 +423,16 @@ pub struct PyShaderMaterial {
     alpha_mode: AlphaMode,
     depth_write: bool,
     depth_test: bool,
-    map: Option<TextureHandle>,
+    map: Option<PyTextureHandle>,
 }
 
 impl PyShaderMaterial {
     pub(crate) fn get_or_create_handle(&mut self) -> PyResult<MaterialHandle> {
+        let id = current_engine_id()?;
         if let Some(handle) = self.handle {
-            return Ok(handle);
+            return handle.handle_for(id, "Material");
         }
+        let map = self.map.map(|tex| tex.handle_for(id)).transpose()?;
 
         let mut uniforms = default_uniforms();
         uniforms.base_color = Vec4::from_array(self.base_color);
@@ -443,7 +445,7 @@ impl PyShaderMaterial {
         uniforms.params1 = Vec4::from_array(self.params1);
         uniforms.params2 = Vec4::from_array(self.params2);
         uniforms.params3 = Vec4::from_array(self.params3);
-        uniforms.map_transform = TextureSlot::from(self.map).compute_matrix();
+        uniforms.map_transform = TextureSlot::from(map).compute_matrix();
 
         let settings = MaterialSettings {
             alpha_mode: self.alpha_mode,
@@ -460,12 +462,12 @@ impl PyShaderMaterial {
             self.shader_mode,
             uniforms,
             settings,
-            self.map,
+            map,
         );
 
         let handle =
-            with_engine(|engine| engine.assets.materials.add(Material::new_custom(runtime)))?;
-        self.handle = Some(handle);
+            id.with_engine(|engine| engine.assets.materials.add(Material::new_custom(runtime)))?;
+        self.handle = Some(AssetRef { engine: id, handle });
         Ok(handle)
     }
 }
@@ -754,11 +756,11 @@ impl PyShaderMaterial {
     }
 
     fn set_map(&mut self, texture: &PyTextureHandle) -> PyResult<()> {
-        let handle = texture.inner();
-        self.map = Some(handle);
         if let Some(material_handle) = self.handle {
-            with_shader_runtime(material_handle, |runtime| runtime.set_map(self.map))?;
+            let handle = texture.handle_for(material_handle.engine)?;
+            with_shader_runtime(material_handle, |runtime| runtime.set_map(Some(handle)))?;
         }
+        self.map = Some(*texture);
         Ok(())
     }
 

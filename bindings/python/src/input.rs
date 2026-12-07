@@ -4,19 +4,19 @@ use pyo3::prelude::*;
 
 use myth_engine::resources::input::{Key, MouseButton};
 
-use crate::with_engine;
+use crate::EngineId;
 
 /// Read-only input state proxy.
 ///
 /// Access through `ctx.input` inside update callbacks.
 #[pyclass(name = "Input")]
 pub struct PyInput {
-    _private: (),
+    engine: EngineId,
 }
 
 impl PyInput {
-    pub fn new() -> Self {
-        Self { _private: () }
+    pub(crate) fn new(engine: EngineId) -> Self {
+        Self { engine }
     }
 }
 
@@ -115,7 +115,7 @@ impl PyInput {
     /// Returns true if the key is currently held down.
     fn key(&self, name: &str) -> PyResult<bool> {
         match parse_key(name) {
-            Some(k) => with_engine(|e| e.input.get_key(k)),
+            Some(k) => self.engine.with_engine(|e| e.input.get_key(k)),
             None => Ok(false),
         }
     }
@@ -123,7 +123,7 @@ impl PyInput {
     /// Returns true on the frame the key was first pressed.
     fn key_down(&self, name: &str) -> PyResult<bool> {
         match parse_key(name) {
-            Some(k) => with_engine(|e| e.input.get_key_down(k)),
+            Some(k) => self.engine.with_engine(|e| e.input.get_key_down(k)),
             None => Ok(false),
         }
     }
@@ -131,7 +131,7 @@ impl PyInput {
     /// Returns true on the frame the key was released.
     fn key_up(&self, name: &str) -> PyResult<bool> {
         match parse_key(name) {
-            Some(k) => with_engine(|e| e.input.get_key_up(k)),
+            Some(k) => self.engine.with_engine(|e| e.input.get_key_up(k)),
             None => Ok(false),
         }
     }
@@ -139,7 +139,7 @@ impl PyInput {
     /// Returns true if the mouse button is currently held.
     fn mouse_button(&self, name: &str) -> PyResult<bool> {
         match parse_mouse_button(name) {
-            Some(b) => with_engine(|e| e.input.get_mouse_button(b)),
+            Some(b) => self.engine.with_engine(|e| e.input.get_mouse_button(b)),
             None => Ok(false),
         }
     }
@@ -147,7 +147,9 @@ impl PyInput {
     /// Returns true on the frame the mouse button was first pressed.
     fn mouse_button_down(&self, name: &str) -> PyResult<bool> {
         match parse_mouse_button(name) {
-            Some(b) => with_engine(|e| e.input.get_mouse_button_down(b)),
+            Some(b) => self
+                .engine
+                .with_engine(|e| e.input.get_mouse_button_down(b)),
             None => Ok(false),
         }
     }
@@ -155,14 +157,14 @@ impl PyInput {
     /// Returns true on the frame the mouse button was released.
     fn mouse_button_up(&self, name: &str) -> PyResult<bool> {
         match parse_mouse_button(name) {
-            Some(b) => with_engine(|e| e.input.get_mouse_button_up(b)),
+            Some(b) => self.engine.with_engine(|e| e.input.get_mouse_button_up(b)),
             None => Ok(false),
         }
     }
 
     /// Current mouse position in window pixels [x, y].
     fn mouse_position(&self) -> PyResult<[f32; 2]> {
-        with_engine(|e| {
+        self.engine.with_engine(|e| {
             let pos = e.input.mouse_position();
             [pos.x, pos.y]
         })
@@ -170,7 +172,7 @@ impl PyInput {
 
     /// Mouse movement delta since last frame [dx, dy].
     fn mouse_delta(&self) -> PyResult<[f32; 2]> {
-        with_engine(|e| {
+        self.engine.with_engine(|e| {
             let d = e.input.mouse_delta();
             [d.x, d.y]
         })
@@ -178,7 +180,7 @@ impl PyInput {
 
     /// Mouse scroll wheel delta since last frame [dx, dy].
     fn scroll_delta(&self) -> PyResult<[f32; 2]> {
-        with_engine(|e| {
+        self.engine.with_engine(|e| {
             let d = e.input.scroll_delta();
             [d.x, d.y]
         })

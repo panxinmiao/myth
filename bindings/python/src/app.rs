@@ -8,9 +8,10 @@ use myth_engine::Engine;
 use myth_engine::app::{AppHandler, Window};
 use myth_engine::engine::FrameState;
 
+use crate::EngineId;
+use crate::context::with_app_engine;
 use crate::engine_proxy::PyEngine;
 use crate::scene::PyFrameState;
-use crate::{clear_engine_ptr, set_engine_ptr};
 
 // ---------------------------------------------------------------------------
 // Pending callbacks (collected during compose_frame, called with GIL)
@@ -49,66 +50,69 @@ thread_local! {
 // PythonHandler — implements myth_engine::AppHandler
 // ---------------------------------------------------------------------------
 
-struct PythonHandler;
+struct PythonHandler {
+    engine: EngineId,
+}
 
 impl AppHandler for PythonHandler {
     fn init(engine: &mut Engine, window: &dyn Window) -> Self {
+        let id = EngineId::new();
         INIT_FN.with(|cell| {
             let borrow = cell.borrow();
             if let Some(ref init_fn) = *borrow {
-                set_engine_ptr(engine);
                 crate::set_window_context(window);
 
-                Python::attach(|py| {
-                    let ctx = Py::new(py, PyEngine::new()).unwrap();
-                    let result = init_fn.call1(py, (ctx,));
+                with_app_engine(id, engine, || {
+                    Python::attach(|py| {
+                        let ctx = Py::new(py, PyEngine::new(id)).unwrap();
+                        let result = init_fn.call1(py, (ctx,));
 
-                    if let Err(e) = result {
-                        e.print(py);
-                        // If init callback fails, we can't continue — exit immediately.
-                        std::process::exit(1);
-                    }
+                        if let Err(e) = result {
+                            e.print(py);
+                            // If init callback fails, we can't continue — exit immediately.
+                            std::process::exit(1);
+                        }
 
-                    drain_callbacks();
+                        drain_callbacks();
+                    })
                 });
 
                 crate::clear_window_context();
-                clear_engine_ptr();
             }
         });
 
-        PythonHandler
+        Self { engine: id }
     }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         UPDATE_FN.with(|cell| {
             let borrow = cell.borrow();
             if let Some(ref update_fn) = *borrow {
-                set_engine_ptr(engine);
                 crate::set_window_context(window);
 
-                Python::attach(|py| {
-                    let ctx = Py::new(py, PyEngine::new()).unwrap();
-                    let py_frame = Py::new(
-                        py,
-                        PyFrameState::new(frame.time, frame.dt, frame.frame_count),
-                    )
-                    .unwrap();
+                with_app_engine(self.engine, engine, || {
+                    Python::attach(|py| {
+                        let ctx = Py::new(py, PyEngine::new(self.engine)).unwrap();
+                        let py_frame = Py::new(
+                            py,
+                            PyFrameState::new(frame.time, frame.dt, frame.frame_count),
+                        )
+                        .unwrap();
 
-                    let result = update_fn.call1(py, (ctx, py_frame));
+                        let result = update_fn.call1(py, (ctx, py_frame));
 
-                    if let Err(e) = result {
-                        e.print(py);
-                        // If update callback fails, we can't continue — exit immediately.
-                        // todo: make sure this is correct.
-                        std::process::exit(1);
-                    }
+                        if let Err(e) = result {
+                            e.print(py);
+                            // If update callback fails, we can't continue — exit immediately.
+                            // todo: make sure this is correct.
+                            std::process::exit(1);
+                        }
 
-                    drain_callbacks();
+                        drain_callbacks();
+                    })
                 });
 
                 crate::clear_window_context();
-                clear_engine_ptr();
             }
         });
     }

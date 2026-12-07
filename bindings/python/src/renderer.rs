@@ -31,10 +31,11 @@ use raw_window_handle::{
     RawWindowHandle, WindowHandle,
 };
 
-use myth_engine::{ClusteredShadingMode, Engine, RendererInitConfig, RendererSettings, SceneExt};
+use myth_engine::{ClusteredShadingMode, Engine, RendererInitConfig, RendererSettings};
 
 use crate::advanced::{self, FullscreenPostPassState, PyFullscreenPostPass};
-use crate::{clear_engine_ptr, set_engine_ptr};
+use crate::context::RendererEngine;
+use crate::{EngineId, SceneRef};
 
 // ---------------------------------------------------------------------------
 // RawWindow — platform wrapper that implements raw-window-handle traits
@@ -342,7 +343,7 @@ pub(crate) fn build_settings(
 /// ```
 #[pyclass(unsendable, name = "Renderer")]
 pub struct PyMythRenderer {
-    engine: Option<Box<Engine>>,
+    engine: Option<RendererEngine>,
     render_path: String,
     vsync: bool,
     clustered_shading: ClusteredShadingMode,
@@ -414,12 +415,7 @@ impl PyMythRenderer {
         // Engine::init does NOT call inject_resize, so we do it here.
         engine.resize(width, height);
 
-        self.engine = Some(Box::new(engine));
-
-        // Set ENGINE_PTR so that all proxy objects (Scene, Object3D, Material, …)
-        // can access the engine through the thread-local. The pointer is stable
-        // because Engine lives on the heap via Box, and we only clear it on dispose().
-        set_engine_ptr(self.engine.as_mut().unwrap());
+        self.engine = Some(RendererEngine::new(engine));
 
         let now = std::time::Instant::now();
         self.start_time = now;
@@ -433,7 +429,7 @@ impl PyMythRenderer {
     /// Call this from the host GUI library's resize callback.
     #[pyo3(signature = (width, height))]
     fn resize(&mut self, width: u32, height: u32) -> PyResult<()> {
-        let engine = self.engine_mut()?;
+        let mut engine = self.engine_mut()?;
         engine.resize(width, height);
         Ok(())
     }
@@ -448,7 +444,7 @@ impl PyMythRenderer {
         let delta = dt.unwrap_or_else(|| now.duration_since(self.last_frame_time).as_secs_f32());
         self.last_frame_time = now;
 
-        let engine = self.engine_mut()?;
+        let mut engine = self.engine_mut()?;
         engine.update(delta);
         Ok(())
     }
@@ -459,8 +455,8 @@ impl PyMythRenderer {
     /// queue → render) and presents to the surface.
     fn render(&mut self) -> PyResult<()> {
         let post_passes = self.post_passes.clone();
-        let engine = self.engine_mut()?;
-        let _ = advanced::render_engine_with_post_passes(engine, &post_passes);
+        let mut engine = self.engine_mut()?;
+        let _ = advanced::render_engine_with_post_passes(&mut engine, &post_passes);
         engine.renderer.maybe_prune();
         Ok(())
     }
@@ -478,18 +474,17 @@ impl PyMythRenderer {
 
     /// Create a new scene and set it as the active scene.
     fn create_scene(&mut self) -> PyResult<crate::scene::PyScene> {
-        let engine = self.engine_mut()?;
-        engine.scene_manager.create_active();
-        Ok(crate::scene::PyScene::new())
+        let id = self.engine_id()?;
+        Ok(crate::scene::PyScene::new(SceneRef::create(
+            id,
+            &mut *self.engine_mut()?,
+        )))
     }
 
     /// Get the currently active scene.
-    fn active_scene(&mut self) -> PyResult<Option<crate::scene::PyScene>> {
-        let engine = self.engine_mut()?;
-        Ok(engine
-            .scene_manager
-            .active_scene()
-            .map(|_| crate::scene::PyScene::new()))
+    fn active_scene(&self) -> PyResult<Option<crate::scene::PyScene>> {
+        let id = self.engine_id()?;
+        Ok(SceneRef::active(id, &*self.engine_ref()?).map(crate::scene::PyScene::new))
     }
 
     /// Load a 2D texture from a file path.
@@ -501,11 +496,12 @@ impl PyMythRenderer {
         generate_mipmaps: bool,
     ) -> PyResult<crate::texture::PyTextureHandle> {
         let cs = crate::texture::parse_color_space(color_space);
-        let engine = self.engine_mut()?;
+        let id = self.engine_id()?;
+        let engine = self.engine_ref()?;
         engine
             .assets
             .load_texture_blocking(path, cs, generate_mipmaps)
-            .map(crate::texture::PyTextureHandle::from_handle)
+            .map(|handle| crate::texture::PyTextureHandle::from_handle(id, handle))
             .map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
                     "Failed to load texture '{path}': {e}"
@@ -524,9 +520,8 @@ impl PyMythRenderer {
         color_space: &str,
         generate_mipmaps: bool,
     ) -> PyResult<crate::texture::PyTextureHandle> {
-        let engine = self.engine_mut()?;
         crate::texture::create_dynamic_texture_for_engine(
-            engine,
+            self.engine_id()?,
             name,
             width,
             height,
@@ -538,11 +533,12 @@ impl PyMythRenderer {
 
     /// Load an HDR environment texture.
     fn load_hdr_texture(&mut self, path: &str) -> PyResult<crate::texture::PyTextureHandle> {
-        let engine = self.engine_mut()?;
+        let id = self.engine_id()?;
+        let engine = self.engine_ref()?;
         engine
             .assets
             .load_hdr_texture_blocking(path)
-            .map(crate::texture::PyTextureHandle::from_handle)
+            .map(|handle| crate::texture::PyTextureHandle::from_handle(id, handle))
             .map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
                     "Failed to load HDR texture '{path}': {e}"
@@ -552,24 +548,43 @@ impl PyMythRenderer {
 
     /// Load a glTF/GLB model and add it to the active scene.
     fn load_gltf(&mut self, path: &str) -> PyResult<crate::scene::PyObject3D> {
-        let engine = self.engine_mut()?;
-        let assets = engine.assets.clone();
-        let prefab = myth_engine::assets::GltfLoader::load(path, assets).map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "Failed to load glTF '{path}': {e}"
-            ))
-        })?;
-        let scene = engine
-            .scene_manager
-            .active_scene_mut()
-            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("No active scene"))?;
-        let handle = scene.instantiate(&prefab);
-        Ok(crate::scene::PyObject3D::from_handle(handle))
+        crate::engine_proxy::load_gltf(self.engine_id()?, path)
+    }
+
+    /// Load a resident 3D Gaussian Splatting asset from PLY.
+    fn load_gaussian_ply(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianAsset> {
+        crate::gaussian::load_gaussian_ply_impl(self.engine_id()?, path)
+    }
+
+    /// Load a resident 3D Gaussian Splatting asset from compressed NPZ.
+    #[cfg(feature = "3dgs-npz")]
+    fn load_gaussian_npz(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianAsset> {
+        crate::gaussian::load_gaussian_npz_impl(self.engine_id()?, path)
+    }
+
+    /// Load a resident 3D Gaussian Splatting asset from SPZ v4.
+    ///
+    /// Set ``untagged_source_frame`` to ``"splat_transform_raw_rdf"`` for untagged
+    /// files from splat-transform's raw right-down-forward writer.
+    #[cfg(feature = "3dgs-spz")]
+    #[pyo3(signature = (path, *, untagged_source_frame="official_rub"))]
+    fn load_gaussian_spz(
+        &self,
+        path: &str,
+        untagged_source_frame: &str,
+    ) -> PyResult<crate::gaussian::PyGaussianAsset> {
+        crate::gaussian::load_gaussian_spz_impl(self.engine_id()?, path, untagged_source_frame)
+    }
+
+    /// Load a resident PlayCanvas / SuperSplat SOG v2 asset from a bundled SOG file.
+    #[cfg(feature = "3dgs-sog")]
+    fn load_gaussian_sog(&self, path: &str) -> PyResult<crate::gaussian::PyGaussianAsset> {
+        crate::gaussian::load_gaussian_sog_impl(self.engine_id()?, path)
     }
 
     /// Register a named WGSL shader template on this renderer.
     fn register_shader_template(&mut self, name: &str, source: &str) -> PyResult<()> {
-        let engine = self.engine_mut()?;
+        let mut engine = self.engine_mut()?;
         engine.renderer.register_shader_template(name, source);
         Ok(())
     }
@@ -598,7 +613,7 @@ impl PyMythRenderer {
 
     /// Inject a key-down event.
     fn inject_key_down(&mut self, key: &str) -> PyResult<()> {
-        let engine = self.engine_mut()?;
+        let mut engine = self.engine_mut()?;
         if let Some(k) = crate::input::parse_key(key) {
             engine
                 .input
@@ -609,7 +624,7 @@ impl PyMythRenderer {
 
     /// Inject a key-up event.
     fn inject_key_up(&mut self, key: &str) -> PyResult<()> {
-        let engine = self.engine_mut()?;
+        let mut engine = self.engine_mut()?;
         if let Some(k) = crate::input::parse_key(key) {
             engine
                 .input
@@ -620,7 +635,7 @@ impl PyMythRenderer {
 
     /// Inject mouse movement (position in pixels).
     fn inject_mouse_move(&mut self, x: f32, y: f32) -> PyResult<()> {
-        let engine = self.engine_mut()?;
+        let mut engine = self.engine_mut()?;
         engine.input.inject_mouse_position(x, y);
         Ok(())
     }
@@ -630,7 +645,7 @@ impl PyMythRenderer {
     /// Args:
     ///     button: 0 = left, 1 = middle, 2 = right
     fn inject_mouse_down(&mut self, button: u32) -> PyResult<()> {
-        let engine = self.engine_mut()?;
+        let mut engine = self.engine_mut()?;
         let btn = match button {
             0 => myth_engine::resources::input::MouseButton::Left,
             1 => myth_engine::resources::input::MouseButton::Middle,
@@ -648,7 +663,7 @@ impl PyMythRenderer {
     /// Args:
     ///     button: 0 = left, 1 = middle, 2 = right
     fn inject_mouse_up(&mut self, button: u32) -> PyResult<()> {
-        let engine = self.engine_mut()?;
+        let mut engine = self.engine_mut()?;
         let btn = match button {
             0 => myth_engine::resources::input::MouseButton::Left,
             1 => myth_engine::resources::input::MouseButton::Middle,
@@ -663,7 +678,7 @@ impl PyMythRenderer {
 
     /// Inject scroll wheel input.
     fn inject_scroll(&mut self, dx: f32, dy: f32) -> PyResult<()> {
-        let engine = self.engine_mut()?;
+        let mut engine = self.engine_mut()?;
         engine.input.inject_scroll(dx, dy);
         Ok(())
     }
@@ -711,8 +726,7 @@ impl PyMythRenderer {
             ))
         })?;
 
-        self.engine = Some(Box::new(engine));
-        set_engine_ptr(self.engine.as_mut().unwrap());
+        self.engine = Some(RendererEngine::new(engine));
 
         let now = std::time::Instant::now();
         self.start_time = now;
@@ -730,7 +744,7 @@ impl PyMythRenderer {
         &mut self,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
-        let engine = self.engine_mut()?;
+        let mut engine = self.engine_mut()?;
         let pixels = engine.readback_pixels().map_err(|e| {
             PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("readback failed: {e}"))
         })?;
@@ -760,7 +774,10 @@ impl PyMythRenderer {
                     "failed to create readback stream: {e}"
                 ))
             })?;
-        Ok(crate::readback::PyReadbackStream::new(stream))
+        Ok(crate::readback::PyReadbackStream::new(
+            self.engine_id()?,
+            stream,
+        ))
     }
 
     /// Drive pending GPU callbacks without blocking.
@@ -806,6 +823,7 @@ impl PyMythRenderer {
                     "failed to create readback stream: {e}"
                 ))
             })?;
+        drop(engine);
         self.active_stream = Some(stream);
         Ok(())
     }
@@ -833,12 +851,13 @@ impl PyMythRenderer {
         let delta = dt.unwrap_or_else(|| now.duration_since(self.last_frame_time).as_secs_f32());
         self.last_frame_time = now;
 
-        let engine = self
+        let mut engine = self
             .engine
-            .as_deref_mut()
-            .ok_or_else(|| PyRuntimeError::new_err("Renderer not initialized"))?;
+            .as_ref()
+            .ok_or_else(renderer_uninitialized)?
+            .borrow_mut()?;
         engine.update(delta);
-        let output = advanced::render_engine_with_post_passes(engine, &self.post_passes)
+        let output = advanced::render_engine_with_post_passes(&mut engine, &self.post_passes)
             .ok_or_else(|| PyRuntimeError::new_err("no frame was submitted for recording"))?;
 
         // ---- submit ----
@@ -956,8 +975,7 @@ impl PyMythRenderer {
 
     #[getter]
     fn get_input(&self) -> PyResult<crate::input::PyInput> {
-        self.engine_ref()?;
-        Ok(crate::input::PyInput::new())
+        Ok(crate::input::PyInput::new(self.engine_id()?))
     }
 
     // ----------------------------------------------------------------
@@ -966,9 +984,6 @@ impl PyMythRenderer {
 
     /// End any recording session and release all GPU resources.
     fn dispose(&mut self) {
-        if self.engine.is_some() {
-            clear_engine_ptr();
-        }
         self.active_stream = None;
         self.engine = None;
         self.post_passes.clear();
@@ -1006,8 +1021,11 @@ impl PyMythRenderer {
     fn set_clustered_shading(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let mode = parse_clustered_shading_value(value)?;
         self.clustered_shading = mode;
-        if let Some(engine) = self.engine.as_deref_mut() {
-            engine.renderer.set_clustered_shading_mode(mode);
+        if let Some(engine) = &self.engine {
+            engine
+                .borrow_mut()?
+                .renderer
+                .set_clustered_shading_mode(mode);
         }
         Ok(())
     }
@@ -1038,32 +1056,31 @@ impl PyMythRenderer {
 // ---------------------------------------------------------------------------
 
 impl PyMythRenderer {
-    fn engine_ref(&self) -> PyResult<&Engine> {
-        self.engine.as_deref().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
-                "Renderer not initialized — call init_with_handle() first",
-            )
-        })
+    pub(crate) fn engine_id(&self) -> PyResult<EngineId> {
+        Ok(self
+            .engine
+            .as_ref()
+            .ok_or_else(renderer_uninitialized)?
+            .id())
     }
 
-    fn engine_mut(&mut self) -> PyResult<&mut Engine> {
-        self.engine.as_deref_mut().ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
-                "Renderer not initialized — call init_with_handle() first",
-            )
-        })
+    pub(crate) fn engine_ref(&self) -> PyResult<std::cell::Ref<'_, Engine>> {
+        self.engine
+            .as_ref()
+            .ok_or_else(renderer_uninitialized)?
+            .borrow()
     }
 
-    /// Public accessor for sibling modules (e.g. `readback`).
-    pub(crate) fn engine_ref_pub(&self) -> PyResult<&Engine> {
-        self.engine_ref()
+    fn engine_mut(&self) -> PyResult<std::cell::RefMut<'_, Engine>> {
+        self.engine
+            .as_ref()
+            .ok_or_else(renderer_uninitialized)?
+            .borrow_mut()
     }
 }
 
-impl Drop for PyMythRenderer {
-    fn drop(&mut self) {
-        if self.engine.is_some() {
-            clear_engine_ptr();
-        }
-    }
+fn renderer_uninitialized() -> PyErr {
+    PyRuntimeError::new_err(
+        "Renderer not initialized. Call init_headless() or init_with_handle() first.",
+    )
 }

@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = { version = "0.28.1", features = ["extension-module", "abi3-py310", "generate-import-lib"] }
 # Standalone / CI: use the git dependency instead:
-myth_engine = { path = "../../", package = "myth-engine", features = ["3dgs"] }
+myth_engine = { path = "../../", package = "myth-engine", features = ["3dgs", "gltf-meshopt"] }
 
 slotmap = "1"
 raw-window-handle = "0.6"

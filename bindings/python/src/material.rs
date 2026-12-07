@@ -7,8 +7,8 @@ use myth_engine::math::{Vec2, Vec3, Vec4};
 
 use myth_engine::MaterialHandle;
 
+use crate::context::{AssetRef, current_engine_id};
 use crate::texture::PyTextureHandle;
-use crate::with_engine;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -77,24 +77,25 @@ fn parse_alpha_mode(name: &str) -> myth_engine::AlphaMode {
 
 #[pyclass(name = "UnlitMaterial")]
 pub struct PyUnlitMaterial {
-    handle: Option<MaterialHandle>,
+    handle: Option<AssetRef<MaterialHandle>>,
     color: [f32; 3],
     opacity: f32,
     side: String,
-    map: Option<myth_engine::TextureHandle>,
+    map: Option<PyTextureHandle>,
 }
 
 impl PyUnlitMaterial {
     pub(crate) fn get_or_create_handle(&mut self) -> PyResult<MaterialHandle> {
+        let id = current_engine_id()?;
         if let Some(h) = self.handle {
-            return Ok(h);
+            return h.handle_for(id, "Material");
         }
         let color = self.color;
         let opacity = self.opacity;
         let side = self.side.clone();
-        let map = self.map;
+        let map = self.map.map(|tex| tex.handle_for(id)).transpose()?;
 
-        let h = with_engine(|engine| {
+        let h = id.with_engine(|engine| {
             let mat =
                 myth_engine::UnlitMaterial::new(Vec4::new(color[0], color[1], color[2], opacity));
             mat.set_side(parse_side(&side));
@@ -104,7 +105,10 @@ impl PyUnlitMaterial {
             let material = myth_engine::Material::new(myth_engine::MaterialType::Unlit(mat));
             engine.assets.materials.add(material)
         })?;
-        self.handle = Some(h);
+        self.handle = Some(AssetRef {
+            engine: id,
+            handle: h,
+        });
         Ok(h)
     }
 }
@@ -141,7 +145,7 @@ impl PyUnlitMaterial {
         self.color = parse_color(py, val)?;
         if let Some(h) = self.handle {
             let c = self.color;
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(unlit) = mat.as_unlit()
                 {
@@ -161,7 +165,7 @@ impl PyUnlitMaterial {
         self.opacity = val;
         if let Some(h) = self.handle {
             let c = self.color;
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(unlit) = mat.as_unlit()
                 {
@@ -174,10 +178,9 @@ impl PyUnlitMaterial {
 
     /// Set the color (diffuse) texture map.
     fn set_map(&mut self, tex: &PyTextureHandle) -> PyResult<()> {
-        let th = tex.inner();
-        self.map = Some(th);
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            let th = tex.handle_for(h.engine)?;
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(unlit) = mat.as_unlit()
                 {
@@ -185,6 +188,7 @@ impl PyUnlitMaterial {
                 }
             })?;
         }
+        self.map = Some(*tex);
         Ok(())
     }
 
@@ -207,7 +211,7 @@ impl PyUnlitMaterial {
 
 #[pyclass(name = "PhongMaterial")]
 pub struct PyPhongMaterial {
-    handle: Option<MaterialHandle>,
+    handle: Option<AssetRef<MaterialHandle>>,
     color: [f32; 3],
     specular: [f32; 3],
     emissive: [f32; 3],
@@ -217,17 +221,18 @@ pub struct PyPhongMaterial {
     side: String,
     alpha_mode: String,
     depth_write: bool,
-    map: Option<myth_engine::TextureHandle>,
-    normal_map: Option<myth_engine::TextureHandle>,
+    map: Option<PyTextureHandle>,
+    normal_map: Option<PyTextureHandle>,
     normal_scale: [f32; 2],
-    specular_map: Option<myth_engine::TextureHandle>,
-    emissive_map: Option<myth_engine::TextureHandle>,
+    specular_map: Option<PyTextureHandle>,
+    emissive_map: Option<PyTextureHandle>,
 }
 
 impl PyPhongMaterial {
     pub(crate) fn get_or_create_handle(&mut self) -> PyResult<MaterialHandle> {
+        let id = current_engine_id()?;
         if let Some(h) = self.handle {
-            return Ok(h);
+            return h.handle_for(id, "Material");
         }
         let color = self.color;
         let opacity = self.opacity;
@@ -236,13 +241,19 @@ impl PyPhongMaterial {
         let emissive_intensity = self.emissive_intensity;
         let shininess = self.shininess;
         let side = self.side.clone();
-        let map = self.map;
-        let normal_map = self.normal_map;
+        let map = self.map.map(|tex| tex.handle_for(id)).transpose()?;
+        let normal_map = self.normal_map.map(|tex| tex.handle_for(id)).transpose()?;
         let normal_scale = self.normal_scale;
-        let specular_map = self.specular_map;
-        let emissive_map = self.emissive_map;
+        let specular_map = self
+            .specular_map
+            .map(|tex| tex.handle_for(id))
+            .transpose()?;
+        let emissive_map = self
+            .emissive_map
+            .map(|tex| tex.handle_for(id))
+            .transpose()?;
 
-        let h = with_engine(|engine| {
+        let h = id.with_engine(|engine| {
             let mat =
                 myth_engine::PhongMaterial::new(Vec4::new(color[0], color[1], color[2], opacity));
             mat.set_specular(Vec3::from(specular));
@@ -268,7 +279,10 @@ impl PyPhongMaterial {
             let material = myth_engine::Material::new(myth_engine::MaterialType::Phong(mat));
             engine.assets.materials.add(material)
         })?;
-        self.handle = Some(h);
+        self.handle = Some(AssetRef {
+            engine: id,
+            handle: h,
+        });
         Ok(h)
     }
 }
@@ -341,7 +355,7 @@ impl PyPhongMaterial {
         if let Some(h) = self.handle {
             let c = self.color;
             let o = self.opacity;
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -360,7 +374,7 @@ impl PyPhongMaterial {
     fn set_shininess(&mut self, val: f32) -> PyResult<()> {
         self.shininess = val;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -380,7 +394,7 @@ impl PyPhongMaterial {
         self.opacity = val;
         if let Some(h) = self.handle {
             let c = self.color;
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -392,10 +406,9 @@ impl PyPhongMaterial {
     }
 
     fn set_map(&mut self, tex: &PyTextureHandle) -> PyResult<()> {
-        let th = tex.inner();
-        self.map = Some(th);
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            let th = tex.handle_for(h.engine)?;
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -403,20 +416,19 @@ impl PyPhongMaterial {
                 }
             })?;
         }
+        self.map = Some(*tex);
         Ok(())
     }
 
     fn set_normal_map(&mut self, tex: &PyTextureHandle, scale: Option<Vec<f32>>) -> PyResult<()> {
-        let th = tex.inner();
         let ns = match scale {
             Some(v) if v.len() >= 2 => [v[0], v[1]],
             Some(v) if v.len() == 1 => [v[0], v[0]],
             _ => [1.0, 1.0],
         };
-        self.normal_map = Some(th);
-        self.normal_scale = ns;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            let th = tex.handle_for(h.engine)?;
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -425,14 +437,15 @@ impl PyPhongMaterial {
                 }
             })?;
         }
+        self.normal_map = Some(*tex);
+        self.normal_scale = ns;
         Ok(())
     }
 
     fn set_specular_map(&mut self, tex: &PyTextureHandle) -> PyResult<()> {
-        let th = tex.inner();
-        self.specular_map = Some(th);
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            let th = tex.handle_for(h.engine)?;
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -440,14 +453,14 @@ impl PyPhongMaterial {
                 }
             })?;
         }
+        self.specular_map = Some(*tex);
         Ok(())
     }
 
     fn set_emissive_map(&mut self, tex: &PyTextureHandle) -> PyResult<()> {
-        let th = tex.inner();
-        self.emissive_map = Some(th);
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            let th = tex.handle_for(h.engine)?;
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -455,6 +468,7 @@ impl PyPhongMaterial {
                 }
             })?;
         }
+        self.emissive_map = Some(*tex);
         Ok(())
     }
 
@@ -469,7 +483,7 @@ impl PyPhongMaterial {
         self.specular = parse_color(py, val)?;
         if let Some(h) = self.handle {
             let s = self.specular;
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -489,7 +503,7 @@ impl PyPhongMaterial {
         self.emissive = parse_color(py, val)?;
         if let Some(h) = self.handle {
             let e = self.emissive;
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -508,7 +522,7 @@ impl PyPhongMaterial {
     fn set_emissive_intensity(&mut self, v: f32) -> PyResult<()> {
         self.emissive_intensity = v;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -530,7 +544,7 @@ impl PyPhongMaterial {
         self.alpha_mode = mode.to_string();
         if let Some(h) = self.handle {
             let am = parse_alpha_mode(mode);
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -549,7 +563,7 @@ impl PyPhongMaterial {
     fn set_depth_write(&mut self, v: bool) -> PyResult<()> {
         self.depth_write = v;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phong) = mat.as_phong()
                 {
@@ -579,7 +593,7 @@ impl PyPhongMaterial {
 
 #[pyclass(name = "PhysicalMaterial")]
 pub struct PyPhysicalMaterial {
-    handle: Option<MaterialHandle>,
+    handle: Option<AssetRef<MaterialHandle>>,
     color: [f32; 3],
     metalness: f32,
     roughness: f32,
@@ -587,13 +601,13 @@ pub struct PyPhysicalMaterial {
     emissive_intensity: f32,
     opacity: f32,
     side: String,
-    map: Option<myth_engine::TextureHandle>,
-    normal_map: Option<myth_engine::TextureHandle>,
+    map: Option<PyTextureHandle>,
+    normal_map: Option<PyTextureHandle>,
     normal_scale: f32,
-    roughness_map: Option<myth_engine::TextureHandle>,
-    metalness_map: Option<myth_engine::TextureHandle>,
-    emissive_map: Option<myth_engine::TextureHandle>,
-    ao_map: Option<myth_engine::TextureHandle>,
+    roughness_map: Option<PyTextureHandle>,
+    metalness_map: Option<PyTextureHandle>,
+    emissive_map: Option<PyTextureHandle>,
+    ao_map: Option<PyTextureHandle>,
     // Render settings
     alpha_mode: String,
     depth_write: bool,
@@ -608,13 +622,30 @@ pub struct PyPhysicalMaterial {
 
 impl PyPhysicalMaterial {
     pub(crate) fn get_or_create_handle(&mut self) -> PyResult<MaterialHandle> {
+        let id = current_engine_id()?;
         if let Some(h) = self.handle {
-            return Ok(h);
+            return h.handle_for(id, "Material");
         }
         let c = self.color;
         let o = self.opacity;
 
-        let h = with_engine(|engine| {
+        let map = self.map.map(|tex| tex.handle_for(id)).transpose()?;
+        let normal_map = self.normal_map.map(|tex| tex.handle_for(id)).transpose()?;
+        let roughness_map = self
+            .roughness_map
+            .map(|tex| tex.handle_for(id))
+            .transpose()?;
+        let metalness_map = self
+            .metalness_map
+            .map(|tex| tex.handle_for(id))
+            .transpose()?;
+        let emissive_map = self
+            .emissive_map
+            .map(|tex| tex.handle_for(id))
+            .transpose()?;
+        let ao_map = self.ao_map.map(|tex| tex.handle_for(id)).transpose()?;
+
+        let h = id.with_engine(|engine| {
             let mat = myth_engine::PhysicalMaterial::new(Vec4::new(c[0], c[1], c[2], o))
                 .with_roughness(self.roughness)
                 .with_metalness(self.metalness)
@@ -639,29 +670,32 @@ impl PyPhysicalMaterial {
             }
 
             // Textures
-            if let Some(tex) = self.map {
+            if let Some(tex) = map {
                 mat.set_map(Some(tex));
             }
-            if let Some(tex) = self.normal_map {
+            if let Some(tex) = normal_map {
                 mat.set_normal_map(Some(tex));
             }
-            if let Some(tex) = self.roughness_map {
+            if let Some(tex) = roughness_map {
                 mat.set_roughness_map(Some(tex));
             }
-            if let Some(tex) = self.metalness_map {
+            if let Some(tex) = metalness_map {
                 mat.set_metalness_map(Some(tex));
             }
-            if let Some(tex) = self.emissive_map {
+            if let Some(tex) = emissive_map {
                 mat.set_emissive_map(Some(tex));
             }
-            if let Some(tex) = self.ao_map {
+            if let Some(tex) = ao_map {
                 mat.set_ao_map(Some(tex));
             }
 
             let material = myth_engine::Material::new(myth_engine::MaterialType::Physical(mat));
             engine.assets.materials.add(material)
         })?;
-        self.handle = Some(h);
+        self.handle = Some(AssetRef {
+            engine: id,
+            handle: h,
+        });
         Ok(h)
     }
 }
@@ -738,7 +772,7 @@ impl PyPhysicalMaterial {
         if let Some(h) = self.handle {
             let c = self.color;
             let o = self.opacity;
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -757,7 +791,7 @@ impl PyPhysicalMaterial {
     fn set_metalness(&mut self, v: f32) -> PyResult<()> {
         self.metalness = v;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -776,7 +810,7 @@ impl PyPhysicalMaterial {
     fn set_roughness(&mut self, v: f32) -> PyResult<()> {
         self.roughness = v;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -795,7 +829,7 @@ impl PyPhysicalMaterial {
     fn set_emissive_intensity(&mut self, v: f32) -> PyResult<()> {
         self.emissive_intensity = v;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -815,7 +849,7 @@ impl PyPhysicalMaterial {
         self.opacity = v;
         if let Some(h) = self.handle {
             let c = self.color;
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -834,7 +868,7 @@ impl PyPhysicalMaterial {
     fn set_clearcoat(&mut self, v: f32) -> PyResult<()> {
         self.clearcoat = v;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -853,7 +887,7 @@ impl PyPhysicalMaterial {
     fn set_clearcoat_roughness(&mut self, v: f32) -> PyResult<()> {
         self.clearcoat_roughness = v;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -872,7 +906,7 @@ impl PyPhysicalMaterial {
     fn set_transmission(&mut self, v: f32) -> PyResult<()> {
         self.transmission = v;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -891,7 +925,7 @@ impl PyPhysicalMaterial {
     fn set_ior(&mut self, v: f32) -> PyResult<()> {
         self.ior = v;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -913,7 +947,7 @@ impl PyPhysicalMaterial {
         self.alpha_mode = mode.to_string();
         if let Some(h) = self.handle {
             let am = parse_alpha_mode(mode);
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -932,7 +966,7 @@ impl PyPhysicalMaterial {
     fn set_depth_write(&mut self, v: bool) -> PyResult<()> {
         self.depth_write = v;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -946,10 +980,9 @@ impl PyPhysicalMaterial {
     // ---- Texture Setters ----
 
     fn set_map(&mut self, tex: &PyTextureHandle) -> PyResult<()> {
-        let th = tex.inner();
-        self.map = Some(th);
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            let th = tex.handle_for(h.engine)?;
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -957,16 +990,15 @@ impl PyPhysicalMaterial {
                 }
             })?;
         }
+        self.map = Some(*tex);
         Ok(())
     }
 
     fn set_normal_map(&mut self, tex: &PyTextureHandle, scale: Option<f32>) -> PyResult<()> {
-        let th = tex.inner();
         let s = scale.unwrap_or(1.0);
-        self.normal_map = Some(th);
-        self.normal_scale = s;
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            let th = tex.handle_for(h.engine)?;
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -975,14 +1007,15 @@ impl PyPhysicalMaterial {
                 }
             })?;
         }
+        self.normal_map = Some(*tex);
+        self.normal_scale = s;
         Ok(())
     }
 
     fn set_roughness_map(&mut self, tex: &PyTextureHandle) -> PyResult<()> {
-        let th = tex.inner();
-        self.roughness_map = Some(th);
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            let th = tex.handle_for(h.engine)?;
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -990,14 +1023,14 @@ impl PyPhysicalMaterial {
                 }
             })?;
         }
+        self.roughness_map = Some(*tex);
         Ok(())
     }
 
     fn set_metalness_map(&mut self, tex: &PyTextureHandle) -> PyResult<()> {
-        let th = tex.inner();
-        self.metalness_map = Some(th);
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            let th = tex.handle_for(h.engine)?;
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -1005,14 +1038,14 @@ impl PyPhysicalMaterial {
                 }
             })?;
         }
+        self.metalness_map = Some(*tex);
         Ok(())
     }
 
     fn set_emissive_map(&mut self, tex: &PyTextureHandle) -> PyResult<()> {
-        let th = tex.inner();
-        self.emissive_map = Some(th);
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            let th = tex.handle_for(h.engine)?;
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -1020,14 +1053,14 @@ impl PyPhysicalMaterial {
                 }
             })?;
         }
+        self.emissive_map = Some(*tex);
         Ok(())
     }
 
     fn set_ao_map(&mut self, tex: &PyTextureHandle) -> PyResult<()> {
-        let th = tex.inner();
-        self.ao_map = Some(th);
         if let Some(h) = self.handle {
-            with_engine(|engine| {
+            let th = tex.handle_for(h.engine)?;
+            h.with_engine(|engine, h| {
                 if let Some(mat) = engine.assets.materials.get(h)
                     && let Some(phys) = mat.as_physical()
                 {
@@ -1035,6 +1068,7 @@ impl PyPhysicalMaterial {
                 }
             })?;
         }
+        self.ao_map = Some(*tex);
         Ok(())
     }
 

@@ -1,10 +1,10 @@
 //! OrbitControls — Three.js-style orbit camera controller.
 
 use myth_engine::math::Vec3;
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 use crate::scene::PyObject3D;
-use crate::with_engine;
 
 /// Three.js-style orbit camera controls.
 #[pyclass(name = "OrbitControls")]
@@ -34,23 +34,19 @@ impl PyOrbitControls {
 
     /// Update the orbit controls. Call every frame.
     fn update(&mut self, camera: &PyObject3D, dt: f32) -> PyResult<()> {
-        with_engine(|engine| {
-            let scene = engine.scene_manager.active_scene_mut().unwrap();
-            let handle = camera.handle;
-
-            // Read FOV from camera component
+        let node = camera.node;
+        node.scene.engine.with_engine(|engine| {
+            let scene = engine
+                .scene_manager
+                .get_scene_mut(node.scene.handle)
+                .ok_or_else(|| PyRuntimeError::new_err("Scene is no longer available"))?;
             let fov = scene
-                .cameras
-                .get(handle)
-                .map_or(60.0_f32.to_radians(), |c| c.fov());
-
-            // Update orbit controls with the node's transform
-            if let Some(node) = scene.node_mut(handle) {
-                self.inner
-                    .update(&mut node.transform, &engine.input, fov, dt);
-            }
-        })?;
-        Ok(())
+                .camera(node.handle)
+                .map_or(60.0_f32.to_radians(), |camera| camera.fov());
+            node.edit_transform(scene, |transform| {
+                self.inner.update(transform, &engine.input, fov, dt);
+            })
+        })?
     }
 
     /// Set the orbit target point.
@@ -60,14 +56,19 @@ impl PyOrbitControls {
 
     /// Adjust orbit position and target to frame (fit) a given node.
     fn fit(&mut self, node: &PyObject3D) -> PyResult<()> {
-        with_engine(|engine| {
-            let scene = engine.scene_manager.active_scene_mut().unwrap();
+        let node = node.node;
+        node.scene.engine.with_engine(|engine| {
+            let scene = engine
+                .scene_manager
+                .get_scene_mut(node.scene.handle)
+                .ok_or_else(|| PyRuntimeError::new_err("Scene is no longer available"))?;
+            node.validate(scene)?;
             scene.update_subtree(node.handle);
             if let Some(bbox) = scene.subtree_world_bounds(node.handle, &engine.assets) {
                 self.inner.fit(&bbox);
             }
-        })?;
-        Ok(())
+            Ok(())
+        })?
     }
 
     #[getter]
