@@ -7,6 +7,7 @@
 //! after the queue accepted commands which consumed the source.
 
 use bitflags::bitflags;
+use glam::Mat4;
 use myth_assets::storage::AssetEntry;
 use myth_assets::{AssetServer, GeometryHandle, MaterialHandle};
 #[cfg(feature = "3dgs")]
@@ -20,7 +21,6 @@ use myth_scene::{
     SceneMutationFlags,
 };
 use rustc_hash::FxHashMap;
-use glam::Mat4;
 use slotmap::Key;
 use std::sync::Arc;
 
@@ -610,7 +610,9 @@ impl RenderWorldDomain {
         self.pending_scene_cursor = Some((batch.cursor, batch.topology_epoch));
         let topology_entries = batch.entries.iter().any(|mutation| {
             mutation.flags.intersects(
-                SceneMutationFlags::TOPOLOGY | SceneMutationFlags::ADDED | SceneMutationFlags::REMOVED,
+                SceneMutationFlags::TOPOLOGY
+                    | SceneMutationFlags::ADDED
+                    | SceneMutationFlags::REMOVED,
             )
         });
         let topology_changed = batch.topology_epoch != self.topology_epoch || topology_entries;
@@ -2398,11 +2400,13 @@ mod tests {
     #[cfg(feature = "3dgs")]
     use super::gaussian_presentation_shadow_bounds;
     use super::{
-        RenderRows, DORMANT_RENDER_WORLD_TTL_SECONDS, PersistentRenderWorld,
+        DORMANT_RENDER_WORLD_TTL_SECONDS, PersistentRenderWorld, RenderRows,
         RenderWorldChangeFlags, RenderWorldConsumerCursor, RenderWorldDomain,
         RenderWorldFullRebuildReason, RenderWorldSourceUpdate, capture_material_authority_stamp,
     };
-    use crate::graph::extracted::{ExtractedRenderItem, ItemShaderFeatures, MaterialClassification};
+    use crate::graph::extracted::{
+        ExtractedRenderItem, ItemShaderFeatures, MaterialClassification,
+    };
 
     fn test_item(node_discriminator: u64) -> ExtractedRenderItem {
         ExtractedRenderItem {

@@ -3400,24 +3400,30 @@ impl<'a> RenderGraph<'a> {
         let snapshot = crate::core::gpu::snapshot_asset_texture(assets, handle)?;
         let imported = self.import_asset_texture_with_owner(name, snapshot, None, Some(assets));
         if let Some(plan) = self.storage.asset_texture_plans.id(handle)
-            && self.storage.asset_texture_plans.state(plan)
+            && self
+                .storage
+                .asset_texture_plans
+                .state(plan)
                 .is_some_and(|state| state.ready == Some(snapshot))
         {
             let import = self.storage.resources[imported.index() as usize]
                 .asset_texture_import_id()
                 .expect("live texture import must retain its logical backing");
-            let node = if let Some(checked) = self.storage.asset_texture_imports.checked_read(import) {
-                checked
-            } else {
-                let (selected, _) = self.import_selected_texture_asset(name, handle)?;
-                let checked = self.add_pass("Asset_Texture_Live_Read", |builder| {
-                    builder.read_texture(selected.node());
-                    let checked = builder.mutate_texture(imported, "Checked_Asset_Texture");
-                    (super::asset_texture::LiveTextureRead, checked)
-                });
-                self.storage.asset_texture_imports.use_selected_texture(import, plan, checked);
-                checked
-            };
+            let node =
+                if let Some(checked) = self.storage.asset_texture_imports.checked_read(import) {
+                    checked
+                } else {
+                    let (selected, _) = self.import_selected_texture_asset(name, handle)?;
+                    let checked = self.add_pass("Asset_Texture_Live_Read", |builder| {
+                        builder.read_texture(selected.node());
+                        let checked = builder.mutate_texture(imported, "Checked_Asset_Texture");
+                        (super::asset_texture::LiveTextureRead, checked)
+                    });
+                    self.storage
+                        .asset_texture_imports
+                        .use_selected_texture(import, plan, checked);
+                    checked
+                };
             return Some(super::AssetTextureRead { node, snapshot });
         }
         let node = crate::graph::passes::mipmap::MipmapFeature::add_asset_texture_to_graph_raw(
@@ -3508,7 +3514,11 @@ impl<'a> RenderGraph<'a> {
         let desc = snapshot_texture_desc(snapshot);
         let existing = owner_plan
             .and_then(|owner_plan| self.storage.asset_texture_imports.find_planned(owner_plan))
-            .or_else(|| self.storage.asset_texture_imports.find(snapshot, live_source.is_some()));
+            .or_else(|| {
+                self.storage
+                    .asset_texture_imports
+                    .find(snapshot, live_source.is_some())
+            });
         if let Some(id) = existing {
             let entry = self.storage.asset_texture_imports.entry(id);
             assert_eq!(
@@ -3537,9 +3547,13 @@ impl<'a> RenderGraph<'a> {
             false,
             0,
         ));
-        self.storage
-            .asset_texture_imports
-            .insert(import_id, node, snapshot, owner_plan, live_source);
+        self.storage.asset_texture_imports.insert(
+            import_id,
+            node,
+            snapshot,
+            owner_plan,
+            live_source,
+        );
         node
     }
 
@@ -3955,7 +3969,8 @@ impl<'a> RenderGraph<'a> {
                 (
                     id,
                     will_execute
-                        && self.storage.resources[import.node.index() as usize].first_use != usize::MAX,
+                        && self.storage.resources[import.node.index() as usize].first_use
+                            != usize::MAX,
                 )
             })
             .collect();

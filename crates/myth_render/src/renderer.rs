@@ -585,8 +585,8 @@ pub struct OwnedViewCaptureProfile {
 }
 
 mod world_publication;
-pub use world_publication::{RenderWorldFrame, ViewWorld};
 use world_publication::ScenePublisher;
+pub use world_publication::{RenderWorldFrame, ViewWorld};
 
 impl OwnedViewExtractor {
     /// Extract one immutable render world. Cameras created from it can be drawn
@@ -1321,7 +1321,9 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn lend_window_renderer(&mut self) -> Result<WindowRendererSeed> {
         if self.snapshot_surface_target().is_none() {
-            return Err(myth_core::Error::General("no drawable window surface to lend".into()));
+            return Err(myth_core::Error::General(
+                "no drawable window surface to lend".into(),
+            ));
         }
         let context = self.context.as_mut().unwrap().wgpu_ctx.lend_window()?;
         self.reset_surface_identity();
@@ -1350,7 +1352,10 @@ impl Renderer {
     /// `resume_with_prepared_surface` on the renderer with the same device.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn take_prepared_window_surface(&mut self) -> Option<PreparedWindowSurface> {
-        let surface = self.context.as_mut()?.wgpu_ctx
+        let surface = self
+            .context
+            .as_mut()?
+            .wgpu_ctx
             .take_prepared_surface(self.init_config.backends)?;
         self.reset_surface_identity();
         Some(surface)
@@ -2417,8 +2422,13 @@ impl Renderer {
         let published_mip = if world.envvironment.has_env_map()
             || matches!(world.background, BackgroundMode::Procedural(_))
         {
-            state.environment_cache
-                .published_pmrem_mip_level_count_for_assets(scene.id(), assets, &state.history_registry)
+            state
+                .environment_cache
+                .published_pmrem_mip_level_count_for_assets(
+                    scene.id(),
+                    assets,
+                    &state.history_registry,
+                )
                 .map(|count| count.saturating_sub(1) as f32)
         } else {
             None

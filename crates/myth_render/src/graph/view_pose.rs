@@ -525,7 +525,8 @@ impl ViewPoseHistory {
         {
             return;
         }
-        self.skins.retain(|key, _| scene.skeleton_pool.contains_key(*key));
+        self.skins
+            .retain(|key, _| scene.skeleton_pool.contains_key(*key));
         self.skin_membership = SkinMembership::Borrowed(cursor);
     }
 }

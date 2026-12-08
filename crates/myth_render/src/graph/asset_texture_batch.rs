@@ -511,14 +511,17 @@ impl AssetTextureBatch {
     pub(crate) fn allows_live_snapshot(&self, snapshot: AssetTextureSnapshot) -> bool {
         self.id(snapshot.texture_handle)
             .is_none_or(|plan| self.state(plan).and_then(|state| state.ready) == Some(snapshot))
-            && self.image_lookup.get(&snapshot.image_handle).is_none_or(|id| {
-                self.image_snapshots[id.index()]
-                    .loaded()
-                    .is_some_and(|image| {
-                        image.version() == snapshot.image_version
-                            && image.identity() == snapshot.image_identity
-                    })
-            })
+            && self
+                .image_lookup
+                .get(&snapshot.image_handle)
+                .is_none_or(|id| {
+                    self.image_snapshots[id.index()]
+                        .loaded()
+                        .is_some_and(|image| {
+                            image.version() == snapshot.image_version
+                                && image.identity() == snapshot.image_identity
+                        })
+                })
     }
 
     /// Borrow the exact ready owners retained by this graph attempt.

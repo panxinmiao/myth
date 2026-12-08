@@ -1,6 +1,6 @@
 //! Core handle types shared across the engine.
 
-use slotmap::{new_key_type, Key};
+use slotmap::{Key, new_key_type};
 
 new_key_type! {
     /// Strongly-typed handle for scene nodes.

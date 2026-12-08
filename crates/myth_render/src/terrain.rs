@@ -173,7 +173,11 @@ impl TerrainOwners {
         self.owners
             .values()
             .map(|owner| &owner.input)
-            .filter(|owner| !self.duplicate_instances.contains(&owner.instance.instance_id))
+            .filter(|owner| {
+                !self
+                    .duplicate_instances
+                    .contains(&owner.instance.instance_id)
+            })
     }
 
     pub(crate) fn capture(scene: &Scene, assets: &AssetServer) -> Self {

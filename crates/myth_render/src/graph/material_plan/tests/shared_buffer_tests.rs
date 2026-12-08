@@ -52,7 +52,9 @@ impl RenderableMaterialTrait for SharedMaterial {
                     [snapshot.clone()],
                 ))
             }
-            _ => self.shared_storage_sources().map(|sources| sources.snapshot()),
+            _ => self
+                .shared_storage_sources()
+                .map(|sources| sources.snapshot()),
         }
     }
     fn shader_name(&self) -> &'static str {
@@ -117,7 +119,9 @@ fn detached_capture_checks_embedded_storage_against_owners_after_a_failed_attemp
         })
     };
     let live = assets.materials.add(portable(Payload::Live(owner.clone())));
-    let fixed = assets.materials.add(portable(Payload::Frozen(first.clone())));
+    let fixed = assets
+        .materials
+        .add(portable(Payload::Frozen(first.clone())));
     let geometry = assets.geometries.add(Geometry::new_box(1.0, 1.0, 1.0));
     let (_, gv, gi) = assets.geometries.get_entry_with_identity(geometry).unwrap();
     let mut recipes = ExtractedMaterialRecipes::default();
@@ -134,20 +138,36 @@ fn detached_capture_checks_embedded_storage_against_owners_after_a_failed_attemp
     let old = capture(&[live, fixed]).unwrap();
     owner.publish(Arc::new(vec![2u32; 8]));
     for _ in 0..2 {
-        assert!(capture(&[live, fixed]).err().unwrap().contains("conflicting shared storage"));
+        assert!(
+            capture(&[live, fixed])
+                .err()
+                .unwrap()
+                .contains("conflicting shared storage")
+        );
     }
     capture(&[live]).unwrap();
     let next = owner.snapshot();
-    assets.materials.insert_ready(fixed, portable(Payload::Frozen(next.clone())));
+    assets
+        .materials
+        .insert_ready(fixed, portable(Payload::Frozen(next.clone())));
     let current = capture(&[live, fixed]).unwrap();
     for handle in [live, fixed] {
         let (_, old_storage) = RenderAssetSource::Extracted(&old).recipe(handle).unwrap();
-        let (_, new_storage) = RenderAssetSource::Extracted(&current).recipe(handle).unwrap();
+        let (_, new_storage) = RenderAssetSource::Extracted(&current)
+            .recipe(handle)
+            .unwrap();
         assert!(old_storage[0].same_snapshot(&first));
         assert!(new_storage[0].same_snapshot(&next));
     }
-    assets.materials.insert_ready(fixed, material(Payload::Frozen(first)));
-    assert!(capture(&[live, fixed]).err().unwrap().contains("publication contract"));
+    assets
+        .materials
+        .insert_ready(fixed, material(Payload::Frozen(first)));
+    assert!(
+        capture(&[live, fixed])
+            .err()
+            .unwrap()
+            .contains("publication contract")
+    );
 }
 
 fn prepare(

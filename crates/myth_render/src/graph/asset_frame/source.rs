@@ -616,10 +616,12 @@ impl RetainedTextureSelection {
                 && previous.epochs[0] == epochs[0]
         });
         let textures = same_textures.map_or_else(
-            || Arc::new(select(
-                &source.textures,
-                material_textures.chain(view_textures.iter().copied()),
-            )),
+            || {
+                Arc::new(select(
+                    &source.textures,
+                    material_textures.chain(view_textures.iter().copied()),
+                ))
+            },
             |previous| Arc::clone(&previous.textures),
         );
         let images = same_textures
@@ -1469,14 +1471,19 @@ mod tests {
         };
         let first = capture(&rows, 1).unwrap();
         let uniform = |view: &ExtractedAssets| {
-            view.recipes[&handle].recipe.extracted_primary_uniform().unwrap().clone()
+            view.recipes[&handle]
+                .recipe
+                .extracted_primary_uniform()
+                .unwrap()
+                .clone()
         };
         let prior = uniform(&first);
         // A later extraction receives the committed uniform edit even when the row is unchanged.
         material.as_unlit().unwrap().set_color(glam::Vec4::ZERO);
         let next = capture(&rows, 1).unwrap();
         assert!(uniform(&next).version > prior.version);
-        assets.materials
+        assets
+            .materials
             .insert_ready(handle, UnlitMaterial::new(glam::Vec4::ONE));
         assert!(capture(&rows, 1).is_err());
         let requirement = |handle| {

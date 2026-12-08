@@ -32,8 +32,9 @@ pub use opaque_replacement::{
 pub mod transparent_order;
 pub mod view;
 pub use transparent_order::{
-    ExtractedTransparentOrderView, TransparentCompanion, TransparentDrawIdentity, TransparentOrderCohort,
-    TransparentOrderDraw, TransparentOrderEntry, TransparentOrderError, TransparentOrderView,
+    ExtractedTransparentOrderView, TransparentCompanion, TransparentDrawIdentity,
+    TransparentOrderCohort, TransparentOrderDraw, TransparentOrderEntry, TransparentOrderError,
+    TransparentOrderView,
 };
 #[cfg(feature = "3dgs")]
 pub mod visual_picker;
@@ -59,12 +60,12 @@ pub use graph::passes::{
 pub use native_pipeline::{NativeFrameMode, NativeFramePipeline};
 #[cfg(feature = "rdg_bench_support")]
 pub use renderer::RdgPipelineCacheSnapshot;
-pub use renderer::{
-    ExtractedView, ExtractedViews, OwnedViewExtractor, OwnedViewSnapshot, RenderWorldFrame,
-    ViewWorld, Renderer,
-};
 #[cfg(not(target_arch = "wasm32"))]
 pub use renderer::SnapshotSurfaceTarget;
+pub use renderer::{
+    ExtractedView, ExtractedViews, OwnedViewExtractor, OwnedViewSnapshot, RenderWorldFrame,
+    Renderer, ViewWorld,
+};
 #[cfg(feature = "3dgs")]
 pub use settings::GaussianLodPolicy;
 #[cfg(all(feature = "3dgs", feature = "rdg_bench_support"))]

@@ -88,21 +88,30 @@ impl<U: GpuData + Copy, Q> CapturedUniforms<U, Q> {
 }
 
 impl ScenePassSettings {
-    pub(crate) fn view_textures(
-        &self,
-        scene: &Scene,
-    ) -> impl Iterator<Item = TextureHandle> + '_ {
+    pub(crate) fn view_textures(&self, scene: &Scene) -> impl Iterator<Item = TextureHandle> + '_ {
         let sky = match scene.background.mode {
-            BackgroundMode::Texture { source: TextureSource::Asset(handle), .. } => Some(handle),
+            BackgroundMode::Texture {
+                source: TextureSource::Asset(handle),
+                ..
+            } => Some(handle),
             _ => None,
         };
-        self.tone_lut.into_iter().chain(sky).chain(
-            environment_sources(scene).into_iter().flatten().filter_map(asset_handle)
-        ).chain(
-            self.markers.iter().flat_map(|batches| batches.iter())
-                .filter(|batch| batch.enabled)
-                .filter_map(|batch| batch.atlas),
-        )
+        self.tone_lut
+            .into_iter()
+            .chain(sky)
+            .chain(
+                environment_sources(scene)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(asset_handle),
+            )
+            .chain(
+                self.markers
+                    .iter()
+                    .flat_map(|batches| batches.iter())
+                    .filter(|batch| batch.enabled)
+                    .filter_map(|batch| batch.atlas),
+            )
     }
 
     pub(crate) fn capture(scene: &Scene, assets: &AssetServer, path: RenderPath) -> Self {
@@ -135,14 +144,21 @@ impl ScenePassSettings {
                 .bloom
                 .enabled
                 .then(|| BloomSnapshot::from(&scene.bloom));
-            settings.ssao = scene.ssao.enabled
+            settings.ssao = scene
+                .ssao
+                .enabled
                 .then(|| CapturedUniforms::capture(&scene.ssao.uniforms, ()));
-            settings.ssss = scene.ssss.enabled.then(|| {
-                Arc::new(CapturedSssProfiles::capture(&assets.sss_registry))
-            });
-            settings.ssgi = scene.ssgi.enabled
+            settings.ssss = scene
+                .ssss
+                .enabled
+                .then(|| Arc::new(CapturedSssProfiles::capture(&assets.sss_registry)));
+            settings.ssgi = scene
+                .ssgi
+                .enabled
                 .then(|| CapturedUniforms::capture(&scene.ssgi.uniforms, scene.ssgi.quality()));
-            settings.ssr = scene.ssr.enabled
+            settings.ssr = scene
+                .ssr
+                .enabled
                 .then(|| CapturedUniforms::capture(&scene.ssr.uniforms, scene.ssr.quality()));
         }
         settings
@@ -211,11 +227,16 @@ impl SceneInput {
     }
 
     pub(crate) fn validate(scene: &Scene) -> Result<(), String> {
-        if matches!(scene.background.mode, BackgroundMode::Texture {
-            source: TextureSource::Attachment(..), ..
-        }) || environment_sources(scene).into_iter().flatten().any(|source| {
-            matches!(source, TextureSource::Attachment(..))
-        })
+        if matches!(
+            scene.background.mode,
+            BackgroundMode::Texture {
+                source: TextureSource::Attachment(..),
+                ..
+            }
+        ) || environment_sources(scene)
+            .into_iter()
+            .flatten()
+            .any(|source| matches!(source, TextureSource::Attachment(..)))
         {
             return Err(
                 "attachment-backed sky and environment textures require the owning renderer's live view"

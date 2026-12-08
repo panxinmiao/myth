@@ -204,10 +204,12 @@ impl AssetTextureImportEntry {
             node,
             snapshot,
             owner_plan,
-            live_source: live_source.map(|source| Box::new(LiveTextureImport {
-                source: source.clone(),
-                selected: None,
-            })),
+            live_source: live_source.map(|source| {
+                Box::new(LiveTextureImport {
+                    source: source.clone(),
+                    selected: None,
+                })
+            }),
             mip_ready: None,
             materialization: OnceLock::new(),
             mipmaps_encoded: AtomicBool::new(false),
@@ -396,12 +398,17 @@ impl AssetTextureImportStore {
             self.entries.len(),
             "asset texture import IDs must be densely allocated"
         );
-        let old = self
-            .lookup
-            .insert((AssetTextureLookupKey::from(snapshot), live_source.is_some()), id);
+        let old = self.lookup.insert(
+            (AssetTextureLookupKey::from(snapshot), live_source.is_some()),
+            id,
+        );
         assert!(old.is_none(), "asset texture import key registered twice");
-        self.entries
-            .push(AssetTextureImportEntry::new(node, snapshot, owner_plan, live_source));
+        self.entries.push(AssetTextureImportEntry::new(
+            node,
+            snapshot,
+            owner_plan,
+            live_source,
+        ));
         if let Some(owner_plan) = owner_plan {
             self.bind_owner_plan(id, owner_plan);
         }
@@ -460,12 +467,19 @@ impl AssetTextureImportStore {
         plan: AssetTextureBatchId,
         checked: TextureNodeId,
     ) {
-        let live = self.entries[id.index()].live_source.as_mut().expect("live texture import");
+        let live = self.entries[id.index()]
+            .live_source
+            .as_mut()
+            .expect("live texture import");
         live.selected = Some((plan, checked));
     }
 
     pub(crate) fn checked_read(&self, id: AssetTextureImportId) -> Option<TextureNodeId> {
-        self.entry(id).live_source.as_ref()?.selected.map(|(_, checked)| checked)
+        self.entry(id)
+            .live_source
+            .as_ref()?
+            .selected
+            .map(|(_, checked)| checked)
     }
 
     /// Return the unique mip-ready alias registered for this lazy import.
@@ -745,7 +759,10 @@ impl AssetTextureImportStore {
                     entry.snapshot.texture_handle,
                 ) == Some(entry.snapshot);
                 let canonical = self.find_planned(plan).unwrap();
-                let texture = self.entry(canonical).materialization.get()
+                let texture = self
+                    .entry(canonical)
+                    .materialization
+                    .get()
                     .filter(|_| current)
                     .and_then(|result| result.texture.clone());
                 AssetTextureMaterialization {

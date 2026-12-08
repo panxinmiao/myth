@@ -153,9 +153,9 @@ mod tests {
     };
 
     #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
-    use super::RenderableMaterialTrait;
-    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
     use super::super::{ExtractedMaterialRecipes, SceneAssetRequirements, select};
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    use super::RenderableMaterialTrait;
     use super::{Arc, ExtractedAssets};
 
     #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
@@ -219,11 +219,17 @@ mod tests {
         // Two registrations may reconcile one at a time. Until both agree,
         // the scratch selection must reject the mixed generations on every retry.
         let mut topology = Vec::new();
-        recipes.select_one(mesh, &selected[&mesh], &mut topology).unwrap();
+        recipes
+            .select_one(mesh, &selected[&mesh], &mut topology)
+            .unwrap();
         assert!(recipes.uniforms.validate().is_err());
-        recipes.select_one(mesh, &selected[&mesh], &mut topology).unwrap();
+        recipes
+            .select_one(mesh, &selected[&mesh], &mut topology)
+            .unwrap();
         assert!(recipes.uniforms.validate().is_err());
-        recipes.select_one(page, &selected[&page], &mut topology).unwrap();
+        recipes
+            .select_one(page, &selected[&page], &mut topology)
+            .unwrap();
         recipes.uniforms.validate().unwrap();
         // Same logical buffer, different version under a different material handle.
         assert!(
@@ -235,7 +241,9 @@ mod tests {
         );
 
         terrain.fork_morph_phase(1.0, 0.5);
-        recipes.select_one(mesh, &selected[&mesh], &mut topology).unwrap();
+        recipes
+            .select_one(mesh, &selected[&mesh], &mut topology)
+            .unwrap();
         recipes.uniforms.validate().unwrap();
         recipes.remove(&[page, mesh]);
         assert!(recipes.uniforms.users_by_id.is_empty());

@@ -274,7 +274,11 @@ fn shared_material_snapshots_keep_owner_edits_and_storage_ranges_independent() {
     let red = glam::Vec4::new(1., 0., 0., 1.);
     let blue = glam::Vec4::new(0., 0., 1., 1.);
     let lease = |r: &ResourceManager, idx| {
-        r.get_material(handle(idx)).unwrap().uniform_page.clone().unwrap()
+        r.get_material(handle(idx))
+            .unwrap()
+            .uniform_page
+            .clone()
+            .unwrap()
     };
     let original = lease(&resources, 811);
     let other = lease(&resources, 812);
@@ -291,7 +295,8 @@ fn shared_material_snapshots_keep_owner_edits_and_storage_ranges_independent() {
     );
     let stamp = primary.canonical_binding_stamp().unwrap().uniform;
     let exact = |r: &ResourceManager, stamp, lease: &Arc<MaterialUniformRegion>| {
-        r.material_uniform_pages.is_exact(21, stamp, lease, lease.physical_id())
+        r.material_uniform_pages
+            .is_exact(21, stamp, lease, lease.physical_id())
     };
     assert!(exact(&resources, stamp, &original));
     assert!(!exact(&resources, stamp, &other));
@@ -303,14 +308,25 @@ fn shared_material_snapshots_keep_owner_edits_and_storage_ranges_independent() {
     let mut candidates = PlannedMaterialCandidateBatch::new();
     let rejected = resources
         .capture_and_prepare_planned_material_candidate(
-            &mut candidates, handle(811), ASSET_VERSION, 21, a.data.version(),
-            &a, &[], &mut recipe, &[], |_| true,
+            &mut candidates,
+            handle(811),
+            ASSET_VERSION,
+            21,
+            a.data.version(),
+            &a,
+            &[],
+            &mut recipe,
+            &[],
+            |_| true,
         )
         .unwrap()
         .unwrap();
     resources.publish_planned_material_candidates(&mut candidates, &[false]);
     assert!(!candidates.result(rejected));
-    assert_eq!(resources.get_material(handle(811)).unwrap().bind_group_id, first);
+    assert_eq!(
+        resources.get_material(handle(811)).unwrap().bind_group_id,
+        first
+    );
     primary.set_color(red);
     assert_ne!(
         prepare_shared_owner(&mut resources, &a, handle(811), 21).1,

@@ -5249,16 +5249,16 @@ impl<'a> FrameComposer<'a> {
                 .commit_owned_skeleton_membership(self.ctx.scene.owned_skeleton_membership());
             #[cfg(feature = "3dgs")]
             let gaussian_residency_committed = match gaussian_residency_attempt.commit_submitted() {
-                    Ok(_) => true,
-                    Err(reason) => {
-                        log::error!(
-                            "submitted Gaussian residency transaction could not be published: {reason}"
-                        );
-                        rdg_diagnostics.mark_post_submit_publication_failed(
-                            RdgPostSubmitPublicationFailure::RendererStateDrift,
-                        );
-                        false
-                    }
+                Ok(_) => true,
+                Err(reason) => {
+                    log::error!(
+                        "submitted Gaussian residency transaction could not be published: {reason}"
+                    );
+                    rdg_diagnostics.mark_post_submit_publication_failed(
+                        RdgPostSubmitPublicationFailure::RendererStateDrift,
+                    );
+                    false
+                }
             };
             #[cfg(feature = "3dgs")]
             if gaussian_residency_committed {

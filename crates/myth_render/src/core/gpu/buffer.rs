@@ -23,9 +23,9 @@
 
 #[cfg(feature = "rdg_bench_support")]
 use crate::graph::core::{RdgDetailPhase, RdgDiagnosticsRecorder, RdgGlobalBufferUploadSnapshot};
+use std::{marker::PhantomData, rc::Rc};
 #[cfg(feature = "rdg_bench_support")]
 use web_time::Instant;
-use std::{marker::PhantomData, rc::Rc};
 
 use myth_resources::buffer::{BufferRef, CpuBufferStamp};
 use myth_resources::texture::TextureSource;
@@ -481,20 +481,22 @@ impl<'a> BufferUploadContext<'a> {
                 // versions after `GpuImage::new/update` has consumed the bytes,
                 // so an in-place edit cannot be published under the older
                 // Composer snapshot key.
-                let texture_unchanged = assets.textures().is_selected(handle) || assets
-                    .textures()
-                    .get_entry_with_identity(handle)
-                    .is_some_and(|(current, current_version, current_identity)| {
-                        current_version == texture_version
-                            && current_identity == texture_identity
-                            && current.image == image_handle
-                    });
-                let image_unchanged = assets.images().is_selected(image_handle) || assets
-                    .images()
-                    .get_entry_with_identity(image_handle)
-                    .is_some_and(|(_, current_version, current_identity)| {
-                        current_version == image_version && current_identity == image_identity
-                    });
+                let texture_unchanged = assets.textures().is_selected(handle)
+                    || assets
+                        .textures()
+                        .get_entry_with_identity(handle)
+                        .is_some_and(|(current, current_version, current_identity)| {
+                            current_version == texture_version
+                                && current_identity == texture_identity
+                                && current.image == image_handle
+                        });
+                let image_unchanged = assets.images().is_selected(image_handle)
+                    || assets
+                        .images()
+                        .get_entry_with_identity(image_handle)
+                        .is_some_and(|(_, current_version, current_identity)| {
+                            current_version == image_version && current_identity == image_identity
+                        });
                 if !texture_unchanged || !image_unchanged {
                     return None;
                 }

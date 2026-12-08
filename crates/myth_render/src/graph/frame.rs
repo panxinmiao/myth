@@ -2255,7 +2255,12 @@ impl RenderFrame {
         .for_view(feature_config.render_path, feature_config.msaa_samples);
         self.extracted_scene
             .set_post_process_variants(&self.pass_settings);
-        Self::prepare_views(&mut self.extracted_scene, camera, render_lists, surface_size);
+        Self::prepare_views(
+            &mut self.extracted_scene,
+            camera,
+            render_lists,
+            surface_size,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2314,7 +2319,8 @@ impl RenderFrame {
         );
         self.view_poses
             .begin_attempt(scene.id(), camera.camera_cut != 0);
-        self.view_poses.retain_borrowed_skeletons(scene, mutations.cursor);
+        self.view_poses
+            .retain_borrowed_skeletons(scene, mutations.cursor);
 
         // ── 2. Resolve frame-dependent shader variants ────────────────
         self.resolve_clustered_lighting(feature_config.clustered_shading);

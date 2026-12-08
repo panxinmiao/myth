@@ -36,8 +36,8 @@
 //!   → Bloom_Composite (Scene HDR + Up_0 → Output)
 //! ```
 
-use std::mem::size_of;
 use std::hash::{Hash, Hasher};
+use std::mem::size_of;
 use std::sync::OnceLock;
 
 use crate::HDR_TEXTURE_FORMAT;

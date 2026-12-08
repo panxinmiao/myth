@@ -12,8 +12,8 @@
 
 mod owned_rows;
 mod render_branches;
-pub use owned_rows::RenderRows;
 use owned_rows::PublishedRows;
+pub use owned_rows::RenderRows;
 use render_branches::RenderBranches;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -28,7 +28,9 @@ use crate::graph::render_world::{
     RenderWorldFullRebuildReason, RenderWorldSourceUpdate, RenderWorldSyncPlan,
     RenderWorldSyncStats, node_order,
 };
-use crate::graph::render_world::{RenderSourceIndex, RenderWorldChangedSource, RenderWorldMembership};
+use crate::graph::render_world::{
+    RenderSourceIndex, RenderWorldChangedSource, RenderWorldMembership,
+};
 use crate::graph::view_pose::ExtractedMorph;
 use bitflags::{Flags, bitflags};
 use myth_assets::storage::AssetEntry;
@@ -1627,14 +1629,14 @@ impl ExtractedScene {
                     // A publication can race validation without changing the
                     // storage epoch. Verify refreshed users against the same
                     // material authority before committing any changed rows.
-                    let updated_items =
-                        self.render_world_changed_sources
-                            .iter()
-                            .filter(|_| !refresh_materials)
-                            .filter_map(|update| {
-                                let source = self.render_world.source_for_node(update.node)?;
-                                self.render_items.get(source.index())
-                            });
+                    let updated_items = self
+                        .render_world_changed_sources
+                        .iter()
+                        .filter(|_| !refresh_materials)
+                        .filter_map(|update| {
+                            let source = self.render_world.source_for_node(update.node)?;
+                            self.render_items.get(source.index())
+                        });
                     structural_fallback = geometry_asset_epoch
                         != assets.geometries.global_version()
                         || material_asset_epoch != assets.materials.global_version()
@@ -1643,10 +1645,9 @@ impl ExtractedScene {
                             .iter()
                             .chain(updated_items)
                             .any(|item| {
-                                !self.render_world.matches_material_authority(
-                                    item,
-                                    capture_gpu_driven_facts,
-                                )
+                                !self
+                                    .render_world
+                                    .matches_material_authority(item, capture_gpu_driven_facts)
                             });
                 }
                 drop(geo_guard);
@@ -2497,7 +2498,9 @@ impl ExtractedScene {
             let Some(item) = self.render_item(extracted_source.index()) else {
                 continue;
             };
-            let skeleton = item.skeleton.and_then(|key| Some((key, skin_poses.get(key)?)));
+            let skeleton = item
+                .skeleton
+                .and_then(|key| Some((key, skin_poses.get(key)?)));
             view_poses.commit_source(item.node_handle, item.morph.as_deref(), skeleton);
         }
     }
@@ -4303,7 +4306,12 @@ mod tests {
         let added = extract(&mut extracted, &mut scene, &assets);
         assert_eq!(added.items_added, 1);
         let position = |scene: &ExtractedScene| {
-            scene.row_for_node(attachment).unwrap().world_matrix.w_axis.truncate()
+            scene
+                .row_for_node(attachment)
+                .unwrap()
+                .world_matrix
+                .w_axis
+                .truncate()
         };
         assert_eq!(position(&extracted), Vec3::new(2., 0., 0.));
         scene.edit_node(root).set_position(3., 0., 0.);
@@ -4334,7 +4342,10 @@ mod tests {
         extract(&mut extracted, &mut scene, &assets);
         scene.edit_node(parent).set_position(5., 0., 0.);
         extract(&mut extracted, &mut scene, &assets);
-        assert_eq!(extracted.row_for_node(mesh).unwrap().world_matrix.w_axis.x, 5.);
+        assert_eq!(
+            extracted.row_for_node(mesh).unwrap().world_matrix.w_axis.x,
+            5.
+        );
     }
 
     #[cfg(feature = "3dgs")]
@@ -4348,7 +4359,10 @@ mod tests {
         let mut extracted = ExtractedScene::new();
         extract(&mut extracted, &mut scene, &assets);
         scene.edit_node(root).set_position(1., 0., 0.);
-        assert_eq!(extract(&mut extracted, &mut scene, &assets).items_examined, 0);
+        assert_eq!(
+            extract(&mut extracted, &mut scene, &assets).items_examined,
+            0
+        );
         scene.edit_node(root).set_position(2., 0., 0.);
         scene.set_gaussian_asset(leaf, cloud);
         extract(&mut extracted, &mut scene, &assets);
@@ -4367,7 +4381,10 @@ mod tests {
         let mesh = scene.mesh(first).unwrap();
         let second = scene.add_mesh(Mesh::new(mesh.geometry, mesh.material));
         let transparent = Material::new_unlit(Vec4::ONE);
-        transparent.as_unlit().unwrap().set_alpha_mode(AlphaMode::Blend);
+        transparent
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(AlphaMode::Blend);
         let handle = assets.materials.add(transparent);
         let (_, identity) = assets.materials.get_version_and_identity(handle).unwrap();
         let mut extracted = ExtractedScene::new();
@@ -4415,7 +4432,10 @@ mod tests {
         let stale = scene.add_mesh(Mesh::new(geometry, source_material));
         scene.remove_node(stale);
         let transparent = Material::new_unlit(Vec4::ONE);
-        transparent.as_unlit().unwrap().set_alpha_mode(AlphaMode::Blend);
+        transparent
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(AlphaMode::Blend);
         let blend = assets.materials.add(transparent);
         let opaque = assets.materials.add(Material::new_unlit(Vec4::ONE));
         let missing = assets.materials.reserve();
@@ -4706,22 +4726,42 @@ mod tests {
         let second_source = extracted.render_world.source_for_node(second);
         let unrelated_source = extracted.render_world.source_for_node(unrelated);
         let material = assets.materials.get(material).expect("shared material");
-        material.as_unlit().unwrap().set_alpha_mode(AlphaMode::Blend);
+        material
+            .as_unlit()
+            .unwrap()
+            .set_alpha_mode(AlphaMode::Blend);
 
         let refreshed = extract(&mut extracted, &mut scene, &assets);
-        assert_eq!(refreshed.full_rebuild_reason, RenderWorldFullRebuildReason::None);
+        assert_eq!(
+            refreshed.full_rebuild_reason,
+            RenderWorldFullRebuildReason::None
+        );
         assert_eq!(refreshed.items_examined, 2);
         assert_eq!(refreshed.items_updated, 2);
         assert_eq!(extracted.render_world.source_for_node(first), first_source);
-        assert_eq!(extracted.render_world.source_for_node(second), second_source);
-        assert_eq!(extracted.render_world.source_for_node(unrelated), unrelated_source);
+        assert_eq!(
+            extracted.render_world.source_for_node(second),
+            second_source
+        );
+        assert_eq!(
+            extracted.render_world.source_for_node(unrelated),
+            unrelated_source
+        );
         let delta = extracted.render_world_delta(before);
         assert!(!delta.requires_full_rebuild);
         assert_eq!(delta.changes.len(), 2);
-        assert!(delta.changes.iter().all(|change| change.flags == RenderWorldChangeFlags::FIXED_STATE));
+        assert!(
+            delta
+                .changes
+                .iter()
+                .all(|change| change.flags == RenderWorldChangeFlags::FIXED_STATE)
+        );
         for source in [first_source, second_source] {
-            assert!(extracted.render_items[source.unwrap().index()]
-                .material_classification.contains(super::MaterialClassification::TRANSPARENT));
+            assert!(
+                extracted.render_items[source.unwrap().index()]
+                    .material_classification
+                    .contains(super::MaterialClassification::TRANSPARENT)
+            );
         }
         let warm = extract(&mut extracted, &mut scene, &assets);
         assert_eq!(warm.items_reused, 3);

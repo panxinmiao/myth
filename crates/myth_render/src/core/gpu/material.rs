@@ -772,11 +772,15 @@ impl PlannedMaterialRecipe {
         if self.shared_fast_path
             || previous.primary != current.primary
             || previous.storage.len() != current.storage.len()
-            || previous.storage.iter().zip(&current.storage).any(|(old, new)| {
-                let old = old.buffer();
-                let new = new.buffer();
-                old.id != new.id || old.usage != new.usage || old.size != new.size
-            })
+            || previous
+                .storage
+                .iter()
+                .zip(&current.storage)
+                .any(|(old, new)| {
+                    let old = old.buffer();
+                    let new = new.buffer();
+                    old.id != new.id || old.usage != new.usage || old.size != new.size
+                })
         {
             return false;
         }
@@ -849,7 +853,10 @@ impl PlannedMaterialRecipe {
         self.shared_storage.is_none()
             && self.paged_uniform_stamp(&[]).is_some()
             && self.layout.bindings.iter().skip(1).all(|binding| {
-                matches!(&binding.resource, PlannedMaterialBindingResource::Texture(_))
+                matches!(
+                    &binding.resource,
+                    PlannedMaterialBindingResource::Texture(_)
+                )
             })
     }
 
@@ -1600,11 +1607,17 @@ impl ResourceManager {
                     snapshot.bytes(),
                 ),
                 UniformUpload::ForwardOnly(_)
-                    if self.get_gpu_buffer_by_cpu_id(snapshot.buffer().id)
-                        .is_some_and(|gpu| gpu.last_uploaded_version > snapshot.buffer().version) =>
+                    if self
+                        .get_gpu_buffer_by_cpu_id(snapshot.buffer().id)
+                        .is_some_and(|gpu| {
+                            gpu.last_uploaded_version > snapshot.buffer().version
+                        }) =>
                 {
                     return batch.push_unavailable(
-                        handle, asset_version, asset_identity, material_version,
+                        handle,
+                        asset_version,
+                        asset_identity,
+                        material_version,
                     );
                 }
                 UniformUpload::ForwardOnly(_) => {}
@@ -1986,7 +1999,10 @@ impl ResourceManager {
         {
             // Most materials in this batch reference an already uploaded
             // shared generation. Touch the exact allocation once on a hit.
-            if self.resources.touch_buffer_if_exact(*stamp, physical_id, self.frame_index) {
+            if self
+                .resources
+                .touch_buffer_if_exact(*stamp, physical_id, self.frame_index)
+            {
                 continue;
             }
             let (_, uploaded) = self.ensure_buffer_ref(snapshot.buffer(), snapshot.bytes());

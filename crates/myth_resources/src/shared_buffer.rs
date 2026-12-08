@@ -133,7 +133,10 @@ mod tests {
         assert_eq!(a.bytes().len(), 16);
         assert_eq!(c.buffer().size, 32768);
         assert!(!a.same_snapshot(&c));
-        assert_eq!(a.bytes(), bytemuck::cast_slice::<[f32; 4], u8>(red.as_slice()));
+        assert_eq!(
+            a.bytes(),
+            bytemuck::cast_slice::<[f32; 4], u8>(red.as_slice())
+        );
     }
 
     #[test]

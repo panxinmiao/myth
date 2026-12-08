@@ -1290,8 +1290,7 @@ fn resolve_prepared_source<'a>(
     if render_lists.extracted_source(source.frame_source) != Some(source.extracted_source) {
         return None;
     }
-    let item = extracted_scene
-        .render_item(source.extracted_source.index())?;
+    let item = extracted_scene.render_item(source.extracted_source.index())?;
     let geometry = geometry_frames.geometry(source.geometry)?;
     let geometry_physical = geometry_frames.physical(source.geometry)?;
     let material = material_frames.material(source.material)?;

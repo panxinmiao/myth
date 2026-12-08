@@ -684,11 +684,22 @@ mod view_tests {
         let count = geometry.get_attribute("position").unwrap().count;
         geometry.add_morph_attribute(
             "position",
-            Attribute::new_planar(&vec![glam::Vec3::ZERO; count as usize], VertexFormat::Float32x3),
+            Attribute::new_planar(
+                &vec![glam::Vec3::ZERO; count as usize],
+                VertexFormat::Float32x3,
+            ),
         );
         geometry.build_morph_storage_buffers();
-        let node = scene.spawn(geometry, myth_resources::UnlitMaterial::new(glam::Vec4::ONE), &engine.assets);
-        scene.meshes.get_mut(node).unwrap().init_morph_targets(1, count);
+        let node = scene.spawn(
+            geometry,
+            myth_resources::UnlitMaterial::new(glam::Vec4::ONE),
+            &engine.assets,
+        );
+        scene
+            .meshes
+            .get_mut(node)
+            .unwrap()
+            .init_morph_targets(1, count);
         assert!(engine.render_active_scene());
         let submitted = engine.default_view.output().unwrap();
         // Required indirect draws cannot accept a morph target.
@@ -697,7 +708,10 @@ mod view_tests {
         assert_eq!(engine.default_view.output(), Some(submitted));
         engine.renderer.set_gpu_driven_mode(GpuDrivenMode::Off);
         assert!(engine.render_active_scene());
-        assert_eq!(engine.default_view.submission_serial(), submitted.submission_serial + 1);
+        assert_eq!(
+            engine.default_view.submission_serial(),
+            submitted.submission_serial + 1
+        );
     }
 
     #[test]

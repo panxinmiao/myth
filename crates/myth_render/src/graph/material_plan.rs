@@ -593,7 +593,13 @@ impl MaterialPlanStore {
             if self.snapshot_plans[snapshot_id.index()].is_none()
                 && !self.failed_snapshots[snapshot_id.index()]
                 && self
-                    .capture_snapshot_plan(assets, asset_textures, snapshot_id, item, extracted_scene)
+                    .capture_snapshot_plan(
+                        assets,
+                        asset_textures,
+                        snapshot_id,
+                        item,
+                        extracted_scene,
+                    )
                     .is_err()
             {
                 self.failed_snapshots[snapshot_id.index()] = true;

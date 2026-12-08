@@ -775,7 +775,8 @@ impl TerrainLinearRenderRuntime {
                                 let (handle, identity) = assets
                                     .geometries
                                     .add_shared_with_identity(Arc::clone(&geometry));
-                                if !resources.prepare_immutable_geometry(handle, &geometry, 1, identity)
+                                if !resources
+                                    .prepare_immutable_geometry(handle, &geometry, 1, identity)
                                 {
                                     assets.geometries.remove_if_identity(handle, identity);
                                     entry.error = Some("linear geometry upload failed".into());

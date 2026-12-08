@@ -1409,13 +1409,27 @@ mod tests {
 
         assert_eq!(App::new().window_size, None);
         let logical = App::new().with_inner_size(1440, 900);
-        assert_eq!(logical.window_size, Some(Size::Logical(LogicalSize::new(1440., 900.))));
-        assert_eq!(logical.window_size.unwrap().to_physical::<u32>(1.25), PhysicalSize::new(1800, 1125));
+        assert_eq!(
+            logical.window_size,
+            Some(Size::Logical(LogicalSize::new(1440., 900.)))
+        );
+        assert_eq!(
+            logical.window_size.unwrap().to_physical::<u32>(1.25),
+            PhysicalSize::new(1800, 1125)
+        );
         let physical = logical.with_physical_size(1440, 900);
-        assert_eq!(physical.window_size, Some(Size::Physical(PhysicalSize::new(1440, 900))));
-        assert_eq!(physical.window_size.unwrap().to_physical::<u32>(1.25), PhysicalSize::new(1440, 900));
-        assert_eq!(physical.with_inner_size(800, 600).window_size,
-            Some(Size::Logical(LogicalSize::new(800., 600.))));
+        assert_eq!(
+            physical.window_size,
+            Some(Size::Physical(PhysicalSize::new(1440, 900)))
+        );
+        assert_eq!(
+            physical.window_size.unwrap().to_physical::<u32>(1.25),
+            PhysicalSize::new(1440, 900)
+        );
+        assert_eq!(
+            physical.with_inner_size(800, 600).window_size,
+            Some(Size::Logical(LogicalSize::new(800., 600.)))
+        );
     }
 
     #[test]

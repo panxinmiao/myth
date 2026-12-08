@@ -332,9 +332,9 @@ pub(crate) fn collect_transparent_companion_intents(
             geometry_handle: item.geometry,
             material_handle: item.material,
             material_index: item.material_index,
-            distance_sq: camera.position.distance_squared(Vec3A::from(
-                item.world_matrix.w_axis.truncate(),
-            )),
+            distance_sq: camera
+                .position
+                .distance_squared(Vec3A::from(item.world_matrix.w_axis.truncate())),
         });
     }
 }

@@ -580,12 +580,14 @@ impl WgpuContext {
     /// Move presentation to another renderer on the same device.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn lend_window(&mut self) -> Result<Self> {
-        let config = self.config.clone().ok_or_else(|| {
-            Error::General("window renderer has no surface configuration".into())
-        })?;
-        let surface = self.surface.take().ok_or_else(|| {
-            Error::General("window surface is unavailable".into())
-        })?;
+        let config = self
+            .config
+            .clone()
+            .ok_or_else(|| Error::General("window renderer has no surface configuration".into()))?;
+        let surface = self
+            .surface
+            .take()
+            .ok_or_else(|| Error::General("window surface is unavailable".into()))?;
         Ok(Self {
             instance: self.instance.clone(),
             adapter: self.adapter.clone(),

@@ -91,7 +91,6 @@ pub use myth_macros::gpu_struct;
 pub use anti_aliasing::AntiAliasingMode;
 pub use bloom::BloomSettings;
 pub use buffer::BufferRef;
-pub use shared_buffer::{SharedBuffer, SharedBufferSnapshot};
 pub use character_collision::{
     CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
     CharacterCollisionQueryError, CharacterCollisionTransform, CharacterCollisionTransformError,
@@ -116,6 +115,7 @@ pub use image::{ColorSpace, DynamicImageError, ImageDataRef, ImageDimension, Pix
 pub use input::{ButtonState, Input, Key, MouseButton};
 pub use ray::Ray3;
 pub use shader_defines::ShaderDefines;
+pub use shared_buffer::{SharedBuffer, SharedBufferSnapshot};
 pub use ssao::SsaoSettings;
 pub use ssgi::{SsgiQuality, SsgiSettings};
 pub use ssr::{SsrQuality, SsrSettings};
