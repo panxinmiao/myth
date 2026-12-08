@@ -236,10 +236,7 @@ impl TerrainStreamManager {
                 .node(handle)
                 .ok_or_else(|| terrain_error("invalid terrain ancestor"))?;
             let rotation = node.transform.rotation;
-            if rotation.x != 0.0
-                || rotation.y != 0.0
-                || rotation.z != 0.0
-                || rotation.w.abs() != 1.0
+            if (rotation != glam::Quat::IDENTITY && rotation != -glam::Quat::IDENTITY)
                 || node.transform.scale != glam::Vec3::ONE
             {
                 self.clear(scene);
@@ -566,14 +563,14 @@ fn page_geometry(
         .min()
         .ok_or_else(|| terrain_error("empty heights"))?;
     let mut translation = [0.0; 3];
-    for axis in 0..2 {
+    for (axis, origin_cell) in origin.into_iter().enumerate() {
         let start = if axis == 0 {
             bounds.min_x
         } else {
             bounds.min_z
         };
         let difference = i128::from(start) + i128::from(instance.anchor_tile[axis]) * n as i128
-            - i128::from(origin[axis]);
+            - i128::from(origin_cell);
         let component = if axis == 0 { 0 } else { 2 };
         translation[component] = (difference as f64 * root.grid.cell_size_m[axis]
             + instance.anchor_offset_m[component]) as f32;
@@ -606,11 +603,18 @@ fn page_geometry(
             if page.coverage.cells[z * n + x] != Coverage::Solid {
                 continue;
             }
-            let a = (z * stride + x) as u32;
-            let b = a + 1;
-            let c = a + stride as u32;
-            let d = c + 1;
-            indices.extend_from_slice(&[a, c, d, a, d, b]);
+            let upper_left = (z * stride + x) as u32;
+            let upper_right = upper_left + 1;
+            let lower_left = upper_left + stride as u32;
+            let lower_right = lower_left + 1;
+            indices.extend_from_slice(&[
+                upper_left,
+                lower_left,
+                lower_right,
+                upper_left,
+                lower_right,
+                upper_right,
+            ]);
         }
     }
     let bytes = positions.len() * 24 + uvs.len() * 8 + indices.len() * 4;

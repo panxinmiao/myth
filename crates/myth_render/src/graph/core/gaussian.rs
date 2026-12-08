@@ -60,7 +60,7 @@ impl GaussianSourcePages {
         let mut streams = Vec::new();
         if !scene.gaussian_instances.is_empty() {
             let rows = assets.gaussian_assets.read_lock();
-            for (_, instance) in scene.gaussian_instances.iter() {
+            for (_, instance) in &scene.gaussian_instances {
                 if let Some(entry) = rows.get_loaded(instance.asset)
                     && entry.is_streaming_metadata()
                 {

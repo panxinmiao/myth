@@ -27,8 +27,6 @@
 //! When the feature is disabled, no code is compiled and the engine has
 //! zero overhead from this system.
 
-#![cfg(feature = "debug_view")]
-
 use bytemuck::{Pod, Zeroable};
 use wgpu::CommandEncoder;
 

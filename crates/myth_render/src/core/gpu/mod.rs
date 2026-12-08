@@ -222,7 +222,7 @@ impl ResourceManager {
                 .retain(|_, group| group.strong_count() > 0);
         }
         #[cfg(feature = "rdg_bench_support")]
-        if self.frame_index % 300 == 0 {
+        if self.frame_index.is_multiple_of(300) {
             let vertex = self.vertex_pages.stats();
             let material = self.material_uniform_pages.stats();
             if vertex.0 != 0 || material.0 != 0 {

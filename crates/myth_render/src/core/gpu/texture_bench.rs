@@ -38,7 +38,7 @@ pub(crate) fn asset_texture_bench_start() -> Option<Instant> {
 }
 pub(crate) fn asset_texture_bench_elapsed(started: Option<Instant>) -> u64 {
     started.map_or(0, |start| {
-        start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+        start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
     })
 }
 pub(crate) fn asset_texture_bench_record(update: impl FnOnce(&mut RdgAssetTextureSnapshot)) {

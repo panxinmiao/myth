@@ -25,3 +25,8 @@ pub use material::*;
 pub use runtime::*;
 pub use source::*;
 pub use stream::*;
+
+fn same_cell_size(left: [f64; 2], right: [f64; 2]) -> bool {
+    // Validated grid cell sizes are positive and finite, so bit equality is exact.
+    left.map(f64::to_bits) == right.map(f64::to_bits)
+}

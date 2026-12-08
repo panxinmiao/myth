@@ -84,6 +84,9 @@ impl LoadedScene {
         let origin = {
             let mut origin = origin;
             let mut metric = None;
+            // Both terrain and world-origin validation require positive finite sizes.
+            let same_metric =
+                |left: [f64; 2], right: [f64; 2]| left.map(f64::to_bits) == right.map(f64::to_bits);
             // Resolve only terrain instances actually referenced by this Scene.
             // Old v9 scenes (and omitted v10 origins) have no authored grid;
             // establish it from their common terrain metric without moving any
@@ -98,7 +101,7 @@ impl LoadedScene {
                     .get(resolved.terrains[&terrain.asset])
                     .ok_or_else(|| SceneIoError::Invalid("terrain asset unavailable".into()))?;
                 let current = asset.root.grid.cell_size_m;
-                if metric.is_some_and(|previous| previous != current) {
+                if metric.is_some_and(|previous| !same_metric(previous, current)) {
                     return Err(SceneIoError::Invalid(
                         "terrain instances must share one Scene world-origin metric".into(),
                     ));
@@ -108,7 +111,7 @@ impl LoadedScene {
             if let Some(metric) = metric {
                 if document.world_origin.is_default() {
                     origin.cell_size_m = metric;
-                } else if origin.cell_size_m != metric {
+                } else if !same_metric(origin.cell_size_m, metric) {
                     return Err(SceneIoError::Invalid(
                         "explicit world-origin metric differs from referenced terrain".into(),
                     ));

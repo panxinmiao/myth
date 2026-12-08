@@ -1796,7 +1796,9 @@ impl ExtractedScene {
         stats
     }
 
-    fn apply_view_variants(&mut self, _camera: &RenderCamera) {
+    fn apply_view_variants(&mut self, camera: &RenderCamera) {
+        #[cfg(not(feature = "debug_view"))]
+        let _ = camera;
         self.scene_variants.clear();
         self.add_shadow_variant();
 
@@ -1809,7 +1811,7 @@ impl ExtractedScene {
         #[cfg(feature = "debug_view")]
         {
             use myth_scene::camera::DebugViewMode;
-            match _camera.debug_view.mode {
+            match camera.debug_view.mode {
                 DebugViewMode::Albedo => self.scene_defines.set("DEBUG_VIEW_ALBEDO", "1"),
                 DebugViewMode::Roughness => self.scene_defines.set("DEBUG_VIEW_ROUGHNESS", "1"),
                 DebugViewMode::Metalness => self.scene_defines.set("DEBUG_VIEW_METALNESS", "1"),

@@ -2,7 +2,7 @@
 //! scene nodes or per-placement geometry assets are created.
 use crate::{
     graph::extracted::{ExtractedRenderItem, ItemShaderFeatures, capture_coherent_material_facts},
-    terrain::{TerrainFrameSnapshot, TerrainViewInput},
+    terrain::{TerrainFrameSnapshot, TerrainViewInput, same_cell_size},
 };
 use glam::{Affine3A, DVec3, Mat4, Quat, Vec3};
 use myth_assets::{
@@ -30,6 +30,10 @@ use std::{
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the public switches are independent, including when content is disabled"
+)]
 pub struct TerrainContentRenderConfig {
     pub enabled: bool,
     /// Includes opening and cancelled/draining streams.
@@ -109,7 +113,7 @@ impl TerrainContentVisibleObject {
             && scene.world_origin().epoch == self.origin_epoch
             && scene.terrain_instance(self.owner) == Some(self.instance.as_ref())
             && TerrainOwnerInput::ancestor_translation(scene, self.owner)
-                .is_some_and(|v| v.to_array() == self.translation)
+                .is_some_and(|v| v == DVec3::from_array(self.translation))
             && self
                 .content_snapshot
                 .upgrade()
@@ -153,8 +157,13 @@ impl Entry {
         if let Some(stream) = &mut self.stream {
             stream.poll_retired();
         }
-        self.request.as_ref().is_some_and(|r| r.is_pending())
-            || self.stream.as_ref().is_some_and(|s| s.is_pending())
+        self.request
+            .as_ref()
+            .is_some_and(TerrainContentSourceRequest::is_pending)
+            || self
+                .stream
+                .as_ref()
+                .is_some_and(TerrainContentStreamer::is_pending)
     }
 }
 
@@ -206,16 +215,16 @@ impl ReadyContentStream {
         else {
             return Err("terrain content source or instance changed");
         };
-        let Some(translation) = owner_input
-            .translation
-            .filter(|_| owner_input.origin.cell_size_m == source.root.grid.cell_size_m)
-        else {
+        let Some(translation) = owner_input.translation.filter(|_| {
+            same_cell_size(owner_input.origin.cell_size_m, source.root.grid.cell_size_m)
+        }) else {
             return Err("terrain content placement changed");
         };
         let snapshot = &self.snapshot;
         let manifest = &snapshot.source.manifest;
-        let state = self.state.as_ref();
-        if state.is_some_and(|state| !state.matches_manifest(instance.instance_id, manifest)) {
+        let suppression = self.state.as_ref();
+        if suppression.is_some_and(|state| !state.matches_manifest(instance.instance_id, manifest))
+        {
             return Err("content state recipe mismatch; explicitly migrate or clear state");
         }
         let enabled = match manifest.kind {
@@ -231,7 +240,7 @@ impl ReadyContentStream {
         let instance_snapshot = visible.as_ref().map(|_| Arc::new(instance.clone()));
         for page in snapshot.pages.values() {
             for object in &page.instances {
-                if state.is_some_and(|s| s.suppressed_ids.contains(&object.object_id)) {
+                if suppression.is_some_and(|s| s.suppressed_ids.contains(&object.object_id)) {
                     stats.suppressed_instances += 1;
                     continue;
                 }
@@ -615,7 +624,7 @@ impl TerrainContentRenderRuntime {
                     Some("content requires translation-only terrain ancestors".into());
                 continue;
             };
-            if owner_input.origin.cell_size_m != source.root.grid.cell_size_m {
+            if !same_cell_size(owner_input.origin.cell_size_m, source.root.grid.cell_size_m) {
                 stream.clear();
                 self.stats.last_error = Some("content origin metric differs from terrain".into());
                 continue;

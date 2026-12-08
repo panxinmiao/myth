@@ -14,6 +14,7 @@ use crate::terrain::ReadyTerrainPages;
 impl OwnedViewSnapshot {
     /// Objects selected for this camera. Check `is_current` before applying a
     /// gameplay interaction since a stream or suppression update can revoke it.
+    #[must_use]
     pub fn terrain_content_visible_objects(
         &self,
     ) -> &[crate::terrain_content::TerrainContentVisibleObject] {

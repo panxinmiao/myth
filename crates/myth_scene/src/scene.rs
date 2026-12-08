@@ -2689,8 +2689,10 @@ impl Scene {
         #[cfg(feature = "scene_bench_support")]
         {
             self.bench_update_count = self.bench_update_count.wrapping_add(1);
-            self.bench_behavior_classes =
-                (self.bench_update_count % 120 == 0).then(Default::default);
+            self.bench_behavior_classes = self
+                .bench_update_count
+                .is_multiple_of(120)
+                .then(Default::default);
         }
         self.update_matrix_world();
         #[cfg(feature = "scene_bench_support")]
@@ -2941,7 +2943,10 @@ impl Scene {
     ) {
         #[cfg(feature = "scene_bench_support")]
         let collect_started = profile.as_ref().map(|_| web_time::Instant::now());
-        let _rebuild_layout = self.refresh_skin_layout();
+        #[cfg(feature = "scene_bench_support")]
+        let layout_rebuilt = self.refresh_skin_layout();
+        #[cfg(not(feature = "scene_bench_support"))]
+        self.refresh_skin_layout();
         let palettes = &mut self.render_preparation.skin_layout.palettes;
 
         #[cfg(feature = "scene_bench_support")]
@@ -2951,7 +2956,7 @@ impl Scene {
                 .saturating_duration_since(collect_started.unwrap())
                 .as_nanos()
                 .min(u128::from(u64::MAX)) as u64;
-            sample.bindings_scanned = if _rebuild_layout { self.skins.len() } else { 0 };
+            sample.bindings_scanned = if layout_rebuilt { self.skins.len() } else { 0 };
             sample.unique_skeletons = palettes.len();
             now
         });

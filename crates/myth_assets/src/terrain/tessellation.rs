@@ -173,20 +173,22 @@ pub(crate) fn build_meshes(
     pages: &BTreeMap<PageCoord, Arc<TerrainPage>>,
     max_bytes: usize,
 ) -> Result<Vec<MeshData>> {
-    let n = i64::from(root.grid.tile_cells);
-    let stride = n as usize + 1;
+    let tile_cells = root.grid.tile_cells;
+    let cells_per_side = tile_cells as usize;
+    let cell_span = i64::from(tile_cells);
+    let stride = cells_per_side + 1;
     let mut meshes = Vec::with_capacity(pages.len());
     let mut allocated = 0usize;
     // Include worst-case edge vertices and triangle splits before allocating.
-    let (vertex_capacity, index_capacity) = mesh_capacities(n as usize)?;
-    if mesh_geometry_bytes(n as usize, pages.len(), false)? > max_bytes {
+    let (vertex_capacity, index_capacity) = mesh_capacities(cells_per_side)?;
+    if mesh_geometry_bytes(cells_per_side, pages.len(), false)? > max_bytes {
         return Err(terrain_error(
             "terrain tessellation exceeds geometry budget",
         ));
     }
     for (&coord, page) in pages {
         let step = 1i64 << coord.lod;
-        let base_cells = [coord.x * n * step, coord.z * n * step];
+        let base_cells = [coord.x * cell_span * step, coord.z * cell_span * step];
         let base_tick = *page
             .heights
             .ticks
@@ -198,7 +200,7 @@ pub(crate) fn build_meshes(
         neighbours.extend(
             pages
                 .iter()
-                .filter(|(other, _)| adjacent(coord, **other, n)),
+                .filter(|(other, _)| adjacent(coord, **other, cell_span)),
         );
         let mut mesh = MeshData {
             coord,
@@ -211,28 +213,29 @@ pub(crate) fn build_meshes(
             indices: Vec::with_capacity(index_capacity),
             keys: Vec::with_capacity(vertex_capacity),
         };
-        for z in 0..stride {
-            for x in 0..stride {
+        for z in 0..=tile_cells {
+            for x in 0..=tile_cells {
                 let key = [
-                    base_cells[0] + x as i64 * step,
-                    base_cells[1] + z as i64 * step,
+                    base_cells[0] + i64::from(x) * step,
+                    base_cells[1] + i64::from(z) * step,
                 ];
-                let mut height = (i128::from(page.heights.ticks[z * stride + x])
-                    - i128::from(base_tick)) as f64
+                let vertex = z as usize * stride + x as usize;
+                let mut height = (i128::from(page.heights.ticks[vertex]) - i128::from(base_tick))
+                    as f64
                     * root.grid.height_quantum_m;
-                if x == 0 || z == 0 || x + 1 == stride || z + 1 == stride {
+                if x == 0 || z == 0 || x == tile_cells || z == tile_cells {
                     for &(other, other_page) in &neighbours {
                         let other = *other;
-                        if other.lod != coord.lod + 1 || !within_edge(key, other, n) {
+                        if other.lod != coord.lod + 1 || !within_edge(key, other, cell_span) {
                             continue;
                         }
                         let other_step = 1i64 << other.lod;
                         let u = (i128::from(key[0])
-                            - i128::from(other.x) * i128::from(n * other_step))
+                            - i128::from(other.x) * i128::from(cell_span * other_step))
                             as f64
                             / other_step as f64;
                         let v = (i128::from(key[1])
-                            - i128::from(other.z) * i128::from(n * other_step))
+                            - i128::from(other.z) * i128::from(cell_span * other_step))
                             as f64
                             / other_step as f64;
                         if let SurfaceSample::Height(value) = sample_page_height(
@@ -249,30 +252,34 @@ pub(crate) fn build_meshes(
                     }
                 }
                 let position = [
-                    x as f64 * step as f64 * root.grid.cell_size_m[0],
+                    f64::from(x) * step as f64 * root.grid.cell_size_m[0],
                     height,
-                    z as f64 * step as f64 * root.grid.cell_size_m[1],
+                    f64::from(z) * step as f64 * root.grid.cell_size_m[1],
                 ]
                 .map(|v| v as f32);
                 if !position.into_iter().all(f32::is_finite) {
                     return Err(terrain_error("terrain mesh exceeds local precision domain"));
                 }
                 mesh.positions.push(position);
-                mesh.uvs.push([x as f32 / n as f32, z as f32 / n as f32]);
+                mesh.uvs
+                    .push([x as f32 / tile_cells as f32, z as f32 / tile_cells as f32]);
                 mesh.keys.push(key);
             }
         }
-        let mut midpoints = Vec::<([i64; 2], u32)>::with_capacity(4 * n as usize);
-        for z in 0..n as usize {
-            for x in 0..n as usize {
-                if page.coverage.cells[z * n as usize + x] != Coverage::Solid {
+        let mut midpoints = Vec::<([i64; 2], u32)>::with_capacity(4 * cells_per_side);
+        for z in 0..cells_per_side {
+            for x in 0..cells_per_side {
+                if page.coverage.cells[z * cells_per_side + x] != Coverage::Solid {
                     continue;
                 }
-                let a = (z * stride + x) as u32;
-                let b = a + 1;
-                let c = a + stride as u32;
-                let d = c + 1;
-                for triangle in [[a, c, d], [a, d, b]] {
+                let upper_left = (z * stride + x) as u32;
+                let upper_right = upper_left + 1;
+                let lower_left = upper_left + stride as u32;
+                let lower_right = lower_left + 1;
+                for triangle in [
+                    [upper_left, lower_left, lower_right],
+                    [upper_left, lower_right, upper_right],
+                ] {
                     let mut polygon = Vec::with_capacity(5);
                     for edge in 0..3 {
                         let start = triangle[edge];
@@ -281,15 +288,17 @@ pub(crate) fn build_meshes(
                         let k0 = mesh.keys[start as usize];
                         let k1 = mesh.keys[end as usize];
                         let boundary = (k0[0] == k1[0]
-                            && (k0[0] == base_cells[0] || k0[0] == base_cells[0] + n * step))
+                            && (k0[0] == base_cells[0]
+                                || k0[0] == base_cells[0] + cell_span * step))
                             || (k0[1] == k1[1]
-                                && (k0[1] == base_cells[1] || k0[1] == base_cells[1] + n * step));
+                                && (k0[1] == base_cells[1]
+                                    || k0[1] == base_cells[1] + cell_span * step));
                         if !boundary || coord.lod == 0 {
                             continue;
                         }
-                        let key = [(k0[0] + k1[0]) / 2, (k0[1] + k1[1]) / 2];
+                        let key = [i64::midpoint(k0[0], k1[0]), i64::midpoint(k0[1], k1[1])];
                         if !neighbours.iter().any(|(other, _)| {
-                            other.lod + 1 == coord.lod && within_edge(key, **other, n)
+                            other.lod + 1 == coord.lod && within_edge(key, **other, cell_span)
                         }) {
                             continue;
                         }
@@ -321,19 +330,19 @@ pub(crate) fn build_meshes(
                             .find(|&i| {
                                 let previous = (i + polygon.len() - 1) % polygon.len();
                                 let next = (i + 1) % polygon.len();
-                                let a = mesh.keys[polygon[previous] as usize];
-                                let b = mesh.keys[polygon[i] as usize];
-                                let c = mesh.keys[polygon[next] as usize];
-                                orientation(a, b, c) != 0
+                                let previous_key = mesh.keys[polygon[previous] as usize];
+                                let corner_key = mesh.keys[polygon[i] as usize];
+                                let next_key = mesh.keys[polygon[next] as usize];
+                                orientation(previous_key, corner_key, next_key) != 0
                                     && !polygon.iter().enumerate().any(|(j, &vertex)| {
                                         if j == previous || j == i || j == next {
                                             return false;
                                         }
-                                        let p = mesh.keys[vertex as usize];
+                                        let key = mesh.keys[vertex as usize];
                                         let sides = [
-                                            orientation(a, b, p),
-                                            orientation(b, c, p),
-                                            orientation(c, a, p),
+                                            orientation(previous_key, corner_key, key),
+                                            orientation(corner_key, next_key, key),
+                                            orientation(next_key, previous_key, key),
                                         ];
                                         sides.iter().all(|v| *v >= 0)
                                             || sides.iter().all(|v| *v <= 0)

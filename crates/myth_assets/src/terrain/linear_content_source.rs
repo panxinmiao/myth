@@ -18,7 +18,7 @@ use crate::io::{
     AssetSource, asset_source_for_log,
 };
 
-use super::{TerrainSource, terrain_error};
+use super::{TerrainSource, same_cell_size, terrain_error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerrainLinearSourceLimits {
@@ -95,9 +95,11 @@ impl TerrainLinearSourceRequest {
     pub fn cancel(&self) {
         self.cancellation.cancel();
     }
+    #[must_use]
     pub fn is_pending(&self) -> bool {
         self.receive.is_some()
     }
+    #[must_use]
     pub fn reservation_bytes(&self) -> usize {
         if self.is_pending() {
             self.reservation_bytes
@@ -192,7 +194,7 @@ impl TerrainLinearSource {
         .await?;
         if result.manifest.dataset_id != root.dataset_id
             || result.manifest.terrain_grid_id != root.grid_id
-            || result.manifest.cell_size_m != root.grid.cell_size_m
+            || !same_cell_size(result.manifest.cell_size_m, root.grid.cell_size_m)
             || result.manifest.namespace != reference.id
             || result.manifest.bounds().map_err(terrain_error)? != reference.bounds_base_cells
         {

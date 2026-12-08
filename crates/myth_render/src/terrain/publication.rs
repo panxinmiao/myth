@@ -35,6 +35,7 @@ impl TerrainDemand {
         assets: &AssetServer,
         cameras: &[myth_scene::CameraSample],
     ) -> myth_core::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         if cameras.is_empty() || cameras.len() > 32 {
             return Err(myth_core::Error::General(
                 "terrain needs between one and 32 active cameras".into(),
@@ -53,7 +54,6 @@ impl TerrainDemand {
             .collect::<myth_core::Result<SmallVec<[super::TerrainCamera; 1]>>>()?;
         // Changing the enumeration order of a camera set must not restart pending reads.
         cameras.sort_by_key(|camera| camera.source);
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(Self {
             publication: frame.id(),
             sequence: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -142,7 +142,7 @@ impl ResidentCut {
             placement: self.cut.frame,
             source: Arc::downgrade(&self.cut),
             _cut_reader: Arc::clone(self.lease.get_or_init(|| Arc::new(()))),
-            _phase_reader: (self.alpha != 1.0 || self.previous_alpha != 1.0)
+            _phase_reader: (!self.has_settled_morph())
                 .then(|| Arc::clone(self.phase_lease.get_or_init(|| Arc::new(())))),
         });
         *published = CachedCut {

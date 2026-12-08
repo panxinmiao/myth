@@ -95,12 +95,15 @@ pub struct TerrainLinearSnapshot {
     valid: Arc<AtomicBool>,
 }
 impl TerrainLinearSnapshot {
+    #[must_use]
     pub fn is_current(&self) -> bool {
         self.valid.load(Ordering::Acquire)
     }
+    #[must_use]
     pub fn mesh_count(&self) -> usize {
         self.pages.values().map(|page| page.meshes.len()).sum()
     }
+    #[must_use]
     pub fn vertex_count(&self) -> usize {
         self.pages
             .values()
@@ -108,6 +111,7 @@ impl TerrainLinearSnapshot {
             .map(|mesh| mesh.vertices.len())
             .sum()
     }
+    #[must_use]
     pub fn decoded_bytes(&self) -> usize {
         self.pages
             .values()
@@ -168,12 +172,15 @@ impl TerrainLinearStreamer {
         })
     }
 
+    #[must_use]
     pub fn source(&self) -> &Arc<TerrainLinearSource> {
         &self.source
     }
+    #[must_use]
     pub fn snapshot(&self) -> Option<Arc<TerrainLinearSnapshot>> {
         self.published.clone()
     }
+    #[must_use]
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -219,6 +226,7 @@ impl TerrainLinearStreamer {
         self.removed = true;
     }
 
+    #[must_use]
     pub fn stats(&self) -> TerrainLinearStats {
         let mut stats = self.stats.clone();
         stats.is_settled = self.pending.is_none()
@@ -468,11 +476,11 @@ impl TerrainLinearStreamer {
         self.published = None;
     }
     fn cancel_pending(&mut self) {
-        if let Some(pending) = &self.pending {
-            if !pending.cancellation.is_cancelled() {
-                pending.cancellation.cancel();
-                self.stats.cancelled_requests += 1;
-            }
+        if let Some(pending) = &self.pending
+            && !pending.cancellation.is_cancelled()
+        {
+            pending.cancellation.cancel();
+            self.stats.cancelled_requests += 1;
         }
     }
     fn record_high_water(&mut self) {

@@ -30,6 +30,9 @@ jobs:
         with:
           python-version: '3.10'
 
+      - name: Prepare distribution licenses
+        run: python scripts/prepare-python-licenses.py
+
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         with:
@@ -68,6 +71,9 @@ jobs:
 
       - name: Check that the binding lockfile resolves
         run: cargo metadata --locked --manifest-path bindings/python/Cargo.toml --format-version 1 > /dev/null
+
+      - name: Prepare distribution licenses
+        run: python3 scripts/prepare-python-licenses.py
 
       - name: Build source distribution
         uses: PyO3/maturin-action@v1

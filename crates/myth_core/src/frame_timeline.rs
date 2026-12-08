@@ -9,6 +9,7 @@
 use std::fmt::{self, Display};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 /// Sparse join keys. Scene publication has no intrinsic application tick. A subsequent
@@ -54,7 +55,10 @@ fn output() -> Option<&'static Mutex<BufWriter<File>>> {
             match writer {
                 Ok(writer) => Some(Mutex::new(writer)),
                 Err(error) => {
-                    log::warn!("cannot open frame timeline {path:?}: {error}");
+                    log::warn!(
+                        "cannot open frame timeline {}: {error}",
+                        Path::new(&path).display()
+                    );
                     None
                 }
             }

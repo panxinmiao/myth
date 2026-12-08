@@ -366,9 +366,9 @@ impl SceneDocument {
             while let Some(id) = ancestor {
                 let ancestor_node = index[id];
                 let transform = &ancestor_node.transform;
-                if transform.scale != [1.0; 3]
-                    || transform.rotation[..3] != [0.0; 3]
-                    || transform.rotation[3].abs() != 1.0
+                let rotation = Quat::from_array(transform.rotation);
+                if Vec3::from_array(transform.scale) != Vec3::ONE
+                    || (rotation != Quat::IDENTITY && rotation != -Quat::IDENTITY)
                 {
                     return Err(SceneIoError::Unsupported(
                         "terrain instances require translation-only ancestor transforms".into(),

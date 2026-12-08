@@ -328,23 +328,29 @@ impl RdgPipelineCacheSnapshot {
         self.driver_cache_created
     }
     /// MipmapGenerator owns a separate per-format factory, outside PipelineCache.
+    #[must_use]
     pub const fn mipmap_pipeline_count(self) -> usize {
         self.mipmap_pipeline_count
     }
+    #[must_use]
     pub const fn mipmap_pipeline_builds(self) -> u64 {
         self.mipmap_pipeline_builds
     }
+    #[must_use]
     pub const fn mipmap_shader_builds(self) -> u64 {
         self.mipmap_shader_builds
     }
+    #[must_use]
     pub const fn mipmap_last_pipeline_format(self) -> Option<wgpu::TextureFormat> {
         self.mipmap_last_pipeline_format
     }
     /// Cumulative CPU factory wall time, including pipeline-layout creation.
+    #[must_use]
     pub const fn mipmap_pipeline_factory_ns(self) -> u64 {
         self.mipmap_pipeline_factory_ns
     }
     /// Cumulative shader/layout/sampler factory wall time.
+    #[must_use]
     pub const fn mipmap_static_resource_factory_ns(self) -> u64 {
         self.mipmap_static_resource_factory_ns
     }
@@ -2344,7 +2350,7 @@ impl Renderer {
             inputs.terrain_demand = Some(if self.terrain_config.enabled {
                 world.0.terrain.clone()
             } else {
-                Default::default()
+                std::sync::Arc::default()
             });
             (camera, inputs)
         };

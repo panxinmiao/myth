@@ -15,7 +15,7 @@ use crate::{
     },
     renderer::FrameTime,
 };
-use glam::{Affine3A, Mat4, Vec3};
+use glam::{Affine3A, DVec3, Mat4, Vec3};
 use myth_assets::terrain::{
     PreparedTerrainMaterial, TerrainLayerCache, prepare_terrain_cut_material_cached,
 };
@@ -39,6 +39,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+
+pub(crate) fn same_cell_size(left: [f64; 2], right: [f64; 2]) -> bool {
+    // Validated grid cell sizes are positive and finite, so bit equality is exact.
+    left.map(f64::to_bits) == right.map(f64::to_bits)
+}
 
 /// CPU instance facts captured for the exact terrain cut drawn by this frame.
 #[derive(Clone, Debug)]
@@ -87,7 +92,7 @@ impl TerrainVisualHit {
             return false;
         }
         TerrainOwnerInput::ancestor_translation(scene, self.owner)
-            .is_some_and(|translation| translation.to_array() == self.frame.translation_m)
+            .is_some_and(|translation| translation == DVec3::from_array(self.frame.translation_m))
     }
 }
 
@@ -114,8 +119,8 @@ impl Default for TerrainRenderConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            content: Default::default(),
-            linear: Default::default(),
+            content: crate::terrain_content::TerrainContentRenderConfig::default(),
+            linear: crate::terrain_linear::TerrainLinearRenderConfig::default(),
             runtime: TerrainRuntimeConfig::default(),
             max_gpu_geometry_bytes: 128 * 1024 * 1024,
             max_upload_bytes_per_frame: 16 * 1024 * 1024,
@@ -187,7 +192,7 @@ impl TerrainOwners {
         }
         let legacy = scene.terrain_owners_with_generated_meshes();
         let mut identities = BTreeSet::new();
-        for (owner, instance) in scene.terrain_instances.iter() {
+        for (owner, instance) in &scene.terrain_instances {
             if !identities.insert(instance.instance_id) {
                 input.duplicate_instances.insert(instance.instance_id);
             }
@@ -237,7 +242,7 @@ impl From<&TerrainRenderConfig> for SurfaceFeatures {
 
 impl SurfaceFeatures {
     fn visit(
-        &self,
+        self,
         scene: &Scene,
         assets: &AssetServer,
         mut select: impl FnMut(&TerrainOwnerInput, u64) -> Result<(), String>,
@@ -246,7 +251,7 @@ impl SurfaceFeatures {
             return Ok(());
         }
         let legacy = scene.terrain_owners_with_generated_meshes();
-        for (owner, _) in scene.terrain_instances.iter() {
+        for (owner, _) in &scene.terrain_instances {
             if !scene.node(owner).is_some_and(|node| node.visible) {
                 continue;
             }
@@ -379,7 +384,7 @@ struct DrawPatch {
 }
 struct PatchPrepareError {
     message: String,
-    retire: Option<DrawPatch>,
+    retire: Option<Box<DrawPatch>>,
 }
 impl From<String> for PatchPrepareError {
     fn from(message: String) -> Self {
@@ -404,6 +409,12 @@ struct ResidentCut {
     started: f64,
     alpha: f32,
     previous_alpha: f32,
+}
+impl ResidentCut {
+    fn has_settled_morph(&self) -> bool {
+        self.alpha.to_bits() == 1.0_f32.to_bits()
+            && self.previous_alpha.to_bits() == 1.0_f32.to_bits()
+    }
 }
 struct StagingCut {
     cut: Arc<PreparedTerrainCut>,
@@ -565,8 +576,9 @@ impl TerrainRenderRuntime {
                     let mut vertices = [glam::DVec3::ZERO; 3];
                     for i in 0..3 {
                         let index = if index_size == 2 {
-                            u16::from_ne_bytes(triangle[i * 2..i * 2 + 2].try_into().unwrap())
-                                as u32
+                            u32::from(u16::from_ne_bytes(
+                                triangle[i * 2..i * 2 + 2].try_into().unwrap(),
+                            ))
                         } else {
                             u32::from_ne_bytes(triangle[i * 4..i * 4 + 4].try_into().unwrap())
                         };
@@ -579,26 +591,26 @@ impl TerrainRenderRuntime {
                             .map_or(target, |previous| previous.lerp(target, active.alpha));
                         vertices[i] = vertex.as_dvec3() + glam::DVec3::from_array(patch.offset_m);
                     }
-                    let [a, b, c] = vertices;
-                    let edge = b - a;
-                    let other = c - a;
+                    let [corner, edge_corner, other_corner] = vertices;
+                    let edge = edge_corner - corner;
+                    let other = other_corner - corner;
                     let cross = direction.cross(other);
                     let determinant = edge.dot(cross);
                     if determinant.abs() <= 1e-14 {
                         continue;
                     }
                     let inverse = 1.0 / determinant;
-                    let relative = origin - a;
-                    let u = relative.dot(cross) * inverse;
-                    if !(0.0..=1.0).contains(&u) {
+                    let relative = origin - corner;
+                    let edge_weight = relative.dot(cross) * inverse;
+                    if !(0.0..=1.0).contains(&edge_weight) {
                         continue;
                     }
-                    let q = relative.cross(edge);
-                    let v = direction.dot(q) * inverse;
-                    if v < 0.0 || u + v > 1.0 {
+                    let relative_cross = relative.cross(edge);
+                    let other_weight = direction.dot(relative_cross) * inverse;
+                    if other_weight < 0.0 || edge_weight + other_weight > 1.0 {
                         continue;
                     }
-                    let distance = other.dot(q) * inverse;
+                    let distance = other.dot(relative_cross) * inverse;
                     if distance < 0.0
                         || distance > maximum
                         || best.as_ref().is_some_and(|hit| distance >= hit.distance)
@@ -707,16 +719,15 @@ impl TerrainRenderRuntime {
         self.stats.last_error = None;
         self.retiring_runtimes
             .retain_mut(|runtime| !runtime.poll_cancelled());
-        if self
+        if let Some(old) = self
             .assets
             .as_ref()
-            .is_some_and(|old| !old.same_namespace(assets))
+            .filter(|old| !old.same_namespace(assets))
+            .cloned()
         {
-            if let Some(old) = self.assets.clone() {
-                self.retire_all(&old);
-                self.content.clear();
-                self.linear.clear(resources);
-            }
+            self.retire_all(&old);
+            self.content.clear();
+            self.linear.clear(resources);
         }
         self.assets = Some(assets.clone());
         if !config.is_enabled() {
@@ -802,10 +813,9 @@ impl TerrainRenderRuntime {
                     || active.patches.iter().any(|patch| {
                         !patch.surface.is_current() || patch.profile != config.material_profile
                     })
-            }) {
-                if let Some(active) = entry.active.take() {
-                    self.retired.retire_cut(active, assets);
-                }
+            }) && let Some(active) = entry.active.take()
+            {
+                self.retired.retire_cut(active, assets);
             }
             if entry.staging.as_ref().is_some_and(|staging| {
                 !staging.cut.matches_input(owner, assets)
@@ -815,11 +825,10 @@ impl TerrainRenderRuntime {
                     || ready
                         .as_ref()
                         .is_none_or(|ready| ready.generation != staging.cut.generation)
-            }) {
-                if let Some(staging) = entry.staging.take() {
-                    self.retired.retire_staging(staging.patches, assets);
-                    self.stats.stale_cuts_rejected += 1;
-                }
+            }) && let Some(staging) = entry.staging.take()
+            {
+                self.retired.retire_staging(staging.patches, assets);
+                self.stats.stale_cuts_rejected += 1;
             }
             if let Some(ready) = ready {
                 if let Some(active) = entry.active.as_mut().filter(|active| {
@@ -908,7 +917,7 @@ impl TerrainRenderRuntime {
                             if let Some(draw) = error.retire {
                                 self.stats.upload_bytes_this_frame +=
                                     draw.bytes + draw.surface.upload_bytes + draw.uniform.1;
-                                self.retired.retire_staging(vec![draw], assets);
+                                self.retired.retire_staging(vec![*draw], assets);
                             }
                             break;
                         }
@@ -932,9 +941,9 @@ impl TerrainRenderRuntime {
                     }
                     entry.active = Some(ResidentCut {
                         #[cfg(not(target_arch = "wasm32"))]
-                        published: Default::default(),
-                        lease: Default::default(),
-                        phase_lease: Default::default(),
+                        published: parking_lot::Mutex::default(),
+                        lease: std::sync::OnceLock::default(),
+                        phase_lease: std::sync::OnceLock::default(),
                         cut: staging.cut,
                         patches: staging.patches,
                         started: time,
@@ -944,30 +953,30 @@ impl TerrainRenderRuntime {
                     self.stats.cut_activations += 1;
                 }
             }
-            if let Some(active) = entry.active.as_mut() {
-                if active.cut.matches_input(owner, assets) {
-                    self.update_morph(active, resources, time, config, || {
-                        entries.values().map(entry_uniform_bytes).sum::<u64>()
-                            + entry
-                                .staging
-                                .as_ref()
-                                .map_or(0, |staging| uniform_bytes(&staging.patches))
-                    });
-                    if let Err(failure) =
-                        append_cut(input.collect_draws.then_some(&mut frame), active, assets)
-                    {
-                        self.stats.last_error =
-                            Some("terrain cut assets changed before extraction".into());
-                        if matches!(failure, CutExtractError::StalePage) {
-                            let stale = entry.active.take().expect("selected resident cut");
-                            self.retired.retire_cut(stale, assets);
-                        }
-                    } else if active.alpha >= 1.0 {
-                        if active.cut.settle_to.is_some() {
-                            entry.runtime.complete_transition(active.cut.generation);
-                        } else {
-                            entry.runtime.acknowledge_cut(active.cut.generation);
-                        }
+            if let Some(active) = entry.active.as_mut()
+                && active.cut.matches_input(owner, assets)
+            {
+                self.update_morph(active, resources, time, config, || {
+                    entries.values().map(entry_uniform_bytes).sum::<u64>()
+                        + entry
+                            .staging
+                            .as_ref()
+                            .map_or(0, |staging| uniform_bytes(&staging.patches))
+                });
+                if let Err(failure) =
+                    append_cut(input.collect_draws.then_some(&mut frame), active, assets)
+                {
+                    self.stats.last_error =
+                        Some("terrain cut assets changed before extraction".into());
+                    if matches!(failure, CutExtractError::StalePage) {
+                        let stale = entry.active.take().expect("selected resident cut");
+                        self.retired.retire_cut(stale, assets);
+                    }
+                } else if active.alpha >= 1.0 {
+                    if active.cut.settle_to.is_some() {
+                        entry.runtime.complete_transition(active.cut.generation);
+                    } else {
+                        entry.runtime.acknowledge_cut(active.cut.generation);
                     }
                 }
             }
@@ -1001,7 +1010,7 @@ impl TerrainRenderRuntime {
         config: &TerrainRenderConfig,
         remaining_entry_uniforms: impl FnOnce() -> u64,
     ) {
-        if active.alpha == 1.0 && active.previous_alpha == 1.0 {
+        if active.has_settled_morph() {
             return;
         }
         let duration = active
@@ -1027,7 +1036,9 @@ impl TerrainRenderRuntime {
             active.previous_alpha = 1.0;
             return;
         }
-        if desired == active.alpha && active.previous_alpha == desired {
+        if [active.alpha, active.previous_alpha].partial_cmp(&[desired; 2])
+            == Some(std::cmp::Ordering::Equal)
+        {
             return;
         }
         if bytes
@@ -1380,7 +1391,7 @@ fn prepare_patch(
     if !resources.prepare_immutable_geometry(geometry, &patch.geometry, 1, identity) {
         return Err(PatchPrepareError {
             message: "terrain geometry upload failed".into(),
-            retire: Some(draw),
+            retire: Some(Box::new(draw)),
         });
     }
     let gpu = resources.get_geometry(geometry).unwrap();
@@ -1389,7 +1400,7 @@ fn prepare_patch(
         if !resources.prepare_exact_asset_texture(assets, texture) {
             return Err(PatchPrepareError {
                 message: "terrain texture upload unavailable".into(),
-                retire: Some(draw),
+                retire: Some(Box::new(draw)),
             });
         }
     }

@@ -19,6 +19,8 @@ env/
 .env/
 
 # Distribution / packaging
+/LICENSE-MIT.txt
+/LICENSE-APACHE.txt
 dist/
 build/
 *.egg-info/

@@ -2,6 +2,7 @@
 //! immutable cuts are published; no generated Mesh or node enters Scene.
 use super::{
     TerrainIoStats, TerrainMaterialPage, TerrainPage, TerrainSource, safe_terrain_error,
+    same_cell_size,
     source::index_memory_reservation,
     terrain_error,
     tessellation::{
@@ -19,6 +20,7 @@ use myth_terrain::{
 };
 use serde::Serialize;
 use std::{
+    cmp::Ordering as CmpOrdering,
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Weak,
@@ -174,10 +176,7 @@ impl TerrainOwnerInput {
             let t = &node.transform;
             if !t.position.is_finite()
                 || t.scale != glam::Vec3::ONE
-                || t.rotation.x != 0.0
-                || t.rotation.y != 0.0
-                || t.rotation.z != 0.0
-                || t.rotation.w.abs() != 1.0
+                || (t.rotation != glam::Quat::IDENTITY && t.rotation != -glam::Quat::IDENTITY)
             {
                 return None;
             }
@@ -204,6 +203,7 @@ impl TerrainOwnerInput {
     }
 
     /// An asset can be replaced after publication while keeping its handle.
+    #[must_use]
     pub fn current_source(&self, assets: &AssetServer) -> Option<&Arc<TerrainSource>> {
         self.current_source_with_identity(assets)
             .map(|(_, source)| source)
@@ -220,6 +220,7 @@ impl TerrainOwnerInput {
     }
 
     /// Borrow the captured source while its allocation is current.
+    #[must_use]
     pub fn current_source_with_identity(
         &self,
         assets: &AssetServer,
@@ -263,10 +264,12 @@ impl PreparedTerrainCut {
             .is_some_and(|input| self.matches_input(&input, assets))
     }
 
+    #[must_use]
     pub fn matches_input(&self, input: &TerrainOwnerInput, assets: &AssetServer) -> bool {
         input.matches_placement(self.origin_epoch, self.frame) && self.matches_source(input, assets)
     }
 
+    #[must_use]
     pub fn matches_source(&self, input: &TerrainOwnerInput, assets: &AssetServer) -> bool {
         self.scene_id == input.scene_id
             && self.owner == input.owner
@@ -277,6 +280,7 @@ impl PreparedTerrainCut {
                     identity == self.asset_identity && Arc::ptr_eq(&source.root, &self.root)
                 })
     }
+    #[must_use]
     pub fn retained_bytes(&self) -> usize {
         self.cpu_page_bytes
             + self.geometry_bytes
@@ -338,6 +342,7 @@ pub struct TerrainRuntime {
 }
 
 impl TerrainRuntime {
+    #[must_use]
     pub fn new(assets: &AssetServer, owner: NodeHandle, config: TerrainRuntimeConfig) -> Self {
         Self {
             assets: assets.clone(),
@@ -376,6 +381,7 @@ impl TerrainRuntime {
         self.requested_focuses = None;
         self.dirty = true;
     }
+    #[must_use]
     pub fn ready_cut(&self) -> Option<Arc<PreparedTerrainCut>> {
         self.active.clone()
     }
@@ -401,6 +407,7 @@ impl TerrainRuntime {
             false
         }
     }
+    #[must_use]
     pub fn is_settled(&self) -> bool {
         !self.dirty
             && self.waiting_generation.is_none()
@@ -428,6 +435,7 @@ impl TerrainRuntime {
             false
         }
     }
+    #[must_use]
     pub fn has_pending_work(&self) -> bool {
         self.pending.is_some()
     }
@@ -497,11 +505,11 @@ impl TerrainRuntime {
         stats
     }
     fn cancel(&mut self) {
-        if let Some(pending) = &self.pending {
-            if !pending.cancellation.is_cancelled() {
-                pending.cancellation.cancel();
-                self.stats.cancelled_requests += 1;
-            }
+        if let Some(pending) = &self.pending
+            && !pending.cancellation.is_cancelled()
+        {
+            pending.cancellation.cancel();
+            self.stats.cancelled_requests += 1;
         }
     }
     pub fn clear(&mut self) {
@@ -559,7 +567,7 @@ impl TerrainRuntime {
             ));
         };
         let source = Arc::clone(source);
-        if input.origin.cell_size_m != source.root.grid.cell_size_m {
+        if !same_cell_size(input.origin.cell_size_m, source.root.grid.cell_size_m) {
             self.clear();
             return Err(terrain_error(
                 "terrain metric differs from the Scene world-origin grid",
@@ -808,12 +816,17 @@ fn validate_config(config: &TerrainRuntimeConfig, focuses: &[TerrainFocus]) -> R
     Ok(())
 }
 fn focuses_changed(a: &[TerrainFocus], b: &[TerrainFocus], distance: f64) -> bool {
+    let selection_metrics = |focus: &TerrainFocus| {
+        [
+            focus.pixel_scale,
+            focus.max_error_pixels,
+            focus.load_radius_m,
+            focus.unload_radius_m,
+        ]
+    };
     a.len() != b.len()
         || a.iter().zip(b).any(|(a, b)| {
-            a.pixel_scale != b.pixel_scale
-                || a.max_error_pixels != b.max_error_pixels
-                || a.load_radius_m != b.load_radius_m
-                || a.unload_radius_m != b.unload_radius_m
+            selection_metrics(a).partial_cmp(&selection_metrics(b)) != Some(CmpOrdering::Equal)
                 || a.priority != b.priority
                 || glam::DVec3::from_array(a.position_m)
                     .distance(glam::DVec3::from_array(b.position_m))
@@ -828,9 +841,9 @@ fn placement(
     height: f64,
 ) -> Result<[f64; 3]> {
     let mut result = [0.0; 3];
-    for axis in 0..2 {
+    for (axis, base_cell) in base.into_iter().enumerate() {
         let component = axis * 2;
-        let delta = i128::from(base[axis])
+        let delta = i128::from(base_cell)
             + i128::from(frame.anchor_tile[axis]) * i128::from(root.grid.tile_cells)
             - i128::from(frame.origin_base_cells[axis]);
         result[component] = delta as f64 * root.grid.cell_size_m[axis]
@@ -1208,79 +1221,77 @@ async fn prepare_cut(
     }
     if let Some(previous) = previous
         .as_deref()
-        .filter(|previous| has_coarsening(previous, &candidate))
+        .filter(|previous| config.morph_duration_s > 0.0 && has_coarsening(previous, &candidate))
     {
-        if config.morph_duration_s > 0.0 {
-            // Moving the focus can refine one region while coarsening another.
-            // Keep the finer topology in each region, rather than making an old
-            // coarse patch cover arbitrarily many new material pages.
-            let common_pages = common_refinement_pages(previous, &candidate);
-            if common_pages.len() > config.max_pages {
+        // Moving the focus can refine one region while coarsening another.
+        // Keep the finer topology in each region, rather than making an old
+        // coarse patch cover arbitrarily many new material pages.
+        let common_pages = common_refinement_pages(previous, &candidate);
+        if common_pages.len() > config.max_pages {
+            return Err(terrain_error(
+                "terrain transition common refinement exceeds page budget",
+            ));
+        }
+        // Reserve both published stages and their temporary endpoint
+        // vectors before allocating either coarsening mesh. The currently
+        // visible cut is already charged separately by the caller.
+        let common_vertices = common_pages
+            .len()
+            .checked_mul((n + 1) * (n + 1) + 4 * n)
+            .ok_or_else(|| terrain_error("terrain transition vertex overflow"))?;
+        let common_indices = common_pages
+            .len()
+            .checked_mul(6 * n * n + 12 * n)
+            .ok_or_else(|| terrain_error("terrain transition index overflow"))?;
+        let new_vertices: usize = candidate
+            .patches
+            .iter()
+            .map(|p| p.surface_positions.len())
+            .sum();
+        let final_geometry: usize = candidate
+            .patches
+            .iter()
+            .map(|p| {
+                p.surface_positions.len() * MORPH_VERTEX_BYTES
+                    + p.geometry
+                        .index_attribute()
+                        .map_or(0, |i| i.count as usize * 4)
+            })
+            .sum();
+        let common_geometry = common_vertices * MORPH_VERTEX_BYTES + common_indices * 4;
+        let stage_geometry = common_geometry
+            .checked_add(final_geometry)
+            .ok_or_else(|| terrain_error("terrain transition geometry overflow"))?;
+        let working = candidate
+            .retained_bytes()
+            .checked_add(previous.cpu_page_bytes)
+            .and_then(|v| v.checked_add(candidate.cpu_page_bytes))
+            .and_then(|v| v.checked_add(stage_geometry))
+            .and_then(|v| v.checked_add((common_vertices + new_vertices) * 49))
+            // Tessellation vectors, shared normals and endpoint samples
+            // coexist while the immutable common mesh is assembled.
+            .and_then(|v| v.checked_add(common_vertices * 192 + common_indices * 8))
+            .ok_or_else(|| terrain_error("terrain coarsening reservation overflow"))?;
+        if working > config.max_cpu_bytes || stage_geometry > config.max_geometry_bytes {
+            return Err(terrain_error("two-phase terrain workspace exceeds budget"));
+        }
+        meter.charge(retained + working, 0, source.cached_index_bytes());
+        if let Some(transition) = coarsening_transition(
+            previous,
+            candidate.clone(),
+            &common_pages,
+            common_geometry,
+            config.morph_duration_s,
+        )? {
+            let bytes = transition.retained_bytes();
+            if bytes > config.max_cpu_bytes {
                 return Err(terrain_error(
-                    "terrain transition common refinement exceeds page budget",
+                    "two-phase terrain transition exceeds CPU budget",
                 ));
             }
-            // Reserve both published stages and their temporary endpoint
-            // vectors before allocating either coarsening mesh. The currently
-            // visible cut is already charged separately by the caller.
-            let common_vertices = common_pages
-                .len()
-                .checked_mul((n + 1) * (n + 1) + 4 * n)
-                .ok_or_else(|| terrain_error("terrain transition vertex overflow"))?;
-            let common_indices = common_pages
-                .len()
-                .checked_mul(6 * n * n + 12 * n)
-                .ok_or_else(|| terrain_error("terrain transition index overflow"))?;
-            let new_vertices: usize = candidate
-                .patches
-                .iter()
-                .map(|p| p.surface_positions.len())
-                .sum();
-            let final_geometry: usize = candidate
-                .patches
-                .iter()
-                .map(|p| {
-                    p.surface_positions.len() * MORPH_VERTEX_BYTES
-                        + p.geometry
-                            .index_attribute()
-                            .map_or(0, |i| i.count as usize * 4)
-                })
-                .sum();
-            let common_geometry = common_vertices * MORPH_VERTEX_BYTES + common_indices * 4;
-            let stage_geometry = common_geometry
-                .checked_add(final_geometry)
-                .ok_or_else(|| terrain_error("terrain transition geometry overflow"))?;
-            let working = candidate
-                .retained_bytes()
-                .checked_add(previous.cpu_page_bytes)
-                .and_then(|v| v.checked_add(candidate.cpu_page_bytes))
-                .and_then(|v| v.checked_add(stage_geometry))
-                .and_then(|v| v.checked_add((common_vertices + new_vertices) * 49))
-                // Tessellation vectors, shared normals and endpoint samples
-                // coexist while the immutable common mesh is assembled.
-                .and_then(|v| v.checked_add(common_vertices * 192 + common_indices * 8))
-                .ok_or_else(|| terrain_error("terrain coarsening reservation overflow"))?;
-            if working > config.max_cpu_bytes || stage_geometry > config.max_geometry_bytes {
-                return Err(terrain_error("two-phase terrain workspace exceeds budget"));
-            }
-            meter.charge(retained + working, 0, source.cached_index_bytes());
-            if let Some(transition) = coarsening_transition(
-                previous,
-                candidate.clone(),
-                &common_pages,
-                common_geometry,
-                config.morph_duration_s,
-            )? {
-                let bytes = transition.retained_bytes();
-                if bytes > config.max_cpu_bytes {
-                    return Err(terrain_error(
-                        "two-phase terrain transition exceeds CPU budget",
-                    ));
-                }
-                meter.charge(retained + bytes, 0, source.cached_index_bytes());
-                validate_cut_material_fields(&transition)?;
-                return Ok(transition);
-            }
+            meter.charge(retained + bytes, 0, source.cached_index_bytes());
+            validate_cut_material_fields(&transition)?;
+            return Ok(transition);
         }
     }
     validate_cut_material_fields(&candidate)?;
@@ -1431,11 +1442,13 @@ fn referenced_vertices(geometry: &Geometry, count: usize) -> Vec<bool> {
     referenced
 }
 
+type SurfacePositionsAndNormals = (Vec<[f32; 3]>, Vec<[f32; 3]>);
+
 fn mapped_patch_surface(
     root: &Root,
     patch: &PreparedTerrainPatch,
     target: &PreparedTerrainCut,
-) -> Option<(Vec<[f32; 3]>, Vec<[f32; 3]>)> {
+) -> Option<SurfacePositionsAndNormals> {
     let mut positions = (*patch.surface_positions).clone();
     let mut normals = (*patch.normals).clone();
     let referenced = referenced_vertices(&patch.geometry, positions.len());
@@ -2012,7 +2025,7 @@ fn morph_positions(
     root: &Arc<Root>,
     mesh: &MeshData,
     previous: &PreparedTerrainCut,
-) -> Option<(Vec<[f32; 3]>, Vec<[f32; 3]>)> {
+) -> Option<SurfacePositionsAndNormals> {
     if !Arc::ptr_eq(&previous.root, root) {
         return None;
     }
@@ -2034,46 +2047,58 @@ fn morph_positions(
 }
 
 fn sample_cut_vertex(previous: &PreparedTerrainCut, key: [i64; 2]) -> Option<(f64, [f32; 3])> {
-    let n = previous.root.grid.tile_cells as usize;
-    let stride = n + 1;
+    let tile_cells = previous.root.grid.tile_cells;
+    let cells_per_side = tile_cells as usize;
+    let stride = cells_per_side + 1;
     for old in previous.patches.iter().filter(|patch| {
-        let size = (n as i64) << patch.coord.lod;
+        let size = i64::from(tile_cells) << patch.coord.lod;
         key[0] >= patch.base_cells[0]
             && key[0] <= patch.base_cells[0] + size
             && key[1] >= patch.base_cells[1]
             && key[1] <= patch.base_cells[1] + size
     }) {
         let step = (1i64 << old.coord.lod) as f64;
-        let u = (i128::from(key[0]) - i128::from(old.base_cells[0])) as f64 / step;
-        let v = (i128::from(key[1]) - i128::from(old.base_cells[1])) as f64 / step;
-        let x0 = (u.floor() as usize).min(n - 1);
-        let z0 = (v.floor() as usize).min(n - 1);
+        let local_x = (i128::from(key[0]) - i128::from(old.base_cells[0])) as f64 / step;
+        let local_z = (i128::from(key[1]) - i128::from(old.base_cells[1])) as f64 / step;
+        let x0 = (local_x.floor() as usize).min(cells_per_side - 1);
+        let z0 = (local_z.floor() as usize).min(cells_per_side - 1);
         for z in [z0, z0.saturating_sub(1)] {
             for x in [x0, x0.saturating_sub(1)] {
-                if u < x as f64
-                    || u > x as f64 + 1.0
-                    || v < z as f64
-                    || v > z as f64 + 1.0
-                    || old.page.coverage.cells[z * n + x] != Coverage::Solid
+                if local_x < x as f64
+                    || local_x > x as f64 + 1.0
+                    || local_z < z as f64
+                    || local_z > z as f64 + 1.0
+                    || old.page.coverage.cells[z * cells_per_side + x] != Coverage::Solid
                 {
                     continue;
                 }
-                let fx = u - x as f64;
-                let fz = v - z as f64;
-                let a = z * stride + x;
+                let fx = local_x - x as f64;
+                let fz = local_z - z as f64;
+                let first_vertex = z * stride + x;
                 let (indices, weights) = if fx >= fz {
-                    ([a, a + 1, a + stride + 1], [1.0 - fx, fx - fz, fz])
+                    (
+                        [first_vertex, first_vertex + 1, first_vertex + stride + 1],
+                        [1.0 - fx, fx - fz, fz],
+                    )
                 } else {
-                    ([a, a + stride, a + stride + 1], [1.0 - fz, fz - fx, fx])
+                    (
+                        [
+                            first_vertex,
+                            first_vertex + stride,
+                            first_vertex + stride + 1,
+                        ],
+                        [1.0 - fz, fz - fx, fx],
+                    )
                 };
-                let mut y = old.base_height_m;
+                let mut height = old.base_height_m;
                 let mut normal = glam::DVec3::ZERO;
                 for corner in 0..3 {
-                    y += f64::from(old.surface_positions[indices[corner]][1]) * weights[corner];
+                    height +=
+                        f64::from(old.surface_positions[indices[corner]][1]) * weights[corner];
                     normal += glam::Vec3::from_array(old.normals[indices[corner]]).as_dvec3()
                         * weights[corner];
                 }
-                return Some((y, normal.normalize_or_zero().as_vec3().to_array()));
+                return Some((height, normal.normalize_or_zero().as_vec3().to_array()));
             }
         }
     }

@@ -379,12 +379,12 @@ fn prepare_material(
         let defines = physical.shader_defines();
         if physical.settings() != MaterialSettings::default()
             || !PhysicalFeatures::STANDARD_PBR.contains(physical.features())
-            || uniform.opacity != 1.
-            || uniform.color.w != 1.
+            || uniform.opacity.to_bits() != 1.0_f32.to_bits()
+            || uniform.color.w.to_bits() != 1.0_f32.to_bits()
             || uniform.emissive != Vec3::ZERO
-            || uniform.ior != 1.5
+            || uniform.ior.to_bits() != 1.5_f32.to_bits()
             || uniform.specular_color != Vec3::ONE
-            || uniform.specular_intensity != 1.
+            || uniform.specular_intensity.to_bits() != 1.0_f32.to_bits()
             || [
                 "MAP_UV",
                 "NORMAL_MAP_UV",

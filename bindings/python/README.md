@@ -31,6 +31,8 @@ maturin develop --release
 
 The bindings target Python 3.10+.
 
+Before building a wheel or source archive for distribution, run `python ../../scripts/prepare-python-licenses.py` from `bindings/python` to include the repository licenses.
+
 ---
 
 ## Quick Start

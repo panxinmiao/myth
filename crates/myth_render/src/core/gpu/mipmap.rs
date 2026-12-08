@@ -270,8 +270,10 @@ impl MipmapGenerator {
         #[cfg(feature = "rdg_bench_support")]
         {
             self.shader_builds += 1;
-            self.static_resource_factory_ns +=
-                factory_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.static_resource_factory_ns += factory_started
+                .elapsed()
+                .as_nanos()
+                .min(u128::from(u64::MAX)) as u64;
         }
     }
 
@@ -333,8 +335,10 @@ impl MipmapGenerator {
             {
                 self.pipeline_builds += 1;
                 self.last_pipeline_format = Some(format);
-                self.pipeline_factory_ns +=
-                    factory_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                self.pipeline_factory_ns += factory_started
+                    .elapsed()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64;
             }
         }
     }

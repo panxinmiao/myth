@@ -191,11 +191,6 @@ pub enum AnimationPlaybackPolicy {
     CyclePhase,
     FrameCrossings,
 }
-impl AnimationPlaybackPolicy {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-}
 impl From<PlaybackPolicy> for AnimationPlaybackPolicy {
     fn from(value: PlaybackPolicy) -> Self {
         match value {
@@ -213,8 +208,8 @@ impl From<AnimationPlaybackPolicy> for PlaybackPolicy {
     }
 }
 
-fn is_zero_event_layer(layer: &u32) -> bool {
-    *layer == 0
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    value == &T::default()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -228,11 +223,11 @@ pub struct AnimationActionDocument {
     pub time_scale: f32,
     pub weight: f32,
     pub loop_mode: AnimationLoopMode,
-    #[serde(default, skip_serializing_if = "AnimationPlaybackPolicy::is_default")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub playback_policy: AnimationPlaybackPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_limit: Option<u32>,
-    #[serde(default, skip_serializing_if = "is_zero_event_layer")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub event_layer: u32,
     pub enabled: bool,
     pub paused: bool,

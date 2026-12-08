@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.7,<2.0"]
+requires = ["maturin>=1.9.3,<2.0"]
 build-backend = "maturin"
 
 [project]
@@ -10,12 +10,12 @@ authors = [
 version = "0.4.0"
 description = "Python bindings for Myth Engine — a high-performance 3D rendering engine built on wgpu"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT.txt", "LICENSE-APACHE.txt"]
 keywords = ["3d", "rendering", "wgpu", "graphics", "engine"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: 3",

@@ -3,7 +3,9 @@
 use crate::{
     core::ResourceManager,
     graph::extracted::{ExtractedRenderItem, ItemShaderFeatures, capture_coherent_material_facts},
-    terrain::{TerrainFrameSnapshot, TerrainViewInput, retirement::TerrainRetirement},
+    terrain::{
+        TerrainFrameSnapshot, TerrainViewInput, retirement::TerrainRetirement, same_cell_size,
+    },
 };
 use glam::{Affine3A, DVec3, Mat4, Vec3};
 use myth_assets::{
@@ -157,8 +159,8 @@ impl Default for TerrainLinearRenderConfig {
             max_meshes: 4096,
             max_gpu_bytes: 64 * 1024 * 1024,
             max_upload_bytes_per_frame: 8 * 1024 * 1024,
-            source: Default::default(),
-            residency: Default::default(),
+            source: TerrainLinearSourceLimits::default(),
+            residency: TerrainLinearConfig::default(),
         }
     }
 }
@@ -244,7 +246,7 @@ impl ReadyLinearStream {
             .ok_or("linear terrain source or instance changed")?;
         let translation = input
             .translation
-            .filter(|_| input.origin.cell_size_m == source.root.grid.cell_size_m)
+            .filter(|_| same_cell_size(input.origin.cell_size_m, source.root.grid.cell_size_m))
             .ok_or("invalid linear terrain placement")?;
         for draw in &self.draws {
             if !TerrainLinearRenderRuntime::append(
@@ -282,8 +284,13 @@ impl Entry {
         if let Some(s) = &mut self.stream {
             s.poll_retired();
         }
-        self.request.as_ref().is_some_and(|r| r.is_pending())
-            || self.stream.as_ref().is_some_and(|s| s.is_pending())
+        self.request
+            .as_ref()
+            .is_some_and(TerrainLinearSourceRequest::is_pending)
+            || self
+                .stream
+                .as_ref()
+                .is_some_and(TerrainLinearStreamer::is_pending)
     }
 }
 #[derive(Default)]
@@ -646,7 +653,11 @@ impl TerrainLinearRenderRuntime {
                     Err(e) => entry.error = Some(e.to_string()),
                 }
             }
-            if entry.request.as_ref().is_some_and(|r| r.is_pending()) {
+            if entry
+                .request
+                .as_ref()
+                .is_some_and(TerrainLinearSourceRequest::is_pending)
+            {
                 self.stats.pending_manifests += 1;
                 self.stats.is_settled = false;
             }
@@ -670,7 +681,7 @@ impl TerrainLinearRenderRuntime {
             });
             if translation.is_none()
                 || foci.is_none()
-                || facts.origin.cell_size_m != source.root.grid.cell_size_m
+                || !same_cell_size(facts.origin.cell_size_m, source.root.grid.cell_size_m)
             {
                 if let Some(stream) = &mut entry.stream {
                     stream.clear();
@@ -686,18 +697,18 @@ impl TerrainLinearRenderRuntime {
                 continue;
             }
             if let (Some(stream), Some(translation)) = (&mut entry.stream, translation) {
-                if let Some(foci) = foci {
-                    if let Err(error) = stream.update(&foci) {
-                        self.stats.last_error = Some(error.to_string());
-                        stream.clear();
-                    }
+                if let Some(foci) = foci
+                    && let Err(error) = stream.update(&foci)
+                {
+                    self.stats.last_error = Some(error.to_string());
+                    stream.clear();
                 }
-                let stats = stream.stats();
-                self.stats.is_settled &= stats.is_settled && stats.last_error.is_none();
-                if stats.last_error.is_some() {
-                    self.stats.last_error.clone_from(&stats.last_error);
+                let residency = stream.stats();
+                self.stats.is_settled &= residency.is_settled && residency.last_error.is_none();
+                if residency.last_error.is_some() {
+                    self.stats.last_error.clone_from(&residency.last_error);
                 }
-                self.stats.residency.push(stats);
+                self.stats.residency.push(residency);
                 let snapshot = stream.snapshot().filter(|s| s.is_current());
                 let desired = snapshot
                     .as_ref()
@@ -806,7 +817,7 @@ impl TerrainLinearRenderRuntime {
                                 entry.draws.insert(*region, draws);
                             } else {
                                 self.retire(draws, assets);
-                                self.stats.last_error = entry.error.clone();
+                                self.stats.last_error.clone_from(&entry.error);
                                 self.stats.is_settled = false;
                             }
                         }

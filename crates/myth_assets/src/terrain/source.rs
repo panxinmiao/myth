@@ -122,6 +122,7 @@ pub struct TerrainMaterialPage {
     pub weights: Arc<WeightPage>,
 }
 impl TerrainMaterialPage {
+    #[must_use]
     pub fn decoded_bytes(&self) -> usize {
         self.weights.palette.len() * 4 + self.weights.weights.len()
     }
@@ -193,14 +194,10 @@ impl TerrainSource {
     pub fn set_index_cache_budget(&self, bytes: u64) {
         self.index_cache_budget.store(bytes, Ordering::Release);
         let mut indices = self.indices.lock();
-        self.trim_indices(&mut indices, bytes);
+        Self::trim_indices(&mut indices, bytes);
     }
 
-    fn trim_indices(
-        &self,
-        indices: &mut BTreeMap<ContainerLocation, Arc<ContainerIndex>>,
-        budget: u64,
-    ) {
+    fn trim_indices(indices: &mut BTreeMap<ContainerLocation, Arc<ContainerIndex>>, budget: u64) {
         let mut bytes: u64 = indices
             .values()
             .map(|index| index_memory_bytes(index))
@@ -263,7 +260,7 @@ impl TerrainSource {
         }
         let mut indices = self.indices.lock();
         indices.insert(location, index.clone());
-        self.trim_indices(
+        Self::trim_indices(
             &mut indices,
             self.index_cache_budget.load(Ordering::Acquire),
         );

@@ -615,7 +615,7 @@ impl GpuImage {
         let layout = CpuMipLayout::from_image(image);
         #[cfg(feature = "rdg_bench_support")]
         asset_texture_bench_record(|stats| {
-            stats.layout_ns += asset_texture_bench_elapsed(layout_started)
+            stats.layout_ns += asset_texture_bench_elapsed(layout_started);
         });
         let Some(layout) = layout else {
             log::error!("invalid tightly packed CPU image layout; texture upload refused");
@@ -635,7 +635,7 @@ impl GpuImage {
                 {
                     data_entered = true;
                     asset_texture_bench_record(|stats| {
-                        stats.data_access_wait_ns += asset_texture_bench_elapsed(data_started)
+                        stats.data_access_wait_ns += asset_texture_bench_elapsed(data_started);
                     });
                 }
                 for mip in &layout.uploads {
@@ -671,7 +671,7 @@ impl GpuImage {
         #[cfg(feature = "rdg_bench_support")]
         if !data_entered {
             asset_texture_bench_record(|stats| {
-                stats.data_access_wait_ns += asset_texture_bench_elapsed(data_started)
+                stats.data_access_wait_ns += asset_texture_bench_elapsed(data_started);
             });
         }
         uploaded

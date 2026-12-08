@@ -1785,7 +1785,7 @@ impl<'a> FrameComposer<'a> {
             &self.ctx.camera,
         );
         #[cfg(feature = "rdg_bench_support")]
-        if self.ctx.attempt_time.tick % 120 == 0 {
+        if self.ctx.attempt_time.tick.is_multiple_of(120) {
             // Included in CPU-intent timing; sampled frames are explicitly tagged.
             rdg_diagnostics.record_mesh_cohorts(super::mesh_cohort_census::capture(
                 self.ctx.extracted_scene,
@@ -4884,7 +4884,10 @@ impl<'a> FrameComposer<'a> {
                     rdg_diagnostics.record_pass_prepare(
                         pass_idx,
                         prepare_name,
-                        prepare_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        prepare_started
+                            .elapsed()
+                            .as_nanos()
+                            .min(u128::from(u64::MAX)) as u64,
                     );
                     rdg_diagnostics.record_prepared_pass();
                 }

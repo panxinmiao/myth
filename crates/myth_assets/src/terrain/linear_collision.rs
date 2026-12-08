@@ -1,9 +1,9 @@
 //! Explicit collision for authored bridges and cave walls. Road ground stays
 //! authoritative in the terrain surface, and river water is never a floor.
 
-use super::TerrainLinearSnapshot;
+use super::{TerrainLinearSnapshot, same_cell_size};
 use crate::AssetServer;
-use glam::{DVec3, Vec3};
+use glam::{DVec3, Quat, Vec3};
 use myth_core::NodeHandle;
 use myth_resources::{
     CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
@@ -58,8 +58,8 @@ impl TerrainLinearCollisionSnapshot {
             || snapshot.instance_id != instance.instance_id.to_string()
             || manifest.dataset_id != root.dataset_id
             || manifest.terrain_grid_id != root.grid_id
-            || manifest.cell_size_m != root.grid.cell_size_m
-            || scene.world_origin().cell_size_m != root.grid.cell_size_m
+            || !same_cell_size(manifest.cell_size_m, root.grid.cell_size_m)
+            || !same_cell_size(scene.world_origin().cell_size_m, root.grid.cell_size_m)
             || !root.content_refs.iter().any(|reference| {
                 reference.id == manifest.namespace && reference.sha256 == snapshot.source.revision
             })
@@ -158,9 +158,9 @@ impl TerrainLinearCollisionSnapshot {
             let lo = self.offset(base, 0.0);
             let hi = lo
                 + DVec3::new(
-                    manifest.region_span as f64 * manifest.cell_size_m[0],
+                    f64::from(manifest.region_span) * manifest.cell_size_m[0],
                     0.0,
-                    manifest.region_span as f64 * manifest.cell_size_m[1],
+                    f64::from(manifest.region_span) * manifest.cell_size_m[1],
                 );
             if min.x <= hi.x && max.x >= lo.x && min.z <= hi.z && max.z >= lo.z {
                 let page = self
@@ -270,10 +270,7 @@ fn capture_frame(
     while let Some(handle) = ancestor {
         let node = scene.node(handle).ok_or(QueryError::Unavailable)?;
         let transform = &node.transform;
-        if transform.rotation.x != 0.0
-            || transform.rotation.y != 0.0
-            || transform.rotation.z != 0.0
-            || transform.rotation.w.abs() != 1.0
+        if (transform.rotation != Quat::IDENTITY && transform.rotation != -Quat::IDENTITY)
             || transform.scale != Vec3::ONE
             || !transform.position.is_finite()
         {

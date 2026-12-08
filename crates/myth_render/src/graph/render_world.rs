@@ -737,13 +737,13 @@ impl RenderWorldDomain {
                 !shadow_bounds_eq(old_shadow_bounds, new_shadow_bounds);
             match (index, next) {
                 (Ok(index), Some(next)) => {
-                    Arc::make_mut(&mut self.gaussian_instances)[index] = next
+                    Arc::make_mut(&mut self.gaussian_instances)[index] = next;
                 }
                 (Ok(index), None) => {
                     Arc::make_mut(&mut self.gaussian_instances).remove(index);
                 }
                 (Err(index), Some(next)) => {
-                    Arc::make_mut(&mut self.gaussian_instances).insert(index, next)
+                    Arc::make_mut(&mut self.gaussian_instances).insert(index, next);
                 }
                 (Err(_), None) => {}
             }

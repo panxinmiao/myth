@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use myth_core::NodeHandle;
 use myth_resources::{
     CapsuleCastHit, CapsuleOverlap, CharacterCollisionBounds, CharacterCollisionQuery,
@@ -21,7 +21,7 @@ use myth_terrain::{
 };
 use serde::Serialize;
 
-use super::{TerrainIoStats, TerrainSource, safe_terrain_error, terrain_error};
+use super::{TerrainIoStats, TerrainSource, safe_terrain_error, same_cell_size, terrain_error};
 use crate::{AssetReadCancellation, AssetServer};
 
 /// Admission limits for one character's collision working set. A single
@@ -280,7 +280,7 @@ impl TerrainCollisionManager {
         let origin = scene.world_origin();
         if self.scene_id.is_some_and(|id| id != scene.id())
             || self.origin_base_cells != origin.base_cells
-            || self.origin_height_m != origin.height_m
+            || self.origin_height_m.partial_cmp(&origin.height_m) != Some(std::cmp::Ordering::Equal)
         {
             return Err(CharacterCollisionQueryError::Unavailable);
         }
@@ -296,7 +296,7 @@ impl TerrainCollisionManager {
             .assets
             .terrain_source(instance.asset)
             .ok_or(CharacterCollisionQueryError::Unavailable)?;
-        if origin.cell_size_m != asset.root.grid.cell_size_m
+        if !same_cell_size(origin.cell_size_m, asset.root.grid.cell_size_m)
             || !Arc::ptr_eq(&asset.root, &source.root)
         {
             return Err(CharacterCollisionQueryError::Unavailable);
@@ -305,11 +305,11 @@ impl TerrainCollisionManager {
     }
 
     fn cancel_pending(&mut self) {
-        if let Some(pending) = &self.pending {
-            if !pending.cancellation.is_cancelled() {
-                pending.cancellation.cancel();
-                self.stats.cancelled_requests += 1;
-            }
+        if let Some(pending) = &self.pending
+            && !pending.cancellation.is_cancelled()
+        {
+            pending.cancellation.cancel();
+            self.stats.cancelled_requests += 1;
         }
     }
 
@@ -369,7 +369,10 @@ impl TerrainCollisionManager {
             return Err(self.fail("terrain collision source allocation is stale"));
         }
         if scene.world_origin().epoch != 0
-            && scene.world_origin().cell_size_m != source.root.grid.cell_size_m
+            && !same_cell_size(
+                scene.world_origin().cell_size_m,
+                source.root.grid.cell_size_m,
+            )
         {
             self.invalidate();
             return Err(self.fail("Scene origin metric differs from terrain collision grid"));
@@ -431,7 +434,7 @@ impl TerrainCollisionManager {
             if !compatible {
                 self.cancel_pending();
             }
-            self.desired = desired.clone();
+            self.desired.clone_from(&desired);
             self.published = None;
             self.stats.last_error = None;
         }
@@ -584,8 +587,10 @@ impl TerrainCollisionManager {
                         && self.source.as_ref().is_some_and(|source| {
                             Arc::ptr_eq(&asset.root, &source.root)
                                 && (scene.world_origin().epoch == 0
-                                    || scene.world_origin().cell_size_m
-                                        == source.root.grid.cell_size_m)
+                                    || same_cell_size(
+                                        scene.world_origin().cell_size_m,
+                                        source.root.grid.cell_size_m,
+                                    ))
                         })
                 });
         if !current {
@@ -674,10 +679,7 @@ impl TerrainCollisionManager {
                 .node(handle)
                 .ok_or("terrain collision ancestor unavailable")?;
             let transform = &node.transform;
-            if transform.rotation.x != 0.0
-                || transform.rotation.y != 0.0
-                || transform.rotation.z != 0.0
-                || transform.rotation.w.abs() != 1.0
+            if (transform.rotation != Quat::IDENTITY && transform.rotation != -Quat::IDENTITY)
                 || transform.scale != Vec3::ONE
                 || !transform.position.is_finite()
             {
