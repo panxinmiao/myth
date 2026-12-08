@@ -143,15 +143,15 @@ class App:
 class Renderer:
     """Low-level, GUI-agnostic renderer.
 
-    Use this instead of :class:`App` when you want to drive the render loop
-    from an external windowing library (glfw, PySide6, wxPython, SDL2, …).
+    Drive the render loop with a native host window or an offscreen target.
 
-    Example (glfw)::
+    Example (GLFW on Windows)::
 
         import glfw, myth
 
         renderer = myth.Renderer(render_path=myth.RenderPath.HIGH_FIDELITY)
         glfw.init()
+        glfw.window_hint(glfw.CLIENT_API, glfw.NO_API)
         win = glfw.create_window(1280, 720, "Hello", None, None)
         renderer.init_with_handle(glfw.get_win32_window(win), 1280, 720)
 
@@ -185,16 +185,23 @@ class Renderer:
         window_handle: int,
         width: int,
         height: int,
+        *,
+        display_handle: Optional[int] = None,
     ) -> None:
         """Initialize GPU with a native platform window handle.
 
         Args:
             window_handle: Platform-specific integer:
                 - **Windows**: HWND (``glfw.get_win32_window()``, ``int(widget.winId())``)
-                - **macOS**: NSView pointer
+                - **macOS**: NSView pointer, on the application main thread
                 - **Linux/X11**: X11 Window ID
             width: Initial framebuffer width in pixels.
             height: Initial framebuffer height in pixels.
+            display_handle: Optional Xlib ``Display*`` for Linux/X11. Omit it
+                to open an X11 connection to ``DISPLAY``.
+
+        Keep the host window and any borrowed display alive through ``dispose()``.
+        Native Wayland surfaces are unsupported by this method.
         """
         ...
 

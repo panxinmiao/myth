@@ -108,7 +108,7 @@ app.run()
 
 ## Renderer
 
-Renderer 暴露引擎能力，但不拥有窗口。适合 GLFW、Qt、rendercanvas 或纯 headless 管线。
+`Renderer` 可以在宿主窗口中或离屏绘制。`App` 则通过 winit 自行创建窗口，支持 Windows、macOS 和 Linux（X11 或 Wayland）。
 
 ```python
 renderer = myth.Renderer(
@@ -122,9 +122,19 @@ renderer = myth.Renderer(
 
 | 方法 | 用途 |
 | --- | --- |
-| init_with_handle(window_handle, width, height) | 绑定一个原生窗口句柄 |
+| `init_with_handle(window_handle, width, height, *, display_handle=None)` | 绑定宿主窗口，宽高使用帧缓冲像素尺寸 |
 | init_headless(width, height, format=None) | 启动离屏渲染器 |
 | dispose() | 释放 GPU 资源 |
+
+| 宿主平台 | `window_handle` | `display_handle` |
+| --- | --- | --- |
+| Windows | Win32 `HWND` | 省略 |
+| macOS | 主线程上的 `NSView*` | 省略 |
+| Linux/X11 | X11 窗口 ID | 可选的 Xlib `Display*`。省略时 Myth 会连接到 `DISPLAY` |
+
+宿主窗口和传入的显示连接须保留到 `dispose()` 完成。Linux 外部窗口入口仅支持 X11，
+原生 Wayland surface 无法通过该入口嵌入。`init_headless()` 需要兼容的 GPU 后端，
+无需窗口或显示句柄。
 
 帧控制方法：
 
@@ -614,5 +624,5 @@ asset.color_space = "lin_rec709_display"
 | ../examples/video_texture.py | 动态纹理更新 |
 | ../examples/gaussian_splatting.py | GaussianAsset 与高保真渲染路径 |
 | ../examples/headless_stream_test.py | ReadbackStream 工作流 |
-| ../examples/glfw_demo.py | 原生窗口嵌入 |
-| ../examples/pyside_demo.py | Qt 嵌入 |
+| ../examples/glfw_demo.py | Windows、macOS 和 Linux/X11 外部窗口嵌入 |
+| ../examples/pyside_demo.py | Windows Qt 嵌入 |

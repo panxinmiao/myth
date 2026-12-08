@@ -1645,6 +1645,8 @@ dependencies = [
  "raw-window-handle",
  "slotmap",
  "tokio",
+ "x11-dl",
+ "x11rb",
 ]
 
 [[package]]

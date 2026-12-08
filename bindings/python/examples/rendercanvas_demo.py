@@ -3,7 +3,7 @@ Myth Engine — RenderCanvas Integration Demo
 =============================================
 
 Demonstrates using Myth's ``Renderer`` API with **rendercanvas** as the
-windowing / event backend.
+windowing and event backend on Windows.
 
 rendercanvas handles window creation and input events; myth engine owns the
 GPU surface and drives rendering directly.  Because myth presents frames to
@@ -18,7 +18,11 @@ Usage:
 """
 
 import math
+import sys
 import time
+
+if sys.platform != "win32":
+    raise SystemExit("This RenderCanvas example uses a Windows HWND. See glfw_demo.py for other platforms.")
 
 import myth
 
@@ -36,7 +40,7 @@ canvas = GlfwRenderCanvas(
 
 # ── Helper: get native window handle from rendercanvas ──────────
 def get_window_handle(canvas):
-    """Extract the native platform window handle from a glfw-based canvas."""
+    """Extract the HWND from a GLFW-based canvas."""
     from rendercanvas.glfw import get_glfw_present_info
 
     info = get_glfw_present_info(canvas._window)

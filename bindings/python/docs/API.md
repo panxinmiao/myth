@@ -109,7 +109,8 @@ with its traceback.
 
 ## Renderer
 
-`Renderer` exposes the engine without owning the window. Use it for GLFW, Qt, rendercanvas, or pure headless rendering.
+`Renderer` draws into a native host window or to a headless target. `App`
+creates its own winit window on Windows, macOS and Linux (X11 or Wayland).
 
 ```python
 renderer = myth.Renderer(
@@ -123,9 +124,20 @@ Initialization methods:
 
 | Method | Purpose |
 | --- | --- |
-| `init_with_handle(window_handle, width, height)` | Bind to a native platform window |
+| `init_with_handle(window_handle, width, height, *, display_handle=None)` | Bind to a host window using framebuffer dimensions in pixels |
 | `init_headless(width, height, format=None)` | Start an offscreen renderer |
 | `dispose()` | Release GPU resources |
+
+| Host platform | `window_handle` | `display_handle` |
+| --- | --- | --- |
+| Windows | Win32 `HWND` | Omit |
+| macOS | `NSView*` on the application main thread | Omit |
+| Linux/X11 | X11 window ID | Optional Xlib `Display*`. When omitted, Myth connects to `DISPLAY` |
+
+Keep the window and any supplied display alive until `dispose()` completes.
+The Linux raw-window entry point supports X11. Native Wayland surfaces are
+unsupported here. `init_headless()` requires a compatible GPU backend and
+takes no window or display handle.
 
 Frame-control methods:
 
@@ -631,5 +643,5 @@ Use these Python examples as the canonical API reference when in doubt:
 | `../examples/video_texture.py` | Dynamic texture updates |
 | `../examples/gaussian_splatting.py` | Gaussian assets and high-fidelity path |
 | `../examples/headless_stream_test.py` | `ReadbackStream` workflow |
-| `../examples/glfw_demo.py` | Native window embedding |
-| `../examples/pyside_demo.py` | Qt embedding |
+| `../examples/glfw_demo.py` | External windows on Windows, macOS and Linux/X11 |
+| `../examples/pyside_demo.py` | Qt embedding on Windows |

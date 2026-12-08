@@ -2,6 +2,16 @@
 
 使用 `myth.App` 创建带内置事件循环的桌面窗口，或用 `myth.Renderer` 离屏渲染，也可将渲染器嵌入已有应用。
 
+| 入口 | 窗口支持范围 |
+| --- | --- |
+| `App` | 在 Windows、macOS 或 Linux（X11 或 Wayland）上创建窗口。 |
+| `Renderer.init_headless()` | 使用兼容的 GPU 后端离屏渲染。 |
+| `Renderer.init_with_handle()` | 接受 Win32 `HWND`、macOS 主线程上的 `NSView*` 或 Linux X11 窗口 ID。 |
+
+使用 X11 时，可通过 `display_handle` 传入工具包的 Xlib `Display*`，也可由 Myth 连接到
+`DISPLAY`。宿主窗口和借用的显示连接须保留到 `dispose()` 完成。Linux 下的原生 Wayland
+窗口可以由 `App` 创建。
+
 ## 安装 Python 绑定
 
 安装包名为 `myth-py`，导入名为 `myth`。使用 CPython 3.10 或更新版本。安装 Rust 1.92 或更新版本后，激活 Python 虚拟环境，在 Myth 0.4 源码根目录构建并安装绑定。

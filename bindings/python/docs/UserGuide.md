@@ -326,6 +326,12 @@ Reference example:
 
 Use Renderer when another toolkit owns the window.
 
+Pass a Win32 `HWND`, a macOS `NSView*` on the main thread, or a Linux X11
+window ID. On X11, the optional `display_handle` keyword takes the toolkit's
+Xlib `Display*`. Omit it to connect to `DISPLAY`. Keep the window and any
+borrowed display alive until the renderer is disposed. For native Wayland
+windows, use `App` to own the window. [Renderer API](API.md#renderer)
+
 ```python
 import myth
 
@@ -350,9 +356,9 @@ Important responsibilities in this mode:
 
 Reference examples:
 
-- [../examples/glfw_demo.py](../examples/glfw_demo.py)
-- [../examples/pyside_demo.py](../examples/pyside_demo.py)
-- [../examples/rendercanvas_demo.py](../examples/rendercanvas_demo.py)
+- [GLFW on Windows, macOS and Linux/X11](../examples/glfw_demo.py)
+- [PySide6 on Windows](../examples/pyside_demo.py)
+- [RenderCanvas on Windows](../examples/rendercanvas_demo.py)
 
 ---
 
@@ -449,9 +455,9 @@ These examples match the current public binding surface best:
 | [../examples/shadows.py](../examples/shadows.py) | Light setup and shadow toggles |
 | [../examples/headless_shadow_test.py](../examples/headless_shadow_test.py) | PCF/PCSS configuration and area-shadow rendering checks |
 | [../examples/gltf_viewer.py](../examples/gltf_viewer.py) | General GLB viewer |
-| [../examples/glfw_demo.py](../examples/glfw_demo.py) | External window integration |
-| [../examples/pyside_demo.py](../examples/pyside_demo.py) | Qt embedding |
-| [../examples/rendercanvas_demo.py](../examples/rendercanvas_demo.py) | rendercanvas embedding |
+| [../examples/glfw_demo.py](../examples/glfw_demo.py) | External windows on Windows, macOS and Linux/X11 |
+| [../examples/pyside_demo.py](../examples/pyside_demo.py) | Qt embedding on Windows |
+| [../examples/rendercanvas_demo.py](../examples/rendercanvas_demo.py) | RenderCanvas embedding on Windows |
 | [../examples/headless_simple_test.py](../examples/headless_simple_test.py) | Minimal offscreen render |
 | [../examples/headless_stream_test.py](../examples/headless_stream_test.py) | Streaming readback |
 

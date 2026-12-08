@@ -92,8 +92,8 @@ Notes for the current bindings:
 
 | Mode | Entry point | Best for |
 | --- | --- | --- |
-| App mode | `myth.App(...)` | Standalone tools, demos, and scripts |
-| Renderer mode | `myth.Renderer(...)` | GLFW, PySide6, wxPython, rendercanvas, headless pipelines |
+| App mode | `myth.App(...)` | Built-in windows on Windows, macOS and Linux (X11 or Wayland) |
+| Renderer mode | `myth.Renderer(...)` | External native windows and headless rendering |
 
 ### App mode
 
@@ -101,7 +101,13 @@ Notes for the current bindings:
 
 ### Renderer mode
 
-Initialize `Renderer` with a native handle supplied by your window toolkit or create an offscreen target. This frame loop uses placeholders for the host window and event pump. For a complete integration, see the [GLFW example](examples/glfw_demo.py).
+Use `init_headless()` for offscreen rendering with a compatible GPU backend. For
+an external window, `init_with_handle()` takes a Win32 `HWND`, a macOS `NSView*`
+on the main thread, or a Linux X11 window ID. On X11, pass the toolkit's Xlib
+`Display*` as `display_handle` or let Myth connect to `DISPLAY`. Native Wayland
+embedding is unsupported. Keep the window and any borrowed display alive until
+`dispose()` completes. See the [GLFW example](examples/glfw_demo.py) for the
+platform-specific calls.
 
 ```python
 import myth
@@ -231,9 +237,9 @@ The examples directory reflects the current binding surface:
 | `examples/shadows.py` | Light setup and shadow toggles |
 | `examples/sponza.py` | Large glTF scene loading |
 | `examples/gltf_viewer.py` | Generic GLB viewer |
-| `examples/glfw_demo.py` | External window integration |
-| `examples/pyside_demo.py` | Qt embedding |
-| `examples/rendercanvas_demo.py` | rendercanvas embedding |
+| `examples/glfw_demo.py` | External windows on Windows, macOS and Linux/X11 |
+| `examples/pyside_demo.py` | Qt embedding on Windows |
+| `examples/rendercanvas_demo.py` | RenderCanvas embedding on Windows |
 | `examples/headless_simple_test.py` | Minimal offscreen render |
 | `examples/headless_stream_test.py` | Readback stream usage |
 | `examples/headless_readback_test.py` | Direct pixel readback |

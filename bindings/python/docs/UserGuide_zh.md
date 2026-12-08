@@ -323,6 +323,11 @@ node.rotation_euler = [90.0, 0.0, 0.0]
 
 当窗口由别的 GUI 框架持有时，使用 Renderer。
 
+传入 Win32 `HWND`、macOS 主线程上的 `NSView*`，或 Linux X11 窗口 ID。X11 可通过
+`display_handle` 传入工具包提供的 Xlib `Display*`，省略时连接到 `DISPLAY`。宿主窗口和
+借用的显示连接须保留到 `dispose()` 完成。需要原生 Wayland 窗口时，可以由 `App` 创建。
+[Renderer API](API_zh.md#renderer)
+
 ```python
 import myth
 
@@ -347,9 +352,9 @@ renderer.dispose()
 
 参考示例：
 
-- [../examples/glfw_demo.py](../examples/glfw_demo.py)
-- [../examples/pyside_demo.py](../examples/pyside_demo.py)
-- [../examples/rendercanvas_demo.py](../examples/rendercanvas_demo.py)
+- [Windows、macOS 和 Linux/X11 的 GLFW 示例](../examples/glfw_demo.py)
+- [Windows PySide6 示例](../examples/pyside_demo.py)
+- [Windows RenderCanvas 示例](../examples/rendercanvas_demo.py)
 
 ---
 
@@ -446,9 +451,9 @@ def on_update(ctx: myth.Engine, frame: myth.FrameState) -> None:
 | [../examples/shadows.py](../examples/shadows.py) | 灯光与阴影开关 |
 | [../examples/headless_shadow_test.py](../examples/headless_shadow_test.py) | PCF/PCSS 配置与区域光阴影渲染验证 |
 | [../examples/gltf_viewer.py](../examples/gltf_viewer.py) | 通用 GLB 查看器 |
-| [../examples/glfw_demo.py](../examples/glfw_demo.py) | 外部窗口集成 |
-| [../examples/pyside_demo.py](../examples/pyside_demo.py) | Qt 嵌入 |
-| [../examples/rendercanvas_demo.py](../examples/rendercanvas_demo.py) | rendercanvas 嵌入 |
+| [../examples/glfw_demo.py](../examples/glfw_demo.py) | Windows、macOS 和 Linux/X11 外部窗口嵌入 |
+| [../examples/pyside_demo.py](../examples/pyside_demo.py) | Windows Qt 嵌入 |
+| [../examples/rendercanvas_demo.py](../examples/rendercanvas_demo.py) | Windows RenderCanvas 嵌入 |
 | [../examples/headless_simple_test.py](../examples/headless_simple_test.py) | 最小离屏渲染 |
 | [../examples/headless_stream_test.py](../examples/headless_stream_test.py) | 流式回读 |
 

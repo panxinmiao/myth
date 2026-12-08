@@ -2,6 +2,16 @@
 
 Use `myth.App` for a desktop window with a built-in event loop, or `myth.Renderer` to render offscreen or into an application you already host.
 
+| Entry point | Window support |
+| --- | --- |
+| `App` | Creates a window on Windows, macOS or Linux (X11 or Wayland). |
+| `Renderer.init_headless()` | Renders offscreen with a compatible GPU backend. |
+| `Renderer.init_with_handle()` | Takes a Win32 `HWND`, a macOS `NSView*` on the main thread, or a Linux X11 window ID. |
+
+For X11, pass the toolkit's Xlib `Display*` as `display_handle` or let Myth
+connect to `DISPLAY`. Keep the host window and any borrowed display alive until
+`dispose()` completes. Use `App` to create a native Wayland window on Linux.
+
 ## Install the bindings
 
 The package is named `myth-py` and is imported as `myth`. Use CPython 3.10 or newer. In an activated virtual environment, build and install the bindings from the root of the Myth 0.4 checkout with Rust 1.92 or newer installed.

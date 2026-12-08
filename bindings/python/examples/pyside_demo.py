@@ -2,7 +2,7 @@
 Myth Engine — PySide6 (Qt) Integration Demo
 =============================================
 
-Embeds a Myth 3D viewport inside a Qt application using a QWidget.
+Embeds a Myth 3D viewport inside a Qt application on Windows using a QWidget.
 The same pattern works with PyQt6 — just change the imports.
 
 Requirements:

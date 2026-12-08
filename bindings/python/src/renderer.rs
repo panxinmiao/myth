@@ -1,22 +1,14 @@
 //! MythRenderer — GUI-agnostic engine wrapper.
 //!
-//! `MythRenderer` exposes the Myth engine without coupling to winit. Users
-//! can drive the render-loop themselves from *any* Python windowing library
-//! (glfw, PySide, wxPython, SDL2, …) by providing a raw platform window handle.
+//! `Renderer` exposes the Myth engine without coupling it to a windowing
+//! toolkit. The host application can drive rendering on its GUI thread.
 //!
 //! # Window-handle protocol
 //!
-//! Most Python GUI toolkits expose the native window identifier:
-//!
-//! | Library   | API                                   |
-//! |-----------|---------------------------------------|
-//! | glfw      | `glfw.get_win32_window(win)` (Win32)  |
-//! | PySide6   | `int(widget.winId())`                 |
-//! | wxPython  | `win.GetHandle()`                     |
-//! | SDL2      | `SDL_GetWindowWMInfo` → hwnd          |
-//! | Tk        | `root.winfo_id()`                     |
-//!
-//! Pass the integer handle to [`MythRenderer.init_with_handle`].
+//! `init_with_handle` accepts a Win32 HWND, an AppKit NSView pointer, or an
+//! X11 Window ID on Linux. Linux callers can also supply their Xlib Display
+//! pointer as `display_handle`. Otherwise the renderer connects using `DISPLAY`.
+//! Keep borrowed handles valid until the renderer is disposed.
 
 use std::cell::RefCell;
 #[cfg(target_os = "windows")]
@@ -38,6 +30,9 @@ use crate::advanced::{self, FullscreenPostPassState, PyFullscreenPostPass};
 use crate::context::RendererEngine;
 use crate::{EngineId, SceneRef};
 
+#[cfg(target_os = "linux")]
+mod x11;
+
 // ---------------------------------------------------------------------------
 // RawWindow — platform wrapper that implements raw-window-handle traits
 // ---------------------------------------------------------------------------
@@ -47,11 +42,14 @@ use crate::{EngineId, SceneRef};
 struct RawWindow {
     raw_window: RawWindowHandle,
     raw_display: RawDisplayHandle,
+    // wgpu keeps the window provider until after destroying the surface.
+    #[cfg(target_os = "linux")]
+    _x11_connection: Option<x11rb::xcb_ffi::XCBConnection>,
 }
 
-// SAFETY: The handles are plain integer/pointer values identifying
-// OS-level resources that persist as long as the host window is alive.
-// The Python caller is responsible for keeping the window alive.
+// SAFETY: An owned XCB connection is thread-safe. The raw handles themselves
+// contain only identifiers. The caller must keep the host window and any
+// borrowed display valid until disposal and use the renderer on the GUI thread.
 unsafe impl Send for RawWindow {}
 unsafe impl Sync for RawWindow {}
 
@@ -115,22 +113,6 @@ fn build_raw_window(window_handle: isize) -> PyResult<RawWindow> {
     Ok(RawWindow {
         raw_window: RawWindowHandle::AppKit(wh),
         raw_display: RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn build_raw_window(window_handle: isize) -> PyResult<RawWindow> {
-    use raw_window_handle::{XlibDisplayHandle, XlibWindowHandle};
-
-    let xlib_window = window_handle as u64;
-    let wh = XlibWindowHandle::new(xlib_window.into());
-
-    // NULL display → wgpu will open its own X connection
-    let dh = XlibDisplayHandle::new(None, 0);
-
-    Ok(RawWindow {
-        raw_window: RawWindowHandle::Xlib(wh),
-        raw_display: RawDisplayHandle::Xlib(dh),
     })
 }
 
@@ -315,10 +297,9 @@ pub(crate) fn build_settings(
 // MythRenderer Python class
 // ---------------------------------------------------------------------------
 
-/// A low-level, GUI-agnostic renderer that can be driven from *any*
-/// Python event loop (glfw, PySide, wxPython, SDL2, …).
+/// A low-level renderer for offscreen use or embedding in a native host window.
 ///
-/// Typical usage:
+/// Example with GLFW on Windows:
 ///
 /// ```python
 /// import myth
@@ -327,8 +308,9 @@ pub(crate) fn build_settings(
 /// renderer = myth.Renderer(render_path="high_fidelity")
 ///
 /// glfw.init()
+/// glfw.window_hint(glfw.CLIENT_API, glfw.NO_API)
 /// window = glfw.create_window(1280, 720, "Hello", None, None)
-/// hwnd = glfw.get_win32_window(window)  # platform-specific
+/// hwnd = glfw.get_win32_window(window)
 ///
 /// renderer.init_with_handle(hwnd, 1280, 720)
 ///
@@ -341,6 +323,7 @@ pub(crate) fn build_settings(
 ///     renderer.render()
 ///
 /// renderer.dispose()
+/// glfw.terminate()
 /// ```
 #[pyclass(unsendable, name = "Renderer")]
 pub struct PyMythRenderer {
@@ -390,18 +373,40 @@ impl PyMythRenderer {
     /// Args:
     ///     window_handle: Platform-specific integer handle
     ///         - **Windows**: HWND (from ``glfw.get_win32_window()``, ``int(widget.winId())``, etc.)
-    ///         - **macOS**: NSView pointer
+    ///         - **macOS**: NSView pointer on the application main thread
     ///         - **Linux/X11**: X11 Window ID
     ///     width: Initial framebuffer width in pixels.
     ///     height: Initial framebuffer height in pixels.
-    fn init_with_handle(&mut self, window_handle: isize, width: u32, height: u32) -> PyResult<()> {
+    ///     display_handle: On Linux/X11, an Xlib ``Display*`` from the host toolkit.
+    ///         If omitted, the renderer opens an X11 connection using ``DISPLAY``.
+    ///
+    /// Keep the window and any supplied display alive until ``dispose()``.
+    /// Use the renderer on the same thread as the window toolkit.
+    #[pyo3(signature = (window_handle, width, height, *, display_handle=None))]
+    fn init_with_handle(
+        &mut self,
+        window_handle: isize,
+        width: u32,
+        height: u32,
+        display_handle: Option<usize>,
+    ) -> PyResult<()> {
         if self.engine.is_some() {
             return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
                 "Renderer already initialized",
             ));
         }
 
-        let raw_window = build_raw_window(window_handle)?;
+        #[cfg(target_os = "linux")]
+        let raw_window = x11::build_raw_window(window_handle, display_handle)?;
+        #[cfg(not(target_os = "linux"))]
+        let raw_window = {
+            if display_handle.is_some() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "display_handle is supported only for Linux X11 windows",
+                ));
+            }
+            build_raw_window(window_handle)?
+        };
         let settings = build_settings(&self.render_path, self.vsync, self.clustered_shading);
 
         let mut engine = Engine::new(RendererInitConfig::default(), settings);

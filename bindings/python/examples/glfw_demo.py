@@ -3,8 +3,8 @@ Myth Engine — GLFW Integration Demo
 ====================================
 
 Demonstrates using Myth's low-level ``Renderer`` API with GLFW,
-decoupled from winit. This same pattern works with any GUI library
-(PySide6, wxPython, SDL2, Tk, …).
+decoupled from winit. The demo uses Win32 on Windows, AppKit on macOS,
+and X11 on Linux. Run it on the main thread.
 
 Requirements:
     pip install glfw
@@ -13,6 +13,7 @@ Usage:
     python examples/glfw_demo.py
 """
 
+import ctypes
 import sys
 
 import glfw  # pip install glfw
@@ -20,42 +21,67 @@ import glfw  # pip install glfw
 import myth
 
 
-def get_native_window_handle(window):
-    """Get the native platform window handle from a GLFW window."""
+def get_native_window_handles(window):
+    """Return the window handle and the X11 display pointer when applicable."""
     if sys.platform == "win32":
-        # Windows: HWND via user32.dll (glfw doesn't expose get_win32_window in Python)
-        hwnd = glfw.get_win32_window(window)
-        return hwnd
-    elif sys.platform == "darwin":
+        return glfw.get_win32_window(window), None
+    if sys.platform == "darwin":
+        # pyGLFW returns the NSWindow pointer as an integer.
         ns_window = glfw.get_cocoa_window(window)
-        content_view = ns_window.contentView()
-        return content_view.value  # Pointer as int
-    else:
-        # Linux / X11
-        return glfw.get_x11_window(window)
+        if not ns_window:
+            raise RuntimeError("GLFW did not return a Cocoa window")
+        objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        objc.sel_registerName.argtypes = (ctypes.c_char_p,)
+        objc.sel_registerName.restype = ctypes.c_void_p
+        selector = objc.sel_registerName(b"contentView")
+        # Use the fixed signature of -[NSWindow contentView] on Intel and Apple silicon.
+        send_message = ctypes.cast(
+            objc.objc_msgSend,
+            ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
+        )
+        ns_view = send_message(ns_window, selector)
+        if not ns_view:
+            raise RuntimeError("The Cocoa window has no content view")
+        return ns_view, None
+    if sys.platform.startswith("linux"):
+        if not hasattr(glfw, "get_x11_window") or not hasattr(glfw, "get_x11_display"):
+            raise RuntimeError("This demo requires a GLFW build with X11 support")
+        window_id = glfw.get_x11_window(window)
+        display = glfw.get_x11_display()
+        if not window_id or not display:
+            raise RuntimeError("This demo requires a GLFW window using X11")
+        return window_id, display
+    raise RuntimeError("This demo supports Windows, macOS and Linux/X11")
 
 
 def main():
     # ── GLFW setup ──────────────────────────────────────────────
+    if sys.platform.startswith("linux") and hasattr(glfw, "get_platform"):
+        glfw.init_hint(glfw.PLATFORM, glfw.PLATFORM_X11)
     if not glfw.init():
-        print("Failed to initialize GLFW")
-        sys.exit(1)
+        raise RuntimeError("Failed to initialize GLFW")
 
-    # We don't need an OpenGL context (wgpu creates its own Vulkan/DX12 context)
-    glfw.window_hint(glfw.CLIENT_API, glfw.NO_API)
+    try:
+        glfw.window_hint(glfw.CLIENT_API, glfw.NO_API)
+        window = glfw.create_window(1280, 720, "Myth Engine — GLFW", None, None)
+        if not window:
+            raise RuntimeError("Failed to create the GLFW window")
 
-    width, height = 1280, 720
-    window = glfw.create_window(width, height, "Myth Engine — GLFW", None, None)
-    if not window:
+        with myth.Renderer(render_path=myth.RenderPath.BASIC, vsync=False) as renderer:
+            run_demo(renderer, window)
+    finally:
+        # The renderer releases its surface before GLFW closes the window and display.
         glfw.terminate()
-        sys.exit(1)
+    print("Done.")
 
-    # ── Myth Renderer setup ────────────────────────────────────
-    renderer = myth.Renderer(render_path=myth.RenderPath.BASIC, vsync=False)
 
-    # Initialize with the native window handle
-    hwnd = get_native_window_handle(window)
-    renderer.init_with_handle(hwnd, width, height)
+def run_demo(renderer, window):
+    width, height = glfw.get_framebuffer_size(window)
+    window_handle, display = get_native_window_handles(window)
+    if display is None:
+        renderer.init_with_handle(window_handle, width, height)
+    else:
+        renderer.init_with_handle(window_handle, width, height, display_handle=display)
 
     # ── Scene setup (same API as App) ──────────────────────────
     scene = renderer.create_scene()
@@ -162,12 +188,6 @@ def main():
             glfw.set_window_title(window, f"Myth Engine \u2014 GLFW | FPS: {fps:.1f}")
             fps_accum_time = 0.0
             fps_accum_frames = 0
-
-    # ── Cleanup ────────────────────────────────────────────────
-    renderer.dispose()
-    glfw.terminate()
-    print("Done.")
-
 
 if __name__ == "__main__":
     main()
