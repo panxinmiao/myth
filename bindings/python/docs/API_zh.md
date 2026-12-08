@@ -150,6 +150,9 @@ renderer = myth.Renderer(
 - load_gaussian_spz(...)
 - load_gaussian_sog(...)
 
+`Renderer.load_scene(path)` 加载编辑器的 `.mythscene` 并返回新激活的 `Scene`。相对引用
+及附属资产从场景文件所在目录解析。加载失败时，原活动场景仍可使用。
+
 外部窗口输入注入方法：
 
 - inject_key_down(key)
@@ -228,10 +231,10 @@ FrameState 会传给 @app.update。
 `None`，直到激活其他场景。访问已移除的场景或节点会抛出 `ReferenceError`，跨引擎传入场景
 会抛出 `ValueError`。
 
-同一个 `Engine` 或 `Renderer` 的场景可以共享几何体、材质、纹理和高斯资产。移除场景后，
-其他场景仍可使用这些引擎资产。几何体与材质描述对象在首次传给 `add_mesh()` 时绑定到所属
-引擎。每个渲染器需要独立创建这些描述对象并加载资产。调用 `dispose()` 后，该渲染器此前
-创建的句柄会失效。
+`create_scene()` 创建的场景可以共享所属引擎的几何体、材质、纹理和高斯资产。几何体与材质
+描述对象在首次传给 `add_mesh()` 时绑定到所属引擎。从磁盘加载的场景保留独立资产，可以在
+内存中调整相机或节点变换。将引擎中的网格、纹理或高斯资产直接挂到该场景会抛出 `ValueError`。
+调用 `dispose()` 后，该渲染器创建的句柄会失效。
 
 ### 核心节点创建
 

@@ -201,10 +201,20 @@ impl Engine {
         self.renderer.invalidate_visual_picks();
     }
 
+    fn active_asset_override(&self) -> Option<&AssetServer> {
+        let handle = self.scene_manager.active_handle()?;
+        self.scene_manager
+            .scene_assets(handle)
+            .filter(|assets| !assets.same_namespace(&self.assets))
+    }
+
     /// Releases unprotected asset caches and requests renderer-owned retained
     /// capacity trimming at the next safe graph boundary.
     pub fn handle_memory_pressure(&mut self) {
         self.assets.handle_memory_pressure();
+        if let Some(assets) = self.active_asset_override() {
+            assets.handle_memory_pressure();
+        }
         self.renderer.request_rdg_retained_capacity_trim();
     }
 
@@ -232,7 +242,7 @@ impl Engine {
         &self,
         request: VisualPickRequestId,
     ) -> Result<VisualPickStatus, VisualPickError> {
-        let Some(scene) = self.scene_manager.active_scene() else {
+        let Some((scene, assets)) = self.scene_manager.active_scene_with_assets() else {
             // Consume renderer-side authority as well as reporting the scene
             // discontinuity, otherwise abandoned requests can exhaust the
             // bounded picker queue.
@@ -240,7 +250,7 @@ impl Engine {
             return Err(VisualPickError::Stale);
         };
         self.renderer
-            .try_resolve_visual_pick(request, scene, &self.assets)
+            .try_resolve_visual_pick(request, scene, assets.unwrap_or(&self.assets))
     }
 
     /// Cancels an asynchronous visual-pick request that is no longer needed.
@@ -514,6 +524,9 @@ impl Engine {
         frame_timeline::mark(keys, "engine_update_begin", "");
         // Promote any assets that finished loading in the background.
         self.assets.process_loading_events();
+        if let Some(assets) = self.active_asset_override() {
+            assets.process_loading_events();
+        }
 
         #[cfg(target_arch = "wasm32")]
         self.update_web_loading_status();
@@ -592,7 +605,7 @@ impl Engine {
     ) -> Option<(FrameComposer<'_>, T)> {
         #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
         let keys = FrameKeys::tick(self.frame_time.frame_count);
-        let Some(scene) = self.scene_manager.active_scene_mut() else {
+        let Some((scene, assets)) = self.scene_manager.active_scene_mut_with_assets() else {
             #[cfg(all(feature = "frame_timeline", not(target_arch = "wasm32")))]
             frame_timeline::mark(keys, "skip", "NoActiveScene");
             return None;
@@ -620,7 +633,7 @@ impl Engine {
             myth_render::ViewWorld::with_transparent_companions(&frame, companions),
             &mut self.default_view,
             &sample,
-            &self.assets,
+            assets.unwrap_or(&self.assets),
             self.frame_time,
         )?;
         Some((composer, extracted))

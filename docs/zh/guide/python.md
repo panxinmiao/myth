@@ -117,6 +117,26 @@ with myth.Renderer() as renderer:
 
 定期取出已完成的帧以控制内存占用。更改尺寸或像素格式前，先调用 `flush_recording()` 取完剩余帧并结束当前会话，再按新配置开启会话。
 
+## 离屏渲染编辑器场景
+
+`Renderer.load_scene()` 打开 `.mythscene`，并在所需资产加载完成后激活场景。移动场景时，
+请保留关联的 `.mythscene.assets/` 目录和引用文件，使相对路径仍然有效。
+
+```python
+from pathlib import Path
+
+import myth
+
+with myth.Renderer(render_path=myth.RenderPath.HIGH_FIDELITY) as renderer:
+    renderer.init_headless(1280, 720)
+    scene = renderer.load_scene(Path("scenes/main.mythscene"))
+    renderer.frame(0.0)
+    rgba = renderer.readback_pixels()
+```
+
+保存场景前在编辑器中指定活动相机，也可以在 Python 渲染前设置 `scene.active_camera`。
+加载和运行时调整都只影响内存中的场景，磁盘上的场景和资产保留原样。场景动画会恢复，行为组件不执行。
+
 ## 加载 Gaussian 资产
 
 在初始化后的 `Renderer` 或 `App` 回调传入的 `Engine` 上，调用对应的 `load_gaussian_*` 方法加载常驻 PLY、NPZ、SPZ 或打包 SOG v2 资产。在同一个引擎的场景上调用 `scene.add_gaussian_asset(name, asset)` 挂接资产，并选择 `RenderPath.HIGH_FIDELITY` 渲染。`GaussianAsset.color_space` 接受 `"srgb_rec709_display"` 或 `"lin_rec709_display"`。

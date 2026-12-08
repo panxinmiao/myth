@@ -119,6 +119,28 @@ The example prints each zero-based frame index and the size of its packed RGBA8 
 
 Pull completed frames regularly to limit memory use. Call `flush_recording()` to receive the remaining frames and end the session before changing output size or format. Then start a new session.
 
+## Render an editor scene offscreen
+
+`Renderer.load_scene()` opens a `.mythscene` and activates it after loading its
+assets. Keep the generated `.mythscene.assets/` directory and any linked files
+with the scene so relative paths still resolve.
+
+```python
+from pathlib import Path
+
+import myth
+
+with myth.Renderer(render_path=myth.RenderPath.HIGH_FIDELITY) as renderer:
+    renderer.init_headless(1280, 720)
+    scene = renderer.load_scene(Path("scenes/main.mythscene"))
+    renderer.frame(0.0)
+    rgba = renderer.readback_pixels()
+```
+
+Save the scene with an active camera, or assign `scene.active_camera` in Python
+before rendering. Loading and in-memory edits leave the scene and its assets on
+disk untouched. Saved animations are restored, while behavior components remain inactive.
+
 ## Load Gaussian assets
 
 Load a resident PLY, NPZ, SPZ or bundled SOG v2 asset with the corresponding `load_gaussian_*` method on an initialized `Renderer` or the `Engine` passed to an `App` callback. Call `scene.add_gaussian_asset(name, asset)` on a scene from the same engine, and select `RenderPath.HIGH_FIDELITY` to render it. `GaussianAsset.color_space` accepts `"srgb_rec709_display"` or `"lin_rec709_display"`.

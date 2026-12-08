@@ -6,9 +6,14 @@ new_key_type! {
     pub struct SceneHandle;
 }
 
+struct ManagedScene {
+    scene: Scene,
+    assets: Option<AssetServer>,
+}
+
 /// Subsystem responsible for managing scene lifecycle
 pub struct SceneManager {
-    scenes: SlotMap<SceneHandle, Scene>,
+    scenes: SlotMap<SceneHandle, ManagedScene>,
     active_scene: Option<SceneHandle>,
     #[allow(dead_code)]
     assets: AssetServer,
@@ -26,7 +31,19 @@ impl SceneManager {
 
     /// Creates a new scene and returns its handle
     pub fn create_scene(&mut self) -> SceneHandle {
-        self.scenes.insert(Scene::new())
+        self.scenes.insert(ManagedScene {
+            scene: Scene::new(),
+            assets: None,
+        })
+    }
+
+    /// Installs a scene with its own asset namespace without changing the active scene.
+    /// The supplied server must own the asset handles referenced by the scene.
+    pub fn insert_scene_with_assets(&mut self, scene: Scene, assets: AssetServer) -> SceneHandle {
+        self.scenes.insert(ManagedScene {
+            scene,
+            assets: Some(assets),
+        })
     }
 
     /// Removes a scene (with safety checks)
@@ -63,23 +80,50 @@ impl SceneManager {
     /// Gets a reference to any scene
     #[must_use]
     pub fn get_scene(&self, handle: SceneHandle) -> Option<&Scene> {
-        self.scenes.get(handle)
+        self.scenes.get(handle).map(|entry| &entry.scene)
     }
 
     /// Gets a mutable reference to any scene
     pub fn get_scene_mut(&mut self, handle: SceneHandle) -> Option<&mut Scene> {
-        self.scenes.get_mut(handle)
+        self.scenes.get_mut(handle).map(|entry| &mut entry.scene)
+    }
+
+    /// Gets the dedicated asset server for an installed scene, if it has one.
+    #[must_use]
+    pub fn scene_assets(&self, handle: SceneHandle) -> Option<&AssetServer> {
+        self.scenes.get(handle)?.assets.as_ref()
+    }
+
+    /// Gets the mutable scene and its optional asset server override.
+    pub fn get_scene_mut_with_assets(
+        &mut self,
+        handle: SceneHandle,
+    ) -> Option<(&mut Scene, Option<&AssetServer>)> {
+        let entry = self.scenes.get_mut(handle)?;
+        Some((&mut entry.scene, entry.assets.as_ref()))
     }
 
     /// Gets the currently active scene
     #[must_use]
     pub fn active_scene(&self) -> Option<&Scene> {
-        self.active_scene.and_then(|h| self.scenes.get(h))
+        self.get_scene(self.active_scene?)
     }
 
     /// Gets the currently active scene (mutable reference)
     pub fn active_scene_mut(&mut self) -> Option<&mut Scene> {
-        self.active_scene.and_then(|h| self.scenes.get_mut(h))
+        self.get_scene_mut(self.active_scene?)
+    }
+
+    /// Gets the active scene and its optional asset server override.
+    #[must_use]
+    pub fn active_scene_with_assets(&self) -> Option<(&Scene, Option<&AssetServer>)> {
+        let entry = self.scenes.get(self.active_scene?)?;
+        Some((&entry.scene, entry.assets.as_ref()))
+    }
+
+    /// Gets the mutable active scene and its optional asset server override.
+    pub fn active_scene_mut_with_assets(&mut self) -> Option<(&mut Scene, Option<&AssetServer>)> {
+        self.get_scene_mut_with_assets(self.active_scene?)
     }
 }
 

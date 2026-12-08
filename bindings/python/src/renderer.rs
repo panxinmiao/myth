@@ -21,6 +21,7 @@
 use std::cell::RefCell;
 #[cfg(target_os = "windows")]
 use std::num::NonZero;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use pyo3::exceptions::PyRuntimeError;
@@ -508,6 +509,20 @@ impl PyMythRenderer {
     /// Remove a scene and invalidate its handles. Removing the active scene clears it.
     fn remove_scene(&self, scene: &crate::scene::PyScene) -> PyResult<()> {
         scene.scene.remove_from(self.engine_id()?)
+    }
+
+    /// Load an editor scene and activate it once all required assets are resolved.
+    /// The scene and its asset files are opened for reading.
+    fn load_scene(&self, py: Python<'_>, path: PathBuf) -> PyResult<crate::scene::PyScene> {
+        let id = self.engine_id()?;
+        let loaded = py.detach(|| load_scene_document(&path)).map_err(|e| {
+            PyRuntimeError::new_err(format!("Failed to load scene '{}': {e}", path.display()))
+        })?;
+        let mut engine = self.engine_mut()?;
+        let manager = &mut engine.scene_manager;
+        let handle = manager.insert_scene_with_assets(loaded.scene, loaded.assets);
+        manager.set_active(handle);
+        Ok(crate::scene::PyScene::new(SceneRef { engine: id, handle }))
     }
 
     /// Load a 2D texture from a file path.
@@ -1111,4 +1126,23 @@ fn renderer_uninitialized() -> PyErr {
     PyRuntimeError::new_err(
         "Renderer not initialized. Call init_headless() or init_with_handle() first.",
     )
+}
+
+fn load_scene_document(
+    path: &Path,
+) -> myth_engine::scene_io::Result<myth_engine::scene_io::LoadedScene> {
+    use myth_engine::scene_io::{SceneFileDocument, SceneRegistries};
+
+    let path = std::path::absolute(path)?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    let file = SceneFileDocument::read_from_file(&path)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let document = file.hydrate_async(base).await?;
+        document
+            .instantiate_for_editing(base, &SceneRegistries::default())
+            .await
+    })
 }

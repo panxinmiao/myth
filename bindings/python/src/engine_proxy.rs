@@ -230,7 +230,11 @@ pub(crate) fn load_gltf(id: EngineId, path: &str) -> PyResult<crate::scene::PyOb
     id.with_engine(|engine| {
         let scene_ref = SceneRef::active(id, engine)
             .ok_or_else(|| PyRuntimeError::new_err("No active scene"))?;
-        let prefab = myth_engine::assets::GltfLoader::load(path, engine.assets.clone())
+        let assets = engine
+            .scene_manager
+            .scene_assets(scene_ref.handle)
+            .unwrap_or(&engine.assets);
+        let prefab = myth_engine::assets::GltfLoader::load(path, assets.clone())
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to load glTF '{path}': {e}")))?;
         let scene = scene_ref.get_mut(&mut engine.scene_manager)?;
         Ok(crate::scene::PyObject3D::from_handle(

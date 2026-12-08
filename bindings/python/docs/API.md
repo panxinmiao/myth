@@ -151,6 +151,10 @@ Scene and asset methods mirrored from `Engine`:
 - `load_gaussian_spz(...)`
 - `load_gaussian_sog(...)`
 
+`Renderer.load_scene(path)` loads an editor `.mythscene` and returns the newly
+active `Scene`. Relative assets and sidecars are resolved from the scene file's
+directory. If loading fails, the previously active scene stays active.
+
 Input injection methods for external windows:
 
 - `inject_key_down(key)`
@@ -233,11 +237,12 @@ active scene leaves `active_scene()` as `None` until another scene is activated.
 Using a removed scene or node raises `ReferenceError`; passing a scene to a
 different engine raises `ValueError`.
 
-Scenes in one `Engine` or `Renderer` can share its geometry, materials, textures,
-and Gaussian assets. These assets belong to the engine and can be reused after a
-scene is removed. Geometry and material descriptors bind to the engine when first
-used by `add_mesh()`. Create separate descriptors and load assets separately for
-each renderer. Disposing a renderer invalidates the handles it created.
+Scenes made by `create_scene()` can share their engine's geometry, materials,
+textures and Gaussian assets. Geometry and material descriptors bind to the
+engine when first used by `add_mesh()`. A scene loaded from disk keeps its own
+assets. You can change its camera or transforms in memory. Directly attaching
+engine-owned meshes, textures or Gaussian assets to it raises `ValueError`.
+Disposing a renderer invalidates the handles it created.
 
 ### Core node creation
 

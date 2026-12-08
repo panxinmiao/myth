@@ -54,10 +54,17 @@ impl PyOrbitControls {
     fn fit(&mut self, node: &PyObject3D) -> PyResult<()> {
         let node = node.node;
         node.scene.engine.with_engine(|engine| {
-            let scene = node.scene.get_mut(&mut engine.scene_manager)?;
+            let (scene, assets) = engine
+                .scene_manager
+                .get_scene_mut_with_assets(node.scene.handle)
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyReferenceError::new_err("Scene is no longer available")
+                })?;
             node.validate(scene)?;
             scene.update_subtree(node.handle);
-            if let Some(bbox) = scene.subtree_world_bounds(node.handle, &engine.assets) {
+            if let Some(bbox) =
+                scene.subtree_world_bounds(node.handle, assets.unwrap_or(&engine.assets))
+            {
                 self.inner.fit(&bbox);
             }
             Ok(())

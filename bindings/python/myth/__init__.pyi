@@ -6,6 +6,7 @@ These stubs provide IDE autocompletion and type checking support.
 
 from __future__ import annotations
 
+from os import PathLike
 from typing import ClassVar, Callable, Optional, Sequence, Union, overload
 
 # ============================================================================
@@ -229,6 +230,15 @@ class Renderer:
 
     def remove_scene(self, scene: Scene) -> None:
         """Remove a scene and invalidate its handles. Removing the active scene clears it."""
+        ...
+
+    def load_scene(self, path: Union[str, PathLike[str]]) -> Scene:
+        """Load and activate an editor scene for rendering.
+
+        Relative assets are resolved from the scene file's directory. The
+        scene keeps its own asset storage, and failures leave the previously
+        active scene in place.
+        """
         ...
 
     def load_texture(
@@ -719,7 +729,8 @@ class Engine:
 class Scene:
     """A scene that holds objects, lights, cameras, and environment settings.
 
-    Obtained via ``engine.create_scene()``.
+    Obtained via ``engine.create_scene()``, ``renderer.create_scene()`` or
+    ``renderer.load_scene()``.
     """
 
     active_camera: Optional[Object3D]

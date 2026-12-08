@@ -1,6 +1,7 @@
 //! Scene, Object3D, MeshComponent, FrameState — high-level wrappers around
 //! `myth_engine::Scene`.
 
+use myth_engine::assets::AssetServer;
 use myth_engine::math::{Quat, Vec3};
 use myth_engine::resources::tone_mapping::AgxLook;
 use myth_engine::resources::{SsgiQuality, SsrQuality};
@@ -52,7 +53,8 @@ fn parse_ssr_quality(quality: &str) -> PyResult<SsrQuality> {
 
 /// A scene object that holds all objects, lights, and cameras for rendering.
 ///
-/// Obtained via `engine.create_scene()` or `renderer.create_scene()`.
+/// Obtained via `engine.create_scene()`, `renderer.create_scene()` or
+/// `renderer.load_scene()`.
 /// A Scene keeps referring to the same scene when another scene becomes active.
 #[pyclass(name = "Scene")]
 pub struct PyScene {
@@ -62,6 +64,21 @@ pub struct PyScene {
 impl PyScene {
     pub(crate) fn new(scene: SceneRef) -> Self {
         Self { scene }
+    }
+
+    fn with_renderer_assets<R>(
+        &self,
+        f: impl FnOnce(&mut Scene, &AssetServer) -> PyResult<R>,
+    ) -> PyResult<R> {
+        self.scene.engine.with_engine(|engine| {
+            let manager = &mut engine.scene_manager;
+            if manager.scene_assets(self.scene.handle).is_some() {
+                return Err(PyValueError::new_err(
+                    "Renderer-owned assets cannot be attached to a scene with its own asset storage",
+                ));
+            }
+            f(self.scene.get_mut(manager)?, &engine.assets)
+        })?
     }
 
     fn viewport_aspect(&self) -> PyResult<f32> {
@@ -92,7 +109,7 @@ impl PyScene {
         geometry: &Bound<'_, PyAny>,
         material: &Bound<'_, PyAny>,
     ) -> PyResult<PyObject3D> {
-        self.scene.with_scene(|_| ())?;
+        self.with_renderer_assets(|_, _| Ok(()))?;
         let (geo_h, mat_h) = {
             let _current = self.scene.engine.make_current();
             (
@@ -100,16 +117,15 @@ impl PyScene {
                 extract_material_handle(material)?,
             )
         };
-        let handle = self.scene.engine.with_engine(|engine| {
-            let scene = self.scene.get_mut(&mut engine.scene_manager)?;
-            if !engine.assets.geometries.is_loaded(geo_h) {
+        let handle = self.with_renderer_assets(|scene, assets| {
+            if !assets.geometries.is_loaded(geo_h) {
                 return Err(PyReferenceError::new_err("Geometry is no longer available"));
             }
-            if !engine.assets.materials.is_loaded(mat_h) {
+            if !assets.materials.is_loaded(mat_h) {
                 return Err(PyReferenceError::new_err("Material is no longer available"));
             }
             Ok(scene.add_mesh(Mesh::new(geo_h, mat_h)))
-        })??;
+        })?;
         Ok(PyObject3D::from_handle(self.scene, handle))
     }
 
@@ -216,9 +232,8 @@ impl PyScene {
         asset: &crate::gaussian::PyGaussianAsset,
     ) -> PyResult<PyObject3D> {
         let asset = asset.handle_for(self.scene.engine)?;
-        let handle = self
-            .scene
-            .with_scene(|scene| scene.add_gaussian_asset(name, asset))?;
+        let handle =
+            self.with_renderer_assets(|scene, _| Ok(scene.add_gaussian_asset(name, asset)))?;
         Ok(PyObject3D::from_handle(self.scene, handle))
     }
 
@@ -308,10 +323,10 @@ impl PyScene {
     /// Set the environment map for IBL lighting.
     fn set_environment_map(&self, tex: &PyTextureHandle) -> PyResult<()> {
         let th = tex.handle_for(self.scene.engine)?;
-        self.scene.with_scene(|scene| {
+        self.with_renderer_assets(|scene, _| {
             scene.environment.set_env_map(Some(th));
-        })?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Set the environment map intensity.
