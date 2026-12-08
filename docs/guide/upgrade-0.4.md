@@ -1,7 +1,7 @@
 # Upgrade from Myth 0.3 to 0.4
 
 Use Rust 1.92 or newer. Both releases use wgpu 29. Point your application at a
-fixed 0.4 checkout and use the examples from that checkout. Before opening any
+fixed 0.4.0 checkout and use the examples from that checkout. Before opening any
 existing scenes, make a project copy that includes referenced assets and import
 inputs. The [quick start](/guide/quick-start) shows the local dependency setup.
 
@@ -60,7 +60,7 @@ history ownership with the actual output configuration.
 
 ## Update Python projects
 
-Use Python 3.10 or newer. Install the 0.4 binding from the corresponding source
+Use Python 3.10 or newer. Install the 0.4.0 binding from the corresponding source
 checkout or a matching wheel in a clean virtual environment.
 
 - Replace `GaussianCloud` with `GaussianAsset`, and call
@@ -68,9 +68,14 @@ checkout or a matching wheel in a clean virtual environment.
   `color_space` accepts `"srgb_rec709_display"` and `"lin_rec709_display"` in
   place of `"srgb"` and `"linear"`. Texture loading keeps its own color-space
   values.
+- Scene and node handles retain their original scene when the active scene changes.
+  Use `set_active_scene(scene)` to switch, and stop using a scene's handles after
+  `remove_scene(scene)`. Catch exceptions from `App` callbacks at `App.run()`.
+- To render a v12 `.mythscene` offscreen, use `Renderer.load_scene()`.
+  Keep the scene's asset directory and referenced files with it.
 - `render_and_record()` records the output of the current call. Check that the
   scene has an active camera and that the output size and format match the
   recording session. If a call raises `RuntimeError`, any simulation update may
   already have run even though the recording receives no frame index.
 
-[Python installation and recording](/guide/python)
+[Python installation, embedding and recording](/guide/python)

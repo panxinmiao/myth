@@ -5,7 +5,7 @@ description: Myth 0.4 带来三阶段帧管线、按需准备的 RenderGraph、G
 
 # Myth 0.4 新特性
 
-Myth 0.4 重构了从场景更新到帧提交的过程。渲染器可以跨帧、跨视图复用数据，应用也可以按需加载大型高斯场景和地形。这一版还新增了场景制作与保存工作流，并扩展了光照、材质和动画接口。本页以候选版 `0.4.0-rc.1` 为基准。
+Myth 0.4.0 重构了从场景更新到帧提交的过程。渲染器可以跨帧、跨视图复用数据，应用也可以按需加载大型高斯场景和地形。这一版还新增了场景制作与保存工作流，并扩展了光照、材质和动画接口。
 
 ## 三阶段帧管线与多视图渲染 {#frame-pipeline}
 
@@ -69,7 +69,9 @@ RenderGraph 在剔除无用 Pass 后，再为保留下来的 Pass 准备 GPU 管
 
 ## Python 绑定与 WebGPU 兼容 {#python-and-webgpu}
 
-Python 新增矩形面光源、阴影滤波控制和常驻 SOG v2 加载。高斯加载接口现在返回 `GaussianAsset`。`render_and_record()` 录制本次调用提交的画面，无法生成可录制帧时会报错。WebGPU 构建为受影响的 WebKit 浏览器提供兼容上传路径。
+Python 可以只读加载保存的 `.mythscene` 文件并离屏渲染。应用可以主动切换和移除场景，也可以添加和移除节点。回调中的异常由 `App.run()` 向调用方抛出。glTF 加载支持 meshopt 压缩，`App` 和 `Renderer` 均可加载常驻高斯资产。Python 也新增了矩形面光源和阴影滤波控制。
+
+`render_and_record()` 录制本次调用提交的画面。WebGPU 构建为受影响的 WebKit 浏览器提供兼容上传路径。
 
 [Python 绑定](./python)
 

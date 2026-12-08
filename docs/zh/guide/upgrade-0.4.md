@@ -1,6 +1,6 @@
 # 从 Myth 0.3 升级到 0.4
 
-使用 Rust 1.92 或更新版本。两版都采用 wgpu 29。让应用依赖一份固定版本的 0.4 源码，并使用同一份源码里的示例。打开已有场景前，先备份整个项目，包含引用的源资产和导入所需文件。[快速开始](/zh/guide/quick-start) 给出了本地依赖配置。
+使用 Rust 1.92 或更新版本。两版都采用 wgpu 29。让应用依赖一份固定版本的 0.4.0 源码，并使用同一份源码里的示例。打开已有场景前，先备份整个项目，包含引用的源资产和导入所需文件。[快速开始](/zh/guide/quick-start) 给出了本地依赖配置。
 
 ## 配置 Cargo feature
 
@@ -47,9 +47,11 @@
 
 ## 更新 Python 项目
 
-使用 Python 3.10 或更新版本。在干净的虚拟环境中，从对应的 0.4 源码或匹配的 wheel 安装绑定。
+使用 Python 3.10 或更新版本。在干净的虚拟环境中，从对应的 0.4.0 源码或匹配的 wheel 安装绑定。
 
 - 将 `GaussianCloud` 改为 `GaussianAsset`，使用 `scene.add_gaussian_asset(name, asset)` 将资产加入场景。Gaussian 资产的 `color_space` 将 `"srgb"`、`"linear"` 分别改为 `"srgb_rec709_display"`、`"lin_rec709_display"`。纹理加载继续使用自身的色彩空间取值。
+- 切换活动场景时，已有的场景和节点句柄仍属于原场景。用 `set_active_scene(scene)` 切换场景。调用 `remove_scene(scene)` 后，该场景及其节点的句柄会失效。`App` 回调抛出的异常可在 `App.run()` 外捕获。
+- 用 `Renderer.load_scene()` 加载 v12 `.mythscene` 并离屏渲染。移动场景时，携带场景资产目录和引用文件。
 - `render_and_record()` 录制本次调用提交的输出。检查活动相机，以及输出尺寸和格式是否与会话匹配。若调用抛出 `RuntimeError`，模拟可能已推进，录制会话不会为这次失败分配帧索引。
 
-[Python 安装与录制](/zh/guide/python)
+[Python 安装、嵌入与录制](/zh/guide/python)

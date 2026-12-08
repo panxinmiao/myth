@@ -30,7 +30,7 @@ Myth renders animated 3D scenes in native applications and WebGPU browsers. Use 
 - **Materials and lighting.** Light a scene with clustered point and spot lights, rectangular area lights, or an HDR environment. PBR materials support clearcoat and transmission. The HighFidelity path adds screen-space reflections, indirect lighting and temporal anti-aliasing. [PBR materials](docs/advanced/pbr-materials.md) · [Render paths](docs/architecture/rendering-pipeline.md)
 - **Scenes and animation.** Load glTF and GLB assets asynchronously, play skeletal animations and animate morph targets. [Assets and animation](docs/guide/assets-animation.md)
 - **Render graph and camera views.** Cameras share extracted scene data while keeping their own output and frame history. Add a custom render pass or WGSL material. The graph prunes passes whose outputs are unused. [Render graph](docs/architecture/render-graph.md) · [Custom shaders](docs/advanced/custom-shader.md)
-- **Editor and scene files.** Import a model, edit materials and keyframe a camera in the native editor preview. Enable `scene-io` to load the saved scene in a Rust application. [Scene IO](docs/guide/scene-io.md)
+- **Editor and scene files.** Import a model, edit materials and keyframe a camera in the native editor preview. Load saved `.mythscene` files in Rust with `scene-io`, or render them offscreen in Python. [Scene IO](docs/guide/scene-io.md) · [Python guide](docs/guide/python.md)
 - **Streamed terrain.** The native `terrain` preview streams cooked heightfield pages as the camera moves and exposes ground queries for gameplay. [Terrain system](docs/architecture/terrain-system.md)
 - **Gaussian splats.** The experimental `3dgs` renderer draws splats and meshes in the same view. Packed MGS assets support HTTP range streaming. [3DGS integration](docs/advanced/3dgs-integration.md)
 
@@ -38,7 +38,7 @@ Myth renders animated 3D scenes in native applications and WebGPU browsers. Use 
 
 ## Quick Start
 
-Use **Rust 1.92 or newer** with this **0.4.0-rc.1** checkout.
+Myth **0.4.0** requires **Rust 1.92 or newer**.
 
 ### Run an example
 

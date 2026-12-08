@@ -5,7 +5,7 @@ description: Myth 0.4 introduces a three-stage frame pipeline, demand-driven Ren
 
 # What's new in Myth 0.4
 
-Myth 0.4 reorganizes how a scene becomes a frame. The renderer can reuse work across frames and views, and applications can stream large Gaussian scenes and terrain. The release also adds a scene authoring workflow and expands the lighting, material and animation APIs. This overview covers the release candidate `0.4.0-rc.1`.
+Myth 0.4.0 reorganizes how a scene becomes a frame. The renderer can reuse work across frames and views, and applications can stream large Gaussian scenes and terrain. The release also adds a scene authoring workflow and expands the lighting, material and animation APIs.
 
 ## Three-stage frame pipeline and multi-view rendering {#frame-pipeline}
 
@@ -69,7 +69,9 @@ Animation actions gain frame-crossing events and controls for phase and loop cou
 
 ## Python bindings and WebGPU compatibility {#python-and-webgpu}
 
-Python gains rectangular area lights, shadow filter controls and resident SOG v2 loading. Gaussian loaders return `GaussianAsset`. `render_and_record()` records the output submitted by the current call and reports an error if the call cannot produce a recordable frame. WebGPU builds include a compatibility upload path for affected WebKit browsers.
+Python can load saved `.mythscene` files and render them offscreen without writing back to disk. Applications can switch and remove scenes, add or remove nodes, and catch callback exceptions from `App.run()`. glTF loading supports meshopt compression, and `App` and `Renderer` both load resident Gaussian assets. Python also exposes rectangular area lights and shadow filter controls.
+
+`render_and_record()` captures the output submitted by the current call. WebGPU builds include a compatibility upload path for affected WebKit browsers.
 
 [Python bindings](./python)
 

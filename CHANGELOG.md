@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.0
 
 This section covers changes since v0.3.0. The 3D Gaussian Splatting APIs remain
 experimental. MGS `0.13` is the wire schema for the MGS 1.0 Freeze Candidate.
@@ -146,6 +146,9 @@ checklist for Rust, Python, and authored assets.
   `"lin_rec709_display"` for `asset.color_space` where 0.3 used `"srgb"` or
   `"linear"`. Python supports resident PLY, NPZ, SPZ v4, and bundled SOG v2.
   Use the Rust API for MGS and Gaussian Package loading.
+- Python scene and node handles retain their original scene when the active
+  scene changes. Use scene objects and asset handles within their owning engine.
+  Exceptions raised by an `App` callback now propagate from `App.run()`.
 - Renamed the former `gaussian-npz` and `gaussian-spz` features to
   `3dgs-npz` and `3dgs-spz`; see Feature Flags below for the complete namespace.
 - Untagged SPZ v4 assets now default to the official RUB convention. Content
@@ -267,6 +270,11 @@ checklist for Rust, Python, and authored assets.
   explicit camera cuts still take precedence.
 - Added native `GltfLoader::load_from_bytes_sync` for caller-authenticated
   in-memory GLB/glTF payloads without reopening a filesystem path.
+- Added scene activation and removal, and node creation and removal, to Python.
+  `Renderer.load_scene()` loads and activates v12 `.mythscene` files without
+  writing back to disk. Relative assets resolve from the scene file's directory.
+- Enabled meshopt compression in the Python glTF loader. The standalone
+  `Renderer` now exposes the same resident Gaussian loaders as `App` callbacks.
 
 ### Fixed
 
@@ -274,6 +282,9 @@ checklist for Rust, Python, and authored assets.
   large numbers of markers or loops.
 - Preserved exact local affine overrides and per-action playback policy, loop
   limit and event layer across Scene IO saves and reloads.
+- Fixed Python X11 embedding by accepting the host Xlib display or holding an
+  independent display connection. The macOS GLFW example supplies an AppKit
+  `NSView*` from the Cocoa window.
 
 - Fixed a Streamed SOG regression affecting large regions that multiplied
   physical page dispatches by logical region ownership. Physical pages are
@@ -552,7 +563,7 @@ Inspired by the ergonomic simplicity of Three.js and built on the modern power o
 
 ## Diffs
 
-- [Unreleased](https://github.com/panxinmiao/myth/compare/0.3.0...HEAD)
+- [v0.4.0](https://github.com/panxinmiao/myth/compare/0.3.0...0.4.0)
 - [v0.3.0](https://github.com/panxinmiao/myth/compare/0.2.0...0.3.0)
 - [v0.2.0](https://github.com/panxinmiao/myth/compare/0.1.1...0.2.0)
 - [v0.1.1](https://github.com/panxinmiao/myth/compare/0.1.0...0.1.1)

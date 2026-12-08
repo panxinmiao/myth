@@ -30,7 +30,7 @@ Myth 可以在原生应用和支持 WebGPU 的浏览器中渲染 3D 动画场景
 - **材质与光照。** 分簇光照系统可处理动态点光源和聚光灯。你也可以用矩形面光源或 HDR 环境照亮场景。PBR 材质支持清漆和透射，HighFidelity 渲染路径还提供屏幕空间反射、间接光照和时序抗锯齿。[PBR 材质](docs/zh/advanced/pbr-materials.md) · [渲染路径](docs/zh/architecture/rendering-pipeline.md)
 - **场景与动画。** 异步载入 glTF 和 GLB 资产，播放骨骼动画，也可通过变形目标驱动表情和形体变化。[资产与动画](docs/zh/guide/assets-animation.md)
 - **渲染图与多相机。** 多个相机共享已提取的场景数据，各自保留输出和时序历史。可以插入自定义渲染 Pass、编写 WGSL 材质。渲染图会裁剪输出未被使用的 Pass。[渲染图](docs/zh/architecture/render-graph.md) · [自定义着色器](docs/zh/advanced/custom-shader.md)
-- **编辑器与场景文件。** 在原生编辑器预览版中导入模型、调整材质、为相机设置关键帧。在 Rust 应用中启用 `scene-io` 即可载入保存的场景。[场景读写](docs/zh/guide/scene-io.md)
+- **编辑器与场景文件。** 在原生编辑器预览版中导入模型、调整材质、为相机设置关键帧。Rust 应用可通过 `scene-io` 载入保存的 `.mythscene` 文件，Python 也可载入并离屏渲染。[场景读写](docs/zh/guide/scene-io.md) · [Python 指南](docs/zh/guide/python.md)
 - **地形流式加载。** 原生 `terrain` 预览支持随相机移动加载已烘焙的高度场分页，并为角色移动等玩法提供地面查询。[地形系统](docs/zh/architecture/terrain-system.md)
 - **3D 高斯渲染。** 实验性 `3dgs` 渲染器可在同一视图中绘制高斯与网格，打包的 MGS 资产支持通过 HTTP 按范围加载。[3DGS 集成](docs/zh/advanced/3dgs-integration.md)
 
@@ -38,7 +38,7 @@ Myth 可以在原生应用和支持 WebGPU 的浏览器中渲染 3D 动画场景
 
 ## 快速开始
 
-当前源码版本为 **0.4.0-rc.1**，需要 **Rust 1.92 或更高版本**。
+Myth **0.4.0** 需要 **Rust 1.92 或更高版本**。
 
 ### 运行自带示例
 
