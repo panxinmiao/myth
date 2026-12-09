@@ -11,9 +11,15 @@ Myth 0.4.0 reorganizes how a scene becomes a frame. The renderer can reuse work 
 
 Scene update, extraction and view rendering are separate stages. A world update produces a `SceneFrame`. The renderer then prepares a `RenderWorldFrame` that multiple views can share. A game camera, an offscreen monitor and a capture view can read the same meshes, materials and animated poses. Each view chooses its own camera and output size, culls and sorts independently, and tracks its own temporal history with a stable `ViewId`.
 
-The scene records changes to transforms, topology and render components so the renderer can reuse derived data when inputs stay the same. Synchronous scheduling remains the default. Native applications can opt into parallel animation sampling, parallel transform updates and a render worker.
+The scene records changes to transforms, topology and render components so the renderer can reuse derived data when inputs stay the same.
 
 [One Scene, Multiple Views](../articles/multi-view-rendering) · [Multi-view rendering guide](./render-views) · [Render paths and frame composition](../architecture/rendering-pipeline)
+
+### Parallel scene updates and native frame scheduling {#native-frame-scheduling}
+
+Native Rust applications can enable the `parallel_animation` and `parallel_transforms` Cargo features independently and opt into each mode per scene. When there is enough work, Myth can sample multiple animation mixers in parallel and apply their poses in order. It can also update world transforms in disjoint subtrees in parallel. Small or sparse transform updates stay serial.
+
+In pipelined mode, `NativeFramePipeline` lets a worker update the world for the next frame while the calling thread renders the views already extracted for the current frame and handles window presentation. Applications can also hand owned view snapshots to a dedicated render thread through `NativeRenderWorker`. `App` and `Renderer` use synchronous scheduling by default.
 
 ## Demand-driven RenderGraph preparation {#render-graph}
 

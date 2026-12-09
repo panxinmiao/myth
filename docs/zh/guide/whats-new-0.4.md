@@ -11,9 +11,17 @@ Myth 0.4.0 重构了从场景更新到帧提交的过程。渲染器可以跨帧
 
 场景更新、提取与视图渲染拆为三个阶段。场景更新后发布 `SceneFrame`，渲染器再提取出可供多个视图共享的 `RenderWorldFrame`。游戏主相机、离屏监看窗口和录制视图可以读取同一批网格、材质和动画姿态。各视图分别选择相机与输出尺寸，独立裁剪和排序，并通过稳定的 `ViewId` 保留各自的时序历史。
 
-场景会记录变换、拓扑和渲染组件的变更，输入未变时，渲染器可以复用已提取的数据。默认采用同步调度。原生应用可按需开启并行动画采样、并行变换更新和渲染工作线程。
+场景会记录变换、拓扑和渲染组件的变更，输入未变时，渲染器可以复用已提取的数据。
 
-[同一个场景，多个视图](../articles/multi-view-rendering) · [多视图渲染指南](./render-views) · [世界更新、提取与渲染](../architecture/three-stage-frame)
+[同一个场景，多个视图](../articles/multi-view-rendering) · [多视图渲染指南](./render-views)
+
+### 并行场景更新与原生帧调度 {#native-frame-scheduling}
+
+原生 Rust 应用可以分别启用 `parallel_animation` 和 `parallel_transforms` Cargo feature，再按场景开启对应模式。工作量足够时，Myth 可以并行采样多个动画混合器，并按原顺序应用采样后的姿势。互不重叠的子树也可以并行更新世界变换。小规模或稀疏的变换更新沿用串行路径。
+
+在流水线模式下，`NativeFramePipeline` 让工作线程更新下一帧的世界，调用线程同时渲染已提取的当前帧视图，并负责窗口呈现。应用也可以通过 `NativeRenderWorker` 把持有渲染数据的视图快照交给独立的渲染线程。`App` 和 `Renderer` 默认采用同步调度。
+
+[世界更新、提取与渲染](../architecture/three-stage-frame)
 
 ## 按需准备的 RenderGraph {#render-graph}
 
