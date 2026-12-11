@@ -42,7 +42,7 @@ cargo run -p myth_editor --release --example showcase_parity
 cargo run -p myth_editor --release --example showcase_remaining_parity
 ```
 
-`showcase_parity` 比较 Portrait 和 Orrery 六套预设在独立演示、编辑器预览与保存重开后的画面，并检查连续帧的 TAA 和 MSAA。截图写入 `target/editor-showcase-parity/`。`showcase_remaining_parity` 检查其余四个演示模板，默认写入 `target/editor-showcase-remaining-parity/`。演示内容见 [演示工程指南](../../../docs/zh/editor/showcase-projects.md)。
+`showcase_parity` 比较 Portrait 和 Orrery 六套预设在独立演示、编辑器预览与保存重开后的画面，并检查连续帧的 TAA 和 MSAA。截图写入 `target/editor-showcase-parity/`。`showcase_remaining_parity` 检查其余四个演示模板，默认写入 `target/editor-showcase-remaining-parity/`。演示内容见 [演示工程指南](zh/showcase-projects.md)。
 
 ## 行为组件手动测试
 

@@ -14,9 +14,9 @@ cargo run -p myth_editor --release
 
 ## 文档入口
 
-- [编辑器使用指南](../../docs/zh/editor/index.md)：项目、资源、动画、镜头与助手。
-- [快速开始](../../docs/zh/editor/quick-start.md)：启动、界面与基本工作流。
-- [Rust 行为与项目运行](../../docs/zh/editor/behavior-components.md)：编写和注册用户项目逻辑。
+- [编辑器使用指南](docs/zh/index.md)：项目、资源、动画、镜头与助手。
+- [快速开始](docs/zh/quick-start.md)：启动、界面与基本工作流。
+- [Rust 行为与项目运行](docs/zh/behavior-components.md)：编写和注册用户项目逻辑。
 - [开发文档](docs/README.md)：编辑器架构、创作 API 与测试。
 - [项目预览 SDK](crates/preview/README.md)与[白模来源和许可](third_party/blockout/README.md)。
 

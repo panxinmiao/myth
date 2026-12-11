@@ -15,7 +15,7 @@
 
 [![《千灯》 · 月下的天灯从江边双塔间升起，Myth 0.4.0 原生渲染](demo_apps/studies/images/lantern.webp)](demo_apps/studies/)
 
-[**官网**](https://panxinmiao.github.io/myth/zh/) · [**WebGPU 画廊**](https://panxinmiao.github.io/myth/gallery/) · [**四个光影场景**](demo_apps/studies/) · [**Rust 示例**](examples/) · [**Python**](bindings/python/)
+[**官网**](https://myth.panxinmiao.com/zh/) · [**文档**](https://myth.panxinmiao.com/zh/docs/) · [**WebGPU 画廊**](https://myth.panxinmiao.com/gallery/) ([镜像](https://panxinmiao.github.io/myth/gallery/)) · [**四个光影场景**](demo_apps/studies/) · [**Rust 示例**](examples/) · [**Python**](bindings/python/)
 
 </div>
 
@@ -42,14 +42,14 @@ cargo run --locked --release -p studies -- lantern
 
 ## 核心特性
 
-- **材质与光照。** 分簇光照系统可处理动态点光源和聚光灯。你也可以用矩形面光源或 HDR 环境照亮场景。PBR 材质支持清漆和透射，HighFidelity 渲染路径还提供屏幕空间反射、间接光照和时序抗锯齿。[PBR 材质](docs/zh/advanced/pbr-materials.md) · [渲染路径](docs/zh/architecture/rendering-pipeline.md)
-- **场景与动画。** 异步载入 glTF 和 GLB 资产，播放骨骼动画，也可通过变形目标驱动表情和形体变化。[资产与动画](docs/zh/guide/assets-animation.md)
-- **渲染图与多相机。** 多个相机共享已提取的场景数据，各自保留输出和时序历史。可以插入自定义渲染 Pass、编写 WGSL 材质。渲染图会裁剪输出未被使用的 Pass。[渲染图](docs/zh/architecture/render-graph.md) · [自定义着色器](docs/zh/advanced/custom-shader.md)
-- **编辑器与场景文件。** 在原生编辑器预览版中导入模型、调整材质、为相机设置关键帧。Rust 应用可通过 `scene-io` 载入保存的 `.mythscene` 文件，Python 也可载入并离屏渲染。[场景读写](docs/zh/guide/scene-io.md) · [Python 指南](docs/zh/guide/python.md)
-- **地形流式加载。** 原生 `terrain` 预览支持随相机移动加载已烘焙的高度场分页，并为角色移动等玩法提供地面查询。[地形系统](docs/zh/architecture/terrain-system.md)
-- **3D 高斯渲染。** 实验性 `3dgs` 渲染器可在同一视图中绘制高斯与网格，打包的 MGS 资产支持通过 HTTP 按范围加载。[3DGS 集成](docs/zh/advanced/3dgs-integration.md)
+- **材质与光照。** 分簇光照系统可处理动态点光源和聚光灯。你也可以用矩形面光源或 HDR 环境照亮场景。PBR 材质支持清漆和透射，HighFidelity 渲染路径还提供屏幕空间反射、间接光照和时序抗锯齿。[PBR 材质](https://myth.panxinmiao.com/zh/docs/advanced/pbr-materials/) · [渲染路径](https://myth.panxinmiao.com/zh/docs/architecture/rendering-pipeline/)
+- **场景与动画。** 异步载入 glTF 和 GLB 资产，播放骨骼动画，也可通过变形目标驱动表情和形体变化。[资产与动画](https://myth.panxinmiao.com/zh/docs/guide/assets-animation/)
+- **渲染图与多相机。** 多个相机共享已提取的场景数据，各自保留输出和时序历史。可以插入自定义渲染 Pass、编写 WGSL 材质。渲染图会裁剪输出未被使用的 Pass。[渲染图](https://myth.panxinmiao.com/zh/docs/architecture/render-graph/) · [自定义着色器](https://myth.panxinmiao.com/zh/docs/advanced/custom-shader/)
+- **编辑器与场景文件。** 在原生编辑器预览版中导入模型、调整材质、为相机设置关键帧。Rust 应用可通过 `scene-io` 载入保存的 `.mythscene` 文件，Python 也可载入并离屏渲染。[场景读写](https://myth.panxinmiao.com/zh/docs/guide/scene-io/) · [Python 指南](https://myth.panxinmiao.com/zh/docs/guide/python/)
+- **地形流式加载。** 原生 `terrain` 预览支持随相机移动加载已烘焙的高度场分页，并为角色移动等玩法提供地面查询。[地形系统](https://myth.panxinmiao.com/zh/docs/architecture/terrain-system/)
+- **3D 高斯渲染。** 实验性 `3dgs` 渲染器可在同一视图中绘制高斯与网格，打包的 MGS 资产支持通过 HTTP 按范围加载。[3DGS 集成](https://myth.panxinmiao.com/zh/docs/advanced/3dgs-integration/)
 
-[功能总览](docs/zh/guide/features.md) · [0.4 新特性](docs/zh/guide/whats-new-0.4.md) · [从 0.3 迁移](docs/zh/guide/upgrade-0.4.md)
+[功能总览](https://myth.panxinmiao.com/zh/docs/guide/features/) · [0.4 新特性](https://myth.panxinmiao.com/zh/docs/guide/whats-new-0.4/) · [从 0.3 迁移](https://myth.panxinmiao.com/zh/docs/guide/upgrade-0.4/)
 
 ## 快速开始
 
@@ -105,7 +105,7 @@ fn main() -> myth::Result<()> {
 }
 ```
 
-[快速入门指南](docs/zh/guide/quick-start.md) · [运行 Bistro 夜景](demo_apps/showcase/scenes/bistro/) · [Python 与离屏渲染](docs/zh/guide/python.md)
+[快速入门指南](https://myth.panxinmiao.com/zh/docs/guide/quick-start/) · [运行 Bistro 夜景](demo_apps/showcase/scenes/bistro/) · [Python 与离屏渲染](https://myth.panxinmiao.com/zh/docs/guide/python/)
 
 ## 开源许可
 

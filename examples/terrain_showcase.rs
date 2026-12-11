@@ -1,5 +1,6 @@
 //! Cedar Crossing: a photographed-material terrain showcase with independent
-//! heightfield, vegetation and river/bridge streams. See docs/zh/guide/terrain-showcase.md.
+//! heightfield, vegetation and river/bridge streams.
+//! See the [terrain showcase guide](https://myth.panxinmiao.com/zh/docs/guide/terrain-showcase/).
 //! --assets CACHE --output FOLDER [--headless|--capture] [--camera 0|1|2] [--no-ssao]
 //! Native map: --features terrain,scene-io -- --headless --export-map FOLDER --assets CACHE
 //! Open map: --features terrain,scene-io -- --map FOLDER/CedarCrossing.mythscene

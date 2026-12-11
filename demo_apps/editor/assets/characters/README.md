@@ -41,5 +41,5 @@ inspector to clear the cached failure and load again without restarting.
 
 The loader verifies the file size and SHA-256 of each GLB against the catalog.
 
-See the [character library user guide](../../../../docs/zh/editor/character-library.md)
+See the [character library user guide](../../docs/zh/character-library.md)
 for browsing, preview, scene creation, root-motion semantics and Assistant use.

@@ -1,83 +1,76 @@
-name: Deploy Site
+name: Deploy Pages
 
 on:
-  # push:
-  #   branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      gallery_redirect:
+        description: Redirect the Gallery to the main site instead of hosting it on Pages
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
-# The site is served from https://panxinmiao.github.io/myth/
-env:
-  DOCS_BASE: /myth/
-  DOCS_CANONICAL_BASE: /myth/
-  DOCS_EXTERNAL_BASES: /myth-gaussian-toolchain/
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
 
 jobs:
-  build-and-deploy:
-    if: github.ref == 'refs/heads/main'
+  gallery:
+    if: github.ref == 'refs/heads/main' && !inputs.gallery_redirect && vars.MYTH_SITE_ORIGIN != ''
+    uses: ./.github/workflows/gallery.yml
+
+  assemble:
+    needs: gallery
+    # A skipped Gallery is expected in redirect mode. Missing configuration
+    # must fail explicitly even when there was no Gallery build.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.gallery.result == 'success' || needs.gallery.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      # ── VitePress site (root) ────────────────────────────────────────────
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
         with:
-          node-version: 20
-          cache: npm
+          persist-credentials: false
 
-      - name: Install npm dependencies
-        run: npm ci
-
-      - name: Check source locale topology
-        run: node scripts/check-doc-site.mjs --source-only
-
-      - name: Build VitePress site
-        run: npm run docs:build
-
-      - name: Check generated links and locale topology
-        run: node scripts/check-doc-site.mjs dist /myth/
-
-      # ── Gallery sub-app (dist/gallery) ───────────────────────────────────
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
         with:
-          targets: wasm32-unknown-unknown
+          node-version: 22
 
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+      - name: Build compatibility pages
+        env:
+          MYTH_SITE_ORIGIN: ${{ vars.MYTH_SITE_ORIGIN }}
+          GALLERY_REDIRECT: ${{ inputs.gallery_redirect }}
+        run: |
+          : "${MYTH_SITE_ORIGIN:?Set the MYTH_SITE_ORIGIN repository variable before deploying}"
+          args=(--origin "$MYTH_SITE_ORIGIN" --out dist)
+          if [[ "$GALLERY_REDIRECT" == true ]]; then args+=(--gallery-redirect); fi
+          npm run pages:build -- "${args[@]}"
 
-      - name: Install wasm-bindgen-cli
-        uses: jetli/wasm-bindgen-action@v0.2.0
+      - name: Restore the checked Gallery from this run
+        if: ${{ !inputs.gallery_redirect }}
+        uses: actions/download-artifact@v4
         with:
-          version: 0.2.121
+          name: myth-gallery
+          path: dist/gallery/
 
-      - name: Install LLVM Toolchain
-        run: sudo apt-get update && sudo apt-get install -y llvm clang
+      - name: Check the assembled Gallery
+        if: ${{ !inputs.gallery_redirect }}
+        run: npm run gallery:check
 
-      # - name: Install latest wasm-opt
-      #   run: npm install -g wasm-opt
-
-      - name: Build Gallery & Demo Apps
-        run: cargo xtask build-gallery --release
-
-      - name: Check final combined site
-        run: node scripts/check-doc-site.mjs dist /myth/ --require-gallery
-
-      # ── Publish combined dist/ ───────────────────────────────────────────
-      - name: Setup Pages
-        uses: actions/configure-pages@v4
-
-      - name: Upload Artifacts
-        uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v3
         with:
-          path: './dist'
+          path: dist/
 
-      - name: Deploy to GitHub Pages
-        id: deployment
+  deploy:
+    needs: assemble
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.assemble.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v4
+      - id: deployment
         uses: actions/deploy-pages@v4

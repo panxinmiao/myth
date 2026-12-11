@@ -24,12 +24,14 @@ You can run these build tasks from anywhere within the Myth workspace using `car
 ### Core Commands
 
 #### 1. Build Web Gallery (Examples)
-Builds examples with a `[gallery]` block and registered demo apps. This workspace stages the Gallery in `dist/gallery/` independently of VitePress.
+Builds examples with a `[gallery]` block and registered demo apps into `dist/gallery/`.
 ```bash
 cargo xtask build-gallery
 ```
 
-For a release, `npm run gallery:build` builds and checks just the Gallery. It requires the Rust and WebAssembly tools above, Clang and Node.js. It runs without installing VitePress. Use a clean checkout for release builds because local files in `examples/assets/` are copied too. The browser app lives in `dist/gallery/`. Run `npm run gallery:check` to check an existing build. Match the CLI version to `wasm-bindgen` in `Cargo.lock` when upgrading.
+For a release, run `npm run gallery:build` from a clean Git checkout. This builds the Gallery and runs the full check against the source catalog and shared assets. The build copies local files from `examples/assets/`. It requires Git, Node.js 22, Clang, Cargo and the WebAssembly tools above. Match the CLI version to `wasm-bindgen` in `Cargo.lock` when upgrading.
+
+To check an existing build with Node.js 22, run `npm run gallery:check`. It reads `dist/gallery/` and accepts partial builds made with `--only`. For another directory, use `node scripts/check-gallery.mjs <gallery-dir>`. Add `--full` for the release check.
 
 #### 2. Build All Demo Apps
 Builds all standalone demo applications defined in the workspace and packages their web resources and Wasm files:

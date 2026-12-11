@@ -41,7 +41,7 @@ edition = "2024"
 authors = ["Pan Xinmiao <pan_xinmiao@163.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/panxinmiao/myth"
-homepage = "https://panxinmiao.github.io/myth/"
+homepage = "https://myth.panxinmiao.com/"
 keywords = ["3d", "gamedev", "wgpu", "webgpu", "graphics"]
 categories = ["game-development", "graphics", "rendering::engine"]                                                                                             
 

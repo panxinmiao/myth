@@ -1,0 +1,50 @@
+name: Build Gallery
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen CLI
+        uses: jetli/wasm-bindgen-action@v0.2.0
+        with:
+          version: 0.2.121
+
+      - name: Install LLVM toolchain
+        run: sudo apt-get update && sudo apt-get install -y llvm clang
+
+      - name: Test the Gallery builder
+        run: cargo test --locked -p xtask
+
+      - name: Build and check all examples and apps
+        run: |
+          npm run gallery:build
+          git diff --exit-code -- Cargo.lock
+
+      # Extract directly into the consuming site's gallery/ directory.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: myth-gallery
+          path: dist/gallery/
+          if-no-files-found: error
+          retention-days: 7

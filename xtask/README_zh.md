@@ -24,12 +24,14 @@
 ### 核心命令
 
 #### 1. 构建 Web Gallery (示例画廊)
-构建带有 `[gallery]` 元数据的示例和已注册的演示应用。本工作区将 Gallery 独立输出到 `dist/gallery/`，无需先构建 VitePress。
+构建带有 `[gallery]` 元数据的示例和已注册的演示应用，输出到 `dist/gallery/`。
 ```bash
 cargo xtask build-gallery
 ```
 
-用 `npm run gallery:build` 单独构建并检查 Gallery 发布版。除上述工具外，还需要 Clang 和 Node.js，无需安装 VitePress。构建时会复制 `examples/assets/` 下的本地文件，发布时请使用干净的检出目录。浏览器应用位于 `dist/gallery/`。已有构建可用 `npm run gallery:check` 单独检查。升级时请让 CLI 版本与 `Cargo.lock` 里的 `wasm-bindgen` 保持一致。
+在干净的 Git 检出目录中运行 `npm run gallery:build`，即可构建 Gallery 发布版，并对照源码中的示例目录和共享资源进行完整校验。构建时会复制 `examples/assets/` 下的本地文件。除上述 WebAssembly 工具外，还需要 Git、Node.js 22、Clang 和 Cargo。升级时请让 CLI 版本与 `Cargo.lock` 里的 `wasm-bindgen` 保持一致。
+
+已有构建可用 Node.js 22 运行 `npm run gallery:check` 检查。该命令默认读取 `dist/gallery/`，也支持通过 `--only` 构建的部分示例。如需检查其他目录，运行 `node scripts/check-gallery.mjs <gallery-dir>`。加上 `--full` 可执行发布版的完整校验。
 
 #### 2. 构建所有 Demo Apps
 构建工作区中定义的独立 Demo 应用，并将其 Web 资源和 Wasm 文件打包：

@@ -4,7 +4,7 @@
 
 The umbrella crate exposes it as `myth::scene_io` when `scene-io` is enabled. The existing `gltf`, `3dgs`, `terrain`, `http` and `debug_view` features forward to the optional crate without enabling `scene-io` themselves. Direct users of `myth_scene_io` select those features on this crate; its default feature set is empty.
 
-For source-file references, creating scenes from scratch and the difference between saving and packaging, see the [user guide](../../docs/guide/scene-io.md) ([中文版](../../docs/zh/guide/scene-io.md)).
+For source-file references, creating scenes from scratch and the difference between saving and packaging, see the [user guide](https://myth.panxinmiao.com/docs/guide/scene-io/) ([中文版](https://myth.panxinmiao.com/zh/docs/guide/scene-io/)).
 
 ## Document and runtime
 
@@ -90,7 +90,7 @@ Enable `terrain` to load `TerrainSourceDocument { uri, expected_revision }` asse
 
 `world_origin` stores integer `base_cells`, common `cell_size_m` and vertical `height_m`. Omitting it means an implicit zero origin: loading infers a common metric from terrain roots referenced by actual scene nodes, or uses `[1, 1]` when there is no terrain. Conflicting referenced metrics fail during loading. An explicit JSON origin or `WorldOriginDocument::new` / `From<WorldOrigin>` supplies a strict metric; even explicit zero with `[1, 1]` cannot be silently changed to match nonunit terrain.
 
-Only an implicit, unchanged zero origin is omitted during serialization. Runtime capture always writes an explicit origin with the resolved metric, so rebased local positions reload in the same global frame. Runtime epochs are not saved. Inline and file-description readers apply the same rules. See the [terrain runtime guide](../../docs/zh/guide/terrain-runtime.md) (Chinese) for supported rebase participants.
+Only an implicit, unchanged zero origin is omitted during serialization. Runtime capture always writes an explicit origin with the resolved metric, so rebased local positions reload in the same global frame. Runtime epochs are not saved. Inline and file-description readers apply the same rules. See the [terrain runtime guide](https://myth.panxinmiao.com/zh/docs/guide/terrain-runtime/) (Chinese) for supported rebase participants.
 
 ## Created and edited CPU resources
 
@@ -98,7 +98,7 @@ Use `loaded.register_geometry(id, handle)`, `register_texture(id, handle)` and `
 
 `myth_assets::native_geometry` encodes `.myth-geometry`; `myth_assets::native_image` encodes `.myth-image` and provides `NativeTextureSettings`. Both codecs have independent file versions and a 512 MiB per-file limit. Geometry attributes, indices, interleaving, instance data, buffer sharing, bounds and morph data retain their CPU representations. Images support RGBA8, RGBA16 float HDR and R8, tightly packed base-level texels, dimensions/layers and dynamic mode. Sampler, color-space, view and mipmap settings remain separate from shared image identity. Identical file contents do not merge independently editable assets.
 
-Dynamic images save the current pixels, not their producer or playback history. Mip count preserves allocation intent; authored mip chains, padded rows and automatic GPU readback are not supported. Pure GPU attachments require an application-provided CPU representation. See the [user guide](../../docs/guide/scene-io.md#register-and-save-created-resources) for a registration and reload example.
+Dynamic images save the current pixels, not their producer or playback history. Mip count preserves allocation intent; authored mip chains, padded rows and automatic GPU readback are not supported. Pure GPU attachments require an application-provided CPU representation. See the [user guide](https://myth.panxinmiao.com/docs/guide/scene-io/#register-and-save-created-resources) for a registration and reload example.
 
 ## glTF and Gaussian sources
 

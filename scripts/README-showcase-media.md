@@ -46,15 +46,15 @@ Changes to the capture driver, adapters, rigs or their paths invalidate existing
 
 Transparent output uses VP9 WebM alpha with a PNG fallback for reduced motion and browsers without suitable alpha playback. Opaque mode keeps the same container and file naming. No HEVC alpha encoding or external service is required. The scripts do not recursively delete capture directories; a failed capture removes its success manifest so a later encode cannot silently use a partial render.
 
-## Rebuild the website's Orrery
+## Rebuild the legacy Orrery loop
 
-The homepage uses a 480-pixel transparent loop at 20 FPS. Its still image uses the first frame so that playback starts in the same pose.
+The original homepage used a 480-pixel transparent loop at 20 FPS. GitHub Pages keeps a copy for existing links. Its still image uses the first frame so that playback starts in the same pose.
 
 ```powershell
 $bundle = 'target/orrery-home'
 .\scripts\build-hero-video.ps1 -Scene myth_orrery -Preset cinematic -Size 768 -OutputSize 480 -Fps 20 -PosterTime 0 -CaptureDirectory target/orrery-home-capture -OutputDirectory $bundle
-Copy-Item "$bundle/loop.webm" docs/public/media/myth-orrery.webm
-ffmpeg -y -i "$bundle/poster.png" -frames:v 1 -c:v libwebp -compression_level 6 -quality 84 docs/public/images/myth-orrery.webp
+Copy-Item "$bundle/loop.webm" demo_apps/legacy-public/media/myth-orrery.webm
+ffmpeg -y -i "$bundle/poster.png" -frames:v 1 -c:v libwebp -compression_level 6 -quality 84 demo_apps/legacy-public/images/myth-orrery.webp
 ```
 
 ## Add a scene adapter

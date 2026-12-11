@@ -4,7 +4,7 @@ Run these commands from the repository root.
 
 | Workflow | Entry point |
 | --- | --- |
-| Build the documentation and WebGPU gallery | `npm run site:build` builds both and verifies the gallery artifacts. Use `npm run docs:preview` to serve the result. |
+| Build the WebGPU Gallery | `npm run gallery:build` builds and verifies the release in `dist/gallery/`. To check an existing build, run `npm run gallery:check`. [Toolchain and options](../xtask/README.md) |
 | Capture the transparent Myth Orrery loop | `pwsh scripts/build-hero-video.ps1 -Scene myth_orrery -Preset cinematic` renders the loop and poster. [Capture and encoding options](README-showcase-media.md) |
 | Validate terrain on Windows | `pwsh scripts/validate-terrain.ps1` runs the core suite. Pass `-Suite Content` for streaming and editor authoring. Either suite accepts `-Gpu` for headless rendering or `-Native` for headless and windowed rendering. |
 | Check terrain at scale | `pwsh scripts/validate-terrain-scale.ps1` runs the scale checks. Use `-GenerateFixtures` to cook the required fixtures on the first run. |

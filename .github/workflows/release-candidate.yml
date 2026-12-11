@@ -38,7 +38,7 @@ jobs:
       - name: Build local crate archives together
         run: >-
           cargo package --locked --workspace --no-verify
-          --exclude showcase --exclude gltf_viewer --exclude gltf_shower
+          --exclude showcase --exclude studies --exclude gltf_viewer --exclude gltf_shower
           --exclude myth_editor --exclude myth_editor_gpu_lights --exclude myth_preview
           --exclude xtask
 

@@ -2,18 +2,11 @@
   "name": "myth-engine",
   "version": "0.4.0",
   "private": true,
-  "description": "Documentation and Gallery site tooling for Myth Engine.",
+  "description": "Build and validate the standalone Myth Engine Gallery and Pages redirects.",
   "scripts": {
-    "docs:dev": "vitepress dev docs",
-    "docs:build": "vitepress build docs",
-    "docs:check": "node scripts/check-doc-site.mjs dist",
-    "docs:check:source": "node scripts/check-doc-site.mjs --source-only",
-    "docs:preview": "vitepress preview docs",
-    "docs:serve": "vitepress preview docs",
-    "gallery:build": "cargo xtask build-gallery --release && npm run gallery:check",
-    "gallery:check": "node scripts/check-doc-site.mjs dist --gallery-only",
-    "site:build": "npm run docs:build && npm run gallery:build",
-    "site:preview": "npm run site:build && vitepress preview docs"
+    "gallery:build": "cargo xtask build-gallery --release && node scripts/check-gallery.mjs --full",
+    "gallery:check": "node scripts/check-gallery.mjs",
+    "pages:build": "node scripts/build-pages.mjs"
   },
   "repository": {
     "type": "git",
@@ -24,11 +17,5 @@
   "bugs": {
     "url": "https://github.com/panxinmiao/myth/issues"
   },
-  "homepage": "https://panxinmiao.github.io/myth/",
-  "devDependencies": {
-    "@types/node": "^25.9.1",
-    "mermaid": "^11.15.0",
-    "vitepress": "^1.6.4",
-    "vue": "^3.5.35"
-  }
+  "homepage": "https://myth.panxinmiao.com/"
 }

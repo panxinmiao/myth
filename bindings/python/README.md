@@ -260,7 +260,7 @@ The examples directory reflects the current binding surface:
 | [Python user guide](docs/UserGuide.md) | Installation, scene setup, and rendering |
 | [Python user guide (中文)](docs/UserGuide_zh.md) | Chinese user guide |
 | [Python type stubs](myth/__init__.pyi) | Editor completion and static analysis |
-| [Rust quick start](../../docs/guide/quick-start.md) | Set up a Rust application with Myth |
+| [Rust quick start](https://myth.panxinmiao.com/docs/guide/quick-start/) | Set up a Rust application with Myth |
 
 ---
 

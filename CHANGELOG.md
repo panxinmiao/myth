@@ -7,7 +7,7 @@ experimental. MGS `0.13` is the wire schema for the MGS 1.0 Freeze Candidate.
 Gaussian Package `0.17` and Myth Collision Stream (MCS) `0.1` are also pre-release
 formats.
 
-See the [0.3 → 0.4 upgrade guide](docs/guide/upgrade-0.4.md) for a migration
+See the [0.3 → 0.4 upgrade guide](https://myth.panxinmiao.com/docs/guide/upgrade-0.4/) for a migration
 checklist for Rust, Python, and authored assets.
 
 ### Major Changes

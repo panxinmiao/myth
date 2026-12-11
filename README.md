@@ -15,7 +15,7 @@
 
 [![Lantern Drift · Paper lanterns rising above a moonlit river, rendered in Myth 0.4.0](demo_apps/studies/images/lantern.webp)](demo_apps/studies/)
 
-[**Website**](https://panxinmiao.github.io/myth/) · [**WebGPU Gallery**](https://panxinmiao.github.io/myth/gallery/) · [**Lightborne**](demo_apps/studies/) · [**Rust examples**](examples/) · [**Python**](bindings/python/)
+[**Website**](https://myth.panxinmiao.com/) · [**Docs**](https://myth.panxinmiao.com/docs/) · [**WebGPU Gallery**](https://myth.panxinmiao.com/gallery/) ([mirror](https://panxinmiao.github.io/myth/gallery/)) · [**Lightborne**](demo_apps/studies/) · [**Rust examples**](examples/) · [**Python**](bindings/python/)
 
 </div>
 
@@ -42,14 +42,14 @@ Replace `lantern` in the command with any of the three scene names. The [Lightbo
 
 ## Core Features
 
-- **Materials and lighting.** Light a scene with clustered point and spot lights, rectangular area lights, or an HDR environment. PBR materials support clearcoat and transmission. The HighFidelity path adds screen-space reflections, indirect lighting and temporal anti-aliasing. [PBR materials](docs/advanced/pbr-materials.md) · [Render paths](docs/architecture/rendering-pipeline.md)
-- **Scenes and animation.** Load glTF and GLB assets asynchronously, play skeletal animations and animate morph targets. [Assets and animation](docs/guide/assets-animation.md)
-- **Render graph and camera views.** Cameras share extracted scene data while keeping their own output and frame history. Add a custom render pass or WGSL material. The graph prunes passes whose outputs are unused. [Render graph](docs/architecture/render-graph.md) · [Custom shaders](docs/advanced/custom-shader.md)
-- **Editor and scene files.** Import a model, edit materials and keyframe a camera in the native editor preview. Load saved `.mythscene` files in Rust with `scene-io`, or render them offscreen in Python. [Scene IO](docs/guide/scene-io.md) · [Python guide](docs/guide/python.md)
-- **Streamed terrain.** The native `terrain` preview streams cooked heightfield pages as the camera moves and exposes ground queries for gameplay. [Terrain system](docs/architecture/terrain-system.md)
-- **Gaussian splats.** The experimental `3dgs` renderer draws splats and meshes in the same view. Packed MGS assets support HTTP range streaming. [3DGS integration](docs/advanced/3dgs-integration.md)
+- **Materials and lighting.** Light a scene with clustered point and spot lights, rectangular area lights, or an HDR environment. PBR materials support clearcoat and transmission. The HighFidelity path adds screen-space reflections, indirect lighting and temporal anti-aliasing. [PBR materials](https://myth.panxinmiao.com/docs/advanced/pbr-materials/) · [Render paths](https://myth.panxinmiao.com/docs/architecture/rendering-pipeline/)
+- **Scenes and animation.** Load glTF and GLB assets asynchronously, play skeletal animations and animate morph targets. [Assets and animation](https://myth.panxinmiao.com/docs/guide/assets-animation/)
+- **Render graph and camera views.** Cameras share extracted scene data while keeping their own output and frame history. Add a custom render pass or WGSL material. The graph prunes passes whose outputs are unused. [Render graph](https://myth.panxinmiao.com/docs/architecture/render-graph/) · [Custom shaders](https://myth.panxinmiao.com/docs/advanced/custom-shader/)
+- **Editor and scene files.** Import a model, edit materials and keyframe a camera in the native editor preview. Load saved `.mythscene` files in Rust with `scene-io`, or render them offscreen in Python. [Scene IO](https://myth.panxinmiao.com/docs/guide/scene-io/) · [Python guide](https://myth.panxinmiao.com/docs/guide/python/)
+- **Streamed terrain.** The native `terrain` preview streams cooked heightfield pages as the camera moves and exposes ground queries for gameplay. [Terrain system](https://myth.panxinmiao.com/docs/architecture/terrain-system/)
+- **Gaussian splats.** The experimental `3dgs` renderer draws splats and meshes in the same view. Packed MGS assets support HTTP range streaming. [3DGS integration](https://myth.panxinmiao.com/docs/advanced/3dgs-integration/)
 
-[Feature overview](docs/guide/features.md) · [What’s new in 0.4](docs/guide/whats-new-0.4.md) · [Migrating from 0.3](docs/guide/upgrade-0.4.md)
+[Feature overview](https://myth.panxinmiao.com/docs/guide/features/) · [What’s new in 0.4](https://myth.panxinmiao.com/docs/guide/whats-new-0.4/) · [Migrating from 0.3](https://myth.panxinmiao.com/docs/guide/upgrade-0.4/)
 
 ## Quick Start
 
@@ -105,7 +105,7 @@ fn main() -> myth::Result<()> {
 }
 ```
 
-[Quick-start guide](docs/guide/quick-start.md) · [Run Bistro Night](demo_apps/showcase/scenes/bistro/) · [Python and offscreen rendering](docs/guide/python.md)
+[Quick-start guide](https://myth.panxinmiao.com/docs/guide/quick-start/) · [Run Bistro Night](demo_apps/showcase/scenes/bistro/) · [Python and offscreen rendering](https://myth.panxinmiao.com/docs/guide/python/)
 
 ## License
 

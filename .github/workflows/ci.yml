@@ -42,70 +42,19 @@ jobs:
       - name: Doc Check
         run: cargo doc --locked --no-deps
 
-  # Build the public site with its production base path and verify every
-  # generated internal route. This also guards the English-root + /zh locale
-  # topology used by both local development and GitHub Pages.
-  docs-site:
-    name: Docs Site
-    runs-on: ubuntu-latest
-    env:
-      DOCS_BASE: /myth/
-      DOCS_CANONICAL_BASE: /myth/
-      DOCS_EXTERNAL_BASES: /myth-gaussian-toolchain/
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: npm
+          node-version: 22
 
-      - name: Install npm dependencies
-        run: npm ci
-
-      - name: Check source locale topology
-        run: node scripts/check-doc-site.mjs --source-only
-
-      - name: Build VitePress site
-        run: npm run docs:build
-
-      - name: Check generated links and locale topology
-        run: node scripts/check-doc-site.mjs dist /myth/
-
-      - name: Install Rust for the Gallery
-        if: inputs.release_candidate
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Cache Gallery dependencies
-        if: inputs.release_candidate
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install wasm-bindgen CLI
-        if: inputs.release_candidate
-        uses: jetli/wasm-bindgen-action@v0.2.0
-        with:
-          version: 0.2.121
-
-      - name: Install LLVM toolchain
-        if: inputs.release_candidate
-        run: sudo apt-get update && sudo apt-get install -y llvm clang
-
-      - name: Build and validate the combined site
-        if: inputs.release_candidate
+      - name: Build both Pages compatibility modes without publishing
         run: |
-          cargo xtask build-gallery --release
-          node scripts/check-doc-site.mjs dist /myth/ --require-gallery
+          npm run pages:build -- --origin https://example.invalid --out "$RUNNER_TEMP/pages"
+          npm run pages:build -- --origin https://example.invalid --out "$RUNNER_TEMP/redirects" --gallery-redirect
 
-      - name: Upload candidate site
-        if: inputs.release_candidate
-        uses: actions/upload-artifact@v4
-        with:
-          name: rc-docs-and-gallery
-          path: dist/
-          if-no-files-found: error
+  gallery:
+    uses: ./.github/workflows/gallery.yml
+    permissions:
+      contents: read
 
   # Exercise the Linux baseline for PRs and add Windows and macOS for candidates.
   test-matrix:
