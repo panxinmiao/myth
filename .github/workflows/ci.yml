@@ -107,7 +107,7 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # 2. Run tests across multiple platforms
+  # Exercise the Linux baseline for PRs and add Windows and macOS for candidates.
   test-matrix:
     name: Test on ${{ matrix.os }}
     needs: lint
@@ -120,7 +120,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(inputs.release_candidate && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       
@@ -178,9 +178,11 @@ jobs:
         shell: bash
 
       - name: Run Gaussian SOG v2 conformance
+        if: inputs.release_candidate
         run: cargo test --locked -p myth_assets --no-default-features --features 3dgs-sog
 
       - name: Run native parallel scene and frame worker tests
+        if: inputs.release_candidate
         env:
           RAYON_NUM_THREADS: '2'
         run: |
@@ -193,6 +195,7 @@ jobs:
         run: cargo check --locked --manifest-path bindings/python/Cargo.toml --target-dir target --all-targets --all-features
 
       - name: Run MGS codec and runtime conformance
+        if: inputs.release_candidate
         run: |
           cargo test --locked -p myth_gaussian --test codebook_q16_page_rans_target_matrix
           cargo test --locked -p myth_gaussian --test codebook_q16_table_rans_target_matrix
@@ -202,9 +205,11 @@ jobs:
         shell: bash
 
       - name: Run Gaussian runtime policy test
+        if: inputs.release_candidate
         run: cargo test --locked -p myth_app --no-default-features --features 3dgs-sog --lib gaussian_runtime::tests
 
       - name: Run MGS-only Gaussian runtime policy test
+        if: inputs.release_candidate
         run: cargo test --locked -p myth_app --no-default-features --features 3dgs --lib gaussian_runtime::tests
 
       - name: Check candidate SDK, Terrain, and Scene IO
@@ -248,11 +253,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y llvm clang
 
       - name: Install wasm-bindgen test runner
+        if: inputs.release_candidate
         uses: jetli/wasm-bindgen-action@v0.2.0
         with:
           version: 0.2.121
 
       - name: Execute MGS codec conformance on Node/WASM
+        if: inputs.release_candidate
         run: |
           cargo test --locked -p myth_gaussian --target wasm32-unknown-unknown --test codebook_q16_page_rans_target_matrix
           cargo test --locked -p myth_gaussian --target wasm32-unknown-unknown --test codebook_q16_table_rans_target_matrix
@@ -261,6 +268,7 @@ jobs:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 
       - name: Execute MGS runtime Resource decode on Node/WASM
+        if: inputs.release_candidate
         run: cargo test --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs --lib
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
@@ -269,7 +277,9 @@ jobs:
         run: cargo check --target wasm32-unknown-unknown --features gltf-meshopt,parallel_animation,parallel_transforms
 
       - name: Check Gaussian asset loaders on WASM
+        if: inputs.release_candidate
         run: cargo check --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs-npz,3dgs-spz,3dgs-sog,http
 
       - name: Check Gaussian viewer runtime API on WASM
+        if: inputs.release_candidate
         run: cargo check --locked --target wasm32-unknown-unknown --example gaussian_splatting_viewer --no-default-features --features winit,http,3dgs-full
