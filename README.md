@@ -13,17 +13,32 @@
 [![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue.svg)](#license)
 [![WebGPU](https://img.shields.io/badge/WebGPU-Ready-green.svg)](https://gpuweb.github.io/gpuweb/)
 
-[![Bistro Night rendered by Myth, with strings of colored lights above a cobbled street](docs/public/images/bistro-night.webp)](demo_apps/showcase/scenes/bistro/)
+[![Lantern Drift · Paper lanterns rising above a moonlit river, rendered in Myth 0.4.0](demo_apps/studies/images/lantern.webp)](demo_apps/studies/)
 
-[**Homepage**](https://panxinmiao.github.io/myth/) | [**Live gallery**](https://panxinmiao.github.io/myth/gallery/) | [**Examples**](examples/)
+[**Website**](https://panxinmiao.github.io/myth/) · [**WebGPU Gallery**](https://panxinmiao.github.io/myth/gallery/) · [**Lightborne**](demo_apps/studies/) · [**Rust examples**](examples/) · [**Python**](bindings/python/)
 
 </div>
 
 ---
 
-## Introduction
+Myth shares Rust scene and material code between native applications and WebGPU browsers. Embed the renderer in an existing app, or use Python to build a scene, move the camera and render individual frames.
 
-Myth renders animated 3D scenes in native applications and WebGPU browsers. Use Rust to build a viewer or embed the renderer in an existing application. The Python bindings can build the same scenes and render them to images offscreen.
+## Start with Lantern Drift
+
+One plane and a WGSL material draw the ridges, towers, lanterns and river above. Run the scene from this checkout with Rust 1.92 or later. No model downloads are required.
+
+```sh
+cargo run --locked --release -p studies -- lantern
+```
+
+Press Space to stop time, then drag sideways. A nearby lantern crosses the moon while the distant mountains barely move. In the [short parallax example](examples/lantern_drift.rs), try giving every layer the same pan multiplier and watch what happens to the depth.
+
+| [Umbra](demo_apps/studies/src/umbra.wgsl) | [Meridian](demo_apps/studies/src/meridian.wgsl) | [Filament](demo_apps/studies/src/filament.rs) |
+| :---: | :---: | :---: |
+| ![Eclipse over the sea](demo_apps/studies/images/umbra.webp) | ![A brass ring above stone steps](demo_apps/studies/images/meridian.webp) | ![Luminous trefoil knot](demo_apps/studies/images/filament.webp) |
+| Water reflections · `umbra` | Distance fields · `meridian` | 72 woven tubes · `filament` |
+
+Replace `lantern` in the command with any of the three scene names. The [Lightborne project](demo_apps/studies/) supports desktop interaction, WebGPU and offscreen recording. The [tube example](examples/filament_tubes.rs) shows how a vertex shader braids a trefoil knot.
 
 ## Core Features
 
@@ -50,12 +65,12 @@ cargo run --locked --release --example hello_triangle
 
 ### Create a Rust application
 
-Run these commands from the directory that contains your Myth checkout. Replace `../myth` with the path to the checkout if you named it differently.
+Create a project and install the published engine from crates.io.
 
 ```sh
 cargo new myth-hello
 cd myth-hello
-cargo add --path ../myth
+cargo add myth-engine@0.4.0 --rename myth
 ```
 
 Replace `src/main.rs` with the following code, then run `cargo run --release` to see a rotating checkerboard cube.

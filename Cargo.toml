@@ -21,6 +21,7 @@ members = [
     "crates/myth_render",
     "crates/myth_app",
     "demo_apps/showcase",
+    "demo_apps/studies",
     "demo_apps/gltf_viewer",
     "demo_apps/gltf_shower",
     "demo_apps/editor",
@@ -424,5 +425,5 @@ workspace = true
 frontend_dir = "demo_apps/gallery"
 demo_apps_dir = "demo_apps"
 examples_dir = "examples"
-# The Gallery is published as a sub-app of the VitePress site at <base>/gallery/.
+# Gallery is independently built and served at <base>/gallery/.
 dist_dir = "dist/gallery"

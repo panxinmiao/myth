@@ -12,10 +12,10 @@
    ```
 2. **wasm-bindgen CLI**（用于生成 Wasm 绑定）：
    ```bash
-   cargo install wasm-bindgen-cli
+   cargo install wasm-bindgen-cli --version 0.2.121 --locked
    ```
 3. **wasm-opt**（可选，来自 Binaryen）：
-   如果您需要进行 `Release` 构建，脚本会自动调用 `wasm-opt` 进一步压缩和优化 Wasm 文件体积。
+   在 Release 构建中加入 `--optimize-wasm` 即可启用 `wasm-opt`。
 
 ## 使用指南
 
@@ -24,10 +24,12 @@
 ### 核心命令
 
 #### 1. 构建 Web Gallery (示例画廊)
-构建所有带有 `[gallery]` 元数据的示例，并将前端页面、Wasm 文件和资源组装到统一的分发目录（默认输出到 `dist/`）：
+构建带有 `[gallery]` 元数据的示例和已注册的演示应用。本工作区将 Gallery 独立输出到 `dist/gallery/`，无需先构建 VitePress。
 ```bash
 cargo xtask build-gallery
 ```
+
+用 `npm run gallery:build` 单独构建并检查 Gallery 发布版。除上述工具外，还需要 Clang 和 Node.js，无需安装 VitePress。构建时会复制 `examples/assets/` 下的本地文件，发布时请使用干净的检出目录。浏览器应用位于 `dist/gallery/`。已有构建可用 `npm run gallery:check` 单独检查。升级时请让 CLI 版本与 `Cargo.lock` 里的 `wasm-bindgen` 保持一致。
 
 #### 2. 构建所有 Demo Apps
 构建工作区中定义的独立 Demo 应用，并将其 Web 资源和 Wasm 文件打包：
@@ -46,14 +48,16 @@ cargo xtask build-app <app_id>
 所有上述命令均支持以下附加标志位，以定制构建行为：
 
 * **构建配置 (Profile)**
-  * `--release`（默认）：使用 Release 模式编译，并在构建后自动使用 `wasm-opt` 优化产物。
+  * `--release`（默认）：使用 Release 模式编译。
   * `--debug`：使用 Debug 模式编译，跳过 `wasm-opt`，适合开发和调试。
 
 * **指定构建目标 (--only)**
-  在批量构建时，可以使用 `--only` 仅编译特定的项目，从而大幅节省时间。
+  `build-gallery --only` 依次匹配示例名、应用 ID 和包名。每次运行都会替换 Gallery 目录和清单。如需在现有目录中单独刷新一个应用，可用 `build-app`。
   ```bash
   # 仅构建名为 "hello_triangle" 的示例
   cargo xtask build-gallery --only hello_triangle
+  # 仅构建含四个入口、共享一个 Wasm 模块的作品系列
+  cargo xtask build-gallery --release --only studies
   ```
 
 * **指定特性 (--features)**
@@ -71,13 +75,7 @@ cargo xtask build-app <app_id>
 
 ## 构建流程简述
 
-当您执行构建任务时，脚本会自动执行以下步骤：
-1. **解析元数据**：扫描 `Cargo.toml` 和示例文件中的元数据，收集分类、描述和特性等信息。
-2. **准备目录**：清空并重建分发目录（默认 `dist/`）。
-3. **资源同步**：将共享静态资源（如 `assets`）和前端模板（`demo_apps/gallery` 等）同步到分发目录。
-4. **Wasm 编译**：调用 `cargo build --target wasm32-unknown-unknown` 进行编译。
-5. **生成绑定与优化**：通过 `wasm-bindgen` 生成 JS/Wasm 绑定，如果是 Release 模式还会执行 `wasm-opt` 优化。
-6. **生成清单**：最终在 `dist/` 目录下生成用于前端渲染的 `examples.json` 数据清单。
+`build-gallery` 解析所选目标的元数据、检查公开 ID，并将前端和 `examples.json` 写入 Gallery 目录。只要选中任一引擎示例或使用共享资源的应用，就会复制 `examples/assets/`。Cargo 随后编译 `wasm32-unknown-unknown` 目标，再由 `wasm-bindgen` 生成 JavaScript 绑定。
 
 
 ## Gallery 元数据配置指南
@@ -125,11 +123,35 @@ model = "DamagedHelmet/glTF/DamagedHelmet.gltf"
 order = 1
 ```
 
-### 3. 工作区配置 (Workspace Config)
+### 3. 为同一个应用配置多个入口
+
+多个 Gallery 入口可通过 `entries` 向同一应用传递不同的查询参数。例如，[studies 应用](../demo_apps/studies/Cargo.toml) 的多个场景共用一个二进制文件和一份 `web/index.html`。
+
+```toml
+[package.metadata.gallery]
+name = "Lightborne"
+category = "Lightborne"
+description = "Interactive light studies"
+shared_assets = false
+
+[[package.metadata.gallery.entries]]
+id = "lantern"
+name = "Lantern Drift"
+params = { scene = "lantern" }
+
+[[package.metadata.gallery.entries]]
+id = "meridian"
+name = "Meridian"
+params = { scene = "meridian" }
+```
+
+每个 ID 在整个 Gallery 中须唯一。`params` 至少包含一对字符串键值，xtask 对其进行 URL 编码，生成形如 `./studies/index.html?scene=lantern` 的链接。每个入口可覆盖 `description`、`instructions` 和 `order`。模型查看器单独采用上面的 `showcase` 格式。依赖共享资源的应用保留 `shared_assets` 默认值 `true` 即可。
+
+### 4. 工作区配置 (Workspace Config)
 您还可以在根目录的 `Cargo.toml` 中修改构建输出路径和资源路径的默认行为：
 ```toml
 [workspace.metadata.gallery]
-dist_dir = "dist"                  # 最终输出目录
+dist_dir = "dist/gallery"          # 最终输出目录
 frontend_dir = "demo_apps/gallery" # 前端模板目录
 examples_dir = "examples"          # 示例源码目录
 shared_assets_dir = "examples/assets" # 共享静态资源

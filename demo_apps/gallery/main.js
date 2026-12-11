@@ -19,6 +19,12 @@ async function initGallery() {
     const entries = manifest.flatMap((group) =>
         group.items.map((item) => ({ ...item, category: group.category })),
     );
+    const featured = entries.find((item) => item.id === "lantern");
+    const defaultEntry = featured ?? entries.find((item) => item.id === "showcase") ?? entries[0];
+    // Keep the featured scene and its siblings visible when the navigation opens.
+    if (featured) {
+        manifest.sort((a, b) => Number(b.category === featured.category) - Number(a.category === featured.category));
+    }
 
     const desktopMedia = window.matchMedia(DESKTOP_QUERY);
     const sidebar = document.getElementById("sidebar");
@@ -119,12 +125,12 @@ async function initGallery() {
 
     // URL-driven state
     window.addEventListener("popstate", () => {
-        const entry = entryFromUrl(entries) ?? (entries.find(e => e.id === "showcase") || entries[0]);
+        const entry = entryFromUrl(entries) ?? defaultEntry;
         if (entry) selectEntry(entry, false);
     });
 
     // Initial load
-    const initial = entryFromUrl(entries) ?? (entries.find(e => e.id === "showcase") || entries[0]);
+    const initial = entryFromUrl(entries) ?? defaultEntry;
     if (initial) selectEntry(initial, false);
 
     function showHintPanel(message) {

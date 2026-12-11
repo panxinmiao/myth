@@ -17,6 +17,19 @@ cargo run --locked --example headless_export --no-default-features
 
 [快速开始](./quick-start.md) · [无窗口渲染](../advanced/headless-rendering.md)
 
+## Lightborne · 千灯 {#lightborne}
+
+在当前仓库中运行 `cargo run --locked --release -p studies -- lantern`。按空格暂停，拖动画面比较天灯与远山的位移。左右键改变夜色，上下键变焦，按 R 复位。也可以把场景名改为 `umbra`、`meridian` 或 `filament`。
+
+[千灯](/gallery/?example=lantern) · [蚀海](/gallery/?example=umbra) · [日晷](/gallery/?example=meridian) · [丝核](/gallery/?example=filament)
+
+下面两个独立示例分别演示分层视差和管状网格的顶点变形。第一个示例支持暂停后横拖，第二个示例可拖动旋转、滚轮缩放。
+
+```sh
+cargo run --locked --release --example lantern_drift
+cargo run --locked --release --example filament_tubes
+```
+
 ## Aperture Study · 光阑习作 {#aperture-study}
 
 ![《光阑习作》：用 Myth Python 绑定渲染的蓝铜双色螺旋叶片。](/images/aperture-study-cover.webp)

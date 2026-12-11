@@ -1,0 +1,68 @@
+[package]
+name = "studies"
+description = "Four interactive light studies from the Myth short film Lightborne."
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[package.metadata.gallery]
+name = "Lightborne"
+category = "Lightborne"
+description = "Explore the lighting and geometry of four scenes from Lightborne."
+instructions = "Drag to change the view. Adjust the scene and zoom sliders, pause time, or reset."
+order = 30
+shared_assets = false
+
+[[package.metadata.gallery.entries]]
+id = "lantern"
+name = "Lantern Drift"
+params = { scene = "lantern" }
+description = "Watch paper lanterns rise over a river valley. Drag to compare the parallax of the towers and the nearest lights."
+order = 30
+
+[[package.metadata.gallery.entries]]
+id = "umbra"
+name = "Umbra"
+params = { scene = "umbra" }
+description = "Move the moon across the sun and follow the reflected ring over a procedurally shaded ocean."
+order = 31
+
+[[package.metadata.gallery.entries]]
+id = "meridian"
+name = "Meridian"
+params = { scene = "meridian" }
+description = "Raise the sun to watch the shadows of a distance-field colonnade move across stone steps."
+order = 32
+
+[[package.metadata.gallery.entries]]
+id = "filament"
+name = "Filament"
+params = { scene = "filament" }
+description = "Open and close a trefoil knot woven from 72 luminous tubes."
+order = 33
+
+[dependencies]
+myth = { package = "myth-engine", path = "../..", default-features = false, features = ["winit"] }
+myth_resources.workspace = true
+bytemuck.workspace = true
+parking_lot.workspace = true
+wgpu = { version = "29", default-features = false }
+log.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+image = { workspace = true, features = ["png"] }
+pollster.workspace = true
+env_logger.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+console_error_panic_hook.workspace = true
+console_log.workspace = true
+
+[lints]
+workspace = true

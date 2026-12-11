@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lightborne · Myth Engine</title>
+  <link rel="stylesheet" href="./studies.css">
+  <script type="module" src="./studies.js"></script>
+</head>
+<body>
+  <canvas id="myth-canvas" aria-label="Lightborne"></canvas>
+  <header>
+    <h1></h1>
+    <nav aria-label="Studies">
+      <a href="?scene=lantern">Lantern Drift</a>
+      <a href="?scene=umbra">Umbra</a>
+      <a href="?scene=meridian">Meridian</a>
+      <a href="?scene=filament">Filament</a>
+    </nav>
+  </header>
+  <p role="status">Starting Myth…</p>
+  <section hidden aria-label="Scene controls">
+    <label><span id="parameter"></span><input type="range" id="control" min="0" max="100"></label>
+    <label>Zoom<input type="range" id="zoom" min="70" max="175" value="100"></label>
+    <div>
+      <button id="pause" type="button">Pause</button>
+      <button id="reset" type="button">Reset</button>
+    </div>
+  </section>
+</body>
+</html>

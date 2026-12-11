@@ -151,8 +151,22 @@ struct DemoAppGalleryMetadata {
     web: Option<bool>,
     note: Option<String>,
     features: Option<Vec<String>>,
+    shared_assets: Option<bool>,
     #[serde(default)]
     showcase: Vec<ShowcaseItem>,
+    #[serde(default)]
+    entries: Vec<ParameterizedEntry>,
+}
+
+/// One public Gallery link into a shared app. The app owns the path and build target.
+#[derive(Debug, Clone, Deserialize)]
+struct ParameterizedEntry {
+    id: String,
+    name: String,
+    params: BTreeMap<String, String>,
+    description: Option<String>,
+    instructions: Option<String>,
+    order: Option<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -214,7 +228,9 @@ struct AppSpec {
     shared_web_dir: Option<PathBuf>,
     preview: Option<PathBuf>,
     features: Vec<String>,
+    shared_assets: bool,
     showcase: Vec<ShowcaseItem>,
+    entries: Vec<ParameterizedEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -298,7 +314,7 @@ fn main() -> Result<()> {
 fn parse_args() -> Result<Options> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or_else(|| anyhow!(
-        "usage: cargo xtask <build-gallery|build-app <id>> [--debug|--release] [--only <example_id>]"
+        "usage: cargo xtask <build-gallery|build-apps|build-app <id>> [--debug|--release] [--only <example_or_app>]"
     ))?;
 
     match command.as_str() {
@@ -393,23 +409,21 @@ fn build_gallery(
 ) -> Result<()> {
     let repo_url = repository_url(metadata)?;
     let mut examples = collect_examples(workspace_root, metadata, config, &repo_url)?;
-    let apps = collect_demo_apps(workspace_root, metadata, config, &repo_url)?;
+    let mut apps = collect_demo_apps(workspace_root, metadata, config, &repo_url)?;
 
     if let Some(selected) = only {
-        examples.retain(|spec| spec.id == selected);
-        if examples.is_empty() {
-            bail!("example '{selected}' was not found in gallery metadata");
-        }
+        select_gallery_items(&mut examples, &mut apps, selected)?;
     }
 
+    let manifest_entries = build_manifest_entries(&examples, &apps)?;
     let dist_root = prepare_clean_dir(&workspace_root.join(&config.dist_dir))?;
-    sync_shared_assets(workspace_root, config, &dist_root)?;
+    if needs_shared_assets(&examples, &apps) {
+        sync_shared_assets(workspace_root, config, &dist_root)?;
+    }
 
     let gallery_root = dist_root.clone();
     stage_gallery_frontend(workspace_root, config, &gallery_root)?;
 
-    let manifest_entries =
-        build_manifest_entries(&examples, if only.is_none() { &apps } else { &[] });
     write_manifest(&gallery_root.join("examples.json"), &manifest_entries)?;
 
     let wasm_root = prepare_clean_dir(&gallery_root.join(&config.wasm_dist_dir))?;
@@ -425,17 +439,15 @@ fn build_gallery(
     }
     validate_gallery_example_bundles(&wasm_root, &examples)?;
 
-    if only.is_none() {
-        for app in apps.iter().filter(|spec| spec.web_supported) {
-            build_app_spec(
-                workspace_root,
-                profile,
-                features,
-                app,
-                &dist_root,
-                optimize_wasm,
-            )?;
-        }
+    for app in apps.iter().filter(|spec| spec.web_supported) {
+        build_app_spec(
+            workspace_root,
+            profile,
+            features,
+            app,
+            &dist_root,
+            optimize_wasm,
+        )?;
     }
 
     Ok(())
@@ -457,7 +469,9 @@ fn build_apps(
     }
 
     let dist_root = prepare_dist(&workspace_root.join(&config.dist_dir))?;
-    sync_shared_assets(workspace_root, config, &dist_root)?;
+    if needs_shared_assets(&[], &apps) {
+        sync_shared_assets(workspace_root, config, &dist_root)?;
+    }
 
     for app in apps.iter().filter(|spec| spec.web_supported) {
         build_app_spec(
@@ -470,6 +484,26 @@ fn build_apps(
         )?;
     }
 
+    Ok(())
+}
+
+fn needs_shared_assets(examples: &[ExampleSpec], apps: &[AppSpec]) -> bool {
+    !examples.is_empty() || apps.iter().any(|app| app.shared_assets)
+}
+
+fn select_gallery_items(
+    examples: &mut Vec<ExampleSpec>,
+    apps: &mut Vec<AppSpec>,
+    selected: &str,
+) -> Result<()> {
+    // Preserve the original --only example lookup even when an app shares its name.
+    examples.retain(|spec| spec.id == selected);
+    if examples.is_empty() {
+        select_apps(apps, selected)
+            .with_context(|| format!("no gallery example or app matches '{selected}'"))?;
+    } else {
+        apps.clear();
+    }
     Ok(())
 }
 
@@ -491,8 +525,11 @@ fn select_apps(apps: &mut Vec<AppSpec>, selected: &str) -> Result<()> {
 }
 
 fn metadata(workspace_root: &Path) -> Result<Metadata> {
+    // All Gallery targets are workspace members. Discovery needs no dependency
+    // graph or downloads for unrelated platforms.
     MetadataCommand::new()
         .current_dir(workspace_root)
+        .no_deps()
         .exec()
         .context("failed to query cargo metadata")
 }
@@ -667,6 +704,18 @@ fn resolve_app_spec(
     {
         bail!("invalid gallery app id '{}' in {package_name}", app.id);
     }
+    if !app.gallery.entries.is_empty() && !app.gallery.showcase.is_empty() {
+        bail!("gallery app '{}' cannot mix entries and showcase", app.id);
+    }
+    for entry in &app.gallery.entries {
+        if entry.params.is_empty() || entry.params.keys().any(|key| key.trim().is_empty()) {
+            bail!(
+                "gallery entry '{}' in {} requires named query parameters",
+                entry.id,
+                app.id
+            );
+        }
+    }
     let target = targets
         .iter()
         .find(|target| target.name == app.bin && target.kind.contains(&TargetKind::Bin))
@@ -705,7 +754,9 @@ fn resolve_app_spec(
             .map(|path| package_resource_path(manifest_dir, path))
             .transpose()?,
         features,
+        shared_assets: app.gallery.shared_assets.unwrap_or(true),
         showcase: app.gallery.showcase,
+        entries: app.gallery.entries,
     })
 }
 
@@ -765,7 +816,10 @@ fn parse_example_metadata(source_path: &Path) -> Result<Option<ExampleGalleryMet
     Ok(Some(doc.gallery))
 }
 
-fn build_manifest_entries(examples: &[ExampleSpec], apps: &[AppSpec]) -> Vec<ManifestEntry> {
+fn build_manifest_entries(
+    examples: &[ExampleSpec],
+    apps: &[AppSpec],
+) -> Result<Vec<ManifestEntry>> {
     let mut entries = Vec::new();
 
     for example in examples {
@@ -786,46 +840,89 @@ fn build_manifest_entries(examples: &[ExampleSpec], apps: &[AppSpec]) -> Vec<Man
     }
 
     for app in apps {
-        if app.showcase.is_empty() {
-            entries.push(ManifestEntry {
-                id: app.id.clone(),
-                name: app.name.clone(),
-                category: app.category.clone(),
-                description: app.description.clone(),
-                instructions: app.instructions.clone(),
-                order: app.order,
-                kind: GalleryItemKind::Standalone,
-                source_path: app.source_path.clone(),
-                source_url: app.source_url.clone(),
-                url: Some(app.url.clone()),
-                web_supported: app.web_supported,
-                note: app.note.clone(),
-            });
-        } else {
+        let defaults = ManifestEntry {
+            id: app.id.clone(),
+            name: app.name.clone(),
+            category: app.category.clone(),
+            description: app.description.clone(),
+            instructions: app.instructions.clone(),
+            order: app.order,
+            kind: GalleryItemKind::Standalone,
+            source_path: app.source_path.clone(),
+            source_url: app.source_url.clone(),
+            url: Some(app.url.clone()),
+            web_supported: app.web_supported,
+            note: app.note.clone(),
+        };
+        if !app.entries.is_empty() {
+            for item in &app.entries {
+                let query = item
+                    .params
+                    .iter()
+                    .map(|(key, value)| {
+                        format!(
+                            "{}={}",
+                            urlencoding::encode(key),
+                            urlencoding::encode(value)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&");
+                entries.push(ManifestEntry {
+                    id: item.id.clone(),
+                    name: item.name.clone(),
+                    url: Some(format!("{}?{query}", app.url)),
+                    description: item
+                        .description
+                        .as_ref()
+                        .unwrap_or(&app.description)
+                        .clone(),
+                    instructions: item
+                        .instructions
+                        .as_ref()
+                        .or(app.instructions.as_ref())
+                        .cloned(),
+                    order: item.order.unwrap_or(app.order),
+                    ..defaults.clone()
+                });
+            }
+        } else if !app.showcase.is_empty() {
             for item in &app.showcase {
                 let encoded_url = urlencoding::encode(&item.model);
 
                 entries.push(ManifestEntry {
                     id: format!("{}-{}", app.id, item.id),
                     name: item.name.clone(),
-                    category: app.category.clone(),
                     description: item
                         .description
-                        .clone()
-                        .unwrap_or_else(|| app.description.clone()),
-                    instructions: app.instructions.clone(),
+                        .as_ref()
+                        .unwrap_or(&app.description)
+                        .clone(),
                     order: item.order.unwrap_or(app.order),
-                    kind: GalleryItemKind::Standalone,
-                    source_path: app.source_path.clone(),
-                    source_url: app.source_url.clone(),
                     url: Some(format!(
                         "./{}/viewer.html?model={}",
                         app.package_name, encoded_url
                     )),
-                    web_supported: app.web_supported,
-                    note: app.note.clone(),
+                    ..defaults.clone()
                 });
             }
+        } else {
+            entries.push(defaults);
+        }
+    }
+
+    let mut ids = BTreeSet::new();
+    for entry in &entries {
+        if !entry.id.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !entry
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            bail!("invalid gallery entry id '{}'", entry.id);
+        }
+        if !ids.insert(&entry.id) {
+            bail!("duplicate gallery entry id '{}'", entry.id);
         }
     }
 
@@ -836,7 +933,7 @@ fn build_manifest_entries(examples: &[ExampleSpec], apps: &[AppSpec]) -> Vec<Man
             .then_with(|| left.name.cmp(&right.name))
     });
 
-    entries
+    Ok(entries)
 }
 
 fn write_manifest(path: &Path, entries: &[ManifestEntry]) -> Result<()> {
@@ -1286,11 +1383,7 @@ mod tests {
     #[test]
     fn demo_app_discovery_skips_packages_without_gallery_metadata() {
         let root = workspace_root().unwrap();
-        let mut metadata = MetadataCommand::new()
-            .current_dir(&root)
-            .no_deps()
-            .exec()
-            .unwrap();
+        let mut metadata = metadata(&root).unwrap();
         let config = WorkspaceGalleryConfig::from_metadata(&metadata).unwrap();
         let repo_url = repository_url(&metadata).unwrap();
         let editor_index = metadata
@@ -1437,7 +1530,7 @@ mod tests {
         assert!(portrait.features.is_empty());
         assert!(orrery.features.is_empty());
         assert_eq!(specs[2].features, ["3dgs", "leaf-data"]);
-        let entries = build_manifest_entries(&[], &specs);
+        let entries = build_manifest_entries(&[], &specs).unwrap();
         assert_eq!(entries.len(), 3);
         assert!(entries.iter().any(|entry| {
             entry.id == "memory_grove" && entry.url.as_deref() == Some("./memory_grove/index.html")
@@ -1506,21 +1599,121 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--release"));
     }
 
+    fn single_app_fixture(gallery: serde_json::Value) -> Result<AppSpec> {
+        let root = workspace_root()?;
+        let dir = root.join("demo_apps/viewer");
+        let PackageGalleryMetadata::Single(gallery) = serde_json::from_value(gallery)? else {
+            bail!("expected a single app");
+        };
+        let target = serde_json::from_value(json!({
+            "name": "viewer", "kind": ["bin"], "src_path": dir.join("src/main.rs"),
+        }))?;
+        resolve_app_spec(
+            &root,
+            "https://github.com/test/myth",
+            "viewer",
+            &dir,
+            &[target],
+            DemoAppMetadata {
+                id: "viewer".into(),
+                bin: "viewer".into(),
+                web_dir: "web".into(),
+                preview: None,
+                gallery,
+            },
+            None,
+        )
+    }
+
     #[test]
-    fn legacy_viewer_metadata_retains_model_entries() {
-        let document: PackageMetadataDoc = serde_json::from_value(json!({
-            "gallery": {
-                "name": "Viewer", "category": "Apps", "description": "Model viewer",
-                "showcase": [{ "id": "helmet", "name": "Helmet", "model": "assets/helmet.glb" }]
-            }
+    fn legacy_viewer_links_keep_model_queries_and_prefixed_ids() {
+        let viewer = single_app_fixture(json!({
+            "name": "Viewer", "category": "Apps", "description": "Model viewer",
+            "showcase": [{ "id": "helmet", "name": "Helmet", "model": "assets/red helmet.glb" }]
         }))
         .unwrap();
-        let Some(PackageGalleryMetadata::Single(gallery)) = document.gallery else {
-            panic!("legacy metadata was not recognized");
-        };
-        assert_eq!(gallery.showcase.len(), 1);
-        assert_eq!(gallery.showcase[0].id, "helmet");
-        assert_eq!(gallery.showcase[0].model, "assets/helmet.glb");
+        assert!(viewer.shared_assets);
+        let entries = build_manifest_entries(&[], &[viewer]).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "viewer-helmet");
+        assert_eq!(
+            entries[0].url.as_deref(),
+            Some("./viewer/viewer.html?model=assets%2Fred%20helmet.glb")
+        );
+    }
+
+    #[test]
+    fn gallery_subset_includes_all_routes_for_one_asset_free_binary() {
+        let viewer = single_app_fixture(json!({
+            "name": "Viewer", "category": "Apps", "description": "Shared scene viewer",
+            "shared_assets": false, "instructions": "Drag", "order": 2,
+            "entries": [
+                { "id": "lake", "name": "Lake", "params": { "scene": "lake" } },
+                { "id": "night", "name": "Night", "order": 1, "instructions": "Zoom",
+                  "description": "Night view", "params": { "scene": "sky&sea", "a b": "1+#" } }
+            ]
+        }))
+        .unwrap();
+        let (_, mut apps) = collection_fixture();
+        apps.push(viewer);
+        let mut examples = Vec::new();
+        assert!(needs_shared_assets(&examples, &apps));
+        select_gallery_items(&mut examples, &mut apps, "viewer").unwrap();
+        assert_eq!(apps.len(), 1);
+        assert!(!needs_shared_assets(&examples, &apps));
+        let entries = build_manifest_entries(&examples, &apps).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "night");
+        assert_eq!(entries[0].description, "Night view");
+        assert_eq!(entries[0].instructions.as_deref(), Some("Zoom"));
+        assert_eq!(
+            entries[0].url.as_deref(),
+            Some("./viewer/index.html?a%20b=1%2B%23&scene=sky%26sea")
+        );
+        assert_eq!(
+            entries[1].url.as_deref(),
+            Some("./viewer/index.html?scene=lake")
+        );
+        assert_eq!(entries[1].instructions.as_deref(), Some("Drag"));
+        assert_eq!(entries[1].description, "Shared scene viewer");
+        assert_eq!(entries[0].source_path, entries[1].source_path);
+    }
+
+    #[test]
+    fn selecting_an_example_keeps_its_iframe_even_if_an_app_matches() {
+        let root = workspace_root().unwrap();
+        let metadata = metadata(&root).unwrap();
+        let config = WorkspaceGalleryConfig::from_metadata(&metadata).unwrap();
+        let repo_url = repository_url(&metadata).unwrap();
+        let mut examples = collect_examples(&root, &metadata, &config, &repo_url).unwrap();
+        let mut apps = collect_demo_apps(&root, &metadata, &config, &repo_url).unwrap();
+        // Public routes from the workspace must fit together in the full manifest.
+        build_manifest_entries(&examples, &apps).unwrap();
+        let selected = examples[0].id.clone();
+        apps[0].id.clone_from(&selected);
+        select_gallery_items(&mut examples, &mut apps, &selected).unwrap();
+        assert!(apps.is_empty());
+        assert!(needs_shared_assets(&examples, &apps));
+        let entries = build_manifest_entries(&examples, &apps).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, selected);
+        assert!(matches!(entries[0].kind, GalleryItemKind::Iframe));
+    }
+
+    #[test]
+    fn shared_app_entry_ids_cannot_shadow_other_apps() {
+        let viewer = single_app_fixture(json!({
+            "name": "Viewer", "category": "Apps", "description": "Shared scene viewer",
+            "entries": [{ "id": "myth_orrery", "name": "Other", "params": { "scene": "other" } }]
+        }))
+        .unwrap();
+        let (_, mut apps) = collection_fixture();
+        apps.push(viewer);
+        let err = build_manifest_entries(&[], &apps).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("duplicate gallery entry id 'myth_orrery'")
+        );
     }
 
     #[test]

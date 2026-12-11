@@ -17,6 +17,19 @@ cargo run --locked --example headless_export --no-default-features
 
 [Quick start](./quick-start.md) · [Headless rendering](../advanced/headless-rendering.md)
 
+## Lightborne {#lightborne}
+
+Run `cargo run --locked --release -p studies -- lantern` from this checkout. Pause with Space and drag to compare lanterns with distant ridges. Use Left and Right to adjust nightfall, Up and Down to zoom, and R to reset. Substitute `umbra`, `meridian` or `filament` for `lantern` to change scenes.
+
+[Lantern Drift](/gallery/?example=lantern) · [Umbra](/gallery/?example=umbra) · [Meridian](/gallery/?example=meridian) · [Filament](/gallery/?example=filament)
+
+The two standalone examples below isolate layered parallax and tube deformation. Pause and drag horizontally in the first, then orbit and zoom in the second.
+
+```sh
+cargo run --locked --release --example lantern_drift
+cargo run --locked --release --example filament_tubes
+```
+
 ## Aperture Study {#aperture-study}
 
 ![Aperture Study, a blue and copper spiral rendered with Myth’s Python bindings.](/images/aperture-study-cover.webp)

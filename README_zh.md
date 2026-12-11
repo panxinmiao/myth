@@ -13,17 +13,32 @@
 [![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue.svg)](#开源许可)
 [![WebGPU](https://img.shields.io/badge/WebGPU-Ready-green.svg)](https://gpuweb.github.io/gpuweb/)
 
-[![Myth 渲染的 Bistro 夜景，街灯和彩灯照亮石板路与街角餐馆](docs/public/images/bistro-night.webp)](demo_apps/showcase/scenes/bistro/)
+[![《千灯》 · 月下的天灯从江边双塔间升起，Myth 0.4.0 原生渲染](demo_apps/studies/images/lantern.webp)](demo_apps/studies/)
 
-[**主页**](https://panxinmiao.github.io/myth/zh/) | [**在线演示**](https://panxinmiao.github.io/myth/gallery/) | [**示例代码**](examples/)
+[**官网**](https://panxinmiao.github.io/myth/zh/) · [**WebGPU 画廊**](https://panxinmiao.github.io/myth/gallery/) · [**四个光影场景**](demo_apps/studies/) · [**Rust 示例**](examples/) · [**Python**](bindings/python/)
 
 </div>
 
 ---
 
-## 简介
+Myth 让桌面应用和 WebGPU 浏览器共用 Rust 场景与材质代码。可以把渲染器嵌入已有应用，也可以通过 Python 搭建场景、控制机位并逐帧导出图像。
 
-Myth 可以在原生应用和支持 WebGPU 的浏览器中渲染 3D 动画场景。你可以用 Rust 编写模型查看器，把渲染器嵌入已有应用，也可以用 Python 搭建场景并离屏输出图像。
+## 从《千灯》开始
+
+上图的群山、双塔、天灯和水面都由一块平面上的 WGSL 材质画出。用 Rust 1.92 或更新版本，在当前仓库根目录运行下面的命令，无需另行下载模型。
+
+```sh
+cargo run --locked --release -p studies -- lantern
+```
+
+按空格暂停时间，再按住鼠标左键左右拖动。近处的灯笼掠过月亮时，远山几乎不动。打开[精简版示例](examples/lantern_drift.rs)，试着把各层的视差系数改成一样的值，观察画面的变化。
+
+| [蚀海](demo_apps/studies/src/umbra.wgsl) | [日晷](demo_apps/studies/src/meridian.wgsl) | [丝核](demo_apps/studies/src/filament.rs) |
+| :---: | :---: | :---: |
+| ![日环食倒映在海上](demo_apps/studies/images/umbra.webp) | ![石阶上方的铜环与红球](demo_apps/studies/images/meridian.webp) | ![发光的三叶结](demo_apps/studies/images/filament.webp) |
+| 波面与反射 · `umbra` | 距离场与软阴影 · `meridian` | 72 根管状网格 · `filament` |
+
+把命令末尾的 `lantern` 换成表中的场景名。[场景工程](demo_apps/studies/)支持桌面交互、浏览器运行和离屏录制。[丝核教学示例](examples/filament_tubes.rs)展示了顶点着色器如何把管状网格编成三叶结。
 
 ## 核心特性
 
@@ -50,12 +65,12 @@ cargo run --locked --release --example hello_triangle
 
 ### 创建 Rust 应用
 
-从 Myth 源码目录的上一级执行以下命令。若源码目录名不同，将 `../myth` 替换为实际路径。
+创建一个新项目，并从 crates.io 安装 Myth。
 
 ```sh
 cargo new myth-hello
 cd myth-hello
-cargo add --path ../myth
+cargo add myth-engine@0.4.0 --rename myth
 ```
 
 用下面的代码替换 `src/main.rs`，再运行 `cargo run --release`，即可看到一个带棋盘格纹理的旋转立方体。

@@ -12,10 +12,10 @@ Before running the build scripts, please ensure you have the following toolchain
    ```
 2. **wasm-bindgen CLI** (for generating JS/Wasm bindings):
    ```bash
-   cargo install wasm-bindgen-cli
+   cargo install wasm-bindgen-cli --version 0.2.121 --locked
    ```
 3. **wasm-opt** (Optional, from Binaryen):
-   If you are making a `Release` build, the script will automatically invoke `wasm-opt` to further compress and optimize the Wasm file size.
+   Pass `--optimize-wasm` to use `wasm-opt` on a release build.
 
 ## Usage Guide
 
@@ -24,10 +24,12 @@ You can run these build tasks from anywhere within the Myth workspace using `car
 ### Core Commands
 
 #### 1. Build Web Gallery (Examples)
-Builds all examples containing the `[gallery]` metadata block. It assembles the frontend UI, Wasm binaries, and assets into a unified distribution directory (defaults to `dist/`):
+Builds examples with a `[gallery]` block and registered demo apps. This workspace stages the Gallery in `dist/gallery/` independently of VitePress.
 ```bash
 cargo xtask build-gallery
 ```
+
+For a release, `npm run gallery:build` builds and checks just the Gallery. It requires the Rust and WebAssembly tools above, Clang and Node.js. It runs without installing VitePress. Use a clean checkout for release builds because local files in `examples/assets/` are copied too. The browser app lives in `dist/gallery/`. Run `npm run gallery:check` to check an existing build. Match the CLI version to `wasm-bindgen` in `Cargo.lock` when upgrading.
 
 #### 2. Build All Demo Apps
 Builds all standalone demo applications defined in the workspace and packages their web resources and Wasm files:
@@ -46,14 +48,16 @@ cargo xtask build-app <app_id>
 All of the commands above support the following flags to customize the build behavior:
 
 * **Build Profile**
-  * `--release` (Default): Compiles in Release mode and automatically optimizes the output using `wasm-opt`.
+  * `--release` (Default): Compiles in Release mode.
   * `--debug`: Compiles in Debug mode and skips `wasm-opt`. Recommended for faster iterations during development.
 
 * **Target Filtering (--only)**
-  When batch building, you can use `--only` to compile a specific item, which significantly reduces build time.
+  `build-gallery --only` first looks up an example, then an app ID, then a package. Each invocation replaces the Gallery output, including the manifest. Use `build-app` to refresh just one app in place.
   ```bash
   # Only build the "hello_triangle" example
   cargo xtask build-gallery --only hello_triangle
+  # Build the Gallery with all four studies and one shared Wasm module
+  cargo xtask build-gallery --release --only studies
   ```
 
 * **Custom Features (--features)**
@@ -71,13 +75,7 @@ All of the commands above support the following flags to customize the build beh
 
 ## Build Pipeline Overview
 
-When you execute a build task, the script automatically performs the following steps:
-1. **Metadata Parsing**: Scans `Cargo.toml` and source files for `[gallery]` metadata to collect categories, descriptions, and features.
-2. **Directory Prep**: Clears and creates the distribution directory (`dist/` by default).
-3. **Asset Sync**: Copies shared static assets (like `assets/`) and frontend templates (`demo_apps/gallery/`) to the output directory.
-4. **Wasm Compilation**: Invokes `cargo build --target wasm32-unknown-unknown` to compile the targets.
-5. **Binding & Optimization**: Runs `wasm-bindgen` to generate JavaScript bindings. If in release mode, it runs `wasm-opt` for size optimization.
-6. **Manifest Generation**: Generates an `examples.json` manifest in the `dist/` folder, which the frontend uses to render the gallery UI dynamically.
+`build-gallery` resolves the selected metadata, checks the public IDs, and stages the frontend and `examples.json` in the Gallery directory. It copies `examples/assets/` when the selection contains any example or an app that uses shared assets. Cargo builds the web targets for `wasm32-unknown-unknown`, then `wasm-bindgen` generates the JavaScript bindings.
 
 ## Gallery Metadata Configuration Guide
 
@@ -124,11 +122,35 @@ model = "DamagedHelmet/glTF/DamagedHelmet.gltf"
 order = 1
 ```
 
-### 3. Workspace Configuration
+### 3. Multiple entries for one app
+
+Use `entries` when several Gallery links open the same app with different query parameters. For example, the [studies app](../demo_apps/studies/Cargo.toml) uses one binary and one `web/index.html` page.
+
+```toml
+[package.metadata.gallery]
+name = "Lightborne"
+category = "Lightborne"
+description = "Interactive light studies"
+shared_assets = false
+
+[[package.metadata.gallery.entries]]
+id = "lantern"
+name = "Lantern Drift"
+params = { scene = "lantern" }
+
+[[package.metadata.gallery.entries]]
+id = "meridian"
+name = "Meridian"
+params = { scene = "meridian" }
+```
+
+Each ID must be unique across the Gallery. A nonempty `params` table supplies string keys and values, which xtask URL-encodes to produce links such as `./studies/index.html?scene=lantern`. Each entry may override `description`, `instructions` and `order`. Model viewers use the separate `showcase` format above. Leave `shared_assets` at its default of `true` for apps that read shared assets.
+
+### 4. Workspace Configuration
 You can customize the directory structures by adding the following block to the root `Cargo.toml`:
 ```toml
 [workspace.metadata.gallery]
-dist_dir = "dist"                  # Output directory
+dist_dir = "dist/gallery"          # Output directory
 frontend_dir = "demo_apps/gallery" # Frontend UI template directory
 examples_dir = "examples"          # Path to examples
 shared_assets_dir = "examples/assets" # Path to shared assets
