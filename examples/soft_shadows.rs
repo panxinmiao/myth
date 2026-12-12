@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "egui"
 //! name = "Soft Shadow Gallery"
 //! category = "Lighting & GI"
 //! description = "A warm rectangular key light traces contact and floating shadows through a sculptural gallery. Compare PCF and PCSS, adjust emitter size, and switch between area, spot, and directional light."

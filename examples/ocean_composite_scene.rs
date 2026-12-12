@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "egui"
 //! name = "Ocean Composite Scene"
 //! category = "Environment"
 //! description = "A depth-aware procedural ocean composited behind a lit 3D lookout scene through the reusable ocean helper."

@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "egui"
 //! name = "Procedural Sky"
 //! category = "Environment"
 //! description = "Interactive day-night atmosphere demo with celestial controls and UI overlay."

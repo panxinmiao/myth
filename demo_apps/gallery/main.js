@@ -430,7 +430,12 @@ async function initViewer() {
         return;
     }
 
-    updateProgress(`Loading wasm/${entry.id}/${entry.id}.js`, 30);
+    // The example ID stays in the page URL for the Rust dispatcher. Adding
+    // it to the import URL would bypass the shared module's HTTP cache.
+    const modulePath = entry.bundle
+        ? `./wasm/${entry.bundle}/player.js`
+        : `./wasm/${entry.id}/${entry.id}.js`;
+    updateProgress(`Loading ${entry.name}...`, 30);
     sendToGallery({
         state: "booting",
         label: "Loading Module",
@@ -439,7 +444,7 @@ async function initViewer() {
     });
 
     try {
-        const module = await import(`./wasm/${entry.id}/${entry.id}.js`);
+        const module = await import(modulePath);
 
         updateProgress("Booting runtime...", 70);
         sendToGallery({

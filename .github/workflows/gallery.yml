@@ -38,6 +38,8 @@ jobs:
 
       - name: Build and check all examples and apps
         run: |
+          # Keep the runner's checkout and Cargo home out of published WASM.
+          export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=$HOME=/user --remap-path-prefix=$GITHUB_WORKSPACE=/myth"
           npm run gallery:build
           git diff --exit-code -- Cargo.lock
 

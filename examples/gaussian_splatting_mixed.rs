@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "gaussian_basic"
 //! name = "3DGS Mesh Occlusion"
 //! category = "Gaussian Splatting"
 //! description = "Shows depth-based occlusion between a 3D Gaussian Splatting asset and regular mesh geometry in the same render graph."

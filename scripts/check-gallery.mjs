@@ -17,7 +17,7 @@ const root = path.resolve(positionals[0] ?? path.join(project, 'dist/gallery'));
 const files = new Set();
 const ids = new Set();
 const categories = new Set();
-const bundles = new Set();
+const bundles = new Map();
 const errors = new Set();
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const read = file => readFileSync(path.join(root, file), 'utf8');
@@ -31,8 +31,11 @@ function requireFile(file) {
 }
 
 function checkBundle(dir, name) {
-  if (bundles.has(dir)) return;
-  bundles.add(dir);
+  if (bundles.has(dir)) {
+    if (bundles.get(dir) !== name) errors.add('Conflicting Gallery bundles in ' + dir);
+    return;
+  }
+  bundles.set(dir, name);
   requireFile(dir + '/LTC-LICENSE.txt');
   const js = dir + '/' + name + '.js';
   const wasm = dir + '/' + name + '_bg.wasm';
@@ -62,7 +65,15 @@ function checkItem(item) {
 
   if (type === 'iframe') {
     requireFile('viewer.html');
-    checkBundle('wasm/' + id, id);
+    // A Pages deployment may reuse an earlier, already-built Gallery.
+    if (item.bundle === undefined && !values.full) {
+      checkBundle('wasm/' + id, id);
+    } else {
+      if (!text(item.bundle) || !/^[\w-]+$/.test(item.bundle)) {
+        throw new Error('Invalid player bundle for ' + id);
+      }
+      checkBundle('wasm/' + item.bundle, 'player');
+    }
     return;
   }
   // Several scene and model URLs can share a single app and binding package.
@@ -117,7 +128,7 @@ function checkFullBuild() {
   for (const id of expected) if (!ids.has(id)) errors.add('Missing Gallery entry: ' + id);
   for (const id of ids) if (!expected.has(id)) errors.add('Unexpected Gallery entry: ' + id);
 
-  // xtask copies the local assets directory, including any ignored files.
+  // A full release must contain exactly the shared assets tracked by Git.
   const assets = new Set(tracked.filter(file => file.startsWith('examples/assets/'))
     .map(file => file.slice('examples/'.length)));
   for (const file of assets) requireFile(file);
@@ -144,6 +155,13 @@ function check() {
     if (categories.has(group.category)) errors.add('Duplicate category: ' + group.category);
     categories.add(group.category);
     for (const item of group.items) checkItem(item);
+  }
+  for (const file of files) {
+    if (!file.startsWith('wasm/') || !file.endsWith('.wasm')) continue;
+    const name = bundles.get(path.posix.dirname(file));
+    if (!name || path.posix.basename(file) !== name + '_bg.wasm') {
+      errors.add('Unreferenced Gallery WebAssembly module: ' + file);
+    }
   }
   if (values.full) checkFullBuild();
 }

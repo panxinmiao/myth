@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "models"
 //! name = "glTF Helmet"
 //! category = "Materials"
 //! description = "Loads the DamagedHelmet sample and frames it with orbit controls."

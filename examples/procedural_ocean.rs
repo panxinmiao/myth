@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "egui"
 //! name = "Procedural Ocean"
 //! category = "Environment"
 //! description = "A fullscreen procedural ocean rendered through a reusable custom pass, with live controls and a neutral output chain for the reference look."

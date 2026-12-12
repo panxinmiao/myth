@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "egui"
 //! name = "Sky Ocean"
 //! category = "Environment"
 //! description = "Procedural sky and reusable ocean compositing fused into a single day-night scene with synchronized solar-time controls."

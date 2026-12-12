@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "models"
 //! name = "Sponza (SSAO & Shadows)"
 //! category = "Lighting & GI"
 //! description = "Large streamed glTF scene used to stress-test lighting and traversal."

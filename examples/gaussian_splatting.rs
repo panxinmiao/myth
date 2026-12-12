@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "gaussian_basic"
 //! name = "3D Gaussian Splatting"
 //! category = "Gaussian Splatting"
 //! description = "Loads and renders a 3D Gaussian Splatting asset without UI overhead."

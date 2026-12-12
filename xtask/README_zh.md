@@ -29,7 +29,18 @@
 cargo xtask build-gallery
 ```
 
-在干净的 Git 检出目录中运行 `npm run gallery:build`，即可构建 Gallery 发布版，并对照源码中的示例目录和共享资源进行完整校验。构建时会复制 `examples/assets/` 下的本地文件。除上述 WebAssembly 工具外，还需要 Git、Node.js 22、Clang 和 Cargo。升级时请让 CLI 版本与 `Cargo.lock` 里的 `wasm-bindgen` 保持一致。
+在干净的 Git 检出目录中运行 `npm run gallery:build`，即可构建 Gallery 发布版，并对照源码中的示例目录和共享资源进行完整校验。除上述 WebAssembly 工具外，还需要 Git、Node.js 22、Clang 和 Cargo。升级时请让 CLI 版本与 `Cargo.lock` 里的 `wasm-bindgen` 保持一致。
+
+完整的 Gallery 发布版只打包 `examples/assets/` 下已由 Git 跟踪的文件，避免将本地下载的 Bistro 模型等可选资源带入站点。Debug、`--only` 和独立应用构建仍可使用本地资源。若新增了需要公开发布的共享文件，请在完整构建前将其纳入 Git。
+
+[Gallery 工作流](../.github/workflows/gallery.yml)会将 Rust 诊断信息中的用户目录和仓库路径替换为通用路径。本地公开发布时，可在仓库根目录的 POSIX shell 中按相同方式构建。
+
+```bash
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=$HOME=/user --remap-path-prefix=$PWD=/myth"
+npm run gallery:build
+```
+
+如果已设置 `RUSTFLAGS` 或 `CARGO_ENCODED_RUSTFLAGS`，请将映射参数追加到已有变量中。路径含空格时使用编码形式。Release 构建还会移除 Wasm 的 `name` 和 `producers` 段，Debug 构建保留这两段以便排查问题。
 
 已有构建可用 Node.js 22 运行 `npm run gallery:check` 检查。该命令默认读取 `dist/gallery/`，也支持通过 `--only` 构建的部分示例。如需检查其他目录，运行 `node scripts/check-gallery.mjs <gallery-dir>`。加上 `--full` 可执行发布版的完整校验。
 
@@ -77,15 +88,20 @@ cargo xtask build-app <app_id>
 
 ## 构建流程简述
 
-`build-gallery` 解析所选目标的元数据、检查公开 ID，并将前端和 `examples.json` 写入 Gallery 目录。只要选中任一引擎示例或使用共享资源的应用，就会复制 `examples/assets/`。Cargo 随后编译 `wasm32-unknown-unknown` 目标，再由 `wasm-bindgen` 生成 JavaScript 绑定。
+`build-gallery` 解析所选目标的元数据、检查公开 ID，并将前端写入 Gallery 目录。只要选中任一引擎示例或使用共享资源的应用，就会复制 `examples/assets/`。Cargo 随后编译 `wasm32-unknown-unknown` 目标，再由 `wasm-bindgen` 生成 JavaScript 绑定。`examples.json` 记录每个 Web 示例对应的播放器。
 
+### 示例共享播放器
+
+Gallery 根据依赖给 Web 示例分组。以 `viewer.html?example=hello_triangle` 为例，查看器先从 `examples.json` 查出该示例的 `bundle`，再加载 `wasm/<bundle>/player.js`。播放器根据链接中的示例 ID 启动指定场景。打开同组的另一个示例时，浏览器可以复用缓存中的 JavaScript 和 `player_bg.wasm`。每个查看器仍会创建独立的引擎实例，按需加载自己的场景资源。
+
+播放器目录名包含内容指纹。部署时可为这些目录设置缓存，确保 `examples.json` 能及时更新，并将清单和它引用的文件一同发布。本地调试可用 `--only hello_triangle` 构建仅包含该示例的播放器。独立演示应用仍使用各自的页面和包。
 
 ## Gallery 元数据配置指南
 
 `xtask` 通过解析文件中的元数据来决定如何构建和展示示例。要将一个新的示例或应用加入 Gallery，您需要按以下格式添加配置：
 
 ### 1. 引擎示例 (Examples)
-在 `examples/` 目录下的 `.rs` 文件顶部（前48行内），使用 `//!` 文档注释块编写 TOML 格式的配置：
+在 `examples/` 目录下的示例源码前 48 行内，使用 `//!` 文档注释块编写 TOML 格式的配置。播放器将每个 Web 示例作为 Rust 模块编译，请用 `#[myth::main]` 标注入口函数，并用模块相对路径引用示例内部的辅助代码。
 
 ```rust
 //! [gallery]
@@ -96,6 +112,7 @@ cargo xtask build-app <app_id>
 //! web = true
 //! features = ["some_optional_feature"]
 
+#[myth::main]
 fn main() {
     // ...
 }
@@ -105,6 +122,11 @@ fn main() {
 * **order** (可选): 排序权重，数字越小越靠前。
 * **web** (可选): 是否支持 WebAssembly 构建（默认为 `true`）。
 * **features** (可选): 构建此示例时需要激活的 Cargo features 列表。
+* **bundle** (可选): 手动指定播放器分组。例如，加载 glTF 模型的材质示例可以写 `//! bundle = "models"`。同组示例会启用各自所需 Cargo 特性的并集，建议将依赖较大的示例放到对应的专用组中。
+
+默认情况下，依赖 `3dgs` 系列特性的示例归入 `gaussian` 组。Materials、Post Effects、Animation 和 Lighting & GI 四个分类依次对应 `materials`、`effects`、`models` 和 `lighting`，其余示例归入 `basic`。
+
+手动分组优先。例如，[程序化海洋](../examples/procedural_ocean.rs)和[面光源](../examples/area_lights.rs)都指定使用 `egui` 组，让基础和光照示例无需加载额外的界面代码。[NPZ 示例](../examples/gaussian_splatting.rs)使用 `gaussian_basic`，可省去完整查看器和其他格式的解码代码。调整分组后，公开链接中的 ID 和原生端的 `cargo run --example` 命令都保持不变。
 
 ### 2. 独立演示应用 (Demo Apps)
 对于 `demo_apps/` 目录下的独立应用，元数据需配置在应用的 `Cargo.toml` 中：

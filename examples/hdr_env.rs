@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "models"
 //! name = "HDR Environment"
 //! category = "Environment"
 //! description = "Loads an HDR environment and a glTF asset to demonstrate image-based lighting."

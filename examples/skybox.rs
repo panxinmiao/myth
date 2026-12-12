@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "models"
 //! name = "Skybox & Backgrounds"
 //! category = "Environment"
 //! description = "Compares solid, gradient, panoramic, cubemap, and procedural background modes."

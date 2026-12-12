@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "egui"
 //! name = "Area Light Atelier"
 //! category = "Lighting & GI"
 //! description = "Three rectangular softboxes illuminate a sculptural material study. Explore LTC highlights, panel dimensions, radiance, and mixed punctual lighting."

@@ -29,7 +29,18 @@ Builds examples with a `[gallery]` block and registered demo apps into `dist/gal
 cargo xtask build-gallery
 ```
 
-For a release, run `npm run gallery:build` from a clean Git checkout. This builds the Gallery and runs the full check against the source catalog and shared assets. The build copies local files from `examples/assets/`. It requires Git, Node.js 22, Clang, Cargo and the WebAssembly tools above. Match the CLI version to `wasm-bindgen` in `Cargo.lock` when upgrading.
+For a release, run `npm run gallery:build` from a clean Git checkout. This builds the Gallery and runs the full check against the source catalog and shared assets. It requires Git, Node.js 22, Clang, Cargo and the WebAssembly tools above. Match the CLI version to `wasm-bindgen` in `Cargo.lock` when upgrading.
+
+A complete release build of the Gallery includes only Git-tracked files under `examples/assets/`. This keeps local downloads such as the optional Bistro model out of the published files. Debug builds, `--only` and standalone app builds can still use local assets. Add any new shared files intended for release to Git before running the full build.
+
+The [Gallery workflow](../.github/workflows/gallery.yml) remaps the runner's home and checkout paths in Rust diagnostics. To use the same settings for a public build from the checkout root in a POSIX shell, run
+
+```bash
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=$HOME=/user --remap-path-prefix=$PWD=/myth"
+npm run gallery:build
+```
+
+If you already set `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`, add the mappings there. Use the encoded form for paths containing spaces. Release builds also strip the Wasm `name` and `producers` sections. Debug builds retain them for troubleshooting.
 
 To check an existing build with Node.js 22, run `npm run gallery:check`. It reads `dist/gallery/` and accepts partial builds made with `--only`. For another directory, use `node scripts/check-gallery.mjs <gallery-dir>`. Add `--full` for the release check.
 
@@ -77,14 +88,20 @@ All of the commands above support the following flags to customize the build beh
 
 ## Build Pipeline Overview
 
-`build-gallery` resolves the selected metadata, checks the public IDs, and stages the frontend and `examples.json` in the Gallery directory. It copies `examples/assets/` when the selection contains any example or an app that uses shared assets. Cargo builds the web targets for `wasm32-unknown-unknown`, then `wasm-bindgen` generates the JavaScript bindings.
+`build-gallery` resolves the selected metadata, checks the public IDs, and stages the frontend in the Gallery directory. It copies `examples/assets/` when the selection contains any example or an app that uses shared assets. Cargo builds the web targets for `wasm32-unknown-unknown`, then `wasm-bindgen` generates the JavaScript bindings. The `examples.json` manifest maps each web example to its player.
+
+### Shared example players
+
+The Gallery groups web examples by dependency needs. A link such as `viewer.html?example=hello_triangle` still selects one example. The viewer looks up its `bundle` in `examples.json`, imports `wasm/<bundle>/player.js`, and the player starts the requested example. A second example in the same group can reuse the cached JavaScript and `player_bg.wasm`. Each viewer creates its own engine instance and loads its own assets.
+
+The bundle directory includes a content fingerprint. Serve the directory with cacheable headers and keep `examples.json` fresh. Publish the manifest and its referenced files together. For local iteration, `--only hello_triangle` builds a player containing just that example. Standalone apps retain their own launch pages and packages.
 
 ## Gallery Metadata Configuration Guide
 
 The `xtask` script relies on metadata to discover, categorize, and build items for the gallery. To add a new example or demo app to the gallery, you need to provide the appropriate metadata.
 
 ### 1. Engine Examples
-For single-file examples located in the `examples/` directory, add a TOML block using `//!` module doc comments at the top of the `.rs` file (within the first 48 lines):
+Add a TOML block using `//!` module doc comments within the first 48 lines of the example source file in `examples/`. The player compiles each web example as a Rust module. Use `#[myth::main]` on its entry point and refer to local helpers with module-relative paths.
 
 ```rust
 //! [gallery]
@@ -95,6 +112,7 @@ For single-file examples located in the `examples/` directory, add a TOML block 
 //! web = true
 //! features = ["some_optional_feature"]
 
+#[myth::main]
 fn main() {
     // ...
 }
@@ -104,6 +122,11 @@ fn main() {
 * **order** (Optional): Sorting priority (lower numbers appear first).
 * **web** (Optional): Whether it supports WebAssembly target (defaults to `true`).
 * **features** (Optional): A list of Cargo features required to build this example.
+* **bundle** (Optional): Override the inferred player group, for example `//! bundle = "models"` for a material demo that loads a glTF model. The group shares the combined Cargo features of its examples, so keep heavy dependencies out of the basic player.
+
+By default, examples requiring `3dgs` features use the `gaussian` player. Materials, Post Effects, Animation and Lighting & GI use `materials`, `effects`, `models` and `lighting` respectively. Other examples use `basic`.
+
+Explicit group names take precedence. For example, [Procedural Ocean](../examples/procedural_ocean.rs) and [Area Lights](../examples/area_lights.rs) both select `egui` so the basic and lighting players can skip the extra UI code. The [NPZ example](../examples/gaussian_splatting.rs) uses `gaussian_basic` to avoid downloading the full viewer and its other format readers. Changing the player group leaves the public ID and the native `cargo run --example` command intact.
 
 ### 2. Demo Apps
 For standalone crates in the `demo_apps/` directory, define the metadata in the app's `Cargo.toml`:

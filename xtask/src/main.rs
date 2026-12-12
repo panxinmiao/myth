@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -7,6 +8,7 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow, bail};
 use cargo_metadata::{Metadata, MetadataCommand, Package, Target, TargetKind};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +116,7 @@ struct ExampleGalleryMetadata {
     web: Option<bool>,
     note: Option<String>,
     features: Option<Vec<String>>,
+    bundle: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,7 +199,7 @@ impl GalleryItemKind {
 #[derive(Debug, Clone)]
 struct ExampleSpec {
     id: String,
-    target_name: String,
+    bundle: String,
     name: String,
     category: String,
     description: String,
@@ -258,6 +261,8 @@ struct ManifestCategory {
 #[derive(Debug, Serialize)]
 struct ManifestItem {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle: Option<String>,
     name: String,
     #[serde(rename = "type")]
     kind: String,
@@ -418,30 +423,53 @@ fn build_gallery(
     let manifest_entries = build_manifest_entries(&examples, &apps)?;
     let dist_root = prepare_clean_dir(&workspace_root.join(&config.dist_dir))?;
     if needs_shared_assets(&examples, &apps) {
-        sync_shared_assets(workspace_root, config, &dist_root)?;
+        if profile == Profile::Release && only.is_none() {
+            copy_release_assets(
+                &workspace_root.join(&config.shared_assets_dir),
+                &dist_root.join("assets"),
+            )?;
+        } else {
+            sync_shared_assets(workspace_root, config, &dist_root)?;
+        }
     }
 
     let gallery_root = dist_root.clone();
     stage_gallery_frontend(workspace_root, config, &gallery_root)?;
 
-    write_manifest(&gallery_root.join("examples.json"), &manifest_entries)?;
-
     let wasm_root = prepare_clean_dir(&gallery_root.join(&config.wasm_dist_dir))?;
+    let target_dir = metadata.target_directory.as_std_path();
+    let mut groups = BTreeMap::<&str, Vec<&ExampleSpec>>::new();
     for spec in examples.iter().filter(|spec| spec.web_supported) {
-        build_example_target(
+        groups.entry(&spec.bundle).or_default().push(spec);
+    }
+    let mut bundles = BTreeMap::new();
+    for (group, mut members) in groups {
+        // UI ordering and translations should not invalidate a player.
+        members.sort_by_key(|spec| &spec.id);
+        let directory = build_player(
             workspace_root,
+            target_dir,
             profile,
             features,
-            spec,
+            group,
+            &members,
             &wasm_root,
             optimize_wasm,
         )?;
+        for member in members {
+            bundles.insert(member.id.as_str(), directory.clone());
+        }
     }
-    validate_gallery_example_bundles(&wasm_root, &examples)?;
+    write_manifest(
+        &gallery_root.join("examples.json"),
+        &manifest_entries,
+        &bundles,
+    )?;
 
     for app in apps.iter().filter(|spec| spec.web_supported) {
         build_app_spec(
             workspace_root,
+            target_dir,
             profile,
             features,
             app,
@@ -476,6 +504,7 @@ fn build_apps(
     for app in apps.iter().filter(|spec| spec.web_supported) {
         build_app_spec(
             workspace_root,
+            metadata.target_directory.as_std_path(),
             profile,
             features,
             app,
@@ -570,9 +599,32 @@ fn collect_examples(
 
         let source_rel = normalize_path(source_path.strip_prefix(workspace_root)?);
 
+        let mut features = gallery.features.unwrap_or_default();
+        features.extend(target.required_features.iter().cloned());
+        let bundle = gallery.bundle.unwrap_or_else(|| {
+            if features.iter().any(|feature| feature.starts_with("3dgs")) {
+                "gaussian"
+            } else {
+                match gallery.category.as_str() {
+                    "Lighting & GI" => "lighting",
+                    "Materials" => "materials",
+                    "Post Effects" => "effects",
+                    "Animation" => "models",
+                    _ => "basic",
+                }
+            }
+            .to_owned()
+        });
+        if bundle.is_empty()
+            || !bundle
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            bail!("invalid Gallery bundle '{bundle}' in {source_rel}");
+        }
         specs.push(ExampleSpec {
             id: target.name.clone(),
-            target_name: target.name.clone(),
+            bundle: bundle.to_ascii_lowercase(),
             name: gallery.name,
             category: gallery.category,
             description: gallery.description,
@@ -582,7 +634,7 @@ fn collect_examples(
             source_url: Some(source_url(repo_url, &source_rel)),
             web_supported: gallery.web.unwrap_or(true),
             note: gallery.note,
-            features: gallery.features.unwrap_or_default(),
+            features,
         });
     }
 
@@ -936,7 +988,11 @@ fn build_manifest_entries(
     Ok(entries)
 }
 
-fn write_manifest(path: &Path, entries: &[ManifestEntry]) -> Result<()> {
+fn write_manifest(
+    path: &Path,
+    entries: &[ManifestEntry],
+    bundles: &BTreeMap<&str, String>,
+) -> Result<()> {
     let mut grouped: BTreeMap<String, Vec<&ManifestEntry>> = BTreeMap::new();
     for entry in entries {
         grouped
@@ -959,6 +1015,7 @@ fn write_manifest(path: &Path, entries: &[ManifestEntry]) -> Result<()> {
                     .into_iter()
                     .map(|entry| ManifestItem {
                         id: entry.id.clone(),
+                        bundle: bundles.get(entry.id.as_str()).cloned(),
                         name: entry.name.clone(),
                         kind: entry.kind.as_str().to_string(),
                         description: entry.description.clone(),
@@ -1016,6 +1073,32 @@ fn sync_shared_assets(
     replace_dir(&source, &destination)
 }
 
+/// Local checkouts may have large native-only downloads (e.g. Bistro).
+/// Match the public asset list verified by scripts/check-gallery.mjs.
+fn copy_release_assets(source: &Path, destination: &Path) -> Result<()> {
+    let tracked = Command::new("git")
+        .current_dir(source)
+        .args(["ls-files", "-z", "--", "."])
+        .output()
+        .context("Git is required to identify releasable Gallery assets")?;
+    if !tracked.status.success() {
+        bail!(
+            "A full Gallery release requires a Git checkout. Cannot list tracked assets: {}",
+            String::from_utf8_lossy(&tracked.stderr)
+        );
+    }
+    let paths =
+        std::str::from_utf8(&tracked.stdout).context("Gallery assets must have UTF-8 names")?;
+    if paths.is_empty() {
+        bail!("No tracked Gallery assets found. Build the release from a Git checkout.");
+    }
+    for name in paths.split_terminator('\0') {
+        let path = package_resource_path(source, name)?;
+        copy_file(&path, &destination.join(name))?;
+    }
+    Ok(())
+}
+
 fn stage_gallery_frontend(
     workspace_root: &Path,
     config: &WorkspaceGalleryConfig,
@@ -1025,112 +1108,107 @@ fn stage_gallery_frontend(
     replace_dir(&frontend_dir, gallery_root)
 }
 
-fn build_example_target(
+/// Compile the example files as ordinary Rust modules so paths, auxiliary
+/// modules and include_str! keep working. Only this final rustc invocation
+/// suppresses the individual wasm-bindgen start attributes.
+fn build_player(
     workspace_root: &Path,
+    target_dir: &Path,
     profile: Profile,
     features: Option<&str>,
-    spec: &ExampleSpec,
+    group: &str,
+    members: &[&ExampleSpec],
     wasm_root: &Path,
-    optimize_wasm_flag: bool,
-) -> Result<()> {
+    optimize: bool,
+) -> Result<String> {
+    let registry_dir = prepare_dist(&target_dir.join("gallery-registries"))?;
+    let registry_path = registry_dir.join(format!("{group}.rs"));
+    let mut registry = String::new();
+    let mut arms = String::new();
+    let mut enabled = BTreeSet::new();
+    enabled.extend(features);
+    for (index, spec) in members.iter().enumerate() {
+        let path = workspace_root.join(&spec.source_path);
+        let path = path.to_str().context("non-UTF-8 example path")?;
+        writeln!(registry, "#[path = {path:?}] mod scene_{index};")?;
+        writeln!(arms, "{:?} => Some(scene_{index}::wasm_main),", spec.id)?;
+        enabled.extend(spec.features.iter().map(String::as_str));
+    }
+    writeln!(
+        registry,
+        "fn lookup(id: &str) -> Option<fn()> {{ match id {{ {arms} _ => None }} }}"
+    )?;
+    if fs::read_to_string(&registry_path).ok().as_ref() != Some(&registry) {
+        fs::write(&registry_path, registry)?;
+    }
+
     let mut cargo = Command::new("cargo");
     cargo
         .current_dir(workspace_root)
         .env("MYTH_ASSET_PATH", "assets/")
+        .env("MYTH_GALLERY_REGISTRY", &registry_path)
         .args([
-            "build",
+            "rustc",
             "--package",
             "myth-engine",
             "--target",
             "wasm32-unknown-unknown",
             "--example",
-            &spec.target_name,
+            "gallery_player",
         ])
         .args(profile.cargo_args());
-
-    let mut all_features = Vec::new();
-    if let Some(feats) = features {
-        all_features.push(feats.to_string());
+    if !enabled.is_empty() {
+        cargo.args([
+            "--features",
+            &enabled.into_iter().collect::<Vec<_>>().join(","),
+        ]);
     }
-    if !spec.features.is_empty() {
-        all_features.push(spec.features.join(","));
-    }
+    cargo.args(["--", "--cfg", "myth_gallery_player"]);
+    run_command(
+        &mut cargo,
+        &format!(
+            "building Gallery player {group} ({} examples)",
+            members.len()
+        ),
+    )?;
 
-    if !all_features.is_empty() {
-        cargo.args(["--features", &all_features.join(",")]);
-    }
-
-    run_command(&mut cargo, &format!("building gallery example {}", spec.id))?;
-
-    let wasm_path = workspace_root
-        .join("target")
+    let wasm_path = target_dir
         .join("wasm32-unknown-unknown")
         .join(profile.dir_name())
-        .join("examples")
-        .join(format!("{}.wasm", spec.target_name));
+        .join("examples/gallery_player.wasm");
 
-    // wasm-bindgen snippet names are local ordinals (inline0.js, inline1.js, ...),
-    // not content-addressed names. Different examples may assign different
-    // contents to the same snippet path, so their complete outputs must never
-    // share a directory.
-    let output_dir = prepare_clean_dir(&wasm_root.join(&spec.id))?;
-    wasm_bindgen(&wasm_path, &output_dir)?;
+    // wasm-bindgen snippet names are local ordinals. Keep a complete output
+    // tree per player and fingerprint its JS, snippets and WASM together.
+    let output_dir = prepare_clean_dir(&wasm_root.join(format!(".building-{group}")))?;
+    wasm_bindgen(&wasm_path, &output_dir, profile, "player")?;
     copy_file(
         &workspace_root.join("crates/myth_render/assets/ltc/LICENSE.txt"),
         &output_dir.join("LTC-LICENSE.txt"),
     )?;
-    optimize_wasm(profile, &output_dir, &spec.target_name, optimize_wasm_flag)
+    optimize_wasm(profile, &output_dir, "player", optimize)?;
+    validate_generated_snippet_references(&output_dir, &output_dir.join("player.js"))?;
+    if !output_dir.join("player_bg.wasm").is_file() {
+        bail!("missing WebAssembly module for Gallery player {group}");
+    }
+    let directory = format!("{group}-{}", fingerprint(&output_dir)?);
+    fs::rename(&output_dir, wasm_root.join(&directory))?;
+    Ok(directory)
 }
 
-fn validate_gallery_example_bundles(wasm_root: &Path, examples: &[ExampleSpec]) -> Result<()> {
-    let expected_directories = examples
-        .iter()
-        .filter(|spec| spec.web_supported)
-        .map(|spec| spec.id.as_str())
-        .collect::<BTreeSet<_>>();
-
-    for entry in fs::read_dir(wasm_root)
-        .with_context(|| format!("failed to inspect {}", wasm_root.display()))?
-    {
+fn fingerprint(directory: &Path) -> Result<String> {
+    let mut digest = Sha256::new();
+    for entry in WalkDir::new(directory).sort_by_file_name() {
         let entry = entry?;
-        let is_example_directory = entry.file_type()?.is_dir()
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| expected_directories.contains(name));
-        if !is_example_directory {
-            bail!(
-                "gallery wasm artifact is not scoped to an example: {}",
-                entry.path().display()
-            );
+        if entry.file_type().is_file() {
+            let path = normalize_path(entry.path().strip_prefix(directory)?);
+            let bytes = fs::read(entry.path())?;
+            digest.update((path.len() as u64).to_le_bytes());
+            digest.update(path.as_bytes());
+            digest.update((bytes.len() as u64).to_le_bytes());
+            digest.update(bytes);
         }
     }
-
-    for spec in examples.iter().filter(|spec| spec.web_supported) {
-        let output_dir = wasm_root.join(&spec.id);
-        let module_path = output_dir.join(format!("{}.js", spec.target_name));
-        let wasm_path = output_dir.join(format!("{}_bg.wasm", spec.target_name));
-
-        if !module_path.is_file() {
-            bail!(
-                "gallery example '{}' is missing generated module {}",
-                spec.id,
-                module_path.display()
-            );
-        }
-        if !wasm_path.is_file() {
-            bail!(
-                "gallery example '{}' is missing generated WebAssembly module {}",
-                spec.id,
-                wasm_path.display()
-            );
-        }
-
-        validate_generated_snippet_references(&output_dir, &module_path)
-            .with_context(|| format!("invalid wasm-bindgen output for example '{}'", spec.id))?;
-    }
-
-    Ok(())
+    Ok(format!("{:x}", digest.finalize())[..12].to_owned())
 }
 
 fn validate_generated_snippet_references(output_dir: &Path, module_path: &Path) -> Result<()> {
@@ -1185,6 +1263,7 @@ fn validate_generated_snippet_references(output_dir: &Path, module_path: &Path) 
 
 fn build_app_spec(
     workspace_root: &Path,
+    target_dir: &Path,
     profile: Profile,
     features: Option<&str>,
     spec: &AppSpec,
@@ -1194,7 +1273,7 @@ fn build_app_spec(
     let mut cargo = app_build_command(workspace_root, profile, features, spec);
     run_command(&mut cargo, &format!("building app {}", spec.id))?;
 
-    let wasm_path = app_wasm_path(workspace_root, profile, spec);
+    let wasm_path = app_wasm_path(target_dir, profile, spec);
     let app_root = dist_root.join(&spec.id);
     if let Some(shared_web_dir) = &spec.shared_web_dir {
         replace_dir(shared_web_dir, &app_root)?;
@@ -1205,7 +1284,7 @@ fn build_app_spec(
     }
 
     let output_dir = prepare_clean_dir(&app_root.join("pkg"))?;
-    wasm_bindgen(&wasm_path, &output_dir)?;
+    wasm_bindgen(&wasm_path, &output_dir, profile, &spec.target_name)?;
     copy_file(
         &workspace_root.join("crates/myth_render/assets/ltc/LICENSE.txt"),
         &output_dir.join("LTC-LICENSE.txt"),
@@ -1253,26 +1332,30 @@ fn app_build_command(
     cargo
 }
 
-fn app_wasm_path(workspace_root: &Path, profile: Profile, spec: &AppSpec) -> PathBuf {
-    workspace_root
-        .join("target")
+fn app_wasm_path(target_dir: &Path, profile: Profile, spec: &AppSpec) -> PathBuf {
+    target_dir
         .join("wasm32-unknown-unknown")
         .join(profile.dir_name())
         .join(format!("{}.wasm", spec.target_name))
 }
 
-fn wasm_bindgen(wasm_path: &Path, output_dir: &Path) -> Result<()> {
+fn wasm_bindgen(wasm_path: &Path, output_dir: &Path, profile: Profile, name: &str) -> Result<()> {
     fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
 
     let mut command = Command::new("wasm-bindgen");
     command.arg(wasm_path).args([
+        "--out-name",
+        name,
         "--out-dir",
         output_dir.to_str().context("non-utf8 output dir")?,
         "--target",
         "web",
         "--no-typescript",
     ]);
+    if profile == Profile::Release {
+        command.args(["--remove-name-section", "--remove-producers-section"]);
+    }
 
     run_command(
         &mut command,
@@ -1580,8 +1663,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            app_wasm_path(&root, Profile::Release, orrery),
-            root.join("target/wasm32-unknown-unknown/release/myth_orrery.wasm")
+            app_wasm_path(&root.join("build-cache"), Profile::Release, orrery),
+            root.join("build-cache/wasm32-unknown-unknown/release/myth_orrery.wasm")
         );
         let command = app_build_command(&root, Profile::Debug, Some("extra"), &specs[2]);
         let args: Vec<_> = command

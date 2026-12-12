@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "gaussian_basic"
 //! name = "3DGS LEGO Lighting & Shadows"
 //! category = "Gaussian Splatting"
 //! description = "Lights the bundled LEGO Gaussian asset with engine-native direct lighting and projects its shadow onto a PBR floor."

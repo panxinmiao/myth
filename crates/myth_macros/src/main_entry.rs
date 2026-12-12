@@ -101,16 +101,32 @@ fn wasm_wrapper(user_ident: &syn::Ident, return_type: &ReturnType, is_async: boo
 
     quote! {
         #[cfg(target_arch = "wasm32")]
-        #[::myth::app::__macro_support::wasm_bindgen::prelude::wasm_bindgen(start)]
-        pub fn wasm_main() {
-            ::std::panic::set_hook(Box::new(
-                ::myth::app::__macro_support::console_error_panic_hook::hook,
-            ));
-            let _ = ::myth::app::__macro_support::console_log::init_with_level(
-                ::myth::app::__macro_support::log::Level::Info,
-            );
+        pub use __myth_wasm_entry::wasm_main;
 
-            #call
+        // The Gallery links multiple unmodified example modules. Its own start
+        // hook selects one wasm_main, including the usual async/error handling.
+        // Only xtask's player target is compiled with this private cfg.
+        #[cfg(target_arch = "wasm32")]
+        #[allow(unexpected_cfgs)]
+        mod __myth_wasm_entry {
+            use super::#user_ident;
+
+            #[cfg_attr(
+                not(myth_gallery_player),
+                ::myth::app::__macro_support::wasm_bindgen::prelude::wasm_bindgen(
+                    start, wasm_bindgen = ::myth::app::__macro_support::wasm_bindgen
+                )
+            )]
+            pub fn wasm_main() {
+                ::std::panic::set_hook(Box::new(
+                    ::myth::app::__macro_support::console_error_panic_hook::hook,
+                ));
+                let _ = ::myth::app::__macro_support::console_log::init_with_level(
+                    ::myth::app::__macro_support::log::Level::Info,
+                );
+
+                #call
+            }
         }
     }
 }

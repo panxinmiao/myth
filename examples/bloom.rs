@@ -1,4 +1,5 @@
 //! [gallery]
+//! bundle = "models"
 //! name = "Bloom"
 //! category = "Post Effects"
 //! description = "Interactive bloom tuning demo driven by a glTF character and HDR lighting."
