@@ -10,6 +10,12 @@ Run these commands from the repository root.
 | Check terrain at scale | `pwsh scripts/validate-terrain-scale.ps1` runs the scale checks. Use `-GenerateFixtures` to cook the required fixtures on the first run. |
 | Compare renderer performance | [Render-world benchmark](compare-render-world.ps1) and [Gaussian runtime benchmark](compare-gaussian-runtime.ps1) |
 
+## GitHub Pages
+
+**Deploy Pages** rebuilds the Gallery by default. For site-only changes, set `gallery_run_id` to a successful **Deploy Pages** run on this repository's `main` branch with an unexpired `myth-gallery` artifact (retained for seven days). Leave `gallery_redirect` off when reusing a build.
+
+Before upload, `node scripts/stage-pages-media.mjs --out dist` checks the 13 native clips against [the pinned SHA-256 hashes](pages-media-0.4.0.json) and reports the total site size. To verify offline after assembling the compatibility pages, append `--source <local-media-0.4.0-directory>`. Keep release videos out of Git.
+
 ## Performance validation policy
 
 The benchmark scripts provide measurements and no-regression gates. They do

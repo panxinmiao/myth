@@ -7,6 +7,11 @@ on:
         description: Redirect the Gallery to the main site instead of hosting it on Pages
         type: boolean
         default: false
+      gallery_run_id:
+        description: Reuse the Gallery from a successful main Deploy Pages run (leave blank to rebuild)
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -17,15 +22,17 @@ concurrency:
 
 jobs:
   gallery:
-    if: github.ref == 'refs/heads/main' && !inputs.gallery_redirect && vars.MYTH_SITE_ORIGIN != ''
+    if: github.ref == 'refs/heads/main' && !inputs.gallery_redirect && inputs.gallery_run_id == '' && vars.MYTH_SITE_ORIGIN != ''
     uses: ./.github/workflows/gallery.yml
 
   assemble:
     needs: gallery
-    # A skipped Gallery is expected in redirect mode. Missing configuration
-    # must fail explicitly even when there was no Gallery build.
+    # Redirects and site-only updates skip compilation.
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.gallery.result == 'success' || needs.gallery.result == 'skipped') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,16 +52,39 @@ jobs:
           if [[ "$GALLERY_REDIRECT" == true ]]; then args+=(--gallery-redirect); fi
           npm run pages:build -- "${args[@]}"
 
-      - name: Restore the checked Gallery from this run
+      - name: Verify the source of a reused Gallery
+        if: ${{ inputs.gallery_run_id != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.gallery_run_id }}
+          GALLERY_REDIRECT: ${{ inputs.gallery_redirect }}
+        run: |
+          if [[ "$GALLERY_REDIRECT" == true || ! "$RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Use a numeric Gallery run ID only when hosting the Gallery.' >&2
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" '
+              .repository.full_name == $repo and .head_repository.full_name == $repo and
+              .path == ".github/workflows/deploy.yml" and .head_branch == "main" and
+              .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success"'
+
+      - name: Restore the checked Gallery
         if: ${{ !inputs.gallery_redirect }}
         uses: actions/download-artifact@v4
         with:
           name: myth-gallery
           path: dist/gallery/
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.gallery_run_id || github.run_id }}
 
       - name: Check the assembled Gallery
         if: ${{ !inputs.gallery_redirect }}
         run: npm run gallery:check
+
+      - name: Verify and stage the native showcase videos
+        run: node scripts/stage-pages-media.mjs --out dist
 
       - uses: actions/upload-pages-artifact@v3
         with:
