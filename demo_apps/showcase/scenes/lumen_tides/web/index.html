@@ -175,14 +175,28 @@
             }
         }
 
+        // Only the opt-in Labs dialog needs these lifecycle and keyboard events.
+        const inLab = window.parent !== window && location.hash === '#myth-lab';
+        function notifyLab(state) {
+            if (inLab) window.parent.postMessage({ channel: 'myth-gallery', exampleId: 'lumen_tides', state }, '*');
+        }
+        if (inLab) {
+            window.addEventListener('keydown', event => {
+                if (event.key === 'Escape' && !event.isComposing) notifyLab('escape');
+            }, true);
+            notifyLab('mounted');
+        }
+
         startShowcase({
             name: 'Lumen Tides',
+            onReady: () => notifyLab('ready'),
             load: () => import('./pkg/lumen_tides.js'),
             stateEvent: 'myth-tides-state',
             onState: syncState,
             assetErrorEvent: 'myth-tides-error',
             messages: { assets: 'Some Lumen Tides assets could not be loaded. Check your connection and try again.' },
             showError(message) {
+                notifyLab('error');
                 document.querySelector('.loader-tide').hidden = true;
                 document.querySelector('.loader-title').textContent = 'Unable to open Lumen Tides';
                 document.getElementById('loading-detail').textContent = message;

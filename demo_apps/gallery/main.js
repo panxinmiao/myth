@@ -9,6 +9,18 @@ async function initViewer() {
     const params = new URLSearchParams(window.location.search);
     const exampleId = params.get("example");
     const bootStart = performance.now();
+    const inLab = window.parent !== window && location.hash === "#myth-lab";
+    const labKeys = inLab && document.referrer
+        ? { ssgi_cornell: ["T", "G"], clustered_heatmap: ["H"] }[exampleId]
+        : undefined;
+    // Keyboard events from a cross-origin canvas cannot reach the Labs dialog.
+    if (inLab) {
+        window.addEventListener("keydown", (event) => {
+            if (event.key === "Escape" && !event.isComposing) {
+                sendToGallery({ state: "escape", exampleId });
+            }
+        }, true);
+    }
 
     const overlay = document.getElementById("loading-overlay");
     const statusEl = document.getElementById("loading-status");
@@ -24,6 +36,23 @@ async function initViewer() {
     let readyHandled = false;
     let activeEntry = null;
     let fadeOutTimeout = 0;
+
+    // Let the two keyboard-only examples use the same controls from touch.
+    if (Array.isArray(labKeys)) {
+        const parentOrigin = new URL(document.referrer).origin;
+        window.addEventListener("message", ({ source, origin, data }) => {
+            if (!readyHandled || source !== window.parent || origin !== parentOrigin ||
+                data?.channel !== GALLERY_CHANNEL || data.state !== "lab-key" ||
+                data.exampleId !== exampleId || !labKeys.includes(data.key)) return;
+            const canvas = document.getElementById("myth-canvas");
+            const init = { key: data.key.toLowerCase(), code: "Key" + data.key, bubbles: true, cancelable: true };
+            canvas.focus({ preventScroll: true });
+            canvas.dispatchEvent(new KeyboardEvent("keydown", init));
+            // Leave a whole frame for the engine to read the press.
+            requestAnimationFrame(() => requestAnimationFrame(() =>
+                canvas.dispatchEvent(new KeyboardEvent("keyup", init))));
+        });
+    }
 
     const elapsedTimer = setInterval(() => {
         elapsedEl.textContent = formatDuration(performance.now() - bootStart);
@@ -59,6 +88,7 @@ async function initViewer() {
             state: "ready",
             label: "Scene Ready",
             exampleId: activeEntry.id,
+            ...(Array.isArray(labKeys) ? { labKeys } : {}),
             bootMs,
             route: `?example=${activeEntry.id}`,
         });
