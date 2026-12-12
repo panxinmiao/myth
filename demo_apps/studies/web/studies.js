@@ -1,10 +1,17 @@
-const scenes = {
+const query = new URLSearchParams(location.search);
+const zh = query.get('lang') === 'zh';
+const scenes = zh ? {
+  lantern: ['千灯', '夜色', 72],
+  umbra: ['蚀海', '日食进程', 95],
+  meridian: ['日晷', '太阳高度', 68],
+  filament: ['丝核', '线束', 50],
+} : {
   lantern: ['Lantern Drift', 'Nightfall', 72],
   umbra: ['Umbra', 'Eclipse', 95],
   meridian: ['Meridian', 'Sun height', 68],
   filament: ['Filament', 'Weave', 50],
 };
-const key = new URLSearchParams(location.search).get('scene');
+const key = query.get('scene');
 const id = Object.hasOwn(scenes, key) ? key : 'lantern';
 const [title, label, initial] = scenes[id];
 const canvas = document.querySelector('canvas');
@@ -20,8 +27,20 @@ canvas.setAttribute('aria-label', title);
 document.querySelector('h1').textContent = title;
 document.querySelector('#parameter').textContent = label;
 document.body.classList.toggle('embedded', window.parent !== window);
+if (zh) {
+  document.documentElement.lang = 'zh-CN';
+  document.querySelector('#zoom-label').textContent = '缩放';
+  document.querySelector('#reset').textContent = '复位';
+  deck.setAttribute('aria-label', '场景控制');
+  document.querySelector('nav').setAttribute('aria-label', '交互作品');
+  message.textContent = '正在启动 Myth…';
+}
 for (const a of document.links) {
   if (a.search === '?scene=' + id) a.setAttribute('aria-current', 'page');
+  if (zh) {
+    a.textContent = scenes[new URL(a.href).searchParams.get('scene')][0];
+    a.search += '&lang=zh';
+  }
 }
 
 let failed = false;
@@ -29,7 +48,8 @@ function fail() {
   failed = true;
   deck.hidden = true;
   message.hidden = false;
-  message.textContent = 'Could not start this scene. Use a WebGPU browser on HTTPS or localhost.';
+  message.textContent = zh ? '无法启动场景。请使用支持 WebGPU 的浏览器，通过 HTTPS 或 localhost 访问。'
+    : 'Could not start this scene. Use a WebGPU browser on HTTPS or localhost.';
 }
 
 async function start() {
@@ -40,7 +60,7 @@ async function start() {
   let x = 0, y = 0, paused;
   function sync() {
     set_view(control.valueAsNumber / 100, x, y, zoom.valueAsNumber / 100, paused);
-    pause.textContent = paused ? 'Resume' : 'Pause';
+    pause.textContent = zh ? (paused ? '继续' : '暂停') : (paused ? 'Resume' : 'Pause');
   }
   function reset() {
     paused = reducedMotion.matches;

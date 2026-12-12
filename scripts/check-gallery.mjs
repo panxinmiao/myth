@@ -61,6 +61,10 @@ function checkItem(item) {
     throw new Error('Invalid type or web_supported flag for ' + id);
   }
   if (source?.startsWith('./')) requireFile(source.slice(2));
+  if (item.preview !== undefined) {
+    if (item.preview !== 'previews/' + id + '.webp') errors.add('Unexpected preview for ' + id);
+    else requireFile(item.preview);
+  }
   if (!web) return;
 
   if (type === 'iframe') {
@@ -146,6 +150,11 @@ function check() {
     files.add(file);
   }
   for (const file of ['index.html', 'style.css', 'main.js']) requireFile(file);
+  // Pages can also reuse a previous release built with the old viewer.
+  if (read('index.html').includes('./gallery.js')) {
+    for (const file of ['gallery.js', 'collection.js', 'mark.svg', 'credits.html']) requireFile(file);
+    for (const scene of ['lantern', 'umbra', 'meridian', 'filament']) requireFile('art/' + scene + '.webp');
+  }
   const manifest = JSON.parse(read('examples.json'));
   if (!Array.isArray(manifest) || !manifest.length) throw new Error('Expected a non-empty Gallery manifest');
   for (const group of manifest) {

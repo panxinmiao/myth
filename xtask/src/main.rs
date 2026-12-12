@@ -217,6 +217,7 @@ struct AppSpec {
     id: String,
     package_name: String,
     target_name: String,
+    single_binary: bool,
     name: String,
     category: String,
     description: String,
@@ -239,6 +240,7 @@ struct AppSpec {
 #[derive(Debug, Clone)]
 struct ManifestEntry {
     id: String,
+    native_command: Option<String>,
     name: String,
     category: String,
     description: String,
@@ -263,6 +265,10 @@ struct ManifestItem {
     id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     bundle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
     name: String,
     #[serde(rename = "type")]
     kind: String,
@@ -601,6 +607,8 @@ fn collect_examples(
 
         let mut features = gallery.features.unwrap_or_default();
         features.extend(target.required_features.iter().cloned());
+        features.sort();
+        features.dedup();
         let bundle = gallery.bundle.unwrap_or_else(|| {
             if features.iter().any(|feature| feature.starts_with("3dgs")) {
                 "gaussian"
@@ -787,6 +795,11 @@ fn resolve_app_spec(
         id: app.id,
         package_name: package_name.to_string(),
         target_name: target.name.clone(),
+        single_binary: targets
+            .iter()
+            .filter(|t| t.kind.contains(&TargetKind::Bin))
+            .count()
+            == 1,
         name: app.gallery.name,
         category: app.gallery.category,
         description: app.gallery.description,
@@ -868,6 +881,54 @@ fn parse_example_metadata(source_path: &Path) -> Result<Option<ExampleGalleryMet
     Ok(Some(doc.gallery))
 }
 
+#[derive(Clone, Copy)]
+enum NativeTarget<'a> {
+    Example(&'a ExampleSpec),
+    App(&'a AppSpec),
+}
+
+// Readers paste these commands into different shells. Omit a command if any
+// metadata value would require quoting, escaping or interpreting a flag.
+fn native_command(target: NativeTarget<'_>, argument: Option<&str>) -> Option<String> {
+    let name = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    let mut command = String::from("cargo run --locked --release");
+    let features = match target {
+        NativeTarget::Example(example) if name(&example.id) => {
+            write!(command, " --example {}", example.id).ok()?;
+            &example.features
+        }
+        NativeTarget::App(app) if name(&app.package_name) && name(&app.target_name) => {
+            write!(command, " -p {}", app.package_name).ok()?;
+            if !app.single_binary {
+                write!(command, " --bin {}", app.target_name).ok()?;
+            }
+            &app.features
+        }
+        _ => return None,
+    };
+    if !features.is_empty() {
+        if !features.iter().all(|f| name(f)) {
+            return None;
+        }
+        write!(command, " --features {}", features.join(",")).ok()?;
+    }
+    if let Some(value) = argument {
+        if !name(value)
+            && !value
+                .strip_prefix("https://")
+                .is_some_and(|path| path.split('/').all(name))
+        {
+            return None;
+        }
+        write!(command, " -- {value}").ok()?;
+    }
+    Some(command)
+}
+
 fn build_manifest_entries(
     examples: &[ExampleSpec],
     apps: &[AppSpec],
@@ -877,6 +938,7 @@ fn build_manifest_entries(
     for example in examples {
         entries.push(ManifestEntry {
             id: example.id.clone(),
+            native_command: native_command(NativeTarget::Example(example), None),
             name: example.name.clone(),
             category: example.category.clone(),
             description: example.description.clone(),
@@ -894,6 +956,7 @@ fn build_manifest_entries(
     for app in apps {
         let defaults = ManifestEntry {
             id: app.id.clone(),
+            native_command: native_command(NativeTarget::App(app), None),
             name: app.name.clone(),
             category: app.category.clone(),
             description: app.description.clone(),
@@ -922,6 +985,17 @@ fn build_manifest_entries(
                     .join("&");
                 entries.push(ManifestEntry {
                     id: item.id.clone(),
+                    // Only the studies binary accepts its scene query as argv[1].
+                    native_command: match (
+                        app.package_name.as_str(),
+                        item.params.len(),
+                        item.params.get("scene"),
+                    ) {
+                        ("studies", 1, Some(scene)) => {
+                            native_command(NativeTarget::App(app), Some(scene))
+                        }
+                        _ => None,
+                    },
                     name: item.name.clone(),
                     url: Some(format!("{}?{query}", app.url)),
                     description: item
@@ -944,6 +1018,13 @@ fn build_manifest_entries(
 
                 entries.push(ManifestEntry {
                     id: format!("{}-{}", app.id, item.id),
+                    native_command: if app.package_name == "gltf_shower"
+                        && item.model.starts_with("https://")
+                    {
+                        native_command(NativeTarget::App(app), Some(&item.model))
+                    } else {
+                        None
+                    },
                     name: item.name.clone(),
                     description: item
                         .description
@@ -993,6 +1074,9 @@ fn write_manifest(
     entries: &[ManifestEntry],
     bundles: &BTreeMap<&str, String>,
 ) -> Result<()> {
+    let root = path
+        .parent()
+        .context("Gallery manifest needs a parent directory")?;
     let mut grouped: BTreeMap<String, Vec<&ManifestEntry>> = BTreeMap::new();
     for entry in entries {
         grouped
@@ -1016,6 +1100,11 @@ fn write_manifest(
                     .map(|entry| ManifestItem {
                         id: entry.id.clone(),
                         bundle: bundles.get(entry.id.as_str()).cloned(),
+                        native_command: entry.native_command.clone(),
+                        preview: {
+                            let file = format!("previews/{}.webp", entry.id);
+                            root.join(&file).is_file().then_some(file)
+                        },
                         name: entry.name.clone(),
                         kind: entry.kind.as_str().to_string(),
                         description: entry.description.clone(),
@@ -1722,6 +1811,34 @@ mod tests {
         assert_eq!(
             entries[0].url.as_deref(),
             Some("./viewer/viewer.html?model=assets%2Fred%20helmet.glb")
+        );
+    }
+
+    #[test]
+    fn scene_commands_use_the_native_argument_and_exclude_shell_syntax() {
+        let mut viewer = single_app_fixture(json!({
+            "name": "Studies", "category": "Scenes", "description": "Interactive",
+            "entries": [
+                { "id": "preview", "name": "Preview", "params": { "scene": "lantern" } },
+                { "id": "other", "name": "Other", "params": { "scene": "day&night" } }
+            ]
+        }))
+        .unwrap();
+        viewer.package_name = "studies".into();
+        let entries = build_manifest_entries(&[], &[viewer]).unwrap();
+        let preview = entries.iter().find(|entry| entry.id == "preview").unwrap();
+        assert_eq!(
+            preview.native_command.as_deref(),
+            Some("cargo run --locked --release -p studies -- lantern")
+        );
+        let other = entries.iter().find(|entry| entry.id == "other").unwrap();
+        assert!(other.native_command.is_none());
+        assert!(
+            other
+                .url
+                .as_deref()
+                .unwrap()
+                .ends_with("?scene=day%26night")
         );
     }
 

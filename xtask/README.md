@@ -96,6 +96,14 @@ The Gallery groups web examples by dependency needs. A link such as `viewer.html
 
 The bundle directory includes a content fingerprint. Serve the directory with cacheable headers and keep `examples.json` fresh. Publish the manifest and its referenced files together. For local iteration, `--only hello_triangle` builds a player containing just that example. Standalone apps retain their own launch pages and packages.
 
+### Gallery previews and local commands
+
+Open `/gallery/` to browse without starting a WebGPU player. Use `?example=hello_triangle` to launch an entry directly. The catalog keeps the topic, search, view and language in the URL, for example `?topic=materials&q=pbr&view=list&lang=en`.
+
+For a preview, add a real 16:10 capture at `demo_apps/gallery/previews/<id>.webp` (typically 640 × 400) and credit third-party assets in `demo_apps/gallery/credits.html`. The manifest includes `preview` only when the file exists. Without it the catalog draws a line illustration. Titles, search aliases and featured works live in `collection.js`.
+
+`native_command` is generated from the Cargo target, features and supported arguments. Run it from the workspace root. When adding an app with query parameters, map them to the actual desktop arguments in `build_manifest_entries` before exposing a copyable command.
+
 ## Gallery Metadata Configuration Guide
 
 The `xtask` script relies on metadata to discover, categorize, and build items for the gallery. To add a new example or demo app to the gallery, you need to provide the appropriate metadata.

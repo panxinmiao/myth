@@ -96,6 +96,14 @@ Gallery 根据依赖给 Web 示例分组。以 `viewer.html?example=hello_triang
 
 播放器目录名包含内容指纹。部署时可为这些目录设置缓存，确保 `examples.json` 能及时更新，并将清单和它引用的文件一同发布。本地调试可用 `--only hello_triangle` 构建仅包含该示例的播放器。独立演示应用仍使用各自的页面和包。
 
+### 示例预览与本地命令
+
+打开 `/gallery/` 即可浏览目录，点进示例才会启动 WebGPU。用 `?example=hello_triangle` 直达场景。分类、搜索、视图和语言会保存在网址里，例如 `?topic=materials&q=pbr&view=list&lang=zh`。
+
+要添加预览图，请将示例的实际渲染画面保存到 `demo_apps/gallery/previews/<id>.webp`。建议使用 640 × 400 或其他 16:10 分辨率，并在 `demo_apps/gallery/credits.html` 中注明第三方素材来源。文件存在时，清单才会包含 `preview`。没有截图时，目录使用线条插画。中文标题、搜索别名和推荐顺序在 `collection.js` 中维护。
+
+构建工具根据 Cargo 目标、特性和支持的参数生成 `native_command`，在仓库根目录执行即可。为带查询参数的新应用提供复制命令时，请先在 `build_manifest_entries` 中将参数映射到实际的桌面端入口。
+
 ## Gallery 元数据配置指南
 
 `xtask` 通过解析文件中的元数据来决定如何构建和展示示例。要将一个新的示例或应用加入 Gallery，您需要按以下格式添加配置：
