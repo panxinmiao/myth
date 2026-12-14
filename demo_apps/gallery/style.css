@@ -28,7 +28,7 @@ img, svg { display: block; flex-shrink: 0; }
 ::selection { background: #f8c890; color: #181718; }
 .sr { position: absolute; height: 1px; width: 1px; overflow: hidden; clip-path: inset(50%); }
 .wait { margin: 43vh auto; color: var(--accent); text-align: center; font: 12px var(--font-mono); letter-spacing: .16em; }
-#gallery:not(.player) { max-width: 1750px; padding-inline: var(--gutter); margin: auto; }
+#gallery:not(.player) { display: flow-root; max-width: 1750px; padding-inline: var(--gutter); margin: auto; }
 
 .mast, .brand, .mast nav, .mast nav a, .actions, .text, .launch, .pager, .tools, .modes, .filters,
 .search, .icon, .circle, .play, footer, .bar, .bar-tools, .back, #choose, .path, .command, #nav-menu a {
